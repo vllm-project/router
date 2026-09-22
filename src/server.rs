@@ -108,7 +108,7 @@ async fn sink_handler() -> Response {
 //   - 选路:   同一个 PolicyRegistry -> select_worker_with_headers
 //   - 落点:   选中 DP 虚拟后端 "http://host:port@R" 的 R,即推理请求的 X-data-parallel-rank
 // 然后并发转发到该 rank 的全部 TP rank 预取端口(base_port + R*tp_size + tp),
-// 聚合返回(响应格式与 UCM prefetch_gateway 对齐,mode='router')。
+// 聚合返回(ok/mode=router/dp_rank/prefetch_count/rank_results)。
 async fn kv_prefetch(
     State(state): State<Arc<AppState>>,
     headers: http::HeaderMap,
