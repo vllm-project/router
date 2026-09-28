@@ -190,20 +190,13 @@ async fn kv_prefetch(
     };
     let worker_url = workers[idx].url().to_string();
 
-    // 提取 DP 虚拟后端的 rank(即推理请求将落到的 dp_rank)
+    // 提取 DP 虚拟后端的 rank(即推理请求将落到的 dp_rank)。
+    // DP=1 时 worker URL 没有 "@rank" 后缀(单实例),推理全部落 dp_rank 0;
+    // 此时预取也必须扇出到 dp_rank 0 的 TP 端口段
+    // (base_port .. base_port + tp_size - 1),而不是直接 501。
     let (base_url, dp_rank) = match dp_utils::extract_dp_rank(&worker_url) {
         Ok((b, r)) => (b.to_string(), r),
-        Err(_) => {
-            return (
-                StatusCode::NOT_IMPLEMENTED,
-                format!(
-                    "worker '{}' has no DP rank suffix \
-                     (start router with --intra-node-data-parallel-size > 1)",
-                    worker_url
-                ),
-            )
-                .into_response()
-        }
+        Err(_) => (worker_url.clone(), 0usize),
     };
 
     // 预取端口与 vllm 同机:从 base_url 提取 host
