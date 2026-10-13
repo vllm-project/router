@@ -43,6 +43,13 @@ impl Default for WorkerId {
 /// Type alias for the model index to reduce complexity
 type ModelIndex = Arc<DashMap<String, Arc<RwLock<Vec<Arc<dyn Worker>>>>>>;
 
+/// Result of registering a worker, including the object actually replaced.
+#[derive(Debug)]
+pub struct WorkerRegistration {
+    pub worker_id: WorkerId,
+    pub previous: Option<Arc<dyn Worker>>,
+}
+
 /// Worker registry with model-based indexing
 #[derive(Debug)]
 pub struct WorkerRegistry {
@@ -90,6 +97,13 @@ impl WorkerRegistry {
 
     /// Register a new worker
     pub fn register(&self, worker: Arc<dyn Worker>) -> WorkerId {
+        self.register_with_previous(worker).worker_id
+    }
+
+    /// Register and return the previous object for lifecycle notifications.
+    /// Replacing an object also replaces its health/load/circuit-breaker state;
+    /// callers that want to preserve that state must reuse the existing Arc.
+    pub fn register_with_previous(&self, worker: Arc<dyn Worker>) -> WorkerRegistration {
         let _mutation = self.mutation_lock.lock();
         let (worker_id, is_new) = if let Some(existing_id) = self.url_to_id.get(worker.url()) {
             // Worker with this URL already exists, update it
@@ -156,7 +170,10 @@ impl WorkerRegistry {
 
         self.notify_worker_state_change();
 
-        worker_id
+        WorkerRegistration {
+            worker_id,
+            previous,
+        }
     }
 
     /// Publish the replacement while holding the affected model pools' write locks.
@@ -595,6 +612,88 @@ mod tests {
         assert!(registry.get_by_model_fast("new-model").is_empty());
         assert!(registry.get_by_type(&WorkerType::Decode).is_empty());
         assert!(registry.get_by_connection(&ConnectionMode::Grpc).is_empty());
+    }
+
+    fn registry_worker(
+        url: &str,
+        model: &str,
+        role: WorkerType,
+        mode: ConnectionMode,
+    ) -> Arc<dyn Worker> {
+        Arc::new(
+            crate::core::BasicWorker::with_connection_mode(url.to_string(), role, mode)
+                .with_labels(HashMap::from([("model_id".to_string(), model.to_string())])),
+        )
+    }
+
+    #[test]
+    fn register_with_previous_reports_replacement_and_keeps_each_index_current() {
+        let registry = WorkerRegistry::new();
+        let url = "http://replacement:8000";
+        let old = registry_worker(url, "old-model", WorkerType::Regular, ConnectionMode::Http);
+        let id = registry.register(old.clone());
+        let current = registry_worker(
+            url,
+            "new-model",
+            WorkerType::Prefill {
+                bootstrap_port: Some(9000),
+            },
+            ConnectionMode::Grpc,
+        );
+
+        let registration = registry.register_with_previous(current.clone());
+        assert_eq!(registration.worker_id, id);
+        assert!(registration
+            .previous
+            .as_ref()
+            .is_some_and(|previous| Arc::ptr_eq(previous, &old)));
+
+        assert!(Arc::ptr_eq(&registry.get(&id).unwrap(), &current));
+        assert!(Arc::ptr_eq(&registry.get_by_url(url).unwrap(), &current));
+        for indexed in [
+            registry.get_all(),
+            registry.get_by_model("new-model"),
+            registry.get_by_model_fast("new-model"),
+            registry.get_by_type(&WorkerType::Prefill {
+                bootstrap_port: Some(9000),
+            }),
+            registry.get_by_connection(&ConnectionMode::Grpc),
+        ] {
+            assert_eq!(indexed.len(), 1);
+            assert!(Arc::ptr_eq(&indexed[0], &current));
+        }
+        assert!(!registry.has_model("old-model"));
+        assert!(registry.get_by_type(&WorkerType::Regular).is_empty());
+        assert!(registry.get_by_connection(&ConnectionMode::Http).is_empty());
+    }
+
+    #[test]
+    fn replaying_registration_reports_no_replaced_object_and_no_duplicate_entries() {
+        let registry = WorkerRegistry::new();
+        let worker = registry_worker(
+            "http://replay:8000",
+            "model",
+            WorkerType::Regular,
+            ConnectionMode::Http,
+        );
+        let id = registry.register(worker.clone());
+
+        let registration = registry.register_with_previous(worker.clone());
+        assert_eq!(registration.worker_id, id);
+        assert!(registration
+            .previous
+            .as_ref()
+            .is_some_and(|previous| Arc::ptr_eq(previous, &worker)));
+        for indexed in [
+            registry.get_all(),
+            registry.get_by_model("model"),
+            registry.get_by_model_fast("model"),
+            registry.get_by_type(&WorkerType::Regular),
+            registry.get_by_connection(&ConnectionMode::Http),
+        ] {
+            assert_eq!(indexed.len(), 1);
+            assert!(Arc::ptr_eq(&indexed[0], &worker));
+        }
     }
 
     fn assert_load_sample(handle: &metrics_exporter_prometheus::PrometheusHandle, load: usize) {
