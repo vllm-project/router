@@ -271,29 +271,33 @@ impl RouterManager {
             ),
         };
 
-        // Serialize the registry update and its policy notification. Discovery
-        // above can await, but this critical section only updates local state.
-        let _mutation = self.worker_mutation.lock();
         let worker_arc: Arc<dyn Worker> = Arc::from(worker);
-        let registration = self
-            .worker_registry
-            .register_with_previous(worker_arc.clone());
-        let worker_id = registration.worker_id;
 
-        // Notify PolicyRegistry about the new worker
-        // Extract policy hint from labels if provided
-        let policy_hint = labels.get("policy").map(|s| s.as_str());
-        let policy = match registration.previous {
-            Some(previous) if previous.model_id() == model_id => {
-                self.policy_registry.get_policy_or_default(&model_id)
-            }
-            previous => {
-                if let Some(previous) = previous {
-                    self.policy_registry.on_worker_removed(previous.model_id());
+        // Serialize the registry update and its policy notification. Discovery
+        // below can await, so release the mutation guard before it runs.
+        let (worker_id, policy) = {
+            let _mutation = self.worker_mutation.lock();
+            let registration = self
+                .worker_registry
+                .register_with_previous(worker_arc.clone());
+
+            // Notify PolicyRegistry about the new worker
+            // Extract policy hint from labels if provided
+            let policy_hint = labels.get("policy").map(|s| s.as_str());
+            let policy = match registration.previous {
+                Some(previous) if previous.model_id() == model_id => {
+                    self.policy_registry.get_policy_or_default(&model_id)
                 }
-                self.policy_registry.on_worker_added(&model_id, policy_hint)
-            }
+                previous => {
+                    if let Some(previous) = previous {
+                        self.policy_registry.on_worker_removed(previous.model_id());
+                    }
+                    self.policy_registry.on_worker_added(&model_id, policy_hint)
+                }
+            };
+            (registration.worker_id, policy)
         };
+
         if worker_arc.worker_type() == WorkerType::Regular {
             let regular = self
                 .routers
