@@ -3002,17 +3002,20 @@ impl Router {
             // Find and remove all workers with matching prefix
             let all_workers = self.worker_registry.get_all();
             for w in all_workers.iter() {
-                if w.url().starts_with(&worker_url_prefix) {
+                if w.worker_type().is_consumer() && w.url().starts_with(&worker_url_prefix) {
                     let removed_url = w.url().to_string();
 
                     if let Some(removed) = self.worker_registry.remove_by_url(&removed_url) {
                         let model_id = removed.model_id().to_string();
+                        let is_consumer = removed.worker_type().is_consumer();
                         self.frontend.remove_worker(&removed_url);
                         info!("Removed worker: {}", removed_url);
                         removed_workers.push(removed);
 
                         // Notify PolicyRegistry about the removed worker
-                        self.policy_registry.on_worker_removed(&model_id);
+                        if is_consumer {
+                            self.policy_registry.on_worker_removed(&model_id);
+                        }
                     } else {
                         warn!("Worker {} not found, skipping removal", w.url());
                     }
@@ -3025,6 +3028,9 @@ impl Router {
             // If any models are using cache aware policy, remove the workers from the tree
             // Check each removed worker's model and get its policy
             for removed in &removed_workers {
+                if !removed.worker_type().is_consumer() {
+                    continue;
+                }
                 let dp_url = removed.url();
                 if let Some(worker) = self.worker_registry.get_by_url(dp_url) {
                     let model_id = worker.model_id();
@@ -3042,25 +3048,27 @@ impl Router {
         } else {
             if let Some(removed) = self.worker_registry.remove_by_url(worker_url) {
                 let model_id = removed.model_id().to_string();
+                let is_consumer = removed.worker_type().is_consumer();
                 self.frontend.remove_worker(worker_url);
                 info!("Removed worker: {}", worker_url);
 
-                // Notify PolicyRegistry about the removed worker
-                self.policy_registry.on_worker_removed(&model_id);
+                if is_consumer {
+                    // Notify PolicyRegistry about the removed worker
+                    self.policy_registry.on_worker_removed(&model_id);
+                    self.remove_kv_workers(std::slice::from_ref(&removed));
 
-                RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
-                self.remove_kv_workers(std::slice::from_ref(&removed));
-
-                // If the model is using cache aware policy, remove the worker from the tree
-                if let Some(policy) = self.policy_registry.get_policy(&model_id) {
-                    if let Some(cache_aware) = policy
-                        .as_any()
-                        .downcast_ref::<crate::policies::CacheAwarePolicy>()
-                    {
-                        cache_aware.remove_worker_by_url(worker_url);
-                        info!("Removed worker from cache-aware tree: {}", worker_url);
+                    // If the model is using cache aware policy, remove the worker from the tree
+                    if let Some(policy) = self.policy_registry.get_policy(&model_id) {
+                        if let Some(cache_aware) = policy
+                            .as_any()
+                            .downcast_ref::<crate::policies::CacheAwarePolicy>()
+                        {
+                            cache_aware.remove_worker_by_url(worker_url);
+                            info!("Removed worker from cache-aware tree: {}", worker_url);
+                        }
                     }
                 }
+                RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
             } else {
                 warn!("Worker {} not found, skipping removal", worker_url);
             }

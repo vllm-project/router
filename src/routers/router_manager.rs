@@ -284,7 +284,12 @@ impl RouterManager {
             // Notify PolicyRegistry about the new worker
             // Extract policy hint from labels if provided
             let policy_hint = labels.get("policy").map(|s| s.as_str());
-            let policy = match registration.previous {
+            // This API creates consumers. A replaced Encode worker never counted
+            // toward consumer policies, even when it shares the new model ID.
+            let policy = match registration
+                .previous
+                .filter(|previous| previous.worker_type().is_consumer())
+            {
                 Some(previous) if previous.model_id() == model_id => {
                     self.policy_registry.get_policy_or_default(&model_id)
                 }
@@ -387,7 +392,10 @@ impl RouterManager {
                     );
                 }
             }
-            self.policy_registry.on_worker_removed(worker.model_id());
+            // Notify for the object actually removed, not an earlier lookup.
+            if worker.worker_type().is_consumer() {
+                self.policy_registry.on_worker_removed(worker.model_id());
+            }
             info!(
                 "Removed worker with URL {} for model {}",
                 url,
@@ -1106,5 +1114,41 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn manager_readiness_preserves_registered_router_contract() {
+        let config = RouterConfig {
+            enable_igw: true,
+            ..Default::default()
+        };
+        let context = Arc::new(
+            crate::server::AppContext::new(
+                config.clone(),
+                reqwest::Client::new(),
+                64,
+                None,
+                vec![],
+            )
+            .unwrap(),
+        );
+        let manager = RouterManager::new(
+            config,
+            context.client.clone(),
+            context.worker_registry.clone(),
+            context.policy_registry.clone(),
+        );
+        assert_eq!(
+            manager.readiness().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let router = crate::routers::RouterFactory::create_regular_router(&[], &context)
+            .await
+            .unwrap();
+        assert_eq!(router.readiness().status(), StatusCode::SERVICE_UNAVAILABLE);
+        manager.register_router(RouterId::new("http-regular".into()), Arc::from(router));
+        // Keep IGW's existing registration-based readiness; Phase 1 does not
+        // introduce child-health readiness semantics for non-EPD deployments.
+        assert_eq!(manager.readiness().status(), StatusCode::OK);
     }
 }

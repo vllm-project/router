@@ -1135,6 +1135,27 @@ impl PdRouterBase {
         }
     }
 
+    /// Only consumer roles were counted on registration. Use the actual
+    /// removed object for both policy accounting and cache-aware cleanup.
+    async fn notify_consumer_removed(&self, removed: &dyn Worker) {
+        if !removed.worker_type().is_consumer() {
+            return;
+        }
+        let decode = matches!(removed.worker_type(), WorkerType::Decode);
+        self.unregister_kv_worker(removed.url(), decode).await;
+
+        let model_id = removed.model_id();
+        self.policy_registry.on_worker_removed(model_id);
+        if let Some(policy) = self.policy_registry.get_policy(model_id) {
+            if let Some(cache_aware) = policy
+                .as_any()
+                .downcast_ref::<crate::policies::CacheAwarePolicy>()
+            {
+                cache_aware.remove_worker_by_url(removed.url());
+            }
+        }
+    }
+
     pub async fn remove_prefill_server(&self, url: &str) -> Result<String, PDRouterError> {
         // A bare URL that is not registered as-is was expanded per DP rank.
         if !url.contains('@') && self.worker_registry.get_by_url(url).is_none() {
@@ -1143,19 +1164,7 @@ impl PdRouterBase {
 
         // Exact URL match (with @rank or dp_size==1)
         if let Some(removed) = self.worker_registry.remove_by_url(url) {
-            let model_id = removed.model_id().to_string();
-            self.unregister_kv_worker(url, false).await;
-            self.policy_registry.on_worker_removed(&model_id);
-            if let Some(policy) = self.policy_registry.get_policy(&model_id) {
-                if policy.name() == "cache_aware" {
-                    if let Some(cache_aware) = policy
-                        .as_any()
-                        .downcast_ref::<crate::policies::CacheAwarePolicy>()
-                    {
-                        cache_aware.remove_worker_by_url(url);
-                    }
-                }
-            }
+            self.notify_consumer_removed(removed.as_ref()).await;
             info!("Removed prefill server: {}", url);
             Ok(format!("Successfully removed prefill server: {}", url))
         } else {
@@ -1171,22 +1180,7 @@ impl PdRouterBase {
         }
 
         if let Some(removed) = self.worker_registry.remove_by_url(url) {
-            let model_id = removed.model_id().to_string();
-            self.unregister_kv_worker(url, true).await;
-            // Notify PolicyRegistry about the removed worker
-            self.policy_registry.on_worker_removed(&model_id);
-
-            // Get the policy for this model to update cache-aware if needed
-            if let Some(policy) = self.policy_registry.get_policy(&model_id) {
-                if policy.name() == "cache_aware" {
-                    if let Some(cache_aware) = policy
-                        .as_any()
-                        .downcast_ref::<crate::policies::CacheAwarePolicy>()
-                    {
-                        cache_aware.remove_worker_by_url(url);
-                    }
-                }
-            }
+            self.notify_consumer_removed(removed.as_ref()).await;
             info!("Removed decode server: {}", url);
             Ok(format!("Successfully removed decode server: {}", url))
         } else {
@@ -1210,19 +1204,7 @@ impl PdRouterBase {
         for w in all_workers.iter() {
             if w.url().starts_with(&prefix) {
                 if let Some(removed) = self.worker_registry.remove_by_url(w.url()) {
-                    let model_id = removed.model_id().to_string();
-                    self.unregister_kv_worker(w.url(), role == "decode").await;
-                    self.policy_registry.on_worker_removed(&model_id);
-                    if let Some(policy) = self.policy_registry.get_policy(&model_id) {
-                        if policy.name() == "cache_aware" {
-                            if let Some(cache_aware) = policy
-                                .as_any()
-                                .downcast_ref::<crate::policies::CacheAwarePolicy>(
-                            ) {
-                                cache_aware.remove_worker_by_url(w.url());
-                            }
-                        }
-                    }
+                    self.notify_consumer_removed(removed.as_ref()).await;
                     removed_count += 1;
                 }
             }
