@@ -1151,6 +1151,8 @@ mod tests {
             manager
                 .add_worker(WorkerConfigRequest {
                     url: url.clone(),
+                    dp_rank: None,
+                    dp_size: None,
                     model_id: Some("model".into()),
                     priority: None,
                     cost: None,
