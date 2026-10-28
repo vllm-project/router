@@ -2992,6 +2992,24 @@ impl Router {
         }
     }
 
+    /// Clean the actual removed consumer before its last-worker notification
+    /// can remove the model's policy mapping.
+    fn notify_consumer_removed(&self, removed: &dyn Worker) {
+        if !removed.worker_type().is_consumer() {
+            return;
+        }
+        if let Some(policy) = self.policy_registry.get_policy(removed.model_id()) {
+            if let Some(cache_aware) = policy
+                .as_any()
+                .downcast_ref::<crate::policies::CacheAwarePolicy>()
+            {
+                cache_aware.remove_worker_by_url(removed.url());
+                info!("Removed worker from cache-aware tree: {}", removed.url());
+            }
+        }
+        self.policy_registry.on_worker_removed(removed.model_id());
+    }
+
     pub fn remove_worker(&self, worker_url: &str) {
         if self.intra_node_data_parallel_size > 1 {
             // remove dp-aware workers in a prefix-matching fashion
@@ -3006,16 +3024,9 @@ impl Router {
                     let removed_url = w.url().to_string();
 
                     if let Some(removed) = self.worker_registry.remove_by_url(&removed_url) {
-                        let model_id = removed.model_id().to_string();
-                        let is_consumer = removed.worker_type().is_consumer();
                         self.frontend.remove_worker(&removed_url);
                         info!("Removed worker: {}", removed_url);
                         removed_workers.push(removed);
-
-                        // Notify PolicyRegistry about the removed worker
-                        if is_consumer {
-                            self.policy_registry.on_worker_removed(&model_id);
-                        }
                     } else {
                         warn!("Worker {} not found, skipping removal", w.url());
                     }
@@ -3024,51 +3035,17 @@ impl Router {
 
             RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
             self.remove_kv_workers(&removed_workers);
-
-            // If any models are using cache aware policy, remove the workers from the tree
-            // Check each removed worker's model and get its policy
             for removed in &removed_workers {
-                if !removed.worker_type().is_consumer() {
-                    continue;
-                }
-                let dp_url = removed.url();
-                if let Some(worker) = self.worker_registry.get_by_url(dp_url) {
-                    let model_id = worker.model_id();
-                    if let Some(policy) = self.policy_registry.get_policy(model_id) {
-                        if let Some(cache_aware) = policy
-                            .as_any()
-                            .downcast_ref::<crate::policies::CacheAwarePolicy>()
-                        {
-                            cache_aware.remove_worker_by_url(dp_url);
-                            info!("Removed worker from cache-aware tree: {}", dp_url);
-                        }
-                    }
-                }
+                self.notify_consumer_removed(removed.as_ref());
             }
         } else {
-            if let Some(removed) = self.worker_registry.remove_by_url(worker_url) {
-                let model_id = removed.model_id().to_string();
-                let is_consumer = removed.worker_type().is_consumer();
+            if let Some(removed_worker) = self.worker_registry.remove_by_url(worker_url) {
                 self.frontend.remove_worker(worker_url);
                 info!("Removed worker: {}", worker_url);
 
-                if is_consumer {
-                    // Notify PolicyRegistry about the removed worker
-                    self.policy_registry.on_worker_removed(&model_id);
-                    self.remove_kv_workers(std::slice::from_ref(&removed));
-
-                    // If the model is using cache aware policy, remove the worker from the tree
-                    if let Some(policy) = self.policy_registry.get_policy(&model_id) {
-                        if let Some(cache_aware) = policy
-                            .as_any()
-                            .downcast_ref::<crate::policies::CacheAwarePolicy>()
-                        {
-                            cache_aware.remove_worker_by_url(worker_url);
-                            info!("Removed worker from cache-aware tree: {}", worker_url);
-                        }
-                    }
-                }
                 RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
+                self.remove_kv_workers(std::slice::from_ref(&removed_worker));
+                self.notify_consumer_removed(removed_worker.as_ref());
             } else {
                 warn!("Worker {} not found, skipping removal", worker_url);
             }
