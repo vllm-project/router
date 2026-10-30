@@ -2992,24 +2992,6 @@ impl Router {
         }
     }
 
-    /// Clean the actual removed consumer before its last-worker notification
-    /// can remove the model's policy mapping.
-    fn notify_consumer_removed(&self, removed: &dyn Worker) {
-        if !removed.worker_type().is_consumer() {
-            return;
-        }
-        if let Some(policy) = self.policy_registry.get_policy(removed.model_id()) {
-            if let Some(cache_aware) = policy
-                .as_any()
-                .downcast_ref::<crate::policies::CacheAwarePolicy>()
-            {
-                cache_aware.remove_worker_by_url(removed.url());
-                info!("Removed worker from cache-aware tree: {}", removed.url());
-            }
-        }
-        self.policy_registry.on_worker_removed(removed.model_id());
-    }
-
     pub fn remove_worker(&self, worker_url: &str) {
         if self.intra_node_data_parallel_size > 1 {
             // remove dp-aware workers in a prefix-matching fashion
@@ -3036,7 +3018,8 @@ impl Router {
             RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
             self.remove_kv_workers(&removed_workers);
             for removed in &removed_workers {
-                self.notify_consumer_removed(removed.as_ref());
+                self.policy_registry
+                    .notify_consumer_removed(removed.as_ref());
             }
         } else {
             if let Some(removed_worker) = self.worker_registry.remove_by_url(worker_url) {
@@ -3045,7 +3028,8 @@ impl Router {
 
                 RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
                 self.remove_kv_workers(std::slice::from_ref(&removed_worker));
-                self.notify_consumer_removed(removed_worker.as_ref());
+                self.policy_registry
+                    .notify_consumer_removed(removed_worker.as_ref());
             } else {
                 warn!("Worker {} not found, skipping removal", worker_url);
             }
