@@ -50,7 +50,15 @@ pub struct LMDeployPDRouter {
     /// Whether to use dummy prefill
     dummy_prefill: bool,
     /// Per-pair, single-flight P2P connection initialization.
-    p2p_pool: Arc<DashMap<(String, String), Arc<OnceCell<()>>>>,
+    p2p_pool: Arc<DashMap<ConnectionKey, Arc<OnceCell<()>>>>,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct ConnectionKey {
+    prefill: String,
+    decode: String,
+    prefill_epoch: String,
+    decode_epoch: String,
 }
 
 /// Releases a preserved prefill session if the request exits before a successful
@@ -61,15 +69,22 @@ struct PrefillCacheGuard {
     client: reqwest::Client,
     prefill_base_url: String,
     session_id: i64,
+    handoff: Option<Value>,
     completed: Arc<AtomicBool>,
 }
 
 impl PrefillCacheGuard {
-    fn new(client: reqwest::Client, prefill_base_url: String, session_id: i64) -> Self {
+    fn new(
+        client: reqwest::Client,
+        prefill_base_url: String,
+        session_id: i64,
+        handoff: Option<Value>,
+    ) -> Self {
         Self {
             client,
             prefill_base_url,
             session_id,
+            handoff,
             completed: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -88,17 +103,29 @@ impl Drop for PrefillCacheGuard {
         let client = self.client.clone();
         let prefill_base_url = self.prefill_base_url.clone();
         let session_id = self.session_id;
+        let handoff = self.handoff.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let url = format!("{}/distserve/free_cache", prefill_base_url);
-                let result = client
-                    .post(&url)
-                    .json(&json!({
-                        "remote_engine_id": prefill_base_url,
-                        "remote_session_id": session_id,
-                    }))
-                    .send()
-                    .await;
+                let (path, body) = if let Some(handoff) = handoff {
+                    (
+                        "pd_control",
+                        json!({
+                            "action": "revoke",
+                            "transfer_id": handoff["transfer_id"],
+                            "engine_epoch": handoff["engine_epoch"],
+                        }),
+                    )
+                } else {
+                    (
+                        "free_cache",
+                        json!({
+                            "remote_engine_id": prefill_base_url,
+                            "remote_session_id": session_id,
+                        }),
+                    )
+                };
+                let url = format!("{}/distserve/{}", prefill_base_url, path);
+                let result = client.post(&url).json(&body).send().await;
                 match result {
                     Ok(response) if response.status().is_success() => {
                         debug!("Released preserved prefill session {}", session_id);
@@ -226,6 +253,7 @@ impl LMDeployPDRouter {
         // lmdeploy PD-specific cache fields
         request["with_cache"] = json!(true);
         request["preserve_cache"] = json!(true);
+        request["pd_prefill"] = json!(true);
         request
     }
 
@@ -262,41 +290,28 @@ impl LMDeployPDRouter {
             }));
         }
 
-        let session_id = Self::extract_session_id(prefill_response)
-            .ok_or_else(|| "Prefill response is missing a numeric id".to_string())?;
-
-        let remote_block_ids: Vec<i64> = prefill_response
-            .get("cache_block_ids")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| "Prefill response is missing cache_block_ids".to_string())?
-            .iter()
-            .map(|value| {
-                value
-                    .as_i64()
-                    .ok_or_else(|| "cache_block_ids must contain only integers".to_string())
-            })
-            .collect::<Result<_, _>>()?;
-        if remote_block_ids.is_empty() {
-            return Err("Prefill response contains no cache_block_ids".to_string());
+        if let Some(handoff) = prefill_response
+            .get("pd_handoff")
+            .filter(|value| !value.is_null())
+        {
+            if handoff.get("version").and_then(Value::as_u64) != Some(2)
+                || handoff.get("transfer_id").and_then(Value::as_str).is_none()
+                || handoff
+                    .get("engine_epoch")
+                    .and_then(Value::as_str)
+                    .is_none()
+            {
+                return Err("Prefill returned an incompatible PD handoff".to_string());
+            }
+            return Ok(json!({
+                "protocol": protocol,
+                "remote_engine_id": prefill_base_url,
+                "remote_session_id": handoff["session_id"],
+                "handoff": handoff,
+            }));
         }
 
-        let remote_token_id: i64 = prefill_response
-            .get("remote_token_ids")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.last())
-            .and_then(|x| x.as_i64())
-            .ok_or_else(|| {
-                "Prefill response is missing a final integer remote_token_id".to_string()
-            })?;
-
-        Ok(json!({
-            "protocol": protocol,
-            "remote_engine_id": prefill_base_url,
-            "remote_session_id": session_id,
-            "remote_token_id": remote_token_id,
-            "remote_block_ids": remote_block_ids,
-            "is_dummy_prefill": dummy_prefill,
-        }))
+        Err("Prefill response is missing its version 2 PD handoff".to_string())
     }
 
     fn extract_session_id(prefill_response: &Value) -> Option<i64> {
@@ -314,7 +329,29 @@ impl LMDeployPDRouter {
         prefill_base_url: &str,
         decode_base_url: &str,
     ) -> Result<(), String> {
-        let key = (prefill_base_url.to_string(), decode_base_url.to_string());
+        let (prefill_info, decode_info) = tokio::try_join!(
+            self.fetch_engine_info(prefill_base_url),
+            self.fetch_engine_info(decode_base_url),
+        )?;
+        let epoch = |info: &Value| -> Result<String, String> {
+            if info.get("protocol_version").and_then(Value::as_u64) != Some(2) {
+                return Err("LMDeploy PD requires protocol version 2".to_string());
+            }
+            info.get("engine_epoch")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| "LMDeploy engine_info is missing its incarnation".to_string())
+        };
+        let key = ConnectionKey {
+            prefill: prefill_base_url.to_string(),
+            decode: decode_base_url.to_string(),
+            prefill_epoch: epoch(&prefill_info)?,
+            decode_epoch: epoch(&decode_info)?,
+        };
+        self.p2p_pool.retain(|existing, _| {
+            existing.prefill != key.prefill || existing.decode != key.decode || existing == &key
+        });
         let cell = self
             .p2p_pool
             .entry(key.clone())
@@ -323,8 +360,13 @@ impl LMDeployPDRouter {
 
         let result = cell
             .get_or_try_init(|| async {
-                self.establish_p2p_connection(prefill_base_url, decode_base_url)
-                    .await
+                self.establish_p2p_connection(
+                    prefill_base_url,
+                    decode_base_url,
+                    prefill_info,
+                    decode_info,
+                )
+                .await
             })
             .await
             .map(|_| ());
@@ -345,6 +387,8 @@ impl LMDeployPDRouter {
         &self,
         prefill_base_url: &str,
         decode_base_url: &str,
+        prefill_engine_info: Value,
+        decode_engine_info: Value,
     ) -> Result<(), String> {
         info!(
             "Establishing P2P connection: prefill={}, decode={}, protocol={:?}",
@@ -352,11 +396,6 @@ impl LMDeployPDRouter {
         );
 
         let result = async {
-            let (prefill_engine_info, decode_engine_info) = tokio::try_join!(
-                self.fetch_engine_info(prefill_base_url),
-                self.fetch_engine_info(decode_base_url),
-            )?;
-
             let prefill_tp_size = Self::engine_tp_size(&prefill_engine_info, prefill_base_url)?;
             let decode_tp_size = Self::engine_tp_size(&decode_engine_info, decode_base_url)?;
             if prefill_tp_size != decode_tp_size {
@@ -575,14 +614,14 @@ impl LMDeployPDRouter {
 
     async fn invalidate_p2p_connection(&self, prefill_base_url: &str, decode_base_url: &str) {
         self.p2p_pool
-            .remove(&(prefill_base_url.to_string(), decode_base_url.to_string()));
+            .retain(|key, _| key.prefill != prefill_base_url || key.decode != decode_base_url);
         self.drop_p2p_connection(prefill_base_url, decode_base_url)
             .await;
     }
 
     fn invalidate_worker_connections(&self, worker_url: &str) {
         self.p2p_pool
-            .retain(|key, _| key.0 != worker_url && key.1 != worker_url);
+            .retain(|key, _| key.prefill != worker_url && key.decode != worker_url);
     }
 
     async fn invalidate_worker_connections_and_drop(&self, worker_url: &str) {
@@ -590,10 +629,10 @@ impl LMDeployPDRouter {
             .p2p_pool
             .iter()
             .filter(|entry| {
-                let (prefill, decode) = entry.key();
-                prefill == worker_url || decode == worker_url
+                let key = entry.key();
+                key.prefill == worker_url || key.decode == worker_url
             })
-            .map(|entry| entry.key().clone())
+            .map(|entry| (entry.key().prefill.clone(), entry.key().decode.clone()))
             .collect();
         for (prefill, decode) in keys {
             self.invalidate_p2p_connection(&prefill, &decode).await;
@@ -614,6 +653,15 @@ impl LMDeployPDRouter {
         let decode_base_url = decode_worker.base_url().to_string();
         let decode_dp_rank = decode_worker.dp_rank();
         let decode_url = decode_worker.endpoint_url(path);
+        if decode_dp_rank.is_some()
+            || prefill_worker
+                .as_ref()
+                .is_some_and(|worker| worker.dp_rank().is_some())
+        {
+            return Err(PDRouterError::NetworkError {
+                message: "Register each LMDeploy DP process by its actual HTTP port; @rank URLs are unsupported".into(),
+            });
+        }
 
         debug!(
             "LMD prefill={}, decode={}, path={}, dummy_prefill={}",
@@ -740,16 +788,22 @@ impl LMDeployPDRouter {
                     }
                 })?;
 
-            let session_id = Self::extract_session_id(&prefill_response_json).ok_or_else(|| {
-                RouterMetrics::record_pd_prefill_error(&prefill_base_url);
-                PDRouterError::NetworkError {
-                    message: "Prefill response is missing a numeric id".to_string(),
-                }
-            })?;
+            let handoff = prefill_response_json
+                .get("pd_handoff")
+                .filter(|value| !value.is_null())
+                .cloned();
+            let session_id = handoff
+                .as_ref()
+                .and_then(|value| value["session_id"].as_i64())
+                .or_else(|| Self::extract_session_id(&prefill_response_json))
+                .ok_or_else(|| PDRouterError::NetworkError {
+                    message: "Prefill response has no session identity".to_string(),
+                })?;
             let cache_guard = PrefillCacheGuard::new(
                 self.http_client.clone(),
                 prefill_base_url.clone(),
                 session_id,
+                handoff,
             );
             let migration_request = self
                 .build_migration_request(&prefill_base_url, &prefill_response_json)
@@ -767,6 +821,7 @@ impl LMDeployPDRouter {
         if let Some(object) = decode_request.as_object_mut() {
             object.remove("with_cache");
             object.remove("preserve_cache");
+            object.remove("pd_prefill");
             object.remove("migration_request");
             object.insert("migration_request".to_string(), migration_request);
         }
@@ -1298,6 +1353,7 @@ mod tests {
         assert_eq!(result["stream"], false);
         assert_eq!(result["with_cache"], true);
         assert_eq!(result["preserve_cache"], true);
+        assert_eq!(result["pd_prefill"], true);
     }
 
     #[test]
@@ -1357,107 +1413,46 @@ mod tests {
     }
 
     #[test]
-    fn test_build_migration_request_extracts_fields() {
-        let prefill_response = json!({
-            "id": 12345,
-            "cache_block_ids": [1, 2, 3],
-            "remote_token_ids": [10, 20, 30]
+    fn test_handoff_is_opaque_and_does_not_require_sampled_tokens_or_kv() {
+        let handoff = json!({
+            "version": 2, "engine_epoch": "p-incarnation", "transfer_id": "export",
+            "session_id": 42, "block_ids": [], "state_ids": [7, 8],
+            "valid_token_count": 0, "auxiliary_id": 9
         });
-        let result = LMDeployPDRouter::build_migration_request_static(
-            "http://prefill:23333",
-            &prefill_response,
-            2,
-            false,
-        );
-        let req = result.unwrap();
-        assert_eq!(req["protocol"], 2);
-        assert_eq!(req["remote_engine_id"], "http://prefill:23333");
-        assert_eq!(req["remote_session_id"], 12345);
-        assert_eq!(req["remote_token_id"], 30);
-        assert_eq!(req["remote_block_ids"], json!([1, 2, 3]));
-        assert_eq!(req["is_dummy_prefill"], false);
+        let response = json!({"id": "chatcmpl-request", "pd_handoff": handoff});
+        let request =
+            LMDeployPDRouter::build_migration_request_static("http://p:8000", &response, 2, false)
+                .unwrap();
+        assert_eq!(request["handoff"], handoff);
+        assert_eq!(request["remote_session_id"], 42);
+        assert!(request.get("remote_token_id").is_none());
+        for response in [
+            json!({"id": 42, "cache_block_ids": [1], "remote_token_ids": [10]}),
+            json!({"pd_handoff": {"version": 1}}),
+        ] {
+            assert!(LMDeployPDRouter::build_migration_request_static(
+                "http://p:8000",
+                &response,
+                2,
+                false
+            )
+            .is_err());
+        }
     }
 
     #[test]
-    fn test_build_migration_request_parses_string_id() {
-        let prefill_response = json!({
-            "id": "67890",
-            "cache_block_ids": [5],
-            "remote_token_ids": [42]
-        });
-        let result = LMDeployPDRouter::build_migration_request_static(
-            "http://p:8000",
-            &prefill_response,
-            2,
-            false,
-        );
-        let req = result.unwrap();
-        assert_eq!(req["remote_session_id"], 67890);
-        assert_eq!(req["remote_token_id"], 42);
-        assert_eq!(req["remote_block_ids"], json!([5]));
-        assert_eq!(req["is_dummy_prefill"], false);
-    }
-
-    #[test]
-    fn test_build_migration_request_rejects_missing_id() {
-        let prefill_response = json!({
-            "cache_block_ids": [1, 2],
-            "remote_token_ids": [10]
-        });
-        let result = LMDeployPDRouter::build_migration_request_static(
-            "http://p:8000",
-            &prefill_response,
-            2,
-            false,
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_build_migration_request_rejects_non_numeric_id() {
-        let prefill_response = json!({
-            "id": "not-a-number",
-            "cache_block_ids": [1],
-            "remote_token_ids": [10]
-        });
-        let result = LMDeployPDRouter::build_migration_request_static(
-            "http://p:8000",
-            &prefill_response,
-            2,
-            false,
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_build_migration_request_rejects_missing_cache_block_ids() {
-        let prefill_response = json!({
-            "id": 100,
-            "remote_token_ids": [7]
-        });
-        let result = LMDeployPDRouter::build_migration_request_static(
-            "http://p:8000",
-            &prefill_response,
-            2,
-            false,
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_build_migration_request_rejects_empty_remote_token_ids() {
-        let prefill_response = json!({
-            "id": 200,
-            "cache_block_ids": [1, 2],
-            "remote_token_ids": []
-        });
-        let result = LMDeployPDRouter::build_migration_request_static(
-            "http://p:8000",
-            &prefill_response,
-            2,
-            false,
-        );
-        assert!(result.is_err());
+    fn test_connection_identity_changes_on_worker_restart() {
+        let old = ConnectionKey {
+            prefill: "p".into(),
+            decode: "d".into(),
+            prefill_epoch: "p1".into(),
+            decode_epoch: "d1".into(),
+        };
+        let restarted = ConnectionKey {
+            decode_epoch: "d2".into(),
+            ..old.clone()
+        };
+        assert_ne!(old, restarted);
     }
 
     #[test]
@@ -1503,6 +1498,7 @@ mod tests {
         let result = LMDeployPDRouter::prepare_prefill_request(request, "/v1/chat/completions");
         assert_eq!(result["with_cache"], true);
         assert_eq!(result["preserve_cache"], true);
+        assert_eq!(result["pd_prefill"], true);
         assert_eq!(result["max_tokens"], 1);
         assert_eq!(result["stream"], false);
     }
@@ -1537,5 +1533,6 @@ mod tests {
         assert_eq!(result["stream"], false);
         assert_eq!(result["with_cache"], true);
         assert_eq!(result["preserve_cache"], true);
+        assert_eq!(result["pd_prefill"], true);
     }
 }
