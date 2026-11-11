@@ -221,7 +221,10 @@ impl LMDeployPDRouter {
 
     /// Prepare prefill request: force max_tokens=1, stream=false,
     /// with_cache=true, preserve_cache=true (lmdeploy PD-specific fields).
-    fn prepare_prefill_request(mut request: Value, _path: &str) -> Value {
+    fn prepare_prefill_request(mut request: Value, path: &str) -> Value {
+        if Self::can_reuse_prompt_tokens(&request, path) {
+            request["return_token_ids"] = json!(true);
+        }
         request["max_tokens"] = json!(1);
         if request.get("max_completion_tokens").is_some() {
             request["max_completion_tokens"] = json!(1);
@@ -244,6 +247,21 @@ impl LMDeployPDRouter {
         request["preserve_cache"] = json!(true);
         request["pd_prefill"] = json!(true);
         request
+    }
+
+    fn can_reuse_prompt_tokens(request: &Value, path: &str) -> bool {
+        path == "/v1/chat/completions"
+            && request["return_prompt_text"] != true
+            && request["extra_body"]["return_prompt_text"] != true
+            && request["image_data"].is_null()
+            && request["messages"].as_array().is_some_and(|messages| {
+                !messages.is_empty()
+                    && messages.iter().all(|message| match &message["content"] {
+                        Value::Null | Value::String(_) => true,
+                        Value::Array(parts) => parts.iter().all(|part| part["type"] == "text"),
+                        _ => false,
+                    })
+            })
     }
 
     /// Build and strictly validate migration_request from a prefill response.
@@ -806,12 +824,20 @@ impl LMDeployPDRouter {
                 session_id,
                 handoff,
             );
-            let migration_request = self
+            let mut migration_request = self
                 .build_migration_request(&prefill_base_url, &prefill_response_json)
                 .map_err(|message| {
                     RouterMetrics::record_pd_prefill_error(&prefill_base_url);
                     PDRouterError::NetworkError { message }
                 })?;
+            if Self::can_reuse_prompt_tokens(&original_request, path) {
+                if let Some(ids) = prefill_response_json
+                    .get("prompt_token_ids")
+                    .filter(|v| v.is_array())
+                {
+                    migration_request["prompt_token_ids"] = ids.clone();
+                }
+            }
 
             (prefill_base_url, migration_request, Some(cache_guard))
         };
@@ -1347,6 +1373,31 @@ mod tests {
         assert_eq!(result["with_cache"], true);
         assert_eq!(result["preserve_cache"], true);
         assert_eq!(result["pd_prefill"], true);
+        assert_eq!(result["return_token_ids"], true);
+    }
+
+    #[test]
+    fn prompt_token_reuse_keeps_multimodal_and_prompt_text_preprocessing() {
+        for request in [
+            json!({"messages": [{"role": "user", "content": [{"type": "image_url"}]}]}),
+            json!({"messages": [], "image_data": "image"}),
+            json!({"messages": [], "input_ids": [1, 2]}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "return_prompt_text": true}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "extra_body": {"return_prompt_text": true}}),
+        ] {
+            let result = LMDeployPDRouter::prepare_prefill_request(request, "/v1/chat/completions");
+            assert!(result.get("return_token_ids").is_none());
+        }
+        let request =
+            json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]});
+        assert!(LMDeployPDRouter::can_reuse_prompt_tokens(
+            &request,
+            "/v1/chat/completions"
+        ));
+        assert!(!LMDeployPDRouter::can_reuse_prompt_tokens(
+            &request,
+            "/generate"
+        ));
     }
 
     #[test]
