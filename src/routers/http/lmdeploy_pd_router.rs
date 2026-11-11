@@ -639,6 +639,7 @@ impl LMDeployPDRouter {
     ) -> Result<Response, PDRouterError> {
         let start_time = Instant::now();
         let request_id = format!("lmd-{}", Uuid::new_v4());
+        let profile_phases = std::env::var("LMDEPLOY_PROFILE_PHASES").as_deref() == Ok("1");
         let decode_base_url = decode_worker.base_url().to_string();
         let decode_dp_rank = decode_worker.dp_rank();
         let decode_url = decode_worker.endpoint_url(path);
@@ -689,7 +690,13 @@ impl LMDeployPDRouter {
                 });
             }
 
+            if profile_phases {
+                info!(target: "vllm_router_rs::lmdeploy_pd_profile", %request_id, phase = "connect",
+                    elapsed_ms = start_time.elapsed().as_secs_f64() * 1000.0,
+                    prefill = %prefill_base_url, decode = %decode_base_url);
+            }
             prefill_worker.increment_load();
+            let prefill_start = Instant::now();
 
             // Stage 1: Prefill
             let prefill_request = Self::prepare_prefill_request(original_request.clone(), path);
@@ -756,6 +763,11 @@ impl LMDeployPDRouter {
                 }
             };
             prefill_worker.decrement_load();
+            if profile_phases {
+                info!(target: "vllm_router_rs::lmdeploy_pd_profile", %request_id, phase = "prefill_http",
+                    elapsed_ms = prefill_start.elapsed().as_secs_f64() * 1000.0,
+                    response_bytes = prefill_bytes.len());
+            }
 
             if !prefill_status.is_success() {
                 RouterMetrics::record_pd_prefill_error(&prefill_base_url);
@@ -805,6 +817,7 @@ impl LMDeployPDRouter {
         };
 
         // Stage 2: Decode
+        let decode_start = Instant::now();
         decode_worker.increment_load();
         let mut decode_request = original_request.clone();
         if let Some(object) = decode_request.as_object_mut() {
@@ -866,6 +879,13 @@ impl LMDeployPDRouter {
 
         decode_worker.decrement_load();
         let status = decode_response.status();
+        if profile_phases {
+            // Streaming headers can precede the first output token. The backend's
+            // http_first_token record supplies that separate completion boundary.
+            info!(target: "vllm_router_rs::lmdeploy_pd_profile", %request_id, phase = "decode_headers",
+                elapsed_ms = decode_start.elapsed().as_secs_f64() * 1000.0,
+                total_ms = start_time.elapsed().as_secs_f64() * 1000.0, %status);
+        }
 
         if !status.is_success() && !self.dummy_prefill {
             self.invalidate_p2p_connection(&prefill_base_url, &decode_base_url)
