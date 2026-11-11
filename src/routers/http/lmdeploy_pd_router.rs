@@ -2,8 +2,8 @@
 // Extends PdRouterBase to handle lmdeploy-specific two-stage processing.
 //
 // lmdeploy PD protocol differs from vLLM PD:
-// - Prefill request sets with_cache=true, preserve_cache=true, max_tokens=1
-// - Prefill response carries top-level id, cache_block_ids, remote_token_ids
+// - Prefill request sets pd_prefill=true, preserve_cache=true, max_tokens=1
+// - Prefill response carries an opaque version 2 handoff, without a sampled token
 // - P2P RDMA connection established via /distserve/p2p_initialize + /distserve/p2p_connect
 // - Decode request carries migration_request field (not kv_transfer_params)
 use super::dp_utils;
@@ -27,7 +27,6 @@ use dashmap::DashMap;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::OnceCell;
@@ -61,16 +60,15 @@ struct ConnectionKey {
     decode_epoch: String,
 }
 
-/// Releases a preserved prefill session if the request exits before a successful
-/// decode response has completed. The asynchronous cleanup is spawned from Drop
-/// so cancellation and streaming-client disconnects are covered as well.
+/// Revoke any surviving export when the HTTP request ends. Receiver release is
+/// authoritative; revoking an already released export is an idempotent no-op.
+/// An SSE body chunk alone does not prove that migration completed.
 #[derive(Debug)]
 struct PrefillCacheGuard {
     client: reqwest::Client,
     prefill_base_url: String,
     session_id: i64,
     handoff: Option<Value>,
-    completed: Arc<AtomicBool>,
 }
 
 impl PrefillCacheGuard {
@@ -85,21 +83,12 @@ impl PrefillCacheGuard {
             prefill_base_url,
             session_id,
             handoff,
-            completed: Arc::new(AtomicBool::new(false)),
         }
-    }
-
-    fn mark_completed(&self) {
-        self.completed.store(true, Ordering::Release);
     }
 }
 
 impl Drop for PrefillCacheGuard {
     fn drop(&mut self) {
-        if self.completed.load(Ordering::Acquire) {
-            return;
-        }
-
         let client = self.client.clone();
         let prefill_base_url = self.prefill_base_url.clone();
         let session_id = self.session_id;
@@ -914,18 +903,7 @@ impl LMDeployPDRouter {
                         (stream, guard),
                         |(mut stream, guard)| async move {
                             match stream.next().await {
-                                Some(item) => {
-                                    // LMDeploy sends the prefill cache-free message over
-                                    // ZMQ immediately after migration and before yielding
-                                    // the first decode output. Once a successful body chunk
-                                    // arrives, HTTP fallback cleanup would be a double free.
-                                    if item.is_ok() {
-                                        guard.mark_completed();
-                                    }
-                                    Some((item, (stream, guard)))
-                                }
-                                // If no successful body chunk was observed, dropping the
-                                // guard retains the fallback cleanup behavior.
+                                Some(item) => Some((item, (stream, guard))),
                                 None => None,
                             }
                         },
@@ -950,11 +928,6 @@ impl LMDeployPDRouter {
                 .map_err(|e| PDRouterError::NetworkError {
                     message: format!("Failed to read decode response: {}", e),
                 })?;
-            if status.is_success() {
-                if let Some(guard) = cache_guard.as_ref() {
-                    guard.mark_completed();
-                }
-            }
             drop(cache_guard);
             let mut response_builder = axum::http::Response::builder().status(status);
             for (name, value) in decode_headers.iter() {
