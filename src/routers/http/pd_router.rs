@@ -45,6 +45,13 @@ fn decode_policy_can_defer(
         && policy.can_redecide_at_dispatch(context.decode_cache.is_some())
 }
 
+fn matches_pd_worker_role(worker: &dyn Worker, stage: Stage) -> bool {
+    matches!(
+        (worker.worker_type(), stage),
+        (WorkerType::Prefill { .. }, Stage::Prefill) | (WorkerType::Decode, Stage::Decode)
+    )
+}
+
 /// Stage eligibility shared by admission and the deferred commitment.
 ///
 /// Admission must not switch an endpoint between aggregate and per-rank
@@ -1138,11 +1145,14 @@ impl PdRouterBase {
     pub async fn remove_prefill_server(&self, url: &str) -> Result<String, PDRouterError> {
         // A bare URL that is not registered as-is was expanded per DP rank.
         if !url.contains('@') && self.worker_registry.get_by_url(url).is_none() {
-            return self.remove_dp_expanded_workers(url, "prefill").await;
+            return self.remove_dp_expanded_workers(url, Stage::Prefill).await;
         }
 
         // Exact URL match (with @rank or dp_size==1)
-        if let Some(removed) = self.worker_registry.remove_by_url(url) {
+        if let Some(removed) = self
+            .worker_registry
+            .remove_by_url_if(url, |worker| matches_pd_worker_role(worker, Stage::Prefill))
+        {
             self.unregister_kv_worker(removed.url(), false).await;
             self.policy_registry
                 .notify_consumer_removed(removed.as_ref());
@@ -1157,10 +1167,13 @@ impl PdRouterBase {
 
     pub async fn remove_decode_server(&self, url: &str) -> Result<String, PDRouterError> {
         if !url.contains('@') && self.worker_registry.get_by_url(url).is_none() {
-            return self.remove_dp_expanded_workers(url, "decode").await;
+            return self.remove_dp_expanded_workers(url, Stage::Decode).await;
         }
 
-        if let Some(removed) = self.worker_registry.remove_by_url(url) {
+        if let Some(removed) = self
+            .worker_registry
+            .remove_by_url_if(url, |worker| matches_pd_worker_role(worker, Stage::Decode))
+        {
             self.unregister_kv_worker(removed.url(), true).await;
             self.policy_registry
                 .notify_consumer_removed(removed.as_ref());
@@ -1175,18 +1188,25 @@ impl PdRouterBase {
 
     /// Remove all DP-expanded workers for a bare URL by prefix match.
     /// When a bare URL like "http://host:8000" was expanded into
-    /// "http://host:8000@0", "@1", ..., "@N-1", this removes all of them.
+    /// "http://host:8000@0", "@1", ..., "@N-1", this removes matching roles.
     async fn remove_dp_expanded_workers(
         &self,
         url: &str,
-        role: &str,
+        stage: Stage,
     ) -> Result<String, PDRouterError> {
+        let role = match stage {
+            Stage::Prefill => "prefill",
+            Stage::Decode => "decode",
+        };
         let prefix = format!("{}@", url);
         let all_workers = self.worker_registry.get_all();
         let mut removed_count = 0;
         for w in all_workers.iter() {
-            if w.url().starts_with(&prefix) {
-                if let Some(removed) = self.worker_registry.remove_by_url(w.url()) {
+            if w.url().starts_with(&prefix) && matches_pd_worker_role(w.as_ref(), stage) {
+                if let Some(removed) = self
+                    .worker_registry
+                    .remove_by_url_if(w.url(), |worker| matches_pd_worker_role(worker, stage))
+                {
                     let decode = matches!(removed.worker_type(), WorkerType::Decode);
                     self.unregister_kv_worker(removed.url(), decode).await;
                     self.policy_registry
@@ -2898,7 +2918,7 @@ mod tests {
         assert_eq!(router.worker_registry.get_prefill_workers().len(), 4);
 
         // Remove by bare URL prefix
-        let result = router.remove_dp_expanded_workers(bare_url, "prefill").await;
+        let result = router.remove_dp_expanded_workers(bare_url, Stage::Prefill).await;
         assert!(result.is_ok());
         assert_eq!(router.worker_registry.get_prefill_workers().len(), 0);
     }
@@ -2907,7 +2927,7 @@ mod tests {
     async fn test_remove_dp_expanded_workers_not_found() {
         let router = create_test_pd_router_with_dp(4);
         let result = router
-            .remove_dp_expanded_workers("http://nonexistent:8000", "prefill")
+            .remove_dp_expanded_workers("http://nonexistent:8000", Stage::Prefill)
             .await;
         assert!(result.is_err());
     }
@@ -2987,7 +3007,7 @@ mod tests {
 
         // Remove one host's workers
         let result = router
-            .remove_dp_expanded_workers("http://10.0.0.1:8000", "prefill")
+            .remove_dp_expanded_workers("http://10.0.0.1:8000", Stage::Prefill)
             .await;
         assert!(result.is_ok());
         assert_eq!(
