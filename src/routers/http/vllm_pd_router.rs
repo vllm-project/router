@@ -2887,7 +2887,7 @@ impl VllmPDRouter {
             if let Some(guard) = kv_guard.as_mut() {
                 guard.update_decode_worker(decode_worker.clone());
                 guard.update_params(params.clone());
-            } else {
+            } else if params.get("do_remote_prefill").and_then(Value::as_bool) != Some(false) {
                 kv_guard = Some(KvTransferGuard::new(
                     self.pd_router.client.clone(),
                     decode_worker.clone(),
@@ -2966,12 +2966,15 @@ impl VllmPDRouter {
         {
             Ok(resp) => {
                 // Relinquish responsibility only when Decode successfully accepts the request (2xx).
-                // On HTTP rejection (e.g. 429 Too Many Requests, 503 Service Unavailable), the guard
-                // remains armed so dropping it releases stranded prefill KV blocks.
+                // On HTTP rejection (e.g. 429 Too Many Requests, 503 Service Unavailable), drop the
+                // armed guard immediately once headers confirm rejection so prefill KV is released
+                // without waiting for handle_decode_response() (profiling or error body read).
                 if resp.status().is_success() {
                     if let Some(guard) = kv_guard.as_mut() {
                         guard.disarm();
                     }
+                } else {
+                    drop(kv_guard.take());
                 }
                 resp
             }
