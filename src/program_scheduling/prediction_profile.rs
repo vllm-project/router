@@ -1,5 +1,7 @@
 //! Versioned offline seeds and bounded online overlays for shadow prediction.
 
+use super::retention::evaluate_legacy_ttl;
+use super::ReturnTimeUtilityDiagnostic;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -266,6 +268,7 @@ pub(crate) struct PredictionProfileFile {
 pub(crate) struct ReturnPrediction {
     pub probability: f64,
     pub suggested_ttl_seconds: f64,
+    pub utility: Option<ReturnTimeUtilityDiagnostic>,
     pub support: usize,
     pub online_support: usize,
     pub backoff_level: usize,
@@ -461,7 +464,7 @@ impl PredictionProfileStore {
             } else {
                 0.0
             };
-            let suggested_ttl_seconds = best_ttl(
+            let utility = best_ttl(
                 &counts,
                 no_return,
                 &self.return_time_bounds,
@@ -471,7 +474,8 @@ impl PredictionProfileStore {
             );
             return Some(ReturnPrediction {
                 probability,
-                suggested_ttl_seconds,
+                suggested_ttl_seconds: utility.map_or(0.0, |value| value.ttl_seconds),
+                utility,
                 support,
                 online_support: histogram.online_support(),
                 backoff_level,
@@ -605,45 +609,40 @@ fn best_ttl(
     cache_miss_cost: f64,
     max_ttl: f64,
     max_observed: f64,
-) -> f64 {
-    let total = counts.iter().sum::<f64>() + no_return;
-    if total <= 0.0 || cache_miss_cost <= 0.0 || max_ttl <= 0.0 {
-        return 0.0;
-    }
-    let max_ttl = max_ttl.min(cache_miss_cost);
-    let mut best = (0.0, 0.0);
-    let last_bound = bounds.last().copied().unwrap_or(0.0);
-    let overflow_upper = if max_observed > last_bound {
-        max_observed
-    } else {
-        f64::INFINITY
+) -> Option<ReturnTimeUtilityDiagnostic> {
+    let effective_ttl_cap = max_ttl.min(cache_miss_cost);
+    let evaluate = |ttl| {
+        evaluate_legacy_ttl(
+            counts,
+            no_return,
+            bounds,
+            cache_miss_cost,
+            effective_ttl_cap,
+            ttl,
+            max_observed,
+        )
     };
-    for candidate in std::iter::once(0.0).chain(
-        bounds
-            .iter()
-            .copied()
-            .filter(|bound| *bound <= max_ttl)
-            .chain(std::iter::once(max_ttl)),
-    ) {
-        let mut hit_probability = 0.0;
-        let mut retained_cost = no_return / total * candidate;
-        for (index, count) in counts.iter().enumerate() {
-            let upper = bounds.get(index).copied().unwrap_or(overflow_upper);
-            let probability = count / total;
-            if upper <= candidate {
-                hit_probability += probability;
-            }
-            retained_cost += probability * upper.min(candidate);
-        }
-        let utility = cache_miss_cost * hit_probability - retained_cost;
+    let mut best = evaluate(0.0)?;
+    if effective_ttl_cap == 0.0 {
+        return Some(best);
+    }
+    for candidate in bounds
+        .iter()
+        .copied()
+        .filter(|bound| *bound <= effective_ttl_cap)
+        .chain(std::iter::once(effective_ttl_cap))
+    {
+        let Some(evaluation) = evaluate(candidate) else {
+            continue;
+        };
         // Equal utility does not justify a longer reservation. Keeping the
         // earliest candidate preserves distinct return-time buckets instead of
         // collapsing every fully covered histogram onto the TTL cap.
-        if utility > best.1 {
-            best = (candidate, utility);
+        if evaluation.modeled_utility_seconds > best.modeled_utility_seconds {
+            best = evaluation;
         }
     }
-    best.0
+    Some(best)
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -714,7 +713,8 @@ mod tests {
 
     #[test]
     fn overflow_returns_are_not_hits_at_the_final_ttl_boundary() {
-        assert_eq!(best_ttl(&[0.0, 1.0], 0.0, &[10.0], 100.0, 10.0, 20.0), 0.0);
+        let choice = best_ttl(&[0.0, 1.0], 0.0, &[10.0], 100.0, 10.0, 20.0).unwrap();
+        assert_eq!(choice.ttl_seconds, 0.0);
     }
 
     #[test]
@@ -723,8 +723,8 @@ mod tests {
         let fast = best_ttl(&[20.0, 0.0, 0.0, 0.0, 0.0], 0.0, &bounds, 8.0, 10.0, 1.0);
         let slow = best_ttl(&[0.0, 0.0, 20.0, 0.0, 0.0], 0.0, &bounds, 8.0, 10.0, 5.0);
 
-        assert_eq!(fast, 1.0);
-        assert_eq!(slow, 5.0);
+        assert_eq!(fast.unwrap().ttl_seconds, 1.0);
+        assert_eq!(slow.unwrap().ttl_seconds, 5.0);
     }
 
     #[test]
@@ -733,8 +733,8 @@ mod tests {
         let fast = best_ttl(&[20.0, 0.0, 0.0, 0.0, 0.0], 20.0, &bounds, 8.0, 10.0, 1.0);
         let slow = best_ttl(&[0.0, 0.0, 20.0, 0.0, 0.0], 20.0, &bounds, 8.0, 10.0, 5.0);
 
-        assert_eq!(fast, 1.0);
-        assert_eq!(slow, 0.0);
+        assert_eq!(fast.unwrap().ttl_seconds, 1.0);
+        assert_eq!(slow.unwrap().ttl_seconds, 0.0);
     }
 
     #[test]
@@ -997,8 +997,166 @@ mod tests {
     fn best_ttl_alone_enforces_both_configured_and_recompute_cost_caps() {
         let counts = [20.0, 0.0, 0.0];
         let bounds = [0.5, 1.0, 2.0];
-        assert_eq!(best_ttl(&counts, 0.0, &bounds, 0.4, 10.0, 0.5), 0.0);
-        assert_eq!(best_ttl(&counts, 0.0, &bounds, 0.8, 10.0, 0.5), 0.5);
-        assert_eq!(best_ttl(&counts, 0.0, &bounds, 8.0, 0.25, 0.5), 0.0);
+        for (cost, max_ttl, expected_cap, expected_ttl) in [
+            (0.4, 10.0, 0.4, 0.0),
+            (0.8, 10.0, 0.8, 0.5),
+            (8.0, 0.25, 0.25, 0.0),
+        ] {
+            let choice = best_ttl(&counts, 0.0, &bounds, cost, max_ttl, 0.5).unwrap();
+            assert_eq!(choice.effective_ttl_cap_seconds, expected_cap);
+            assert_eq!(choice.ttl_seconds, expected_ttl);
+        }
+    }
+
+    fn return_key() -> ReturnTimeKey {
+        ReturnTimeKey {
+            workflow_profile_id: None,
+            profile_version: None,
+            model_pool: None,
+            agent_role: None,
+            spawn_reason: None,
+            blocks_parent: None,
+            expected_resume: None,
+            step_bucket: None,
+        }
+    }
+
+    #[test]
+    fn zero_ttl_prediction_reports_whether_a_positive_candidate_was_allowed() {
+        let mut store = PredictionProfileStore::empty(vec![1.0, 2.0, 5.0, 10.0], vec![64], 16, 20);
+        let key = return_key();
+        let keys = std::slice::from_ref(&key);
+        for _ in 0..20 {
+            store.observe_return(keys, 1.0);
+        }
+
+        let miss_cost = 0.3657;
+        for (max_ttl, expected_cap) in [(0.0, 0.0), (10.0, miss_cost)] {
+            let prediction = store
+                .predict_return(keys, 0.0, 1.0, 20, 1.0, miss_cost, max_ttl)
+                .unwrap();
+            assert_eq!(prediction.suggested_ttl_seconds, 0.0);
+            let utility = prediction.utility.unwrap();
+            assert_eq!(utility.ttl_seconds, 0.0);
+            assert_eq!(utility.modeled_utility_seconds, 0.0);
+            assert_eq!(utility.effective_ttl_cap_seconds, expected_cap);
+        }
+    }
+
+    #[test]
+    fn blended_overflow_uses_observed_maximum_only_for_ttl_utility() {
+        let key = return_key();
+        let seed = serde_json::from_value(serde_json::json!({
+            "schema_version": PROFILE_SCHEMA_VERSION,
+            "return_time_bucket_bounds_seconds": [1.0],
+            "output_length_bucket_bounds_tokens": [64],
+            "return_time_profiles": [{"key": &key, "bucket_counts": [0, 99]}]
+        }))
+        .unwrap();
+        let mut store = PredictionProfileStore::empty(vec![1.0], vec![64], 16, 20);
+        store.load_profile(seed).unwrap();
+        let keys = std::slice::from_ref(&key);
+        store.observe_return(keys, 2.0);
+
+        let prediction = store
+            .predict_return(keys, 0.0, 2.0, 1, 1.0, 4.0, 2.0)
+            .unwrap();
+        assert_eq!(prediction.source, PredictionSource::Blended);
+        assert_eq!(prediction.support, 100);
+        assert_eq!(prediction.probability, 0.0);
+        assert_eq!(prediction.suggested_ttl_seconds, 2.0);
+        assert_eq!(
+            prediction.utility.unwrap().return_probability_within_ttl,
+            1.0
+        );
+    }
+
+    #[test]
+    fn utility_uses_ttl_probability_not_the_diagnostic_horizon() {
+        let mut store = PredictionProfileStore::empty(vec![0.1, 0.5], vec![64], 16, 20);
+        let key = return_key();
+        for seconds in [0.1, 0.1, 0.1, 0.5] {
+            store.observe_return(std::slice::from_ref(&key), seconds);
+        }
+        store.observe_no_return(std::slice::from_ref(&key));
+        let prediction = store
+            .predict_return(&[key], 0.0, 3600.0, 1, 1.0, 0.6, 10.0)
+            .unwrap();
+        assert!((prediction.probability - 0.8).abs() < 1e-12);
+        let utility = prediction.utility.unwrap();
+        assert_eq!(prediction.suggested_ttl_seconds, 0.1);
+        assert_eq!(utility.ttl_seconds, prediction.suggested_ttl_seconds);
+        assert!((utility.return_probability_within_ttl - 0.6).abs() < 1e-12);
+        assert!((utility.modeled_utility_seconds - 0.26).abs() < 1e-12);
+    }
+
+    #[test]
+    fn decomposed_selector_preserves_legacy_choices() {
+        // Frozen pre-refactor selector: observations must not alter scheduling.
+        fn reference(
+            counts: &[f64],
+            no_return: f64,
+            bounds: &[f64],
+            cost: f64,
+            cap: f64,
+            observed: f64,
+        ) -> f64 {
+            let total = counts.iter().sum::<f64>() + no_return;
+            if total <= 0.0 || cost <= 0.0 || cap <= 0.0 {
+                return 0.0;
+            }
+            let cap = cap.min(cost);
+            let last = bounds.last().copied().unwrap_or(0.0);
+            let overflow = if observed > last {
+                observed
+            } else {
+                f64::INFINITY
+            };
+            let mut best = (0.0, 0.0);
+            for ttl in std::iter::once(0.0).chain(
+                bounds
+                    .iter()
+                    .copied()
+                    .filter(|b| *b <= cap)
+                    .chain(std::iter::once(cap)),
+            ) {
+                let mut probability = 0.0;
+                let mut retained = no_return / total * ttl;
+                for (index, count) in counts.iter().enumerate() {
+                    let upper = bounds.get(index).copied().unwrap_or(overflow);
+                    let p = count / total;
+                    if upper <= ttl {
+                        probability += p;
+                    }
+                    retained += p * upper.min(ttl);
+                }
+                let utility = cost * probability - retained;
+                if utility > best.1 {
+                    best = (ttl, utility);
+                }
+            }
+            best.0
+        }
+        let bounds = [0.1, 0.5, 1.0];
+        for counts in [
+            [3.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 5.0],
+            [1.5, 0.5, 2.0, 1.0],
+            [0.0; 4],
+        ] {
+            for no_return in [0.0, 1.0, 10.0] {
+                for cost in [0.0, 0.05, 0.1, 0.6, 2.0, 10.0] {
+                    for cap in [0.0, 0.05, 0.1, 0.5, 1.0, 3.0] {
+                        for observed in [0.0, 1.0, 2.0] {
+                            assert_eq!(
+                                best_ttl(&counts, no_return, &bounds, cost, cap, observed)
+                                    .map_or(0.0, |value| value.ttl_seconds),
+                                reference(&counts, no_return, &bounds, cost, cap, observed)
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
