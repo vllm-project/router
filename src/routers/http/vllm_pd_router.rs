@@ -3090,11 +3090,12 @@ impl VllmPDRouter {
             .unzip();
         let prefill_result = self
             .grpc_frontend
-            .prefill(
+            .prefill_streaming(
                 prefill_worker.url(),
                 &prepared,
                 request_id.clone(),
                 &prefill_params,
+                |remaining| attempt.reprice_prefill(Some(remaining)),
             )
             .await;
         drop(permit);
@@ -3225,7 +3226,13 @@ impl VllmPDRouter {
         let prefill = async {
             let _permit = permit;
             self.grpc_frontend
-                .prefill(prefill_worker.url(), &prepared, prefill_id, &prefill_params)
+                .prefill_streaming(
+                    prefill_worker.url(),
+                    &prepared,
+                    prefill_id,
+                    &prefill_params,
+                    |remaining| attempt.reprice_prefill(Some(remaining)),
+                )
                 .await
         };
         // Dropping a held response, e.g. when P fails after D's stream opened,

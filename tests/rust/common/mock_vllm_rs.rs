@@ -25,7 +25,8 @@ use vllm_router_rs::backend::pb::{
     control_server::{Control, ControlServer},
     finish_info, generate_request,
     inference_server::{Inference, InferenceServer},
-    FinishInfo, GenerateRequest, GenerateResponse, PromptInfo, SequenceOutput, TokenIds,
+    FinishInfo, GenerateRequest, GenerateResponse, PrefillProgress, PromptInfo, SequenceOutput,
+    TokenIds,
 };
 
 #[derive(Clone, Default)]
@@ -72,6 +73,15 @@ pub struct MockVllmRs {
     pub hold: Option<HoldGate>,
     pub kv_block_size: u32,
     pub local_prefill_rejection: Arc<Mutex<Option<Status>>>,
+    /// Prefill progress values to stream before the output frames, as the
+    /// engine does while a prefill runs. Empty sends none.
+    pub progress: Vec<u32>,
+    /// Wait between the progress frames and the first output, so a test can
+    /// observe the worker while its prefill is still running.
+    pub progress_hold: Option<HoldGate>,
+    /// Close the stream without a `FinishInfo` frame, as a prefill that only
+    /// reports progress does.
+    pub omit_finish: bool,
 }
 
 /// Blocks requests after the first `hold_after` ones until [`HoldGate::release`].
@@ -102,7 +112,7 @@ impl HoldGate {
     }
 
     pub fn release(&self) {
-        let _ = self.released.send(true);
+        self.released.send_replace(true);
     }
 
     pub async fn wait(&self) {
@@ -133,6 +143,9 @@ impl Default for MockVllmRs {
             stream_failures_remaining: Arc::new(AtomicUsize::new(0)),
             aborted_finishes_remaining: Arc::new(AtomicUsize::new(0)),
             aborts: Arc::new(Mutex::new(Vec::new())),
+            progress: Vec::new(),
+            progress_hold: None,
+            omit_finish: false,
             hold: None,
             kv_block_size: 0,
             local_prefill_rejection: Default::default(),
@@ -270,6 +283,7 @@ impl Inference for MockVllmRs {
             }
         }
         Ok(Response::new(GenerateResponse {
+            prefill_progress: None,
             prompt_info,
             outputs: Some(SequenceOutput {
                 index: 0,
@@ -355,6 +369,9 @@ impl Inference for MockVllmRs {
             .as_ref()
             .map(|params| json_to_proto_struct(params).expect("JSON object"));
         let reply_delay = self.reply_delay;
+        let progress = self.progress.clone();
+        let progress_hold = self.progress_hold.clone();
+        let omit_finish = self.omit_finish;
         let cancelled = self.cancelled.clone();
         let fail_stream = self
             .stream_failures_remaining
@@ -379,6 +396,7 @@ impl Inference for MockVllmRs {
             }
             let _ = tx
                 .send(Ok(GenerateResponse {
+                    prefill_progress: None,
                     prompt_info: Some(PromptInfo {
                         num_prompt_tokens: n_prompt,
                         ..Default::default()
@@ -386,6 +404,23 @@ impl Inference for MockVllmRs {
                     outputs: None,
                 }))
                 .await;
+            for remaining in progress {
+                let _ = tx
+                    .send(Ok(GenerateResponse {
+                        prefill_progress: Some(PrefillProgress {
+                            remaining_prefill_tokens: remaining,
+                        }),
+                        prompt_info: None,
+                        outputs: None,
+                    }))
+                    .await;
+            }
+            if let Some(gate) = progress_hold {
+                tokio::select! {
+                    () = gate.wait() => {}
+                    () = tx.closed() => return,
+                }
+            }
             if fail_stream {
                 let _ = tx.send(Err(Status::internal("decode failed"))).await;
                 return;
@@ -394,7 +429,7 @@ impl Inference for MockVllmRs {
             let total: u32 = frames.iter().map(|(_, ids)| ids.len() as u32).sum();
             let mut finish_kv = finish_kv;
             for (index, (text, token_ids)) in frames.into_iter().enumerate() {
-                let finish_info = (index == last).then(|| FinishInfo {
+                let finish_info = (!omit_finish && index == last).then(|| FinishInfo {
                     num_output_tokens: total,
                     finish_reason: finish_reason as i32,
                     kv_transfer_params: finish_kv.take(),
@@ -402,6 +437,7 @@ impl Inference for MockVllmRs {
                 });
                 let sent = tx
                     .send(Ok(GenerateResponse {
+                        prefill_progress: None,
                         prompt_info: None,
                         outputs: Some(SequenceOutput {
                             index: 0,

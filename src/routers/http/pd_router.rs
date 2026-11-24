@@ -2575,6 +2575,35 @@ mod admission_tests {
         assert!(manager.snapshot().is_empty());
     }
 
+    #[test]
+    fn progress_reprices_only_the_active_attempt_on_a_shared_prefill_worker() {
+        let manager = PdLoadManager::default();
+        let p = pool("p", 1);
+        let d = pool("d", 1);
+        let key = (Stage::Prefill, PdEndpoint::for_worker(p[0].as_ref()));
+        let admit = |estimate| manager.admit_bound(p[0].clone(), d[0].clone(), estimate);
+        let first = admit(Some(60));
+        let second = admit(None);
+        let check = |tokens, unknown| {
+            let load = manager.snapshot()[&key];
+            assert_eq!(
+                (load.active_prefill_tokens, load.unknown_prefill_requests),
+                (tokens, unknown)
+            );
+        };
+        check(60, 1);
+        second.reprice_prefill(Some(0));
+        check(60, 0);
+        second.reprice_prefill(Some(40));
+        first.reprice_prefill(Some(10));
+        check(50, 0);
+        second.finish_prefill();
+        second.reprice_prefill(Some(200));
+        check(10, 0);
+        drop((first, second));
+        assert!(manager.snapshot().is_empty());
+    }
+
     #[cfg(all(feature = "cpu", feature = "ready"))]
     #[test]
     fn prefill_backlog_shifts_to_idle_worker() {
@@ -2604,7 +2633,14 @@ mod admission_tests {
             second.prefill.worker_index, 0,
             "the idle worker's backlog advantage beats the recompute gap"
         );
-        drop((a, b));
+        drop(b);
+        // P1 still has the first request, but its reported remaining work now
+        // fits within the cost of recomputing the prefix on idle P0.
+        a.reprice_prefill(Some(100));
+        let (third, _c) = manager
+            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context, true))
+            .unwrap();
+        assert_eq!(third.prefill.worker_index, 1);
     }
 
     #[cfg(all(feature = "cpu", feature = "ready"))]

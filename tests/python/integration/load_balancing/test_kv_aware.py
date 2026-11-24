@@ -500,7 +500,7 @@ def test_kv_aware_positive_temperature_samples_equal_cost_workers(kv_scenario):
 #
 # The prefix-credit rule must pick the prefill worker on both transports the
 # router supports: HTTP pools (`/tokenize` + `/kv_event_sources` probed over
-# HTTP) and gRPC pools (control RPCs plus the unary `Generate` prefill leg).
+# HTTP) and gRPC pools (control RPCs plus the `GenerateStream` prefill leg).
 #
 # Synchronization and assertion are deliberately separate. Publishing is
 # acknowledged through the router's own telemetry: it exports

@@ -575,7 +575,7 @@ impl PdAttempt {
         state.prefill_tokens = tokens;
     }
 
-    /// Adjust an in-flight P leg on a warm-to-cold retry.
+    /// Replace an in-flight P charge with a retry estimate or worker-reported remaining tokens.
     pub(super) fn reprice_prefill(&self, tokens: Option<u64>) {
         let mut state = self.0.state.lock();
         if !state.prefill || state.prefill_tokens == tokens {

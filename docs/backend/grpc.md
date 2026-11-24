@@ -257,10 +257,14 @@ proto media fields and adding parity tests against vLLM HTTP behavior.
 ## P/D Disaggregation
 
 `--vllm-pd-disaggregation` accepts all-`grpc://` prefill and decode pools.
-The router sends P a unary one-token `Generate` and D a `GenerateStream`, both
+The router calls `GenerateStream` on both workers, limiting P to one output token and
 carrying the connector's JSON in `GenerateRequest.kv.kv_transfer_params`.
 P's `FinishInfo.kv_transfer_params` is handed to D. NIXL push mode runs both
 legs concurrently once P's push identity is cached.
+
+When the worker supports `--enable-prefill-progress` and runs with that flag,
+each P progress frame replaces the remaining-token estimate for that request.
+Without progress frames, the admission estimate stays in effect until P finishes.
 
 **P/D workers must run vLLM ≥ 0.30.0.** v0.29.x passes integer connector
 fields such as ports to the engine as floats, so every decode finishes
@@ -273,7 +277,7 @@ fails after its stream opened still counts as a decode error. When a leg is
 dropped before it finishes, for example on client disconnect or a failed
 sibling leg, the router sends that worker `Control.Abort` for the engine
 request id, and repeats it once shortly after if the worker had not yet
-answered the RPC.
+answered the RPC. On the P stream, the first response frame confirms this.
 
 The info endpoints behave as in colocated gRPC mode: `/v1/models`,
 `/get_model_info`, and `/get_server_info` are answered from the first prefill
