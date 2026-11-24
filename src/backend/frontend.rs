@@ -355,6 +355,26 @@ impl EngineFrontend {
             .await
     }
 
+    /// P/D prefill leg as a stream, reporting each prefill progress update.
+    pub async fn prefill_streaming(
+        &self,
+        worker_url: &str,
+        prepared: &PreparedRequest,
+        engine_request_id: String,
+        kv_transfer_params: &serde_json::Value,
+        on_progress: impl FnMut(u64),
+    ) -> Result<Option<serde_json::Value>, Response> {
+        self.grpc
+            .prefill_prepared_streaming(
+                worker_url,
+                prepared,
+                engine_request_id,
+                kv_transfer_params,
+                on_progress,
+            )
+            .await
+    }
+
     /// P/D decode leg: the client's chat on `worker_url`, reading prompt KV
     /// through `kv_transfer_params`.
     pub async fn dispatch_decode(

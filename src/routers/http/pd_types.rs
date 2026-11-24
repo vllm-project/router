@@ -398,12 +398,12 @@ impl PdLoadManager {
             prefill_worker: Mutex::new(None),
             decode_worker: Mutex::new(None),
             observation: KvRouteAttempt::for_http(prediction, &prefill.endpoint.http_url),
-            prefill_tokens: selection.prefill.new_prefill_tokens,
             decode_prompt_tokens: prompt,
             state: Mutex::new(AttemptState {
                 draining_prefill: false,
                 draining_decode: false,
                 prefill: true,
+                prefill_tokens: prefill.new_prefill_tokens,
                 decode: decode_state,
                 decode_endpoint,
                 affinity,
@@ -510,7 +510,6 @@ impl PdLoadManager {
             prefill_trace,
             prefill_worker: Mutex::new(None),
             decode_worker: Mutex::new(None),
-            prefill_tokens: None,
             observation: None,
             // The prompt length is unknown here, so the Decode charge is
             // unknown too and the pool stays on request counts for this
@@ -520,6 +519,7 @@ impl PdLoadManager {
                 draining_prefill: false,
                 draining_decode: false,
                 prefill: true,
+                prefill_tokens: None,
                 decode: DecodeState::Pending,
                 decode_endpoint: Some(decode),
                 affinity: None,
@@ -547,6 +547,8 @@ struct AttemptState {
     draining_prefill: bool,
     draining_decode: bool,
     prefill: bool,
+    /// Current charge, initially the admission estimate and then the latest report.
+    prefill_tokens: Option<u64>,
     decode: DecodeState,
     /// Committed decode endpoint; `None` while the commitment is deferred.
     decode_endpoint: Option<PdEndpoint>,
@@ -564,7 +566,6 @@ struct AttemptInner {
     prefill_trace: Option<KvDecisionTrace>,
     prefill_worker: Mutex<Option<Arc<dyn Worker>>>,
     decode_worker: Mutex<Option<Arc<dyn Worker>>>,
-    prefill_tokens: Option<u64>,
     /// Prompt length this attempt will hold on a Decode engine, counted once per request:
     /// the request's sequences share one copy of those blocks. `None` when the prompt was
     /// never measured.
@@ -602,7 +603,7 @@ impl AttemptInner {
         let key = (Stage::Prefill, self.prefill.clone());
         if let Some(load) = loads.get_mut(&key) {
             load.prefill_requests -= 1;
-            if let Some(tokens) = self.prefill_tokens {
+            if let Some(tokens) = state.prefill_tokens {
                 load.active_prefill_tokens -= tokens;
             } else {
                 load.unknown_prefill_requests -= 1;
@@ -749,7 +750,25 @@ impl PdAttempt {
     }
 
     pub(super) fn prefill_token_charge(&self) -> Option<u64> {
-        self.0.prefill_tokens
+        self.0.state.lock().prefill_tokens
+    }
+
+    pub(super) fn apply_prefill_progress(&self, remaining: u64) {
+        let mut state = self.0.state.lock();
+        if !state.prefill || state.prefill_tokens == Some(remaining) {
+            return;
+        }
+        let mut loads = self.0.loads.lock();
+        let load = loads
+            .get_mut(&(Stage::Prefill, self.0.prefill.clone()))
+            .expect("admitted prefill");
+        if let Some(previous) = state.prefill_tokens.replace(remaining) {
+            load.active_prefill_tokens -= previous;
+        } else {
+            load.unknown_prefill_requests -= 1;
+        }
+        load.active_prefill_tokens += remaining;
+        load.publish(Stage::Prefill, &self.0.prefill);
     }
 
     pub(super) fn kv_observation(&self) -> Option<&Arc<KvRouteAttempt>> {

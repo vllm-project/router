@@ -3,7 +3,7 @@
 //! P/D disaggregation over `grpc://` prefill and decode pools.
 //!
 //! Two in-process `Inference` mocks stand in for vLLM Rust workers. The
-//! router must send P a unary one-token `Generate` with the connector's
+//! router must send P a one-token `GenerateStream` with the connector's
 //! `kv_transfer_params`, then send D a `GenerateStream` that carries P's
 //! `FinishInfo.kv_transfer_params`. No GPU or KV connector is involved.
 //!
@@ -20,7 +20,7 @@ use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 
 use common::create_test_context;
-use common::mock_vllm_rs::{AuthorizationCheck, MockVllmRs, MockVllmRsServer};
+use common::mock_vllm_rs::{AuthorizationCheck, HoldGate, MockVllmRs, MockVllmRsServer};
 use kv_fixture::KvPublisher;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use serde_json::{json, Value};
@@ -611,7 +611,7 @@ async fn grpc_pd_hands_prefill_kv_params_to_decode() {
     let d = decode.captured();
     assert_eq!((p.len(), d.len()), (2, 2));
     for (p, d) in p.iter().zip(&d) {
-        assert!(p.unary, "prefill must be unary Generate");
+        assert!(!p.unary, "prefill streams so it can report progress");
         assert_eq!((p.max_new_tokens, p.min_new_tokens), (1, 1));
         let sent = p.kv_transfer_params.as_ref().expect("prefill kv params");
         assert_eq!(sent["do_remote_decode"], true);
@@ -643,7 +643,6 @@ async fn grpc_pd_cache_selection_includes_new_decode_worker() {
 }
 
 async fn check_grpc_deferred_decode(cache_aware: bool, new_worker: bool) {
-    use common::mock_vllm_rs::HoldGate;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -823,6 +822,77 @@ async fn grpc_pd_aborted_prefill_skips_decode() {
         worker_counter("vllm_router_pd_prefill_errors_total", &prefill.grpc_url),
         1.0
     );
+}
+
+#[tokio::test]
+async fn grpc_pd_prefill_that_only_reports_progress_fails_the_request() {
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        progress: vec![64, 32],
+        frames: Some(vec![]),
+        ..Default::default()
+    })
+    .await;
+    let decode = MockVllmRsServer::spawn().await;
+    let router = pd_router(&prefill, &decode).await;
+
+    let response = router.route_chat(None, &chat(false), None).await;
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_GATEWAY);
+    assert!(decode.captured().is_empty());
+    wait_for_abort(&prefill, &prefill.captured()[0].request_id).await;
+    assert_eq!(
+        worker_counter("vllm_router_pd_prefill_errors_total", &prefill.grpc_url),
+        1.0
+    );
+}
+
+#[tokio::test]
+async fn grpc_pd_progress_does_not_restart_the_prefill_timeout() {
+    use std::time::Duration;
+
+    let open = HoldGate::hold_all();
+    let finish = HoldGate::hold_all();
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        hold: Some(open.clone()),
+        progress: vec![1],
+        progress_gate: Some(finish.clone()),
+        ..Default::default()
+    })
+    .await;
+    let frontend = EngineFrontend::with_request_timeout(Duration::from_secs(10));
+    frontend.pin_test_token_ids(vec![1, 2, 3]);
+    let prepared = frontend.prepare(chat(false)).await.unwrap();
+    let params = prefill_kv();
+    let reported = tokio::sync::Notify::new();
+    let request = frontend.prefill_streaming(
+        &prefill.grpc_url,
+        &prepared,
+        "deadline".into(),
+        &params,
+        |_| reported.notify_one(),
+    );
+    let worker = async {
+        while prefill.captured().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        // Each wait fits the 10 s budget, but together they exceed it.
+        // Resume time for network I/O to prevent Tokio from auto-advancing.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::time::resume();
+        open.release();
+        reported.notified().await;
+    };
+    tokio::pin!(request);
+    tokio::select! {
+        _ = &mut request => panic!("prefill ended before progress"),
+        _ = worker => {}
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+    finish.release();
+    let response = request.await.unwrap_err();
+    assert_eq!(response.status(), axum::http::StatusCode::GATEWAY_TIMEOUT);
 }
 
 #[tokio::test]
@@ -1326,7 +1396,7 @@ async fn grpc_pd_nixl_push_dispatches_both_legs_once_identity_is_cached() {
     let (p, d) = (prefill.captured(), decode.captured());
     assert_eq!((p.len(), d.len()), (3, 3));
     for (i, (p, d)) in p.iter().zip(&d).enumerate() {
-        assert!(p.unary);
+        assert!(!p.unary);
         assert_eq!(p.request_id, d.request_id);
         let transfer_id = p.kv_transfer_params.as_ref().expect("prefill kv params")["transfer_id"]
             .as_str()
@@ -1576,7 +1646,7 @@ async fn disconnect_with_both_legs_active(
         result = tokio::time::timeout(PREFILL_DELAY, both_started) => result.unwrap(),
     }
     drop(pending);
-    // P is unary. D has already returned its stream, but no output yet.
+    // Both RPCs reached the workers. Either set of headers may still be in flight.
     let load = |server: &MockVllmRsServer| {
         router
             .worker_registry()
@@ -1589,10 +1659,9 @@ async fn disconnect_with_both_legs_active(
         wait_for_abort(server, &server.captured()[0].request_id).await;
         assert_eq!(load(server), 1);
     }
-    for (server, aborts) in [(decode, 1), (prefill, 2)] {
+    for server in [decode, prefill] {
         assert_eq!(load(server), 1);
         server.state.abort_gate.as_ref().unwrap().add_permits(2);
-        wait_for_aborts(server, &server.captured()[0].request_id, aborts).await;
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while load(server) != 0 {
                 tokio::task::yield_now().await;
@@ -1623,7 +1692,7 @@ async fn disconnect_during_prefill(router: &VllmPDRouter, prefill: &MockVllmRsSe
     wait_for_cancel(prefill, cancelled_before).await;
     assert_eq!(p.load(), 0);
     let request_id = prefill.captured().last().unwrap().request_id.clone();
-    wait_for_aborts(prefill, &request_id, 2).await;
+    wait_for_abort(prefill, &request_id).await;
 }
 
 fn slow_decode() -> MockVllmRs {
@@ -1978,7 +2047,7 @@ async fn grpc_pd_encoding_caches_keep_token_ids_on_both_legs() {
     let d = decode.captured();
     assert_eq!((p.len(), d.len()), (3, 3));
     for (p, d) in p.iter().zip(&d) {
-        assert!(p.unary);
+        assert!(!p.unary);
         assert_eq!((p.max_new_tokens, p.min_new_tokens), (1, 1));
         assert_eq!(
             p.kv_transfer_params.as_ref().unwrap()["do_remote_decode"],
@@ -2106,4 +2175,83 @@ async fn grpc_pd_sends_the_api_key_on_both_legs() {
     let captured = discovered.captured();
     assert_eq!(captured.len(), 1);
     assert!(captured[0].authorization.is_none());
+}
+
+fn long_completion(stream: bool) -> CompletionRequest {
+    let ids: Vec<u32> = (0..4096).collect();
+    completion(json!(ids), stream)
+}
+
+async fn wait_gauge(prefill: &MockVllmRsServer, want: f64) {
+    for _ in 0..300 {
+        if gauge(prefill) == want {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the ledger never reached {want}, last {}", gauge(prefill));
+}
+
+fn gauge(prefill: &MockVllmRsServer) -> f64 {
+    // The series carries `worker` and `rank`, and the worker's HTTP base may
+    // differ from its gRPC URL, so match on the port.
+    let port = prefill.grpc_url.rsplit(':').next().unwrap();
+    metrics()
+        .render()
+        .lines()
+        .filter(|line| line.starts_with("vllm_router_pd_active_prefill_tokens{"))
+        .find(|line| line.contains(&format!(":{port}\"")))
+        .and_then(|line| line.rsplit(' ').next()?.parse().ok())
+        .unwrap_or(0.0)
+}
+
+#[tokio::test]
+async fn grpc_pd_reports_the_ledger_while_progress_grows() {
+    let gate = HoldGate::hold_all();
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        progress: vec![1000, 2500],
+        progress_gate: Some(gate.clone()),
+        ..Default::default()
+    })
+    .await;
+    let decode = MockVllmRsServer::spawn().await;
+    let router = pd_router(&prefill, &decode).await;
+
+    let body = long_completion(false);
+    let request = router.route_completion(None, &body, None);
+    let probe = async {
+        wait_gauge(&prefill, 2500.0).await;
+        gate.release();
+    };
+    let (response, ()) = tokio::join!(request, probe);
+    assert!(response.status().is_success());
+    let _ = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(gauge(&prefill), 0.0, "nothing stays charged");
+}
+
+#[tokio::test]
+async fn grpc_pd_releases_prefill_charge_when_the_stream_is_cancelled() {
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        progress: vec![2000],
+        progress_gate: Some(HoldGate::hold_all()),
+        ..Default::default()
+    })
+    .await;
+    let decode = MockVllmRsServer::spawn().await;
+    let (router, _) = mooncake_router(&prefill, &decode).await;
+
+    let body = long_completion(false);
+    let mut request = Box::pin(router.route_completion(None, &body, None));
+    tokio::select! {
+        _ = &mut request => panic!("the request should still be in flight"),
+        _ = wait_gauge(&prefill, 2000.0) => {}
+    }
+
+    drop(request);
+    // Mooncake keeps the charge until all aborts complete. Progress proves
+    // the worker answered, so there must be no registration-race retry.
+    wait_gauge(&prefill, 0.0).await;
+    assert_eq!(prefill.aborts(), [prefill.captured()[0].request_id.clone()]);
 }

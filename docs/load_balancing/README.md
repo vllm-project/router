@@ -326,3 +326,10 @@ This allows optimizing each stage independently:
 warns at startup when a worker reports an older `engine_version`, and
 `power_of_two` uses the router's local load counts for them. See
 [gRPC P/D disaggregation](../backend/grpc.md#pd-disaggregation).
+
+### Prefill progress
+
+gRPC P/D always uses `GenerateStream` for prefill. Set `--enable-prefill-progress`
+on all supported vLLM Rust prefill workers to report remaining tokens.
+In a mixed pool, the router uses reported counts for workers that send updates
+and admission estimates for the others. HTTP workers do not report progress.
