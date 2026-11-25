@@ -2,8 +2,8 @@
 // Extends PdRouterBase to handle lmdeploy-specific two-stage processing.
 //
 // lmdeploy PD protocol differs from vLLM PD:
-// - Prefill request sets pd_prefill=true, preserve_cache=true, max_tokens=1
-// - Prefill response carries an opaque version 2 handoff, without a sampled token
+// - Prefill request sets pd_prefill=true, preserve_cache=true and preserves all sampling parameters
+// - Prefill response carries an opaque version 3 handoff containing the first token and MTP drafts
 // - P2P RDMA connection established via /distserve/p2p_initialize + /distserve/p2p_connect
 // - Decode request carries migration_request field (not kv_transfer_params)
 use super::dp_utils;
@@ -219,21 +219,11 @@ impl LMDeployPDRouter {
         }
     }
 
-    /// Prepare prefill request: force max_tokens=1, stream=false,
+    /// Prepare prefill request: preserve sampling semantics, force stream=false,
     /// with_cache=true, preserve_cache=true (lmdeploy PD-specific fields).
     fn prepare_prefill_request(mut request: Value, path: &str) -> Value {
         if Self::can_reuse_prompt_tokens(&request, path) {
             request["return_token_ids"] = json!(true);
-        }
-        request["max_tokens"] = json!(1);
-        if request.get("max_completion_tokens").is_some() {
-            request["max_completion_tokens"] = json!(1);
-        }
-        // lmdeploy uses min_new_tokens (not min_tokens)
-        if let Some(min_new_tokens) = request.get("min_new_tokens").and_then(|v| v.as_u64()) {
-            if min_new_tokens > 1 {
-                request["min_new_tokens"] = json!(1);
-            }
         }
         // Force non-streaming for prefill to get JSON response with cache metadata
         request["stream"] = json!(false);
@@ -301,7 +291,7 @@ impl LMDeployPDRouter {
             .get("pd_handoff")
             .filter(|value| !value.is_null())
         {
-            if handoff.get("version").and_then(Value::as_u64) != Some(2)
+            if handoff.get("version").and_then(Value::as_u64) != Some(3)
                 || handoff.get("transfer_id").and_then(Value::as_str).is_none()
                 || handoff
                     .get("engine_epoch")
@@ -318,7 +308,7 @@ impl LMDeployPDRouter {
             }));
         }
 
-        Err("Prefill response is missing its version 2 PD handoff".to_string())
+        Err("Prefill response is missing its version 3 PD handoff".to_string())
     }
 
     fn extract_session_id(prefill_response: &Value) -> Option<i64> {
@@ -1360,7 +1350,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_prepare_prefill_request_sets_max_tokens_1() {
+    fn test_prepare_prefill_request_preserves_max_tokens() {
         let request = json!({
             "model": "test",
             "messages": [{"role": "user", "content": "hi"}],
@@ -1368,7 +1358,7 @@ mod tests {
             "stream": true
         });
         let result = LMDeployPDRouter::prepare_prefill_request(request, "/v1/chat/completions");
-        assert_eq!(result["max_tokens"], 1);
+        assert_eq!(result["max_tokens"], 512);
         assert_eq!(result["stream"], false);
         assert_eq!(result["with_cache"], true);
         assert_eq!(result["preserve_cache"], true);
@@ -1401,26 +1391,26 @@ mod tests {
     }
 
     #[test]
-    fn test_prepare_prefill_request_sets_max_completion_tokens_1() {
+    fn test_prepare_prefill_request_preserves_max_completion_tokens() {
         let request = json!({
             "model": "test",
             "max_tokens": 512,
             "max_completion_tokens": 256
         });
         let result = LMDeployPDRouter::prepare_prefill_request(request, "/v1/chat/completions");
-        assert_eq!(result["max_tokens"], 1);
-        assert_eq!(result["max_completion_tokens"], 1);
+        assert_eq!(result["max_tokens"], 512);
+        assert_eq!(result["max_completion_tokens"], 256);
     }
 
     #[test]
-    fn test_prepare_prefill_request_clamps_min_new_tokens() {
+    fn test_prepare_prefill_request_preserves_min_new_tokens() {
         let request = json!({
             "model": "test",
             "max_tokens": 512,
             "min_new_tokens": 100
         });
         let result = LMDeployPDRouter::prepare_prefill_request(request, "/v1/chat/completions");
-        assert_eq!(result["min_new_tokens"], 1);
+        assert_eq!(result["min_new_tokens"], 100);
     }
 
     #[test]
@@ -1457,11 +1447,13 @@ mod tests {
     }
 
     #[test]
-    fn test_handoff_is_opaque_and_does_not_require_sampled_tokens_or_kv() {
+    fn test_full_prefill_handoff_is_forwarded_unchanged() {
         let handoff = json!({
-            "version": 2, "engine_epoch": "p-incarnation", "transfer_id": "export",
+            "version": 3, "engine_epoch": "p-incarnation", "transfer_id": "export",
             "session_id": 42, "block_ids": [], "state_ids": [7, 8],
-            "valid_token_count": 0, "auxiliary_id": 9
+            "valid_token_count": 64, "auxiliary_id": 9,
+            "first_token_id": 123, "draft_token_ids": [456, 789],
+            "random_seed": 42, "random_offset": 65
         });
         let response = json!({"id": "chatcmpl-request", "pd_handoff": handoff});
         let request =
@@ -1543,7 +1535,7 @@ mod tests {
         assert_eq!(result["with_cache"], true);
         assert_eq!(result["preserve_cache"], true);
         assert_eq!(result["pd_prefill"], true);
-        assert_eq!(result["max_tokens"], 1);
+        assert_eq!(result["max_tokens"], 512);
         assert_eq!(result["stream"], false);
     }
 
@@ -1561,7 +1553,7 @@ mod tests {
         assert_eq!(result["input_ids"], json!([151644, 8948, 198]));
         assert_eq!(result["return_token_ids"], true);
         assert_eq!(result["do_preprocess"], false);
-        assert_eq!(result["max_tokens"], 1);
+        assert_eq!(result["max_tokens"], 32);
     }
 
     #[test]
@@ -1573,7 +1565,7 @@ mod tests {
             "stream": true,
         });
         let result = LMDeployPDRouter::prepare_prefill_request(request, "/generate");
-        assert_eq!(result["max_tokens"], 1);
+        assert_eq!(result["max_tokens"], 256);
         assert_eq!(result["stream"], false);
         assert_eq!(result["with_cache"], true);
         assert_eq!(result["preserve_cache"], true);
