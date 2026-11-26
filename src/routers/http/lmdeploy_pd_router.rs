@@ -240,18 +240,42 @@ impl LMDeployPDRouter {
     }
 
     fn can_reuse_prompt_tokens(request: &Value, path: &str) -> bool {
-        path == "/v1/chat/completions"
-            && request["return_prompt_text"] != true
-            && request["extra_body"]["return_prompt_text"] != true
-            && request["image_data"].is_null()
-            && request["messages"].as_array().is_some_and(|messages| {
-                !messages.is_empty()
-                    && messages.iter().all(|message| match &message["content"] {
-                        Value::Null | Value::String(_) => true,
-                        Value::Array(parts) => parts.iter().all(|part| part["type"] == "text"),
-                        _ => false,
-                    })
-            })
+        path == "/v1/chat/completions" && request["messages"].is_array()
+    }
+
+    /// Keep parser context and sampling options while replacing media with P's processed prompt.
+    fn prepare_decode_request(mut request: Value, migration: Value) -> Value {
+        if migration["prompt_token_ids"].is_array() {
+            if let Some(messages) = request["messages"].as_array_mut() {
+                for message in messages {
+                    if let Some(parts) = message["content"].as_array_mut() {
+                        parts.retain(|part| part["type"] == "text");
+                    }
+                }
+            }
+            for key in [
+                "input_ids",
+                "image_data",
+                "media_io_kwargs",
+                "mm_processor_kwargs",
+            ] {
+                request.as_object_mut().unwrap().remove(key);
+                if let Some(extra) = request["extra_body"].as_object_mut() {
+                    extra.remove(key);
+                }
+            }
+        }
+        let object = request.as_object_mut().unwrap();
+        for key in [
+            "with_cache",
+            "preserve_cache",
+            "pd_prefill",
+            "migration_request",
+        ] {
+            object.remove(key);
+        }
+        object.insert("migration_request".to_string(), migration);
+        request
     }
 
     /// Build and strictly validate migration_request from a prefill response.
@@ -291,7 +315,7 @@ impl LMDeployPDRouter {
             .get("pd_handoff")
             .filter(|value| !value.is_null())
         {
-            if handoff.get("version").and_then(Value::as_u64) != Some(3)
+            if handoff.get("version").and_then(Value::as_u64) != Some(4)
                 || handoff.get("transfer_id").and_then(Value::as_str).is_none()
                 || handoff
                     .get("engine_epoch")
@@ -308,7 +332,7 @@ impl LMDeployPDRouter {
             }));
         }
 
-        Err("Prefill response is missing its version 3 PD handoff".to_string())
+        Err("Prefill response is missing its version 4 PD handoff".to_string())
     }
 
     fn extract_session_id(prefill_response: &Value) -> Option<i64> {
@@ -821,11 +845,16 @@ impl LMDeployPDRouter {
                     PDRouterError::NetworkError { message }
                 })?;
             if Self::can_reuse_prompt_tokens(&original_request, path) {
-                if let Some(ids) = prefill_response_json
+                let ids = prefill_response_json
                     .get("prompt_token_ids")
-                    .filter(|v| v.is_array())
-                {
-                    migration_request["prompt_token_ids"] = ids.clone();
+                    .filter(|v| v.as_array().is_some_and(|ids| !ids.is_empty()))
+                    .ok_or_else(|| PDRouterError::NetworkError {
+                        message: "Prefill response is missing its expanded prompt_token_ids"
+                            .to_string(),
+                    })?;
+                migration_request["prompt_token_ids"] = ids.clone();
+                if let Some(prompt) = prefill_response_json.get("prompt_text") {
+                    migration_request["prompt_text"] = prompt.clone();
                 }
             }
 
@@ -835,14 +864,8 @@ impl LMDeployPDRouter {
         // Stage 2: Decode
         let decode_start = Instant::now();
         decode_worker.increment_load();
-        let mut decode_request = original_request.clone();
-        if let Some(object) = decode_request.as_object_mut() {
-            object.remove("with_cache");
-            object.remove("preserve_cache");
-            object.remove("pd_prefill");
-            object.remove("migration_request");
-            object.insert("migration_request".to_string(), migration_request);
-        }
+        let decode_request =
+            Self::prepare_decode_request(original_request.clone(), migration_request);
 
         debug!("LMD Stage 2 - Decode: {}", decode_url);
 
@@ -1367,7 +1390,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_token_reuse_keeps_multimodal_and_prompt_text_preprocessing() {
+    fn prompt_token_reuse_accepts_processed_multimodal_prompts() {
         for request in [
             json!({"messages": [{"role": "user", "content": [{"type": "image_url"}]}]}),
             json!({"messages": [], "image_data": "image"}),
@@ -1376,7 +1399,7 @@ mod tests {
             json!({"messages": [{"role": "user", "content": "hi"}], "extra_body": {"return_prompt_text": true}}),
         ] {
             let result = LMDeployPDRouter::prepare_prefill_request(request, "/v1/chat/completions");
-            assert!(result.get("return_token_ids").is_none());
+            assert_eq!(result["return_token_ids"], true);
         }
         let request =
             json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]});
@@ -1388,6 +1411,52 @@ mod tests {
             &request,
             "/generate"
         ));
+    }
+
+    #[test]
+    fn decode_uses_processed_prompt_without_forwarding_media() {
+        let request = json!({
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "color?"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,pixels"}}]},
+                {"role": "assistant", "content": "red"},
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "blue.png"}}]}
+            ],
+            "input_ids": [1], "image_data": "pixels", "mm_processor_kwargs": {"image": {}},
+            "tools": [{"type": "function"}], "temperature": 0.7, "seed": 42,
+            "stream": true, "return_token_ids": false, "return_prompt_text": true,
+            "migration_request": {"untrusted": true},
+            "extra_body": {"image_data": "pixels", "return_token_ids": false}
+        });
+        let migration = json!({"prompt_token_ids": [1, 2, 2, 3], "prompt_text": "rendered",
+                              "handoff": {"version": 4, "multimodal_spans": [[1, 3, "image", "hash"]]}});
+        let result = LMDeployPDRouter::prepare_decode_request(request.clone(), migration.clone());
+        assert_eq!(result["migration_request"], migration);
+        assert_eq!(
+            result["messages"][0]["content"],
+            json!([{"type": "text", "text": "color?"}])
+        );
+        assert_eq!(result["messages"][1], request["messages"][1]);
+        assert_eq!(result["messages"][2]["content"], json!([]));
+        for key in ["input_ids", "image_data", "mm_processor_kwargs"] {
+            assert!(result.get(key).is_none());
+        }
+        assert!(result["extra_body"].get("image_data").is_none());
+        for key in [
+            "tools",
+            "temperature",
+            "seed",
+            "stream",
+            "return_token_ids",
+            "return_prompt_text",
+        ] {
+            assert_eq!(result[key], request[key]);
+        }
+        let dummy = LMDeployPDRouter::prepare_decode_request(
+            request.clone(),
+            json!({"is_dummy_prefill": true}),
+        );
+        assert_eq!(dummy["messages"], request["messages"]);
     }
 
     #[test]
@@ -1449,7 +1518,7 @@ mod tests {
     #[test]
     fn test_full_prefill_handoff_is_forwarded_unchanged() {
         let handoff = json!({
-            "version": 3, "engine_epoch": "p-incarnation", "transfer_id": "export",
+            "version": 4, "engine_epoch": "p-incarnation", "transfer_id": "export",
             "session_id": 42, "block_ids": [], "state_ids": [7, 8],
             "valid_token_count": 64, "auxiliary_id": 9,
             "first_token_id": 123, "draft_token_ids": [456, 789],
