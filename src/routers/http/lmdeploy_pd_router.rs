@@ -243,28 +243,8 @@ impl LMDeployPDRouter {
         path == "/v1/chat/completions" && request["messages"].is_array()
     }
 
-    /// Keep parser context and sampling options while replacing media with P's processed prompt.
+    /// Retain original media for deferred recomputation; Decode initially reuses P's processed prompt.
     fn prepare_decode_request(mut request: Value, migration: Value) -> Value {
-        if migration["prompt_token_ids"].is_array() {
-            if let Some(messages) = request["messages"].as_array_mut() {
-                for message in messages {
-                    if let Some(parts) = message["content"].as_array_mut() {
-                        parts.retain(|part| part["type"] == "text");
-                    }
-                }
-            }
-            for key in [
-                "input_ids",
-                "image_data",
-                "media_io_kwargs",
-                "mm_processor_kwargs",
-            ] {
-                request.as_object_mut().unwrap().remove(key);
-                if let Some(extra) = request["extra_body"].as_object_mut() {
-                    extra.remove(key);
-                }
-            }
-        }
         let object = request.as_object_mut().unwrap();
         for key in [
             "with_cache",
@@ -1414,7 +1394,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_uses_processed_prompt_without_forwarding_media() {
+    fn decode_retains_original_media_for_deferred_recompute() {
         let request = json!({
             "messages": [
                 {"role": "user", "content": [{"type": "text", "text": "color?"},
@@ -1432,16 +1412,11 @@ mod tests {
                               "handoff": {"version": 4, "multimodal_spans": [[1, 3, "image", "hash"]]}});
         let result = LMDeployPDRouter::prepare_decode_request(request.clone(), migration.clone());
         assert_eq!(result["migration_request"], migration);
-        assert_eq!(
-            result["messages"][0]["content"],
-            json!([{"type": "text", "text": "color?"}])
-        );
-        assert_eq!(result["messages"][1], request["messages"][1]);
-        assert_eq!(result["messages"][2]["content"], json!([]));
+        assert_eq!(result["messages"], request["messages"]);
         for key in ["input_ids", "image_data", "mm_processor_kwargs"] {
-            assert!(result.get(key).is_none());
+            assert_eq!(result[key], request[key]);
         }
-        assert!(result["extra_body"].get("image_data").is_none());
+        assert_eq!(result["extra_body"], request["extra_body"]);
         for key in [
             "tools",
             "temperature",
