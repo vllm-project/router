@@ -12,7 +12,7 @@ use crate::kv_index::{
 
 use crate::metrics::RouterMetrics;
 
-use super::validate::{publishes_int_hash, sequence_hash, validate_store};
+use super::validate::{image_block_keys, publishes_int_hash, sequence_hash, validate_store};
 
 fn tier_or_warn(medium: Option<&str>) -> Option<StorageTier> {
     static WARNED: AtomicBool = AtomicBool::new(false);
@@ -42,6 +42,8 @@ pub(super) enum PreparedEvent<'a> {
     },
     Clear,
 }
+
+pub(super) type PreparedBatch<'a> = Result<Vec<PreparedEvent<'a>>, (EventKind, Rejection)>;
 
 #[derive(Clone, Copy)]
 pub(super) enum EventKind {
@@ -176,10 +178,7 @@ impl SourceBinding {
         .unwrap_or(Err(SourceError::Untrusted))
     }
 
-    pub(super) fn prepare_batch<'a>(
-        &self,
-        batch: &'a KVEventBatch,
-    ) -> Result<Vec<PreparedEvent<'a>>, (EventKind, Rejection)> {
+    pub(super) fn prepare_batch<'a>(&self, batch: &'a KVEventBatch) -> PreparedBatch<'a> {
         // MooncakeStoreConnector reports writes as CPU stores without a cache
         // spec kind. That event shape cannot establish worker-local residency.
         let events = batch.events.iter().filter(|event| {
@@ -252,7 +251,7 @@ impl SourceBinding {
         tx: &mut IndexBatch<'_>,
         seq: u64,
         batch: &KVEventBatch,
-        prepared: Result<Vec<PreparedEvent<'_>>, (EventKind, Rejection)>,
+        prepared: PreparedBatch<'_>,
     ) -> Result<(), SourceError> {
         let Some(next_seq) = state.next_seq else {
             return Err(SourceError::Untrusted);
@@ -417,8 +416,30 @@ impl SourceBinding {
             && namespace.is_none()
             && incremental
             && store.parent_block_hash.is_none();
-        if proves_root && self.keys.plain_root_block(&store.token_ids).as_ref() != hashes.first() {
-            return Err(SourceError::RootHashMismatch.into());
+        if store.parent_block_hash.is_none() && namespace.is_none() {
+            let image_keys = store
+                .extra_keys
+                .as_ref()
+                .and_then(|keys| keys.first())
+                .and_then(image_block_keys);
+            if let Some(image_keys) = image_keys.filter(|_| {
+                store.block_size as usize == self.keys.block_size()
+                    && self.keys.lookahead_tokens() == 0
+            }) {
+                if self.keys.root_block(&store.token_ids, &image_keys).as_ref() != hashes.first() {
+                    tracing::debug!(
+                        source = %self.target.instance_id,
+                        rank = self.target.dp_rank,
+                        group = group.group_idx,
+                        "Skipping KV store with an incompatible image hash root"
+                    );
+                    return Ok(None);
+                }
+            } else if proves_root
+                && self.keys.plain_root_block(&store.token_ids).as_ref() != hashes.first()
+            {
+                return Err(SourceError::RootHashMismatch.into());
+            }
         }
         Ok(Some(PreparedEvent::Store {
             group: group.group_idx,
