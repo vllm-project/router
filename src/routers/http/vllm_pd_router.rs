@@ -2156,12 +2156,19 @@ impl VllmPDRouter {
         bootstrap_port: Option<u16>,
     ) -> Result<String, PDRouterError> {
         self.runtime.evict_nixl_info(&url);
-        // Mooncake metadata is installed before the worker becomes
-        // selectable: decode needs it to build kv_transfer_params, and
-        // querying first keeps a slow bootstrap server from widening the
-        // window where requests would proceed without it. A prefill without
-        // bootstrap info cannot supply those params, but health remains the
-        // membership gate: a failed query keeps the worker with a loud error.
+        // Fallible checks first: a failed add must not leave bootstrap
+        // metadata behind for a replacement at the same URL and port to
+        // inherit.
+        let prepared = self
+            .runtime
+            .pd_router
+            .prepare_server(&url, "prefill", WorkerType::Prefill { bootstrap_port })
+            .await?;
+        // Metadata is installed after the checks but before the workers
+        // become selectable: admitted requests must find kv_transfer_params.
+        // A prefill without bootstrap info cannot supply those params, but
+        // health remains the membership gate: a failed query keeps the
+        // worker with a loud error.
         if matches!(self.runtime.kv_connector, KvConnector::Mooncake) {
             if let Err(e) = self
                 .runtime
@@ -2176,10 +2183,7 @@ impl VllmPDRouter {
                 );
             }
         }
-        self.runtime
-            .pd_router
-            .add_prefill_server(url, bootstrap_port)
-            .await
+        Ok(self.runtime.pd_router.publish_server(prepared))
     }
 
     /// Add a decode server to the router
@@ -3260,6 +3264,41 @@ mod tests {
             .runtime
             .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn mooncake_metadata_not_left_behind_by_failed_add() {
+        // A prefill whose health check fails must not leave bootstrap
+        // metadata behind: a replacement at the same URL and port would
+        // inherit the dead worker's engine IDs instead of taking the
+        // no-metadata fallback.
+        let worker_url = spawn_test_server(axum::Router::new().route(
+            "/health",
+            axum::routing::get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+        ))
+        .await;
+        let (_bootstrap_url, bootstrap_port) = spawn_mock_mooncake_bootstrap().await;
+
+        let config = crate::config::RouterConfig {
+            worker_startup_timeout_secs: 2,
+            worker_startup_check_interval_secs: 1,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
+                .unwrap(),
+        );
+        let mut router = VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap();
+        router.runtime.kv_connector = KvConnector::Mooncake;
+
+        let added = router
+            .add_prefill_server(worker_url.clone(), Some(bootstrap_port))
+            .await;
+        assert!(added.is_err(), "unhealthy prefill must fail to join");
+        assert!(router
+            .runtime
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), None)
+            .is_none());
     }
 
     #[tokio::test]
