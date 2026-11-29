@@ -385,13 +385,23 @@ impl WorkerCanary {
 
     pub(crate) fn start(
         registry: Arc<WorkerRegistry>,
-        client: reqwest::Client,
         interval: Duration,
         timeout: Duration,
     ) -> io::Result<Option<Self>> {
         if interval.is_zero() {
             return Ok(None);
         }
+        // Generation evidence must come from the registered endpoint, not
+        // another URL reached through the shared Router client's redirects.
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            // Idle probes should not reuse a connection the engine may
+            // already have closed since the last sweep.
+            .pool_max_idle_per_host(0)
+            .connect_timeout(Duration::from_secs(10))
+            .tcp_nodelay(true)
+            .build()
+            .map_err(io::Error::other)?;
         let mut ticks = time::interval_at(Self::first_deadline(interval)?, interval);
         ticks.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         if !registry.enable_canary() {
@@ -618,7 +628,6 @@ mod tests {
         registry.register(worker.clone());
         let result = WorkerCanary::start(
             registry.clone(),
-            reqwest::Client::new(),
             Duration::from_secs(u64::MAX),
             Duration::from_secs(1),
         );
@@ -640,14 +649,11 @@ mod tests {
             let id = registry.register(worker.clone());
             let client = reqwest::Client::new();
 
-            assert!(WorkerCanary::start(
-                registry.clone(),
-                client.clone(),
-                Duration::ZERO,
-                Duration::from_secs(1),
-            )
-            .unwrap()
-            .is_none());
+            assert!(
+                WorkerCanary::start(registry.clone(), Duration::ZERO, Duration::from_secs(1),)
+                    .unwrap()
+                    .is_none()
+            );
             run_one(
                 &registry,
                 &client,
@@ -877,14 +883,10 @@ mod tests {
             let api = format!("http://{}", listener.local_addr().unwrap());
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-            let canary = WorkerCanary::start(
-                registry,
-                client.clone(),
-                Duration::from_millis(50),
-                Duration::from_secs(3),
-            )
-            .unwrap()
-            .unwrap();
+            let canary =
+                WorkerCanary::start(registry, Duration::from_millis(50), Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap();
             client
                 .post(format!("{api}/workers"))
                 .json(&json!({"url":unbound.url,"model_id":"unbound","worker_type":"regular"}))
@@ -894,20 +896,30 @@ mod tests {
                 .error_for_status()
                 .unwrap();
 
-            let (configured_call, unbound_call) =
-                tokio::join!(configured.calls.recv(), unbound.calls.recv(),);
-            let configured_call = configured_call.unwrap();
-            let unbound_call = unbound_call.unwrap();
-            assert_eq!(
-                configured_call.headers["authorization"],
-                "Bearer configured-worker-test-key"
-            );
-            assert!(!unbound_call.headers.contains_key("authorization"));
-            for call in [configured_call, unbound_call] {
+            let check = |call: Call, expected: Option<&str>| {
+                assert_eq!(
+                    call.headers
+                        .get("authorization")
+                        .map(|value| value.to_str().unwrap()),
+                    expected
+                );
                 assert_eq!(call.body["max_tokens"], 1);
                 assert!(call.body.get("kv_transfer_params").is_none());
                 call.reply.send(served_one_token()).unwrap();
-            }
+            };
+            // Answer each worker immediately. The configured worker can be
+            // probed in a sweep before the dynamic registration is visible.
+            tokio::join!(
+                async {
+                    check(
+                        configured.calls.recv().await.unwrap(),
+                        Some("Bearer configured-worker-test-key"),
+                    );
+                },
+                async {
+                    check(unbound.calls.recv().await.unwrap(), None);
+                }
+            );
             canary.shutdown().await;
             server.abort();
         })
@@ -1021,7 +1033,6 @@ mod tests {
             registry.disable_canary();
             let canary = WorkerCanary::start(
                 registry.clone(),
-                client,
                 Duration::from_millis(25),
                 Duration::from_secs(10),
             )

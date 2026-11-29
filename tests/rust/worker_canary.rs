@@ -2,12 +2,16 @@
 
 use std::{
     process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{header::LOCATION, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -91,6 +95,34 @@ async fn worker_canary_cli_controls_readiness_after_threshold_and_exports_result
         let worker = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let worker_url = format!("http://{}", worker.local_addr().unwrap());
         let _worker = tokio::spawn(async move { axum::serve(worker, app).await.unwrap() });
+
+        let redirected_calls = Arc::new(AtomicUsize::new(0));
+        let target = Router::new()
+            .route(
+                "/v1/completions",
+                post(
+                    |State(redirected_calls): State<Arc<AtomicUsize>>| async move {
+                        redirected_calls.fetch_add(1, Ordering::Relaxed);
+                        one_token()
+                    },
+                ),
+            )
+            .with_state(redirected_calls.clone());
+        let target_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let location = format!(
+            "http://{}/v1/completions",
+            target_listener.local_addr().unwrap()
+        );
+        let _target =
+            tokio::spawn(async move { axum::serve(target_listener, target).await.unwrap() });
+        let redirect = || {
+            (
+                StatusCode::TEMPORARY_REDIRECT,
+                [(LOCATION, location.clone())],
+            )
+                .into_response()
+        };
+
         let api_port = portpicker::pick_unused_port().unwrap();
         let metrics_port = loop {
             let port = portpicker::pick_unused_port().unwrap();
@@ -131,21 +163,14 @@ async fn worker_canary_cli_controls_readiness_after_threshold_and_exports_result
         let client = reqwest::Client::new();
         let metrics_url = format!("http://127.0.0.1:{metrics_port}/metrics");
         let readiness_url = format!("http://127.0.0.1:{api_port}/readiness");
-        for (result, count, healthy) in [
-            ("ok", 1, true),
-            ("failed", 1, true),
-            ("failed", 2, false),
-            ("ok", 2, false),
-            ("ok", 3, true),
+        for (response, expected_ok, expected_failed, healthy) in [
+            (one_token(), 1., 0., true),
+            (redirect(), 1., 1., true),
+            (redirect(), 1., 2., false),
+            (one_token(), 2., 2., false),
+            (one_token(), 3., 2., true),
         ] {
-            let response = if result == "ok" {
-                one_token()
-            } else {
-                // A bare successful HTTP status is not generation.
-                Json(json!({"choices":[]})).into_response()
-            };
             pending.recv().await.unwrap().send(response).unwrap();
-            let key = format!("vllm_router_worker_canary_total{{result=\"{result}\"}}");
             loop {
                 let scrape = client
                     .get(&metrics_url)
@@ -155,8 +180,14 @@ async fn worker_canary_cli_controls_readiness_after_threshold_and_exports_result
                     .text()
                     .await
                     .unwrap();
-                if sample(&scrape, &key) >= count as f64 {
-                    assert_eq!(sample(&scrape, &key), count as f64);
+                let ok = sample(&scrape, "vllm_router_worker_canary_total{result=\"ok\"}");
+                let failed = sample(
+                    &scrape,
+                    "vllm_router_worker_canary_total{result=\"failed\"}",
+                );
+                if ok + failed >= expected_ok + expected_failed {
+                    assert_eq!(redirected_calls.load(Ordering::Relaxed), 0);
+                    assert_eq!((ok, failed), (expected_ok, expected_failed));
                     assert!(sample(&scrape, "vllm_router_worker_idle_seconds") >= 1.);
                     assert!(!scrape.lines().any(|line| line
                         .starts_with("vllm_router_requests_total{route=\"/v1/completions\"")));
