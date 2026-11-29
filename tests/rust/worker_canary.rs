@@ -46,6 +46,27 @@ fn sample(text: &str, key: &str) -> f64 {
         .unwrap_or_default()
 }
 
+#[tokio::test]
+async fn worker_canary_cli_rejects_an_interval_outside_the_clock_range() {
+    let mut router = tokio::process::Command::new(env!("CARGO_BIN_EXE_vllm-router"));
+    router.kill_on_drop(true).args([
+        "--worker-urls",
+        "http://127.0.0.1:1",
+        "--worker-canary-interval-secs",
+        &u64::MAX.to_string(),
+    ]);
+    let output = tokio::time::timeout(Duration::from_secs(10), router.output())
+        .await
+        .expect("invalid configuration should fail before worker startup")
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        error.contains("--worker-canary-interval-secs is too large"),
+        "{error}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn worker_canary_cli_controls_readiness_after_threshold_and_exports_results() {
     tokio::time::timeout(Duration::from_secs(30), async {

@@ -1,6 +1,7 @@
 //! Optional one-token generation checks. Never dispatch through inference routes.
 
 use std::{
+    io,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
@@ -369,20 +370,36 @@ pub(crate) struct WorkerCanary {
 }
 
 impl WorkerCanary {
+    fn first_deadline(interval: Duration) -> io::Result<Instant> {
+        Instant::now().checked_add(interval).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--worker-canary-interval-secs is too large for the monotonic clock",
+            )
+        })
+    }
+
+    pub(crate) fn validate_interval(interval: Duration) -> io::Result<()> {
+        Self::first_deadline(interval).map(|_| ())
+    }
+
     pub(crate) fn start(
         registry: Arc<WorkerRegistry>,
         client: reqwest::Client,
         interval: Duration,
         timeout: Duration,
-    ) -> Option<Self> {
-        if interval.is_zero() || !registry.enable_canary() {
-            return None;
+    ) -> io::Result<Option<Self>> {
+        if interval.is_zero() {
+            return Ok(None);
+        }
+        let mut ticks = time::interval_at(Self::first_deadline(interval)?, interval);
+        ticks.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        if !registry.enable_canary() {
+            return Ok(None);
         }
         let stop = CancellationToken::new();
         let cancelled = stop.clone();
         let task = tokio::spawn(async move {
-            let mut ticks = time::interval_at(Instant::now() + interval, interval);
-            ticks.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
             let metric = gauge!("vllm_router_worker_idle_seconds");
             loop {
                 tokio::select! {
@@ -399,10 +416,10 @@ impl WorkerCanary {
             registry.disable_canary();
             metric.set(0.);
         });
-        Some(Self {
+        Ok(Some(Self {
             stop,
             task: Some(task),
-        })
+        }))
     }
 
     pub(crate) async fn shutdown(mut self) {
@@ -592,6 +609,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overflowing_interval_does_not_enable_canary_state() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://127.0.0.1:1".into(),
+            WorkerType::Regular,
+        ));
+        registry.register(worker.clone());
+        let result = WorkerCanary::start(
+            registry.clone(),
+            reqwest::Client::new(),
+            Duration::from_secs(u64::MAX),
+            Duration::from_secs(1),
+        );
+        assert!(matches!(result, Err(err) if err.kind() == io::ErrorKind::InvalidInput));
+        assert!(worker
+            .canary_state()
+            .unwrap()
+            .idle_seconds(Instant::now())
+            .is_none());
+        assert!(registry.enable_canary());
+    }
+
+    #[tokio::test]
     async fn validates_generation_evidence_and_requires_separate_recovery() {
         tokio::time::timeout(Duration::from_secs(15), async {
             let mut mock = Mock::start().await;
@@ -606,6 +646,7 @@ mod tests {
                 Duration::ZERO,
                 Duration::from_secs(1),
             )
+            .unwrap()
             .is_none());
             run_one(
                 &registry,
@@ -842,6 +883,7 @@ mod tests {
                 Duration::from_millis(50),
                 Duration::from_secs(3),
             )
+            .unwrap()
             .unwrap();
             client
                 .post(format!("{api}/workers"))
@@ -983,6 +1025,7 @@ mod tests {
                 Duration::from_millis(25),
                 Duration::from_secs(10),
             )
+            .unwrap()
             .unwrap();
             let pending = mock.calls.recv().await.unwrap();
             assert_eq!(pending.body["max_tokens"], 1);

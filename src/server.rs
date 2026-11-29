@@ -971,6 +971,10 @@ pub fn build_app_with_wasm_middleware(
 }
 
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let canary_interval = Duration::from_secs(config.worker_canary_interval_secs);
+    // Validate both CLI and Python configurations before starting services.
+    crate::core::worker_canary::WorkerCanary::validate_interval(canary_interval)?;
+
     println!("DEBUG: Server startup function called");
 
     // Only initialize logging if not already done (for Python bindings support)
@@ -1146,9 +1150,9 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         crate::core::worker_canary::WorkerCanary::start(
             app_context.worker_registry.clone(),
             app_context.client.clone(),
-            Duration::from_secs(config.worker_canary_interval_secs),
+            canary_interval,
             Duration::from_secs(config.router_config.health_check.timeout_secs.max(1)),
-        )
+        )?
     } else {
         None
     };
