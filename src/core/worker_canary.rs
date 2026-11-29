@@ -834,6 +834,42 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn same_url_replacement_and_removal_retire_the_correct_probe() {
+        let registry = WorkerRegistry::new();
+        assert!(registry.enable_canary());
+        let worker = || -> Arc<dyn Worker> {
+            Arc::new(BasicWorker::new(
+                "http://127.0.0.1:1".into(),
+                WorkerType::Regular,
+            ))
+        };
+        let reserve = |worker: &dyn Worker| {
+            worker
+                .canary_state()
+                .unwrap()
+                .reserve(Instant::now(), Duration::ZERO)
+                .unwrap()
+        };
+
+        let old = worker();
+        let id = registry.register(old.clone());
+        let old_probe = reserve(old.as_ref());
+        let current = worker();
+        assert_eq!(registry.register(current.clone()), id);
+        assert!(old_probe.cancel.is_cancelled());
+        assert!(registry.with_registered_worker(&id, &old, || ()).is_none());
+
+        let current_probe = reserve(current.as_ref());
+        assert_eq!(registry.register(current.clone()), id);
+        assert!(!current_probe.cancel.is_cancelled());
+        assert!(Arc::ptr_eq(
+            &registry.remove_by_url(current.url()).unwrap(),
+            &current
+        ));
+        assert!(current_probe.cancel.is_cancelled());
+    }
+
     #[tokio::test]
     async fn router_canary_respects_configured_and_unbound_registrations() {
         use crate::{
