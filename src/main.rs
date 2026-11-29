@@ -6,7 +6,6 @@ use vllm_router_rs::config::{
     CircuitBreakerConfig, ConfigError, ConfigResult, ConnectionMode, DiscoveryConfig,
     HealthCheckConfig, HistoryBackend, KvConnector, MetricsConfig, PolicyConfig,
     ProgramSchedulingConfig, RetryConfig, RouterConfig, RoutingMode, TraceConfig,
-    DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
 };
 use vllm_router_rs::metrics::PrometheusConfig;
 use vllm_router_rs::server::{self, ServerConfig};
@@ -341,7 +340,7 @@ struct CliArgs {
     request_timeout_secs: u64,
 
     /// Maximum time in seconds for an SSE frame to wait for downstream queue capacity
-    #[arg(long, default_value_t = DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS)]
+    #[arg(long, default_value_t = vllm_router_rs::config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS)]
     sse_forward_stall_timeout_secs: u64,
 
     /// Idle timeout in seconds for pooled backend HTTP connections. Should be

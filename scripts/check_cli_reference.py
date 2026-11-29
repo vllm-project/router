@@ -71,6 +71,10 @@ def rust_options():
             (ROOT / "src/config/types.rs").read_text(encoding="utf-8"), "KvConnector"
         ),
     }
+    default_sources = {
+        "vllm_router_rs::server": "src/server.rs",
+        "vllm_router_rs::config": "src/config/types.rs",
+    }
     fields = re.findall(
         r"#\[arg\((.*?)\)\][^\n]*\n\s*(\w+): ([^\n]+),", body, re.DOTALL
     )
@@ -115,20 +119,20 @@ def rust_options():
                 default = next(
                     key for key, item in enums[field_type].items() if item == variant
                 )
-            elif default.startswith("vllm_router_rs::server::"):
-                # Resolve numeric server constants used as clap defaults.
-                constant = default.rsplit("::", 1)[-1]
+            elif "::" in default:
+                module, constant = default.rsplit("::", 1)
+                source_path = default_sources.get(module)
+                if source_path is None:
+                    raise ValueError(f"Unsupported Rust CLI default: {default}")
                 declaration = re.search(
                     rf"^\s*pub const {re.escape(constant)}:"
                     rf"\s*{re.escape(field_type)}\s*=\s*(\d+);",
-                    (ROOT / "src/server.rs").read_text(encoding="utf-8"),
+                    (ROOT / source_path).read_text(encoding="utf-8"),
                     re.MULTILINE,
                 )
                 if declaration is None:
                     raise ValueError(f"Unresolved Rust CLI default: {default}")
                 default = declaration[1]
-            elif "::" in default:
-                raise ValueError(f"Unsupported Rust CLI default: {default}")
         else:
             default = "false" if field_type == "bool" else "unset"
             if field_type.startswith("Vec<"):
