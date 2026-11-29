@@ -81,6 +81,12 @@ pub trait Worker: Send + Sync + fmt::Debug {
         // Workers that track load should override this
     }
 
+    /// Load state used by the registry to keep the URL gauge across replacements.
+    #[doc(hidden)]
+    fn load_state(&self) -> Option<&WorkerLoad> {
+        None
+    }
+
     /// Get the number of processed requests
     fn processed_requests(&self) -> usize;
 
@@ -300,13 +306,86 @@ pub struct WorkerMetadata {
     pub health_config: HealthConfig,
 }
 
+/// Per-instance load, with a gauge shared by registered generations of a URL.
+#[doc(hidden)]
+pub struct WorkerLoad {
+    counter: AtomicUsize,
+    key: metrics::Key,
+    // Serialize local transitions with attaching this instance to a URL gauge.
+    // None in the shared total means the URL was removed from the registry.
+    gauge: parking_lot::Mutex<Arc<parking_lot::Mutex<Option<usize>>>>,
+}
+
+impl WorkerLoad {
+    fn new(url: &str) -> Self {
+        Self {
+            counter: AtomicUsize::new(0),
+            key: RouterMetrics::worker_load_key(url),
+            gauge: parking_lot::Mutex::new(Arc::new(parking_lot::Mutex::new(Some(0)))),
+        }
+    }
+
+    fn current(&self) -> usize {
+        self.counter.load(Ordering::Relaxed)
+    }
+
+    fn update(&self, change: impl FnOnce(usize) -> Option<usize>) {
+        let gauge = self.gauge.lock();
+        let previous = self.current();
+        if let Some(load) = change(previous) {
+            self.counter.store(load, Ordering::Relaxed);
+            if let Some(total) = gauge.lock().as_mut() {
+                *total = *total - previous + load;
+                RouterMetrics::set_worker_load_by_key(&self.key, *total);
+            }
+        }
+    }
+
+    pub(super) fn register(&self, previous: Option<&Self>) {
+        let previous_gauge = previous
+            .filter(|previous| !std::ptr::eq(*previous, self))
+            .map(|previous| previous.gauge.lock().clone());
+        let mut gauge = self.gauge.lock();
+        if let Some(previous_gauge) = previous_gauge {
+            if !Arc::ptr_eq(&gauge, &previous_gauge) {
+                let mut shared = previous_gauge.lock();
+                let total = shared
+                    .as_mut()
+                    .expect("registered worker has an active gauge");
+                *total += self.current();
+                RouterMetrics::set_worker_load_by_key(&self.key, *total);
+                drop(shared);
+                *gauge = previous_gauge;
+                return;
+            }
+        }
+        let shared = gauge.lock();
+        if let Some(total) = *shared {
+            RouterMetrics::set_worker_load_by_key(&self.key, total);
+        } else {
+            drop(shared);
+            let load = self.current();
+            *gauge = Arc::new(parking_lot::Mutex::new(Some(load)));
+            RouterMetrics::set_worker_load_by_key(&self.key, load);
+        }
+    }
+
+    pub(super) fn retire(&self) {
+        let gauge = self.gauge.lock();
+        let mut total = gauge.lock();
+        if total.take().is_some() {
+            RouterMetrics::set_worker_load_by_key(&self.key, 0);
+        }
+    }
+}
+
 /// Basic worker implementation
 #[derive(Clone)]
 pub struct BasicWorker {
     metadata: WorkerMetadata,
     dp_size: Option<usize>,
     api_key: Option<Arc<str>>,
-    load_counter: Arc<AtomicUsize>,
+    load: Arc<WorkerLoad>,
     processed_counter: Arc<AtomicUsize>,
     healthy: Arc<AtomicBool>,
     consecutive_failures: Arc<AtomicUsize>,
@@ -348,7 +427,7 @@ impl BasicWorker {
             metadata,
             dp_size: None,
             api_key: None,
-            load_counter: Arc::new(AtomicUsize::new(0)),
+            load: Arc::new(WorkerLoad::new(&url)),
             processed_counter: Arc::new(AtomicUsize::new(0)),
             healthy: Arc::new(AtomicBool::new(true)),
             consecutive_failures: Arc::new(AtomicUsize::new(0)),
@@ -495,23 +574,23 @@ impl Worker for BasicWorker {
     }
 
     fn load(&self) -> usize {
-        self.load_counter.load(Ordering::Relaxed)
+        self.load.current()
     }
 
     fn increment_load(&self) {
-        self.load_counter.fetch_add(1, Ordering::Relaxed);
+        self.load.update(|load| Some(load + 1));
     }
 
     fn decrement_load(&self) {
-        self.load_counter
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_sub(1)
-            })
-            .ok();
+        self.load.update(|load| load.checked_sub(1));
     }
 
     fn reset_load(&self) {
-        self.load_counter.store(0, Ordering::Relaxed);
+        self.load.update(|_| Some(0));
+    }
+
+    fn load_state(&self) -> Option<&WorkerLoad> {
+        Some(&self.load)
     }
 
     fn processed_requests(&self) -> usize {
@@ -630,6 +709,10 @@ impl Worker for DPAwareWorker {
 
     fn reset_load(&self) {
         self.base_worker.reset_load();
+    }
+
+    fn load_state(&self) -> Option<&WorkerLoad> {
+        self.base_worker.load_state()
     }
 
     fn processed_requests(&self) -> usize {
@@ -1009,6 +1092,379 @@ mod tests {
     use super::*;
     use std::thread;
     use std::time::Duration;
+
+    struct BlockingGauge {
+        value: AtomicUsize,
+        blocked_once: AtomicBool,
+        first_entered: std::sync::mpsc::SyncSender<()>,
+        second_entered: std::sync::mpsc::SyncSender<()>,
+        release_first: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl metrics::GaugeFn for BlockingGauge {
+        fn increment(&self, _: f64) {
+            unreachable!()
+        }
+        fn decrement(&self, _: f64) {
+            unreachable!()
+        }
+        fn set(&self, value: f64) {
+            if value == 1.0 && !self.blocked_once.swap(true, Ordering::SeqCst) {
+                self.first_entered.send(()).unwrap();
+                self.release_first
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            } else if value == 2.0 {
+                self.second_entered.send(()).unwrap();
+            }
+            self.value.store(value as usize, Ordering::SeqCst);
+        }
+    }
+    struct Recorder(Arc<BlockingGauge>);
+    impl metrics::Recorder for Recorder {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            metrics::Counter::noop()
+        }
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+        fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            if key.name() == "vllm_router_worker_load" {
+                metrics::Gauge::from_arc(self.0.clone())
+            } else {
+                metrics::Gauge::noop()
+            }
+        }
+    }
+
+    /// The load gauge is the only externally visible signal for load-accounting
+    /// drift; it must follow every transition of the counter.
+    #[test]
+    fn worker_load_gauge_tracks_every_transition() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://gauge-worker:8000".to_string(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let rendered_load = |handle: &metrics_exporter_prometheus::PrometheusHandle| {
+            handle
+                .render()
+                .lines()
+                .find(|line| line.starts_with("vllm_router_worker_load{"))
+                .map(str::to_string)
+        };
+
+        assert!(
+            rendered_load(&handle).is_none(),
+            "an untouched worker must not publish a load sample"
+        );
+
+        worker.decrement_load();
+        assert!(
+            rendered_load(&handle).is_none(),
+            "decrement at zero must not publish"
+        );
+        worker.increment_load();
+        worker.increment_load();
+        assert_eq!(
+            rendered_load(&handle).as_deref(),
+            Some("vllm_router_worker_load{worker=\"http://gauge-worker:8000\"} 2")
+        );
+
+        worker.decrement_load();
+        assert_eq!(
+            rendered_load(&handle).as_deref(),
+            Some("vllm_router_worker_load{worker=\"http://gauge-worker:8000\"} 1")
+        );
+
+        worker.decrement_load();
+        assert_eq!(
+            rendered_load(&handle).as_deref(),
+            Some("vllm_router_worker_load{worker=\"http://gauge-worker:8000\"} 0")
+        );
+
+        // A saturating decrement at zero releases nothing and must keep the
+        // published load at zero rather than going negative.
+        worker.decrement_load();
+        assert_eq!(
+            rendered_load(&handle).as_deref(),
+            Some("vllm_router_worker_load{worker=\"http://gauge-worker:8000\"} 0")
+        );
+        assert_eq!(worker.load(), 0);
+        worker.increment_load();
+        worker.reset_load();
+        assert_eq!(worker.load(), 0);
+        assert_eq!(
+            rendered_load(&handle).as_deref(),
+            Some("vllm_router_worker_load{worker=\"http://gauge-worker:8000\"} 0")
+        );
+    }
+
+    #[test]
+    fn worker_load_gauge_stays_current_when_clones_publish_concurrently() {
+        let (first_tx, first_rx) = std::sync::mpsc::sync_channel(1);
+        let (second_tx, second_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let gauge = Arc::new(BlockingGauge {
+            value: AtomicUsize::new(0),
+            blocked_once: AtomicBool::new(false),
+            first_entered: first_tx,
+            second_entered: second_tx,
+            release_first: std::sync::Mutex::new(release_rx),
+        });
+        let recorder = Recorder(gauge.clone());
+        let worker = BasicWorker::new("http://concurrent-gauge:8000".into(), WorkerType::Regular);
+        let worker_clone = worker.clone();
+        std::thread::scope(|scope| {
+            let first =
+                scope.spawn(|| metrics::with_local_recorder(&recorder, || worker.increment_load()));
+            first_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let second = scope.spawn(|| {
+                metrics::with_local_recorder(&recorder, || worker_clone.increment_load())
+            });
+            // Without publication ordering the second sample overtakes the blocked
+            // first one. With ordering, it waits until the first is released.
+            let _ = second_rx.recv_timeout(Duration::from_millis(100));
+            release_tx.send(()).unwrap();
+            first.join().unwrap();
+            second.join().unwrap();
+        });
+        assert_eq!(worker.load(), 2);
+        assert_eq!(gauge.value.load(Ordering::SeqCst), worker.load());
+    }
+
+    #[test]
+    fn worker_replacement_waits_for_in_progress_load_publication() {
+        let (first_tx, first_rx) = std::sync::mpsc::sync_channel(1);
+        let (second_tx, _) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let gauge = Arc::new(BlockingGauge {
+            value: AtomicUsize::new(0),
+            blocked_once: AtomicBool::new(false),
+            first_entered: first_tx,
+            second_entered: second_tx,
+            release_first: std::sync::Mutex::new(release_rx),
+        });
+        let recorder = Recorder(gauge.clone());
+        let registry = super::super::WorkerRegistry::new();
+        let old = Arc::new(BasicWorker::new(
+            "http://replacement-gauge:8000".into(),
+            WorkerType::Regular,
+        ));
+        registry.register(old.clone());
+        // The next release publishes 1 and blocks inside the recorder.
+        old.increment_load();
+        old.increment_load();
+        let current = Arc::new(BasicWorker::new(old.url().into(), WorkerType::Regular));
+        let (registered_tx, registered_rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::scope(|scope| {
+            let release =
+                scope.spawn(|| metrics::with_local_recorder(&recorder, || old.decrement_load()));
+            first_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let replace = scope.spawn(|| {
+                metrics::with_local_recorder(&recorder, || {
+                    registry.register(current.clone());
+                    registered_tx.send(()).unwrap();
+                })
+            });
+            let completed_while_old_write_blocked =
+                registered_rx.recv_timeout(Duration::from_millis(100));
+            release_tx.send(()).unwrap();
+            release.join().unwrap();
+            replace.join().unwrap();
+            assert!(completed_while_old_write_blocked.is_err());
+        });
+        assert_eq!(old.load(), 1);
+        assert_eq!(current.load(), 0);
+        assert_eq!(gauge.value.load(Ordering::SeqCst), 1);
+        // A later old release subtracts only its own reservation.
+        metrics::with_local_recorder(&recorder, || old.decrement_load());
+        assert_eq!(old.load(), 0);
+        assert_eq!(gauge.value.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn same_worker_metadata_replacement_keeps_indexes_visible() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (unused_tx, _) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let recorder = Recorder(Arc::new(BlockingGauge {
+            value: AtomicUsize::new(0),
+            blocked_once: AtomicBool::new(false),
+            first_entered: entered_tx,
+            second_entered: unused_tx,
+            release_first: std::sync::Mutex::new(release_rx),
+        }));
+        let registry = super::super::WorkerRegistry::new();
+        let decode_worker = |url: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorker::new(url.into(), WorkerType::Decode).with_labels(
+                    std::collections::HashMap::from([("model_id".into(), "model-a".into())]),
+                ),
+            )
+        };
+        let old = decode_worker("http://replacement:8000");
+        let current = decode_worker(old.url());
+        let id = registry.register(old.clone());
+        registry.register(Arc::new(
+            BasicWorker::with_connection_mode(
+                "grpc://other:8000".into(),
+                WorkerType::Regular,
+                ConnectionMode::Grpc,
+            )
+            .with_labels(std::collections::HashMap::from([(
+                "model_id".into(),
+                "model-b".into(),
+            )])),
+        ));
+        current.increment_load();
+
+        std::thread::scope(|scope| {
+            let replace = scope.spawn(|| {
+                metrics::with_local_recorder(&recorder, || registry.register(current.clone()))
+            });
+            // Inspect the routing pools while initial load publication is blocked.
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let has_model = registry.has_model("model-a");
+            let model_workers = registry.get_by_model_fast("model-a");
+            let decode_workers = registry.get_decode_workers();
+            let http_workers = registry.get_by_connection(&ConnectionMode::Http);
+            release_tx.send(()).unwrap();
+            assert_eq!(replace.join().unwrap(), id);
+            assert!(has_model, "routing must not fall back to the global pool");
+            assert_eq!(model_workers.len(), 1);
+            assert!(Arc::ptr_eq(&model_workers[0], &old));
+            assert_eq!(
+                decode_workers.len(),
+                1,
+                "readiness must see a Decode worker"
+            );
+            assert!(Arc::ptr_eq(&decode_workers[0], &old));
+            assert_eq!(http_workers.len(), 1, "the HTTP pool must stay visible");
+            assert!(Arc::ptr_eq(&http_workers[0], &old));
+        });
+
+        for indexed in [
+            registry.get_by_model_fast("model-a"),
+            registry.get_decode_workers(),
+            registry.get_by_connection(&ConnectionMode::Http),
+        ] {
+            assert_eq!(indexed.len(), 1);
+            assert!(Arc::ptr_eq(&indexed[0], &current));
+        }
+    }
+
+    #[test]
+    fn model_change_keeps_old_worker_routable_and_counts_admission_during_replacement() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (second_tx, _second_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let gauge = Arc::new(BlockingGauge {
+            value: AtomicUsize::new(0),
+            blocked_once: AtomicBool::new(false),
+            first_entered: entered_tx,
+            second_entered: second_tx,
+            release_first: std::sync::Mutex::new(release_rx),
+        });
+        let recorder = Recorder(gauge.clone());
+        let registry = super::super::WorkerRegistry::new();
+        let worker = |url: &str, model: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorker::new(url.into(), WorkerType::Decode).with_labels(
+                    std::collections::HashMap::from([("model_id".into(), model.into())]),
+                ),
+            )
+        };
+        let old = worker("http://model-handoff:8000", "a");
+        let replacement = worker(old.url(), "b");
+        let id = registry.register(old.clone());
+        registry.register(worker("http://other:8000", "unrelated"));
+        replacement.increment_load();
+
+        std::thread::scope(|scope| {
+            let replace = scope.spawn(|| {
+                metrics::with_local_recorder(&recorder, || registry.register(replacement.clone()))
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let has_old_model = registry.has_model("a");
+            let explicit = registry.get_by_model_fast("a");
+            let indexed_by_model = registry.get_by_model("a");
+            let active = registry.get(&id).unwrap();
+            let has_new_model = registry.has_model("b");
+            // Admit on the worker selected during the pause. A publication
+            // can wait on the recorder, but the reservation must survive cutover.
+            let selected = explicit.first().unwrap_or(&active).clone();
+            let recorder = &recorder;
+            let admit = scope.spawn(move || {
+                metrics::with_local_recorder(recorder, || selected.increment_load());
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while old.load() == 0 && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let admitted_before_cutover = old.load();
+            release_tx.send(()).unwrap();
+            assert_eq!(replace.join().unwrap(), id);
+            admit.join().unwrap();
+            assert!(
+                has_old_model,
+                "model A must not fall back to the global pool"
+            );
+            assert!(!has_new_model, "model B must not route before cutover");
+            assert!(Arc::ptr_eq(&active, &old));
+            for workers in [explicit, indexed_by_model] {
+                assert_eq!(workers.len(), 1);
+                assert!(Arc::ptr_eq(&workers[0], &old));
+            }
+            assert_eq!(admitted_before_cutover, 1);
+        });
+        assert!(!registry.has_model("a"));
+        let workers = registry.get_by_model_fast("b");
+        assert_eq!(workers.len(), 1);
+        assert!(Arc::ptr_eq(&workers[0], &replacement));
+        assert_eq!(old.load(), 1);
+        assert_eq!(replacement.load(), 1);
+        assert_eq!(gauge.value.load(Ordering::SeqCst), 2);
+        metrics::with_local_recorder(&recorder, || old.decrement_load());
+        assert_eq!(gauge.value.load(Ordering::SeqCst), 1);
+        metrics::with_local_recorder(&recorder, || replacement.decrement_load());
+        assert_eq!(gauge.value.load(Ordering::SeqCst), 0);
+    }
 
     // Test WorkerType
     #[test]
