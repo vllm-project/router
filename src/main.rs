@@ -881,6 +881,7 @@ impl CliArgs {
         }
 
         if has_cli("backend") && matches!(self.backend, Backend::Openai) {
+            config.enable_igw = false;
             let worker_urls = if has_cli("worker_urls") {
                 self.worker_urls.clone()
             } else {
@@ -903,6 +904,7 @@ impl CliArgs {
             || has_cli("decode_policy");
 
         if pd_cli_requested {
+            config.enable_igw = false;
             let (base_prefill, base_decode, base_p_pol, base_d_pol, base_disc) = match &config.mode
             {
                 RoutingMode::VllmPrefillDecode {
@@ -2227,5 +2229,67 @@ policy:
             .expect("program_scheduling should be enabled");
         assert_eq!(ps_b.decode_buffer_tokens, 2048);
         assert_eq!(ps_b.max_active_programs_per_target, 3);
+    }
+
+    #[test]
+    fn cli_backend_openai_and_pd_overrides_clear_config_file_enable_igw() {
+        use std::io::Write;
+        let mut file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+        writeln!(
+            file,
+            r#"
+enable_igw: true
+mode:
+  type: regular
+  worker_urls: []
+policy:
+  type: round_robin
+"#
+        )
+        .unwrap();
+
+        let openai_matches = CliArgs::command()
+            .try_get_matches_from([
+                "vllm-router",
+                "--config",
+                file.path().to_str().unwrap(),
+                "--backend",
+                "openai",
+                "--worker-urls",
+                "http://127.0.0.1:9001",
+            ])
+            .unwrap();
+        let openai_args = CliArgs::from_arg_matches(&openai_matches).unwrap();
+        let openai_cfg = openai_args
+            .resolve_router_config(&openai_matches, vec![])
+            .unwrap();
+        openai_cfg.validate().unwrap();
+        assert!(!openai_cfg.enable_igw);
+        assert!(matches!(
+            openai_cfg.mode,
+            RoutingMode::OpenAI { ref worker_urls }
+                if worker_urls == &vec!["http://127.0.0.1:9001".to_string()]
+        ));
+
+        let pd_matches = CliArgs::command()
+            .try_get_matches_from([
+                "vllm-router",
+                "--config",
+                file.path().to_str().unwrap(),
+                "--vllm-pd-disaggregation",
+                "--decode",
+                "http://127.0.0.1:8200",
+            ])
+            .unwrap();
+        let pd_args = CliArgs::from_arg_matches(&pd_matches).unwrap();
+        let pd_cfg = pd_args
+            .resolve_router_config(
+                &pd_matches,
+                vec![("http://127.0.0.1:8100".into(), Some(9000))],
+            )
+            .unwrap();
+        pd_cfg.validate().unwrap();
+        assert!(!pd_cfg.enable_igw);
+        assert!(pd_cfg.mode.is_pd_mode());
     }
 }
