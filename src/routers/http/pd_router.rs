@@ -1186,19 +1186,14 @@ impl PdRouterBase {
             return self.remove_dp_expanded_workers(url, "prefill").await;
         }
 
-        // Exact URL match (with @rank or dp_size==1)
-        let model_id = match self.worker_registry.get_by_url(url) {
-            Some(worker) => worker.model_id().to_string(),
-            None => {
-                return Err(PDRouterError::WorkerNotFound {
-                    url: url.to_string(),
-                });
-            }
-        };
-
-        let removed = self.worker_registry.remove_by_url(url);
-
-        if removed.is_some() {
+        // Exact URL match (with @rank or dp_size==1). The registry takes
+        // its locks per call, so on the multithreaded runtime a concurrent
+        // same-URL registration on another worker thread can replace the
+        // worker between registry calls — the model bookkeeping and the
+        // role eviction below therefore derive from the worker
+        // remove_by_url returns, mirroring the DP-family path.
+        if let Some(removed) = self.worker_registry.remove_by_url(url) {
+            let model_id = removed.model_id().to_string();
             self.unregister_kv_worker(url, false).await;
             self.policy_registry.on_worker_removed(&model_id);
             if let Some(policy) = self.policy_registry.get_policy(&model_id) {
@@ -1211,14 +1206,8 @@ impl PdRouterBase {
                     }
                 }
             }
-        }
-
-        if let Some(worker) = removed {
             info!("Removed prefill server: {}", url);
-            // The registry removes whatever worker the URL points at, so
-            // evict the role whose tree actually owns that worker's
-            // tenants — the same dispatch as the DP-family path below.
-            match worker.worker_type() {
+            match removed.worker_type() {
                 WorkerType::Prefill { .. } => self.evict_prefill_role_tenants(url),
                 WorkerType::Decode => self.evict_decode_role_tenants(url),
                 _ => {}
@@ -1236,23 +1225,15 @@ impl PdRouterBase {
             return self.remove_dp_expanded_workers(url, "decode").await;
         }
 
-        let model_id = match self.worker_registry.get_by_url(url) {
-            Some(worker) => worker.model_id().to_string(),
-            None => {
-                return Err(PDRouterError::WorkerNotFound {
-                    url: url.to_string(),
-                });
-            }
-        };
-
-        let removed = self.worker_registry.remove_by_url(url);
-
-        if removed.is_some() {
+        // Same binding as remove_prefill_server above: the registry takes
+        // its locks per call, so a concurrent same-URL registration on
+        // another worker thread can replace the worker between registry
+        // calls — model bookkeeping and role eviction derive from the
+        // worker remove_by_url returns.
+        if let Some(removed) = self.worker_registry.remove_by_url(url) {
+            let model_id = removed.model_id().to_string();
             self.unregister_kv_worker(url, true).await;
-            // Notify PolicyRegistry about the removed worker
             self.policy_registry.on_worker_removed(&model_id);
-
-            // Get the policy for this model to update cache-aware if needed
             if let Some(policy) = self.policy_registry.get_policy(&model_id) {
                 if policy.name() == "cache_aware" {
                     if let Some(cache_aware) = policy
@@ -1263,14 +1244,8 @@ impl PdRouterBase {
                     }
                 }
             }
-        }
-
-        if let Some(worker) = removed {
             info!("Removed decode server: {}", url);
-            // The registry removes whatever worker the URL points at, so
-            // evict the role whose tree actually owns that worker's
-            // tenants — the same dispatch as the DP-family path below.
-            match worker.worker_type() {
+            match removed.worker_type() {
                 WorkerType::Prefill { .. } => self.evict_prefill_role_tenants(url),
                 WorkerType::Decode => self.evict_decode_role_tenants(url),
                 _ => {}
