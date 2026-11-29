@@ -900,7 +900,7 @@ async fn pd_responses_terminal(metrics: &Metrics) {
     }
 }
 
-async fn completion_itl_respects_hidden_tokens(metrics: &Metrics) {
+async fn logprob_itl_respects_hidden_tokens(metrics: &Metrics) {
     let mut worker = Worker::start().await;
     let router = router(
         config(RoutingMode::Regular {
@@ -909,47 +909,49 @@ async fn completion_itl_respects_hidden_tokens(metrics: &Metrics) {
         None,
     )
     .await;
-    let route = ("route", COMPLETIONS);
-    let itl = |scrape: &str| sample(scrape, "itl_seconds_count", &[route]);
-    let before = itl(&metrics.scrape().await);
-    let request = post(
-        &router,
-        COMPLETIONS,
-        json!({"model":"test-model","prompt":"hello","stream":true,"logprobs":1}),
-    );
-    let tx = stream_reply(worker.call().await);
-    let mut response = request.await.unwrap().error_for_status().unwrap();
-    // Wait for each event to arrive downstream before sending the next one.
-    // They are separate body observations, without a sleep or batch ambiguity.
-    for (event, expected) in [
-        (
-            "data: {\"choices\":[{\"index\":0,\"text\":\"A\",\"logprobs\":{\"tokens\":[\"A\"]}}]}\n\n",
-            before,
-        ),
-        (
-            "data: {\"choices\":[{\"index\":0,\"text\":\"\",\"logprobs\":{\"tokens\":[\"hidden\"]}}]}\n\n",
-            before,
-        ),
-        (
-            "data: {\"choices\":[{\"index\":0,\"text\":\"B\",\"logprobs\":{\"tokens\":[\"B\"]}}]}\n\n",
-            before,
-        ),
-        (
-            "data: {\"choices\":[{\"index\":0,\"text\":\"\",\"logprobs\":{\"tokens\":[]}}]}\n\n",
-            before,
-        ),
-        (
-            "data: {\"choices\":[{\"index\":0,\"text\":\"C\",\"logprobs\":{\"tokens\":[\"C\"]}}]}\n\n",
-            before + 1.,
-        ),
-    ] {
-        send(&tx, event).await;
-        read_until(&mut response, event).await;
-        assert_eq!(itl(&metrics.scrape().await), expected, "{event}");
+    for (path, field) in [(COMPLETIONS, "text"), (CHAT, "content"), (CHAT, "refusal")] {
+        let itl = |scrape: &str| sample(scrape, "itl_seconds_count", &[("route", path)]);
+        let before = itl(&metrics.scrape().await);
+        let body = if path == COMPLETIONS {
+            json!({"model":"test-model","prompt":"hello","stream":true,"logprobs":1})
+        } else {
+            json!({"model":"test-model","messages":[{"role":"user","content":"hello"}],"stream":true,"logprobs":true})
+        };
+        let request = post(&router, path, body);
+        let tx = stream_reply(worker.call().await);
+        let mut response = request.await.unwrap().error_for_status().unwrap();
+        // Read each event before sending the next to rule out coalescing.
+        for (text, tokens, samples) in [
+            ("A", vec!["A"], 0.),
+            ("", vec!["hidden"], 0.),
+            ("B", vec!["B"], 0.),
+            ("", vec![], 0.),
+            ("C", vec!["C"], 1.),
+        ] {
+            let choice = if path == COMPLETIONS {
+                json!({"index":0,"text":text,"logprobs":{"tokens":tokens}})
+            } else {
+                let entries = tokens
+                    .iter()
+                    .map(|token| json!({"token":token,"logprob":-0.1,"top_logprobs":[]}))
+                    .collect::<Vec<_>>();
+                json!({"index":0,"delta":{(field):text},"logprobs":{(field):entries}})
+            };
+            let event = json!({"choices":[choice]});
+            tx.send(Ok(Bytes::from(format!("data: {event}\n\n"))))
+                .await
+                .unwrap();
+            read_until(&mut response, "\n\n").await;
+            assert_eq!(
+                itl(&metrics.scrape().await),
+                before + samples,
+                "{path}: {event}"
+            );
+        }
+        send(&tx, "data: [DONE]\n\n").await;
+        drop(tx);
+        response.bytes().await.unwrap();
     }
-    send(&tx, "data: [DONE]\n\n").await;
-    drop(tx);
-    response.bytes().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -961,7 +963,7 @@ async fn scrape_http_inference_metrics() {
         pd(&metrics).await;
         chat_and_responses(&metrics).await;
         pd_responses_terminal(&metrics).await;
-        completion_itl_respects_hidden_tokens(&metrics).await;
+        logprob_itl_respects_hidden_tokens(&metrics).await;
     })
     .await
     .unwrap();
