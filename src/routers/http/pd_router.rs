@@ -68,6 +68,14 @@ impl PdAdminAuth {
     }
 }
 
+/// A server that passed its fallible add checks but is not yet registered;
+/// publication makes it selectable for routing.
+pub(crate) struct PreparedServer {
+    role: String,
+    url: String,
+    workers: Vec<Arc<dyn Worker>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PdRouterBase {
     pub(super) worker_auth: crate::backend::WorkerAuth,
@@ -627,6 +635,18 @@ impl PdRouterBase {
         url: String,
         worker_type: WorkerType,
     ) -> Result<String, PDRouterError> {
+        let prepared = self.prepare_server(&url, worker_type).await?;
+        self.publish_server(prepared)
+    }
+
+    /// Run a server's fallible add checks — health, worker labels, DP
+    /// discovery, duplicate detection — without registering anything, so
+    /// callers can stage state between the checks and publication.
+    pub(crate) async fn prepare_server(
+        &self,
+        url: &str,
+        worker_type: WorkerType,
+    ) -> Result<PreparedServer, PDRouterError> {
         let role = if worker_type == WorkerType::Decode {
             "decode"
         } else {
@@ -635,40 +655,36 @@ impl PdRouterBase {
         if let Some(reason) = self
             .epd
             .as_ref()
-            .and_then(|epd| epd.worker_error(&url, worker_type != WorkerType::Decode, self.dp_size))
+            .and_then(|epd| epd.worker_error(url, worker_type != WorkerType::Decode, self.dp_size))
         {
             return Err(PDRouterError::InvalidConfiguration { reason });
         }
         // Wait for the new server to be healthy
-        let api_key = self.worker_auth.key_for(&url);
-        self.wait_for_server_health(&url, api_key.as_deref())
-            .await?;
+        let api_key = self.worker_auth.key_for(url);
+        self.wait_for_server_health(url, api_key.as_deref()).await?;
         if self
             .epd
             .as_ref()
             .is_some_and(crate::config::EpdConfig::is_grpc)
         {
-            crate::backend::control::refuse_grpc_epd_without_prompt_media(
-                [url.as_str()],
-                &self.worker_auth,
-            )
-            .await
-            .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
+            crate::backend::control::refuse_grpc_epd_without_prompt_media([url], &self.worker_auth)
+                .await
+                .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
         }
 
         let metadata = probe_pd_worker(
-            &url,
-            self.probe_key(&url),
+            url,
+            self.probe_key(url),
             &worker_type,
             self.program_scheduling.as_deref(),
             self.dp_size,
         )
         .await
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
-        let dp_size = dp_utils::discover_dp_size(&self.client, &url, self.dp_size).await;
+        let dp_size = dp_utils::discover_dp_size(&self.client, url, self.dp_size).await;
         let embeds = worker_type != WorkerType::Decode;
         let workers = build_dp_workers(
-            &url,
+            url,
             dp_size,
             worker_type,
             api_key,
@@ -691,23 +707,38 @@ impl PdRouterBase {
             .iter()
             .any(|worker| self.worker_registry.get_by_url(worker.url()).is_some())
         {
-            return Err(PDRouterError::WorkerAlreadyExists { url });
+            return Err(PDRouterError::WorkerAlreadyExists {
+                url: url.to_string(),
+            });
         }
-        self.worker_registry
-            .register_pd_batch(&workers, self.program_scheduling.is_some())
-            .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
 
+        Ok(PreparedServer {
+            role: role.to_string(),
+            url: url.to_string(),
+            workers,
+        })
+    }
+
+    /// Register prepared workers and notify policies; the server becomes
+    /// selectable only here.
+    pub(crate) fn publish_server(&self, prepared: PreparedServer) -> Result<String, PDRouterError> {
+        self.worker_registry
+            .register_pd_batch(&prepared.workers, self.program_scheduling.is_some())
+            .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
         info!(
             "Added {} server {} as {} worker(s)",
-            role,
-            url,
-            workers.len()
+            prepared.role,
+            prepared.url,
+            prepared.workers.len()
         );
-        for worker in workers {
+        for worker in prepared.workers {
             self.notify_registered(worker);
         }
 
-        Ok(format!("Successfully added {} server: {}", role, url))
+        Ok(format!(
+            "Successfully added {} server: {}",
+            prepared.role, prepared.url
+        ))
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
