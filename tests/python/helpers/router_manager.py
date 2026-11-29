@@ -51,21 +51,24 @@ def _owns_listener(pid: int, port: int) -> Optional[bool]:
     if not os.path.exists("/proc/net/tcp"):
         return None
     inodes = set()
+    readable = False
     for table in ("/proc/net/tcp", "/proc/net/tcp6"):
         try:
             with open(table) as f:
                 rows = f.read().splitlines()[1:]
         except OSError:
             continue
+        readable = True
         for row in rows:
             # local_address is HEX_IP:HEX_PORT, st 0A is LISTEN, field 9 is inode.
             fields = row.split()
             if fields[3] == "0A" and int(fields[1].rsplit(":", 1)[1], 16) == port:
                 inodes.add(f"socket:[{fields[9]}]")
-    if not inodes:
-        # /health answered, so someone listens; tables that show nobody can't
-        # be trusted (e.g. a sandboxed /proc).
+    if not readable:
         return None
+    if not inodes:
+        # Not unknown: a squatter can answer /health and exit before this scan.
+        return False
     pids = [pid]
     while pids:
         p = pids.pop()

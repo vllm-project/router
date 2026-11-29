@@ -148,7 +148,20 @@ def test_tee_keeps_draining_when_mirroring_fails(monkeypatch, stderr):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="listener ownership uses /proc")
-def test_owns_listener_is_unknown_when_no_listener_is_listed():
+def test_owns_listener_is_false_when_no_listener_is_listed():
+    assert router_manager._owns_listener(os.getpid(), find_free_port()) is False
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="listener ownership uses /proc")
+def test_owns_listener_is_unknown_when_tables_are_unreadable(monkeypatch):
+    real_open = open
+
+    def deny_socket_tables(path, *args, **kwargs):
+        if path in ("/proc/net/tcp", "/proc/net/tcp6"):
+            raise PermissionError(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", deny_socket_tables)
     assert router_manager._owns_listener(os.getpid(), find_free_port()) is None
 
 
@@ -316,3 +329,60 @@ def test_start_router_closes_child_pipes(monkeypatch, tmp_path):
     while not handle.process.stdout.closed and time.monotonic() < deadline:
         time.sleep(0.05)
     assert handle.process.stdout.closed
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="listener ownership uses /proc")
+def test_start_router_ignores_health_from_squatter_that_exits(monkeypatch, tmp_path):
+    mark = tmp_path / "bind-failed"
+    sleep = "    time.sleep(0.5)\n"
+    assert SERVE.count(sleep) == 1
+    body = SERVE.replace(sleep, f"    open({str(mark)!r}, 'w').close()\n" + sleep)
+    release = router_manager.release_all_port_holders
+    squatters = []
+
+    def answer_once_then_exit(listener):
+        conn, _ = listener.accept()
+        # Answer only after the child's bind failed, and stop listening first,
+        # so the ownership scan sees no listener while the child still runs.
+        deadline = time.monotonic() + 5
+        while not mark.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        listener.close()
+        with conn:
+            conn.recv(65536)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+
+    def release_then_squat_api_port(holders):
+        port = holders[0].getsockname()[1] if holders else None
+        release(holders)
+        if port and not squatters:
+            listener = socket.create_server(("127.0.0.1", port))
+            squatters.append(
+                threading.Thread(target=answer_once_then_exit, args=(listener,))
+            )
+            squatters[0].start()
+
+    popen = subprocess.Popen
+    procs = []
+
+    def record_popen(*args, **kwargs):
+        procs.append(popen(*args, **kwargs))
+        return procs[-1]
+
+    monkeypatch.setattr(
+        router_manager, "release_all_port_holders", release_then_squat_api_port
+    )
+    monkeypatch.setattr(router_manager.subprocess, "Popen", record_popen)
+    manager = router_manager.RouterManager()
+    try:
+        handle = manager.start_router(
+            router_bin=_fake_router(tmp_path, body), timeout=10
+        )
+        assert mark.exists()
+        assert len(procs) == 2
+        assert procs[0].returncode == 1
+        assert handle.process is procs[1]
+    finally:
+        manager.stop_all()
+        for squatter in squatters:
+            squatter.join(timeout=5)
