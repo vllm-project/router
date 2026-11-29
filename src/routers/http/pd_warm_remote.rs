@@ -887,6 +887,12 @@ pub(super) async fn execute(
                 warm_remote.invalidate_target(&p.base_url, p.dp_rank);
                 return Err(ExecuteError::Reselect);
             }
+            if runtime.worker_registry.revision() != topology_revision {
+                warm_remote.invalidate_target(&p.base_url, p.dp_rank);
+                return Err(ExecuteError::Failed(
+                    "P epoch changed after capacity wait".into(),
+                ));
+            }
             let current_pe = warm_remote
                 .identify(client, p, headers, topology_revision)
                 .await;

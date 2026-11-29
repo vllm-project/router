@@ -1758,3 +1758,82 @@ async fn cold_fallback_reselects_when_prefill_is_overwritten_in_place_at_same_ur
 async fn warm_probe_200_reselects_when_prefill_is_replaced_at_same_url_during_probe() {
     run_same_url_incarnation_replacement_test(true, None).await;
 }
+
+#[tokio::test]
+async fn capacity_wait_skips_capability_probe_when_topology_revision_changes() {
+    let p0 = engine(true, false, false).await;
+    let p1 = engine(true, false, false).await;
+    let d = engine(false, false, false).await;
+    let policy = RecordingPrefill::pinned_first(true, false, true);
+    let (r, registry) = router_with_registry_policy_and_queue_timeout(
+        &[&p0, &p1],
+        &d,
+        policy,
+        false,
+        json!({"max_prefill_requests_per_target": 1, "capability_cache_seconds": 0.0}),
+        2.0,
+    )
+    .await;
+    let r = Arc::new(r);
+    let p0_worker = registry.get_by_url(&p0.url).expect("p0 worker registered");
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *p0.state.prefill_gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+
+    let r1 = Arc::clone(&r);
+    let req1 = tokio::spawn(async move {
+        send_completion(
+            &r1,
+            None,
+            completion_body("rev-hold", &[10, 11, 12], true, false),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("timed out waiting for req1 to enter prefill gate");
+    let probes_before_wait = p0.state.capability_probes.load(Ordering::SeqCst);
+    assert_eq!(p0_worker.load(), 1);
+
+    let r2 = Arc::clone(&r);
+    let req2 = tokio::spawn(async move {
+        send_completion(
+            &r2,
+            None,
+            completion_body("rev-wait", &[20, 21, 22], true, false),
+        )
+        .await
+    });
+    wait_for_worker_load(p0_worker.as_ref(), 2, true).await;
+    // Allow req2 to park on reserve_prefill_until before bumping topology revision.
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    let probes_while_waiting = p0.state.capability_probes.load(Ordering::SeqCst);
+
+    let unrelated: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+        "http://127.0.0.1:19999".to_string(),
+        WorkerType::Decode,
+    ));
+    registry.register(unrelated);
+    release.notify_one();
+
+    let (status1, _, body1) = req1.await.unwrap();
+    assert!(
+        status1 == StatusCode::OK || status1 == StatusCode::SERVICE_UNAVAILABLE,
+        "unexpected holding request status {status1}: {}",
+        String::from_utf8_lossy(&body1)
+    );
+    let (status2, _, body2) = req2.await.unwrap();
+    assert_eq!(status2, StatusCode::SERVICE_UNAVAILABLE);
+    let body2_text = String::from_utf8_lossy(&body2);
+    assert!(
+        body2_text.contains("P epoch changed after capacity wait"),
+        "expected epoch mismatch error, got: {body2_text}"
+    );
+    assert_eq!(p0.state.calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        p0.state.capability_probes.load(Ordering::SeqCst),
+        probes_while_waiting,
+        "unexpected /pd_capabilities RPC after topology revision changed during capacity wait (before={probes_before_wait}, waiting={probes_while_waiting})"
+    );
+}
