@@ -248,7 +248,15 @@ impl SourceBinding {
                 block_size,
                 prompt_cap as u64,
             );
-            if hits.is_empty() || !self.snapshot_is_current(&snapshot) {
+            drop(claims);
+            if hits.is_empty() && cache.lookup_rejected.is_none() {
+                return None;
+            }
+            if !self.snapshot_is_current(&snapshot) {
+                cache.reject_lookup();
+                return None;
+            }
+            if hits.is_empty() {
                 return None;
             }
             return Some(PlacementMatch { hits, snapshot });
@@ -299,6 +307,8 @@ impl Hash for PromptKey<'_> {
 #[derive(Default)]
 pub struct RequestHashCache<'a> {
     pub(crate) placement: Option<Vec<PlacementEvidence>>,
+    /// Optional per-lookup check distinguishing rejected evidence from a miss.
+    pub(crate) lookup_rejected: Option<bool>,
     /// Lower bound used only for the initial trust check within this routing stage.
     pub(crate) first_trust_check: Option<std::time::Instant>,
     /// A single candidate reads its own source snapshot without collecting other ranks.
@@ -321,6 +331,12 @@ struct PreparedChain {
 }
 
 impl<'a> RequestHashCache<'a> {
+    pub(in crate::kv_index) fn reject_lookup(&mut self) {
+        if let Some(rejected) = &mut self.lookup_rejected {
+            *rejected = true;
+        }
+    }
+
     pub(crate) fn for_single_target() -> Self {
         Self {
             single_target: true,

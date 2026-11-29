@@ -29,10 +29,29 @@ fn hybrid_freshness_expires_recovers_and_never_reactivates_retired_worker() {
     let active = Arc::new(AtomicBool::new(true));
     let lifecycle = Arc::new(WorkerLifecycle::new(active.clone(), true, None));
     lifecycle.state.lock().verified_at = Instant::now() - Duration::from_secs(6);
-    let provider = LayoutWorkerProvider {
-        indexes: HashMap::default(),
-        lifecycle,
-    };
+    let mut indexes = HashMap::default();
+    indexes.insert(
+        0,
+        Arc::new(full_binding(
+            crate::kv_index::RoutableTarget {
+                instance_id: Arc::from("worker"),
+                dp_rank: 0,
+            },
+            16,
+        )),
+    );
+    let provider = LayoutWorkerProvider { indexes, lifecycle };
+    assert!(!provider.current(0)); // Missing info despite an active rank.
+    provider.lifecycle.state.lock().info = Some(WorkerKvInfo {
+        ranks: vec![0],
+        cache_key: Some(CacheKey {
+            model: Arc::from("model"),
+            block_size: 16,
+        }),
+        ..WorkerKvInfo::default()
+    });
+    assert!(provider.current(0));
+    assert!(!provider.current(1));
     assert!(!provider.is_trusted());
     assert!(provider.lifecycle.expire_if_needed());
     assert!(active.load(Ordering::Acquire));
@@ -43,6 +62,7 @@ fn hybrid_freshness_expires_recovers_and_never_reactivates_retired_worker() {
         SourceAction::Keep
     );
     assert!(!provider.is_trusted());
+    assert!(provider.current(0)); // Trust loss is not retirement.
     assert_eq!(
         provider
             .lifecycle
@@ -60,11 +80,7 @@ fn hybrid_freshness_expires_recovers_and_never_reactivates_retired_worker() {
             .observe_layout(&StaticHybridMatch::Unavailable(SourcesProbe::Unsupported)),
         SourceAction::Recover
     );
-    let revision = {
-        let mut state = provider.lifecycle.state.lock();
-        state.info = Some(WorkerKvInfo::default());
-        state.revision
-    };
+    let revision = provider.lifecycle.state.lock().revision;
     assert!(!provider.lifecycle.finish_layout_recovery(false));
     {
         let state = provider.lifecycle.state.lock();
@@ -79,6 +95,7 @@ fn hybrid_freshness_expires_recovers_and_never_reactivates_retired_worker() {
     );
     assert!(!active.load(Ordering::Acquire));
     assert!(!provider.is_trusted());
+    assert!(!provider.current(0));
 }
 
 #[test]
@@ -102,8 +119,9 @@ use super::lifecycle::SourceAction;
 use super::probe::worker_descriptor;
 use super::reconcile::{bound_source_moved, probe_keeps_trust, probe_renews_trust, BoundSource};
 use super::*;
-use crate::kv_index::source::test_support::{event_payload, full_store};
+use crate::kv_index::source::test_support::{event_payload, full_binding, full_store};
 use crate::kv_index::wire::KVEvent;
+use crate::policies::RegistrationCurrent;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -1255,7 +1273,14 @@ async fn failed_readd_preserves_the_active_binding_and_success_fences_it() {
         )
         .unwrap();
 
-    let provider = supervisor.match_provider_for_worker(worker).unwrap();
+    let registration = supervisor.worker_registration_for_worker(worker).unwrap();
+    let provider = registration.provider.unwrap();
+    let current = registration.current.unwrap();
+    assert!(std::ptr::addr_eq(
+        Arc::as_ptr(&provider),
+        Arc::as_ptr(&current)
+    ));
+    assert!(current.current(0));
     let active = supervisor.installed.workers.lock()[worker].active.clone();
     boundary_subscription(&publisher, "kv", true).await;
     finish_empty_startup_replay(&replay).await;
@@ -1275,10 +1300,15 @@ async fn failed_readd_preserves_the_active_binding_and_success_fences_it() {
     assert!(error.contains("live KV streams") || error.contains("KV replay endpoints"));
     assert!(active.load(Ordering::Acquire));
     assert!(hit());
+    assert!(current.current(0));
 
     supervisor.install_worker(worker, initial()).unwrap();
     assert!(!active.load(Ordering::Acquire));
     assert!(!hit());
+    assert!(!current.current(0));
+    let replacement = &supervisor.worker_registrations()[worker];
+    assert_ne!(registration.revision, replacement.revision);
+    assert!(replacement.current.as_ref().unwrap().current(0));
     assert!(supervisor.match_provider_for_worker(neighbor).is_some());
     supervisor.shutdown();
 }
@@ -2215,6 +2245,9 @@ async fn load_only_registration_replaces_binding_and_preserves_model_aliases() {
 
 #[tokio::test]
 async fn failed_reregistration_revokes_only_the_incompatible_rank() {
+    use crate::core::{BasicWorker, Worker, WorkerType};
+    use crate::policies::{KvAwareOps, KvAwarePolicy, KvRequestTokens, SelectionIdentity};
+
     let worker = HashAdmissionWorker::start(2, METRICS_ONLY).await;
     let supervisor = &worker.supervisor;
     let url = worker.url.as_str();
@@ -2223,7 +2256,11 @@ async fn failed_reregistration_revokes_only_the_incompatible_rank() {
         2
     );
     let previous = supervisor.lifecycle_for_worker(url);
-    let provider = supervisor.match_provider_for_worker(url).unwrap();
+    let registration = supervisor.worker_registration_for_worker(url).unwrap();
+    let provider = registration.provider.unwrap();
+    let current = registration.current.unwrap();
+    assert!(current.current(0));
+    assert!(current.current(1));
     let prompt = [1; 17];
     let hit = |rank| !provider.matches(&prompt, 16, None, rank).is_empty();
     let mut store = full_store(&prompt[..16], 16, None);
@@ -2243,6 +2280,39 @@ async fn failed_reregistration_revokes_only_the_incompatible_rank() {
     }
     wait_for(|| hit(0) && hit(1)).await;
 
+    // Exercise the Regular policy's single-rank binding to rank zero with
+    // the very same provider that serves the supervisor's peer rank.
+    let policy = KvAwarePolicy::default();
+    let worker_handle: Arc<dyn Worker> =
+        Arc::new(BasicWorker::new(url.to_owned(), WorkerType::Regular));
+    let workers = std::slice::from_ref(&worker_handle);
+    let mut info = registration.info.unwrap();
+    info.ranks.retain(|&rank| rank == 0);
+    policy.register_history_worker(
+        &worker_handle,
+        Some(&info),
+        Some(provider.clone()),
+        Some(current.clone()),
+    );
+    let model = info.cache_key.as_ref().unwrap().model.as_ref();
+    let captured = policy.capture_completion_history(workers, model).unwrap();
+    let select = |capture| {
+        let (mut receipt, observation) = policy
+            .select_with_history(
+                workers,
+                KvRequestTokens::Shared(Some(&prompt)),
+                None,
+                Some(capture),
+                SelectionIdentity::default(),
+                &[],
+            )
+            .unwrap();
+        receipt.slot.take().unwrap().release();
+        worker_handle.decrement_load();
+        observation
+    };
+    let late_observation = select(&captured).unwrap();
+
     let incompatible = METRICS_ONLY.replace("sha256_cbor", "sha256");
     *worker.metrics.lock() = incompatible.clone();
     let sources = worker.sources.lock().clone();
@@ -2251,6 +2321,15 @@ async fn failed_reregistration_revokes_only_the_incompatible_rank() {
     assert!(error.contains("invalid KV replay endpoint"), "{error}");
     assert!(!hit(0));
     assert!(hit(1));
+    assert!(!current.current(0));
+    assert!(current.current(1));
+    assert!(select(&captured).is_none());
+    assert!(select(&policy.capture_completion_history(workers, model).unwrap()).is_none());
+    policy.observe_completion_milestone(worker_handle.as_ref(), late_observation);
+    assert_eq!(
+        policy.observed_completion_prefix(worker_handle.as_ref(), &prompt),
+        0
+    );
     assert!(!supervisor.workers_have_cache_bindings([(url, 0)].into_iter()));
     assert!(supervisor.workers_have_cache_bindings([(url, 1)].into_iter()));
 
@@ -2629,7 +2708,9 @@ async fn descriptor_failures_preserve_then_retire_and_rebuild_the_same_source_re
 #[test]
 fn placement_evidence_comes_from_the_accepted_retry() {
     use crate::kv_index::source::test_support::{event_batch, full_binding, full_store, warm_full};
+    use crate::kv_index::storage::source_transaction::StreamPhase;
     use crate::kv_index::{KVEvent, RequestHashCache, RoutableTarget};
+    use crate::policies::TieredMatchProvider;
 
     let lifecycle = WorkerLifecycle::new(Arc::new(AtomicBool::new(true)), true, None);
     let source = full_binding(
@@ -2644,6 +2725,7 @@ fn placement_evidence_comes_from_the_accepted_retry() {
     warm_full(&source, 0, &prompt[..32]);
     let mut cache = RequestHashCache::for_single_target();
     cache.placement = Some(Vec::new());
+    cache.lookup_rejected = Some(false);
 
     let mut calls = 0;
     let hits = lifecycle.match_rank(&source, &mut cache, |cache| {
@@ -2666,9 +2748,73 @@ fn placement_evidence_comes_from_the_accepted_retry() {
 
     assert_eq!(calls, 2);
     assert_eq!(hits[0].segments, [(0, 2)]);
-    let evidence = cache.placement.unwrap();
+    assert_eq!(cache.lookup_rejected, Some(false));
+    let evidence = cache.placement.as_ref().unwrap();
     assert_eq!(evidence.len(), 1);
     assert!(!evidence[0].is_revoked());
+
+    for (trusted, rejected) in [(true, false), (false, true)] {
+        lifecycle.state.lock().trusted = trusted;
+        let miss = [99; 33];
+        let mut cache = RequestHashCache::for_single_target();
+        cache.placement = Some(Vec::new());
+        cache.lookup_rejected = Some(false);
+        assert!(lifecycle
+            .match_rank(&source, &mut cache, |cache| {
+                source.lookup_placement(&miss, 16, None, 0, cache)
+            })
+            .is_empty());
+        assert_eq!(cache.lookup_rejected, Some(rejected));
+        assert!(cache.placement.unwrap().is_empty());
+    }
+
+    lifecycle.state.lock().trusted = true;
+    // A peer enables shared page evidence instead of the single-source snapshot.
+    let peer = full_binding(
+        RoutableTarget {
+            instance_id: "peer".into(),
+            dp_rank: 0,
+        },
+        16,
+    )
+    .with_shared_index(source.index.clone());
+    peer.begin_empty(0);
+    assert_eq!(
+        source.matches_with_cache(&prompt, 16, None, 0, &mut RequestHashCache::default())[0]
+            .segments,
+        [(0, 2)]
+    );
+    let generation = source.control.generation();
+    let mut cache = RequestHashCache::default();
+    cache.placement = Some(Vec::new());
+    cache.lookup_rejected = Some(false);
+    let hits = lifecycle.match_rank(&source, &mut cache, |cache| {
+        // Interleave the lookup between the index suspension and stream hiding
+        // steps of continuous replay, then finish replay before the trust check.
+        source
+            .index
+            .suspend_source(&source.target.instance_id, source.target.dp_rank);
+        assert_eq!(source.control.generation(), generation);
+        let hit = source.lookup_placement(&prompt, 16, None, 0, cache);
+        assert!(hit.is_none());
+        assert_eq!(cache.lookup_rejected, Some(false));
+        let next_seq = source.with_stream_batch(|state, _tx| {
+            state.hide();
+            state.phase = StreamPhase::Replaying;
+            state.next_seq.unwrap()
+        });
+        source.finish_replay(next_seq).unwrap();
+        hit
+    });
+    assert!(hits.is_empty());
+    assert!(cache.placement.unwrap().is_empty());
+    assert_eq!(cache.lookup_rejected, Some(true));
+    assert_eq!(source.control.generation(), generation);
+    assert_eq!(
+        source.matches_with_cache(&prompt, 16, None, 0, &mut RequestHashCache::default())[0]
+            .segments,
+        [(0, 2)]
+    );
 }
 
 #[test]
@@ -2687,7 +2833,7 @@ fn rank_credit_does_not_cross_revocation_and_empty_replay() {
     let tokens = vec![42; 17];
     let mut cache = crate::kv_index::RequestHashCache::for_single_target();
     let mut calls = 0;
-    let scored = lifecycle.read_rank(&source, None, Instant::now, || {
+    let scored = lifecycle.read_rank(&source, None, Instant::now, None, || {
         calls += 1;
         if calls == 1 {
             lifecycle.state.lock().trusted = false;
@@ -2735,6 +2881,7 @@ fn renewed_grants_do_not_price_pages_seen_only_after_expiry() {
             &source,
             Some(clock.get()),
             || clock.get(),
+            None,
             || {
                 calls += 1;
                 if calls == 2 && !repeat {
