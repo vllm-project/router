@@ -49,9 +49,6 @@ pub struct WorkerRegistry {
     /// All workers indexed by ID
     workers: Arc<DashMap<WorkerId, Arc<dyn Worker>>>,
 
-    /// Workers indexed by model ID (stores WorkerId for reference)
-    model_workers: Arc<DashMap<String, Vec<WorkerId>>>,
-
     /// Optimized model index for O(1) lookups (stores Arc<dyn Worker> directly)
     model_index: ModelIndex,
 
@@ -81,7 +78,6 @@ impl WorkerRegistry {
     pub fn new() -> Self {
         Self {
             workers: Arc::new(DashMap::new()),
-            model_workers: Arc::new(DashMap::new()),
             model_index: Arc::new(DashMap::new()),
             type_workers: Arc::new(DashMap::new()),
             connection_workers: Arc::new(DashMap::new()),
@@ -108,74 +104,38 @@ impl WorkerRegistry {
                 .push(worker_id.clone());
         }
 
-        // Retire the previous writer before enabling the replacement. Retirement
-        // takes the same lock as publication, so an in-progress old write must
-        // finish before the new instance publishes its initial/current load.
+        let previous = self.get(&worker_id);
         let worker_type = worker.worker_type();
         let connection_mode = worker.connection_mode();
-        let (replaces_same_model, replaces_same_type, replaces_same_connection) =
-            if let Some(previous) = self.get(&worker_id) {
-                previous.set_load_metrics_enabled(false);
-                let previous_type = previous.worker_type();
-                let previous_connection = previous.connection_mode();
-                let same_model = previous.model_id() == worker.model_id();
-                let same_type = previous_type == worker_type;
-                let same_connection = previous_connection == connection_mode;
+        let mut replaces_same_type = false;
+        let mut replaces_same_connection = false;
 
-                // Keep unchanged entries visible during load publication. Their
-                // WorkerId will resolve to the new instance once workers is updated.
-                if !same_model {
-                    self.remove_model_indexes(&worker_id, previous.as_ref());
-                }
-                if !same_type {
-                    self.remove_type_index(&worker_id, &previous_type);
-                }
-                if !same_connection {
-                    self.remove_connection_index(&worker_id, &previous_connection);
-                }
-                (same_model, same_type, same_connection)
-            } else {
-                (false, false, false)
-            };
-        worker.set_load_metrics_enabled(true);
-
-        // Store worker only after its initial metric has been published.
-        self.workers.insert(worker_id.clone(), worker.clone());
-
-        // Update URL mapping
-        self.url_to_id
-            .insert(worker.url().to_string(), worker_id.clone());
-
-        // Update model index (both ID-based and optimized)
-        let model_id = worker.model_id().to_string();
-        if !replaces_same_model {
-            self.model_workers
-                .entry(model_id.clone())
-                .or_default()
-                .push(worker_id.clone());
+        // Keep publishing in-flight load on this URL through the handoff.
+        // Initial publication can wait for earlier writes; leave all routing
+        // entries visible until that completes.
+        let previous_load = previous.as_deref().and_then(Worker::load_state);
+        if let Some(load) = worker.load_state() {
+            load.register(previous_load);
+        } else if let Some(load) = previous_load {
+            load.retire();
         }
 
-        {
-            let model_entry = self
-                .model_index
-                .entry(model_id)
-                .or_insert_with(|| Arc::new(RwLock::new(Vec::new())));
-            let mut model_workers = model_entry
-                .write()
-                .expect("RwLock for model_index is poisoned");
-            // Same-model replacement must keep the pool visible to readers that
-            // do not take mutation_lock. Swap the Arc under the index write lock.
-            let existing = if replaces_same_model {
-                model_workers.iter_mut().find(|w| w.url() == worker.url())
-            } else {
-                None
-            };
-            if let Some(existing) = existing {
-                *existing = worker.clone();
-            } else {
-                model_workers.push(worker.clone());
+        if let Some(previous) = &previous {
+            let previous_type = previous.worker_type();
+            let previous_connection = previous.connection_mode();
+            replaces_same_type = previous_type == worker_type;
+            replaces_same_connection = previous_connection == connection_mode;
+            if !replaces_same_type {
+                self.remove_type_index(&worker_id, &previous_type);
+            }
+            if !replaces_same_connection {
+                self.remove_connection_index(&worker_id, &previous_connection);
             }
         }
+
+        self.publish_worker(&worker_id, &worker, previous.as_deref());
+        self.url_to_id
+            .insert(worker.url().to_string(), worker_id.clone());
 
         if !replaces_same_type {
             self.type_workers
@@ -199,21 +159,45 @@ impl WorkerRegistry {
         worker_id
     }
 
-    /// Caller must hold mutation_lock while changing the secondary indexes.
-    fn remove_model_indexes(&self, worker_id: &WorkerId, worker: &dyn Worker) {
-        // Remove from model index (both ID-based and optimized)
-        if let Some(mut model_workers) = self.model_workers.get_mut(worker.model_id()) {
-            model_workers.retain(|id| id != worker_id);
-        }
+    /// Publish the replacement while holding the affected model pools' write locks.
+    /// Readers see the old model until the active worker changes.
+    fn publish_worker(
+        &self,
+        worker_id: &WorkerId,
+        worker: &Arc<dyn Worker>,
+        previous: Option<&dyn Worker>,
+    ) {
+        let model_entry = self
+            .model_index
+            .entry(worker.model_id().to_string())
+            .or_default()
+            .clone();
+        let old_model_entry = previous
+            .filter(|old| old.model_id() != worker.model_id())
+            .and_then(|old| {
+                self.model_index
+                    .get(old.model_id())
+                    .map(|entry| entry.clone())
+            });
+        let mut old_workers = old_model_entry
+            .as_ref()
+            .map(|entry| entry.write().expect("RwLock for model_index is poisoned"));
+        let mut model_workers = model_entry
+            .write()
+            .expect("RwLock for model_index is poisoned");
 
-        // Remove from optimized model index
-        if let Some(model_index_entry) = self.model_index.get(worker.model_id()) {
-            let worker_url = worker.url();
-            model_index_entry
-                .write()
-                .expect("RwLock for model_index is poisoned")
-                .retain(|w| w.url() != worker_url);
+        if let Some(old_workers) = &mut old_workers {
+            old_workers.retain(|old| old.url() != worker.url());
         }
+        if let Some(existing) = model_workers
+            .iter_mut()
+            .find(|old| old.url() == worker.url())
+        {
+            *existing = worker.clone();
+        } else {
+            model_workers.push(worker.clone());
+        }
+        self.workers.insert(worker_id.clone(), worker.clone());
     }
 
     /// Caller must hold mutation_lock while changing the secondary indexes.
@@ -238,24 +222,30 @@ impl WorkerRegistry {
 
     /// Caller must hold mutation_lock throughout the topology change.
     fn remove_locked(&self, worker_id: &WorkerId) -> Option<Arc<dyn Worker>> {
-        if let Some((_, worker)) = self.workers.remove(worker_id) {
-            worker.set_load_metrics_enabled(false);
-            // Remove from URL mapping
-            self.url_to_id.remove(worker.url());
-
-            self.remove_model_indexes(worker_id, worker.as_ref());
-            self.remove_type_index(worker_id, &worker.worker_type());
-            self.remove_connection_index(worker_id, &worker.connection_mode());
-            self.registration_order
-                .write()
-                .expect("RwLock for registration_order is poisoned")
-                .retain(|id| id != worker_id);
-
-            self.notify_worker_state_change();
-            Some(worker)
-        } else {
-            None
+        let worker = self.get(worker_id)?;
+        {
+            let entry = self.model_index.get(worker.model_id());
+            let mut model_workers = entry
+                .as_ref()
+                .map(|entry| entry.write().expect("RwLock for model_index is poisoned"));
+            self.workers.remove(worker_id);
+            if let Some(model_workers) = &mut model_workers {
+                model_workers.retain(|old| old.url() != worker.url());
+            }
         }
+        if let Some(load) = worker.load_state() {
+            load.retire();
+        }
+        self.url_to_id.remove(worker.url());
+        self.remove_type_index(worker_id, &worker.worker_type());
+        self.remove_connection_index(worker_id, &worker.connection_mode());
+        self.registration_order
+            .write()
+            .expect("RwLock for registration_order is poisoned")
+            .retain(|id| id != worker_id);
+
+        self.notify_worker_state_change();
+        Some(worker)
     }
 
     /// Remove a worker by URL
@@ -280,10 +270,7 @@ impl WorkerRegistry {
 
     /// Get all workers for a model
     pub fn get_by_model(&self, model_id: &str) -> Vec<Arc<dyn Worker>> {
-        self.model_workers
-            .get(model_id)
-            .map(|ids| ids.iter().filter_map(|id| self.get(id)).collect())
-            .unwrap_or_default()
+        self.get_by_model_fast(model_id)
     }
 
     /// Get all workers for a model (O(1) optimized version)
@@ -380,9 +367,14 @@ impl WorkerRegistry {
 
     /// Get all model IDs with workers
     pub fn get_models(&self) -> Vec<String> {
-        self.model_workers
+        self.model_index
             .iter()
-            .filter(|entry| !entry.value().is_empty())
+            .filter(|entry| {
+                !entry
+                    .read()
+                    .expect("RwLock for model_index is poisoned")
+                    .is_empty()
+            })
             .map(|entry| entry.key().clone())
             .collect()
     }
@@ -639,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_worker_cannot_overwrite_new_worker_load_gauge() {
+    fn replacement_gauge_counts_both_worker_generations() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
@@ -655,14 +647,14 @@ mod tests {
         assert_eq!(registry.register(current.clone()), id);
         current.increment_load();
         current.increment_load();
-        assert_load_sample(&handle, 2);
+        assert_load_sample(&handle, 3);
 
         old_clone.decrement_load();
         assert_eq!(old.load(), 0);
         assert_load_sample(&handle, 2);
         old.increment_load();
         assert_eq!(old.load(), 1);
-        assert_load_sample(&handle, 2);
+        assert_load_sample(&handle, 3);
         old.reset_load();
         assert_eq!(old.load(), 0);
         assert_load_sample(&handle, 2);
@@ -684,18 +676,23 @@ mod tests {
         ));
         registry.register(old.clone());
         old.increment_load();
+        let replacement = Arc::new(BasicWorker::new(old.url().into(), WorkerType::Regular));
+        registry.register(replacement.clone());
+        replacement.increment_load();
+        assert_load_sample(&handle, 2);
         registry.remove_by_url(old.url()).unwrap();
         assert_load_sample(&handle, 0);
         let current = Arc::new(BasicWorker::new(old.url().into(), WorkerType::Regular));
         registry.register(current.clone());
         current.increment_load();
         old.decrement_load();
+        replacement.decrement_load();
         assert_eq!(old.load(), 0);
         assert_load_sample(&handle, 1);
     }
 
     #[test]
-    fn concurrent_registrations_leave_one_load_gauge_owner() {
+    fn concurrent_registrations_share_one_load_gauge() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
@@ -719,12 +716,15 @@ mod tests {
             }
         });
         assert_eq!(registry.get_all().len(), 1);
+        assert_load_sample(&handle, workers.len());
         let current = registry.get_by_url("http://lifecycle:8000").unwrap();
+        let mut remaining = workers.len();
         for worker in &workers {
             if !Arc::ptr_eq(worker, &current) {
                 worker.decrement_load();
                 assert_eq!(worker.load(), 0);
-                assert_load_sample(&handle, 1);
+                remaining -= 1;
+                assert_load_sample(&handle, remaining);
             }
         }
         current.decrement_load();

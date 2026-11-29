@@ -81,10 +81,11 @@ pub trait Worker: Send + Sync + fmt::Debug {
         // Workers that track load should override this
     }
 
-    /// Transfer load-metric ownership on registry registration or retirement.
-    /// Implementations publishing load must serialize this with load transitions;
-    /// retired workers still update their own counters for in-flight requests.
-    fn set_load_metrics_enabled(&self, _enabled: bool) {}
+    /// Load state used by the registry to keep the URL gauge across replacements.
+    #[doc(hidden)]
+    fn load_state(&self) -> Option<&WorkerLoad> {
+        None
+    }
 
     /// Get the number of processed requests
     fn processed_requests(&self) -> usize;
@@ -305,18 +306,86 @@ pub struct WorkerMetadata {
     pub health_config: HealthConfig,
 }
 
+/// Per-instance load, with a gauge shared by registered generations of a URL.
+#[doc(hidden)]
+pub struct WorkerLoad {
+    counter: AtomicUsize,
+    key: metrics::Key,
+    // Serialize local transitions with attaching this instance to a URL gauge.
+    // None in the shared total means the URL was removed from the registry.
+    gauge: parking_lot::Mutex<Arc<parking_lot::Mutex<Option<usize>>>>,
+}
+
+impl WorkerLoad {
+    fn new(url: &str) -> Self {
+        Self {
+            counter: AtomicUsize::new(0),
+            key: RouterMetrics::worker_load_key(url),
+            gauge: parking_lot::Mutex::new(Arc::new(parking_lot::Mutex::new(Some(0)))),
+        }
+    }
+
+    fn current(&self) -> usize {
+        self.counter.load(Ordering::Relaxed)
+    }
+
+    fn update(&self, change: impl FnOnce(usize) -> Option<usize>) {
+        let gauge = self.gauge.lock();
+        let previous = self.current();
+        if let Some(load) = change(previous) {
+            self.counter.store(load, Ordering::Relaxed);
+            if let Some(total) = gauge.lock().as_mut() {
+                *total = *total - previous + load;
+                RouterMetrics::set_worker_load_by_key(&self.key, *total);
+            }
+        }
+    }
+
+    pub(super) fn register(&self, previous: Option<&Self>) {
+        let previous_gauge = previous
+            .filter(|previous| !std::ptr::eq(*previous, self))
+            .map(|previous| previous.gauge.lock().clone());
+        let mut gauge = self.gauge.lock();
+        if let Some(previous_gauge) = previous_gauge {
+            if !Arc::ptr_eq(&gauge, &previous_gauge) {
+                let mut shared = previous_gauge.lock();
+                let total = shared
+                    .as_mut()
+                    .expect("registered worker has an active gauge");
+                *total += self.current();
+                RouterMetrics::set_worker_load_by_key(&self.key, *total);
+                drop(shared);
+                *gauge = previous_gauge;
+                return;
+            }
+        }
+        let shared = gauge.lock();
+        if let Some(total) = *shared {
+            RouterMetrics::set_worker_load_by_key(&self.key, total);
+        } else {
+            drop(shared);
+            let load = self.current();
+            *gauge = Arc::new(parking_lot::Mutex::new(Some(load)));
+            RouterMetrics::set_worker_load_by_key(&self.key, load);
+        }
+    }
+
+    pub(super) fn retire(&self) {
+        let gauge = self.gauge.lock();
+        let mut total = gauge.lock();
+        if total.take().is_some() {
+            RouterMetrics::set_worker_load_by_key(&self.key, 0);
+        }
+    }
+}
+
 /// Basic worker implementation
 #[derive(Clone)]
 pub struct BasicWorker {
     metadata: WorkerMetadata,
     dp_size: Option<usize>,
     api_key: Option<Arc<str>>,
-    load_counter: Arc<AtomicUsize>,
-    /// Cache the metric label once; load transitions run for every request.
-    load_gauge_key: metrics::Key,
-    /// Serialize transitions, publication and retirement across all clones.
-    /// The flag prevents retired instances from writing a replacement's series.
-    load_publish_lock: Arc<parking_lot::Mutex<bool>>,
+    load: Arc<WorkerLoad>,
     processed_counter: Arc<AtomicUsize>,
     healthy: Arc<AtomicBool>,
     consecutive_failures: Arc<AtomicUsize>,
@@ -358,9 +427,7 @@ impl BasicWorker {
             metadata,
             dp_size: None,
             api_key: None,
-            load_counter: Arc::new(AtomicUsize::new(0)),
-            load_gauge_key: RouterMetrics::worker_load_key(&url),
-            load_publish_lock: Arc::new(parking_lot::Mutex::new(true)),
+            load: Arc::new(WorkerLoad::new(&url)),
             processed_counter: Arc::new(AtomicUsize::new(0)),
             healthy: Arc::new(AtomicBool::new(true)),
             consecutive_failures: Arc::new(AtomicUsize::new(0)),
@@ -507,50 +574,23 @@ impl Worker for BasicWorker {
     }
 
     fn load(&self) -> usize {
-        self.load_counter.load(Ordering::Relaxed)
+        self.load.current()
     }
 
     fn increment_load(&self) {
-        let publishing = self.load_publish_lock.lock();
-        let load = self.load_counter.fetch_add(1, Ordering::Relaxed) + 1;
-        if *publishing {
-            RouterMetrics::set_worker_load_by_key(&self.load_gauge_key, load);
-        }
+        self.load.update(|load| Some(load + 1));
     }
 
     fn decrement_load(&self) {
-        let publishing = self.load_publish_lock.lock();
-        // Publish only a successful release. The update closure may be retried,
-        // so derive the sample from the committed previous value.
-        if let Ok(previous) =
-            self.load_counter
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                    current.checked_sub(1)
-                })
-        {
-            if *publishing {
-                RouterMetrics::set_worker_load_by_key(&self.load_gauge_key, previous - 1);
-            }
-        }
+        self.load.update(|load| load.checked_sub(1));
     }
 
     fn reset_load(&self) {
-        let publishing = self.load_publish_lock.lock();
-        self.load_counter.store(0, Ordering::Relaxed);
-        if *publishing {
-            RouterMetrics::set_worker_load_by_key(&self.load_gauge_key, 0);
-        }
+        self.load.update(|_| Some(0));
     }
 
-    fn set_load_metrics_enabled(&self, enabled: bool) {
-        let mut publishing = self.load_publish_lock.lock();
-        if enabled || *publishing {
-            // Retirement waits for every earlier publication, then clears the
-            // series before a new instance is allowed to publish its load.
-            let load = if enabled { self.load() } else { 0 };
-            RouterMetrics::set_worker_load_by_key(&self.load_gauge_key, load);
-        }
-        *publishing = enabled;
+    fn load_state(&self) -> Option<&WorkerLoad> {
+        Some(&self.load)
     }
 
     fn processed_requests(&self) -> usize {
@@ -671,8 +711,8 @@ impl Worker for DPAwareWorker {
         self.base_worker.reset_load();
     }
 
-    fn set_load_metrics_enabled(&self, enabled: bool) {
-        self.base_worker.set_load_metrics_enabled(enabled);
+    fn load_state(&self) -> Option<&WorkerLoad> {
+        self.base_worker.load_state()
     }
 
     fn processed_requests(&self) -> usize {
@@ -1055,6 +1095,7 @@ mod tests {
 
     struct BlockingGauge {
         value: AtomicUsize,
+        blocked_once: AtomicBool,
         first_entered: std::sync::mpsc::SyncSender<()>,
         second_entered: std::sync::mpsc::SyncSender<()>,
         release_first: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
@@ -1067,7 +1108,7 @@ mod tests {
             unreachable!()
         }
         fn set(&self, value: f64) {
-            if value == 1.0 {
+            if value == 1.0 && !self.blocked_once.swap(true, Ordering::SeqCst) {
                 self.first_entered.send(()).unwrap();
                 self.release_first
                     .lock()
@@ -1201,6 +1242,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
         let gauge = Arc::new(BlockingGauge {
             value: AtomicUsize::new(0),
+            blocked_once: AtomicBool::new(false),
             first_entered: first_tx,
             second_entered: second_tx,
             release_first: std::sync::Mutex::new(release_rx),
@@ -1233,6 +1275,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
         let gauge = Arc::new(BlockingGauge {
             value: AtomicUsize::new(0),
+            blocked_once: AtomicBool::new(false),
             first_entered: first_tx,
             second_entered: second_tx,
             release_first: std::sync::Mutex::new(release_rx),
@@ -1268,8 +1311,8 @@ mod tests {
         });
         assert_eq!(old.load(), 1);
         assert_eq!(current.load(), 0);
-        assert_eq!(gauge.value.load(Ordering::SeqCst), 0);
-        // A later old release must still drain its counter without publishing.
+        assert_eq!(gauge.value.load(Ordering::SeqCst), 1);
+        // A later old release subtracts only its own reservation.
         metrics::with_local_recorder(&recorder, || old.decrement_load());
         assert_eq!(old.load(), 0);
         assert_eq!(gauge.value.load(Ordering::SeqCst), 0);
@@ -1282,6 +1325,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
         let recorder = Recorder(Arc::new(BlockingGauge {
             value: AtomicUsize::new(0),
+            blocked_once: AtomicBool::new(false),
             first_entered: entered_tx,
             second_entered: unused_tx,
             release_first: std::sync::Mutex::new(release_rx),
@@ -1343,6 +1387,83 @@ mod tests {
             assert_eq!(indexed.len(), 1);
             assert!(Arc::ptr_eq(&indexed[0], &current));
         }
+    }
+
+    #[test]
+    fn model_change_keeps_old_worker_routable_and_counts_admission_during_replacement() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (second_tx, _second_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let gauge = Arc::new(BlockingGauge {
+            value: AtomicUsize::new(0),
+            blocked_once: AtomicBool::new(false),
+            first_entered: entered_tx,
+            second_entered: second_tx,
+            release_first: std::sync::Mutex::new(release_rx),
+        });
+        let recorder = Recorder(gauge.clone());
+        let registry = super::super::WorkerRegistry::new();
+        let worker = |url: &str, model: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorker::new(url.into(), WorkerType::Decode).with_labels(
+                    std::collections::HashMap::from([("model_id".into(), model.into())]),
+                ),
+            )
+        };
+        let old = worker("http://model-handoff:8000", "a");
+        let replacement = worker(old.url(), "b");
+        let id = registry.register(old.clone());
+        registry.register(worker("http://other:8000", "unrelated"));
+        replacement.increment_load();
+
+        std::thread::scope(|scope| {
+            let replace = scope.spawn(|| {
+                metrics::with_local_recorder(&recorder, || registry.register(replacement.clone()))
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let has_old_model = registry.has_model("a");
+            let explicit = registry.get_by_model_fast("a");
+            let indexed_by_model = registry.get_by_model("a");
+            let active = registry.get(&id).unwrap();
+            let has_new_model = registry.has_model("b");
+            // Admit on the worker selected during the pause. A publication
+            // can wait on the recorder, but the reservation must survive cutover.
+            let selected = explicit.first().unwrap_or(&active).clone();
+            let recorder = &recorder;
+            let admit = scope.spawn(move || {
+                metrics::with_local_recorder(recorder, || selected.increment_load());
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while old.load() == 0 && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let admitted_before_cutover = old.load();
+            release_tx.send(()).unwrap();
+            assert_eq!(replace.join().unwrap(), id);
+            admit.join().unwrap();
+            assert!(
+                has_old_model,
+                "model A must not fall back to the global pool"
+            );
+            assert!(!has_new_model, "model B must not route before cutover");
+            assert!(Arc::ptr_eq(&active, &old));
+            for workers in [explicit, indexed_by_model] {
+                assert_eq!(workers.len(), 1);
+                assert!(Arc::ptr_eq(&workers[0], &old));
+            }
+            assert_eq!(admitted_before_cutover, 1);
+        });
+        assert!(!registry.has_model("a"));
+        let workers = registry.get_by_model_fast("b");
+        assert_eq!(workers.len(), 1);
+        assert!(Arc::ptr_eq(&workers[0], &replacement));
+        assert_eq!(old.load(), 1);
+        assert_eq!(replacement.load(), 1);
+        assert_eq!(gauge.value.load(Ordering::SeqCst), 2);
+        metrics::with_local_recorder(&recorder, || old.decrement_load());
+        assert_eq!(gauge.value.load(Ordering::SeqCst), 1);
+        metrics::with_local_recorder(&recorder, || replacement.decrement_load());
+        assert_eq!(gauge.value.load(Ordering::SeqCst), 0);
     }
 
     // Test WorkerType
