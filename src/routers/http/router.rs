@@ -3102,14 +3102,10 @@ impl Router {
                 }
             }
 
-            if !loads.is_empty() {
-                // Update policy with new loads
-                policy.update_loads(&loads);
-
-                // Send to watchers
-                if let Err(e) = tx.send(loads) {
-                    error!("Failed to send load update: {}", e);
-                }
+            // An empty poll clears the last samples so selection uses local load.
+            policy.update_loads(&loads);
+            if tx.send(loads).is_err() {
+                break;
             }
         }
     }
@@ -8843,6 +8839,68 @@ mod tests {
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(payload["workers"][0]["load"], -1, "{payload}");
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_load_poll_clears_stale_samples_after_rejected_key() {
+        let (expected_key, key) = tokio::sync::watch::channel("Bearer worker-key");
+        let app = axum::Router::new().route(
+            "/get_load",
+            axum::routing::get(move |headers: HeaderMap| {
+                let authorized = headers.get("authorization").and_then(|v| v.to_str().ok())
+                    == Some(*key.borrow());
+                async move {
+                    if authorized {
+                        Ok(Json(serde_json::json!({"load": 0})))
+                    } else {
+                        Err(StatusCode::UNAUTHORIZED)
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let workers: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular)),
+            Arc::new(BasicWorker::new("http://peer".into(), WorkerType::Regular)),
+        ];
+        workers[0].increment_load();
+        workers[0].increment_load();
+        workers[1].increment_load();
+        let policy: Arc<dyn LoadBalancingPolicy> =
+            Arc::new(crate::policies::PowerOfTwoPolicy::new());
+        let (tx, mut monitored) = tokio::sync::watch::channel(HashMap::new());
+        let monitor = tokio::spawn(Router::monitor_worker_loads(
+            vec![url.clone()],
+            tx,
+            1,
+            policy.clone(),
+            Client::new(),
+            Some("worker-key".into()),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), monitored.changed())
+            .await
+            .expect("successful poll must publish the worker's load")
+            .unwrap();
+        assert_eq!(*monitored.borrow(), HashMap::from([(url, 0)]));
+        assert_eq!(policy.select_worker(&workers, None), Some(0));
+
+        expected_key.send("Bearer rotated-key").unwrap();
+        drop(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                monitored.wait_for(HashMap::is_empty),
+            )
+            .await
+            .expect("failed poll must publish an empty map")
+            .unwrap(),
+        );
+        assert_eq!(policy.select_worker(&workers, None), Some(1));
+
+        monitor.abort();
         server.abort();
     }
 

@@ -1365,8 +1365,7 @@ impl PdRouterBase {
 
         let load_monitor_handle =
             if prefill_policy.name() == "power_of_two" || decode_policy.name() == "power_of_two" {
-                // grpc:// workers serve no HTTP /get_load. A failed probe would
-                // cache load 0 and hide their local in-flight count.
+                // gRPC workers have no HTTP /get_load and use local in-flight load.
                 let monitor_urls: Vec<String> = all_urls
                     .iter()
                     .filter(|url| !crate::backend::is_grpc_url(url))
