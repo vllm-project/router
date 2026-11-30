@@ -2093,6 +2093,9 @@ impl VllmPDRouter {
             match read_response_body(decode_response, PD_BUFFERED_BODY_LIMIT_BYTES)
                 .await
                 .map_err(|error| {
+                    if let Some(observation) = attempt.kv_observation() {
+                        observe_unavailable(observation, status, UnavailableReason::ResponseError);
+                    }
                     format!("Failed to read response body from {decode_base_url}: {error}")
                 })? {
                 ResponseBody::Buffered(bytes) => {
@@ -5121,6 +5124,145 @@ mod tests {
         let response = client.get(&url).send().await.unwrap();
         let error = read_prefill_body(response, &url).await.unwrap_err();
         assert!(error.to_string().contains("exceeds"));
+    }
+
+    #[tokio::test]
+    async fn pd_dispatch_distinguishes_request_and_response_body_errors() {
+        use super::super::pd_types::{PdSelection, StageDecision};
+        use crate::kv_observation::test_helpers::{has_outcome, prediction};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+        for concurrent in [false, true] {
+            for truncated in [false, true] {
+                let router = test_vllm_pd_router().await;
+                let prefill_url = spawn_test_server(axum::Router::new().fallback(|| async {
+                    axum::Json(json!({"kv_transfer_params": {"remote_engine_id": "P"}}))
+                }))
+                .await;
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let decode_url = format!("http://{}", listener.local_addr().unwrap());
+                let server = tokio::spawn(async move {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut socket = tokio::io::BufReader::new(socket);
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                length = value.trim().parse().unwrap();
+                            }
+                        }
+                    }
+                    socket.read_exact(&mut vec![0; length]).await.unwrap();
+                    let mut socket = socket.into_inner();
+                    if truncated {
+                        socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{}")
+                            .await
+                            .unwrap();
+                    }
+                    socket.shutdown().await.unwrap();
+                });
+                let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                    prefill_url.clone(),
+                    WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                ));
+                let decode: Arc<dyn Worker> =
+                    Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+                if concurrent {
+                    router.store_nixl_info(
+                        &prefill_url,
+                        None,
+                        json!({"transfer_mode": "push", "remote_engine_id": "P",
+                            "remote_host": "127.0.0.1", "remote_port": 1234}),
+                    );
+                }
+                let recorder =
+                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                let handle = recorder.handle();
+                let _recorder = metrics::set_default_local_recorder(&recorder);
+                let decision = |worker: &Arc<dyn Worker>, prediction| StageDecision {
+                    prediction,
+                    fallback_reason: None,
+                    credited_prefix_tokens: Some(32),
+                    worker_index: 0,
+                    endpoint: PdEndpoint::for_worker(worker.as_ref()),
+                    score: Some(32.0),
+                    new_prefill_tokens: Some(32),
+                    affinity_outcome: None,
+                    affinity: None,
+                };
+                let (_, attempt) = router
+                    .pd_router
+                    .pd_load
+                    .admit(|_| {
+                        Some(PdSelection {
+                            prefill: decision(&prefill, Some(prediction())),
+                            decode: decision(&decode, None),
+                        })
+                    })
+                    .unwrap();
+                attempt.attach_workers(prefill.clone(), decode.clone());
+                let observer = attempt.kv_observation().unwrap().clone();
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    router.process_vllm_two_stage_request(
+                        json!({"model": "test", "prompt": "hello", "stream": false}),
+                        prefill.clone(),
+                        decode.clone(),
+                        "/v1/completions",
+                        None,
+                        attempt,
+                        None,
+                        None,
+                    ),
+                )
+                .await
+                .unwrap();
+                assert!(
+                    result.is_err(),
+                    "concurrent={concurrent}, truncated={truncated}"
+                );
+                server.await.unwrap();
+                drop(observer);
+                assert_eq!((prefill.load(), decode.load()), (0, 0));
+                assert!(router.pd_router.pd_load.snapshot().is_empty());
+                let metrics = handle.render();
+                assert!(
+                    has_outcome(
+                        &metrics,
+                        "unavailable",
+                        if truncated {
+                            "response_error"
+                        } else {
+                            "request_error"
+                        }
+                    ),
+                    "concurrent={concurrent}, truncated={truncated}: {metrics}"
+                );
+                assert_eq!(
+                    metrics
+                        .lines()
+                        .filter(|line| line.starts_with("vllm_router_kv_route_outcomes_total{"))
+                        .count(),
+                    1,
+                    "{metrics}"
+                );
+                for series in [
+                    "vllm_router_kv_predicted_cached_tokens",
+                    "vllm_router_kv_actual_cached_tokens",
+                    "vllm_router_kv_cached_token_absolute_error",
+                ] {
+                    assert!(!metrics.contains(series), "{metrics}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

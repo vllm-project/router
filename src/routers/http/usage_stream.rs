@@ -1252,6 +1252,10 @@ mod tests {
                 r#"{"object":"error","usage":{"prompt_tokens_details":{"cached_tokens":7}}}"#,
                 false,
             ),
+            (
+                r#"{"type":"error","message":"backend failed","code":"server_error"}"#,
+                false,
+            ),
             (r#"{"object":"\u0065rror"}"#, false),
             (r#"{"error":null}"#, true),
         ] {
