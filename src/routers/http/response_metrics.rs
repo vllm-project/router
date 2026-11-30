@@ -119,6 +119,9 @@ impl Observer {
                 else {
                     return Some(false);
                 };
+                if is_pending_response(route, &value) {
+                    return None;
+                }
                 value.get("usage").and_then(usage)
             }
             _ => return Some(false),
@@ -157,6 +160,14 @@ fn bad_response_status(value: &Value) -> bool {
         value.get("status").and_then(Value::as_str),
         Some("failed" | "cancelled" | "incomplete")
     )
+}
+
+pub(super) fn is_pending_response(route: &str, value: &Value) -> bool {
+    route == "/v1/responses"
+        && matches!(
+            value.get("status").and_then(Value::as_str),
+            Some("queued" | "in_progress")
+        )
 }
 
 pub(super) struct Sse {

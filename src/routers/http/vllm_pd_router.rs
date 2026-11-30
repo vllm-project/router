@@ -3216,7 +3216,15 @@ impl VllmPDRouter {
         let prefill_ack = prefill_response_json.as_ref().is_some_and(|value| {
             value.is_object() && value.get("error").is_none_or(Value::is_null)
         });
-        Handoff::pending(prefill_ack && decode_response.status().is_success());
+        let prefill_pending = prefill_response_json
+            .as_ref()
+            .is_some_and(|value| super::response_metrics::is_pending_response(path, value));
+        // An asynchronous P acknowledgement cannot establish success, but an
+        // explicit D failure is still evidence about this dispatched attempt.
+        Handoff::pending_after_prefill(
+            prefill_ack && decode_response.status().is_success(),
+            !prefill_pending,
+        );
         self.handle_decode_response(
             decode_response,
             prefill_response_json.as_ref(),

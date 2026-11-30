@@ -49,7 +49,7 @@ struct RequestState {
     stream: bool,
     echo: bool,
     preprocess: Option<StageTimer>,
-    handoff_pending: bool,
+    handoff_pending: Option<PendingHandoff>,
 }
 
 tokio::task_local! {
@@ -176,6 +176,12 @@ pub(super) enum Handoff {
     Failed,
 }
 
+#[derive(Clone, Copy)]
+enum PendingHandoff {
+    Outcome,
+    FailureOnly,
+}
+
 impl Handoff {
     fn record(self) {
         let result = match self {
@@ -224,11 +230,20 @@ impl Handoff {
     }
 
     pub(super) fn pending(verified_envelope: bool) {
-        let _ = REQUEST.try_with(|request| request.lock().handoff_pending = verified_envelope);
+        Self::pending_after_prefill(verified_envelope, true);
+    }
+
+    pub(super) fn pending_after_prefill(verified_envelope: bool, prefill_terminal: bool) {
+        let pending = verified_envelope.then_some(if prefill_terminal {
+            PendingHandoff::Outcome
+        } else {
+            PendingHandoff::FailureOnly
+        });
+        let _ = REQUEST.try_with(|request| request.lock().handoff_pending = pending);
     }
 
     pub(super) fn body_failure(error: &(dyn std::error::Error + 'static)) {
-        let _ = REQUEST.try_with(|request| request.lock().handoff_pending = false);
+        let _ = REQUEST.try_with(|request| request.lock().handoff_pending = None);
         Self::from_error(error).observed();
     }
 }
@@ -378,7 +393,7 @@ pub(crate) async fn measure(request: Request, next: Next) -> Response {
         stream: false,
         echo: false,
         preprocess: None,
-        handoff_pending: false,
+        handoff_pending: None,
     }));
     let guard = RequestGuard(state.clone());
     let response = REQUEST.scope(state.clone(), next.run(request)).await;
@@ -492,7 +507,7 @@ struct MeasuredBody {
     started: Instant,
     route: &'static str,
     evidence: Option<ProducerEvidence>,
-    handoff_pending: bool,
+    handoff_pending: Option<PendingHandoff>,
     sse_batch: Option<SseBatch>,
 }
 
@@ -531,7 +546,7 @@ impl HttpBody for MeasuredBody {
             }
             if frame.as_ref().is_none_or(Result::is_err) || this.body.is_end_stream() {
                 if let Some(Err(error)) = frame {
-                    if std::mem::take(&mut this.handoff_pending) {
+                    if this.handoff_pending.take().is_some() {
                         Handoff::from_error(error).record();
                     }
                 }
@@ -541,15 +556,10 @@ impl HttpBody for MeasuredBody {
                         .as_ref()
                         .and_then(|evidence| *evidence.0.usage.lock());
                     let observed = observer.finish(this.route, usage);
-                    if std::mem::take(&mut this.handoff_pending) {
-                        if let Some(success) = observed {
-                            if success {
-                                Handoff::Ok
-                            } else {
-                                Handoff::Failed
-                            }
-                            .record();
-                        }
+                    match (this.handoff_pending.take(), observed) {
+                        (Some(PendingHandoff::Outcome), Some(true)) => Handoff::Ok.record(),
+                        (Some(_), Some(false)) => Handoff::Failed.record(),
+                        _ => {}
                     }
                 }
                 if let Some(guard) = this.guard.take() {
@@ -574,7 +584,7 @@ impl Drop for MeasuredBody {
         // The client may stop reading as soon as it sees an upstream error.
         // EOF and transport errors already settle the pending handoff in poll_frame.
         if self.observer.as_ref().is_some_and(Observer::failed)
-            && std::mem::take(&mut self.handoff_pending)
+            && self.handoff_pending.take().is_some()
         {
             Handoff::Failed.record();
         }

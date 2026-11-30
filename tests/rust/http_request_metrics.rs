@@ -914,6 +914,106 @@ async fn pd_responses_terminal(metrics: &Metrics) {
     }
 }
 
+async fn pd_background_responses(metrics: &Metrics) {
+    let mut prefill = Worker::start().await;
+    let mut decode = Worker::start().await;
+    let router = router(
+        config(RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![(prefill.server.url.clone(), None)],
+            decode_urls: vec![decode.server.url.clone()],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: None,
+        }),
+        None,
+    )
+    .await;
+    // Learn the prefill engine's push identity on a foreground request.
+    let seed = post(
+        &router,
+        COMPLETIONS,
+        json!({"model":"test-model","prompt":"seed"}),
+    );
+    prefill.call().await.respond.send(prefill_reply()).unwrap();
+    decode
+        .call()
+        .await
+        .respond
+        .send(completion_reply())
+        .unwrap();
+    seed.await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+
+    for (p_status, d_status, ok, failed, usage) in [
+        ("queued", "queued", 0., 0., 0.),
+        ("completed", "queued", 0., 0., 0.),
+        ("completed", "in_progress", 0., 0., 0.),
+        ("queued", "completed", 0., 0., 1.),
+        ("queued", "failed", 0., 1., 0.),
+        ("completed", "completed", 1., 0., 1.),
+        ("completed", "failed", 0., 1., 0.),
+    ] {
+        let before = metrics.scrape().await;
+        let background = p_status == "queued" || matches!(d_status, "queued" | "in_progress");
+        let request = post(
+            &router,
+            RESPONSES,
+            json!({"model":"test-model","input":"hello","background":background,"store":true}),
+        );
+        // Both workers receive the request before either replies.
+        let (p, d) = tokio::join!(prefill.call(), decode.call());
+        assert_eq!(p.request["background"], background);
+        assert_eq!(d.request["background"], background);
+        assert!(d.request["kv_transfer_params"].is_object());
+        let reply = |id, status| {
+            let mut body = json!({
+                "id":id,"object":"response","status":status,"background":background,"output":[],"usage":null
+            });
+            if status == "completed" {
+                body["usage"] = json!({"input_tokens":4,"output_tokens":2});
+            }
+            Json(body).into_response()
+        };
+        p.respond.send(reply("resp-p", p_status)).unwrap();
+        d.respond.send(reply("resp-d", d_status)).unwrap();
+        let body: Value = request
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body["status"], d_status);
+        let after = metrics.scrape().await;
+        let delta = |metric, labels: &[(&str, &str)]| {
+            sample(&after, metric, labels) - sample(&before, metric, labels)
+        };
+        assert_eq!(
+            delta("pd_handoff_total", &[("result", "ok")]),
+            ok,
+            "P={p_status}, D={d_status}"
+        );
+        assert_eq!(
+            delta("pd_handoff_total", &[("result", "failed")]),
+            failed,
+            "P={p_status}, D={d_status}"
+        );
+        for metric in ["input_tokens_count", "output_tokens_count"] {
+            assert_eq!(
+                delta(metric, &[("route", RESPONSES)]),
+                usage,
+                "P={p_status}, D={d_status}"
+            );
+        }
+    }
+}
+
 async fn pd_aborted_choices(metrics: &Metrics) {
     let mut prefill = Worker::start().await;
     let mut decode = Worker::start().await;
@@ -1313,6 +1413,7 @@ async fn scrape_http_inference_metrics() {
         pd(&metrics).await;
         chat_and_responses(&metrics).await;
         pd_responses_terminal(&metrics).await;
+        pd_background_responses(&metrics).await;
         logprob_itl_respects_hidden_tokens(&metrics).await;
         pd_aborted_choices(&metrics).await;
         pd_sse_error_settlement(&metrics).await;

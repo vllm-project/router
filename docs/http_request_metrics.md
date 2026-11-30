@@ -32,8 +32,9 @@ OpenAI-provider proxy or arbitrary transparent paths.
   clean EOF. Responses SSE requires `response.completed` and clean EOF.
   An error after usage suppresses it. An engine `finish_reason: "abort"` on
   any Chat or Completion choice is a failure even if usage and `[DONE]`
-  follow. Missing usage is not zero. The metrics do not ask engines for
-  additional usage or change what a caller receives.
+  follow. Non-terminal Responses JSON (`queued` or `in_progress`) is not
+  final usage. Missing usage is not zero. The metrics do not ask engines
+  for additional usage or change what a caller receives.
 
 The SSE observer understands Chat content, reasoning, refusal and tool/function
 **argument** deltas, Completion text, and Responses text, refusal, reasoning and
@@ -60,6 +61,7 @@ A dispatched nonempty transfer envelope and a clean supported D response
 provide `ok` evidence. HTTP client rejection is `rejected`, 408/504 or a known
 transport deadline is `timeout`, and other known transport, status or
 protocol errors are `failed`. Cancellation alone is not handoff evidence.
+Non-terminal Responses JSON from either worker is not success evidence.
 An already observed SSE failure still counts if the client drops the body.
 An unobservable response (for example encoded SSE or an over-limit observer)
 does not imply success or failure. The Router cannot independently confirm
