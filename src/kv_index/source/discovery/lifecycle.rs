@@ -15,7 +15,7 @@ use super::reconcile::{
     BoundSource, BoundSources, StaticHybridMatch,
 };
 use super::{
-    CacheKey, InstalledWorkers, KvIndexSupervisor, ServerInfo, VllmInstance, WorkerDiscovery,
+    CacheKey, InstalledWorkers, KvIndexSupervisor, StartupHashReport, WorkerDiscovery,
     WorkerKvInfo, WorkerSubs,
 };
 use crate::kv_index::routing_provider::PlacementMatch;
@@ -53,17 +53,17 @@ pub(super) struct HashFence {
 
 impl HashFence {
     pub(super) fn from_mismatch(
-        instance: Option<&VllmInstance>,
+        report: Option<&StartupHashReport>,
         expected: Option<&str>,
         previous: Option<&WorkerLifecycle>,
     ) -> Option<Self> {
-        let (instance, expected) = instance.zip(expected)?;
+        let ((id, hash), expected) = report.zip(expected)?;
         // Conflicting reports can straddle a restart. Retain any known fence
         // and leave the compatible instance eligible for another probe.
-        let instance_id = if instance.prefix_hash.as_deref() == Some(expected) {
+        let instance_id = if hash.as_deref() == Some(expected) {
             previous.and_then(|old| old.state.lock().hash_fence.as_ref()?.instance_id.clone())
         } else {
-            Some(instance.id.clone())
+            Some(id.clone())
         };
         Some(Self { instance_id })
     }
@@ -83,13 +83,16 @@ pub(super) struct LifecycleState {
 }
 
 impl LifecycleState {
-    pub(super) fn readmission_hash<'a>(&self, report: Option<&'a ServerInfo>) -> Option<&'a str> {
+    pub(super) fn readmission_hash<'a>(
+        &self,
+        report: Option<&'a StartupHashReport>,
+    ) -> Option<&'a str> {
         let fenced = self.hash_fence.as_ref()?;
-        let instance = report?.vllm_instance.as_ref()?;
-        if fenced.instance_id.as_ref() == Some(&instance.id) {
+        let (id, hash) = report?;
+        if fenced.instance_id.as_ref() == Some(id) {
             return None;
         }
-        instance.prefix_hash.as_deref()
+        hash.as_deref()
     }
 }
 
@@ -235,7 +238,7 @@ impl WorkerLifecycle {
         state.checked = Some(Instant::now());
         if state.hash_fence.is_some() {
             // Keep the load-only registration until admission publishes a replacement.
-            let report = discovery.and_then(|worker| worker.server_info.as_ref().ok());
+            let report = discovery.and_then(|worker| worker.startup_hash());
             return if descriptor.is_some() && state.readmission_hash(report).is_some() {
                 SourceAction::Rebuild
             } else {
@@ -330,7 +333,7 @@ impl LayoutWorkerProvider {
         &self,
         worker: &str,
         configs: &EngineCacheConfigs,
-        instance: Option<&VllmInstance>,
+        report: Option<&StartupHashReport>,
     ) {
         let mut state = self.lifecycle.state.lock();
         let Some(layout) = state.descriptor.as_ref().and_then(WorkerDescriptor::layout) else {
@@ -356,7 +359,7 @@ impl LayoutWorkerProvider {
                 reported,
                 "KV credit disabled after failed worker re-registration"
             );
-            hash_fence = HashFence::from_mismatch(instance, Some(expected), None);
+            hash_fence = HashFence::from_mismatch(report, Some(expected), None);
             lease.fence_hash();
             fenced.push((rank, index, lease));
         }
@@ -437,7 +440,7 @@ impl KvIndexSupervisor {
         worker_url: &str,
         observed: &Arc<WorkerLifecycle>,
         configs: &EngineCacheConfigs,
-        instance: Option<&VllmInstance>,
+        report: Option<&StartupHashReport>,
     ) {
         let mut workers = self.installed.workers.lock();
         if let Some(previous) = workers
@@ -446,7 +449,7 @@ impl KvIndexSupervisor {
         {
             previous
                 .provider
-                .fence_runtime_hashes(worker_url, configs, instance);
+                .fence_runtime_hashes(worker_url, configs, report);
             if observed.state.lock().hash_fence.is_some() {
                 self.installed
                     .retire_worker(workers.remove(worker_url).expect("checked owner"));

@@ -171,9 +171,10 @@ impl KvIndexSupervisor {
         let nixl_truncates_replay = server_info
             .vllm_version
             .is_none_or(|version| version >= (0, 32));
+        let startup_hash = server_info.startup_hash.as_ref();
         let native_hash = expected_lifecycle
             .as_ref()
-            .and_then(|old| old.state.lock().readmission_hash(Some(&server_info)));
+            .and_then(|old| old.state.lock().readmission_hash(startup_hash));
         let mut bindings = HashMap::new();
         let reported_ranks = event_sources.len();
         let mut incompatible_ranks = 0;
@@ -311,7 +312,7 @@ impl KvIndexSupervisor {
         }
         if load_only {
             lifecycle.state.lock().hash_fence = HashFence::from_mismatch(
-                server_info.vllm_instance.as_ref(),
+                startup_hash,
                 capability
                     .rank_capability(0)
                     .map(|rank| rank.hash_algorithm.as_str()),

@@ -76,20 +76,16 @@ pub struct ServerInfo {
     /// Engine revision used to interpret versioned cache lookup rules.
     #[serde(skip)]
     pub(crate) vllm_version: Option<(u32, u32)>,
-    /// Native vLLM startup evidence from /server_info.
+    /// Startup ID and prefix hash algorithm from one native /server_info response.
     #[serde(skip)]
-    pub(crate) vllm_instance: Option<VllmInstance>,
+    startup_hash: Option<StartupHashReport>,
     /// `--served-model-name` aliases, so the router can tell a base-model alias
     /// from a LoRA adapter selected through the request's `model`.
     #[serde(default)]
     pub served_model_aliases: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct VllmInstance {
-    id: String,
-    prefix_hash: Option<String>,
-}
+type StartupHashReport = (String, Option<String>);
 
 /// One DP rank's event publisher, reported by the worker control plane.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -177,6 +173,12 @@ pub(crate) struct WorkerDiscovery {
     /// None means no usable snapshot was collected, for example when probing
     /// was inapplicable, skipped for budget, or failed.
     engine_cache_configs: Option<EngineCacheConfigs>,
+}
+
+impl WorkerDiscovery {
+    fn startup_hash(&self) -> Option<&StartupHashReport> {
+        self.server_info.as_ref().ok()?.startup_hash.as_ref()
+    }
 }
 
 /// What the optional KV event source control probe found. A 404/405 means the
@@ -468,12 +470,7 @@ impl KvIndexSupervisor {
         let models = discovery.base_models.clone();
         let previous_report = observed.as_ref().and_then(|_| {
             let hashes = discovery.engine_cache_configs.clone()?;
-            let instance = discovery
-                .server_info
-                .as_ref()
-                .ok()
-                .and_then(|info| info.vllm_instance.clone());
-            Some((hashes, instance))
+            Some((hashes, discovery.startup_hash().cloned()))
         });
         let installation = self.install_observed_worker(
             worker_url,
@@ -486,8 +483,8 @@ impl KvIndexSupervisor {
             .as_ref()
             .is_ok_and(|info| info.cache_key.is_some())
         {
-            if let Some((hashes, instance)) = previous_report {
-                self.fence_failed_registration(worker_url, &lifecycle, &hashes, instance.as_ref());
+            if let Some((hashes, report)) = previous_report {
+                self.fence_failed_registration(worker_url, &lifecycle, &hashes, report.as_ref());
             }
         }
         Ok((installation?, models))
@@ -509,7 +506,7 @@ impl KvIndexSupervisor {
                 .rank_capability(0)
                 .is_some_and(|rank| rank.reported_hash_mismatch(hash).is_some())
             {
-                self.probe_static_vllm_instance(worker_url, &mut discovery)
+                self.probe_static_startup_hash(worker_url, &mut discovery)
                     .await;
             }
         }
@@ -580,9 +577,9 @@ impl KvIndexSupervisor {
                 discovery
             }
         };
-        if !self.tracks_vllm_instance(worker_url, &discovery) {
+        if !self.supports_startup_hash(worker_url, &discovery) {
             if let Ok(info) = &mut discovery.server_info {
-                info.vllm_instance = None;
+                info.startup_hash = None;
             }
         }
         let Some(layout) = discovery.hybrid.as_ref() else {
@@ -652,8 +649,8 @@ impl KvIndexSupervisor {
         discovery
     }
 
-    async fn probe_static_vllm_instance(&self, worker_url: &str, discovery: &mut WorkerDiscovery) {
-        if !self.tracks_vllm_instance(worker_url, discovery)
+    async fn probe_static_startup_hash(&self, worker_url: &str, discovery: &mut WorkerDiscovery) {
+        if !self.supports_startup_hash(worker_url, discovery)
             || self.resolved_static_source(worker_url).is_none()
         {
             return;
@@ -664,11 +661,11 @@ impl KvIndexSupervisor {
         let request =
             probe::query_server_info_json(&self.client, worker_url, self.api_key.as_deref());
         if let Ok(Ok(native)) = tokio::time::timeout(CONTROL_TIMEOUT, request).await {
-            info.vllm_instance = native.vllm_instance;
+            info.startup_hash = native.startup_hash;
         }
     }
 
-    fn tracks_vllm_instance(&self, worker_url: &str, discovery: &WorkerDiscovery) -> bool {
+    fn supports_startup_hash(&self, worker_url: &str, discovery: &WorkerDiscovery) -> bool {
         self.full_attention_http
             && !crate::backend::is_grpc_url(worker_url)
             && split_worker_rank(worker_url).1.is_none()
