@@ -9,14 +9,13 @@ use parking_lot::Mutex;
 use tracing::info;
 
 use super::metrics_meta::{reported_prefix_hash, EngineCacheConfigs};
-use super::probe::WorkerDescriptor;
+use super::probe::{RegistrationProbe, WorkerDescriptor};
 use super::reconcile::{
     native_sources_match, probe_keeps_trust, probe_renews_trust, static_hybrid_sources_match,
     BoundSource, BoundSources, StaticHybridMatch,
 };
 use super::{
-    CacheKey, InstalledWorkers, KvIndexSupervisor, StartupHashReport, WorkerDiscovery,
-    WorkerKvInfo, WorkerSubs,
+    CacheKey, InstalledWorkers, KvIndexSupervisor, StartupHashReport, WorkerKvInfo, WorkerSubs,
 };
 use crate::kv_index::routing_provider::PlacementMatch;
 use crate::kv_index::subscriber::EventSource;
@@ -47,26 +46,18 @@ pub(super) struct WorkerLifecycle {
     pub(super) state: Mutex<LifecycleState>,
 }
 
-pub(super) struct HashFence {
-    pub(super) instance_id: Option<String>,
-}
-
-impl HashFence {
-    pub(super) fn from_mismatch(
-        report: Option<&StartupHashReport>,
-        expected: Option<&str>,
-        previous: Option<&WorkerLifecycle>,
-    ) -> Option<Self> {
-        let ((id, hash), expected) = report.zip(expected)?;
-        // Conflicting reports can straddle a restart. Retain any known fence
-        // and leave the compatible instance eligible for another probe.
-        let instance_id = if hash.as_deref() == Some(expected) {
-            previous.and_then(|old| old.state.lock().hash_fence.as_ref()?.instance_id.clone())
-        } else {
-            Some(id.clone())
-        };
-        Some(Self { instance_id })
-    }
+pub(super) fn hash_fence(
+    report: Option<&StartupHashReport>,
+    expected: &str,
+    previous: Option<&WorkerLifecycle>,
+) -> Option<Option<String>> {
+    let (id, hash) = report?;
+    // Conflicting reports can straddle a restart. Keep the prior ID, if any.
+    Some(if hash.as_deref() == Some(expected) {
+        previous.and_then(|old| old.state.lock().hash_fence.clone().flatten())
+    } else {
+        Some(id.clone())
+    })
 }
 
 pub(super) struct LifecycleState {
@@ -74,7 +65,8 @@ pub(super) struct LifecycleState {
     pub(super) info: Option<WorkerKvInfo>,
     pub(super) base_models: HashSet<String>,
     pub(super) descriptor: Option<WorkerDescriptor>,
-    pub(super) hash_fence: Option<HashFence>,
+    // A recoverable hash fence may have no attributed instance after a restart race.
+    pub(super) hash_fence: Option<Option<String>>,
     // None schedules immediate descriptor discovery after a layout change.
     pub(super) checked: Option<Instant>,
     pub(super) probe_failures: u8,
@@ -89,10 +81,7 @@ impl LifecycleState {
     ) -> Option<&'a str> {
         let fenced = self.hash_fence.as_ref()?;
         let (id, hash) = report?;
-        if fenced.instance_id.as_ref() == Some(id) {
-            return None;
-        }
-        hash.as_deref()
+        hash.as_deref().filter(|_| fenced.as_ref() != Some(id))
     }
 }
 
@@ -229,36 +218,28 @@ impl WorkerLifecycle {
     }
 
     /// Descriptor probes run every 30s; three failures retire an installed owner.
-    pub(super) fn observe_descriptor(
-        &self,
-        descriptor: Option<&WorkerDescriptor>,
-        discovery: Option<(&mut WorkerDiscovery, Option<&StartupHashReport>)>,
-    ) -> SourceAction {
+    pub(super) fn observe_descriptor(&self, probe: Option<&mut RegistrationProbe>) -> SourceAction {
         let mut state = self.state.lock();
         state.checked = Some(Instant::now());
         if state.hash_fence.is_some() {
             // Keep the load-only registration until admission publishes a replacement.
-            let report = discovery.and_then(|(_, report)| report);
-            return if descriptor.is_some() && state.readmission_hash(report).is_some() {
+            let report = probe.and_then(|probe| probe.worker.native_startup.as_ref());
+            return if state.readmission_hash(report).is_some() {
                 SourceAction::Rebuild
             } else {
                 SourceAction::Keep
             };
         }
-        match descriptor {
-            Some(descriptor) if self.keeps_descriptor(&state, descriptor) => {
+        match probe {
+            Some(probe) if self.keeps_descriptor(&state, &probe.descriptor) => {
                 state.probe_failures = 0;
-                if let Some((worker, _)) = discovery {
-                    state.base_models = worker.base_models.take().unwrap_or_default();
-                }
+                state.base_models = probe.worker.base_models.take().unwrap_or_default();
                 SourceAction::Keep
             }
-            Some(_) => {
+            Some(probe) => {
                 state.info = None;
                 // Keep the aliases available if replacement admission fails.
-                state.base_models = discovery
-                    .and_then(|(worker, _)| worker.base_models.clone())
-                    .unwrap_or_default();
+                state.base_models = probe.worker.base_models.clone().unwrap_or_default();
                 state.trusted = false;
                 state.revision = crate::kv_index::next_owner_incarnation();
                 SourceAction::Rebuild
@@ -359,7 +340,7 @@ impl LayoutWorkerProvider {
                 reported,
                 "KV credit disabled after failed worker re-registration"
             );
-            hash_fence = HashFence::from_mismatch(report, Some(expected), None);
+            hash_fence = self::hash_fence(report, expected, None);
             lease.fence_hash();
             fenced.push((rank, index, lease));
         }

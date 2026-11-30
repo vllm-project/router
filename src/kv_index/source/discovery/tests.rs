@@ -93,7 +93,7 @@ fn changed_layout_rebinds_without_waiting_for_the_descriptor_interval() {
     assert!(lifecycle.layout_rebind_due());
     assert!(lifecycle.refresh_due());
 
-    assert_eq!(lifecycle.observe_descriptor(None, None), SourceAction::Keep);
+    assert_eq!(lifecycle.observe_descriptor(None), SourceAction::Keep);
     assert!(!lifecycle.layout_rebind_due());
     assert!(!lifecycle.refresh_due());
 }
@@ -857,6 +857,7 @@ async fn hybrid_discovery_binds_only_ranks_for_the_worker_model() {
         hybrid: Some(capability),
         assumed_plain_full: false,
         engine_cache_configs: None,
+        native_startup: None,
     };
     let (supervisor, _signals) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
     let worker_url = "http://127.0.0.1:8080";
@@ -1138,6 +1139,7 @@ fn declared_full_worker(
         hybrid: Some(layout),
         assumed_plain_full: false,
         engine_cache_configs: None,
+        native_startup: None,
     }
 }
 
@@ -2318,6 +2320,7 @@ async fn explicit_reregistration_restores_load_only_binding() {
 async fn fenced_workers_readmit_only_after_a_reported_vllm_restart() {
     use axum::{routing::get, Json, Router};
     use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
 
     let compatible = Some("sha256_cbor");
     let incompatible = METRICS_ONLY.replace("sha256_cbor", "sha256");
@@ -2334,13 +2337,16 @@ async fn fenced_workers_readmit_only_after_a_reported_vllm_restart() {
             (compatible, METRICS_ONLY)
         };
         let boot = Arc::new(Mutex::new(("initial", initial_hash)));
+        let native_requests = Arc::new(AtomicUsize::new(0));
         let metrics = Arc::new(Mutex::new(initial_metrics.to_owned()));
         let routes = Router::new().route(
             "/server_info",
             get({
                 let boot = boot.clone();
                 let metrics = metrics.clone();
+                let native_requests = native_requests.clone();
                 move || {
+                    native_requests.fetch_add(1, Ordering::Relaxed);
                     let mut boot = boot.lock();
                     if restart_during_probe && boot.0 == "initial" {
                         // Static discovery has already scraped the old boot.
@@ -2391,11 +2397,7 @@ async fn fenced_workers_readmit_only_after_a_reported_vllm_restart() {
             assert!(initial.cache_key.is_none());
         } else {
             assert_eq!(
-                old.state
-                    .lock()
-                    .hash_fence
-                    .as_ref()
-                    .map(|fence| fence.instance_id.as_deref()),
+                old.state.lock().hash_fence.as_ref().map(|id| id.as_deref()),
                 static_source.then_some(Some("initial")),
             );
 
@@ -2444,7 +2446,9 @@ async fn fenced_workers_readmit_only_after_a_reported_vllm_restart() {
             assert!(Arc::ptr_eq(&old, &supervisor.lifecycle_for_worker(url)));
         }
 
+        let before = native_requests.load(Ordering::Relaxed);
         let registrations = refresh().await;
+        assert_eq!(native_requests.load(Ordering::Relaxed) - before, 1);
         let registration = registrations
             .get(url)
             .expect("restarted instance is eligible");
@@ -2605,8 +2609,8 @@ async fn worker_without_metadata_names_every_source() {
 #[test]
 fn descriptor_refresh_covers_identity_changes_and_failure_threshold() {
     use super::lifecycle::MAX_PROBE_FAILURES;
-    let descriptor = |id: &str| {
-        worker_descriptor(&WorkerDiscovery {
+    let probe = |id: &str| {
+        let worker = WorkerDiscovery {
             server_info: Ok(ServerInfo {
                 instance_id: Some(id.into()),
                 ..Default::default()
@@ -2617,47 +2621,52 @@ fn descriptor_refresh_covers_identity_changes_and_failure_threshold() {
             hybrid: None,
             assumed_plain_full: false,
             engine_cache_configs: None,
-        })
-        .unwrap()
+            native_startup: None,
+        };
+        super::probe::RegistrationProbe {
+            descriptor: worker_descriptor(&worker).unwrap(),
+            worker,
+        }
     };
-    let initial = descriptor("initial");
-    let changed = descriptor("replacement");
-    for (installed, signature, expected) in [
-        (true, Some(&initial), SourceAction::Keep),
-        (true, Some(&changed), SourceAction::Rebuild),
-        (false, Some(&initial), SourceAction::Rebuild),
+    for (installed, id, expected) in [
+        (true, Some("initial"), SourceAction::Keep),
+        (true, Some("replacement"), SourceAction::Rebuild),
+        (false, Some("initial"), SourceAction::Rebuild),
         (false, None, SourceAction::Keep),
     ] {
         let lifecycle = WorkerLifecycle::new(
             Arc::new(AtomicBool::new(true)),
             false,
-            Some(descriptor("initial")),
+            Some(probe("initial").descriptor),
         );
         lifecycle.state.lock().info = installed.then(WorkerKvInfo::default);
-        assert_eq!(lifecycle.observe_descriptor(signature, None), expected);
+        assert_eq!(
+            lifecycle.observe_descriptor(id.map(probe).as_mut()),
+            expected
+        );
     }
     let lifecycle = WorkerLifecycle::new(
         Arc::new(AtomicBool::new(true)),
         false,
-        Some(descriptor("initial")),
+        Some(probe("initial").descriptor),
     );
     lifecycle.state.lock().info = Some(WorkerKvInfo::default());
     for failures in 1..MAX_PROBE_FAILURES {
-        assert_eq!(lifecycle.observe_descriptor(None, None), SourceAction::Keep);
+        assert_eq!(lifecycle.observe_descriptor(None), SourceAction::Keep);
         assert_eq!(lifecycle.state.lock().probe_failures, failures);
     }
-    assert_eq!(lifecycle.observe_descriptor(None, None), SourceAction::Stop);
+    assert_eq!(lifecycle.observe_descriptor(None), SourceAction::Stop);
     assert!(lifecycle.state.lock().info.is_none());
 
     let lifecycle = WorkerLifecycle::new(
         Arc::new(AtomicBool::new(true)),
         true,
-        Some(descriptor("initial")),
+        Some(probe("initial").descriptor),
     );
     lifecycle.state.lock().info = Some(WorkerKvInfo::default());
     lifecycle.state.lock().trusted = false;
     assert_eq!(
-        lifecycle.observe_descriptor(Some(&initial), None),
+        lifecycle.observe_descriptor(Some(&mut probe("initial"))),
         SourceAction::Rebuild
     );
 }

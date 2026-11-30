@@ -10,7 +10,7 @@ use tonic_prost::ProstCodec;
 use tracing::{debug, info, warn};
 
 use super::lifecycle::{WorkerLifecycle, OPTIONAL_METADATA_BUDGET};
-use super::metrics_meta::EngineCacheConfigs;
+use super::metrics_meta::{reported_prefix_hash, EngineCacheConfigs};
 use super::{
     discovered_block_size, events_enabled, metrics_meta, split_worker_rank, CacheCapabilities,
     KvEventSourceEntry, KvEventSourcesResponse, KvIndexSupervisor, ServerInfo, SourcesProbe,
@@ -24,7 +24,6 @@ use crate::core::Worker;
 pub(super) struct RegistrationProbe {
     pub(super) descriptor: WorkerDescriptor,
     pub(super) worker: WorkerDiscovery,
-    pub(super) startup_hash: Option<StartupHashReport>,
 }
 
 #[derive(PartialEq)]
@@ -77,13 +76,11 @@ impl KvIndexSupervisor {
     ) -> Result<RegistrationProbe, String> {
         let mut worker = self.discover_for_role(base, connector).await;
         let fenced = lifecycle.state.lock().hash_fence.is_some();
-        let mut startup_hash = None;
         if fenced {
-            startup_hash = self.probe_startup_hash(base, &worker, true).await;
-            if lifecycle
-                .state
-                .lock()
-                .readmission_hash(startup_hash.as_ref())
+            worker.native_startup = self.probe_startup_hash(base, &mut worker, true).await;
+            let state = lifecycle.state.lock();
+            if state
+                .readmission_hash(worker.native_startup.as_ref())
                 .is_none()
             {
                 return Err("hash-fenced worker has no verified replacement instance".into());
@@ -130,20 +127,18 @@ impl KvIndexSupervisor {
             self.probe_admission_hashes(base, &mut worker, Some(deadline))
                 .await;
             if !fenced {
-                startup_hash = self.probe_startup_hash(base, &worker, false).await;
+                worker.native_startup = self.probe_startup_hash(base, &mut worker, false).await;
             }
+        } else {
+            worker.native_startup = None;
         }
-        Ok(RegistrationProbe {
-            descriptor,
-            worker,
-            startup_hash,
-        })
+        Ok(RegistrationProbe { descriptor, worker })
     }
 
     pub(super) async fn probe_startup_hash(
         &self,
         url: &str,
-        worker: &WorkerDiscovery,
+        worker: &mut WorkerDiscovery,
         fenced: bool,
     ) -> Option<StartupHashReport> {
         let layout = worker.hybrid.as_ref()?;
@@ -159,39 +154,19 @@ impl KvIndexSupervisor {
         }
         let contract = layout.rank_capability(0)?;
         if !fenced {
-            let reported =
-                metrics_meta::reported_prefix_hash(worker.engine_cache_configs.as_ref()?, url, 0);
-            contract.reported_hash_mismatch(reported)?;
+            let configs = worker.engine_cache_configs.as_ref()?;
+            contract.reported_hash_mismatch(reported_prefix_hash(configs, url, 0))?;
         }
-        let config: serde_json::Value = tokio::time::timeout(
-            CONTROL_TIMEOUT,
-            query_worker_json(
-                &self.client,
-                url,
-                "server_info?config_format=json",
-                true,
-                self.api_key.as_deref(),
-            ),
-        )
-        .await
-        .ok()?
-        .ok()?;
-        let config = &config["vllm_config"];
-        let id = config["instance_id"].as_str()?.trim();
-        let parallel = &config["parallel_config"];
-        if id.is_empty()
-            || parallel["data_parallel_size"].as_u64() != Some(1)
-            || parallel["_api_process_count"]
-                .as_u64()
-                .is_some_and(|count| count != 1)
-        {
-            return None;
+        if self.resolved_static_source(url).is_none() {
+            return worker.native_startup.take();
         }
-        let hash = config["cache_config"]["prefix_caching_hash_algo"]
-            .as_str()
-            .filter(|hash| !hash.trim().is_empty())
-            .map(str::to_owned);
-        Some((id.to_owned(), hash))
+        let api_key = self.api_key.as_deref();
+        let request = query_server_info_json(&self.client, url, api_key);
+        tokio::time::timeout(CONTROL_TIMEOUT, request)
+            .await
+            .ok()?
+            .ok()?
+            .1
     }
 
     pub(super) async fn probe_admission_hashes(
@@ -580,6 +555,7 @@ pub(super) struct WorkerMetadata {
     pub(super) base_models: Option<HashSet<String>>,
     /// Parsed reports can remain available when cache geometry is rejected.
     pub(super) engine_cache_configs: Option<EngineCacheConfigs>,
+    pub(super) native_startup: Option<StartupHashReport>,
 }
 
 /// Worker cache metadata, tried in the order a deployment is likely to answer it:
@@ -595,11 +571,12 @@ pub(super) async fn query_worker_metadata_and_models(
     api_key: Option<&str>,
 ) -> WorkerMetadata {
     let control_error = match query_worker_control_metadata(client, worker_url, api_key).await {
-        Ok(server_info) => {
+        Ok((server_info, native_startup)) => {
             return WorkerMetadata {
                 server_info: Ok(server_info),
                 base_models: None,
                 engine_cache_configs: None,
+                native_startup,
             };
         }
         Err(error) => error,
@@ -621,6 +598,7 @@ pub(super) async fn query_worker_metadata_and_models(
         server_info,
         base_models,
         engine_cache_configs,
+        native_startup: None,
     }
 }
 
@@ -629,24 +607,24 @@ async fn query_worker_control_metadata(
     client: &reqwest::Client,
     worker_url: &str,
     api_key: Option<&str>,
-) -> Result<ServerInfo, String> {
+) -> Result<(ServerInfo, Option<StartupHashReport>), String> {
     // 1. Multi-backend control metadata. Absent from stock vLLM.
     let first_error = match validate_worker_metadata(
         worker_url,
         "get_server_info",
         query_worker_json(client, worker_url, "get_server_info", true, api_key).await,
     ) {
-        Ok(info) => return Ok(info),
+        Ok(info) => return Ok((info, None)),
         Err(error) => error,
     };
 
     // 2. Native engine configuration. Requires VLLM_SERVER_DEV_MODE=1.
-    validate_worker_metadata(
-        worker_url,
-        "server_info",
-        query_server_info_json(client, worker_url, api_key).await,
-    )
-    .map_err(|error| format!("{first_error}; {error}"))
+    let native = query_server_info_json(client, worker_url, api_key).await;
+    native
+        .and_then(|(info, report)| {
+            validate_worker_metadata(worker_url, "server_info", Ok(info)).map(|info| (info, report))
+        })
+        .map_err(|error| format!("{first_error}; {error}"))
 }
 
 fn validate_worker_metadata(
@@ -665,7 +643,7 @@ pub(super) async fn query_server_info_json(
     client: &reqwest::Client,
     worker_url: &str,
     api_key: Option<&str>,
-) -> Result<ServerInfo, String> {
+) -> Result<(ServerInfo, Option<StartupHashReport>), String> {
     let body: serde_json::Value = query_worker_json(
         client,
         worker_url,
@@ -707,14 +685,31 @@ pub(super) async fn query_server_info_json(
             }),
         _ => None,
     };
-    Ok(ServerInfo {
+    let info = ServerInfo {
         model_id: model.clone(),
         model_path: model,
         kv_block_size: block_size,
         effective_attention_block_size,
         mooncake_truncates_compressed,
         ..Default::default()
-    })
+    };
+    Ok((info, parse_startup_hash(config)))
+}
+
+fn parse_startup_hash(config: &serde_json::Value) -> Option<StartupHashReport> {
+    let id = config["instance_id"].as_str()?.trim();
+    let parallel = &config["parallel_config"];
+    if id.is_empty()
+        || parallel["data_parallel_size"].as_u64() != Some(1)
+        || !matches!(parallel["_api_process_count"].as_u64(), None | Some(1))
+    {
+        return None;
+    }
+    let hash = config["cache_config"]["prefix_caching_hash_algo"]
+        .as_str()
+        .filter(|hash| !hash.trim().is_empty())
+        .map(str::to_owned);
+    Some((id.to_owned(), hash))
 }
 
 /// Cache metadata from the always-on `/metrics` scrape.
@@ -817,7 +812,7 @@ pub(crate) async fn served_model_labels(
             .map(str::to_owned)
             .collect()
     };
-    if let Ok(Ok(info)) = tokio::time::timeout(
+    if let Ok(Ok((info, _))) = tokio::time::timeout(
         timeout,
         query_worker_control_metadata(client, worker_url, api_key),
     )

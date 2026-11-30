@@ -6,13 +6,13 @@ use std::sync::Arc;
 
 use tracing::{debug, info, warn};
 
-use super::lifecycle::{HashFence, LayoutWorkerProvider, WorkerLifecycle};
+use super::lifecycle::{hash_fence, LayoutWorkerProvider, WorkerLifecycle};
 use super::metrics_meta::reported_prefix_hash;
 use super::probe::{layout_model, server_instance_id, worker_descriptor};
 use super::{
     discovered_block_size, event_source_label, event_sources_for_worker, metadata_source_label,
-    CacheKey, KvIndexSupervisor, LiveSource, ServerInfo, SourcesProbe, StartupHashReport,
-    WorkerDiscovery, WorkerKvInfo, WorkerSubs,
+    CacheKey, KvIndexSupervisor, LiveSource, ServerInfo, SourcesProbe, WorkerDiscovery,
+    WorkerKvInfo, WorkerSubs,
 };
 use crate::config::KvConnector;
 use crate::kv_index::{EventStream, SourceId};
@@ -31,7 +31,7 @@ impl KvIndexSupervisor {
             .lock()
             .get(worker_url)
             .map(|worker| worker.active.clone());
-        self.install_observed_worker(worker_url, discovery, observed, None, None, None)
+        self.install_observed_worker(worker_url, discovery, observed, None, None)
     }
 
     pub(super) fn install_observed_worker(
@@ -41,12 +41,12 @@ impl KvIndexSupervisor {
         observed: Option<Arc<AtomicBool>>,
         expected_lifecycle: Option<Arc<WorkerLifecycle>>,
         connector: Option<KvConnector>,
-        startup_hash: Option<&StartupHashReport>,
     ) -> Result<WorkerKvInfo, String> {
         let descriptor = worker_descriptor(&discovery).ok().map(|mut descriptor| {
             descriptor.connector = connector;
             descriptor
         });
+        let startup_hash = discovery.native_startup;
         let assumed_plain_full = discovery.assumed_plain_full;
         let grpc = crate::backend::is_grpc_url(worker_url);
         let full_attention_http =
@@ -174,10 +174,11 @@ impl KvIndexSupervisor {
             .is_none_or(|version| version >= (0, 32));
         let native_hash = expected_lifecycle
             .as_ref()
-            .and_then(|old| old.state.lock().readmission_hash(startup_hash));
+            .and_then(|old| old.state.lock().readmission_hash(startup_hash.as_ref()));
         let mut bindings = HashMap::new();
         let reported_ranks = event_sources.len();
         let mut incompatible_ranks = 0;
+        let mut incompatible_hash = None;
         event_sources.retain(|source| {
             let rank = source.dp_rank;
             let reported = discovery
@@ -200,6 +201,7 @@ impl KvIndexSupervisor {
                     "KV credit disabled for incompatible worker prefix hash algorithm"
                 );
                 incompatible_ranks += 1;
+                incompatible_hash = Some(expected);
                 return false;
             }
             match capability
@@ -311,13 +313,9 @@ impl KvIndexSupervisor {
             self.installed.retire_worker(previous);
         }
         if load_only {
-            lifecycle.state.lock().hash_fence = HashFence::from_mismatch(
-                startup_hash,
-                capability
-                    .rank_capability(0)
-                    .map(|rank| rank.hash_algorithm.as_str()),
-                expected_lifecycle.as_deref(),
-            );
+            lifecycle.state.lock().hash_fence = incompatible_hash.and_then(|hash| {
+                hash_fence(startup_hash.as_ref(), hash, expected_lifecycle.as_deref())
+            });
             let info = WorkerKvInfo {
                 instance_id,
                 block_size: Some(block_size),

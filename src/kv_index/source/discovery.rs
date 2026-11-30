@@ -170,6 +170,7 @@ pub(crate) struct WorkerDiscovery {
     /// None means no usable snapshot was collected, for example when probing
     /// was inapplicable, skipped for budget, or failed.
     engine_cache_configs: Option<EngineCacheConfigs>,
+    native_startup: Option<StartupHashReport>,
 }
 
 /// What the optional KV event source control probe found. A 404/405 means the
@@ -457,12 +458,13 @@ impl KvIndexSupervisor {
             let lifecycle = self.lifecycle_for_worker(worker_url);
             (owner, lifecycle)
         };
-        let discovery = self.discover(worker_url).await;
+        let mut discovery = self.discover(worker_url).await;
         let models = discovery.base_models.clone();
         let fenced = lifecycle.state.lock().hash_fence.is_some();
         let report = self
-            .probe_startup_hash(worker_url, &discovery, fenced)
+            .probe_startup_hash(worker_url, &mut discovery, fenced)
             .await;
+        discovery.native_startup = report.clone();
         let hashes = observed
             .as_ref()
             .and_then(|_| discovery.engine_cache_configs.clone());
@@ -472,7 +474,6 @@ impl KvIndexSupervisor {
             observed,
             Some(lifecycle.clone()),
             None,
-            report.as_ref(),
         );
         if !installation
             .as_ref()
@@ -612,7 +613,7 @@ impl KvIndexSupervisor {
                 } else {
                     lifecycle::OPTIONAL_METADATA_BUDGET
                 };
-            if let Ok(Ok(runtime)) = tokio::time::timeout(
+            if let Ok(Ok((runtime, _))) = tokio::time::timeout(
                 metadata_timeout,
                 probe::query_server_info_json(&self.client, base, self.api_key.as_deref()),
             )
@@ -855,6 +856,7 @@ fn failed_hybrid_discovery(probe: SourcesProbe, error: String) -> WorkerDiscover
         hybrid: None,
         assumed_plain_full: false,
         engine_cache_configs: None,
+        native_startup: None,
     }
 }
 
@@ -911,6 +913,7 @@ async fn discover_worker(
             hybrid: None,
             assumed_plain_full: false,
             engine_cache_configs: None,
+            native_startup: None,
         };
     }
     discover_full_attention_http_worker(client, worker_url, api_key).await
@@ -957,6 +960,7 @@ fn static_worker_discovery(worker_url: &str, config: &StaticKvEventSources) -> W
             hybrid: config.hybrid.clone(),
             assumed_plain_full: false,
             engine_cache_configs: None,
+            native_startup: None,
         };
     }
     let sources = config
@@ -999,6 +1003,7 @@ fn static_worker_discovery(worker_url: &str, config: &StaticKvEventSources) -> W
         base_models: None,
         hybrid: config.hybrid.clone(),
         engine_cache_configs: None,
+        native_startup: None,
         assumed_plain_full: config
             .hybrid
             .as_ref()
@@ -1059,6 +1064,7 @@ async fn discover_full_attention_http_worker(
     let mut discovery = native_worker_discovery(worker_url, server_info, sources, model_id, layout);
     discovery.base_models = server.base_models;
     discovery.engine_cache_configs = server.engine_cache_configs;
+    discovery.native_startup = server.native_startup;
     discovery
 }
 
@@ -1128,6 +1134,7 @@ fn native_worker_discovery(
         hybrid,
         assumed_plain_full,
         engine_cache_configs: None,
+        native_startup: None,
     }
 }
 
