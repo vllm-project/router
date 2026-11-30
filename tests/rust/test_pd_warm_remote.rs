@@ -1837,3 +1837,182 @@ async fn capacity_wait_skips_capability_probe_when_topology_revision_changes() {
         "unexpected /pd_capabilities RPC after topology revision changed during capacity wait (before={probes_before_wait}, waiting={probes_while_waiting})"
     );
 }
+
+#[tokio::test]
+async fn warm_remote_aborts_when_decode_circuit_breaker_opens_during_prefill() {
+    let p = engine(true, false, false).await;
+    let d = engine(false, false, false).await;
+    let policy = RecordingPrefill::pinned_first(true, false, true);
+    let (r, registry) = router_with_registry_and_policy(&[&p], &d, policy, false, json!({})).await;
+    let r = Arc::new(r);
+    let d_worker = registry
+        .get_by_url(&d.url)
+        .expect("decode worker registered");
+    let rev_before = registry.revision();
+
+    let (warm_status, _, warm_body) = send_completion(
+        &r,
+        None,
+        completion_body("decode-cb-warm", &[10, 11, 12], true, false),
+    )
+    .await;
+    assert_eq!(
+        warm_status,
+        StatusCode::OK,
+        "warmup turn failed: {}",
+        String::from_utf8_lossy(&warm_body)
+    );
+    assert_eq!(d.state.calls.lock().unwrap().len(), 1);
+    assert_eq!(d.state.capability_probes.load(Ordering::SeqCst), 1);
+    wait_for_worker_load(d_worker.as_ref(), 0, false).await;
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *p.state.prefill_gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+
+    let r_req = Arc::clone(&r);
+    let req = tokio::spawn(async move {
+        send_completion(
+            &r_req,
+            None,
+            completion_body("decode-cb-warm", &[10, 11, 12, 13], true, false),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("timed out waiting for prefill dispatch");
+    assert_eq!(d.state.calls.lock().unwrap().len(), 1);
+    let probes_while_prefill_in_flight = d.state.capability_probes.load(Ordering::SeqCst);
+
+    d_worker.circuit_breaker().force_open();
+    assert!(!d_worker.is_available());
+    assert_eq!(registry.revision(), rev_before);
+
+    release.notify_one();
+    let (status, _, body) = req.await.unwrap();
+    let body_text = String::from_utf8_lossy(&body);
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "expected 503 when decode circuit breaker opened during prefill, got: {body_text}"
+    );
+    assert!(
+        body_text.contains("D worker unavailable before dispatch"),
+        "expected unavailable decode error, got: {body_text}"
+    );
+    assert_eq!(
+        d.state.calls.lock().unwrap().len(),
+        1,
+        "unavailable decode worker received a Decode HTTP request"
+    );
+    assert_eq!(
+        d.state.capability_probes.load(Ordering::SeqCst),
+        probes_while_prefill_in_flight
+    );
+    wait_for_worker_load(d_worker.as_ref(), 0, false).await;
+}
+
+#[tokio::test]
+async fn warm_remote_aborts_when_decode_circuit_breaker_opens_during_post_prefill_probe() {
+    let p = engine(true, false, false).await;
+    let d = engine(false, false, false).await;
+    let policy = RecordingPrefill::pinned_first(true, false, true);
+    let (r, registry) = router_with_registry_and_policy(
+        &[&p],
+        &d,
+        policy,
+        false,
+        json!({"capability_cache_seconds": 0.0}),
+    )
+    .await;
+    let d_worker = registry
+        .get_by_url(&d.url)
+        .expect("decode worker registered");
+    let rev_before = registry.revision();
+
+    let probe_count = Arc::new(AtomicUsize::new(0));
+    let d_worker_hook = Arc::clone(&d_worker);
+    *d.state.on_capability_probe.lock().unwrap() = Some(Arc::new(move || {
+        if probe_count.fetch_add(1, Ordering::SeqCst) == 1 {
+            d_worker_hook.circuit_breaker().force_open();
+        }
+        None
+    }));
+
+    let (status, _, body) = send_completion(
+        &r,
+        None,
+        completion_body("decode-probe-cb", &[10, 11, 12], true, false),
+    )
+    .await;
+    let body_text = String::from_utf8_lossy(&body);
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "expected 503 when decode circuit breaker opened during post-prefill probe, got: {body_text}"
+    );
+    assert!(
+        body_text.contains("D worker unavailable before dispatch"),
+        "expected unavailable decode error, got: {body_text}"
+    );
+    assert_eq!(d.state.capability_probes.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        d.state.calls.lock().unwrap().len(),
+        0,
+        "unavailable decode worker received a Decode HTTP request"
+    );
+    assert_eq!(registry.revision(), rev_before);
+    wait_for_worker_load(d_worker.as_ref(), 0, false).await;
+}
+
+#[tokio::test]
+async fn local_append_cold_retry_aborts_when_decode_circuit_breaker_opens_during_prefill() {
+    let p = engine(true, false, false).await;
+    let d = engine(false, false, false).await;
+    let policy = RecordingPrefill::pinned_first(true, false, true);
+    let (r, registry) = router_with_registry_and_policy(&[&p], &d, policy, true, json!({})).await;
+    let r = Arc::new(r);
+    let d_worker = registry
+        .get_by_url(&d.url)
+        .expect("decode worker registered");
+    let rev_before = registry.revision();
+
+    assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
+    wait_for_worker_load(d_worker.as_ref(), 0, false).await;
+
+    d.state.fail_local.store(true, Ordering::SeqCst);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *p.state.prefill_gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+
+    let r_req = Arc::clone(&r);
+    let req = tokio::spawn(async move { call(&r_req, next_prompt(), false).await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("timed out waiting for local_guard_cold_retry prefill dispatch");
+
+    let d_calls_before = d.state.calls.lock().unwrap().len();
+    d_worker.circuit_breaker().force_open();
+    assert!(!d_worker.is_available());
+    assert_eq!(registry.revision(), rev_before);
+
+    release.notify_one();
+    let (status, body) = req.await.unwrap();
+    let body_text = String::from_utf8_lossy(&body);
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "expected 503 when decode circuit breaker opened during local cold-retry prefill, got: {body_text}"
+    );
+    assert!(
+        body_text.contains("D worker unavailable before dispatch"),
+        "expected unavailable decode error, got: {body_text}"
+    );
+    assert_eq!(
+        d.state.calls.lock().unwrap().len(),
+        d_calls_before,
+        "unavailable decode worker received a cold-fallback Decode HTTP request"
+    );
+    wait_for_worker_load(d_worker.as_ref(), 0, false).await;
+}

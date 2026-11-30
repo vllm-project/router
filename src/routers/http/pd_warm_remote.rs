@@ -624,20 +624,53 @@ async fn local_prefix(
 /// Fully separate from native PD: unsupported exact-token/capability requests use
 /// the native two-stage path.
 ///
+fn target_worker_is_live(
+    workers: &[Arc<dyn Worker>],
+    target_id: &str,
+    expected_worker: &Arc<dyn Worker>,
+) -> bool {
+    workers.iter().any(|worker| {
+        Arc::ptr_eq(worker, expected_worker)
+            && worker.is_available()
+            && pd_program_adapter::worker_target(worker).id == target_id
+    })
+}
+
 fn prefill_target_is_live(
     runtime: &PdProgramRuntime,
     prefill_id: &str,
     prefill_worker: &Arc<dyn Worker>,
 ) -> bool {
-    runtime
-        .worker_registry
-        .get_prefill_workers()
-        .iter()
-        .any(|worker| {
-            Arc::ptr_eq(worker, prefill_worker)
-                && worker.is_available()
-                && pd_program_adapter::worker_target(worker).id == prefill_id
-        })
+    target_worker_is_live(
+        &runtime.worker_registry.get_prefill_workers(),
+        prefill_id,
+        prefill_worker,
+    )
+}
+
+fn decode_target_is_live(
+    runtime: &PdProgramRuntime,
+    decode_id: &str,
+    decode_worker: &Arc<dyn Worker>,
+) -> bool {
+    target_worker_is_live(
+        &runtime.worker_registry.get_decode_workers(),
+        decode_id,
+        decode_worker,
+    )
+}
+
+fn ensure_decode_target_live(
+    runtime: &PdProgramRuntime,
+    warm_remote: &PdWarmRemoteRuntime,
+    d: &ProgramTarget,
+    decode_worker: &Arc<dyn Worker>,
+) -> Result<(), String> {
+    if decode_target_is_live(runtime, &d.id, decode_worker) {
+        return Ok(());
+    }
+    warm_remote.invalidate_target(&d.base_url, d.dp_rank);
+    Err("D worker unavailable before dispatch".into())
 }
 
 enum ExecuteError {
@@ -714,6 +747,9 @@ pub(super) async fn execute(
     if !prefill_target_is_live(runtime, &p.id, prefill_worker) {
         warm_remote.invalidate_target(&p.base_url, p.dp_rank);
         return None;
+    }
+    if let Err(error) = ensure_decode_target_live(runtime, &warm_remote, d, &decode_worker) {
+        return Some(Err(error));
     }
     let identity = request_identity(request);
     // Without warm reads or local reuse there is no consumer for a candidate;
@@ -858,6 +894,9 @@ pub(super) async fn execute(
         warm_remote.invalidate_target(&p.base_url, p.dp_rank);
         return None;
     }
+    if let Err(error) = ensure_decode_target_live(runtime, &warm_remote, d, &decode_worker) {
+        return Some(Err(error));
+    }
     let event_revision = warm_remote.revision_for(d);
     let started = Instant::now();
     // Charge the same native P/D accounting the native two-stage path uses so
@@ -865,7 +904,7 @@ pub(super) async fn execute(
     // the published PD occupancy metrics see Program traffic too.
     // admit_bound charges PdLoadManager and attaches the workers itself, so
     // do not attach again: finish/Drop decrement exactly once.
-    let attempt = pd_load.admit_bound(prefill_worker.clone(), decode_worker);
+    let attempt = pd_load.admit_bound(prefill_worker.clone(), decode_worker.clone());
     let result: Result<TurnResult, ExecuteError> = async {
         let d_params = if route == PdPath::LocalAppend {
             attempt.finish_prefill();
@@ -887,6 +926,7 @@ pub(super) async fn execute(
                 warm_remote.invalidate_target(&p.base_url, p.dp_rank);
                 return Err(ExecuteError::Reselect);
             }
+            ensure_decode_target_live(runtime, &warm_remote, d, &decode_worker)?;
             if runtime.worker_registry.revision() != topology_revision {
                 warm_remote.invalidate_target(&p.base_url, p.dp_rank);
                 return Err(ExecuteError::Failed(
@@ -900,6 +940,7 @@ pub(super) async fn execute(
                 warm_remote.invalidate_target(&p.base_url, p.dp_rank);
                 return Err(ExecuteError::Reselect);
             }
+            ensure_decode_target_live(runtime, &warm_remote, d, &decode_worker)?;
             if runtime.worker_registry.revision() != topology_revision
                 || current_pe.as_ref().ok() != Some(&pe)
             {
@@ -945,6 +986,7 @@ pub(super) async fn execute(
                     Ok(_) => false,
                 };
             if retry_cold {
+                ensure_decode_target_live(runtime, &warm_remote, d, &decode_worker)?;
                 dispatch = completion
                     .restart_pd_attempt()
                     .ok_or("Cold retry resource recheck failed")?;
@@ -1008,7 +1050,9 @@ pub(super) async fn execute(
             params["do_remote_decode"] = json!(false);
             params
         };
-        // Revalidate endpoint epochs after P waiting/compute and before D dispatch.
+        // Revalidate bound D liveness and endpoint epochs after P waiting/compute
+        // and before D dispatch.
+        ensure_decode_target_live(runtime, &warm_remote, d, &decode_worker)?;
         if runtime.worker_registry.revision() != topology_revision
             || warm_remote.identify(client, d, headers, topology_revision).await? != de
         {
@@ -1017,6 +1061,7 @@ pub(super) async fn execute(
                 "D epoch changed before dispatch".into(),
             ));
         }
+        ensure_decode_target_live(runtime, &warm_remote, d, &decode_worker)?;
         let mut dr = request.clone();
         dr["kv_transfer_params"] = d_params;
         let d_started = Instant::now();
@@ -1084,6 +1129,9 @@ pub(super) async fn execute(
         }
         Err(ExecuteError::Failed(error)) if route == PdPath::LocalAppend => {
             drop(local_permit);
+            if let Err(err) = ensure_decode_target_live(runtime, &warm_remote, d, &decode_worker) {
+                return Some(Err(err));
+            }
             dispatch = match completion.restart_pd_attempt() {
                 Some(d) => d,
                 None => return Some(Err("Cold retry resource recheck failed".into())),
@@ -1095,6 +1143,9 @@ pub(super) async fn execute(
                 Ok(p) => p,
                 Err(_) => return Some(Err(error)),
             };
+            if let Err(err) = ensure_decode_target_live(runtime, &warm_remote, d, &decode_worker) {
+                return Some(Err(err));
+            }
             if runtime.worker_registry.revision() != topology_revision
                 || warm_remote
                     .identify(client, p, headers, topology_revision)
@@ -1137,6 +1188,7 @@ pub(super) async fn execute(
                     warm_remote.invalidate_target(&p.base_url, p.dp_rank);
                     return Err("P retry response instance epoch mismatch".into());
                 }
+                ensure_decode_target_live(runtime, &warm_remote, d, &decode_worker)?;
                 if runtime.worker_registry.revision() != topology_revision
                     || warm_remote
                         .identify(client, d, headers, topology_revision)
@@ -1146,6 +1198,7 @@ pub(super) async fn execute(
                     warm_remote.invalidate_target(&d.base_url, d.dp_rank);
                     return Err("D epoch changed during cold fallback".into());
                 }
+                ensure_decode_target_live(runtime, &warm_remote, d, &decode_worker)?;
                 let mut dr = request.clone();
                 dr["kv_transfer_params"] = value["kv_transfer_params"].clone();
                 dr["kv_transfer_params"]["do_remote_decode"] = json!(false);
