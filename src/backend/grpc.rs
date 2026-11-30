@@ -1190,6 +1190,42 @@ async fn stream_openai(
                             }
                         }
                         let Some(outputs) = &msg.outputs else {
+                            // A prompt-info-only message carries no output,
+                            // but for chat the first message still opens the
+                            // stream with the metadata-only (role) chunk:
+                            // before Stage 2 the emission condition below
+                            // (`first && shape == Chat`) fired on it. A
+                            // client gated on that chunk — e.g. the
+                            // KV-aware routing test, whose mock worker
+                            // yields PromptInfo before the output gate
+                            // opens — would otherwise wait for the first
+                            // chunk while the worker waits for the gate.
+                            // It carries no generated output, so the
+                            // decode-start frame is not latched.
+                            if first && shape == ResponseShape::Chat {
+                                let line = sse_chunk(
+                                    shape,
+                                    0,
+                                    &request_id,
+                                    &model,
+                                    created,
+                                    "",
+                                    true,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                );
+                                if !send_stream_chunk(
+                                    &tx,
+                                    &mut producer_output_frame,
+                                    line,
+                                    false,
+                                ) {
+                                    break;
+                                }
+                                first = false;
+                            }
                             continue;
                         };
                         let index = outputs.index as usize;
