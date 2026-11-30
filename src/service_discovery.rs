@@ -635,20 +635,13 @@ async fn try_add_pod_once(
         }
     };
 
-    if let Some(stale) = stale_registration {
-        info!(
-            "Reconciling stale pod registration for {}: evicting old URL {} (role: {:?})",
-            pod_info.name, stale.worker_url, stale.pod_type
-        );
-        remove_worker_from_router(&stale.worker_url, stale.pod_type, router, pd_mode).await;
-    }
-
     if !should_add {
         return Ok(());
     }
 
     // Keep the reservation cancellation-safe: if this future fails or is aborted
-    // while awaiting worker/bootstrap registration, Drop cleans up tracked_pods.
+    // while evicting a stale registration or awaiting worker/bootstrap registration,
+    // Drop cleans up tracked_pods.
     let reservation_guard = TrackedPodReservationGuard {
         tracked_pods,
         pod_key,
@@ -657,6 +650,14 @@ async fn try_add_pod_once(
         uid: pod_info.uid.clone(),
         committed: false,
     };
+
+    if let Some(stale) = stale_registration {
+        info!(
+            "Reconciling stale pod registration for {}: evicting old URL {} (role: {:?})",
+            pod_info.name, stale.worker_url, stale.pod_type
+        );
+        remove_worker_from_router(&stale.worker_url, stale.pod_type, router, pd_mode).await;
+    }
 
     info!(
         "Adding pod: {} | type: {:?} | url: {}",

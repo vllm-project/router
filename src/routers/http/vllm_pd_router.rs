@@ -3383,14 +3383,38 @@ impl VllmPDRouter {
         table.retain(|_, entries| !entries.is_empty());
     }
 
+    fn restore_mooncake_info(
+        &self,
+        port: u16,
+        base_url: String,
+        previous: Option<MooncakePrefillInfo>,
+    ) {
+        let mut table = self
+            .mooncake_prefill_info
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        match previous {
+            Some(prev) => {
+                table.entry(port).or_default().insert(base_url, prev);
+            }
+            None => {
+                if let Some(entries) = table.get_mut(&port) {
+                    entries.remove(&base_url);
+                    if entries.is_empty() {
+                        table.remove(&port);
+                    }
+                }
+            }
+        }
+    }
+
     /// Add a prefill server to the router, querying Mooncake bootstrap metadata when enabled.
     pub async fn add_prefill_server(
         &self,
         url: String,
         bootstrap_port: Option<u16>,
     ) -> Result<String, PDRouterError> {
-        self.evict_nixl_info(&url);
-        let mooncake_rollback = if matches!(self.kv_connector, KvConnector::Mooncake) {
+        let pending_mooncake = if matches!(self.kv_connector, KvConnector::Mooncake) {
             let port = bootstrap_port.unwrap_or(MOONCAKE_DEFAULT_BOOTSTRAP_PORT);
             let (base_url, bootstrap_addr) = Self::mooncake_prefill_target(&url, port)
                 .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
@@ -3403,44 +3427,51 @@ impl VllmPDRouter {
             )
             .await
             .map_err(|message| PDRouterError::NetworkError { message })?;
+            Some((
+                port,
+                base_url,
+                MooncakePrefillInfo {
+                    bootstrap_addr,
+                    dp_engine_ids,
+                    fallback_warning: Arc::new(Once::new()),
+                },
+            ))
+        } else {
+            None
+        };
+
+        // Run /health, DP discovery, worker build, and duplicate check before touching shared state.
+        let workers = self
+            .pd_router
+            .prepare_prefill_server(&url, bootstrap_port)
+            .await?;
+
+        // Synchronous commit phase with zero `.await` points so cancellation during /query,
+        // /health, or DP discovery cannot leave orphan Mooncake metadata or evicted NIXL state.
+        let mooncake_rollback = if let Some((port, base_url, info)) = pending_mooncake {
+            if self.pd_router.has_any_registered_worker(&workers) {
+                return Err(PDRouterError::WorkerAlreadyExists { url });
+            }
             let previous = {
                 let mut table = self
                     .mooncake_prefill_info
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
-                table.entry(port).or_default().insert(
-                    base_url.clone(),
-                    MooncakePrefillInfo {
-                        bootstrap_addr,
-                        dp_engine_ids,
-                        fallback_warning: Arc::new(Once::new()),
-                    },
-                )
+                table
+                    .entry(port)
+                    .or_default()
+                    .insert(base_url.clone(), info)
             };
             Some((port, base_url, previous))
         } else {
             None
         };
 
-        let result = self.pd_router.add_prefill_server(url, bootstrap_port).await;
-        if let (Err(_), Some((port, base_url, previous))) = (&result, mooncake_rollback) {
-            let mut table = self
-                .mooncake_prefill_info
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            match previous {
-                Some(prev) => {
-                    table.entry(port).or_default().insert(base_url, prev);
-                }
-                None => {
-                    if let Some(entries) = table.get_mut(&port) {
-                        entries.remove(&base_url);
-                        if entries.is_empty() {
-                            table.remove(&port);
-                        }
-                    }
-                }
-            }
+        let result = self.pd_router.commit_prefill_workers(&url, workers);
+        if result.is_ok() {
+            self.evict_nixl_info(&url);
+        } else if let Some((port, base_url, previous)) = mooncake_rollback {
+            self.restore_mooncake_info(port, base_url, previous);
         }
         result
     }
@@ -4786,6 +4817,195 @@ mod tests {
         assert!(router
             .get_mooncake_info(&prefill_url, Some(bootstrap_port), Some(0))
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn dynamic_add_prefill_cancellation_during_health_leaves_no_mooncake_info() {
+        let query_done = Arc::new(tokio::sync::Notify::new());
+        let query_done_srv = Arc::clone(&query_done);
+        let health_started = Arc::new(tokio::sync::Notify::new());
+        let health_started_srv = Arc::clone(&health_started);
+        let release_health = Arc::new(tokio::sync::Notify::new());
+        let release_health_srv = Arc::clone(&release_health);
+
+        let prefill_url = spawn_test_server(
+            axum::Router::new()
+                .route(
+                    "/health",
+                    axum::routing::get(move || {
+                        let health_started_srv = Arc::clone(&health_started_srv);
+                        let release_health_srv = Arc::clone(&release_health_srv);
+                        async move {
+                            health_started_srv.notify_one();
+                            release_health_srv.notified().await;
+                            StatusCode::OK
+                        }
+                    }),
+                )
+                .fallback(|| async { StatusCode::NOT_FOUND }),
+        )
+        .await;
+        let bootstrap_url = spawn_test_server(
+            axum::Router::new()
+                .route(
+                    "/query",
+                    axum::routing::get(move || {
+                        let query_done_srv = Arc::clone(&query_done_srv);
+                        async move {
+                            query_done_srv.notify_one();
+                            axum::Json(json!({
+                                "0": {"engine_id": "dyn-eng-0"},
+                            }))
+                        }
+                    }),
+                )
+                .fallback(|| async { StatusCode::NOT_FOUND }),
+        )
+        .await;
+        let bootstrap_port = url::Url::parse(&bootstrap_url).unwrap().port().unwrap();
+
+        let config = crate::config::RouterConfig {
+            kv_connector: KvConnector::Mooncake,
+            policy: crate::config::PolicyConfig::RoundRobin,
+            worker_startup_timeout_secs: 5,
+            worker_startup_check_interval_secs: 1,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
+                .unwrap(),
+        );
+        let router = VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap();
+
+        {
+            let add_fut = router.add_prefill_server(prefill_url.clone(), Some(bootstrap_port));
+            tokio::pin!(add_fut);
+            tokio::select! {
+                res = &mut add_fut => panic!("add_prefill_server unexpectedly finished: {res:?}"),
+                _ = async {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), query_done.notified())
+                        .await
+                        .expect("/query did not complete");
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        health_started.notified(),
+                    )
+                    .await
+                    .expect("/health did not start");
+                } => {}
+            }
+        }
+        release_health.notify_waiters();
+
+        assert!(router.worker_registry().get_prefill_workers().is_empty());
+        assert!(
+            router
+                .get_mooncake_info(&prefill_url, Some(bootstrap_port), Some(0))
+                .is_none(),
+            "cancelling add_prefill_server during /health must not leave Mooncake metadata"
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_add_prefill_cancellation_during_dp_discovery_leaves_no_mooncake_info() {
+        let query_done = Arc::new(tokio::sync::Notify::new());
+        let query_done_srv = Arc::clone(&query_done);
+        let health_done = Arc::new(tokio::sync::Notify::new());
+        let health_done_srv = Arc::clone(&health_done);
+        let metrics_started = Arc::new(tokio::sync::Notify::new());
+        let metrics_started_srv = Arc::clone(&metrics_started);
+        let release_metrics = Arc::new(tokio::sync::Notify::new());
+        let release_metrics_srv = Arc::clone(&release_metrics);
+
+        let prefill_url = spawn_test_server(
+            axum::Router::new()
+                .route(
+                    "/health",
+                    axum::routing::get(move || {
+                        let health_done_srv = Arc::clone(&health_done_srv);
+                        async move {
+                            health_done_srv.notify_one();
+                            StatusCode::OK
+                        }
+                    }),
+                )
+                .route(
+                    "/metrics",
+                    axum::routing::get(move || {
+                        let metrics_started_srv = Arc::clone(&metrics_started_srv);
+                        let release_metrics_srv = Arc::clone(&release_metrics_srv);
+                        async move {
+                            metrics_started_srv.notify_one();
+                            release_metrics_srv.notified().await;
+                            StatusCode::OK
+                        }
+                    }),
+                )
+                .fallback(|| async { StatusCode::NOT_FOUND }),
+        )
+        .await;
+        let bootstrap_url = spawn_test_server(
+            axum::Router::new()
+                .route(
+                    "/query",
+                    axum::routing::get(move || {
+                        let query_done_srv = Arc::clone(&query_done_srv);
+                        async move {
+                            query_done_srv.notify_one();
+                            axum::Json(json!({
+                                "0": {"engine_id": "dyn-eng-0"},
+                            }))
+                        }
+                    }),
+                )
+                .fallback(|| async { StatusCode::NOT_FOUND }),
+        )
+        .await;
+        let bootstrap_port = url::Url::parse(&bootstrap_url).unwrap().port().unwrap();
+
+        let config = crate::config::RouterConfig {
+            kv_connector: KvConnector::Mooncake,
+            policy: crate::config::PolicyConfig::RoundRobin,
+            worker_startup_timeout_secs: 5,
+            worker_startup_check_interval_secs: 1,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
+                .unwrap(),
+        );
+        let router = VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap();
+
+        {
+            let add_fut = router.add_prefill_server(prefill_url.clone(), Some(bootstrap_port));
+            tokio::pin!(add_fut);
+            tokio::select! {
+                res = &mut add_fut => panic!("add_prefill_server unexpectedly finished: {res:?}"),
+                _ = async {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), query_done.notified())
+                        .await
+                        .expect("/query did not complete");
+                    tokio::time::timeout(std::time::Duration::from_secs(5), health_done.notified())
+                        .await
+                        .expect("/health did not complete");
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        metrics_started.notified(),
+                    )
+                    .await
+                    .expect("/metrics did not start");
+                } => {}
+            }
+        }
+        release_metrics.notify_waiters();
+
+        assert!(router.worker_registry().get_prefill_workers().is_empty());
+        assert!(
+            router
+                .get_mooncake_info(&prefill_url, Some(bootstrap_port), Some(0))
+                .is_none(),
+            "cancelling add_prefill_server during DP discovery must not leave Mooncake metadata"
+        );
     }
 
     #[tokio::test]
