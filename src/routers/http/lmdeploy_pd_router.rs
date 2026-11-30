@@ -48,6 +48,8 @@ pub struct LMDeployPDRouter {
     rdma_config: Option<LMDeployRdmaConfig>,
     /// Whether to use dummy prefill
     dummy_prefill: bool,
+    /// Keep scrapes on the first configured prefill, independent of hash-map iteration and load.
+    metrics_prefill_url: Option<String>,
     /// Per-pair, single-flight P2P connection initialization.
     p2p_pool: Arc<DashMap<ConnectionKey, Arc<OnceCell<()>>>>,
 }
@@ -193,6 +195,7 @@ impl LMDeployPDRouter {
             migration_protocol,
             rdma_config,
             dummy_prefill,
+            metrics_prefill_url: prefill_urls.first().cloned(),
             p2p_pool: Arc::new(DashMap::new()),
         })
     }
@@ -1314,6 +1317,40 @@ impl RouterTrait for LMDeployPDRouter {
         method: &Method,
         body: serde_json::Value,
     ) -> Response {
+        if *method == Method::GET && path == "/metrics" {
+            let worker_url = self.metrics_prefill_url.clone().or_else(|| {
+                // Discovery-only deployments have no configured order; choose a stable URL.
+                self.pd_router
+                    .worker_registry
+                    .get_prefill_workers()
+                    .iter()
+                    .map(|worker| worker.url().to_string())
+                    .min()
+            });
+            let Some(worker_url) = worker_url else {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "No prefill servers available",
+                )
+                    .into_response();
+            };
+            let headers = headers.map(|headers| {
+                ["authorization", "accept"]
+                    .iter()
+                    .filter_map(|name| {
+                        headers
+                            .get(*name)?
+                            .to_str()
+                            .ok()
+                            .map(|value| (name.to_string(), value.to_string()))
+                    })
+                    .collect()
+            });
+            return self
+                .pd_router
+                .proxy_to_worker(worker_url, "metrics", headers)
+                .await;
+        }
         if *method != Method::POST {
             return (
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -1351,6 +1388,78 @@ impl WorkerManagement for LMDeployPDRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn metrics_stays_on_first_configured_prefill() {
+        use crate::{config::RouterConfig, server::AppContext};
+        use axum::{body::to_bytes, routing::get, Router};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route(
+                "/metrics",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(headers["authorization"], "Bearer test");
+                    (
+                        [("content-type", "text/plain; version=0.0.4")],
+                        "pd_hits 17\n",
+                    )
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = RouterConfig::default();
+        let ctx =
+            Arc::new(AppContext::new(config, reqwest::Client::new(), 10, None, vec![]).unwrap());
+        let router = LMDeployPDRouter::new(
+            vec![url.clone()],
+            vec![],
+            LMDeployMigrationProtocol::Rdma,
+            None,
+            false,
+            &ctx,
+        )
+        .await
+        .unwrap();
+        // Register more peers after construction: registry ordering must not choose the target.
+        for (peer, kind) in [
+            (
+                "http://127.0.0.1:1",
+                crate::core::WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ),
+            ("http://127.0.0.1:2", crate::core::WorkerType::Decode),
+        ] {
+            ctx.worker_registry
+                .register(Arc::new(crate::core::BasicWorker::new(peer.into(), kind)));
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer test".parse().unwrap());
+        for _ in 0..3 {
+            let response = router
+                .route_transparent(Some(&headers), "/metrics", &Method::GET, Value::Null)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()["content-type"],
+                "text/plain; version=0.0.4"
+            );
+            assert_eq!(
+                to_bytes(response.into_body(), 1024).await.unwrap(),
+                "pd_hits 17\n"
+            );
+        }
+        assert_eq!(
+            router
+                .route_transparent(None, "/v1/chat/completions", &Method::GET, Value::Null)
+                .await
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        server.abort();
+    }
 
     #[test]
     fn test_prepare_prefill_request_preserves_max_tokens() {

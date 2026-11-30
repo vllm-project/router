@@ -175,7 +175,7 @@ impl PdRouterBase {
     }
 
     // Generic helper for proxying to a specific worker
-    async fn proxy_to_worker(
+    pub(super) async fn proxy_to_worker(
         &self,
         worker_url: String,
         endpoint: &str,
