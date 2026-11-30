@@ -135,6 +135,14 @@ def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> list[A
 
         merged = {key: value for key, value in step.items() if key != "mirror_hardwares"}
         merged.update(copy.deepcopy(preset))
+        if "env" in preset:
+            step_env = step.get("env", {})
+            if not isinstance(step_env, dict):
+                raise SystemExit(f"step {label!r} env must be a mapping")
+            for key, value in preset["env"].items():
+                if key in step_env and step_env[key] != value:
+                    raise SystemExit(f"step {label!r} overrides hardware env {key!r}")
+            merged["env"] = {**step_env, **preset["env"]}
         if CUDA_HF_TOKEN_ENV in _preset_env_names(preset):
             _prepend_hf_token_export(merged)
         if "retry" in step:

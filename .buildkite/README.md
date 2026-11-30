@@ -314,6 +314,13 @@ Builds Docker image for the router.
 
 ### Shared host leases and timeouts
 
+The hardware presets declare `ROCM_CI_HOST_SCOPE`: `mi300_2` uses `single`
+(coordinator only) for xGMI and KV-aware; `mi300_rdma` uses `pair` for RDMA.
+The agent hook must support this declaration for single-host admission to take
+effect. Deploy the matching `vllm-router-ci` hook and readiness helpers first;
+older hooks safely keep acquiring both hosts. Unspecified scope defaults to
+`pair`. This changes host reservation, not per-GPU sharing or pair-lease fairness.
+
 The `router_rocm_mi300_2` hosts are shared. Their `pre-command` hook invokes
 `vllm-router-rocm-hold-cluster-lease` after the agent accepts the job, so lease
 acquisition counts toward Buildkite's step timeout. The hook can wait up to
