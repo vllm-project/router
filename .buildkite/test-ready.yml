@@ -145,11 +145,11 @@ steps:
   # ============================================================================
   # One Qwen hybrid scenario; larger models remain explicit manual acceptance.
   # ============================================================================
-  - label: ":satellite: Hybrid KV-aware Qwen smoke (2 L4 GPUs)"
+  - label: ":satellite: Hybrid KV-aware Qwen smoke (1 L4 GPU)"
     key: "kv-aware-hybrid-qwen-smoke"
     if: build.env("ROCM_ONLY") != "1"
     timeout_in_minutes: 60
-    mirror_hardwares: l4_2
+    mirror_hardwares: l4_1
     command: |
       bash <<'BASH'
       set -euo pipefail

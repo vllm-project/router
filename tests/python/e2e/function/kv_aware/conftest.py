@@ -36,7 +36,7 @@ def pytest_addoption(parser):
     parser.addoption(
         "--require-gpu-platform",
         choices=("cuda", "rocm"),
-        help="Fail a dedicated KV-aware lane if two GPUs are unavailable.",
+        help="Fail a dedicated KV-aware lane if the GPU platform is unavailable.",
     )
 
 
@@ -47,9 +47,9 @@ def pytest_sessionstart(session):
 
         available = is_cuda() if platform == "cuda" else is_rocm()
         count = device_count()
-        if not available or count < 2:
+        if not available or count < 1:
             raise pytest.UsageError(
-                f"KV-aware lane requires two available {platform} GPUs; visible={count}"
+                f"KV-aware lane requires an available {platform} GPU; visible={count}"
             )
 
 

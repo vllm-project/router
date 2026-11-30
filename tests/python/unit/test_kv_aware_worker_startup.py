@@ -295,6 +295,30 @@ def test_single_gpu_pool_preserves_dual_lane_requirement(monkeypatch):
         config.kv_aware_worker_gpu_ids()
 
 
+@pytest.mark.parametrize("platform", ["cuda", "rocm"])
+@pytest.mark.parametrize(
+    "available,count,accepted", [(True, 1, True), (True, 0, False), (False, 2, False)]
+)
+def test_gpu_lane_accepts_one_gpu_without_accepting_missing_hardware(
+    monkeypatch, platform, available, count, accepted
+):
+    from tests.python.helpers import mark
+
+    monkeypatch.setattr(mark, "device_count", lambda: count)
+    monkeypatch.setattr(
+        mark, "is_cuda", lambda: available if platform == "cuda" else False
+    )
+    monkeypatch.setattr(
+        mark, "is_rocm", lambda: available if platform == "rocm" else False
+    )
+    session = SimpleNamespace(config=SimpleNamespace(getoption=lambda _: platform))
+    if accepted:
+        kv_fixtures.pytest_sessionstart(session)
+    else:
+        with pytest.raises(pytest.UsageError, match="requires an available"):
+            kv_fixtures.pytest_sessionstart(session)
+
+
 def test_single_gpu_checkpoint_adapter_is_importable_in_worker(
     worker_startup, monkeypatch
 ):

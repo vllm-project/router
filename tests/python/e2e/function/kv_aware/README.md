@@ -19,8 +19,19 @@ the router with that layout, and checks Router credit against worker reuse.
 Explicit `prefix_blocks` also checks the expected token count after rounding
 to the declared match unit and applying any MTP tail drop.
 
-The ready GPU lane selects only `qwen3_5_4b-http` in Merge mode on the four-L4
-preset, using two one-GPU workers. It does not run the larger model matrix.
+Hybrid Merge cases use one worker to check cache accounting. P/D cases use
+two workers, one for Prefill and one for Decode. Their JSON files are separate;
+`case_id` preserves the original pytest IDs for the P/D configurations. The CPU
+hybrid mocks cover selection of the worker holding the cached prefix.
+
+The ready GPU lane selects only `qwen3_5_4b-http` in Merge mode on the `l4_1`
+preset, using one TP=1 worker. It does not run the larger model matrix.
+
+The Flash Next FP8 Merge case uses TP=2, an explicit 8 GiB KV cache budget
+per GPU, and `max_num_seqs=8`. The concurrency limit keeps Mamba cache-block
+demand within that budget. Its serial cache probes do not need vLLM's much
+larger automatic cache allocation. GPU allocations should still be checked
+for existing processes before running; a Slurm allocation does not remove them.
 
 ## DeepSeek V4 tiny on one Hopper GPU
 
