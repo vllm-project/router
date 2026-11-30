@@ -1075,6 +1075,14 @@ mod tests {
         config.decode_session_affinity = None;
         config.decode_session_affinity_ttl_secs = Some(0);
         assert!(ConfigValidator::validate(&config).is_err());
+
+        config.decode_session_affinity_ttl_secs = None;
+        config.session_affinity = SessionAffinityMode::Soft;
+        config.session_affinity_ttl_secs = 0;
+        assert!(ConfigValidator::validate(&config).is_err());
+        config.session_affinity_ttl_secs = 7200;
+        config.prefill_session_affinity = Some(SessionAffinityMode::Soft);
+        assert!(ConfigValidator::validate(&config).is_ok());
     }
 
     #[test]

@@ -16,6 +16,8 @@ pub enum SessionAffinityMode {
     #[default]
     Off,
     Hard,
+    /// Keep the pin while its load is below the rounded-up mean of the pool.
+    Soft,
 }
 
 fn default_session_affinity_ttl_secs() -> u64 {
@@ -103,7 +105,7 @@ pub struct RouterConfig {
     /// Hard pin in front of a stateless `--policy`. Off leaves current launch lines unchanged.
     #[serde(default)]
     pub session_affinity: SessionAffinityMode,
-    /// Idle seconds for [`SessionAffinityMode::Hard`]. Ignored while the mode is off.
+    /// Idle seconds for a hard or soft pin. Ignored while the mode is off.
     #[serde(default = "default_session_affinity_ttl_secs")]
     pub session_affinity_ttl_secs: u64,
     /// Prefill session pin. Unset is off and never inherits [`Self::session_affinity`].

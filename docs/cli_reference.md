@@ -108,10 +108,10 @@ and the Rust OpenAI backend use different configuration paths. See
 | `--kv-penalty-external` | `f64` | `0.6` | `float` | `0.6` | Transfer credit for an authorized external KV source. Worker events alone cannot establish shared-pool residency. |
 | `--kv-penalty-disk` | `f64` | `0.3` | `float` | `0.3` | Disk-tier KV transfer credit for kv_aware. |
 | `--kv-aware-session-affinity-ttl-secs` | `u64` | `unset` | `integer` | `unset` | Idle affinity TTL in seconds (1–31536000); unset disables affinity. In PD mode, applies only to decode. |
-| `--session-affinity` | `off, hard` | `off` | — | — | Hard pin in front of a stateless policy. `off` leaves current launch lines unchanged. |
-| `--session-affinity-ttl-secs` | `u64` | `7200` | — | — | Idle seconds before a hard session pin is forgotten (1–31536000). |
-| `--prefill-session-affinity` | `off, hard` | `unset` | — | — | Prefill session pin. Unset is off and never inherits `--session-affinity`. |
-| `--decode-session-affinity` | `off, hard` | `unset` | — | — | Decode session pin. Unset inherits `--session-affinity`. |
+| `--session-affinity` | `off, hard, soft` | `off` | — | — | Pin in front of a stateless policy. `soft` moves when the worker is at or above the rounded-up mean. |
+| `--session-affinity-ttl-secs` | `u64` | `7200` | — | — | Idle seconds before a hard or soft session pin is forgotten (1–31536000). |
+| `--prefill-session-affinity` | `off, hard, soft` | `unset` | — | — | Prefill session pin. Unset is off and never inherits `--session-affinity`. |
+| `--decode-session-affinity` | `off, hard, soft` | `unset` | — | — | Decode session pin. Unset inherits `--session-affinity`. |
 | `--prefill-session-affinity-ttl-secs` | `u64` | `unset` | — | — | Idle seconds for the prefill pin (1–31536000). Unset inherits `--session-affinity-ttl-secs`. |
 | `--decode-session-affinity-ttl-secs` | `u64` | `unset` | — | — | Idle seconds for the decode pin (1–31536000). Unset inherits `--session-affinity-ttl-secs`. |
 | `--cache-threshold` | `f32` | `0.3` | `float` | `0.3` | Cache-match threshold from 0.0 to 1.0 for cache-aware routing. |

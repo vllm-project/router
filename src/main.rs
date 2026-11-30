@@ -214,7 +214,7 @@ struct CliArgs {
     /// launch line unchanged. `hard` never moves a pin because of load.
     /// `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and
     /// `rendezvous_hash` keep their own placement.
-    #[arg(long, default_value = "off", value_parser = ["off", "hard"])]
+    #[arg(long, default_value = "off", value_parser = ["off", "hard", "soft"])]
     session_affinity: String,
 
     /// Idle seconds before a hard session pin is forgotten.
@@ -222,11 +222,11 @@ struct CliArgs {
     session_affinity_ttl_secs: u64,
 
     /// Prefill session pin. Unset is off and never inherits `--session-affinity`.
-    #[arg(long, value_parser = ["off", "hard"])]
+    #[arg(long, value_parser = ["off", "hard", "soft"])]
     prefill_session_affinity: Option<String>,
 
     /// Decode session pin. Unset inherits `--session-affinity`.
-    #[arg(long, value_parser = ["off", "hard"])]
+    #[arg(long, value_parser = ["off", "hard", "soft"])]
     decode_session_affinity: Option<String>,
 
     /// Idle seconds for the prefill pin. Unset inherits `--session-affinity-ttl-secs`.
@@ -724,18 +724,21 @@ impl CliArgs {
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
             session_affinity: match self.session_affinity.as_str() {
                 "hard" => vllm_router_rs::config::SessionAffinityMode::Hard,
+                "soft" => vllm_router_rs::config::SessionAffinityMode::Soft,
                 _ => vllm_router_rs::config::SessionAffinityMode::Off,
             },
             session_affinity_ttl_secs: self.session_affinity_ttl_secs,
             prefill_session_affinity: self.prefill_session_affinity.as_deref().map(
                 |mode| match mode {
                     "hard" => vllm_router_rs::config::SessionAffinityMode::Hard,
+                    "soft" => vllm_router_rs::config::SessionAffinityMode::Soft,
                     _ => vllm_router_rs::config::SessionAffinityMode::Off,
                 },
             ),
             decode_session_affinity: self.decode_session_affinity.as_deref().map(
                 |mode| match mode {
                     "hard" => vllm_router_rs::config::SessionAffinityMode::Hard,
+                    "soft" => vllm_router_rs::config::SessionAffinityMode::Soft,
                     _ => vllm_router_rs::config::SessionAffinityMode::Off,
                 },
             ),

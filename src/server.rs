@@ -92,6 +92,9 @@ impl AppContext {
             crate::config::SessionAffinityMode::Hard => {
                 Arc::new(crate::session_affinity::SessionAffinity::hard(ttl_secs))
             }
+            crate::config::SessionAffinityMode::Soft => {
+                Arc::new(crate::session_affinity::SessionAffinity::soft(ttl_secs))
+            }
         };
         let prefill_mode = router_config
             .prefill_session_affinity

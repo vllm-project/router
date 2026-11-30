@@ -4410,4 +4410,79 @@ mod admission_tests {
         assert_eq!(selection.prefill.worker_index, 1);
         assert_eq!(selection.decode.worker_index, 1);
     }
+
+    #[test]
+    fn soft_prefill_reads_stage_occupancy() {
+        let p = pool("p", 3);
+        let d = pool("d", 1);
+        let prefill_policy = RoundRobinPolicy::new();
+        let decode_policy = RoundRobinPolicy::new();
+        let prefill_affinity = crate::session_affinity::SessionAffinity::soft(7200);
+        let context = pinned_context("body|s|", Some(&prefill_affinity), None);
+        let first = select_pd_pair(
+            &Loads::new(),
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        assert_eq!(first.prefill.worker_index, 0);
+
+        let mut stay = Loads::new();
+        stay.insert(
+            (Stage::Prefill, PdEndpoint::for_worker(p[1].as_ref())),
+            PdLoadSample {
+                prefill_requests: 3,
+                ..Default::default()
+            },
+        );
+        stay.insert(
+            (Stage::Prefill, PdEndpoint::for_worker(p[2].as_ref())),
+            PdLoadSample {
+                prefill_requests: 3,
+                ..Default::default()
+            },
+        );
+        let stayed = select_pd_pair(
+            &stay,
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stayed.prefill.worker_index, 0);
+
+        let mut move_off = Loads::new();
+        move_off.insert(
+            (Stage::Prefill, PdEndpoint::for_worker(p[0].as_ref())),
+            PdLoadSample {
+                prefill_requests: 5,
+                ..Default::default()
+            },
+        );
+        move_off.insert(
+            (Stage::Prefill, PdEndpoint::for_worker(p[1].as_ref())),
+            PdLoadSample {
+                prefill_requests: 1,
+                ..Default::default()
+            },
+        );
+        let moved = select_pd_pair(
+            &move_off,
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        assert_ne!(moved.prefill.worker_index, 0);
+    }
 }
