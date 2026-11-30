@@ -215,24 +215,6 @@ enum Enqueue {
     Stalled,
 }
 
-/// Starts the client-stall timer. A concurrent P/D decode response is held
-/// inside the router until prefill returns, so the timer stays unarmed until
-/// that response is handed toward the client.
-#[derive(Clone)]
-pub(crate) struct ClientStallArm(watch::Sender<bool>);
-
-impl ClientStallArm {
-    pub(crate) fn arm(&self) {
-        self.0.send_replace(true);
-    }
-}
-
-pub(crate) fn arm_client_stall(response: &Response) {
-    if let Some(arm) = response.extensions().get::<ClientStallArm>() {
-        arm.arm();
-    }
-}
-
 async fn enqueue_sse(
     tx: &mpsc::Sender<Result<String, std::io::Error>>,
     output: &mut OutputFrameProducer,
@@ -813,7 +795,13 @@ where
                                     .await,
                                     Enqueue::Stalled
                                 ) {
-                                    return false;
+                                    // Finish already reached the client. A stall
+                                    // on the usage frame is backpressure, not a
+                                    // worker failure, so the abort guard drops.
+                                    return record_finish_outcome(
+                                        observer.as_deref(),
+                                        finish.as_deref(),
+                                    );
                                 }
                             }
                             if matches!(
@@ -829,7 +817,10 @@ where
                                 .await,
                                 Enqueue::Stalled
                             ) {
-                                return false;
+                                return record_finish_outcome(
+                                    observer.as_deref(),
+                                    finish.as_deref(),
+                                );
                             }
                             return record_finish_outcome(observer.as_deref(), finish.as_deref());
                         }
@@ -870,6 +861,7 @@ where
         rx,
         terminal: terminal_rx,
         finished: false,
+        stall_arm: Some(stall_arm_tx),
     });
     let mut builder = Response::builder()
         .status(StatusCode::OK)
@@ -881,9 +873,6 @@ where
     let mut response = builder
         .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    response
-        .extensions_mut()
-        .insert(ClientStallArm(stall_arm_tx));
     response
         .extensions_mut()
         .insert(GrpcStreamTask::with_output_frame(producer, output_frame).with_failure(failed_rx));
@@ -898,6 +887,9 @@ struct GrpcSseBody {
     rx: mpsc::Receiver<Result<String, std::io::Error>>,
     terminal: watch::Receiver<Option<String>>,
     finished: bool,
+    /// Armed on the first poll, which is the handoff toward the client.
+    /// A held concurrent P/D response is not polled until prefill returns.
+    stall_arm: Option<watch::Sender<bool>>,
 }
 
 impl Stream for GrpcSseBody {
@@ -905,6 +897,9 @@ impl Stream for GrpcSseBody {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        if let Some(arm) = this.stall_arm.take() {
+            arm.send_replace(true);
+        }
         if this.finished {
             return Poll::Ready(None);
         }
@@ -1155,7 +1150,7 @@ fn has_generated_output(msg: &super::pb::GenerateResponse, text: &str) -> bool {
 mod tests {
     use super::*;
     use crate::backend::pb::{GenerateResponse, PromptInfo, SequenceOutput};
-    use futures_util::Stream;
+    use futures_util::{Stream, StreamExt};
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll};
@@ -1315,20 +1310,25 @@ mod tests {
             pulled: pulled.clone(),
         };
         let response = stream_openai(stream, reply_for(Duration::from_millis(200)), 0).await;
-        arm_client_stall(&response);
+        let mut body = response.into_body().into_data_stream();
+        let _first = body.next().await.expect("handoff").expect("chunk");
         tokio::time::sleep(Duration::from_millis(500)).await;
         let after_stall = pulled.load(Ordering::Relaxed);
+        // Unread, the producer holds a full queue plus one blocked send.
+        // The handoff read frees that slot, so one more frame is pulled and
+        // then blocks until the stall timer fires.
         assert_eq!(
-            after_stall, GRPC_SSE_QUEUE_CHUNKS + 1,
-            "a full queue of {GRPC_SSE_QUEUE_CHUNKS} plus the frame waiting for a slot; pulled {after_stall} of {total}"
+            after_stall,
+            GRPC_SSE_QUEUE_CHUNKS + 2,
+            "one handed-off frame, a full queue of {GRPC_SSE_QUEUE_CHUNKS}, and the frame waiting for the next slot; pulled {after_stall} of {total}"
         );
+        drop(body);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(
             pulled.load(Ordering::Relaxed),
             after_stall,
             "GenerateStream kept being polled after the hand-off stalled"
         );
-        drop(response);
     }
 
     #[tokio::test]
@@ -1341,22 +1341,25 @@ mod tests {
             pulled: pulled.clone(),
         };
         let response = stream_openai(stream, reply_for(Duration::from_millis(200)), 0).await;
-        arm_client_stall(&response);
+        let mut body = response.into_body().into_data_stream();
+        let first = body.next().await.expect("handoff").expect("chunk");
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(pulled.load(Ordering::Relaxed), GRPC_SSE_QUEUE_CHUNKS + 1);
+        assert!(pulled.load(Ordering::Relaxed) > GRPC_SSE_QUEUE_CHUNKS);
 
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("sse body");
-        let text = String::from_utf8(bytes.to_vec()).unwrap();
-        for index in 0..GRPC_SSE_QUEUE_CHUNKS {
+        let mut text = String::from_utf8(first.to_vec()).unwrap();
+        while let Some(chunk) = body.next().await {
+            text.push_str(core::str::from_utf8(&chunk.expect("chunk")).unwrap());
+        }
+        // The handoff read admits the frame that was blocked on the full
+        // queue. The following pull is the one the stall replaces.
+        for index in 0..=GRPC_SSE_QUEUE_CHUNKS {
             assert!(
                 text.contains(&format!("tok-{index}")),
                 "missing buffered tok-{index} in {text}"
             );
         }
         let last_buffered = text
-            .rfind(&format!("tok-{}", GRPC_SSE_QUEUE_CHUNKS - 1))
+            .rfind(&format!("tok-{GRPC_SSE_QUEUE_CHUNKS}"))
             .expect("last buffered token");
         let error_at = text
             .find("gRPC stream stalled because the client stopped reading")
@@ -1366,11 +1369,46 @@ mod tests {
             "the stall error must follow the buffered frames"
         );
         assert!(
-            !text.contains(&format!("tok-{GRPC_SSE_QUEUE_CHUNKS}")),
+            !text.contains(&format!("tok-{}", GRPC_SSE_QUEUE_CHUNKS + 1)),
             "the frame that was waiting for a slot was emitted as a normal token: {text}"
         );
         assert!(!text.contains("[DONE]"), "{text}");
-        assert_eq!(pulled.load(Ordering::Relaxed), GRPC_SSE_QUEUE_CHUNKS + 1);
+        assert!(pulled.load(Ordering::Relaxed) > GRPC_SSE_QUEUE_CHUNKS);
+    }
+
+    /// Finish is already queued. Only `[DONE]` is waiting on a full queue.
+    /// That stall is client backpressure, so the failure watch stays clear.
+    #[tokio::test]
+    async fn done_frame_stall_is_not_a_worker_failure() {
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let total = GRPC_SSE_QUEUE_CHUNKS + 1;
+        let stream = ReadyFrames {
+            left: total,
+            total,
+            pulled: pulled.clone(),
+        };
+        let response = stream_openai(stream, reply_for(Duration::from_millis(200)), 0).await;
+        let failed = response
+            .extensions()
+            .get::<GrpcStreamTask>()
+            .expect("stream task")
+            .failure();
+        tokio::pin!(failed);
+        let mut body = response.into_body().into_data_stream();
+        let _first = body.next().await.expect("handoff").expect("chunk");
+        tokio::select! {
+            _ = &mut failed => panic!("a finished generation was reported as a worker failure"),
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+        let mut text = String::new();
+        while let Some(chunk) = body.next().await {
+            text.push_str(core::str::from_utf8(&chunk.expect("chunk")).unwrap());
+        }
+        assert!(
+            text.contains("gRPC stream stalled because the client stopped reading"),
+            "{text}"
+        );
+        assert!(!text.contains("[DONE]"), "{text}");
     }
 
     #[tokio::test]
@@ -1383,7 +1421,6 @@ mod tests {
             pulled: pulled.clone(),
         };
         let response = stream_openai(stream, reply_for(Duration::from_secs(30)), 0).await;
-        arm_client_stall(&response);
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("sse body");
@@ -1419,7 +1456,8 @@ mod tests {
             _ = tokio::time::sleep(Duration::from_millis(500)) => {}
         }
         assert_eq!(pulled.load(Ordering::Relaxed), GRPC_SSE_QUEUE_CHUNKS + 1);
-        arm_client_stall(&response);
+        let mut body = response.into_body().into_data_stream();
+        let _first = body.next().await.expect("handoff").expect("chunk");
         tokio::time::timeout(Duration::from_secs(2), failed)
             .await
             .expect("stall after handoff");
@@ -1456,10 +1494,18 @@ mod tests {
         };
         let started = tokio::time::Instant::now();
         let response = stream_openai(stream, reply_for(Duration::from_millis(400)), 0).await;
+        let failed = response
+            .extensions()
+            .get::<GrpcStreamTask>()
+            .expect("stream task")
+            .failure();
+        tokio::time::timeout(Duration::from_millis(700), failed)
+            .await
+            .expect("upstream timeout while the body stays unread");
+        let elapsed = started.elapsed();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("sse body");
-        let elapsed = started.elapsed();
         let text = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(
             elapsed < Duration::from_millis(700),

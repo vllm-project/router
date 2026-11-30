@@ -243,6 +243,25 @@ pub(crate) mod stream_output {
             assert!(consumer.on_frame());
         }
 
+        /// The first generated frame is the one waiting for the only free slot.
+        #[tokio::test]
+        async fn bounded_send_keeps_the_first_token_unpublished_while_that_send_waits() {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<&str>(1);
+            let (mut producer, _consumer) = output_frame_tracking();
+            assert!(producer.send_bounded(&tx, "meta", false).await);
+            let blocked = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                producer.send_bounded(&tx, "first token", true),
+            )
+            .await;
+            assert!(blocked.is_err());
+            assert_eq!(producer.emitted, 1);
+            assert_eq!(producer.first_output.load(Ordering::Acquire), 0);
+            assert_eq!(rx.recv().await, Some("meta"));
+            assert!(producer.send_bounded(&tx, "first token", true).await);
+            assert_eq!(producer.first_output.load(Ordering::Acquire), 2);
+        }
+
         #[tokio::test]
         async fn bounded_send_publishes_the_marker_once_capacity_arrives() {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<&str>(1);
