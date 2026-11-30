@@ -256,6 +256,22 @@ def test_final_snapshot_failure_retains_failed_calibration(
         duration_seconds=1.0,
     )
     (result / "requests.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+    (result / "summary.json").write_text(
+        json.dumps(
+            {
+                "tasks": {
+                    "duration_seconds": {
+                        "n": 1,
+                        "mean": 1.0,
+                        "p50": 1.0,
+                        "p95": 1.0,
+                        "p99": 1.0,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
     (tmp_path / "before").mkdir()
     metrics = (
         "vllm:request_success_total 1\n"

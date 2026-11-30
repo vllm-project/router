@@ -424,30 +424,34 @@ def _precomputed_duration(node: Any) -> dict[str, Any] | None:
     return None
 
 
-def _jct_quantiles(result_dir: Path, ok_rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """JCT is ``duration_seconds`` (session summary, else per-request field)."""
+def _jct_quantiles(
+    result_dir: Path, ok_rows: list[dict[str, Any]], *, require_session: bool
+) -> dict[str, Any]:
+    """Prefer AgentInfer task durations; only merged legacy results may fall back."""
 
     summary_path = result_dir / "summary.json"
-    samples: list[float] = []
-    precomputed: dict[str, Any] | None = None
+    summary = None
     if summary_path.is_file():
         try:
             summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            summary = None
-        if summary is not None:
-            _collect_duration_samples(summary, samples)
-            precomputed = _precomputed_duration(summary)
-    if not samples:
-        samples = [
-            float(row["duration_seconds"])
-            for row in ok_rows
-            if _is_number(row.get("duration_seconds"))
-        ]
-    if samples:
-        return _quantiles(samples)
+        except (OSError, json.JSONDecodeError):
+            pass
+    tasks = summary.get("tasks") if isinstance(summary, dict) else None
+    precomputed = tasks.get("duration_seconds") if isinstance(tasks, dict) else None
+    if not isinstance(precomputed, dict):
+        if require_session:
+            return _quantiles([])
+        precomputed = _precomputed_duration(summary)
     if precomputed is None:
-        return _quantiles([])
+        samples: list[float] = []
+        _collect_duration_samples(summary, samples)
+        if not samples:
+            samples = [
+                float(row["duration_seconds"])
+                for row in ok_rows
+                if _is_number(row.get("duration_seconds"))
+            ]
+        return _quantiles(samples)
 
     def pick(*keys: str) -> float | None:
         for key in keys:
@@ -556,7 +560,7 @@ def write_calibration(
             "ttft_s": {"expected": len(ok), "actual": len(ttft)},
             "tpot_ms": {"expected": expected_tpot, "actual": len(tpot_ms)},
         },
-        "jct_s": _jct_quantiles(result_dir, ok),
+        "jct_s": _jct_quantiles(result_dir, ok, require_session=case.prefill_count > 0),
         "latency_s": {
             "mean": statistics.mean(lat) if lat else None,
             "p50": pct(lat, 50),

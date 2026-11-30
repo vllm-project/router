@@ -41,6 +41,22 @@ def test_calibration_counts_filtered_samples(tmp_path, monkeypatch):
     (result / "requests.jsonl").write_text(
         "\n".join(json.dumps(row) for row in rows), encoding="utf-8"
     )
+    (result / "summary.json").write_text(
+        json.dumps(
+            {
+                "tasks": {
+                    "duration_seconds": {
+                        "n": 2,
+                        "mean": 1.5,
+                        "p50": 1.5,
+                        "p95": 1.95,
+                        "p99": 1.99,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
     case = SimpleNamespace(
         policy="kv_aware",
         scenario="pd_disagg_kv_aware",
@@ -80,6 +96,7 @@ def test_calibration_counts_filtered_samples(tmp_path, monkeypatch):
 
 def test_empty_samples(calibration_run):
     run = calibration_run
+    (run.out / "result/summary.json").unlink()
     with pytest.raises(SystemExit, match="1"):
         log_summary.write_calibration(
             run,
@@ -102,12 +119,9 @@ def test_empty_samples(calibration_run):
 def test_precomputed_jct_count(prefill_run, metadata, expected):
     run = prefill_run
     result = run.out / "result"
-    row = json.loads((result / "requests.jsonl").read_text(encoding="utf-8"))
-    del row["duration_seconds"]
-    (result / "requests.jsonl").write_text(json.dumps(row), encoding="utf-8")
     duration = {"mean": 1.5, "p50": 1.4, "p95": 2.0, "p99": 2.1, **metadata}
     (result / "summary.json").write_text(
-        json.dumps({"duration_seconds": duration}), encoding="utf-8"
+        json.dumps({"tasks": {"duration_seconds": duration}}), encoding="utf-8"
     )
     assert _calibrate_prefill(run)["jct_s"] == {
         "n": expected,
@@ -123,6 +137,22 @@ def calibration_run(tmp_path, monkeypatch):
     monkeypatch.setattr(case_loader, "PERF_RESULTS_DIR", tmp_path / "published")
     monkeypatch.setenv(case_loader.RUN_SUFFIX_ENV, "unit_test")
     (tmp_path / "result").mkdir()
+    (tmp_path / "result/summary.json").write_text(
+        json.dumps(
+            {
+                "tasks": {
+                    "duration_seconds": {
+                        "n": 1,
+                        "mean": 1.0,
+                        "p50": 1.0,
+                        "p95": 1.0,
+                        "p99": 1.0,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
     (tmp_path / "after").mkdir()
     (tmp_path / "after/router.prom").write_text(
         'vllm_router_kv_placement_lookups_total{result="miss"} 1\n'
@@ -178,7 +208,7 @@ def test_invalid_measurements_fail_before_publication(
     contents = "" if missing == "empty" else json.dumps(row) + "\n"
     result = run.out / "result"
     (result / "requests.jsonl").write_text(contents, encoding="utf-8")
-    if missing == "jct":
+    if missing in {"jct", "empty"}:
         (result / "summary.json").write_text("{}\n", encoding="utf-8")
 
     with pytest.raises(SystemExit, match="1"):
@@ -497,7 +527,12 @@ def test_publication_schema_and_precomputed_jct(
     if jct_count is not None:
         duration["n"] = jct_count
     (result / "summary.json").write_text(
-        json.dumps({"duration_seconds": duration}), encoding="utf-8"
+        json.dumps(
+            {"tasks": {"duration_seconds": duration}}
+            if prefill_count
+            else {"duration_seconds": duration}
+        ),
+        encoding="utf-8",
     )
 
     if jct_count == 0:
@@ -530,6 +565,84 @@ def test_publication_schema_and_precomputed_jct(
     assert stats["router_policy"] == stats["arm"] == "kv_aware"
     assert stats["topology"] == ("pd_disaggregated" if prefill_count else "pd_merged")
     assert stats["jct_s"]["n"] == jct_count
+
+
+@pytest.mark.parametrize("prefill_count", [0, 2], ids=["pd_merge", "pd_disagg"])
+def test_session_jct_precedes_request_and_setup_durations(
+    calibration_run, prefill_count
+):
+    run = calibration_run
+    run.case.prefill_count = prefill_count
+    run.case.task_num = run.case.concurrency = 6
+    run.case.policy = "cache_aware"
+    prefix = "pd_disagg" if prefill_count else "pd_merge"
+    run.case.scenario = f"{prefix}_cache_aware"
+    rows = [
+        dict(
+            request_id=f"request-{index}",
+            session_id=f"session-{index // 6}",
+            status="success",
+            ttft_seconds=0.1,
+            latency_seconds=1.0,
+            output_tokens=10,
+            duration_seconds=1.0,
+        )
+        for index in range(36)
+    ]
+    (run.out / "result/requests.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    duration = dict(n=6, mean=120.0, p50=120.0, p95=120.0, p99=120.0)
+    (run.out / "result/summary.json").write_text(
+        json.dumps(
+            {
+                "setup": {"duration_seconds": 0.01},
+                "requests": {"duration_seconds": {"mean": 1.0}},
+                "tasks": {"duration_seconds": duration},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    stats = _calibrate_prefill(run)
+
+    assert stats["ok"] is True
+    assert stats["jct_s"] == duration
+    assert stats["latency_s"]["mean"] == 1.0
+    published = case_loader.router_policy_result_path(
+        run.case.scenario, 6, 6, "unit_test"
+    )
+    assert published.read_bytes() == (run.out / "calibration.json").read_bytes()
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        None,
+        "{}",
+        '{"duration_seconds":{"mean":1,"p50":1,"p95":1,"p99":1}}',
+        '{"tasks":{"duration_seconds":{"mean":null,"p50":120,"p95":120,"p99":120}}}',
+        "not json",
+    ],
+    ids=["missing", "empty", "wrong_scope", "invalid", "malformed"],
+)
+def test_pd_rejects_request_duration_without_session_jct(prefill_run, summary, capsys):
+    run = prefill_run
+    path = run.out / "result/summary.json"
+    if summary is None:
+        path.unlink()
+    else:
+        path.write_text(summary, encoding="utf-8")
+
+    with pytest.raises(SystemExit, match="1"):
+        _calibrate_prefill(run)
+
+    stats = json.loads((run.out / "calibration.json").read_text(encoding="utf-8"))
+    assert stats["requests"] == stats["success"] == 1
+    assert stats["ok"] is False
+    assert stats["missing_latency_metrics"] == ["jct_s"]
+    assert "missing latency measurements: jct_s" in capsys.readouterr().out
+    assert not list((run.out / "published").rglob("*.json"))
 
 
 @pytest.mark.parametrize("scenario", ["pd-disagg-cache-aware", "pd_merge_cache_aware"])

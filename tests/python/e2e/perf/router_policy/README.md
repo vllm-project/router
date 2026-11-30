@@ -120,6 +120,13 @@ before it publishes a result. Every metric needs finite, nonnegative mean,
 p50, p95, and p99 values. A known sample count must be positive. Precomputed
 JCT aggregates with an unknown count (`n: null`) remain supported. Failed
 measurement checks are recorded in `missing_latency_metrics` and fail the cell.
+Both layouts prefer AgentInfer's session/task aggregate at
+`summary.json` -> `tasks.duration_seconds` over request or setup durations.
+PD cells require that aggregate: missing, malformed, or invalid session JCT
+fails the cell and prevents publication even if every request has a duration.
+The available measurements remain in `calibration.json`. Only merged legacy
+results may use older summary formats or per-request durations when the session
+aggregate is absent.
 TTFT requires one valid sample per successful request. TPOT requires one valid
 sample per successful request with more than one output token; its expected
 count includes requests with missing or invalid timing fields. Individual timing
