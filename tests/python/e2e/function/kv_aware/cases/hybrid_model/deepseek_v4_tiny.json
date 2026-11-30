@@ -1,0 +1,79 @@
+{
+  "model": "inference-optimization/DeepSeek-V4-2.7B-tiny",
+  "local_model_env": "KV_AWARE_HYBRID_DEEPSEEK_V4_TINY_MODEL",
+  "checkpoint_adapter": "deepseek_v4_tiny",
+  "worker_count": 1,
+  "prefix_blocks": {
+    "warm": 3.5,
+    "partial": 2
+  },
+  "worker_health_timeout_sec": 1800,
+  "protocols": [
+    "http"
+  ],
+  "worker_params": {
+    "revision": "ae76ff0eb13a6fefcb93daf1210c96c8ec3c634d",
+    "hf_config_path": "checkpoints/deepseek_v4_tiny",
+    "model_class_overrides": {
+      "DeepseekV4ForCausalLM": "tests.python.e2e.function.kv_aware.deepseek_v4_tiny:DeepseekV4TinyForCausalLM"
+    },
+    "tokenizer_mode": "hf",
+    "dtype": "bfloat16",
+    "tensor_parallel_size": 1,
+    "enable_prefix_caching": true,
+    "prefix_caching_hash_algo": "sha256_cbor",
+    "prefix_match_unit": 4,
+    "max_model_len": 4096,
+    "max_num_batched_tokens": 4096,
+    "max_num_seqs": 4,
+    "kv_cache_memory_bytes": 4294967296,
+    "kv_cache_dtype": "fp8",
+    "block_size": 256,
+    "enforce_eager": true,
+    "kernel_config": {
+      "enable_jit_warmup": false
+    }
+  },
+  "router_params": {
+    "--kv-hybrid-layout": {
+      "ranks": [
+        {
+          "rank": 0,
+          "hash_block_size": 4,
+          "hash_seed": "0",
+          "speculative_tokens": 0,
+          "groups": [
+            {
+              "kind": "sliding_window_mla",
+              "sliding_window": 128
+            },
+            {
+              "kind": "sliding_window_mla",
+              "sliding_window": 128
+            },
+            {
+              "kind": "sliding_window_mla",
+              "sliding_window": 128
+            },
+            {
+              "kind": "mla_attention",
+              "cache_role": "sparse",
+              "tokens_per_state": "128"
+            },
+            {
+              "kind": "sliding_window_mla",
+              "sliding_window": 128
+            },
+            {
+              "kind": "sliding_window_mla",
+              "sliding_window": 8
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "deployments": [
+    "merge"
+  ]
+}
