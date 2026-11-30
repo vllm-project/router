@@ -236,9 +236,9 @@ fn select_stage(
     policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
 ) -> Option<StageDecision> {
-    let decision_started = std::time::Instant::now();
     let policy_input = context.legacy_policy_input;
     let kv_aware = kv_aware_ops(policy).is_some();
+    let decision_started = kv_aware.then(std::time::Instant::now);
     // Keep the caller slice order. Static pools pass registry registration
     // order, which is the --prefill / --decode order. Sorting by endpoint URL
     // made round-robin follow port text instead of that order.
@@ -321,26 +321,28 @@ fn select_stage(
                     "kv_aware", "prefill", outcome,
                 );
                 return Some(StageDecision {
-                    trace: Some(KvDecisionTrace::new(KvDecisionReceipt::new(
-                        KvDecisionStage::Prefill,
-                        KvDecisionOutcome::from_reason(input.fallback_reason.unwrap_or(
-                            if estimate.placement_verified && !estimate.lookup_available {
-                                "placement_unavailable"
-                            } else {
-                                outcome
-                            },
-                        )),
-                        selected_indices[picked],
-                        (estimate.placement_verified && estimate.lookup_available).then(|| {
-                            tokens
-                                .iter()
-                                .map(|ids| ids.len() as u64)
-                                .sum::<u64>()
-                                .saturating_sub(new_tokens)
-                        }),
-                        Some(new_tokens),
-                        decision_started,
-                    ))),
+                    trace: decision_started.map(|started| {
+                        KvDecisionTrace::new(KvDecisionReceipt::new(
+                            KvDecisionStage::Prefill,
+                            KvDecisionOutcome::from_reason(input.fallback_reason.unwrap_or(
+                                if estimate.placement_verified && !estimate.lookup_available {
+                                    "placement_unavailable"
+                                } else {
+                                    outcome
+                                },
+                            )),
+                            selected_indices[picked],
+                            (estimate.placement_verified && estimate.lookup_available).then(|| {
+                                tokens
+                                    .iter()
+                                    .map(|ids| ids.len() as u64)
+                                    .sum::<u64>()
+                                    .saturating_sub(new_tokens)
+                            }),
+                            Some(new_tokens),
+                            started,
+                        ))
+                    }),
                     worker_index: selected_indices[picked],
                     endpoint: endpoints[selected_indices[picked]].clone(),
                     score: Some(costs[picked]),
@@ -492,7 +494,7 @@ fn select_stage(
         None
     };
     Some(StageDecision {
-        trace: kv_aware.then(|| {
+        trace: decision_started.map(|started| {
             KvDecisionTrace::new(KvDecisionReceipt::new(
                 if stage == Stage::Prefill {
                     KvDecisionStage::Prefill
@@ -503,7 +505,7 @@ fn select_stage(
                 worker_index,
                 None,
                 selected_tokens,
-                decision_started,
+                started,
             ))
         }),
         fallback_reason,
