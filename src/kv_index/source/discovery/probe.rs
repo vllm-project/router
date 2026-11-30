@@ -14,7 +14,7 @@ use super::metrics_meta::{reported_prefix_hash, EngineCacheConfigs};
 use super::{
     discovered_block_size, events_enabled, metrics_meta, split_worker_rank, CacheCapabilities,
     KvEventSourceEntry, KvEventSourcesResponse, KvIndexSupervisor, ServerInfo, SourcesProbe,
-    SourcesUnavailable, StartupHashReport, WorkerDiscovery, CONTROL_TIMEOUT,
+    SourcesUnavailable, StartupHashReport, WorkerDiscovery, CONTROL_TIMEOUT, NATIVE_HASH_ALGORITHM,
 };
 use crate::backend::control::{control_channel, get_grpc_server_info};
 use crate::backend::pb::{GetKvEventSourcesRequest, KvEventSource};
@@ -75,7 +75,7 @@ impl KvIndexSupervisor {
         deadline: Instant,
     ) -> Result<RegistrationProbe, String> {
         let mut worker = self.discover_for_role(base, connector).await;
-        let fenced = lifecycle.state.lock().hash_fence.is_some();
+        let fenced = lifecycle.state.lock().hash_fence.is_active();
         if fenced {
             let report = self.probe_startup_hash(base, &mut worker, true).await;
             let state = lifecycle.state.lock();
@@ -144,13 +144,12 @@ impl KvIndexSupervisor {
             return None;
         }
         if crate::backend::is_grpc_url(url) {
-            let (instance, hash) = worker.native_startup.take()?;
-            let hash = hash?;
+            let mut report = worker.native_startup.take()?;
+            let hash = report.hash.as_deref()?;
             if fenced {
-                return (worker.hybrid.is_some() && hash == "sha256_cbor")
-                    .then_some((instance, Some(hash)));
+                return worker.hybrid.is_some().then_some(report);
             }
-            if worker.hybrid.is_some() || hash == "sha256_cbor" {
+            if worker.hybrid.is_some() || hash == NATIVE_HASH_ALGORITHM {
                 return None;
             }
             // The first layout and instance probes run in parallel. Re-read the layout
@@ -169,12 +168,16 @@ impl KvIndexSupervisor {
                     matches!(layout.ranks.as_slice(), [rank] if rank.rank == 0 && rank.hash_algorithm == hash)
                 }) && get_grpc_server_info(url, CONTROL_TIMEOUT)
                     .await
-                    .is_ok_and(|server| server.instance_id == instance)
+                    .is_ok_and(|server| server.instance_id == report.instance_id)
             };
             let attributed = tokio::time::timeout(CONTROL_TIMEOUT, confirm)
                 .await
                 .unwrap_or(false);
-            return Some((instance, attributed.then_some(hash)));
+            if !attributed {
+                // Keep the rejection eligible for a later descriptor refresh.
+                report.hash = None;
+            }
+            return Some(report);
         }
         let layout = worker.hybrid.as_ref()?;
         let sources = worker.sources.as_ref().ok()?;
@@ -724,6 +727,7 @@ pub(super) async fn query_server_info_json(
 fn parse_startup_hash(config: &serde_json::Value) -> Option<StartupHashReport> {
     let id = config["instance_id"].as_str()?.trim();
     let parallel = &config["parallel_config"];
+    // Older vLLM can omit the internal API process count. Discovery still requires one rank and source.
     if id.is_empty()
         || parallel["data_parallel_size"].as_u64() != Some(1)
         || !matches!(parallel["_api_process_count"].as_u64(), None | Some(1))
@@ -734,7 +738,10 @@ fn parse_startup_hash(config: &serde_json::Value) -> Option<StartupHashReport> {
         .as_str()
         .filter(|hash| !hash.trim().is_empty())
         .map(str::to_owned);
-    Some((id.to_owned(), hash))
+    Some(StartupHashReport {
+        instance_id: id.to_owned(),
+        hash,
+    })
 }
 
 /// Cache metadata from the always-on `/metrics` scrape.

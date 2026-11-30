@@ -196,7 +196,7 @@ impl KvIndexSupervisor {
                 .lock()
                 .iter()
                 .filter(|(base, lifecycle)| {
-                    if lifecycle.state.lock().hash_fence.is_some() {
+                    if lifecycle.state.lock().hash_fence.is_active() {
                         return lifecycle.refresh_due();
                     }
                     lifecycle.layout_rebind_due()

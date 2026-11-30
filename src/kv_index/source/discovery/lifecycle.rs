@@ -46,15 +46,36 @@ pub(super) struct WorkerLifecycle {
     pub(super) state: Mutex<LifecycleState>,
 }
 
-pub(super) fn hash_fence(
-    report: Option<&StartupHashReport>,
-    expected: &str,
-    previous: Option<&WorkerLifecycle>,
-) -> Option<Option<String>> {
-    let (id, hash) = report?;
-    // Conflicting reports can straddle a restart. Keep the prior ID, if any.
-    let id = (hash.as_deref() != Some(expected)).then(|| id.clone());
-    Some(id.or_else(|| previous?.state.lock().hash_fence.clone().flatten()))
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum HashFence {
+    None,
+    Unattributed,
+    Instance(String),
+}
+
+impl HashFence {
+    pub(super) fn is_active(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(super) fn from_mismatch(
+        report: Option<&StartupHashReport>,
+        expected: &str,
+        previous: Option<&WorkerLifecycle>,
+    ) -> Self {
+        let Some(report) = report else {
+            return Self::None;
+        };
+        match report.hash.as_deref() {
+            Some(hash) if hash != expected => Self::Instance(report.instance_id.clone()),
+            // Conflicting reports can straddle a restart. Keep the prior fence, if any.
+            Some(_) => previous
+                .map(|worker| worker.state.lock().hash_fence.clone())
+                .filter(Self::is_active)
+                .unwrap_or(Self::Unattributed),
+            None => Self::Unattributed,
+        }
+    }
 }
 
 pub(super) struct LifecycleState {
@@ -62,8 +83,7 @@ pub(super) struct LifecycleState {
     pub(super) info: Option<WorkerKvInfo>,
     pub(super) base_models: HashSet<String>,
     pub(super) descriptor: Option<WorkerDescriptor>,
-    // A recoverable hash fence may have no attributed instance after a restart race.
-    pub(super) hash_fence: Option<Option<String>>,
+    pub(super) hash_fence: HashFence,
     // None schedules immediate descriptor discovery after a layout change.
     pub(super) checked: Option<Instant>,
     pub(super) probe_failures: u8,
@@ -76,9 +96,12 @@ impl LifecycleState {
         &self,
         report: Option<&'a StartupHashReport>,
     ) -> Option<&'a str> {
-        let fenced = self.hash_fence.as_ref()?;
-        let (id, hash) = report?;
-        hash.as_deref().filter(|_| fenced.as_ref() != Some(id))
+        let report = report?;
+        match &self.hash_fence {
+            HashFence::None => None,
+            HashFence::Instance(id) if id == &report.instance_id => None,
+            _ => report.hash.as_deref(),
+        }
     }
 }
 
@@ -104,7 +127,7 @@ impl WorkerLifecycle {
                 info: None,
                 base_models: HashSet::new(),
                 descriptor,
-                hash_fence: None,
+                hash_fence: HashFence::None,
                 checked: Some(Instant::now()),
                 probe_failures: 0,
                 trusted: true,
@@ -182,7 +205,7 @@ impl WorkerLifecycle {
     pub(super) fn refresh_due(&self) -> bool {
         let state = self.state.lock();
         state.checked.is_none_or(|checked| {
-            let interval = if state.hash_fence.is_some()
+            let interval = if state.hash_fence.is_active()
                 || (state.info.is_some() && (!self.layout || self.trusted(&state)))
             {
                 REFRESH_INTERVAL
@@ -225,7 +248,7 @@ impl WorkerLifecycle {
         match probe {
             // Keep a load-only registration until admission publishes a replacement.
             _ if readmit => SourceAction::Rebuild,
-            _ if state.hash_fence.is_some() => SourceAction::Keep,
+            _ if state.hash_fence.is_active() => SourceAction::Keep,
             Some(probe) if self.keeps_descriptor(&state, &probe.descriptor) => {
                 state.probe_failures = 0;
                 state.base_models = probe.worker.base_models.take().unwrap_or_default();
@@ -278,7 +301,7 @@ impl WorkerLifecycle {
         }
         state.trusted = false;
         // An in-flight layout probe may finish after the last rank was fenced.
-        if state.hash_fence.is_some() {
+        if state.hash_fence.is_active() {
             return;
         }
         state.base_models.clear();
@@ -316,7 +339,7 @@ impl LayoutWorkerProvider {
             return;
         };
         let mut fenced = Vec::new();
-        let mut hash_fence = None;
+        let mut hash_fence = HashFence::None;
         for (&rank, index) in &self.indexes {
             let Some(lease) = index.binding.as_ref().filter(|lease| lease.is_active()) else {
                 continue;
@@ -335,7 +358,7 @@ impl LayoutWorkerProvider {
                 reported,
                 "KV credit disabled after failed worker re-registration"
             );
-            hash_fence = self::hash_fence(report, expected, None);
+            hash_fence = HashFence::from_mismatch(report, expected, None);
             lease.fence_hash();
             fenced.push((rank, index, lease));
         }
@@ -347,9 +370,9 @@ impl LayoutWorkerProvider {
                     worker,
                     "No KV ranks remain after failed worker re-registration"
                 );
-                if let Some(fence) = hash_fence {
+                if hash_fence.is_active() {
                     info.cache_key = None;
-                    state.hash_fence = Some(fence);
+                    state.hash_fence = hash_fence;
                     state.revision = crate::kv_index::next_owner_incarnation();
                 }
             }
@@ -425,7 +448,7 @@ impl KvIndexSupervisor {
         {
             let provider = &previous.provider;
             provider.fence_runtime_hashes(worker_url, configs, report);
-            if observed.state.lock().hash_fence.is_some() {
+            if observed.state.lock().hash_fence.is_active() {
                 self.installed
                     .retire_worker(workers.remove(worker_url).expect("checked owner"));
             }

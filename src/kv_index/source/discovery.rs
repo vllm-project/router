@@ -82,7 +82,13 @@ pub struct ServerInfo {
     pub served_model_aliases: Vec<String>,
 }
 
-type StartupHashReport = (String, Option<String>);
+const NATIVE_HASH_ALGORITHM: &str = "sha256_cbor";
+
+#[derive(Clone, Debug)]
+struct StartupHashReport {
+    instance_id: String,
+    hash: Option<String>,
+}
 
 /// One DP rank's event publisher, reported by the worker control plane.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -460,7 +466,7 @@ impl KvIndexSupervisor {
         };
         let mut discovery = self.discover(worker_url).await;
         let models = discovery.base_models.clone();
-        let fenced = lifecycle.state.lock().hash_fence.is_some();
+        let fenced = lifecycle.state.lock().hash_fence.is_active();
         let report = self
             .probe_startup_hash(worker_url, &mut discovery, fenced)
             .await;
@@ -536,7 +542,7 @@ impl KvIndexSupervisor {
                         .lifecycles
                         .lock()
                         .get(worker_url)
-                        .is_some_and(|worker| worker.state.lock().hash_fence.is_some());
+                        .is_some_and(|worker| worker.state.lock().hash_fence.is_active());
                 let mut discovery = discover_worker(
                     &self.client,
                     worker_url,
@@ -884,6 +890,8 @@ async fn discover_worker(
     if crate::backend::is_grpc_url(worker_url) {
         use crate::backend::control::{get_grpc_model_info, get_grpc_server_info};
 
+        // Explicit discovery has a per-RPC timeout. Background refresh caps the whole
+        // probe at CONTROL_TIMEOUT and retries on the next refresh if that budget expires.
         let timeout = Duration::from_secs(10);
         let metadata = async {
             let server = get_grpc_server_info(worker_url, timeout);
@@ -914,11 +922,9 @@ async fn discover_worker(
                     && sources.get("0").is_some_and(events_enabled)
                     && !server.instance_id.trim().is_empty()
                     && !rank.hash_algorithm.trim().is_empty())
-                .then(|| {
-                    (
-                        server.instance_id.clone(),
-                        Some(rank.hash_algorithm.clone()),
-                    )
+                .then(|| StartupHashReport {
+                    instance_id: server.instance_id.clone(),
+                    hash: Some(rank.hash_algorithm.clone()),
                 })
             });
         let model_id = grpc_model_id(model);
@@ -944,9 +950,9 @@ async fn discover_worker(
         discovery.native_startup = report;
         if verify_grpc_instance && discovery.hybrid.is_some() {
             // Bracket the layout RPC with instance IDs across a same-address restart.
-            if let Some((id, _)) = &discovery.native_startup {
+            if let Some(report) = &discovery.native_startup {
                 let instance = get_grpc_server_info(worker_url, timeout).await;
-                if !instance.is_ok_and(|server| &server.instance_id == id) {
+                if !instance.is_ok_and(|server| server.instance_id == report.instance_id) {
                     discovery.native_startup = None;
                     discovery.hybrid = None;
                 }
@@ -1286,7 +1292,7 @@ pub(in crate::kv_index) fn plain_full_rank(
         weight_version: "default".into(),
         publisher_topic: Some(topic),
         instance_topic: true,
-        hash_algorithm: "sha256_cbor".into(),
+        hash_algorithm: NATIVE_HASH_ALGORITHM.into(),
         root_hash: None,
         hash_seed: Some("vllm-none-hash".into()),
         full_hashes: true,

@@ -98,7 +98,7 @@ fn changed_layout_rebinds_without_waiting_for_the_descriptor_interval() {
     assert!(!lifecycle.refresh_due());
 }
 
-use super::lifecycle::SourceAction;
+use super::lifecycle::{HashFence, SourceAction};
 use super::probe::worker_descriptor;
 use super::reconcile::{bound_source_moved, probe_keeps_trust, probe_renews_trust, BoundSource};
 use super::*;
@@ -528,7 +528,10 @@ async fn initially_hash_rejected_grpc_worker_readmits_with_a_new_instance() {
             Ok(Some("model".into())),
             Ok(Some(layout)),
         );
-        worker.native_startup = Some((id.into(), Some(hash.into())));
+        worker.native_startup = Some(StartupHashReport {
+            instance_id: id.into(),
+            hash: Some(hash.into()),
+        });
         worker
     };
 
@@ -541,7 +544,10 @@ async fn initially_hash_rejected_grpc_worker_readmits_with_a_new_instance() {
         .unwrap();
     assert!(rejected.cache_key.is_none() && rejected.ranks.is_empty());
     let fenced = supervisor.lifecycle_for_worker(url);
-    assert_eq!(fenced.state.lock().hash_fence, Some(Some("old".into())));
+    assert_eq!(
+        fenced.state.lock().hash_fence,
+        HashFence::Instance("old".into())
+    );
 
     for (id, hash, action) in [
         ("old", "sha256_cbor", SourceAction::Keep),
@@ -568,7 +574,9 @@ async fn initially_hash_rejected_grpc_worker_readmits_with_a_new_instance() {
     // A layout read that cannot be confirmed must not block the observed ID.
     let mut wrong = discovery("new", "sha256");
     wrong.native_startup = supervisor.probe_startup_hash(url, &mut wrong, false).await;
-    assert_eq!(wrong.native_startup, Some(("new".into(), None)));
+    let report = wrong.native_startup.as_ref().unwrap();
+    assert_eq!(report.instance_id, "new");
+    assert!(report.hash.is_none());
     let lifecycle = supervisor.lifecycle_for_worker(url);
     let rejected = supervisor
         .install_observed_worker(url, wrong, None, Some(lifecycle), None)
@@ -581,7 +589,7 @@ async fn initially_hash_rejected_grpc_worker_readmits_with_a_new_instance() {
         worker,
     };
     let fenced = supervisor.lifecycle_for_worker(url);
-    assert_eq!(fenced.state.lock().hash_fence, Some(None));
+    assert_eq!(fenced.state.lock().hash_fence, HashFence::Unattributed);
     assert_eq!(
         fenced.observe_descriptor(Some(&mut probe)),
         SourceAction::Rebuild
@@ -2416,16 +2424,17 @@ async fn fenced_workers_readmit_only_after_a_reported_vllm_restart() {
     let compatible = Some("sha256_cbor");
     let incompatible = METRICS_ONLY.replace("sha256_cbor", "sha256");
     let invalid = "tcp://127.0.0.1:invalid";
-    for (static_source, layout_only, restart_during_probe) in [
-        (false, false, false),
-        (true, false, false),
-        (true, true, false),
-        (true, false, true),
+    for (static_source, layout_only, restart_during_probe, initial_hash) in [
+        (false, false, false, compatible),
+        (true, false, false, Some("sha256")),
+        (true, true, false, Some("sha256")),
+        (true, false, true, Some("sha256")),
+        (true, false, false, None),
     ] {
-        let (initial_hash, initial_metrics) = if static_source {
-            (Some("sha256"), incompatible.as_str())
+        let initial_metrics = if static_source {
+            incompatible.as_str()
         } else {
-            (compatible, METRICS_ONLY)
+            METRICS_ONLY
         };
         let boot = Arc::new(Mutex::new(("initial", initial_hash)));
         let native_requests = Arc::new(AtomicUsize::new(0));
@@ -2483,13 +2492,24 @@ async fn fenced_workers_readmit_only_after_a_reported_vllm_restart() {
             supervisor.refresh_discovered_workers().await
         };
 
-        if restart_during_probe {
-            assert_eq!(*boot.lock(), ("replacement", compatible));
+        if restart_during_probe || initial_hash.is_none() {
             assert!(initial.cache_key.is_none());
+            assert_eq!(old.state.lock().hash_fence, HashFence::Unattributed);
+            if restart_during_probe {
+                assert_eq!(*boot.lock(), ("replacement", compatible));
+            } else {
+                *worker.metrics.lock() = METRICS_ONLY.to_owned();
+                assert!(refresh().await.is_empty());
+                *boot.lock() = ("initial", compatible);
+            }
         } else {
             assert_eq!(
-                old.state.lock().hash_fence.as_ref().map(|id| id.as_deref()),
-                static_source.then_some(Some("initial")),
+                old.state.lock().hash_fence,
+                if static_source {
+                    HashFence::Instance("initial".into())
+                } else {
+                    HashFence::None
+                },
             );
 
             let sources = worker.sources.lock().clone();

@@ -6,13 +6,13 @@ use std::sync::Arc;
 
 use tracing::{debug, info, warn};
 
-use super::lifecycle::{hash_fence, LayoutWorkerProvider, WorkerLifecycle};
+use super::lifecycle::{HashFence, LayoutWorkerProvider, WorkerLifecycle};
 use super::metrics_meta::reported_prefix_hash;
 use super::probe::{layout_model, server_instance_id, worker_descriptor};
 use super::{
     discovered_block_size, event_source_label, event_sources_for_worker, metadata_source_label,
     CacheKey, KvIndexSupervisor, LiveSource, ServerInfo, SourcesProbe, WorkerDiscovery,
-    WorkerKvInfo, WorkerSubs,
+    WorkerKvInfo, WorkerSubs, NATIVE_HASH_ALGORITHM,
 };
 use crate::config::KvConnector;
 use crate::kv_index::{EventStream, SourceId};
@@ -143,7 +143,7 @@ impl KvIndexSupervisor {
                 ..Default::default()
             };
             if grpc && observed.is_none() {
-                if let (Some(previous), Some((id, confirmed_hash))) = (expected_lifecycle, report) {
+                if let (Some(previous), Some(report)) = (expected_lifecycle, report) {
                     let workers = self.installed.workers.lock();
                     if !workers.contains_key(worker_url)
                         && self.lifecycle_is_current(worker_url, &previous)
@@ -153,9 +153,8 @@ impl KvIndexSupervisor {
                             false,
                             descriptor,
                         ));
-                        // A rejection without a confirmed ID still needs descriptor refresh.
                         lifecycle.state.lock().hash_fence =
-                            Some(confirmed_hash.as_ref().map(|_| id.clone()));
+                            HashFence::from_mismatch(Some(report), NATIVE_HASH_ALGORITHM, None);
                         self.publish_registration(
                             worker_url,
                             lifecycle,
@@ -332,8 +331,10 @@ impl KvIndexSupervisor {
             self.installed.retire_worker(previous);
         }
         if load_only {
-            lifecycle.state.lock().hash_fence = incompatible_hash
-                .and_then(|hash| hash_fence(report, hash, expected_lifecycle.as_deref()));
+            if let Some(hash) = incompatible_hash {
+                lifecycle.state.lock().hash_fence =
+                    HashFence::from_mismatch(report, hash, expected_lifecycle.as_deref());
+            }
             let info = WorkerKvInfo {
                 instance_id,
                 block_size: Some(block_size),
