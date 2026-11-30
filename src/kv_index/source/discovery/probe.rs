@@ -10,13 +10,13 @@ use tonic_prost::ProstCodec;
 use tracing::{debug, info, warn};
 
 use super::lifecycle::{WorkerLifecycle, OPTIONAL_METADATA_BUDGET};
-use super::metrics_meta::EngineCacheConfigs;
+use super::metrics_meta::{reported_prefix_hash, EngineCacheConfigs};
 use super::{
     discovered_block_size, events_enabled, metrics_meta, split_worker_rank, CacheCapabilities,
     KvEventSourceEntry, KvEventSourcesResponse, KvIndexSupervisor, ServerInfo, SourcesProbe,
-    SourcesUnavailable, WorkerDiscovery, CONTROL_TIMEOUT,
+    SourcesUnavailable, StartupHashReport, WorkerDiscovery, CONTROL_TIMEOUT, NATIVE_HASH_ALGORITHM,
 };
-use crate::backend::control::control_channel;
+use crate::backend::control::{control_channel, get_grpc_server_info_with_auth};
 use crate::backend::pb::{GetKvEventSourcesRequest, KvEventSource};
 use crate::core::worker::{worker_get, UNLABELED_WORKER_MODEL_ID};
 use crate::core::Worker;
@@ -75,6 +75,16 @@ impl KvIndexSupervisor {
         deadline: Instant,
     ) -> Result<RegistrationProbe, String> {
         let mut worker = self.discover_for_role(base, connector).await;
+        let fenced = lifecycle.state.lock().hash_fence.is_active();
+        if fenced {
+            let report = self.probe_startup_hash(base, &mut worker, true).await;
+            let state = lifecycle.state.lock();
+            let replacement = state.readmission_hash(report.as_ref());
+            if replacement.is_none() {
+                return Err("hash-fenced worker has no verified replacement instance".into());
+            }
+            worker.native_startup = report;
+        }
         if plain_only
             && worker
                 .hybrid
@@ -116,11 +126,76 @@ impl KvIndexSupervisor {
                 .unwrap_or_default(),
             });
         }
-        if !lifecycle.keeps_descriptor(&lifecycle.state.lock(), &descriptor) {
+        if fenced || !lifecycle.keeps_descriptor(&lifecycle.state.lock(), &descriptor) {
             self.probe_admission_hashes(base, &mut worker, Some(deadline))
                 .await;
+            if !fenced {
+                worker.native_startup = self.probe_startup_hash(base, &mut worker, false).await;
+            }
+        } else {
+            worker.native_startup = None;
         }
         Ok(RegistrationProbe { descriptor, worker })
+    }
+
+    pub(super) async fn probe_startup_hash(
+        &self,
+        url: &str,
+        worker: &mut WorkerDiscovery,
+        fenced: bool,
+    ) -> Option<StartupHashReport> {
+        if !self.full_attention_http || split_worker_rank(url).1.is_some() {
+            return None;
+        }
+        let api_key = self.worker_auth.key_for(url);
+        if crate::backend::is_grpc_url(url) {
+            let mut report = worker.native_startup.take()?;
+            let hash = report.hash.as_deref()?;
+            if fenced {
+                return worker.hybrid.is_some().then_some(report);
+            }
+            if worker.hybrid.is_some() || hash == NATIVE_HASH_ALGORITHM {
+                return None;
+            }
+            // The first layout and instance probes run in parallel. Re-read the layout
+            // after observing the ID, then verify the ID again before attributing the fence.
+            let confirm = async {
+                let (sources, layout) =
+                    fetch_native_sources(&self.client, url, api_key.as_deref(), CONTROL_TIMEOUT)
+                        .await;
+                sources.is_ok_and(|sources| {
+                    sources.len() == 1 && sources.get("0").is_some_and(events_enabled)
+                }) && layout.ok().flatten().is_some_and(|layout| {
+                    matches!(layout.ranks.as_slice(), [rank] if rank.rank == 0 && rank.hash_algorithm == hash)
+                }) && get_grpc_server_info_with_auth(url, api_key.as_deref(), CONTROL_TIMEOUT)
+                    .await
+                    .is_ok_and(|server| server.instance_id == report.instance_id)
+            };
+            let attributed = tokio::time::timeout(CONTROL_TIMEOUT, confirm)
+                .await
+                .unwrap_or(false);
+            if !attributed {
+                // Keep the rejection eligible for a later descriptor refresh.
+                report.hash = None;
+            }
+            return Some(report);
+        }
+        let layout = worker.hybrid.as_ref()?;
+        let sources = worker.sources.as_ref().ok()?;
+        if layout.ranks.len() != 1 || sources.len() != 1 || !sources.contains_key("0") {
+            return None;
+        }
+        let contract = layout.rank_capability(0)?;
+        if !fenced {
+            let configs = worker.engine_cache_configs.as_ref()?;
+            contract.reported_hash_mismatch(reported_prefix_hash(configs, url, 0))?;
+        }
+        if self.resolved_static_source(url).is_none() {
+            return worker.native_startup.take();
+        }
+        let request = query_server_info_json(&self.client, url, api_key.as_deref());
+        let response = tokio::time::timeout(CONTROL_TIMEOUT, request).await;
+        response.ok()?.ok()?.1
     }
 
     pub(super) async fn probe_admission_hashes(
@@ -500,13 +575,9 @@ pub(super) async fn query_vllm_version(
     api_key: Option<&str>,
 ) -> Option<(u32, u32)> {
     if crate::backend::is_grpc_url(worker_url) {
-        let info = crate::backend::control::get_grpc_server_info_with_auth(
-            worker_url,
-            api_key,
-            CONTROL_TIMEOUT,
-        )
-        .await
-        .ok()?;
+        let info = get_grpc_server_info_with_auth(worker_url, api_key, CONTROL_TIMEOUT)
+            .await
+            .ok()?;
         return parse_vllm_version(&info.engine_version);
     }
     let info: serde_json::Value = query_worker_json(client, worker_url, "version", true, api_key)
@@ -526,6 +597,7 @@ pub(super) struct WorkerMetadata {
     pub(super) base_models: Option<HashSet<String>>,
     /// Parsed reports can remain available when cache geometry is rejected.
     pub(super) engine_cache_configs: Option<EngineCacheConfigs>,
+    pub(super) native_startup: Option<StartupHashReport>,
 }
 
 /// Worker cache metadata, tried in the order a deployment is likely to answer it:
@@ -541,11 +613,12 @@ pub(super) async fn query_worker_metadata_and_models(
     api_key: Option<&str>,
 ) -> WorkerMetadata {
     let control_error = match query_worker_control_metadata(client, worker_url, api_key).await {
-        Ok(server_info) => {
+        Ok((server_info, native_startup)) => {
             return WorkerMetadata {
                 server_info: Ok(server_info),
                 base_models: None,
                 engine_cache_configs: None,
+                native_startup,
             };
         }
         Err(error) => error,
@@ -567,6 +640,7 @@ pub(super) async fn query_worker_metadata_and_models(
         server_info,
         base_models,
         engine_cache_configs,
+        native_startup: None,
     }
 }
 
@@ -575,24 +649,24 @@ async fn query_worker_control_metadata(
     client: &reqwest::Client,
     worker_url: &str,
     api_key: Option<&str>,
-) -> Result<ServerInfo, String> {
+) -> Result<(ServerInfo, Option<StartupHashReport>), String> {
     // 1. Multi-backend control metadata. Absent from stock vLLM.
     let first_error = match validate_worker_metadata(
         worker_url,
         "get_server_info",
         query_worker_json(client, worker_url, "get_server_info", true, api_key).await,
     ) {
-        Ok(info) => return Ok(info),
+        Ok(info) => return Ok((info, None)),
         Err(error) => error,
     };
 
     // 2. Native engine configuration. Requires VLLM_SERVER_DEV_MODE=1.
-    validate_worker_metadata(
-        worker_url,
-        "server_info",
-        query_server_info_json(client, worker_url, api_key).await,
-    )
-    .map_err(|error| format!("{first_error}; {error}"))
+    let native = query_server_info_json(client, worker_url, api_key).await;
+    native
+        .and_then(|(info, report)| {
+            validate_worker_metadata(worker_url, "server_info", Ok(info)).map(|info| (info, report))
+        })
+        .map_err(|error| format!("{first_error}; {error}"))
 }
 
 fn validate_worker_metadata(
@@ -611,7 +685,7 @@ pub(super) async fn query_server_info_json(
     client: &reqwest::Client,
     worker_url: &str,
     api_key: Option<&str>,
-) -> Result<ServerInfo, String> {
+) -> Result<(ServerInfo, Option<StartupHashReport>), String> {
     let body: serde_json::Value = query_worker_json(
         client,
         worker_url,
@@ -653,13 +727,34 @@ pub(super) async fn query_server_info_json(
             }),
         _ => None,
     };
-    Ok(ServerInfo {
+    let info = ServerInfo {
         model_id: model.clone(),
         model_path: model,
         kv_block_size: block_size,
         effective_attention_block_size,
         mooncake_truncates_compressed,
         ..Default::default()
+    };
+    Ok((info, parse_startup_hash(config)))
+}
+
+fn parse_startup_hash(config: &serde_json::Value) -> Option<StartupHashReport> {
+    let id = config["instance_id"].as_str()?.trim();
+    let parallel = &config["parallel_config"];
+    // Older vLLM can omit the internal API process count. Discovery still requires one rank and source.
+    if id.is_empty()
+        || parallel["data_parallel_size"].as_u64() != Some(1)
+        || !matches!(parallel["_api_process_count"].as_u64(), None | Some(1))
+    {
+        return None;
+    }
+    let hash = config["cache_config"]["prefix_caching_hash_algo"]
+        .as_str()
+        .filter(|hash| !hash.trim().is_empty())
+        .map(str::to_owned);
+    Some(StartupHashReport {
+        instance_id: id.to_owned(),
+        hash,
     })
 }
 
@@ -763,7 +858,7 @@ pub(crate) async fn served_model_labels(
             .map(str::to_owned)
             .collect()
     };
-    if let Ok(Ok(info)) = tokio::time::timeout(
+    if let Ok(Ok((info, _))) = tokio::time::timeout(
         timeout,
         query_worker_control_metadata(client, worker_url, api_key),
     )

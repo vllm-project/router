@@ -107,7 +107,7 @@ pub struct MockVllmRs {
     pub authorization: AuthorizationCheck,
     /// Discovery RPC name and whether its metadata matched the credential gate.
     pub(crate) control_calls: Arc<Mutex<Vec<(&'static str, bool)>>>,
-    pub kv_block_size: u32,
+    pub server_info: pb::ServerInfo,
 }
 
 /// Blocks requests after the first `hold_after` ones until [`HoldGate::release`].
@@ -172,7 +172,10 @@ impl Default for MockVllmRs {
             hold: None,
             authorization: AuthorizationCheck::default(),
             control_calls: Default::default(),
-            kv_block_size: 0,
+            server_info: pb::ServerInfo {
+                engine_version: "mock".into(),
+                ..Default::default()
+            },
         }
     }
 }
@@ -241,17 +244,12 @@ impl MockVllmRsServer {
         kv_block_size: u32,
         sources: KvEventSourcesResponse,
     ) -> Self {
-        Self::spawn_with_control(
-            MockVllmRs {
-                kv_block_size,
-                ..Default::default()
-            },
-            Some(sources),
-        )
-        .await
+        let mut state = MockVllmRs::default();
+        state.server_info.kv_block_size = kv_block_size;
+        Self::spawn_with_control(state, Some(sources)).await
     }
 
-    async fn spawn_with_control(
+    pub async fn spawn_with_control(
         state: MockVllmRs,
         kv_event_sources: Option<KvEventSourcesResponse>,
     ) -> Self {
@@ -268,20 +266,25 @@ impl MockVllmRsServer {
         let routes = if let Some(sources) = kv_event_sources {
             // Keep the stock Control services. Override only the additive RPC
             // response while the published protobuf still has the old fields.
+            let control_state = state.clone();
             routes
                 .into_axum_router()
                 .route(
                     "/vllm.Control/GetKvEventSources",
                     axum::routing::post(move |request: http::Request<axum::body::Body>| {
                         let sources = sources.clone();
+                        let control_state = control_state.clone();
                         async move {
                             let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::<
                                 KvEventSourcesResponse,
                                 pb::GetKvEventSourcesRequest,
                             >::default(
                             ));
-                            let describe = tower::service_fn(move |_| {
-                                std::future::ready(Ok::<_, Status>(Response::new(sources.clone())))
+                            let describe = tower::service_fn(move |request| {
+                                let result = control_state
+                                    .verify_control("GetKvEventSources", &request)
+                                    .map(|()| Response::new(sources.clone()));
+                                std::future::ready(result)
                             });
                             grpc.unary(describe, request).await
                         }
@@ -543,11 +546,7 @@ macro_rules! mock_control {
                 request: Request<pb::GetServerInfoRequest>,
             ) -> Result<Response<pb::ServerInfo>, Status> {
                 self.verify_control("GetServerInfo", &request)?;
-                Ok(Response::new(pb::ServerInfo {
-                    engine_version: "mock".into(),
-                    kv_block_size: self.kv_block_size,
-                    ..Default::default()
-                }))
+                Ok(Response::new(self.server_info.clone()))
             }
 
             async fn get_kv_event_sources(
