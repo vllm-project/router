@@ -207,7 +207,13 @@ impl Handoff {
     }
 
     pub(super) fn http_failure(status: http::StatusCode) {
-        if !status.is_success() {
+        if let Some(failure) = Self::from_status(status) {
+            failure.observed();
+        }
+    }
+
+    pub(super) fn from_status(status: http::StatusCode) -> Option<Self> {
+        (!status.is_success()).then(|| {
             if matches!(
                 status,
                 http::StatusCode::REQUEST_TIMEOUT | http::StatusCode::GATEWAY_TIMEOUT
@@ -218,8 +224,7 @@ impl Handoff {
             } else {
                 Self::Failed
             }
-            .observed();
-        }
+        })
     }
 
     pub(super) fn from_error(error: &(dyn std::error::Error + 'static)) -> Self {
@@ -252,6 +257,53 @@ impl Handoff {
     pub(super) fn body_failure(error: &(dyn std::error::Error + 'static)) {
         let _ = REQUEST.try_with(|request| request.lock().handoff_pending = None);
         Self::from_error(error).observed();
+    }
+}
+
+/// Own failure evidence through the parallel join, even if the client drops
+/// it. Prefill wins if both legs have already reported a failure.
+pub(super) struct ParallelHandoff {
+    enabled: bool,
+    prefill: Mutex<Option<Handoff>>,
+    decode: Mutex<Option<Handoff>>,
+}
+
+impl ParallelHandoff {
+    pub(super) fn new() -> Self {
+        Self {
+            enabled: active(),
+            prefill: Mutex::new(None),
+            decode: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn prefill(&self, failure: Handoff) {
+        self.observe(&self.prefill, failure);
+    }
+
+    pub(super) fn decode(&self, failure: Handoff) {
+        self.observe(&self.decode, failure);
+    }
+
+    fn observe(&self, slot: &Mutex<Option<Handoff>>, failure: Handoff) {
+        if self.enabled {
+            slot.lock().get_or_insert(failure);
+            upstream_terminal();
+        }
+    }
+
+    /// Dropping here records the selected failure before the response body is
+    /// observed. A later body failure must not count a second handoff.
+    pub(super) fn finish(mut self) -> bool {
+        self.prefill.get_mut().is_some() || self.decode.get_mut().is_some()
+    }
+}
+
+impl Drop for ParallelHandoff {
+    fn drop(&mut self) {
+        if let Some(failure) = self.prefill.get_mut().or(*self.decode.get_mut()) {
+            failure.record();
+        }
     }
 }
 

@@ -657,6 +657,135 @@ async fn pd(metrics: &Metrics) {
     }
 }
 
+async fn parallel_pd_failure_settlement(metrics: &Metrics) {
+    let mut p = Worker::start().await;
+    let mut d = Worker::start().await;
+    let app = router(
+        config(RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![(p.server.url.clone(), None)],
+            decode_urls: vec![d.server.url.clone()],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: None,
+        }),
+        None,
+    )
+    .await;
+    let request = || {
+        post(
+            &app,
+            COMPLETIONS,
+            json!({"model":"test-model","prompt":"hi"}),
+        )
+    };
+    let handoff = |s: &str, result| sample(s, "pd_handoff_total", &[("result", result)]);
+    let seed = request();
+    p.call().await.respond.send(prefill_reply()).unwrap();
+    d.call().await.respond.send(completion_reply()).unwrap();
+    seed.await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+
+    let p_dispatch = [("stage", "prefill_dispatch")];
+    let d_dispatch = [("stage", "decode_dispatch")];
+    for (status, result) in [
+        (StatusCode::TOO_MANY_REQUESTS, "rejected"),
+        (StatusCode::GATEWAY_TIMEOUT, "timeout"),
+    ] {
+        let before = metrics.scrape().await;
+        let pending = request();
+        let (_held_prefill, decode) = tokio::join!(p.call(), d.call());
+        decode.respond.send(status.into_response()).unwrap();
+        // D headers have reached the Router, but P still gates its response.
+        metrics
+            .wait(|s| {
+                sample(s, "stage_requests", &p_dispatch) == 1.
+                    && sample(s, "stage_requests", &d_dispatch) == 0.
+                    && sample(s, "active_requests", &[]) == 1.
+            })
+            .await;
+        pending.abort();
+        let _ = pending.await;
+        metrics
+            .wait(|s| {
+                sample(s, "active_requests", &[]) == 0. && sample(s, "stage_requests", &[]) == 0.
+            })
+            .await;
+        let after = metrics.scrape().await;
+        assert_eq!(handoff(&after, result) - handoff(&before, result), 1.);
+        assert_eq!(
+            sample(&after, "pd_handoff_total", &[]) - sample(&before, "pd_handoff_total", &[]),
+            1.
+        );
+        assert_eq!(
+            sample(&after, "requests_cancelled_total", &[]),
+            sample(&before, "requests_cancelled_total", &[])
+        );
+    }
+
+    // If both legs failed, preserve the existing Prefill error priority and
+    // emit only one result, even when Decode headers arrived first.
+    let before = metrics.scrape().await;
+    let pending = request();
+    let (prefill, decode) = tokio::join!(p.call(), d.call());
+    decode
+        .respond
+        .send(StatusCode::GATEWAY_TIMEOUT.into_response())
+        .unwrap();
+    metrics
+        .wait(|s| {
+            sample(s, "stage_requests", &p_dispatch) == 1.
+                && sample(s, "stage_requests", &d_dispatch) == 0.
+        })
+        .await;
+    prefill
+        .respond
+        .send(StatusCode::BAD_REQUEST.into_response())
+        .unwrap();
+    let reply = pending.await.unwrap();
+    assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+    reply.bytes().await.unwrap();
+    let after = metrics.scrape().await;
+    assert_eq!(
+        handoff(&after, "rejected") - handoff(&before, "rejected"),
+        1.
+    );
+    assert_eq!(
+        sample(&after, "pd_handoff_total", &[]) - sample(&before, "pd_handoff_total", &[]),
+        1.
+    );
+
+    for bad_prefill in [
+        ([(CONTENT_TYPE, "application/json")], "{").into_response(),
+        Json(json!({"error":{"message":"Prefill could not complete"}})).into_response(),
+    ] {
+        let before = metrics.scrape().await;
+        let pending = request();
+        let (prefill, decode) = tokio::join!(p.call(), d.call());
+        prefill.respond.send(bad_prefill).unwrap();
+        decode.respond.send(completion_reply()).unwrap();
+        let body: Value = pending
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body["choices"][0]["text"], "ok");
+        let after = metrics.scrape().await;
+        assert_eq!(handoff(&after, "failed") - handoff(&before, "failed"), 1.);
+        assert_eq!(
+            sample(&after, "pd_handoff_total", &[]) - sample(&before, "pd_handoff_total", &[]),
+            1.
+        );
+    }
+}
+
 async fn chat_and_responses(metrics: &Metrics) {
     let mut worker = Worker::start().await;
     let router = router(
@@ -1707,6 +1836,7 @@ async fn scrape_http_inference_metrics() {
         program_queue(&metrics).await;
         program_prefill_permit_queue(&metrics).await;
         pd_responses_output_cap(&metrics).await;
+        parallel_pd_failure_settlement(&metrics).await;
     })
     .await
     .unwrap();

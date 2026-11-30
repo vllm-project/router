@@ -1,4 +1,4 @@
-use super::request_metrics::{self, Handoff, Phase, Stage};
+use super::request_metrics::{self, Handoff, ParallelHandoff, Phase, Stage};
 // vLLM PD (Prefill-Decode) Router Implementation
 // This module extends PdRouterBase to handle vLLM-specific two-stage processing
 use super::completion_route::reject_full_report;
@@ -61,6 +61,7 @@ struct DecodeResponseContext<'a> {
     decode_base_url: &'a str,
     start_time: Instant,
     request: &'a Value,
+    handoff_failed: bool,
 }
 
 /// A concurrent (NIXL-push / MoRI-IO WRITE) dispatch plan: the prepared stage
@@ -71,6 +72,11 @@ struct ConcurrentDispatch {
     prefill_worker: Arc<dyn Worker>,
     decode_worker: Arc<dyn Worker>,
     request_id: String,
+}
+
+enum ConcurrentPrefill {
+    Ack(Option<Value>),
+    HttpError(StatusCode, Option<http::HeaderValue>, Bytes),
 }
 
 struct GrpcPdWorkers {
@@ -251,14 +257,24 @@ fn prefill_pins_commitment(
 const PD_BUFFERED_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_JSON_REWRITE_BYTES: usize = 8 * 1024 * 1024;
 
+fn prefill_acknowledged(value: &Value) -> bool {
+    value.is_object()
+        && value.get("error").is_none_or(Value::is_null)
+        && value.get("object").and_then(Value::as_str) != Some("error")
+}
+
 /// Prefill control metadata must fit in the buffer; Decode may stream the rest.
-async fn read_prefill_body(response: reqwest::Response, url: &str) -> Result<Bytes, PDRouterError> {
+async fn read_prefill_body(
+    response: reqwest::Response,
+    url: &str,
+    on_failure: impl Fn(Handoff),
+) -> Result<Bytes, PDRouterError> {
     let successful_status = response.status().is_success();
     match read_response_body(response, PD_BUFFERED_BODY_LIMIT_BYTES)
         .await
         .map_err(|error| {
             if successful_status {
-                Handoff::from_error(&error).observed();
+                on_failure(Handoff::from_error(&error));
             }
             PDRouterError::NetworkError {
                 message: format!("Failed to read response body from {url}: {error}"),
@@ -268,7 +284,7 @@ async fn read_prefill_body(response: reqwest::Response, url: &str) -> Result<Byt
         ResponseBody::Passthrough(_) => {
             RouterMetrics::record_pd_body_over_limit("prefill");
             if successful_status {
-                Handoff::Failed.observed();
+                on_failure(Handoff::Failed);
             }
             Err(PDRouterError::NetworkError {
                 message: format!(
@@ -2019,24 +2035,29 @@ impl VllmPDRouter {
         response: Result<reqwest::Response, reqwest::Error>,
         base: &str,
         attempt: &PdAttempt,
+        parallel_handoff: Option<&ParallelHandoff>,
     ) -> Result<(StatusCode, Option<http::HeaderValue>, Bytes), PDRouterError> {
+        let on_failure = |failure: Handoff| {
+            if let Some(handoff) = parallel_handoff {
+                handoff.prefill(failure);
+            } else {
+                request_metrics::upstream_terminal();
+                failure.observed();
+            }
+        };
         let result = async {
             let response = response.map_err(|error| {
-                request_metrics::upstream_terminal();
-                Handoff::from_error(&error).observed();
+                on_failure(Handoff::from_error(&error));
                 PDRouterError::NetworkError {
                     message: format!("Prefill request to {base} failed: {}", error_chain(&error)),
                 }
             })?;
             let status = response.status();
-            Handoff::http_failure(status);
-            if !status.is_success() {
-                request_metrics::upstream_terminal();
+            if let Some(failure) = Handoff::from_status(status) {
+                on_failure(failure);
             }
             let content_type = response.headers().get(http::header::CONTENT_TYPE).cloned();
-            let bytes = read_prefill_body(response, base)
-                .await
-                .inspect_err(|_| request_metrics::upstream_terminal())?;
+            let bytes = read_prefill_body(response, base, on_failure).await?;
             Ok((status, content_type, bytes))
         }
         .await;
@@ -2062,8 +2083,11 @@ impl VllmPDRouter {
             decode_base_url,
             start_time,
             request,
+            handoff_failed,
         } = context;
-        Handoff::http_failure(decode_response.status());
+        if !handoff_failed {
+            Handoff::http_failure(decode_response.status());
+        }
         if !decode_response.status().is_success() {
             request_metrics::upstream_terminal();
         }
@@ -2092,7 +2116,7 @@ impl VllmPDRouter {
             match read_response_body(decode_response, PD_BUFFERED_BODY_LIMIT_BYTES)
                 .await
                 .map_err(|error| {
-                    if status.is_success() {
+                    if status.is_success() && !handoff_failed {
                         Handoff::body_failure(&error);
                     }
                     format!("Failed to read response body from {decode_base_url}: {error}")
@@ -2507,7 +2531,7 @@ impl VllmPDRouter {
         )
         .await;
         let finished_prefill = self
-            .finish_prefill_response(prefill_response, &prefill_base_url, &attempt)
+            .finish_prefill_response(prefill_response, &prefill_base_url, &attempt, None)
             .await
             .inspect_err(|_| {
                 RouterMetrics::record_pd_prefill_error(&prefill_base_url);
@@ -2732,6 +2756,7 @@ impl VllmPDRouter {
                 decode_base_url: &decode_base_url,
                 start_time,
                 request: &original_request,
+                handoff_failed: false,
             },
             &attempt,
         )
@@ -3097,8 +3122,9 @@ impl VllmPDRouter {
 
         request_metrics::phase(Phase::Decode);
         request_metrics::prefill_pending(true);
+        let handoff = ParallelHandoff::new();
         let prefill_fut = async {
-            let _prefill_stage = request_metrics::stage(Stage::PrefillDispatch);
+            let prefill_stage = request_metrics::stage(Stage::PrefillDispatch);
             // Hold the P admission slot until the prefill body is consumed, then
             // release it even if D is still running.
             let prefill_permit = prefill_permit;
@@ -3114,16 +3140,25 @@ impl VllmPDRouter {
             )
             .await;
             let finished = self
-                .finish_prefill_response(response, &prefill_base_url, &attempt)
+                .finish_prefill_response(response, &prefill_base_url, &attempt, Some(&handoff))
                 .await;
             drop(prefill_permit);
+            drop(prefill_stage);
             request_metrics::prefill_pending(false);
-            finished
+            let (status, content_type, bytes) = finished?;
+            if !status.is_success() {
+                return Ok(ConcurrentPrefill::HttpError(status, content_type, bytes));
+            }
+            let response = serde_json::from_slice::<Value>(&bytes).ok();
+            if !response.as_ref().is_some_and(prefill_acknowledged) {
+                handoff.prefill(Handoff::Failed);
+            }
+            Ok::<_, PDRouterError>(ConcurrentPrefill::Ack(response))
         };
         attempt.begin_decode();
         let decode_fut = async {
             let _decode_stage = request_metrics::stage(Stage::DecodeDispatch);
-            otel_http::send_client_request(
+            let response = otel_http::send_client_request(
                 stage_builder(&decode_url, decode_dp_rank).json(&decode_request),
                 headers,
                 ClientRequestOptions {
@@ -3133,15 +3168,21 @@ impl VllmPDRouter {
                     request_phase: Some("decode"),
                 },
             )
-            .await
+            .await;
+            if let Some(failure) = match &response {
+                Ok(response) => Handoff::from_status(response.status()),
+                Err(error) => Some(Handoff::from_error(error)),
+            } {
+                handoff.decode(failure);
+            }
+            response
         };
         let (prefill_result, decode_result) = tokio::join!(prefill_fut, decode_fut);
+        let handoff_failed = handoff.finish();
 
         let prefill_response_json = match prefill_result {
-            Ok((status, _, bytes)) if status.is_success() => {
-                serde_json::from_slice::<Value>(&bytes).ok()
-            }
-            Ok((status, content_type, bytes)) => {
+            Ok(ConcurrentPrefill::Ack(response)) => response,
+            Ok(ConcurrentPrefill::HttpError(status, content_type, bytes)) => {
                 attempt.finish_decode();
                 self.stop_profiling(&decode_base_url).await;
                 RouterMetrics::record_pd_prefill_error(&prefill_base_url);
@@ -3192,7 +3233,6 @@ impl VllmPDRouter {
             Ok(resp) => resp,
             Err(e) => {
                 request_metrics::upstream_terminal();
-                Handoff::from_error(&e).observed();
                 attempt.finish_decode();
                 self.stop_profiling(&decode_base_url).await;
                 RouterMetrics::record_pd_decode_error(&decode_base_url);
@@ -3216,16 +3256,16 @@ impl VllmPDRouter {
             .strip_prefix("http://")
             .unwrap_or(&decode_base_url);
 
-        let prefill_ack = prefill_response_json.as_ref().is_some_and(|value| {
-            value.is_object() && value.get("error").is_none_or(Value::is_null)
-        });
+        let prefill_ack = prefill_response_json
+            .as_ref()
+            .is_some_and(prefill_acknowledged);
         let prefill_pending = prefill_response_json
             .as_ref()
             .is_some_and(|value| super::response_metrics::is_pending_response(path, value));
         // An asynchronous P acknowledgement cannot establish success, but an
         // explicit D failure is still evidence about this dispatched attempt.
         Handoff::pending_after_prefill(
-            prefill_ack && decode_response.status().is_success(),
+            prefill_ack && !handoff_failed && decode_response.status().is_success(),
             !prefill_pending,
         );
         self.handle_decode_response(
@@ -3238,6 +3278,7 @@ impl VllmPDRouter {
                 decode_base_url: &decode_base_url,
                 start_time,
                 request: &decode_request,
+                handoff_failed,
             },
             &attempt,
         )
@@ -4592,7 +4633,7 @@ mod tests {
         .await;
         let client = reqwest::Client::new();
         let response = client.get(&url).send().await.unwrap();
-        let error = read_prefill_body(response, &url).await.unwrap_err();
+        let error = read_prefill_body(response, &url, |_| {}).await.unwrap_err();
         assert!(error.to_string().contains("exceeds"));
     }
 
@@ -4689,6 +4730,7 @@ mod tests {
                         decode_base_url: "decode",
                         start_time: Instant::now(),
                         request: &request,
+                        handoff_failed: false,
                     },
                     &attempt,
                 )
@@ -4772,6 +4814,7 @@ mod tests {
                         decode_base_url: "decode",
                         start_time: Instant::now(),
                         request: &request,
+                        handoff_failed: false,
                     },
                     &attempt,
                 )
@@ -4840,6 +4883,7 @@ mod tests {
                         decode_base_url: "decode",
                         start_time: Instant::now(),
                         request: &request,
+                        handoff_failed: false,
                     },
                     &attempt,
                 )
