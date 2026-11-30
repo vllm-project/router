@@ -142,16 +142,18 @@ impl WorkerRegistry {
                 .canary_enabled
                 .read()
                 .expect("canary configuration lock");
-            self.publish_worker(&worker_id, &worker, previous.as_deref());
-            if let Some(state) = previous
+            let replaced = previous
                 .as_ref()
                 .filter(|old| !Arc::ptr_eq(old, &worker))
-                .and_then(|old| old.canary_state())
-            {
-                state.retire();
-            }
+                .map(Arc::as_ref);
             if *canary_enabled {
-                super::worker_canary::enable(worker.as_ref());
+                // Attach traffic accounting before this worker is visible to
+                // new requests. Probe evidence stays registration-scoped.
+                super::worker_canary::enable(worker.as_ref(), replaced);
+            }
+            self.publish_worker(&worker_id, &worker, previous.as_deref());
+            if let Some(old) = replaced {
+                super::worker_canary::retire_replaced(old, worker.as_ref());
             }
         }
         self.url_to_id
@@ -497,7 +499,7 @@ impl WorkerRegistry {
         }
         *enabled = true;
         for entry in self.workers.iter() {
-            super::worker_canary::enable(entry.value().as_ref());
+            super::worker_canary::enable(entry.value().as_ref(), None);
         }
         true
     }

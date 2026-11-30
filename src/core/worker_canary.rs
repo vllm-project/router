@@ -38,17 +38,28 @@ struct CanaryInner {
     enabled: AtomicBool,
     generation: AtomicU64,
     blocked: AtomicBool,
-    traffic: Mutex<Option<Traffic>>,
+    slot: Mutex<CanarySlot>,
+}
+
+#[derive(Debug, Default)]
+struct CanarySlot {
+    endpoint: Option<Arc<Mutex<EndpointTraffic>>>,
+    registration: Option<Registration>,
+}
+
+/// Survives same-URL replacement while each registration owns its own probes.
+#[derive(Debug)]
+struct EndpointTraffic {
+    users: usize,
+    revision: u64,
+    idle_since: Instant,
 }
 
 #[derive(Debug)]
-struct Traffic {
-    users: usize,
+struct Registration {
     generation: u64,
     cancel: CancellationToken,
-    idle_since: Instant,
-    last_probe: Option<Instant>,
-    revision: u64,
+    last_probe: Instant,
     probing: bool,
     verified: bool,
     unsupported: bool,
@@ -64,47 +75,71 @@ impl CanaryState {
     /// Serialize combined-health metric updates with canary transitions.
     pub(crate) fn update_passive_health(&self, update: impl FnOnce()) {
         if self.inner.enabled.load(Ordering::Acquire) {
-            let _state = self.inner.traffic.lock();
+            let _slot = self.inner.slot.lock();
             update();
         } else {
             update();
         }
     }
 
-    pub(crate) fn enable(&self) {
-        let mut state = self.inner.traffic.lock();
-        if state.is_none() {
-            *state = Some(Traffic {
-                users: 0,
+    fn shares_slot(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    fn configure(&self, eligible: bool, previous: Option<&Self>) {
+        let inherited = previous.and_then(|old| old.inner.slot.lock().endpoint.clone());
+        let mut slot = self.inner.slot.lock();
+        if previous.is_some_and(|old| self.shares_slot(old)) {
+            self.retire_probe(&mut slot);
+        }
+        if let Some(inherited) = inherited {
+            slot.endpoint = Some(inherited);
+        }
+        if eligible && slot.registration.is_none() {
+            let now = Instant::now();
+            slot.endpoint.get_or_insert_with(|| {
+                Arc::new(Mutex::new(EndpointTraffic {
+                    users: 0,
+                    revision: 0,
+                    idle_since: now,
+                }))
+            });
+            slot.registration = Some(Registration {
                 generation: self.inner.generation.fetch_add(1, Ordering::Relaxed),
                 cancel: CancellationToken::new(),
-                idle_since: Instant::now(),
-                last_probe: None,
-                revision: 0,
+                last_probe: now,
                 probing: false,
                 verified: false,
                 unsupported: false,
                 failures: 0,
                 successes: 0,
             });
-            self.inner.enabled.store(true, Ordering::Release);
         }
+        self.inner
+            .enabled
+            .store(slot.endpoint.is_some(), Ordering::Release);
     }
 
-    pub(crate) fn retire(&self) {
-        let mut state = self.inner.traffic.lock();
-        if let Some(state) = state.take() {
-            state.cancel.cancel();
+    fn retire_probe(&self, slot: &mut CanarySlot) {
+        if let Some(registration) = slot.registration.take() {
+            registration.cancel.cancel();
         }
-        self.inner.enabled.store(false, Ordering::Release);
         self.inner.blocked.store(false, Ordering::Release);
     }
 
+    pub(crate) fn retire(&self) {
+        let mut slot = self.inner.slot.lock();
+        self.retire_probe(&mut slot);
+        slot.endpoint = None;
+        self.inner.enabled.store(false, Ordering::Release);
+    }
+
     fn idle_seconds(&self, now: Instant) -> Option<f64> {
-        let state = self.inner.traffic.lock();
-        let state = state.as_ref().filter(|s| !s.unsupported)?;
-        Some(if state.users == 0 {
-            now.saturating_duration_since(state.idle_since)
+        let slot = self.inner.slot.lock();
+        slot.registration.as_ref().filter(|r| !r.unsupported)?;
+        let endpoint = slot.endpoint.as_ref()?.lock();
+        Some(if endpoint.users == 0 {
+            now.saturating_duration_since(endpoint.idle_since)
                 .as_secs_f64()
         } else {
             0.
@@ -112,23 +147,26 @@ impl CanaryState {
     }
 
     fn reserve(&self, now: Instant, interval: Duration) -> Option<Probe> {
-        let mut state = self.inner.traffic.lock();
-        let state = state.as_mut()?;
+        let mut slot = self.inner.slot.lock();
+        let CanarySlot {
+            endpoint,
+            registration,
+        } = &mut *slot;
+        let state = registration.as_mut()?;
+        let traffic = endpoint.as_ref()?.lock();
         if state.unsupported
             || state.probing
-            || state.users != 0
-            || now.saturating_duration_since(state.idle_since) < interval
-            || state
-                .last_probe
-                .is_some_and(|last| now.saturating_duration_since(last) < interval)
+            || traffic.users != 0
+            || now.saturating_duration_since(traffic.idle_since) < interval
+            || now.saturating_duration_since(state.last_probe) < interval
         {
             return None;
         }
         state.probing = true;
-        state.last_probe = Some(now);
+        state.last_probe = now;
         Some(Probe {
             state: self.clone(),
-            revision: state.revision,
+            revision: traffic.revision,
             generation: state.generation,
             cancel: state.cancel.clone(),
         })
@@ -138,15 +176,16 @@ impl CanaryState {
         if !self.inner.enabled.load(Ordering::Acquire) {
             return None;
         }
-        let mut state = self.inner.traffic.lock();
-        let state = state.as_mut()?;
-        state.users += 1;
-        state.revision = state.revision.wrapping_add(1);
-        Some(UserTraffic(self.clone(), state.generation))
+        let slot = self.inner.slot.lock();
+        let endpoint = slot.endpoint.as_ref()?;
+        let mut traffic = endpoint.lock();
+        traffic.users += 1;
+        traffic.revision = traffic.revision.wrapping_add(1);
+        Some(UserTraffic(endpoint.clone()))
     }
 }
 
-pub(crate) struct UserTraffic(CanaryState, u64);
+pub(crate) struct UserTraffic(Arc<Mutex<EndpointTraffic>>);
 
 impl UserTraffic {
     pub(crate) fn begin(worker: &dyn Worker) -> Option<Self> {
@@ -166,12 +205,10 @@ impl UserTraffic {
 
 impl Drop for UserTraffic {
     fn drop(&mut self) {
-        let mut state = self.0.inner.traffic.lock();
-        if let Some(state) = state.as_mut().filter(|state| state.generation == self.1) {
-            state.users -= 1;
-            if state.users == 0 {
-                state.idle_since = Instant::now();
-            }
+        let mut traffic = self.0.lock();
+        traffic.users -= 1;
+        if traffic.users == 0 {
+            traffic.idle_since = Instant::now();
         }
     }
 }
@@ -185,13 +222,18 @@ struct Probe {
 
 impl Probe {
     fn apply(&self, worker: &dyn Worker, result: ResultKind) -> ResultKind {
-        let mut state = self.state.inner.traffic.lock();
-        let Some(state) = state.as_mut() else {
+        let mut slot = self.state.inner.slot.lock();
+        let CanarySlot {
+            endpoint,
+            registration,
+        } = &mut *slot;
+        let (Some(endpoint), Some(state)) = (endpoint.as_ref(), registration.as_mut()) else {
             return ResultKind::Superseded;
         };
+        let traffic = endpoint.lock();
         if state.generation != self.generation
-            || state.revision != self.revision
-            || state.users != 0
+            || traffic.revision != self.revision
+            || traffic.users != 0
         {
             return ResultKind::Superseded;
         }
@@ -239,8 +281,9 @@ impl Drop for Probe {
         if let Some(state) = self
             .state
             .inner
-            .traffic
+            .slot
             .lock()
+            .registration
             .as_mut()
             .filter(|state| state.generation == self.generation)
         {
@@ -279,14 +322,25 @@ impl ResultKind {
     }
 }
 
-pub(crate) fn enable(worker: &dyn Worker) {
+pub(crate) fn enable(worker: &dyn Worker, previous: Option<&dyn Worker>) {
     // Dedicated P/D roles are not evidence of independent generation support.
-    if worker.worker_type() == WorkerType::Regular
+    let eligible = worker.worker_type() == WorkerType::Regular
         && worker.connection_mode() == ConnectionMode::Http
-        && (worker.dp_rank().is_some() || worker.dp_size().unwrap_or(1) <= 1)
-    {
-        if let Some(state) = worker.canary_state() {
-            state.enable();
+        && (worker.dp_rank().is_some() || worker.dp_size().unwrap_or(1) <= 1);
+    if let Some(state) = worker.canary_state() {
+        state.configure(eligible, previous.and_then(Worker::canary_state));
+    }
+}
+
+pub(crate) fn retire_replaced(previous: &dyn Worker, current: &dyn Worker) {
+    if let Some(old) = previous.canary_state() {
+        if !current
+            .canary_state()
+            .is_some_and(|new| old.shares_slot(new))
+        {
+            // A request may have selected this object just before replacement.
+            // It must still enter the shared traffic gate if dispatched later.
+            old.retire_probe(&mut old.inner.slot.lock());
         }
     }
 }
@@ -964,10 +1018,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_router_stream_holds_idle_gate_through_disconnect_and_shutdown() {
+    async fn live_router_stream_holds_idle_gate_through_replacement_and_disconnect() {
         use crate::{
             config::{PolicyConfig, RouterConfig, RoutingMode},
-            routers::RouterFactory,
+            routers::{router_manager::RouterManager, RouterFactory},
             server::{build_app, AppContext, AppState},
         };
         use axum::body::{Body, Bytes};
@@ -988,12 +1042,18 @@ mod tests {
             let registry = context.worker_registry.clone();
             assert!(registry.enable_canary());
             let (id, worker) = registry.get_all_with_ids().pop().unwrap();
+            let manager = Arc::new(RouterManager::new(
+                context.router_config.clone(),
+                client.clone(),
+                registry.clone(),
+                context.policy_registry.clone(),
+            ));
             let app = build_app(
                 Arc::new(AppState {
                     router,
                     context,
                     concurrency_queue_tx: None,
-                    router_manager: None,
+                    router_manager: Some(manager),
                 }),
                 1024 * 1024,
                 vec![],
@@ -1001,7 +1061,8 @@ mod tests {
                 false,
             );
             let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-            let url = format!("http://{}/v1/completions", listener.local_addr().unwrap());
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let url = format!("{base}/v1/completions");
             let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let user = tokio::spawn({
                 let client = client.clone();
@@ -1047,24 +1108,71 @@ mod tests {
                 mock.calls.try_recv().is_err(),
                 "a live untracked-policy stream is busy"
             );
+
+            client
+                .post(format!("{base}/workers"))
+                .json(&json!({"url":mock.url, "model_id":"unknown", "worker_type":"regular"}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            let current = registry.get(&id).expect("registered URL keeps its ID");
+            assert!(!Arc::ptr_eq(&worker, &current));
+            let state = current.canary_state().unwrap();
+            let interval = Duration::from_millis(25);
+            // Let the new registration pass its minimum probe age without
+            // letting the user's stream finish.
+            time::sleep_until(Instant::now() + interval).await;
+            run_one(
+                &registry,
+                &client,
+                &id,
+                &current,
+                interval,
+                Duration::from_secs(1),
+            )
+            .await;
+            assert!(
+                mock.calls.try_recv().is_err(),
+                "replacement must not probe the still-busy endpoint"
+            );
+            assert_eq!(state.idle_seconds(Instant::now()), Some(0.));
+
+            let disconnect = Instant::now();
             drop(user);
-            let state = worker.canary_state().unwrap();
-            time::timeout(Duration::from_secs(5), async {
+            let idle_since = time::timeout(Duration::from_secs(5), async {
                 loop {
-                    if state
-                        .inner
-                        .traffic
-                        .lock()
-                        .as_ref()
-                        .is_some_and(|s| s.users == 0)
-                    {
-                        break;
+                    let traffic = {
+                        let slot = state.inner.slot.lock();
+                        let traffic = slot.endpoint.as_ref().unwrap().lock();
+                        (traffic.users, traffic.idle_since)
+                    };
+                    if traffic.0 == 0 {
+                        break traffic.1;
                     }
                     tokio::task::yield_now().await;
                 }
             })
             .await
             .unwrap();
+            assert!(idle_since >= disconnect);
+            time::sleep_until(idle_since + interval).await;
+            tokio::join!(
+                run_one(
+                    &registry,
+                    &client,
+                    &id,
+                    &current,
+                    interval,
+                    Duration::from_secs(3)
+                ),
+                async {
+                    let probe = mock.calls.recv().await.unwrap();
+                    assert_eq!(probe.body["max_tokens"], 1);
+                    probe.reply.send(served_one_token()).unwrap();
+                }
+            );
 
             registry.disable_canary();
             let canary = WorkerCanary::start(
@@ -1080,7 +1188,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(state.idle_seconds(Instant::now()).is_none());
-            assert!(worker.is_healthy());
+            assert!(current.is_healthy());
             serving.abort();
         })
         .await
@@ -1135,8 +1243,9 @@ mod tests {
                         .canary_state()
                         .unwrap()
                         .inner
-                        .traffic
+                        .slot
                         .lock()
+                        .registration
                         .as_ref()
                         .unwrap()
                         .probing

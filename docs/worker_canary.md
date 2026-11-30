@@ -21,6 +21,8 @@ worker at `--health-failure-threshold`. Recovery needs
 `--health-success-threshold` generation successes and a passing passive health
 gate. A passive 200 alone does not clear generation failure. Removing or
 replacing a worker retires that registration's evidence and in-flight probe.
+A same-URL replacement still waits for existing Router requests at that
+endpoint to drain and for a full idle interval before probing.
 
 The Router only starts checks after its own worker traffic has been idle for
 the interval. New user traffic is never delayed by a canary and invalidates
