@@ -382,6 +382,31 @@ mod tests {
     }
 
     #[test]
+    fn random_and_power_of_two_stick_for_the_same_session() {
+        let workers = pool(&["http://w0:8000", "http://w1:8000", "http://w2:8000"]);
+        for policy in [
+            Arc::new(crate::policies::RandomPolicy::new())
+                as Arc<dyn crate::policies::LoadBalancingPolicy>,
+            Arc::new(crate::policies::PowerOfTwoPolicy::new())
+                as Arc<dyn crate::policies::LoadBalancingPolicy>,
+        ] {
+            let affinity = SessionAffinity::hard(7200);
+            let (first, outcome) = affinity
+                .route(Some("chat"), &workers, &[], |_| {
+                    policy.select_worker_with_headers(&workers, Some("hello"), None)
+                })
+                .unwrap();
+            assert_eq!(outcome, AffinityOutcome::Bind);
+            let (second, outcome) = affinity
+                .route(Some("chat"), &workers, &[], |_| {
+                    panic!("policy called again")
+                })
+                .unwrap();
+            assert_eq!((second, outcome), (first, AffinityOutcome::StickyHit));
+        }
+    }
+
+    #[test]
     fn least_load_first_pick_sees_active_session_counts() {
         let affinity = SessionAffinity::hard(7200);
         let workers = pool(&["http://w0:8000", "http://w1:8000"]);

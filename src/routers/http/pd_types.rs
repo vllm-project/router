@@ -193,6 +193,12 @@ pub struct PdRequestContext<'a> {
     /// lock. `least_load` mixes this with each worker URL instead of hashing
     /// the request body again while the lock is held.
     pub least_load_tie: Option<u64>,
+    /// Pin key for the session-affinity module. Separate from kv_aware's affinity key.
+    pub session_key: Option<&'a str>,
+    /// Prefill pin store. `None` leaves prefill on its stage policy.
+    pub prefill_session_affinity: Option<&'a crate::session_affinity::SessionAffinity>,
+    /// Decode pin store. `None` leaves decode on its stage policy.
+    pub decode_session_affinity: Option<&'a crate::session_affinity::SessionAffinity>,
     pub(crate) prefill_cache: Option<&'a crate::policies::PreparedCacheSelection>,
     pub(crate) decode_cache: Option<&'a crate::policies::PreparedCacheSelection>,
     pub headers: Option<&'a RequestHeaders>,
