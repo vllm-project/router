@@ -102,6 +102,13 @@ impl KvIndexSupervisor {
             .clone()
     }
 
+    pub(super) fn lifecycle_is_current(&self, url: &str, observed: &Arc<WorkerLifecycle>) -> bool {
+        self.lifecycles
+            .lock()
+            .get(url)
+            .is_some_and(|current| Arc::ptr_eq(observed, current))
+    }
+
     /// Clone policy inputs without exposing or duplicating the source state machine.
     pub(crate) fn worker_registrations(&self) -> HashMap<String, WorkerRegistration> {
         let workers = self.installed.workers.lock();
@@ -189,6 +196,9 @@ impl KvIndexSupervisor {
                 .lock()
                 .iter()
                 .filter(|(base, lifecycle)| {
+                    if lifecycle.state.lock().hash_fence.is_active() {
+                        return lifecycle.refresh_due();
+                    }
                     lifecycle.layout_rebind_due()
                         && self.resolved_static_source(base).is_none_or(|source| {
                             super::layout_only(&source)
@@ -230,13 +240,15 @@ impl KvIndexSupervisor {
         let probes: Vec<_> = stream::iter(refresh.into_iter().map(
             |(base, lifecycle, owner)| async move {
                 let connector = self.pd_connector.filter(|_| prefill_bases.contains(&base));
-                let probe = tokio::time::timeout(
-                    CONTROL_TIMEOUT,
+                let deadline = tokio::time::Instant::now() + CONTROL_TIMEOUT;
+                let probe = tokio::time::timeout_at(
+                    deadline,
                     self.probe_registration(
                         &base,
                         plain_only.contains(&base),
                         connector,
                         &lifecycle,
+                        deadline,
                     ),
                 )
                 .await
@@ -249,28 +261,14 @@ impl KvIndexSupervisor {
         .collect()
         .await;
         let mut changed = HashSet::new();
-        for (base, lifecycle, owner, connector, probe) in probes {
-            if !self
-                .lifecycles
-                .lock()
-                .get(&base)
-                .is_some_and(|current| Arc::ptr_eq(current, &lifecycle))
-            {
+        for (base, lifecycle, owner, connector, mut probe) in probes {
+            if !self.lifecycle_is_current(&base, &lifecycle) {
                 continue;
             }
-            let action =
-                lifecycle.observe_descriptor(probe.as_ref().map(|probe| &probe.descriptor));
-            match action {
-                SourceAction::Keep => {
-                    if let Some(probe) = probe {
-                        lifecycle.state.lock().base_models =
-                            probe.worker.base_models.unwrap_or_default();
-                    }
-                }
+            match lifecycle.observe_descriptor(probe.as_mut()) {
+                SourceAction::Keep => {}
                 SourceAction::Rebuild => {
                     let probe = probe.expect("rebuilding requires a descriptor");
-                    lifecycle.state.lock().base_models =
-                        probe.worker.base_models.clone().unwrap_or_default();
                     // Both owner and control-record identities are compared under
                     // the publication lock; an old probe cannot resurrect a source.
                     let installation = self.install_observed_worker(
