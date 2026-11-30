@@ -65,6 +65,20 @@ impl Worker {
         let app = Router::new()
             .route("/health", get(|| async { StatusCode::OK }))
             .route(
+                "/get_server_info",
+                get(|| async { Json(json!({"model_id":"test-model","data_parallel_size":1})) }),
+            )
+            .route(
+                "/metrics",
+                get(|| async {
+                    concat!(
+                        "vllm:kv_cache_usage_perc{engine=\"0\"} 0\n",
+                        "vllm:num_requests_running{engine=\"0\"} 0\n",
+                        "vllm:num_requests_waiting{engine=\"0\"} 0\n",
+                    )
+                }),
+            )
+            .route(
                 "/v1/models",
                 get(|| async {
                     Json(json!({"object":"list","data":[{"id":"test-model","object":"model"}]}))
@@ -1004,6 +1018,7 @@ async fn pd_sse_error_settlement(metrics: &Metrics) {
     .await;
     for (upstream_error, read_to_eof) in [(true, false), (true, true), (false, false)] {
         let before = metrics.scrape().await;
+        let cancellations = sample(&before, "requests_cancelled_total", &[]);
         let request = post(
             &router,
             COMPLETIONS,
@@ -1030,7 +1045,12 @@ async fn pd_sse_error_settlement(metrics: &Metrics) {
             // the request. The Router cannot have observed EOF.
             drop(response);
             metrics
-                .wait(|scrape| sample(scrape, "active_requests", &[]) == 0.)
+                .wait(|scrape| {
+                    sample(scrape, "active_requests", &[]) == 0.
+                        && (upstream_error
+                            || sample(scrape, "requests_cancelled_total", &[])
+                                == cancellations + 1.)
+                })
                 .await;
             drop(tx);
         }
@@ -1050,6 +1070,183 @@ async fn pd_sse_error_settlement(metrics: &Metrics) {
         );
         assert_eq!(delta("requests_cancelled_total", &[]), cancelled);
         assert_eq!(sample(&after, "active_requests", &[]), 0.);
+    }
+}
+
+async fn wait_for_program_queue(router: &Server, pd: bool) {
+    let (endpoint, field) = if pd {
+        (
+            "/get_loads",
+            "/program_scheduling/scheduler/ranks/0/router_queued_requests",
+        )
+    } else {
+        ("/scheduling/diagnostics", "/ranks/0/router_queued_requests")
+    };
+    let url = format!("{}{endpoint}", router.url);
+    let client = reqwest::Client::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = client
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            if state.pointer(field) == Some(&json!(1)) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Program scheduler must report the waiting request");
+}
+
+async fn program_queue(metrics: &Metrics) {
+    for (pd, path) in [
+        (true, COMPLETIONS),
+        (false, COMPLETIONS),
+        (false, RESPONSES),
+    ] {
+        let mut prefill = if pd {
+            Some(Worker::start().await)
+        } else {
+            None
+        };
+        let mut decode = Worker::start().await;
+        let mut cfg = config(match &prefill {
+            Some(p) => RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![(p.server.url.clone(), None)],
+                decode_urls: vec![decode.server.url.clone()],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            None => RoutingMode::Regular {
+                worker_urls: vec![decode.server.url.clone()],
+            },
+        });
+        cfg.program_scheduling = Some(
+            serde_json::from_value(json!({
+                "token_capacity_per_dp_rank": if pd { 64 } else { 4096 },
+                "max_active_programs_per_target": 1,
+                "enable_batch_gain_admission": false,
+                "decode_buffer_tokens": 8,
+                "metrics_interval_seconds": 0.05,
+                "queue_timeout_seconds": 20,
+                "force_resume_timeout_seconds": 15,
+                "pd": {"explicit_ttl": true}
+            }))
+            .unwrap(),
+        );
+        let router = router(cfg, None).await;
+        let request = |program_id| {
+            let mut body = if path == RESPONSES {
+                json!({"model":"test-model","input":"hello","max_output_tokens":8})
+            } else {
+                json!({"model":"test-model","prompt":(1..=44).collect::<Vec<u32>>(),"max_tokens":8})
+            };
+            body["vllm_xargs"] = json!({"agentic_context": {
+                "program_id":program_id,"expected_resume":false
+            }});
+            body
+        };
+        let first = post(&router, path, request("holding-capacity"));
+        if let Some(p) = &mut prefill {
+            p.call().await.respond.send(prefill_reply()).unwrap();
+        }
+        let first_decode = decode.call().await;
+        let before = metrics.scrape().await;
+        let route = [("stage", "route")];
+        let queued = [("stage", "queued")];
+        let decoding = [("stage", "decode")];
+        let route_count = sample(&before, "stage_duration_seconds_count", &route);
+        let queued_cancel = sample(&before, "requests_cancelled_total", &queued);
+        let decode_cancel = sample(&before, "requests_cancelled_total", &decoding);
+        let total_cancel = sample(&before, "requests_cancelled_total", &[]);
+        let second = post(&router, path, request("cancel-in-queue"));
+        wait_for_program_queue(&router, pd).await;
+        metrics
+            .wait(|s| {
+                sample(s, "active_requests", &[]) == 2. && sample(s, "stage_requests", &route) == 0.
+            })
+            .await;
+        assert_eq!(
+            sample(
+                &metrics.scrape().await,
+                "stage_duration_seconds_count",
+                &route
+            ),
+            route_count
+        );
+        assert!(decode.calls.try_recv().is_err());
+        if let Some(p) = &mut prefill {
+            assert!(p.calls.try_recv().is_err());
+        }
+        second.abort();
+        let _ = second.await;
+        metrics
+            .wait(|s| {
+                sample(s, "active_requests", &[]) == 1.
+                    && sample(s, "requests_cancelled_total", &queued) == queued_cancel + 1.
+            })
+            .await;
+        let cancelled = metrics.scrape().await;
+        assert_eq!(
+            sample(&cancelled, "requests_cancelled_total", &[]),
+            total_cancel + 1.
+        );
+        assert_eq!(
+            sample(&cancelled, "stage_duration_seconds_count", &route),
+            route_count + 1.
+        );
+        assert_eq!(sample(&cancelled, "stage_requests", &route), 0.);
+
+        let third = post(&router, path, request("cancel-after-grant"));
+        wait_for_program_queue(&router, pd).await;
+        first_decode.respond.send(completion_reply()).unwrap();
+        first
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        if let Some(p) = &mut prefill {
+            p.call().await.respond.send(prefill_reply()).unwrap();
+        }
+        let _third_decode = decode.call().await;
+        if pd {
+            metrics
+                .wait(|s| {
+                    sample(s, "stage_requests", &[("stage", "prefill_dispatch")]) == 0.
+                        && sample(s, "stage_requests", &[("stage", "decode_dispatch")]) == 1.
+                })
+                .await;
+        }
+        third.abort();
+        let _ = third.await;
+        metrics
+            .wait(|s| {
+                sample(s, "active_requests", &[]) == 0.
+                    && sample(s, "requests_cancelled_total", &decoding) == decode_cancel + 1.
+            })
+            .await;
+        let after = metrics.scrape().await;
+        assert_eq!(
+            sample(&after, "requests_cancelled_total", &queued),
+            queued_cancel + 1.
+        );
+        assert_eq!(
+            sample(&after, "requests_cancelled_total", &[]),
+            total_cancel + 2.
+        );
+        assert_eq!(sample(&after, "stage_requests", &route), 0.);
     }
 }
 
@@ -1119,6 +1316,7 @@ async fn scrape_http_inference_metrics() {
         logprob_itl_respects_hidden_tokens(&metrics).await;
         pd_aborted_choices(&metrics).await;
         pd_sse_error_settlement(&metrics).await;
+        program_queue(&metrics).await;
     })
     .await
     .unwrap();

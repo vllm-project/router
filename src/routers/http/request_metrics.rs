@@ -1,13 +1,14 @@
 //! Request metrics scoped to one HTTP inference request, outside retry and P/D attempts.
 
 use std::{
+    future::{poll_fn, Future},
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
     task::{Context, Poll},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use axum::{body::Body, extract::Request, middleware::Next, response::Response};
@@ -74,21 +75,43 @@ impl Stage {
     }
 }
 
-pub(super) struct StageTimer(Stage, Instant, Gauge);
+pub(super) struct StageTimer {
+    stage: Stage,
+    gauge: Gauge,
+    started: Option<Instant>,
+    elapsed: Duration,
+}
 
 impl StageTimer {
     fn new(stage: Stage) -> Self {
         let gauge = gauge!("vllm_router_stage_requests", "stage" => stage.label());
         gauge.increment(1);
-        Self(stage, Instant::now(), gauge)
+        Self {
+            stage,
+            gauge,
+            started: Some(Instant::now()),
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    fn pause(&mut self) {
+        if let Some(started) = self.started.take() {
+            self.elapsed += started.elapsed();
+            self.gauge.decrement(1);
+        }
+    }
+
+    fn resume(&mut self) {
+        self.gauge.increment(1);
+        self.started = Some(Instant::now());
     }
 }
 
 impl Drop for StageTimer {
     fn drop(&mut self) {
-        self.2.decrement(1);
-        histogram!("vllm_router_stage_duration_seconds", "stage" => self.0.label())
-            .record(self.1.elapsed().as_secs_f64());
+        self.pause();
+        histogram!("vllm_router_stage_duration_seconds", "stage" => self.stage.label())
+            .record(self.elapsed.as_secs_f64());
     }
 }
 
@@ -100,6 +123,36 @@ pub(super) fn active() -> bool {
 
 pub(super) fn stage(stage: Stage) -> Option<StageTimer> {
     active().then(|| StageTimer::new(stage))
+}
+
+/// Program admission prepares and tries to dispatch synchronously. It only
+/// suspends while waiting for the scheduler to grant dispatch.
+pub(super) async fn program_admission<T>(
+    future: impl Future<Output = T>,
+    routing: &mut Option<StageTimer>,
+) -> T {
+    let Some(routing) = routing.as_mut() else {
+        return future.await;
+    };
+    let mut future = std::pin::pin!(future);
+    let mut queued = false;
+    poll_fn(|cx| {
+        let result = future.as_mut().poll(cx);
+        match &result {
+            Poll::Pending if !queued => {
+                queued = true;
+                routing.pause();
+                phase(Phase::Queued);
+            }
+            Poll::Ready(_) if queued => {
+                phase(Phase::Routing);
+                routing.resume();
+            }
+            _ => {}
+        }
+        result
+    })
+    .await
 }
 
 pub(crate) fn begin_preprocess() {

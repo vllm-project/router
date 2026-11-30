@@ -8,9 +8,10 @@ OpenAI-provider proxy or arbitrary transparent paths.
   response body ends or is discarded. It uses the selected worker's registered
   model (or `unknown` for an unlabeled worker), with `unresolved` before
   selection. Caller-supplied model names are not metric labels.
-- `requests_cancelled_total{stage}` attributes abandonment once. A real
-  admission queue wait is `queued`; HTTP preprocessing, selection and retry
-  backoff are `routing`; waits on P or D are `prefill` or `decode`. While
+- `requests_cancelled_total{stage}` attributes abandonment once. Waiting in
+  the HTTP admission queue or for Program scheduler dispatch is `queued`.
+  HTTP preprocessing, selection and retry backoff are `routing`. Waits on
+  P or D are `prefill` or `decode`. While
   both P and D are outstanding, P wins because it gates the response. After
   handing a successful streaming body to HTTP, the stage is `streaming`.
   An observed terminal event, upstream error or timeout is not cancellation.
@@ -48,7 +49,8 @@ unrecognized native formats have no output timing or usage observations.
 `stage_duration_seconds{stage}` observes time until work finishes or is
 abandoned. `preprocess` covers admitted HTTP request preparation.
 `route` covers selection, including routing input RPCs and a deferred decode
-re-selection. `prefill_dispatch` runs through the P control response body.
+re-selection, but excludes waiting for Program scheduler dispatch.
+`prefill_dispatch` runs through the P control response body.
 `decode_dispatch` runs through D response headers (the Program path also
 waits for its existing output gate). Parallel P and D scopes overlap; neither
 subtracts the other. Prefill inference is not charged to `route`.

@@ -1575,7 +1575,7 @@ impl VllmPDRouter {
     ) -> Option<Response> {
         let runtime = self.program_runtime.as_ref()?;
         request_metrics::end_preprocess();
-        let routing_stage = request_metrics::stage(Stage::Route);
+        let mut routing_stage = request_metrics::stage(Stage::Route);
         request_metrics::echo(
             request
                 .get("echo")
@@ -1609,9 +1609,11 @@ impl VllmPDRouter {
                 .map(|worker| pd_program_adapter::worker_target(&worker))
                 .collect::<Vec<_>>()
         };
-        let completion = match runtime
-            .acquire(headers, &request, path, &decode_targets)
-            .await
+        let completion = match request_metrics::program_admission(
+            runtime.acquire(headers, &request, path, &decode_targets),
+            &mut routing_stage,
+        )
+        .await
         {
             Ok(Some(completion)) => completion,
             Ok(None) => return None,

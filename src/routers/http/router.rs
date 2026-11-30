@@ -2011,19 +2011,21 @@ impl Router {
             &self.retry_config,
             // operation per attempt
             |attempt: u32| async move {
-                let routing_stage = request_metrics::stage(Stage::Route);
+                let mut routing_stage = request_metrics::stage(Stage::Route);
                 // Each backend attempt is a fresh scheduling arrival. The
                 // previous ProgramCompletion finishes exactly once before a
                 // retry invokes this closure again.
-                let program_completion = match self
-                    .acquire_program_completion(
+                let program_completion = match request_metrics::program_admission(
+                    self.acquire_program_completion(
                         headers,
                         typed_req,
                         model_id,
                         route,
                         arrival,
-                    )
-                    .await
+                    ),
+                    &mut routing_stage,
+                )
+                .await
                 {
                     Ok(completion) => completion,
                     Err(error) => return Self::schedule_error_response(error),
@@ -3656,7 +3658,7 @@ impl RouterTrait for Router {
         let start = Instant::now();
 
         request_metrics::end_preprocess();
-        let routing_stage = request_metrics::stage(Stage::Route);
+        let mut routing_stage = request_metrics::stage(Stage::Route);
 
         // Select a worker (filter by availability like select_worker_for_model)
         let model_id = body.get("model").and_then(serde_json::Value::as_str);
@@ -3744,15 +3746,17 @@ impl RouterTrait for Router {
             RouterMetrics::record_kv_placement_lookup(reason);
         }
         let program_completion = if *method == Method::POST {
-            match self
-                .acquire_program_completion_from_payload(
+            match request_metrics::program_admission(
+                self.acquire_program_completion_from_payload(
                     headers,
                     Some(&body),
                     model_id,
                     path,
                     request_text.as_deref().unwrap_or_default(),
-                )
-                .await
+                ),
+                &mut routing_stage,
+            )
+            .await
             {
                 Ok(completion) => completion,
                 Err(error) => {
