@@ -11,7 +11,9 @@
 //! * `GET /kv_event_sources` -> one `zmq`/`msgpack`/`schema_version: 1` entry for the DP rank,
 //!   with an optional `peer_lookup` object ([`KvEventMockConfig::peer_lookup`])
 //! * `POST /v1/completions` and `POST /v1/chat/completions` -> OpenAI-style replies
-//! * `POST /v1/chat/completions/render` -> the body's `mock_token_ids`, else 404
+//! * `POST /v1/responses` -> a Responses reply (a typed-event stream when split)
+//! * `POST /v1/chat/completions/render` and `POST /v1/responses/render` -> the
+//!   body's `mock_token_ids`, else 404
 //!
 //! The ZMQ socket is an XPUB so the mock can observe the router's subscription
 //! (the standard cure for the slow-joiner race: wait for the subscribe frame,
@@ -30,6 +32,8 @@
 //! test can hold a stream open after its first output frame. With
 //! [`KvEventMock::heartbeat_streams`] as well, the stream opens with an SSE
 //! comment (`: keepalive`) and the output frame waits for the tail release.
+//! A split `/v1/responses` stream sends its lifecycle events at once and its
+//! first `response.output_text.delta` only after the tail release.
 //!
 //! The marker is `priority` (a real completions field the router models) rather
 //! than an invented one: the router withholds KV placement credit from requests
@@ -281,7 +285,9 @@ impl KvEventMock {
             .route("/kv_routing_capabilities", get(kv_routing_capabilities))
             .route("/v1/completions", post(completions))
             .route("/v1/chat/completions", post(chat_completions))
-            .route("/v1/chat/completions/render", post(chat_render))
+            .route("/v1/chat/completions/render", post(render))
+            .route("/v1/responses", post(responses))
+            .route("/v1/responses/render", post(render))
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -707,7 +713,7 @@ async fn completions(State(state): State<Arc<MockState>>, body: Bytes) -> Respon
     let streaming = serde_json::from_slice::<Value>(&body)
         .is_ok_and(|value| value["stream"].as_bool() == Some(true));
     if streaming && state.split_streams.load(Ordering::Acquire) {
-        return split_stream(&state, false);
+        return split_stream(&state, StreamKind::Completion);
     }
     Json(json!({
         "id": "cmpl-mock",
@@ -720,48 +726,82 @@ async fn completions(State(state): State<Arc<MockState>>, body: Bytes) -> Respon
     .into_response()
 }
 
+#[derive(Clone, Copy)]
+enum StreamKind {
+    Completion,
+    Chat,
+    Responses,
+}
+
 /// One output frame now; `[DONE]` once the test releases stream tails. A chat
-/// stream sends a chat delta instead of Completion text.
-fn split_stream(state: &MockState, chat: bool) -> Response {
+/// stream sends a chat delta instead of Completion text. With heartbeats on,
+/// the stream opens with `: keepalive` and the output frame waits for the tail
+/// release too. A Responses stream always opens with its lifecycle events
+/// (`response.created`, `response.in_progress`, `response.output_item.added`,
+/// `response.content_part.added`) and sends `response.output_text.delta` and
+/// `response.completed` only after the tail release.
+fn split_stream(state: &MockState, kind: StreamKind) -> Response {
     use futures_util::StreamExt as _;
-    let frame = if chat {
-        json!({
-            "id": "chatcmpl-mock",
-            "object": "chat.completion.chunk",
-            "created": 0,
-            "model": state.config.model,
-            "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": null}],
-        })
-    } else {
-        json!({
-            "id": "cmpl-mock",
-            "object": "text_completion",
-            "created": 0,
-            "model": state.config.model,
-            "choices": [{"index": 0, "text": "ok", "finish_reason": null}],
-        })
+    let heartbeat = state.heartbeat_streams.load(Ordering::Acquire);
+    let keepalive = if heartbeat { ": keepalive\n\n" } else { "" };
+    let event = |value: Value| format!("data: {value}\n\n");
+    let typed = |kind: &str, value: Value| format!("event: {kind}\ndata: {value}\n\n");
+    let (now, after_release) = match kind {
+        StreamKind::Completion | StreamKind::Chat => {
+            let first = event(match kind {
+                StreamKind::Chat => json!({
+                    "id": "chatcmpl-mock",
+                    "object": "chat.completion.chunk",
+                    "created": 0,
+                    "model": state.config.model,
+                    "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": null}],
+                }),
+                _ => json!({
+                    "id": "cmpl-mock",
+                    "object": "text_completion",
+                    "created": 0,
+                    "model": state.config.model,
+                    "choices": [{"index": 0, "text": "ok", "finish_reason": null}],
+                }),
+            });
+            if heartbeat {
+                (keepalive.to_owned(), format!("{first}data: [DONE]\n\n"))
+            } else {
+                (first, "data: [DONE]\n\n".to_owned())
+            }
+        }
+        StreamKind::Responses => {
+            let lifecycle = [
+                "response.created",
+                "response.in_progress",
+                "response.output_item.added",
+                "response.content_part.added",
+            ]
+            .iter()
+            .enumerate()
+            .map(|(seq, kind)| typed(kind, json!({"type": kind, "sequence_number": seq})))
+            .collect::<String>();
+            let delta = typed(
+                "response.output_text.delta",
+                json!({"type": "response.output_text.delta", "sequence_number": 4, "delta": "ok"}),
+            );
+            let completed = typed(
+                "response.completed",
+                json!({"type": "response.completed", "sequence_number": 5}),
+            );
+            let output = format!("{delta}{completed}");
+            (format!("{keepalive}{lifecycle}"), output)
+        }
     };
-    let first = format!("data: {frame}\n\n");
     let mut tail = state.tail_release.subscribe();
-    let stream = if state.heartbeat_streams.load(Ordering::Acquire) {
-        futures_util::stream::once(async move {
-            Ok::<_, std::convert::Infallible>(Bytes::from_static(b": keepalive\n\n"))
-        })
-        .chain(futures_util::stream::once(async move {
-            let _ = tail.wait_for(|released| *released).await;
-            Ok(Bytes::from(format!("{first}data: [DONE]\n\n")))
-        }))
-        .boxed()
-    } else {
+    let stream =
         futures_util::stream::once(
-            async move { Ok::<_, std::convert::Infallible>(Bytes::from(first)) },
+            async move { Ok::<_, std::convert::Infallible>(Bytes::from(now)) },
         )
         .chain(futures_util::stream::once(async move {
             let _ = tail.wait_for(|released| *released).await;
-            Ok(Bytes::from_static(b"data: [DONE]\n\n"))
-        }))
-        .boxed()
-    };
+            Ok(Bytes::from(after_release))
+        }));
     (
         [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
         axum::body::Body::from_stream(stream),
@@ -776,7 +816,7 @@ async fn chat_completions(State(state): State<Arc<MockState>>, body: Bytes) -> R
     let streaming = serde_json::from_slice::<Value>(&body)
         .is_ok_and(|value| value["stream"].as_bool() == Some(true));
     if streaming && state.split_streams.load(Ordering::Acquire) {
-        return split_stream(&state, true);
+        return split_stream(&state, StreamKind::Chat);
     }
     Json(json!({
         "id": "chatcmpl-mock",
@@ -793,10 +833,35 @@ async fn chat_completions(State(state): State<Arc<MockState>>, body: Bytes) -> R
     .into_response()
 }
 
-/// The engine's chat render endpoint, for tests only: a body that carries
-/// `mock_token_ids` renders to exactly those ids. Any other body gets 404, so
-/// the router finds no tokens for it (as with an engine without render).
-async fn chat_render(body: Bytes) -> Response {
+async fn responses(State(state): State<Arc<MockState>>, body: Bytes) -> Response {
+    if let Some(failure) = admit(&state, &body).await {
+        return failure;
+    }
+    let streaming = serde_json::from_slice::<Value>(&body)
+        .is_ok_and(|value| value["stream"].as_bool() == Some(true));
+    if streaming && state.split_streams.load(Ordering::Acquire) {
+        return split_stream(&state, StreamKind::Responses);
+    }
+    Json(json!({
+        "id": "resp-mock",
+        "object": "response",
+        "created_at": 0,
+        "model": state.config.model,
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "ok"}],
+        }],
+    }))
+    .into_response()
+}
+
+/// The engine's chat and Responses render endpoints, for tests only: a body
+/// that carries `mock_token_ids` renders to exactly those ids. Any other body
+/// gets 404, so the router finds no tokens for it (as with an engine without
+/// render).
+async fn render(body: Bytes) -> Response {
     match serde_json::from_slice::<Value>(&body)
         .ok()
         .and_then(|value| value.get("mock_token_ids").cloned())

@@ -429,6 +429,21 @@ impl Fixture {
         .await
     }
 
+    /// A streaming Responses request whose body the caller keeps. The mock
+    /// renders it to `tokens` (see `mock_token_ids`).
+    async fn open_responses_stream(&self, tokens: &[u32]) -> axum::response::Response {
+        self.open_stream_at(
+            "/v1/responses",
+            json!({
+                "input": "hello",
+                "max_output_tokens": 1,
+                "stream": true,
+                "mock_token_ids": tokens,
+            }),
+        )
+        .await
+    }
+
     async fn open_stream_at(&self, uri: &str, body: serde_json::Value) -> axum::response::Response {
         let request = Request::builder()
             .method("POST")
@@ -1156,68 +1171,107 @@ async fn s15b_slot_is_freed_at_the_first_output_frame() {
     fx.finish().await;
 }
 
-/// 15c: a heartbeat is not output. A chat stream (chat responses get no
-/// Completion output marker, so the router has to read the events itself) that
-/// has sent only an SSE comment is still in prefill: its slot stays held and
-/// the next planned request is refused (`inflight_cap`). The slot is freed
-/// once the output frame is read.
+/// 15c: events before the model's output do not free the slot. Each route is
+/// read by its own output event: a chat stream that has sent only an SSE
+/// heartbeat, and a Responses stream that has sent only its lifecycle events
+/// (`response.created` ... `response.content_part.added`), are still in
+/// prefill. The slot stays held and the next planned request is refused
+/// (`inflight_cap`). The slot is freed once the output event is read (the
+/// chat delta, `response.output_text.delta`).
 #[tokio::test]
-async fn s15c_heartbeat_before_output_keeps_the_slot() {
+async fn s15c_events_before_output_keep_the_slot() {
     use http_body_util::BodyExt as _;
 
-    let mut options = Options::new(&[("a", "m"), ("b", "m"), ("c", "m")]).active(&[
-        ("a", PeerLookupMock::new("fp")),
-        ("b", PeerLookupMock::new("fp")),
-        ("c", PeerLookupMock::new("fp")),
-    ]);
-    options.transfer.max_inflight_per_source = 1;
-    let (fx, prompt) = active_fixture(33, options).await;
-    for instance in ["a", "b", "c"] {
-        fx.mock(instance).heartbeat_streams();
+    // (route, events the client reads first, text of the output event)
+    let cases = [
+        (
+            "/v1/chat/completions",
+            vec![": keepalive"],
+            "\"content\":\"ok\"",
+        ),
+        (
+            "/v1/responses",
+            vec![
+                ": keepalive",
+                "response.created",
+                "response.in_progress",
+                "response.output_item.added",
+                "response.content_part.added",
+            ],
+            "response.output_text.delta",
+        ),
+    ];
+    for (route, before_output, output) in cases {
+        let mut options = Options::new(&[("a", "m"), ("b", "m"), ("c", "m")]).active(&[
+            ("a", PeerLookupMock::new("fp")),
+            ("b", PeerLookupMock::new("fp")),
+            ("c", PeerLookupMock::new("fp")),
+        ]);
+        options.transfer.max_inflight_per_source = 1;
+        let (fx, prompt) = active_fixture(33, options).await;
+        for instance in ["a", "b", "c"] {
+            fx.mock(instance).heartbeat_streams();
+        }
+        let policy = kv_policy(&fx);
+        let kv = policy
+            .as_any()
+            .downcast_ref::<KvAwarePolicy>()
+            .expect("kv_aware policy");
+        let source_url = fx.mock("a").url.clone();
+
+        let (response, sent) = match route {
+            "/v1/chat/completions" => request_outcomes_of(fx.open_chat_stream(&prompt)).await,
+            _ => request_outcomes_of(fx.open_responses_stream(&prompt)).await,
+        };
+        assert_eq!(response.status().as_u16(), 200, "{route}");
+        assert_eq!(sent, outcomes(&[("sent", 1)]), "{route}");
+
+        // Read only what comes before the output: the slot is still held.
+        let mut body = response.into_body();
+        let first = tokio::time::timeout(Duration::from_secs(10), body.frame())
+            .await
+            .expect("first frame in time")
+            .expect("a first frame")
+            .expect("frame ok")
+            .into_data()
+            .expect("data frame");
+        let first = std::str::from_utf8(&first).unwrap().to_owned();
+        for event in &before_output {
+            assert!(first.contains(event), "{route}: {first:?} lacks {event}");
+        }
+        assert!(!first.contains(output), "{route}: {first:?}");
+        assert_eq!(
+            kv.peer_fetch_inflight(&source_url),
+            1,
+            "{route}: events before output must not free the slot"
+        );
+        let (status, sent) = request_outcomes_of(fx.complete(&prompt, None)).await;
+        assert_eq!(status, 200, "{route}");
+        assert_eq!(sent, outcomes(&[("inflight_cap", 1)]), "{route}");
+
+        // Output arrives: reading it frees the slot, before the body ends.
+        for instance in ["a", "b", "c"] {
+            fx.mock(instance).release_stream_tails();
+        }
+        let mut read = String::new();
+        while !read.contains(output) {
+            let frame = tokio::time::timeout(Duration::from_secs(10), body.frame())
+                .await
+                .expect("output in time")
+                .unwrap_or_else(|| panic!("{route}: stream ended before {output}"))
+                .expect("frame ok")
+                .into_data()
+                .expect("data frame");
+            read.push_str(std::str::from_utf8(&frame).unwrap());
+        }
+        assert_eq!(
+            kv.peer_fetch_inflight(&source_url),
+            0,
+            "{route}: the output event must free the slot"
+        );
+        let _ = body.collect().await;
+        fx.finish().await;
     }
-    let policy = kv_policy(&fx);
-    let kv = policy
-        .as_any()
-        .downcast_ref::<KvAwarePolicy>()
-        .expect("kv_aware policy");
-    let source_url = fx.mock("a").url.clone();
-
-    let (response, sent) = request_outcomes_of(fx.open_chat_stream(&prompt)).await;
-    assert_eq!(response.status().as_u16(), 200);
-    assert_eq!(sent, outcomes(&[("sent", 1)]));
-
-    // Read the heartbeat only: the slot is still held.
-    let mut body = response.into_body();
-    let first = tokio::time::timeout(Duration::from_secs(10), body.frame())
-        .await
-        .expect("heartbeat in time")
-        .expect("a first frame")
-        .expect("frame ok")
-        .into_data()
-        .expect("data frame");
-    assert_eq!(&first[..], b": keepalive\n\n");
-    assert_eq!(
-        kv.peer_fetch_inflight(&source_url),
-        1,
-        "a heartbeat must not free the slot"
-    );
-    let (status, sent) = request_outcomes_of(fx.complete(&prompt, None)).await;
-    assert_eq!(status, 200);
-    assert_eq!(sent, outcomes(&[("inflight_cap", 1)]));
-
-    // Output arrives: the slot is freed.
-    for instance in ["a", "b", "c"] {
-        fx.mock(instance).release_stream_tails();
-    }
-    let rest = body.collect().await.expect("stream").to_bytes();
-    assert!(
-        std::str::from_utf8(&rest)
-            .unwrap()
-            .contains("\"content\":\"ok\""),
-        "{rest:?}"
-    );
-    assert_eq!(kv.peer_fetch_inflight(&source_url), 0);
-    fx.finish().await;
 }
 
 /// 16: a source that reported no valid address is planned but never fetched
