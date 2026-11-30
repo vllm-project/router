@@ -284,7 +284,15 @@ impl Sse {
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if is_error(&value) || failed(event_type) {
+        let choices = value.get("choices").and_then(Value::as_array);
+        // An engine abort can still be followed by usage and a clean EOF.
+        let aborted = self.route != "/v1/responses"
+            && choices.is_some_and(|choices| {
+                choices.iter().any(|choice| {
+                    choice.get("finish_reason").and_then(Value::as_str) == Some("abort")
+                })
+            });
+        if is_error(&value) || failed(event_type) || aborted {
             self.failed = true;
             return Output::None;
         }
@@ -317,7 +325,7 @@ impl Sse {
             }
             return Output::None;
         }
-        let Some(choices) = value.get("choices").and_then(Value::as_array) else {
+        let Some(choices) = choices else {
             return Output::None;
         };
         // Only the terminal usage-only chunk is authoritative. Do not take

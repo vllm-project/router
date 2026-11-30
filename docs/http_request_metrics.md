@@ -29,8 +29,10 @@ OpenAI-provider proxy or arbitrary transparent paths.
   usage on successful responses. JSON usage is recorded on clean completion.
   Chat and Completion SSE require a final usage-only event, `[DONE]` and
   clean EOF. Responses SSE requires `response.completed` and clean EOF.
-  An error after usage suppresses it. Missing usage is not zero. The metrics
-  do not ask engines for additional usage or change what a caller receives.
+  An error after usage suppresses it. An engine `finish_reason: "abort"` on
+  any Chat or Completion choice is a failure even if usage and `[DONE]`
+  follow. Missing usage is not zero. The metrics do not ask engines for
+  additional usage or change what a caller receives.
 
 The SSE observer understands Chat content, reasoning, refusal and tool/function
 **argument** deltas, Completion text, and Responses text, refusal, reasoning and

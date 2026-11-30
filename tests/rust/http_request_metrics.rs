@@ -900,6 +900,94 @@ async fn pd_responses_terminal(metrics: &Metrics) {
     }
 }
 
+async fn pd_aborted_choices(metrics: &Metrics) {
+    let mut prefill = Worker::start().await;
+    let mut decode = Worker::start().await;
+    let router = router(
+        config(RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![(prefill.server.url.clone(), None)],
+            decode_urls: vec![decode.server.url.clone()],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: None,
+        }),
+        None,
+    )
+    .await;
+    for (path, body, normal_finish) in [
+        (
+            COMPLETIONS,
+            json!({"model":"test-model","prompt":"hello","n":2,"stream":true,"stream_options":{"include_usage":true}}),
+            "length",
+        ),
+        (
+            CHAT,
+            json!({"model":"test-model","messages":[{"role":"user","content":"hello"}],"n":2,"stream":true,"stream_options":{"include_usage":true}}),
+            "stop",
+        ),
+    ] {
+        let choice = |index: u32, text: &str, finish: Option<&str>| {
+            if path == CHAT {
+                json!({"index":index,"delta":{"content":text},"finish_reason":finish})
+            } else {
+                json!({"index":index,"text":text,"finish_reason":finish})
+            }
+        };
+        let route = [("route", path)];
+        for reason in ["abort", normal_finish] {
+            let before = metrics.scrape().await;
+            let request = post(&router, path, body.clone());
+            prefill.call().await.respond.send(prefill_reply()).unwrap();
+            let call = decode.call().await;
+            assert!(call.request["kv_transfer_params"].is_object());
+            let tx = stream_reply(call);
+            let mut response = request.await.unwrap().error_for_status().unwrap();
+            let partial = json!({"choices":[choice(1, "partial", None)]});
+            let last = json!({"choices":[
+                choice(0, "", Some(normal_finish)),
+                choice(1, "", Some(reason)),
+            ]});
+            for event in [partial, last] {
+                tx.send(Ok(Bytes::from(format!("data: {event}\n\n"))))
+                    .await
+                    .unwrap();
+                read_until(&mut response, "\n\n").await;
+            }
+            assert_eq!(sample(&metrics.scrape().await, "active_requests", &[]), 1.);
+            send(&tx, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n").await;
+            drop(tx);
+            let tail = response.text().await.unwrap();
+            assert!(tail.contains("\"usage\"") && tail.contains("[DONE]"));
+
+            let after = metrics.scrape().await;
+            let delta = |metric, labels: &[(&str, &str)]| {
+                sample(&after, metric, labels) - sample(&before, metric, labels)
+            };
+            let (ok, failed) = if reason == "abort" {
+                (0., 1.)
+            } else {
+                (1., 0.)
+            };
+            assert_eq!(
+                delta("pd_handoff_total", &[("result", "ok")]),
+                ok,
+                "{path} {reason}"
+            );
+            assert_eq!(
+                delta("pd_handoff_total", &[("result", "failed")]),
+                failed,
+                "{path} {reason}"
+            );
+            for metric in ["input_tokens_count", "output_tokens_count"] {
+                assert_eq!(delta(metric, &route), ok, "{path} {reason}");
+            }
+            assert_eq!(delta("ttft_seconds_count", &route), 1.);
+            assert_eq!(delta("requests_cancelled_total", &[]), 0.);
+            assert_eq!(sample(&after, "active_requests", &[]), 0.);
+        }
+    }
+}
+
 async fn logprob_itl_respects_hidden_tokens(metrics: &Metrics) {
     let mut worker = Worker::start().await;
     let router = router(
@@ -964,6 +1052,7 @@ async fn scrape_http_inference_metrics() {
         chat_and_responses(&metrics).await;
         pd_responses_terminal(&metrics).await;
         logprob_itl_respects_hidden_tokens(&metrics).await;
+        pd_aborted_choices(&metrics).await;
     })
     .await
     .unwrap();
