@@ -71,5 +71,7 @@ that any physical KV bytes were moved, or measure their transfer time.
 a positive external cached-token count for an attempted warm read. A candidate
 lookup with no entry or an explicit zero external token count is `miss`.
 A rejected candidate or an invalidation that removed candidate state is
-`invalidated`. Merely having a candidate, choosing cold for cost or pressure,
-and receiving no external-read feedback do not count as a hit.
+`invalidated`, including when an available decode source leaves the pool.
+Routine expiry cleanup does not emit a source invalidation. Merely having a
+candidate, choosing cold for cost or pressure, and receiving no external-read
+feedback do not count as a hit.

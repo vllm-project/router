@@ -212,8 +212,21 @@ impl PdWarmRemoteRuntime {
     }
     pub fn retain_sources(&self, targets: &[ProgramTarget]) {
         let mut s = self.state.lock();
-        s.candidates
-            .retain(|_, c| c.expires > Instant::now() && targets.contains(&c.source));
+        let now = Instant::now();
+        let mut removed_live_source = false;
+        s.candidates.retain(|_, c| {
+            if c.expires <= now {
+                return false;
+            }
+            let retain = targets.contains(&c.source);
+            removed_live_source |= !retain;
+            retain
+        });
+        // Both the sweep and KV events remove candidates under this lock.
+        // Only the path that actually removes candidate state records it.
+        if removed_live_source {
+            self.record_warm(WarmResult::Invalidated);
+        }
         s.source_revisions.retain(|(base, rank), _| {
             targets
                 .iter()
@@ -1774,6 +1787,49 @@ mod tests {
             },
         );
         (runtime, next)
+    }
+
+    #[test]
+    fn source_sweep_and_kv_event_count_the_same_removal_once() {
+        for event_first in [true, false] {
+            let (mut runtime, _) = runtime_with_candidate();
+            runtime.config.warm_remote = true;
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            metrics::with_local_recorder(&recorder, || {
+                if event_first {
+                    runtime.invalidate_target("http://d", Some(0));
+                }
+                runtime.retain_sources(&[]);
+                runtime.retain_sources(&[]);
+                runtime.invalidate_target("http://d", Some(0));
+            });
+            assert!(runtime.state.lock().candidates.is_empty());
+            assert!(recorder
+                .handle()
+                .render()
+                .lines()
+                .any(|line| line == "vllm_router_warm_remote_total{result=\"invalidated\"} 1"));
+        }
+    }
+
+    #[test]
+    fn sweep_does_not_count_expiry_as_source_invalidation() {
+        let (mut runtime, dispatch) = runtime_with_candidate();
+        runtime.config.warm_remote = true;
+        runtime
+            .state
+            .lock()
+            .candidates
+            .get_mut(dispatch.program())
+            .unwrap()
+            .expires = Instant::now();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || runtime.retain_sources(&[]));
+        assert!(runtime.state.lock().candidates.is_empty());
+        assert!(!recorder
+            .handle()
+            .render()
+            .contains("vllm_router_warm_remote_total"));
     }
     #[test]
     fn lease_is_single_use_and_prefix_must_be_exact() {

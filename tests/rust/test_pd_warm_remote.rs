@@ -400,6 +400,76 @@ async fn check_delayed_decode_error(
     }
 }
 
+fn warm_remote_total(scrape: &str, result: &str) -> f64 {
+    let prefix = format!("vllm_router_warm_remote_total{{result=\"{result}\"}} ");
+    scrape
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .map(|number| number.parse::<f64>().unwrap())
+        .unwrap_or_default()
+}
+
+async fn check_removed_warm_source(
+    decode: &Engine,
+    client: &reqwest::Client,
+    api: &str,
+    metrics_url: &str,
+) {
+    let admin = api.strip_suffix("/v1/completions").unwrap();
+    let get = |url: String| async move {
+        client
+            .get(url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+    };
+    let candidate_count = || async {
+        let body: Value = get(format!("{admin}/get_loads"))
+            .await
+            .json()
+            .await
+            .unwrap();
+        body.pointer("/program_scheduling/warm_remote/candidate_count")
+            .and_then(Value::as_u64)
+            .unwrap()
+    };
+    let invalidated = || async {
+        let scrape = get(metrics_url.to_owned()).await.text().await.unwrap();
+        warm_remote_total(&scrape, "invalidated")
+    };
+    assert_eq!(candidate_count().await, 1);
+    let before = invalidated().await;
+    let mut remove = url::Url::parse(&format!("{admin}/remove_worker")).unwrap();
+    remove.query_pairs_mut().append_pair("url", &decode.url);
+    client
+        .post(remove)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        client
+            .get(format!("{admin}/readiness"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    // The observation loop must clean up the candidate without KV events.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while candidate_count().await != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(invalidated().await, before + 1.);
+}
+
 #[test]
 fn scrape_warm_remote_outcomes_through_http_router() {
     // Scope the recorder to this current-thread runtime so the other warm
@@ -433,7 +503,7 @@ fn scrape_warm_remote_outcomes_through_http_router() {
                     &d,
                     &PolicyConfig::RoundRobin,
                     false,
-                    json!({"capability_cache_seconds": 0.0}),
+                    json!({"capability_cache_seconds": 0.0, "kv_events": false}),
                 );
                 let client = reqwest::Client::new();
                 let context =
@@ -461,15 +531,9 @@ fn scrape_warm_remote_outcomes_through_http_router() {
                 let assert_counters = |scrape: &str, expected: [u64; 3], turn: usize| {
                     for (result, count) in ["miss", "hit", "invalidated"].into_iter().zip(expected)
                     {
-                        let prefix =
-                            format!("vllm_router_warm_remote_total{{result=\"{result}\"}} ");
-                        let observed = scrape
-                            .lines()
-                            .find_map(|line| line.strip_prefix(&prefix))
-                            .map(|number| number.parse::<f64>().unwrap())
-                            .unwrap_or(0.);
                         assert_eq!(
-                            observed, count as f64,
+                            warm_remote_total(scrape, result),
+                            count as f64,
                             "turn {turn}, warm remote result {result}",
                         );
                     }
@@ -538,6 +602,7 @@ fn scrape_warm_remote_outcomes_through_http_router() {
                     .collect::<Vec<_>>();
                 assert_eq!(warm_reads, [false, true, false]);
                 check_delayed_decode_error(&d, &client, &api, &metrics_url).await;
+                check_removed_warm_source(&d, &client, &api, &metrics_url).await;
             })
             .await
             .unwrap();
