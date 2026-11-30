@@ -5,12 +5,19 @@ import shutil
 import sys
 import time
 from contextlib import ExitStack
-from math import ceil, lcm
+from math import ceil, gcd
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+
+
+def _lcm(*values: int) -> int:
+    result = 1
+    for value in values:
+        result = result * value // gcd(result, value) if result and value else 0
+    return abs(result)
 
 
 def _ensure_repo_root() -> None:
@@ -109,15 +116,36 @@ def hybrid_kv_aware_stack(request, tmp_path):
     tensor_parallel_size = engine_params.get("tensor_parallel_size", 1)
     assert tensor_parallel_size > 0
     required_gpus = worker_count * tensor_parallel_size
-    gpus = kv_aware_gpu_pool()[:required_gpus]
-    if len(gpus) < required_gpus:
-        pytest.skip(f"{model} requires {required_gpus} GPUs to run two workers")
-    assert len(set(gpus)) == required_gpus, f"Worker GPUs must be distinct: {gpus}"
-    http_executable = shutil.which("vllm") if protocol == "http" else None
-    if protocol == "http" and http_executable is None:
+    cross_node = os.environ.get("KV_AWARE_SLURM") == "1"
+    if cross_node:
+        assert pd, "Cross-node launch supports 1P1D only"
+    gpus = [] if cross_node else kv_aware_gpu_pool()[:required_gpus]
+    if not cross_node and len(gpus) < required_gpus:
+        pytest.fail(
+            f"{model} {deployment}/{protocol} requires {required_gpus} GPUs "
+            f"({worker_count} workers x TP={tensor_parallel_size}); "
+            f"only {len(gpus)} are available"
+        )
+    assert len(set(gpus)) == len(gpus), f"Worker GPUs must be distinct: {gpus}"
+    http_executable = (
+        shutil.which("vllm") if protocol == "http" and not cross_node else None
+    )
+    if protocol == "http" and not cross_node and http_executable is None:
         pytest.fail(f"{model} KV-aware E2E requires vllm serve on PATH")
 
     model_path = os.environ.get(case["local_model_env"]) or model
+    if adapter := case.get("checkpoint_adapter"):
+        assert adapter == "deepseek_v4_tiny", f"Unknown checkpoint adapter: {adapter}"
+        from tests.python.e2e.function.kv_aware.tiny_checkpoint import (
+            prepare_tiny_tokenizer,
+        )
+
+        engine_params["tokenizer"] = prepare_tiny_tokenizer(
+            model_path,
+            engine_params["revision"],
+            engine_params["hf_config_path"],
+            tmp_path / "tiny_tokenizer",
+        )
     frontend_args = ["--served-model-name", model]
     if engine_params.pop("language_model_only", False):
         frontend_args.append("--language-model-only")
@@ -167,11 +195,45 @@ def hybrid_kv_aware_stack(request, tmp_path):
 
     with ExitStack() as cleanup:
         router_port, *worker_ports = cleanup.enter_context(
-            launch.reserve_available_ports(1 + ports_per_worker * worker_count)
+            launch.reserve_available_ports(
+                1 if cross_node else 1 + ports_per_worker * worker_count
+            )
         )
         router_url = f"http://127.0.0.1:{router_port}"
         worker_processes = []
-        for index in range(worker_count):
+        if cross_node:
+            from tests.python.e2e.function.kv_aware.slurm import slurm_workers
+
+            remote_workers = cleanup.enter_context(
+                slurm_workers(case, protocol, tmp_path)
+            )
+            for worker in remote_workers:
+                url = worker["url"]
+                is_decode = worker["role"] == "decode"
+                worker_http_urls[url] = worker["http_url"]
+                router_args.extend(("--decode" if is_decode else "--prefill", url))
+                if not is_decode:
+                    router_args.extend(
+                        [
+                            "--pd-kv-events",
+                            f"{url}={worker['live']}",
+                            "--kv-event-replay-source",
+                            f"{url}={worker['replay']}",
+                            "--kv-event-topic",
+                            f"{url}={worker['topic']}",
+                        ]
+                    )
+                worker_processes.append(
+                    (
+                        worker["http_url"],
+                        url,
+                        None,
+                        Path(worker["log_path"]),
+                        is_decode,
+                        time.monotonic() + 30,
+                    )
+                )
+        for index in range(0 if cross_node else worker_count):
             gpu_start = index * tensor_parallel_size
             worker_gpus = gpus[gpu_start : gpu_start + tensor_parallel_size]
             start = index * ports_per_worker
@@ -179,6 +241,20 @@ def hybrid_kv_aware_stack(request, tmp_path):
                 start : start + ports_per_worker
             ]
             worker_env = case.get("worker_env", {}).copy()
+            if engine_params.get("model_class_overrides"):
+                # Console-script workers must also be able to import test-side
+                # checkpoint adapters; pytest's sys.path is not inherited.
+                worker_env["PYTHONPATH"] = os.pathsep.join(
+                    filter(
+                        None,
+                        [
+                            str(Path(__file__).resolve().parents[5]),
+                            worker_env.get(
+                                "PYTHONPATH", os.environ.get("PYTHONPATH", "")
+                            ),
+                        ],
+                    )
+                )
             worker_args = engine_args.copy()
             is_decode = pd and index == 1
             if pd:
@@ -277,7 +353,7 @@ def hybrid_kv_aware_stack(request, tmp_path):
             worker_block_sizes.add(block_sizes)
             groups = [
                 {**group, "block_size": size}
-                for group, size in zip(rank["groups"], block_sizes, strict=True)
+                for group, size in zip(rank["groups"], block_sizes)
             ]
             worker_layouts[url] = {"ranks": [{**rank, "groups": groups}]}
 
@@ -286,13 +362,18 @@ def hybrid_kv_aware_stack(request, tmp_path):
         )
         (block_sizes,) = worker_block_sizes
         # Probe from shared block boundaries. Scratch state does not cache prefixes.
-        cache_block_size = lcm(
+        cache_block_size = _lcm(
             rank["hash_block_size"],
             *(
                 size
-                for group, size in zip(rank["groups"], block_sizes, strict=True)
+                for group, size in zip(rank["groups"], block_sizes)
                 if group["kind"] != "scratch"
             ),
+        )
+        cache_match_unit = (
+            rank["hash_block_size"]
+            if rank.get("partial_hash_hits", False)
+            else cache_block_size
         )
         layout_path.write_text(json.dumps(worker_layouts), encoding="utf-8")
         router_args.extend([layout_flag, str(layout_path)])
@@ -317,7 +398,14 @@ def hybrid_kv_aware_stack(request, tmp_path):
             log_path=router_log,
             worker_http_urls=worker_http_urls,
             cache_block_size=cache_block_size,
+            cache_match_unit=cache_match_unit,
+            # The declared vLLM 0.30 MTP layout drops one lookup unit,
+            # rather than num_speculative_tokens tokens.
+            cache_tail_drop_tokens=(
+                cache_match_unit if rank.get("tail_drop_groups") else 0
+            ),
             max_model_len=engine_params["max_model_len"],
             speculative_tokens=rank["speculative_tokens"],
             prefill_backoff=prefill_backoff,
+            prefix_blocks=case.get("prefix_blocks"),
         )

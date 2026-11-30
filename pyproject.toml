@@ -37,6 +37,7 @@ dev = [
     "pyzmq>=25",
     "msgpack>=1.0",
     "cbor2>=5.4",
+    "psutil>=6.0",
     "tomli>=1.1; python_version < '3.11'",
 ]
 

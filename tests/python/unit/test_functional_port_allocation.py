@@ -1,5 +1,6 @@
 """Port allocation for workers that bind after a long model startup."""
 
+import errno
 import json
 import socket
 import subprocess
@@ -30,13 +31,23 @@ def test_function_ports_avoid_the_system_ephemeral_range():
 
 @pytest.fixture
 def candidates(monkeypatch, tmp_path):
+    monkeypatch.delenv("KV_AWARE_PORT_LEASE_DIR", raising=False)
+    monkeypatch.setattr(launch.tempfile, "gettempdir", lambda: str(tmp_path))
     ports = launch.find_distinct_available_ports(8)
     monkeypatch.setattr(launch, "_port_candidates", lambda: ports.copy())
-    monkeypatch.setattr(launch.tempfile, "gettempdir", lambda: str(tmp_path))
     return ports
 
 
-def test_delayed_ports_are_reserved_across_processes(candidates, tmp_path):
+@pytest.mark.parametrize("configured", [False, True], ids=["default", "configured"])
+def test_delayed_ports_are_reserved_across_processes(
+    candidates, tmp_path, monkeypatch, configured
+):
+    child_temp = tmp_path
+    if configured:
+        directory = tmp_path / "shared" / "port-leases"
+        monkeypatch.setenv("KV_AWARE_PORT_LEASE_DIR", str(directory))
+        child_temp = tmp_path / "other-user-temp"
+        child_temp.mkdir()
     child = """
 import json, os, sys
 from tests.python.e2e.function.helpers import launch
@@ -48,9 +59,11 @@ with launch.reserve_available_ports(2) as ports:
 """
     with launch.reserve_available_ports(2) as first:
         assert first == candidates[:2]
+        if configured:
+            assert all((directory / f"{port}.lock").is_file() for port in first)
         # Neither process binds TCP yet, just as during slow weight loading.
         output = subprocess.check_output(
-            [sys.executable, "-c", child, json.dumps(candidates), str(tmp_path)],
+            [sys.executable, "-c", child, json.dumps(candidates), str(child_temp)],
             cwd=Path(__file__).resolve().parents[3],
             text=True,
             timeout=20,
@@ -61,6 +74,48 @@ with launch.reserve_available_ports(2) as ports:
             assert after_child_exit == second
     with launch.reserve_available_ports(2) as released:
         assert released == first
+
+
+def test_lease_directory_permission_error_explains_override(
+    candidates, monkeypatch, tmp_path
+):
+    directory = tmp_path / "vllm-router-e2e-ports"
+    original_mkdir = Path.mkdir
+
+    def denied_mkdir(path, *args, **kwargs):
+        if path == directory:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return original_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", denied_mkdir)
+    with pytest.raises(PermissionError, match="KV_AWARE_PORT_LEASE_DIR") as error:
+        with launch.reserve_available_ports(1):
+            pytest.fail("An inaccessible directory must fail before reserving a port")
+    assert error.value.errno == errno.EACCES
+    assert error.value.filename == str(directory)
+
+
+def test_lease_file_permission_error_releases_partial_reservations(
+    candidates, monkeypatch, tmp_path
+):
+    directory = tmp_path / "custom-leases"
+    monkeypatch.setenv("KV_AWARE_PORT_LEASE_DIR", str(directory))
+    denied_port = candidates[1]
+    original_open = Path.open
+
+    def denied_open(path, *args, **kwargs):
+        if path.name == f"{denied_port}.lock":
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", denied_open)
+    with pytest.raises(PermissionError, match="KV_AWARE_PORT_LEASE_DIR") as error:
+        with launch.reserve_available_ports(2):
+            pytest.fail("An inaccessible lease must fail, without changing directories")
+    assert error.value.errno == errno.EACCES
+    assert error.value.filename == str(directory / f"{denied_port}.lock")
+    with launch.reserve_available_ports(1) as ports:
+        assert ports == candidates[:1]
 
 
 def test_occupied_ports_are_skipped(candidates):

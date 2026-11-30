@@ -2,6 +2,10 @@
   "model": "nvidia/DeepSeek-V4-Pro-NVFP4",
   "local_model_env": "KV_AWARE_HYBRID_DEEPSEEK_V4_PRO_NVFP4_MODEL",
   "worker_count": 1,
+  "prefix_blocks": {
+    "warm": 3.5,
+    "partial": 2
+  },
   "worker_health_timeout_sec": 3600,
   "protocols": [
     "http",

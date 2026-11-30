@@ -4,7 +4,7 @@
 # when ROCM_ONLY=1, because a skipped image-build is treated as satisfied.
 # Full GSM8K is test-nightly.yml.
 # tests/python/e2e stays ignored on the CPU pytest job. kv_aware runs on
-# the 2x L4 step below. regular-router, embeddings, and test_pd_router.py
+# the L4 steps below. regular-router, embeddings, and test_pd_router.py
 # are not wired to a GPU lane in this split.
 
 env:
@@ -143,9 +143,35 @@ steps:
       - "image-build"
 
   # ============================================================================
-  # L1 Rust gRPC P/D smoke — chat only on EKS l4-k8s (4x L4). gRPC P/D
-  # returns 400 for /v1/completions. Full GSM8K is test-nightly.yml.
+  # One Qwen hybrid scenario; larger models remain explicit manual acceptance.
   # ============================================================================
+  - label: ":satellite: Hybrid KV-aware Qwen smoke (4 L4 GPUs)"
+    key: "kv-aware-hybrid-qwen-smoke"
+    if: build.env("ROCM_ONLY") != "1"
+    timeout_in_minutes: 60
+    mirror_hardwares: l4_4
+    command: |
+      bash <<'BASH'
+      set -euo pipefail
+      python -c 'from importlib.metadata import version; assert version("vllm") == "0.30.0", version("vllm")'
+      mkdir -p /tmp/kv-aware-hybrid-qwen
+      python -m pytest -q -s -p no:cacheprovider \
+        --confcutdir=tests/python/e2e/function/kv_aware \
+        --require-gpu-platform=cuda \
+        --basetemp=/tmp/kv-aware-hybrid-qwen/pytest \
+        --junitxml=/tmp/kv-aware-hybrid-qwen/results.xml \
+        'tests/python/e2e/function/kv_aware/test_kv_aware_hybrid_prefix_cache.py::test_kv_aware_hybrid_prefix_reuse[qwen3_5_4b-http]' \
+        2>&1 | tee /tmp/kv-aware-hybrid-qwen/pytest.log
+      BASH
+    depends_on:
+      - "upload-ready-pipeline"
+      - "image-build"
+    artifact_paths:
+      - "/tmp/kv-aware-hybrid-qwen/**/*.log"
+      - "/tmp/kv-aware-hybrid-qwen/results.xml"
+      - "/tmp/kv-aware-hybrid-qwen/**/cache_layout.json"
+
+  # L1 Rust gRPC P/D smoke returns 400 for /v1/completions; use chat.
   - label: ":satellite: gRPC P/D Disaggregation Smoke (4 GPUs)"
     key: "grpc-pd-disagg-smoke"
     if: build.env("ROCM_ONLY") != "1"

@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 import requests
+import psutil
 
 
 def _validate_router_executable(path: str, *, env_key: str) -> str:
@@ -115,9 +116,37 @@ def _port_candidates() -> list[int]:
     return ports
 
 
+def _port_lease_permission_error(error: PermissionError, path: Path) -> PermissionError:
+    return PermissionError(
+        error.errno,
+        "Cannot access the E2E port lease path. Set KV_AWARE_PORT_LEASE_DIR to "
+        "a directory where this job can create and open lease files. "
+        "Cooperating jobs must use the same directory with writable lease files",
+        str(path),
+    )
+
+
+def _port_lease_directory() -> Path:
+    configured = os.environ.get("KV_AWARE_PORT_LEASE_DIR", "").strip()
+    directory = (
+        Path(configured).expanduser()
+        if configured
+        else Path(tempfile.gettempdir()) / "vllm-router-e2e-ports"
+    )
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except PermissionError as error:
+        raise _port_lease_permission_error(error, directory) from error
+    return directory
+
+
 def _try_port_lease(directory: Path, port: int):
     """Keep an OS file lock until the test stack stops, including process crashes."""
-    lease = (directory / f"{port}.lock").open("a+b")
+    path = directory / f"{port}.lock"
+    try:
+        lease = path.open("a+b")
+    except PermissionError as error:
+        raise _port_lease_permission_error(error, path) from error
     try:
         if sys.platform == "win32":
             import msvcrt
@@ -146,11 +175,11 @@ def reserve_available_ports(count: int):
     Probe all IPv4 interfaces, matching ZMQ's wildcard bind. File locks let
     workers bind later without another test choosing their unbound ports.
     They do not occupy TCP sockets, and the OS releases them on process exit.
+    ``KV_AWARE_PORT_LEASE_DIR`` selects a writable shared lease directory.
     """
     if count < 1:
         raise ValueError("count must be >= 1")
-    directory = Path(tempfile.gettempdir()) / "vllm-router-e2e-ports"
-    directory.mkdir(exist_ok=True)
+    directory = _port_lease_directory()
     ports: list[int] = []
     with ExitStack() as leases:
         for port in _port_candidates():
@@ -185,49 +214,80 @@ def _parse_url(base_url: str) -> tuple[str, str]:
     )
 
 
+def _owns_listener(proc: subprocess.Popen, host: str, port: int) -> bool:
+    """The listener must belong to this launch, including frontend children."""
+    addresses = {
+        item[4][0] for item in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    }
+    try:
+        parent = psutil.Process(proc.pid)
+        processes = [parent, *parent.children(recursive=True)]
+    except psutil.Error:
+        return False
+    for process in processes:
+        try:
+            connections = process.net_connections(kind="tcp")
+        except psutil.Error:
+            continue
+        for connection in connections:
+            if connection.status != psutil.CONN_LISTEN or not connection.laddr:
+                continue
+            address, listener_port = connection.laddr
+            if listener_port == port and address in addresses | {"0.0.0.0", "::"}:
+                return proc.poll() is None
+    return False
+
+
+def _wait_health(
+    base_url: str, timeout: float, proc: subprocess.Popen | None, label: str
+) -> None:
+    deadline = time.monotonic() + timeout
+    health_url = f"{base_url.rstrip('/')}/health"
+    parsed = urlparse(health_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    with requests.Session() as session:
+        # These are test-owned endpoints, including private cross-node IPs.
+        session.trust_env = False
+        while time.monotonic() < deadline:
+            if proc is not None:
+                code = proc.poll()
+                if code is not None:
+                    raise TimeoutError(
+                        f"{label} process exited with code {code} before "
+                        f"health OK: {health_url}"
+                    )
+            try:
+                r = session.get(
+                    health_url, timeout=min(5, max(0.01, deadline - time.monotonic()))
+                )
+                if r.status_code == 200 and (
+                    proc is None or _owns_listener(proc, host, port)
+                ):
+                    return
+            except requests.RequestException:
+                pass
+            time.sleep(min(2, max(0, deadline - time.monotonic())))
+    ownership = f" owned by PID {proc.pid} or its descendants" if proc else ""
+    raise TimeoutError(
+        f"{label} failed to become healthy in time: {health_url}; "
+        f"requires HTTP 200{ownership}"
+    )
+
+
 def wait_worker_health(
     base_url: str,
     timeout: float = 600.0,
     proc: subprocess.Popen | None = None,
 ) -> None:
-    """Wait until a vLLM worker ``GET /health`` returns 200."""
-    start = time.perf_counter()
-    health_url = f"{base_url.rstrip('/')}/health"
-    with requests.Session() as session:
-        while time.perf_counter() - start < timeout:
-            if proc is not None:
-                code = proc.poll()
-                if code is not None:
-                    raise TimeoutError(
-                        f"Worker process exited with code {code} before "
-                        f"health OK: {health_url}"
-                    )
-            try:
-                r = session.get(health_url, timeout=5)
-                if r.status_code == 200:
-                    return
-            except requests.RequestException:
-                pass
-            time.sleep(2)
-    raise TimeoutError(f"Worker failed to become healthy in time: {health_url}")
+    """Require HTTP 200 and, for a spawned worker, listener ownership."""
+    _wait_health(base_url, timeout, proc, "Worker")
 
 
 def wait_router_health(
     base_url: str, timeout: float, proc: subprocess.Popen | None = None
 ) -> None:
-    start = time.perf_counter()
-    with requests.Session() as session:
-        while time.perf_counter() - start < timeout:
-            if proc is not None and (code := proc.poll()) is not None:
-                raise TimeoutError(f"Router exited with code {code}: {base_url}")
-            try:
-                r = session.get(f"{base_url}/health", timeout=5)
-                if r.status_code == 200:
-                    return
-            except requests.RequestException:
-                pass
-            time.sleep(2)
-    raise TimeoutError("Router failed to become healthy in time")
+    _wait_health(base_url, timeout, proc, "Router")
 
 
 def resolve_vllm_rs_bin() -> str | None:

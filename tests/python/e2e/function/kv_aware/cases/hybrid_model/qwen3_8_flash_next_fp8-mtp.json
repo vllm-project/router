@@ -2,6 +2,10 @@
   "model": "Qwen/Qwen3.8-Flash-Next-FP8",
   "local_model_env": "KV_AWARE_HYBRID_QWEN3_8_FLASH_NEXT_FP8_MODEL",
   "worker_count": 2,
+  "prefix_blocks": {
+    "warm": 3.5,
+    "partial": 2
+  },
   "worker_health_timeout_sec": 1800,
   "protocols": [
     "http",

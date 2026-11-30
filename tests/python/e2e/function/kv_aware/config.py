@@ -69,7 +69,18 @@ def load_hybrid_kv_aware_cases() -> dict[str, dict[str, Any]]:
     paths = sorted(directory.glob("*.json"))
     if not paths:
         raise ValueError(f"No hybrid KV-aware cases found in {directory}")
-    return {path.stem: json.loads(path.read_text(encoding="utf-8")) for path in paths}
+    cases = {}
+    for path in paths:
+        case = json.loads(path.read_text(encoding="utf-8"))
+        # A checkpoint can need native metadata while retaining its original
+        # remote/cached weights. Resolve the metadata directory beside the case.
+        if config_path := case["worker_params"].get("hf_config_path"):
+            resolved = (directory / config_path).resolve()
+            if not (resolved / "config.json").is_file():
+                raise ValueError(f"Missing HF config for {path.stem}: {resolved}")
+            case["worker_params"]["hf_config_path"] = str(resolved)
+        cases[path.stem] = case
+    return cases
 
 
 def kv_aware_e2e_model() -> str:

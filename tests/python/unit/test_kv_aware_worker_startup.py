@@ -1,7 +1,9 @@
 """Check hybrid worker startup and cleanup without loading GPU models."""
 
 import json
+import os
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +17,7 @@ pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
 @pytest.fixture
 def worker_startup(monkeypatch, tmp_path):
+    monkeypatch.delenv("KV_AWARE_SLURM", raising=False)
     events = []
     workers = []
     clock = [0.0]
@@ -200,17 +203,79 @@ def test_single_merge_health_failure_cleans_up_worker(worker_startup, protocol):
 
 
 @pytest.mark.parametrize("protocol", ["http", "grpc"])
-def test_pd_skips_before_launch_when_sixteen_gpus_are_required(
+def test_pd_fails_before_launch_when_sixteen_gpus_are_required(
     worker_startup, protocol
 ):
     run = worker_startup
     run.case["worker_params"]["tensor_parallel_size"] = 8
     run.state.gpus = list(range(8))
     stack = run.start(protocol, "1p1d_nixl")
-    with pytest.raises(pytest.skip.Exception, match="requires 16 GPUs"):
+    with pytest.raises(pytest.fail.Exception, match="requires 16 GPUs.*only 8"):
         next(stack)
     assert not run.events
     assert not run.workers
+
+
+@pytest.mark.parametrize("protocol", ["http", "grpc"])
+def test_cross_node_workers_use_canonical_layout_and_router(
+    worker_startup, monkeypatch, tmp_path, protocol
+):
+    from tests.python.e2e.function.kv_aware import slurm
+
+    run = worker_startup
+    run.case["worker_params"]["tensor_parallel_size"] = 8
+    run.state.gpus = []  # Allocation is checked on each worker, not the controller.
+    monkeypatch.setenv("KV_AWARE_SLURM", "1")
+    monkeypatch.setattr(kv_fixtures.shutil, "which", lambda _: None)
+
+    @contextmanager
+    def remote_workers(case, selected_protocol, directory):
+        assert case is run.case and selected_protocol == protocol
+        workers = []
+        for role, host in (("prefill", "node-a"), ("decode", "node-b")):
+            log = tmp_path / f"{role}.log"
+            log.write_text("kv cache group sizes [256]\n")
+            workers.append(
+                {
+                    "role": role,
+                    "url": f"{protocol}://{host}:20000",
+                    "http_url": f"http://{host}:20001",
+                    "log_path": str(log),
+                    "live": f"tcp://{host}:20002",
+                    "replay": f"tcp://{host}:20003",
+                    "topic": role,
+                }
+            )
+        try:
+            yield workers
+        finally:
+            run.events.append(("remote-stop",))
+
+    monkeypatch.setattr(slurm, "slurm_workers", remote_workers)
+    monkeypatch.setattr(launch, "wait_worker_health", lambda *a, **kw: None)
+    router_calls = []
+    monkeypatch.setattr(
+        launch,
+        "popen_launch_router_only",
+        lambda *a, **kw: router_calls.append(kw) or SimpleNamespace(index="router"),
+    )
+    stack = run.start(protocol, "1p1d_nixl")
+    try:
+        result = next(stack)
+        assert result.cache_block_size == result.cache_match_unit == 256
+        assert len(result.worker_http_urls) == 2
+        assert not run.workers  # No local model is launched on the controller.
+        args = router_calls[0]["extra_argv"]
+        assert f"{protocol}://node-a:20000=tcp://node-a:20002" in args
+        layouts = json.loads(run.layout_path.read_text())
+        assert list(layouts) == [f"{protocol}://node-a:20000"]
+        assert (
+            layouts[f"{protocol}://node-a:20000"]["ranks"][0]["groups"][0]["block_size"]
+            == 256
+        )
+    finally:
+        stack.close()
+    assert run.events[-1] == ("remote-stop",)
 
 
 @pytest.mark.parametrize("protocol", ["http", "grpc"])
@@ -228,3 +293,31 @@ def test_single_gpu_pool_preserves_dual_lane_requirement(monkeypatch):
     assert config.kv_aware_gpu_pool() == [3]
     with pytest.raises(RuntimeError, match="dual-lane case requires at least two GPUs"):
         config.kv_aware_worker_gpu_ids()
+
+
+def test_single_gpu_checkpoint_adapter_is_importable_in_worker(
+    worker_startup, monkeypatch
+):
+    run = worker_startup
+    run.case["worker_count"] = 1
+    run.case["worker_params"]["tensor_parallel_size"] = 1
+    run.case["worker_params"]["model_class_overrides"] = {
+        "DeepseekV4ForCausalLM": "tests.python.e2e.function.kv_aware.deepseek_v4_tiny:DeepseekV4TinyForCausalLM"
+    }
+    run.state.gpus = [0]
+    monkeypatch.setenv("PYTHONPATH", "/test/extra-modules")
+    stack = run.start("http", "merge")
+    try:
+        next(stack)
+        worker = run.workers[0]
+        assert worker.args["gpu_id"] == [0]
+        assert worker.args["extra_env"]["PYTHONPATH"].split(os.pathsep) == [
+            str(Path(kv_fixtures.__file__).resolve().parents[5]),
+            "/test/extra-modules",
+        ]
+        argv = worker.args["extra_argv"]
+        overrides = json.loads(argv[argv.index("--model-class-overrides") + 1])
+        assert overrides == run.case["worker_params"]["model_class_overrides"]
+    finally:
+        stack.close()
+    assert [event[1] for event in run.events if event[0] == "stop"] == ["router", 0]

@@ -2,6 +2,10 @@
   "model": "deepseek-ai/DeepSeek-V4-Flash-0731",
   "local_model_env": "KV_AWARE_HYBRID_DEEPSEEK_V4_FLASH_0731_MODEL",
   "worker_count": 2,
+  "prefix_blocks": {
+    "warm": 3.5,
+    "partial": 2
+  },
   "worker_health_timeout_sec": 3600,
   "protocols": [
     "http",

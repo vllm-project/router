@@ -2,6 +2,10 @@
   "model": "Qwen/Qwen3.8-27B",
   "local_model_env": "KV_AWARE_HYBRID_QWEN3_8_27B_MODEL",
   "worker_count": 2,
+  "prefix_blocks": {
+    "warm": 3.5,
+    "partial": 2
+  },
   "protocols": [
     "http",
     "grpc"

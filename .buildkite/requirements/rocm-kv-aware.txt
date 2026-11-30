@@ -1,3 +1,5 @@
 # Versions resolved during validation against the pinned ROCm image.
 pytest==9.1.1
 requests==2.34.2
+# Process.net_connections is used to verify the worker listener's ownership.
+psutil>=6.0

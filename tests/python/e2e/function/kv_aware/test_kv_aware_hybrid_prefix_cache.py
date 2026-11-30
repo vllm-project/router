@@ -21,11 +21,13 @@ import pytest
 import requests
 
 from tests.python.e2e.function.kv_aware.config import (
+    kv_aware_index_settle_sec,
     kv_aware_request_log_poll_sec,
     load_hybrid_kv_aware_cases,
 )
 from tests.python.e2e.function.kv_aware.request_builder import (
     build_hybrid_prefix_requests,
+    shared_prefix_length,
 )
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -185,7 +187,9 @@ def _wait_for_counter_increases(
 
 def _prefix_probes(stack):
     prompts = build_hybrid_prefix_requests(
-        stack.cache_block_size, prefill_backoff=stack.prefill_backoff
+        stack.cache_block_size,
+        prefill_backoff=stack.prefill_backoff,
+        prefix_blocks=getattr(stack, "prefix_blocks", None),
     )
     max_tokens = stack.speculative_tokens + 2 if stack.speculative_tokens else 1
     longest_prompt = max(map(len, prompts.values()))
@@ -194,6 +198,32 @@ def _prefix_probes(stack):
         f"exceed the context limit of {stack.max_model_len}"
     )
     return prompts, max_tokens
+
+
+def _assert_prefix_reuse(stack, reuse, prompts):
+    if getattr(stack, "prefix_blocks", None) is None:
+        assert 0 < reuse["partial"] < reuse["warm"], reuse
+        assert reuse["cold"] == 0, reuse
+        return
+    unit = stack.cache_match_unit
+    tail_drop = getattr(stack, "cache_tail_drop_tokens", 0)
+    assert unit > 0
+    for probe in ("warm", "partial", "cold"):
+        shared = max(
+            shared_prefix_length(prompts[prime], prompts[probe])
+            for prime in ("partial_prime", "warm_prime")
+        )
+        expected = max(0, shared // unit * unit - tail_drop)
+        assert reuse[probe] == expected, (
+            f"{probe}: expected {expected} reused tokens from {shared} shared tokens "
+            f"with match unit {unit}, got {reuse[probe]}"
+        )
+        print(
+            f"[e2e] reuse expectation probe={probe} shared_tokens={shared} "
+            f"match_unit={unit} tail_drop_tokens={tail_drop} "
+            f"expected_tokens={expected} actual_tokens={reuse[probe]}",
+            flush=True,
+        )
 
 
 def _prime_prefixes(session, stack, prompts, scored_workers):
@@ -228,6 +258,9 @@ def _prime_prefixes(session, stack, prompts, scored_workers):
             _wait_worker_cache_hits(
                 session, warm_http_url, baseline, len(tokens), request_id
             )
+    if getattr(stack, "prefix_blocks", None) is not None:
+        # A sequence advance can precede the final group's partial-state event.
+        time.sleep(kv_aware_index_settle_sec())
 
 
 @pytest.mark.e2e
@@ -306,8 +339,7 @@ def test_kv_aware_hybrid_prefix_reuse(hybrid_kv_aware_stack):
         if drafts is not None:
             _wait_for_counter_increases(session, warm_http_url, {_DRAFTS: drafts})
 
-    assert 0 < reuse["partial"] < reuse["warm"], reuse
-    assert reuse["cold"] == 0, reuse
+    _assert_prefix_reuse(stack, reuse, prompts)
 
 
 @pytest.mark.e2e
@@ -373,5 +405,4 @@ def test_kv_aware_hybrid_prefix_reuse_1p1d_nixl(hybrid_kv_aware_stack):
                     f"{url}: {name} increased from {before[name]} to {after[name]}"
                 )
 
-    assert 0 < reuse["partial"] < reuse["warm"], reuse
-    assert reuse["cold"] == 0, reuse
+    _assert_prefix_reuse(stack, reuse, prompts)
