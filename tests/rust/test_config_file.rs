@@ -180,3 +180,116 @@ fn rejects_missing_empty_malformed_and_invalid_configs() {
     let loaded = RouterConfig::from_file(invalid_cfg_file.path()).unwrap();
     assert!(loaded.validate().is_err());
 }
+
+#[test]
+fn loads_minimal_yaml_json_and_extensionless_with_cli_defaults() {
+    let mut yaml_file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+    writeln!(
+        yaml_file,
+        r#"
+mode:
+  type: regular
+  worker_urls:
+    - http://127.0.0.1:8000
+"#
+    )
+    .unwrap();
+
+    let mut json_file = tempfile::Builder::new().suffix(".json").tempfile().unwrap();
+    writeln!(
+        json_file,
+        r#"{{"mode": {{"type": "regular", "worker_urls": ["http://127.0.0.1:8000"]}}}}"#
+    )
+    .unwrap();
+
+    let mut no_ext_file = NamedTempFile::new().unwrap();
+    writeln!(
+        no_ext_file,
+        "mode:\n  type: regular\n  worker_urls:\n    - http://127.0.0.1:8000"
+    )
+    .unwrap();
+
+    for path in [yaml_file.path(), json_file.path(), no_ext_file.path()] {
+        let cfg = RouterConfig::from_file_with_cli_defaults(path).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.host, "127.0.0.1");
+        assert_eq!(cfg.port, 30000);
+        assert_eq!(cfg.log_level.as_deref(), Some("info"));
+        let metrics = cfg.metrics.as_ref().expect("CLI defaults enable metrics");
+        assert_eq!(metrics.port, 29000);
+        assert_eq!(metrics.host, "127.0.0.1");
+        assert!(cfg.discovery.is_none());
+        match cfg.policy {
+            PolicyConfig::CacheAware {
+                cache_threshold,
+                balance_abs_threshold,
+                balance_rel_threshold,
+                eviction_interval_secs,
+                max_tree_size,
+            } => {
+                assert!((cache_threshold - 0.3).abs() < f32::EPSILON);
+                assert_eq!(balance_abs_threshold, 64);
+                assert!((balance_rel_threshold - 1.5).abs() < f32::EPSILON);
+                assert_eq!(eviction_interval_secs, 120);
+                assert_eq!(max_tree_size, 1 << 25);
+            }
+            other => panic!("expected cache_aware policy, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn cli_defaults_loader_honors_explicit_values_and_discovery_defaults() {
+    let mut partial_sd = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+    writeln!(
+        partial_sd,
+        r#"
+mode:
+  type: regular
+  worker_urls: []
+discovery:
+  enabled: true
+  selector:
+    app: vllm
+"#
+    )
+    .unwrap();
+    let sd_cfg = RouterConfig::from_file_with_cli_defaults(partial_sd.path()).unwrap();
+    sd_cfg.validate().unwrap();
+    assert_eq!(sd_cfg.port, 30000);
+    let sd = sd_cfg.discovery.as_ref().unwrap();
+    assert_eq!(sd.port, 80);
+    assert_eq!(sd.check_interval_secs, 60);
+
+    let mut explicit = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+    writeln!(
+        explicit,
+        r#"
+mode:
+  type: regular
+  worker_urls:
+    - http://127.0.0.1:8000
+policy:
+  type: random
+port: 3001
+metrics: null
+log_level: null
+discovery:
+  enabled: true
+  port: 8000
+  check_interval_secs: 120
+  selector:
+    app: vllm
+"#
+    )
+    .unwrap();
+    let explicit_cfg = RouterConfig::from_file_with_cli_defaults(explicit.path()).unwrap();
+    explicit_cfg.validate().unwrap();
+    assert_eq!(explicit_cfg.port, 3001);
+    assert!(matches!(explicit_cfg.policy, PolicyConfig::Random));
+    assert!(explicit_cfg.metrics.is_none());
+    assert!(explicit_cfg.log_level.is_none());
+    let explicit_sd = explicit_cfg.discovery.as_ref().unwrap();
+    assert_eq!(explicit_sd.port, 8000);
+    assert_eq!(explicit_sd.check_interval_secs, 120);
+}

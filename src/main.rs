@@ -108,7 +108,7 @@ Examples:
 "#)]
 struct CliArgs {
     /// Path to a JSON or YAML router configuration file.
-    /// Explicit CLI flags override matching file values.
+    /// Omitted fields retain CLI defaults; explicit CLI flags override matching file values.
     #[arg(long)]
     config: Option<String>,
     /// E+PD or E/P/D encoder orchestration as JSON (encoder_urls, consumer_zmq_addrs).
@@ -727,7 +727,7 @@ impl CliArgs {
         let Some(config_path) = &self.config else {
             return self.to_router_config(prefill_urls);
         };
-        let mut config = RouterConfig::from_file(config_path)?;
+        let mut config = RouterConfig::from_file_with_cli_defaults(config_path)?;
         self.apply_cli_overrides(&mut config, matches, prefill_urls)?;
         Ok(config)
     }
@@ -1175,7 +1175,7 @@ impl CliArgs {
         {
             let discovery = config
                 .discovery
-                .get_or_insert_with(DiscoveryConfig::default);
+                .get_or_insert_with(DiscoveryConfig::cli_default);
             if has_cli("service_discovery") {
                 discovery.enabled = self.service_discovery;
             }
@@ -2291,5 +2291,225 @@ policy:
         pd_cfg.validate().unwrap();
         assert!(!pd_cfg.enable_igw);
         assert!(pd_cfg.mode.is_pd_mode());
+    }
+
+    #[test]
+    fn minimal_config_file_retains_cli_defaults() {
+        use std::io::Write;
+        let cli_only =
+            CliArgs::try_parse_from(["vllm-router", "--worker-urls", "http://127.0.0.1:8000"])
+                .unwrap()
+                .to_router_config(vec![])
+                .unwrap();
+
+        let mut yaml_file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+        writeln!(
+            yaml_file,
+            r#"
+mode:
+  type: regular
+  worker_urls:
+    - http://127.0.0.1:8000
+"#
+        )
+        .unwrap();
+
+        let mut json_file = tempfile::Builder::new().suffix(".json").tempfile().unwrap();
+        writeln!(
+            json_file,
+            r#"{{"mode": {{"type": "regular", "worker_urls": ["http://127.0.0.1:8000"]}}}}"#
+        )
+        .unwrap();
+
+        for path in [yaml_file.path(), json_file.path()] {
+            let matches = CliArgs::command()
+                .try_get_matches_from(["vllm-router", "--config", path.to_str().unwrap()])
+                .unwrap();
+            let cli_args = CliArgs::from_arg_matches(&matches).unwrap();
+            let cfg = cli_args.resolve_router_config(&matches, vec![]).unwrap();
+            cfg.validate().unwrap();
+
+            assert_eq!(cfg.host, cli_only.host);
+            assert_eq!(cfg.port, 30000);
+            assert_eq!(cfg.port, cli_only.port);
+            assert_eq!(cfg.log_level.as_deref(), Some("info"));
+            assert_eq!(cfg.log_level, cli_only.log_level);
+            assert_eq!(
+                cfg.metrics.as_ref().map(|m| (m.port, m.host.as_str())),
+                Some((29000, "127.0.0.1"))
+            );
+            assert_eq!(cfg.history_backend, cli_only.history_backend);
+            assert_eq!(cfg.kv_connector, cli_only.kv_connector);
+            assert_eq!(cfg.retry.max_retries, cli_only.retry.max_retries);
+            assert_eq!(
+                cfg.circuit_breaker.failure_threshold,
+                cli_only.circuit_breaker.failure_threshold
+            );
+            assert_eq!(cfg.health_check.endpoint, cli_only.health_check.endpoint);
+            assert!(matches!(
+                (&cfg.policy, &cli_only.policy),
+                (
+                    PolicyConfig::CacheAware {
+                        cache_threshold: a_ct,
+                        balance_abs_threshold: a_abs,
+                        balance_rel_threshold: a_rel,
+                        eviction_interval_secs: a_ev,
+                        max_tree_size: a_mt,
+                    },
+                    PolicyConfig::CacheAware {
+                        cache_threshold: b_ct,
+                        balance_abs_threshold: b_abs,
+                        balance_rel_threshold: b_rel,
+                        eviction_interval_secs: b_ev,
+                        max_tree_size: b_mt,
+                    },
+                ) if (*a_ct - *b_ct).abs() < f32::EPSILON
+                    && a_abs == b_abs
+                    && (*a_rel - *b_rel).abs() < f32::EPSILON
+                    && a_ev == b_ev
+                    && a_mt == b_mt
+            ));
+
+            let sd_matches = CliArgs::command()
+                .try_get_matches_from([
+                    "vllm-router",
+                    "--config",
+                    path.to_str().unwrap(),
+                    "--service-discovery",
+                    "--selector",
+                    "app=vllm",
+                ])
+                .unwrap();
+            let sd_args = CliArgs::from_arg_matches(&sd_matches).unwrap();
+            let sd_cfg = sd_args.resolve_router_config(&sd_matches, vec![]).unwrap();
+            sd_cfg.validate().unwrap();
+            let discovery = sd_cfg.discovery.as_ref().unwrap();
+            assert_eq!(discovery.port, 80);
+            assert_eq!(discovery.check_interval_secs, 60);
+        }
+
+        let mut sd_file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+        writeln!(
+            sd_file,
+            r#"
+mode:
+  type: regular
+  worker_urls: []
+discovery:
+  enabled: true
+  selector:
+    app: vllm
+"#
+        )
+        .unwrap();
+        let file_sd_matches = CliArgs::command()
+            .try_get_matches_from(["vllm-router", "--config", sd_file.path().to_str().unwrap()])
+            .unwrap();
+        let file_sd_args = CliArgs::from_arg_matches(&file_sd_matches).unwrap();
+        let file_sd_cfg = file_sd_args
+            .resolve_router_config(&file_sd_matches, vec![])
+            .unwrap();
+        file_sd_cfg.validate().unwrap();
+        let discovery = file_sd_cfg.discovery.as_ref().unwrap();
+        assert_eq!(discovery.port, 80);
+        assert_eq!(discovery.check_interval_secs, 60);
+    }
+
+    #[test]
+    fn config_file_explicit_values_and_cli_overrides_precedence() {
+        use std::io::Write;
+        let mut explicit_file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+        writeln!(
+            explicit_file,
+            r#"
+mode:
+  type: regular
+  worker_urls:
+    - http://127.0.0.1:8000
+policy:
+  type: random
+port: 3001
+metrics: null
+log_level: null
+discovery:
+  enabled: true
+  port: 8000
+  check_interval_secs: 120
+  selector:
+    app: vllm
+"#
+        )
+        .unwrap();
+
+        let file_matches = CliArgs::command()
+            .try_get_matches_from([
+                "vllm-router",
+                "--config",
+                explicit_file.path().to_str().unwrap(),
+            ])
+            .unwrap();
+        let file_args = CliArgs::from_arg_matches(&file_matches).unwrap();
+        let file_cfg = file_args
+            .resolve_router_config(&file_matches, vec![])
+            .unwrap();
+        file_cfg.validate().unwrap();
+        assert_eq!(file_cfg.port, 3001);
+        assert!(matches!(file_cfg.policy, PolicyConfig::Random));
+        assert!(file_cfg.metrics.is_none());
+        assert!(file_cfg.log_level.is_none());
+        assert_eq!(file_cfg.discovery.as_ref().unwrap().port, 8000);
+        assert_eq!(
+            file_cfg.discovery.as_ref().unwrap().check_interval_secs,
+            120
+        );
+
+        let cli_matches = CliArgs::command()
+            .try_get_matches_from([
+                "vllm-router",
+                "--config",
+                explicit_file.path().to_str().unwrap(),
+                "--port",
+                "31000",
+            ])
+            .unwrap();
+        let cli_args = CliArgs::from_arg_matches(&cli_matches).unwrap();
+        let cli_cfg = cli_args
+            .resolve_router_config(&cli_matches, vec![])
+            .unwrap();
+        cli_cfg.validate().unwrap();
+        assert_eq!(cli_cfg.port, 31000);
+
+        let mut minimal_file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+        writeln!(
+            minimal_file,
+            r#"
+mode:
+  type: regular
+  worker_urls:
+    - http://127.0.0.1:8000
+"#
+        )
+        .unwrap();
+        let tuned_matches = CliArgs::command()
+            .try_get_matches_from([
+                "vllm-router",
+                "--config",
+                minimal_file.path().to_str().unwrap(),
+                "--cache-threshold",
+                "0.7",
+            ])
+            .unwrap();
+        let tuned_args = CliArgs::from_arg_matches(&tuned_matches).unwrap();
+        let tuned_cfg = tuned_args
+            .resolve_router_config(&tuned_matches, vec![])
+            .unwrap();
+        tuned_cfg.validate().unwrap();
+        assert_eq!(tuned_cfg.port, 30000);
+        match tuned_cfg.policy {
+            PolicyConfig::CacheAware {
+                cache_threshold, ..
+            } => assert!((cache_threshold - 0.7).abs() < f32::EPSILON),
+            other => panic!("expected cache_aware policy, got {other:?}"),
+        }
     }
 }

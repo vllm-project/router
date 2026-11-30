@@ -1187,6 +1187,17 @@ pub enum PolicyConfig {
 }
 
 impl PolicyConfig {
+    /// Default policy used by CLI invocations (`--policy cache_aware`).
+    pub fn cli_default() -> Self {
+        Self::CacheAware {
+            cache_threshold: default_cache_threshold(),
+            balance_abs_threshold: default_balance_abs_threshold(),
+            balance_rel_threshold: default_balance_rel_threshold(),
+            eviction_interval_secs: default_eviction_interval_secs(),
+            max_tree_size: default_max_tree_size(),
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             PolicyConfig::Random => "random",
@@ -1274,6 +1285,17 @@ impl Default for DiscoveryConfig {
             prefill_selector: HashMap::new(),
             decode_selector: HashMap::new(),
             bootstrap_port_annotation: "vllm.ai/bootstrap-port".to_string(),
+        }
+    }
+}
+
+impl DiscoveryConfig {
+    /// Default discovery configuration used by CLI invocations (`--service-discovery`).
+    pub fn cli_default() -> Self {
+        Self {
+            port: 80,
+            check_interval_secs: 60,
+            ..Self::default()
         }
     }
 }
