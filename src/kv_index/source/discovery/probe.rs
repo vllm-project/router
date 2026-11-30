@@ -77,14 +77,13 @@ impl KvIndexSupervisor {
         let mut worker = self.discover_for_role(base, connector).await;
         let fenced = lifecycle.state.lock().hash_fence.is_some();
         if fenced {
-            worker.native_startup = self.probe_startup_hash(base, &mut worker, true).await;
+            let report = self.probe_startup_hash(base, &mut worker, true).await;
             let state = lifecycle.state.lock();
-            if state
-                .readmission_hash(worker.native_startup.as_ref())
-                .is_none()
-            {
+            let replacement = state.readmission_hash(report.as_ref());
+            if replacement.is_none() {
                 return Err("hash-fenced worker has no verified replacement instance".into());
             }
+            worker.native_startup = report;
         }
         if plain_only
             && worker
@@ -160,13 +159,9 @@ impl KvIndexSupervisor {
         if self.resolved_static_source(url).is_none() {
             return worker.native_startup.take();
         }
-        let api_key = self.api_key.as_deref();
-        let request = query_server_info_json(&self.client, url, api_key);
-        tokio::time::timeout(CONTROL_TIMEOUT, request)
-            .await
-            .ok()?
-            .ok()?
-            .1
+        let request = query_server_info_json(&self.client, url, self.api_key.as_deref());
+        let response = tokio::time::timeout(CONTROL_TIMEOUT, request).await;
+        response.ok()?.ok()?.1
     }
 
     pub(super) async fn probe_admission_hashes(

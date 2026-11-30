@@ -53,11 +53,8 @@ pub(super) fn hash_fence(
 ) -> Option<Option<String>> {
     let (id, hash) = report?;
     // Conflicting reports can straddle a restart. Keep the prior ID, if any.
-    Some(if hash.as_deref() == Some(expected) {
-        previous.and_then(|old| old.state.lock().hash_fence.clone().flatten())
-    } else {
-        Some(id.clone())
-    })
+    let id = (hash.as_deref() != Some(expected)).then(|| id.clone());
+    Some(id.or_else(|| previous?.state.lock().hash_fence.clone().flatten()))
 }
 
 pub(super) struct LifecycleState {
@@ -221,16 +218,14 @@ impl WorkerLifecycle {
     pub(super) fn observe_descriptor(&self, probe: Option<&mut RegistrationProbe>) -> SourceAction {
         let mut state = self.state.lock();
         state.checked = Some(Instant::now());
-        if state.hash_fence.is_some() {
-            // Keep the load-only registration until admission publishes a replacement.
-            let report = probe.and_then(|probe| probe.worker.native_startup.as_ref());
-            return if state.readmission_hash(report).is_some() {
-                SourceAction::Rebuild
-            } else {
-                SourceAction::Keep
-            };
-        }
+        let report = probe
+            .as_ref()
+            .and_then(|probe| probe.worker.native_startup.as_ref());
+        let readmit = state.readmission_hash(report).is_some();
         match probe {
+            // Keep a load-only registration until admission publishes a replacement.
+            _ if readmit => SourceAction::Rebuild,
+            _ if state.hash_fence.is_some() => SourceAction::Keep,
             Some(probe) if self.keeps_descriptor(&state, &probe.descriptor) => {
                 state.probe_failures = 0;
                 state.base_models = probe.worker.base_models.take().unwrap_or_default();
@@ -426,11 +421,10 @@ impl KvIndexSupervisor {
         let mut workers = self.installed.workers.lock();
         if let Some(previous) = workers
             .get(worker_url)
-            .filter(|old| Arc::ptr_eq(&old.provider.lifecycle, observed))
+            .filter(|previous| Arc::ptr_eq(&previous.provider.lifecycle, observed))
         {
-            previous
-                .provider
-                .fence_runtime_hashes(worker_url, configs, report);
+            let provider = &previous.provider;
+            provider.fence_runtime_hashes(worker_url, configs, report);
             if observed.state.lock().hash_fence.is_some() {
                 self.installed
                     .retire_worker(workers.remove(worker_url).expect("checked owner"));

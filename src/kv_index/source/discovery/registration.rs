@@ -46,7 +46,7 @@ impl KvIndexSupervisor {
             descriptor.connector = connector;
             descriptor
         });
-        let startup_hash = discovery.native_startup;
+        let report = discovery.native_startup.as_ref();
         let assumed_plain_full = discovery.assumed_plain_full;
         let grpc = crate::backend::is_grpc_url(worker_url);
         let full_attention_http =
@@ -174,7 +174,7 @@ impl KvIndexSupervisor {
             .is_none_or(|version| version >= (0, 32));
         let native_hash = expected_lifecycle
             .as_ref()
-            .and_then(|old| old.state.lock().readmission_hash(startup_hash.as_ref()));
+            .and_then(|old| old.state.lock().readmission_hash(report));
         let mut bindings = HashMap::new();
         let reported_ranks = event_sources.len();
         let mut incompatible_ranks = 0;
@@ -185,14 +185,13 @@ impl KvIndexSupervisor {
                 .engine_cache_configs
                 .as_ref()
                 .and_then(|configs| reported_prefix_hash(configs, worker_url, rank));
-            if let Some((expected, reported)) =
-                capability.rank_capability(rank).and_then(|contract| {
-                    // Either report can veto admission, even when the other matches.
-                    contract
-                        .reported_hash_mismatch(reported)
-                        .or_else(|| contract.reported_hash_mismatch(native_hash))
-                })
-            {
+            let mismatch = capability.rank_capability(rank).and_then(|contract| {
+                // Either report can veto admission, even when the other matches.
+                contract
+                    .reported_hash_mismatch(reported)
+                    .or_else(|| contract.reported_hash_mismatch(native_hash))
+            });
+            if let Some((expected, reported)) = mismatch {
                 warn!(
                     worker_url,
                     rank,
@@ -313,9 +312,8 @@ impl KvIndexSupervisor {
             self.installed.retire_worker(previous);
         }
         if load_only {
-            lifecycle.state.lock().hash_fence = incompatible_hash.and_then(|hash| {
-                hash_fence(startup_hash.as_ref(), hash, expected_lifecycle.as_deref())
-            });
+            lifecycle.state.lock().hash_fence = incompatible_hash
+                .and_then(|hash| hash_fence(report, hash, expected_lifecycle.as_deref()));
             let info = WorkerKvInfo {
                 instance_id,
                 block_size: Some(block_size),
