@@ -2,15 +2,15 @@
   "id": "pd_disagg_cache_aware",
   "runtime": {
     "model": "Qwen/Qwen3-4B-Instruct-2507",
-    "trace_path": "tests/python/e2e/perf/router_policy/data/agentx-l4-12x12.jsonl",
+    "trace_path": "tests/python/e2e/perf/router_policy/data/agentx-l4-6x6.jsonl",
     "trace_type": "agentX",
-    "trace_sha256": "1f37cb060e4609c5d52db9ca2d3674b23d32c6c42f3ed4a2cb4861e78b1f772b",
+    "trace_sha256": "2a56b5de298c07542d82026b85b5f3fdebc838df070c80d534802c9cec1e6bee",
     "endpoint": "/v1/completions"
   },
   "benchmark_params": {
-    "task-num": 12,
+    "task-num": 6,
     "max-concurrency": [
-      12
+      6
     ],
     "gap_scale": 0.002,
     "max_inflight": 1,

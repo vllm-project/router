@@ -244,7 +244,7 @@ def test_failure_summary_prints_all_applicable_diagnostics(
 
 @pytest.mark.parametrize(
     "prefill_count,task_num,request_count",
-    [(0, 8, 28), (2, 12, 144)],
+    [(0, 8, 28), (2, 6, 36)],
     ids=["pd_merge", "pd_disagg"],
 )
 @pytest.mark.parametrize("missing_field", ["ttft_seconds", "latency_seconds"])

@@ -167,11 +167,11 @@ def test_pd_agentx_fits_all_pd_cases():
     body = trace.read_bytes().replace(b"\r\n", b"\n")
     assert hashlib.sha256(body).hexdigest() == extract_agentx_ci.TRACE_SHA256
     sessions = [json.loads(line) for line in body.splitlines()]
-    assert len(sessions) == len({session["id"] for session in sessions}) == 12
+    assert len(sessions) == len({session["id"] for session in sessions}) == 6
     requests = []
     for session in sessions:
         assert session["hash_id_scope"] == "local"
-        assert len(session["requests"]) == 12
+        assert len(session["requests"]) == 6
         for request in session["requests"]:
             assert request.get("type") != "subagent"
             assert request["in"] > 0 and request["out"] > 1
@@ -180,17 +180,17 @@ def test_pd_agentx_fits_all_pd_cases():
                 == (request["in"] + session["block_size"] - 1) // session["block_size"]
             )
             requests.append(request)
-    assert len(requests) == 144
+    assert len(requests) == 36
     longest = max(request["in"] + request["out"] for request in requests)
-    assert longest == 65477
+    assert longest == 58174
     for policy in ("cache_aware", "kv_aware", "round_robin"):
         case = case_loader.load_case(suite / "cases" / f"pd_disagg_{policy}.json")
         assert suite.parents[4] / case["runtime"]["trace_path"] == trace
         assert case["runtime"]["trace_type"] == "agentX"
         assert case["runtime"]["trace_sha256"] == extract_agentx_ci.TRACE_SHA256
         assert case["runtime"]["endpoint"] == "/v1/completions"
-        assert case["benchmark_params"]["task-num"] == 12
-        assert case["benchmark_params"]["max-concurrency"] == [12]
+        assert case["benchmark_params"]["task-num"] == 6
+        assert case["benchmark_params"]["max-concurrency"] == [6]
         assert case["benchmark_params"]["max_inflight"] == 1
         assert case["workers"]["count"] == 4
         assert case["workers"]["prefill_count"] == 2

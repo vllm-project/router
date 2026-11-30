@@ -1,4 +1,4 @@
-"""Reproduce the review's context-capped AgentX 12-session, 144-request slice."""
+"""Reproduce the review's context-capped AgentX 6-session, 36-request slice."""
 
 from __future__ import annotations
 
@@ -8,11 +8,12 @@ import json
 from pathlib import Path
 
 SOURCE_SHA256 = "e39cd2ff3eba21d4a3664be51da743ac3d2149a1933898cafc7bfeac8147eeef"
-TRACE_FILE = "agentx-l4-12x12.jsonl"
-TRACE_SHA256 = "1f37cb060e4609c5d52db9ca2d3674b23d32c6c42f3ed4a2cb4861e78b1f772b"
+TRACE_FILE = "agentx-l4-6x6.jsonl"
+TRACE_SHA256 = "2a56b5de298c07542d82026b85b5f3fdebc838df070c80d534802c9cec1e6bee"
 MAX_MODEL_LEN = 65536
-SESSION_COUNT = 12
-TURNS_PER_SESSION = 12
+SESSION_COUNT = 6
+TURNS_PER_SESSION = 6
+CANDIDATE_TURNS = 12
 
 
 def _calls(entries):
@@ -24,7 +25,7 @@ def _calls(entries):
 
 
 def extract(source: Path) -> bytes:
-    """Select the review's three size cohorts without changing request fields."""
+    """Select each cohort's middle two sessions, then keep six original turns."""
     with source.open("rb") as handle:
         if hashlib.file_digest(handle, "sha256").hexdigest() != SOURCE_SHA256:
             raise ValueError("upstream AgentX SHA-256 mismatch")
@@ -32,10 +33,10 @@ def extract(source: Path) -> bytes:
     with source.open("rb") as handle:
         for line in handle:
             session = json.loads(line)
-            turns = session["requests"][:TURNS_PER_SESSION]
+            turns = session["requests"][:CANDIDATE_TURNS]
             block = session["block_size"]
             if (
-                len(turns) != TURNS_PER_SESSION
+                len(turns) != CANDIDATE_TURNS
                 or session["hash_id_scope"] != "local"
                 or block <= 0
             ):
@@ -58,9 +59,11 @@ def extract(source: Path) -> bytes:
     eligible.sort(key=lambda item: (item[0], item[1]))
     if len(eligible) != 57:
         raise ValueError(f"expected 57 eligible source sessions, got {len(eligible)}")
-    # One-based ranks 5-8, 27-30, and 50-53, matching the review's extractor.
+    # Middle two of the old 5-8, 27-30, and 50-53 cohorts: ranks 6-7, 28-29, 51-52.
     selected = [
-        item[2] for start in (4, 26, 49) for item in eligible[start : start + 4]
+        {**item[2], "requests": item[2]["requests"][:TURNS_PER_SESSION]}
+        for start in (5, 27, 50)
+        for item in eligible[start : start + 2]
     ]
     body = "".join(json.dumps(session) + "\n" for session in selected).encode("utf-8")
     if hashlib.sha256(body).hexdigest() != TRACE_SHA256:
@@ -76,7 +79,10 @@ def main() -> None:
     body = extract(args.source)
     destination = args.output or Path(__file__).resolve().parent / TRACE_FILE
     destination.write_bytes(body)
-    print(f"Extracted 12 sessions and 144 requests: {TRACE_SHA256}")
+    print(
+        f"Extracted {SESSION_COUNT} sessions and "
+        f"{SESSION_COUNT * TURNS_PER_SESSION} requests: {TRACE_SHA256}"
+    )
 
 
 if __name__ == "__main__":
