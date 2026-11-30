@@ -300,19 +300,20 @@ fn spawn_pod_watcher(
 
         debug!("K8s service discovery initialized");
 
+        const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
+        const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
         let mut membership = PodMembership::default();
-        let mut retry_delay = Duration::from_secs(1);
-        const MAX_RETRY_DELAY: Duration = Duration::from_secs(300); // 5 minutes max
+        let mut retry_delay = INITIAL_RETRY_DELAY;
 
         loop {
             let stream = watcher(pods.clone(), Config::default());
             futures::pin_mut!(stream);
-            // This buffer belongs to a single watch attempt. An error or EOF discards
-            // an incomplete list without changing the live registry.
+            // A failed attempt must never contribute entries to the next relist.
             membership.snapshot = PodSnapshot::default();
             let result = loop {
                 match stream.try_next().await {
                     Ok(Some(event)) => {
+                        let completed_list = matches!(event, Event::InitDone);
                         process_watch_event(
                             event,
                             &mut membership,
@@ -321,26 +322,23 @@ fn spawn_pod_watcher(
                             &router,
                         )
                         .await;
+                        if completed_list {
+                            retry_delay = INITIAL_RETRY_DELAY;
+                        }
                     }
                     other => break other,
                 }
             };
-            match result {
-                Ok(_) => {
-                    // Reset retry delay on success
-                    retry_delay = Duration::from_secs(1);
-                }
-                Err(err) => {
-                    error!("Error in Kubernetes watcher: {}", err);
-                    warn!(
-                        "Retrying in {} seconds with exponential backoff",
-                        retry_delay.as_secs()
-                    );
-                    time::sleep(retry_delay).await;
+            if let Err(err) = result {
+                error!("Error in Kubernetes watcher: {}", err);
+                warn!(
+                    "Retrying in {} seconds with exponential backoff",
+                    retry_delay.as_secs()
+                );
+                time::sleep(retry_delay).await;
 
-                    // Exponential backoff with jitter
-                    retry_delay = std::cmp::min(retry_delay * 2, MAX_RETRY_DELAY);
-                }
+                // Exponential backoff between failed attempts.
+                retry_delay = std::cmp::min(retry_delay * 2, MAX_RETRY_DELAY);
             }
 
             // If the watcher exits for some reason, wait a bit before restarting

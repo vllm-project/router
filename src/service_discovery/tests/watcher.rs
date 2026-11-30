@@ -175,6 +175,38 @@ async fn watcher_commits_only_a_complete_pod_list() {
     assert!(watcher.await.unwrap_err().is_cancelled());
 }
 
+#[tokio::test(start_paused = true)]
+async fn watcher_backoff_resets_only_after_a_complete_list() {
+    let (client, mut api) = MockApi::new();
+    let interval = Duration::from_millis(200);
+    let config = ServiceDiscoveryConfig {
+        check_interval: interval,
+        ..config(8000)
+    };
+    let watcher = spawn_pod_watcher(client, config, create_test_router().await);
+    let first = api.next(false, None).await;
+    let start = time::Instant::now();
+    respond(first, 500, status(500, "InternalError"));
+    let retry = api.next(false, None).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(1) + interval);
+
+    list(retry, "1", Some("next"), &[]);
+    let second = api.next(false, Some("next")).await;
+    let start = time::Instant::now();
+    respond(second, 500, status(500, "InternalError"));
+    let retry = api.next(false, None).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(2) + interval);
+
+    list(retry, "2", None, &[]);
+    let watch = api.next(true, None).await;
+    let start = time::Instant::now();
+    gone(watch);
+    let _retry = api.next(false, None).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(1) + interval);
+    watcher.abort();
+    assert!(watcher.await.unwrap_err().is_cancelled());
+}
+
 #[tokio::test]
 async fn apply_and_relist_evictions_reach_the_registry() {
     let (router, config) = workers().await;
