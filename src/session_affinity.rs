@@ -4,7 +4,7 @@
 //! when that pin is missing, expired, or the worker is gone. `kv_aware`,
 //! `sticky_least_loaded`, and the key-owner policies do not use it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -43,12 +43,17 @@ struct State {
     counts: HashMap<String, usize>,
     /// One lock per key so two first requests for that key cannot both bind.
     binders: HashMap<String, Arc<Mutex<()>>>,
+    /// Soonest deadline first. A sticky hit moves one entry; it does not scan pins.
+    expiry: BTreeMap<(Instant, String), ()>,
 }
 
-/// Pin key that keeps the identity source, so `agent_hint` and a body
-/// `session_id` with the same text do not share a worker.
-pub fn pin_key(source: &str, program_id: &str) -> String {
-    format!("{source}|{program_id}")
+/// Pin key that keeps the identity source and the model pool.
+///
+/// `agent_hint` and a body `session_id` with the same text do not share a
+/// worker. A turn for another model does not replace this pool's pin, because
+/// that pool's worker is absent from the other candidate set.
+pub fn pin_key(source: &str, program_id: &str, model: &str) -> String {
+    format!("{source}|{program_id}|{model}")
 }
 
 #[derive(Debug)]
@@ -111,6 +116,9 @@ impl SessionAffinity {
             .collect();
         for key in &keys {
             if let Some(pin) = state.pins.remove(key) {
+                state
+                    .expiry
+                    .remove(&(deadline(pin.last_access, self.ttl), key.clone()));
                 decrement(&mut state.counts, &pin.url);
             }
             if state
@@ -174,9 +182,7 @@ impl SessionAffinity {
                     return Some((idx, AffinityOutcome::RetryBypass));
                 }
                 if let Some(idx) = workers.iter().position(|worker| worker.url() == url) {
-                    if let Some(pin) = state.pins.get_mut(key) {
-                        pin.last_access = now;
-                    }
+                    touch(&mut state, key, self.ttl, now);
                     return Some((idx, AffinityOutcome::StickyHit));
                 }
             }
@@ -184,8 +190,16 @@ impl SessionAffinity {
 
         let counts = self.state.lock().unwrap().counts.clone();
         let had_pin = self.state.lock().unwrap().pins.contains_key(key);
-        let idx = first_pick(SessionCounts { counts: &counts })?;
-        let url = workers.get(idx)?.url().to_string();
+        let Some(idx) = first_pick(SessionCounts { counts: &counts }) else {
+            drop(_bind);
+            self.drop_unused_binder(key, binder);
+            return None;
+        };
+        let Some(url) = workers.get(idx).map(|worker| worker.url().to_string()) else {
+            drop(_bind);
+            self.drop_unused_binder(key, binder);
+            return None;
+        };
         self.store(key, &url, Instant::now());
         Some((
             idx,
@@ -199,6 +213,11 @@ impl SessionAffinity {
 
     fn store(&self, key: &str, url: &str, now: Instant) {
         let mut state = self.state.lock().unwrap();
+        if let Some(previous) = state.pins.get(key).map(|pin| pin.last_access) {
+            state
+                .expiry
+                .remove(&(deadline(previous, self.ttl), key.to_string()));
+        }
         if let Some(previous) = state.pins.insert(
             key.to_string(),
             Pin {
@@ -213,6 +232,26 @@ impl SessionAffinity {
         } else {
             *state.counts.entry(url.to_string()).or_insert(0) += 1;
         }
+        state
+            .expiry
+            .insert((deadline(now, self.ttl), key.to_string()), ());
+    }
+
+    /// A failed first pick must not leave a binder that expiry and
+    /// `finish_session` can never see, because both discover keys from pins.
+    fn drop_unused_binder(&self, key: &str, binder: Arc<Mutex<()>>) {
+        drop(binder);
+        let mut state = self.state.lock().unwrap();
+        if state.pins.contains_key(key) {
+            return;
+        }
+        if state
+            .binders
+            .get(key)
+            .is_some_and(|held| Arc::strong_count(held) == 1)
+        {
+            state.binders.remove(key);
+        }
     }
 }
 
@@ -224,17 +263,38 @@ fn live_url(state: &State, key: &str, workers: &[Arc<dyn Worker>]) -> Option<Str
     live.then(|| pin.url.clone())
 }
 
+fn deadline(last_access: Instant, ttl: Duration) -> Instant {
+    last_access.checked_add(ttl).unwrap_or(last_access)
+}
+
+fn touch(state: &mut State, key: &str, ttl: Duration, now: Instant) {
+    let Some(previous) = state.pins.get(key).map(|pin| pin.last_access) else {
+        return;
+    };
+    state
+        .expiry
+        .remove(&(deadline(previous, ttl), key.to_string()));
+    let pin = state.pins.get_mut(key).expect("pin present");
+    pin.last_access = now;
+    state
+        .expiry
+        .insert((deadline(now, ttl), key.to_string()), ());
+}
+
 fn evict_expired(state: &mut State, ttl: Duration, now: Instant) {
-    let expired: Vec<String> = state
-        .pins
-        .iter()
-        .filter(|(_, pin)| now.saturating_duration_since(pin.last_access) >= ttl)
-        .map(|(key, _)| key.clone())
-        .collect();
-    for key in expired {
-        if let Some(pin) = state.pins.remove(&key) {
-            decrement(&mut state.counts, &pin.url);
+    while let Some((&(when, _), _)) = state.expiry.first_key_value() {
+        if when > now {
+            break;
         }
+        let ((when, key), _) = state.expiry.pop_first().expect("expiry entry");
+        let Some(previous) = state.pins.get(&key).map(|pin| pin.last_access) else {
+            continue;
+        };
+        if deadline(previous, ttl) != when {
+            continue;
+        }
+        let pin = state.pins.remove(&key).expect("pin present");
+        decrement(&mut state.counts, &pin.url);
         if state
             .binders
             .get(&key)
@@ -245,8 +305,11 @@ fn evict_expired(state: &mut State, ttl: Duration, now: Instant) {
     }
 }
 
+/// Identity is the middle segment of `source|identity|model`. A key written
+/// before the model segment still uses everything after the source.
 fn identity_of(pin: &str) -> &str {
-    pin.split_once('|').map(|(_, id)| id).unwrap_or(pin)
+    let rest = pin.split_once('|').map(|(_, rest)| rest).unwrap_or(pin);
+    rest.split_once('|').map(|(id, _)| id).unwrap_or(rest)
 }
 
 fn key_matches(pin: &str, session_id: &str) -> bool {
@@ -431,8 +494,8 @@ mod tests {
     fn distinct_identity_sources_do_not_share_a_pin() {
         let affinity = SessionAffinity::hard(7200);
         let workers = pool(&["http://w0:8000", "http://w1:8000"]);
-        let body = pin_key("body_session", "task-1");
-        let hint = pin_key("agent_hint", "task-1");
+        let body = pin_key("body_session", "task-1", "model-a");
+        let hint = pin_key("agent_hint", "task-1", "model-a");
         affinity
             .route(Some(&body), &workers, &[], |_| Some(0))
             .unwrap();
@@ -442,5 +505,66 @@ mod tests {
         assert_eq!((idx, outcome), (1, AffinityOutcome::Bind));
         assert_eq!(affinity.finish_session("task-1"), 2);
         assert_eq!(affinity.active_sessions("http://w0:8000"), 0);
+    }
+
+    #[test]
+    fn failed_first_picks_do_not_keep_binders() {
+        let affinity = SessionAffinity::hard(7200);
+        let workers = pool(&["http://w0:8000"]);
+        for i in 0..32 {
+            assert!(affinity
+                .route(Some(&format!("miss-{i}")), &workers, &[], |_| None)
+                .is_none());
+        }
+        let state = affinity.state.lock().unwrap();
+        assert!(state.binders.is_empty());
+        assert!(state.pins.is_empty());
+    }
+
+    #[test]
+    fn sticky_hit_does_not_drop_other_sessions() {
+        let affinity = SessionAffinity::hard(7200);
+        let workers = pool(&["http://w0:8000", "http://w1:8000"]);
+        for i in 0..200 {
+            affinity
+                .route(Some(&format!("s{i}")), &workers, &[], |_| Some(i % 2))
+                .unwrap();
+        }
+        let (idx, outcome) = affinity
+            .route(Some("s0"), &workers, &[], |_| panic!("policy called again"))
+            .unwrap();
+        assert_eq!((idx, outcome), (0, AffinityOutcome::StickyHit));
+        assert_eq!(
+            affinity.active_sessions("http://w0:8000") + affinity.active_sessions("http://w1:8000"),
+            200
+        );
+        assert_eq!(affinity.state.lock().unwrap().expiry.len(), 200);
+    }
+
+    #[test]
+    fn another_model_does_not_replace_the_pin() {
+        let affinity = SessionAffinity::hard(7200);
+        let both = pool(&["http://w0:8000", "http://w1:8000"]);
+        let only_b = pool(&["http://w1:8000"]);
+        let model_a = pin_key("body_session", "task-1", "model-a");
+        let model_b = pin_key("body_session", "task-1", "model-b");
+        let other = pin_key("body_session", "task-10", "model-a");
+        affinity
+            .route(Some(&model_a), &both, &[], |_| Some(0))
+            .unwrap();
+        let (idx, outcome) = affinity
+            .route(Some(&model_b), &only_b, &[], |_| Some(0))
+            .unwrap();
+        assert_eq!((idx, outcome), (0, AffinityOutcome::Bind));
+        let (idx, outcome) = affinity
+            .route(Some(&model_a), &both, &[], |_| panic!("model a moved"))
+            .unwrap();
+        assert_eq!((idx, outcome), (0, AffinityOutcome::StickyHit));
+        affinity
+            .route(Some(&other), &both, &[], |_| Some(1))
+            .unwrap();
+        assert_eq!(affinity.finish_session("task-1"), 2);
+        assert_eq!(affinity.active_sessions("http://w1:8000"), 1);
+        assert_eq!(affinity.finish_session("task-10"), 1);
     }
 }

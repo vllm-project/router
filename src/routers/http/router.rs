@@ -2248,6 +2248,7 @@ impl Router {
                                 crate::session_affinity::pin_key(
                                     identity.source.as_str(),
                                     &identity.program_id,
+                                    model_id.unwrap_or(""),
                                 )
                             })
                         })
@@ -3867,7 +3868,11 @@ impl RouterTrait for Router {
             .ok()
             .flatten()
             .map(|identity| {
-                crate::session_affinity::pin_key(identity.source.as_str(), &identity.program_id)
+                crate::session_affinity::pin_key(
+                    identity.source.as_str(),
+                    &identity.program_id,
+                    routing_model.unwrap_or(""),
+                )
             });
             let request_headers = Self::headers_to_request_headers(headers);
             let affinity = self.policy_registry.session_affinity();
