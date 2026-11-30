@@ -445,6 +445,25 @@ impl PodMembership {
                 }
             }
             if let Some(key) = owner {
+                // The elected key can stay the same across a Pod replacement or role change.
+                // Retire its old registration before any replacement can block on health.
+                let pod = &self.claims.pods[&key];
+                let stale = tracked.lock().is_ok_and(|registrations| {
+                    registrations.get(&key).is_some_and(|registered| {
+                        !registered.matches(pod, &pod.worker_url(config.port))
+                    })
+                });
+                if stale {
+                    remove_registration(
+                        &key,
+                        None,
+                        tracked,
+                        router,
+                        config.pd_mode,
+                        "registration changed",
+                    )
+                    .await;
+                }
                 desired.push((ip, key));
             }
         }
@@ -529,24 +548,25 @@ async fn process_watch_event(
                         .reconcile([ip], "terminating", config, tracked, router)
                         .await;
                 }
-            } else if let Some(info) = PodInfo::from_pod(&pod, Some(config)) {
-                if info.is_healthy() && PodInfo::should_include(&pod, config) {
-                    let ip = info.ip;
-                    let old = membership.claims.insert(info).filter(|old| *old != ip);
-                    membership
-                        .reconcile(
-                            old.into_iter().chain([ip]),
-                            "address changed",
-                            config,
-                            tracked,
-                            router,
-                        )
-                        .await;
-                } else if let Some(ip) = removed(&pod, &mut membership.claims) {
-                    membership
-                        .reconcile([ip], "ineligible", config, tracked, router)
-                        .await;
-                }
+            } else if let Some(info) = PodInfo::from_pod(&pod, Some(config))
+                .filter(|info| info.is_healthy() && PodInfo::should_include(&pod, config))
+            {
+                let ip = info.ip;
+                let old = membership.claims.insert(info).filter(|old| *old != ip);
+                membership
+                    .reconcile(
+                        old.into_iter().chain([ip]),
+                        "address changed",
+                        config,
+                        tracked,
+                        router,
+                    )
+                    .await;
+            } else if let Some(ip) = removed(&pod, &mut membership.claims) {
+                // Use the stored IP even when the new status has no usable address.
+                membership
+                    .reconcile([ip], "ineligible", config, tracked, router)
+                    .await;
             }
         }
         Event::Delete(pod) => {

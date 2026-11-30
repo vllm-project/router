@@ -329,3 +329,131 @@ async fn relist_keeps_the_incumbent_and_retries_failed_registration() {
     assert_routes(&router, config.port, &["127.0.0.1"]);
     assert_eq!(tracked.lock().unwrap()["/z"].uid.as_deref(), Some("z-uid"));
 }
+
+#[tokio::test]
+async fn missing_ip_withdraws_only_the_matching_claim() {
+    let (router, config) = workers().await;
+    let mut state = PodMembership::default();
+    let tracked = PodTracker::default();
+    let owner = pod("owner", "127.0.0.1");
+    let alias = pod("alias", "127.0.0.1");
+    let mut missing = alias.clone();
+    missing.metadata.labels = None;
+    missing.status.as_mut().unwrap().pod_ip = None;
+    for event in [
+        Event::Apply(owner.clone()),
+        Event::Apply(alias.clone()),
+        Event::Apply(missing.clone()),
+        Event::Delete(owner),
+    ] {
+        process_watch_event(event, &mut state, &config, &tracked, &router).await;
+    }
+    assert_routes(&router, config.port, &[]);
+    let mut replacement = alias;
+    replacement.metadata.uid = Some("current".into());
+    for event in [Event::Apply(replacement.clone()), Event::Apply(missing)] {
+        process_watch_event(event, &mut state, &config, &tracked, &router).await;
+    }
+    assert_eq!(state.claims.pods["/alias"].uid.as_deref(), Some("current"));
+    assert_routes(&router, config.port, &["127.0.0.1"]);
+    replacement.status.as_mut().unwrap().pod_ip = None;
+    process_watch_event(
+        Event::Apply(replacement),
+        &mut state,
+        &config,
+        &tracked,
+        &router,
+    )
+    .await;
+    assert_routes(&router, config.port, &[]);
+}
+
+#[tokio::test]
+async fn relist_retires_changed_registrations_before_any_health_check() {
+    use crate::routers::http::vllm_pd_router::VllmPDRouter;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Semaphore;
+
+    let pause = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(Semaphore::new(0));
+    let (entered, mut requests) = mpsc::unbounded_channel();
+    let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = first.local_addr().unwrap().port();
+    for listener in [
+        first,
+        tokio::net::TcpListener::bind(("127.0.0.2", port))
+            .await
+            .unwrap(),
+    ] {
+        let (pause, release, entered) = (pause.clone(), release.clone(), entered.clone());
+        let app = axum::Router::new().fallback(move |uri: Uri| {
+            let (pause, release, entered) = (pause.clone(), release.clone(), entered.clone());
+            async move {
+                if uri.path() == "/health" && pause.load(Ordering::Relaxed) {
+                    entered.send(()).unwrap();
+                    release.acquire().await.unwrap().forget();
+                }
+                axum::Json(json!({}))
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    }
+    let config = ServiceDiscoveryConfig {
+        port,
+        ..create_pd_config()
+    };
+    // Exercise UID-only and role-only replacements independently of iteration order.
+    for role_change in [false, true] {
+        let ctx = test_context();
+        let router: Arc<dyn RouterTrait> =
+            Arc::new(VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap());
+        let mut membership = PodMembership::default();
+        let tracked = PodTracker::default();
+        let pods = [("a", "127.0.0.1"), ("b", "127.0.0.2")];
+        for (name, ip) in pods {
+            process_watch_event(
+                Event::Apply(create_pd_k8s_pod(name, ip, "prefill", None)),
+                &mut membership,
+                &config,
+                &tracked,
+                &router,
+            )
+            .await;
+        }
+        assert_eq!(ctx.worker_registry.get_prefill_workers().len(), 2);
+        process_watch_event(Event::Init, &mut membership, &config, &tracked, &router).await;
+        for (name, ip) in pods {
+            let role = if role_change { "decode" } else { "prefill" };
+            let mut replacement = create_pd_k8s_pod(name, ip, role, None);
+            if !role_change {
+                replacement.metadata.uid = Some(format!("{name}-replacement"));
+            }
+            process_watch_event(
+                Event::InitApply(replacement),
+                &mut membership,
+                &config,
+                &tracked,
+                &router,
+            )
+            .await;
+        }
+        pause.store(true, Ordering::Relaxed);
+        let commit =
+            process_watch_event(Event::InitDone, &mut membership, &config, &tracked, &router);
+        tokio::pin!(commit);
+        tokio::select! {
+            () = &mut commit => panic!("expected replacement health check"),
+            request = time::timeout(Duration::from_secs(4),requests.recv()) => request.unwrap().unwrap(),
+        }
+        assert!(router.get_worker_urls().is_empty());
+        pause.store(false, Ordering::Relaxed);
+        release.add_permits(1);
+        commit.await;
+        let installed = if role_change {
+            ctx.worker_registry.get_decode_workers()
+        } else {
+            ctx.worker_registry.get_prefill_workers()
+        };
+        assert_eq!(installed.len(), 2);
+    }
+}
