@@ -189,6 +189,7 @@ class SharedGpuPipelineTest(unittest.TestCase):
                             {
                                 "mirror_hardwares": "another_rocm_host",
                                 "shared_gpu_count": count,
+                                "env": {"TEST_MODE": "smoke"},
                                 key: command,
                             }
                         ],
@@ -198,7 +199,14 @@ class SharedGpuPipelineTest(unittest.TestCase):
                     self.assertEqual(
                         actual["agents"]["queue"], "another-rocm-shared-pool"
                     )
-                    self.assertEqual(actual["env"]["AMD_CI_GPU_COUNT"], str(count))
+                    self.assertEqual(
+                        actual["env"],
+                        {
+                            "AMD_CI_GPU_COUNT": str(count),
+                            "ROCM_CI_HOST_SCOPE": "single",
+                            "TEST_MODE": "smoke",
+                        },
+                    )
                     self.assertIn(
                         "CUSTOM_ENV",
                         actual["plugins"][0]["docker#v5.14.0"]["environment"],
@@ -207,6 +215,22 @@ class SharedGpuPipelineTest(unittest.TestCase):
                     self.assertNotIn("shared_gpu_queue", actual)
                     self.assertNotIn("torch", actual["command"])
         self.assertEqual(presets, original)
+
+    def test_shared_admission_rejects_paired_scope(self):
+        preset = copy.deepcopy(uploader.load_presets()["mi300_2"])
+        preset["env"]["ROCM_CI_HOST_SCOPE"] = "pair"
+        with self.assertRaisesRegex(SystemExit, "requires single-host scope"):
+            uploader.expand_steps(
+                [
+                    {
+                        "mirror_hardwares": "paired",
+                        "shared_gpu_count": 1,
+                        "command": "true",
+                    }
+                ],
+                {"paired": preset},
+                rocm_shared=True,
+            )
 
     def test_rejects_unsupported_hardware_and_invalid_count(self):
         for preset, count in (
@@ -229,7 +253,8 @@ class SharedGpuPipelineTest(unittest.TestCase):
     def test_declared_capability_still_requires_supported_container_client(self):
         preset = copy.deepcopy(uploader.load_presets()["l4_2"])
         preset["shared_gpu_queue"] = "not-a-docker-pool"
-        with self.assertRaises(SystemExit):
+        preset["env"] = {"ROCM_CI_HOST_SCOPE": "single"}
+        with self.assertRaisesRegex(SystemExit, "requires the Docker"):
             uploader.expand_steps(
                 [
                     {

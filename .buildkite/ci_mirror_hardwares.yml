@@ -209,6 +209,8 @@ mirror_hardwares:
               path: /fsx/hf_cache
               type: DirectoryOrCreate
   mi300_2:
+    env:
+      ROCM_CI_HOST_SCOPE: single
     # Uploader capability metadata, not a Buildkite step field. Any compatible
     # single-host task can opt in with shared_gpu_count; the host checks capacity.
     shared_gpu_queue: router_rocm_mi300_shared
@@ -243,6 +245,8 @@ mirror_hardwares:
         - stack=67108864
         propagate-environment: true
   mi300_rdma:
+    env:
+      ROCM_CI_HOST_SCOPE: pair
     agents:
       queue: router_rocm_mi300_2
   h100_2:

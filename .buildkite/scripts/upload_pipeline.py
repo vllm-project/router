@@ -118,6 +118,8 @@ def shared_rocm_step(
     merged: dict[str, Any], count: int, queue: str, execution_minutes: int
 ) -> None:
     """Opt-in client of the host's GPU lease hook; never allocate in a PR script."""
+    if merged.get("env", {}).get("ROCM_CI_HOST_SCOPE") != "single":
+        raise SystemExit("shared GPU admission requires single-host scope")
     plugins = merged.get("plugins", [])
     if len(plugins) != 1 or set(plugins[0]) != {"docker#v5.14.0"}:
         raise SystemExit("shared GPU admission requires the Docker v5.14.0 preset")
@@ -202,6 +204,14 @@ def expand_steps(
 
         merged = {key: value for key, value in step.items() if key != "mirror_hardwares"}
         merged.update(copy.deepcopy(preset))
+        if "env" in preset:
+            step_env = step.get("env", {})
+            if not isinstance(step_env, dict):
+                raise SystemExit(f"step {label!r} env must be a mapping")
+            for key, value in preset["env"].items():
+                if key in step_env and step_env[key] != value:
+                    raise SystemExit(f"step {label!r} overrides hardware env {key!r}")
+            merged["env"] = {**step_env, **preset["env"]}
         shared_queue = preset.get("shared_gpu_queue")
         merged.pop("shared_gpu_queue", None)
         if shared_count is not None and (
