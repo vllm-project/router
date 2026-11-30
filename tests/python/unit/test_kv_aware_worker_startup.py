@@ -50,7 +50,9 @@ def worker_startup(monkeypatch, tmp_path):
         worker = SimpleNamespace(index=index, args=kwargs)
         workers.append(worker)
         events.append(("start", index))
-        kwargs["log_file"].write("kv cache group sizes [16]\n")
+        kwargs["log_file"].write(
+            getattr(state, "group_log", "kv cache group sizes [16]\n")
+        )
         kwargs["log_file"].flush()
         clock[0] += 1
         return worker
@@ -338,3 +340,31 @@ def test_single_gpu_checkpoint_adapter_is_importable_in_worker(
     finally:
         stack.close()
     assert [event[1] for event in run.events if event[0] == "stop"] == ["router", 0]
+
+
+@pytest.mark.parametrize(
+    "kind,block,passes",
+    [
+        ("full_attention", 32, True),
+        ("full_attention", None, False),
+        ("mamba", 32, False),
+    ],
+)
+def test_legacy_group_size_requires_explicit_full_attention(
+    worker_startup, kind, block, passes
+):
+    run = worker_startup
+    run.state.group_log = ""
+    run.case["router_params"]["--kv-hybrid-layout"]["ranks"][0]["groups"] = [
+        {"kind": kind}
+    ]
+    if block is not None:
+        run.case["worker_params"]["block_size"] = block
+    stack = run.start("grpc", "merge")
+    if passes:
+        result = next(stack)
+        assert result.cache_block_size == block
+        stack.close()
+    else:
+        with pytest.raises(AssertionError, match="missing KV cache group sizes"):
+            next(stack)

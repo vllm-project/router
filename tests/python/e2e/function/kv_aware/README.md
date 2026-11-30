@@ -175,3 +175,15 @@ each test's temporary directory.
 The earlier 16-GPU results in PR #639 used a standalone cross-node fixture.
 Those results do not validate this newly checked-in deployment path or the
 new expected-token assertions; rerun the commands above to validate them.
+
+
+### ROCm smoke
+
+The scheduled ROCm lane runs `qwen3_0_6b_rocm-grpc` through the same acceptance
+fixture with one Qwen3-0.6B worker. It checks warm, partial and cold reuse against
+worker metrics; it does not test multi-worker placement or P/D transfers.
+The case declares seed 0 and a 16-token full-attention block. Older engines
+without cache-group size diagnostics use the explicit worker block size only
+for a single full-attention group. Hybrid layouts still require diagnostics.
+The existing `mi300_2` preset is retained; this is one-worker execution, not a
+change to host lease or GPU reservation policy.

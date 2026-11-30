@@ -302,8 +302,18 @@ def hybrid_kv_aware_stack(request, tmp_path):
             sizes = re.search(
                 r"kv cache group sizes [\[(](\d+(?:,\s*\d+)*),?[)\]]", ready_log
             )
-            assert sizes, f"{url}: missing KV cache group sizes in {log_path}"
-            block_sizes = tuple(int(size) for size in sizes[1].split(","))
+            if sizes:
+                block_sizes = tuple(int(size) for size in sizes[1].split(","))
+            else:
+                # Older engines omit this diagnostic. A single full-attention
+                # group can use the explicit block size passed to that engine.
+                assert (
+                    len(rank["groups"]) == 1
+                    and rank["groups"][0]["kind"] == "full_attention"
+                    and isinstance(engine_params.get("block_size"), int)
+                    and engine_params["block_size"] > 0
+                ), f"{url}: missing KV cache group sizes in {log_path}"
+                block_sizes = (engine_params["block_size"],)
             assert len(block_sizes) == len(rank["groups"]), (
                 f"{url}: cache groups {block_sizes} differ from {rank['groups']}"
             )

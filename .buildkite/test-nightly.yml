@@ -378,3 +378,30 @@ steps:
     depends_on: "upload-nightly-pipeline"
     artifact_paths:
       - "target/ci-logs/moriio-rdma-*/*"
+
+  # Reuse the hybrid acceptance fixture for a small full-attention worker.
+  - label: ":large_purple_circle: ROCm KV-aware smoke (1 worker)"
+    key: "rocm-kv-aware-smoke"
+    if: build.env("NIGHTLY") == "1"
+    timeout_in_minutes: 450
+    mirror_hardwares: mi300_2
+    command: |
+      bash -euo pipefail <<'BASH'
+      EVIDENCE_DIR=/workdir/target/ci-logs/kv-aware-rocm
+      rm -rf "$$EVIDENCE_DIR"
+      mkdir -p "$$EVIDENCE_DIR"
+      trap 'chmod -R a+rX "$$EVIDENCE_DIR"' EXIT
+      timeout --kill-after=30s 600 bash .buildkite/scripts/install_packages.sh router-bin
+      timeout --kill-after=30s 600 bash .buildkite/scripts/install_packages.sh rocm-kv-aware
+      export ROUTER_BIN=/workdir/target/release/vllm-router
+      export CUDA_VISIBLE_DEVICES=0 HSA_NO_SCRATCH_RECLAIM=0
+      unset HIP_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES
+      timeout --kill-after=120s 1800 python3 -m pytest -q -s -p no:cacheprovider \
+        --confcutdir=tests/python/e2e/function/kv_aware \
+        --require-gpu-platform=rocm --basetemp="$$EVIDENCE_DIR/pytest" \
+        'tests/python/e2e/function/kv_aware/test_kv_aware_hybrid_prefix_cache.py::test_kv_aware_hybrid_prefix_reuse[qwen3_0_6b_rocm-grpc]'
+      BASH
+    artifact_paths:
+      - "target/ci-logs/kv-aware-rocm/**/*.log"
+      - "target/ci-logs/kv-aware-rocm/**/cache_layout.json"
+    depends_on: "upload-nightly-pipeline"
