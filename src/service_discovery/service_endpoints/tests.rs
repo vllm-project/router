@@ -469,6 +469,35 @@ mod ownership_and_pod_identity {
     }
 
     #[test]
+    fn rejects_mismatched_service_owner_fields_even_with_the_correct_uid() {
+        for (field, value) in [
+            ("name", "other"),
+            ("apiVersion", "apps/v1"),
+            ("kind", "Pod"),
+        ] {
+            let mut input = slice(
+                "mismatched-owner",
+                8000,
+                vec![endpoint("pod-1", "10.0.0.1")],
+            );
+            let mut owner = json!({
+                "apiVersion": "v1", "kind": "Service", "name": "chat", "uid": "svc-1"
+            });
+            owner[field] = json!(value);
+            input.metadata.owner_references = Some(vec![serde_json::from_value(owner).unwrap()]);
+            let result = resolve(&[input]);
+            assert!(result.endpoints.is_empty(), "{field}");
+            assert_diagnostics(
+                &result,
+                &[(
+                    "EndpointSlice inference/mismatched-owner",
+                    "metadata.ownerReferences",
+                )],
+            );
+        }
+    }
+
+    #[test]
     fn rejects_slices_from_unsupported_controllers() {
         let mut input = slice("custom", 8000, vec![endpoint("pod-1", "10.0.0.1")]);
         input
