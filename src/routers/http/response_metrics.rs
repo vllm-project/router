@@ -114,7 +114,7 @@ impl Observer {
                 let Some(value) = serde_json::from_slice::<Value>(&bytes)
                     .ok()
                     .filter(|value| {
-                        value.is_object() && !is_error(value) && !bad_response_status(value)
+                        value.is_object() && !is_error(value) && !bad_response_status(route, value)
                     })
                 else {
                     return Some(false);
@@ -155,11 +155,21 @@ fn is_error(value: &Value) -> bool {
         || value.get("object").and_then(Value::as_str) == Some("error")
 }
 
-fn bad_response_status(value: &Value) -> bool {
-    matches!(
-        value.get("status").and_then(Value::as_str),
-        Some("failed" | "cancelled" | "incomplete")
-    )
+fn reached_output_cap(route: &str, response: &Value) -> bool {
+    route == "/v1/responses"
+        && response.get("status").and_then(Value::as_str) == Some("incomplete")
+        && response
+            .pointer("/incomplete_details/reason")
+            .and_then(Value::as_str)
+            == Some("max_output_tokens")
+}
+
+fn bad_response_status(route: &str, value: &Value) -> bool {
+    match value.get("status").and_then(Value::as_str) {
+        Some("failed" | "cancelled") => true,
+        Some("incomplete") => !reached_output_cap(route, value),
+        _ => false,
+    }
 }
 
 pub(super) fn is_pending_response(route: &str, value: &Value) -> bool {
@@ -270,15 +280,11 @@ impl Sse {
 
     fn event(&mut self, event: &[u8]) -> Output {
         let (kind, data) = event_fields(event);
-        let failed = |kind| {
-            matches!(
-                kind,
-                "error" | "response.failed" | "response.incomplete" | "response.cancelled"
-            )
-        };
-        if kind
-            .and_then(|kind| std::str::from_utf8(kind).ok())
-            .is_some_and(failed)
+        let kind = kind.and_then(|kind| std::str::from_utf8(kind).ok());
+        let failed = |kind| matches!(kind, "error" | "response.failed" | "response.cancelled");
+        let incomplete_header = kind == Some("response.incomplete");
+        if kind.is_some_and(failed)
+            || (incomplete_header && (self.route != "/v1/responses" || data.is_empty()))
         {
             self.failed = true;
             return Output::None;
@@ -299,6 +305,8 @@ impl Sse {
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        let incomplete_event = incomplete_header || event_type == "response.incomplete";
+        let response = value.get("response");
         let choices = value.get("choices").and_then(Value::as_array);
         // An engine abort can still be followed by usage and a clean EOF.
         let aborted = self.route != "/v1/responses"
@@ -307,7 +315,12 @@ impl Sse {
                     choice.get("finish_reason").and_then(Value::as_str) == Some("abort")
                 })
             });
-        if is_error(&value) || failed(event_type) || aborted {
+        if is_error(&value)
+            || failed(event_type)
+            || aborted
+            || (incomplete_event
+                && !response.is_some_and(|r| reached_output_cap(self.route, r) && !is_error(r)))
+        {
             self.failed = true;
             return Output::None;
         }
@@ -315,15 +328,12 @@ impl Sse {
             return Output::None;
         }
         if self.route == "/v1/responses" {
-            if event_type == "response.completed" {
-                let Some(response) = value
-                    .get("response")
-                    .filter(|response| response.is_object())
-                else {
+            if event_type == "response.completed" || incomplete_event {
+                let Some(response) = response.filter(|response| response.is_object()) else {
                     self.failed = true;
                     return Output::None;
                 };
-                self.failed = bad_response_status(response) || is_error(response);
+                self.failed = bad_response_status(self.route, response) || is_error(response);
                 self.terminal = true;
                 self.usage = response.get("usage").and_then(usage);
             } else if matches!(

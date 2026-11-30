@@ -125,28 +125,35 @@ pub(super) fn stage(stage: Stage) -> Option<StageTimer> {
     active().then(|| StageTimer::new(stage))
 }
 
-/// Program admission prepares and tries to dispatch synchronously. It only
-/// suspends while waiting for the scheduler to grant dispatch.
-pub(super) async fn program_admission<T>(
+/// Observe an admission future whose only suspension is waiting for capacity.
+/// A permit granted on the first poll does not enter the queued phase.
+pub(super) async fn admission_wait<T>(
     future: impl Future<Output = T>,
-    routing: &mut Option<StageTimer>,
+    mut routing: Option<&mut StageTimer>,
 ) -> T {
-    let Some(routing) = routing.as_mut() else {
+    if routing.is_none() && !active() {
         return future.await;
-    };
+    }
     let mut future = std::pin::pin!(future);
     let mut queued = false;
+    let mut previous_phase = Phase::Routing;
     poll_fn(|cx| {
         let result = future.as_mut().poll(cx);
         match &result {
             Poll::Pending if !queued => {
                 queued = true;
-                routing.pause();
-                phase(Phase::Queued);
+                if let Some(routing) = routing.as_deref_mut() {
+                    routing.pause();
+                }
+                previous_phase = REQUEST
+                    .try_with(|request| std::mem::replace(&mut request.lock().phase, Phase::Queued))
+                    .unwrap_or(Phase::Routing);
             }
             Poll::Ready(_) if queued => {
-                phase(Phase::Routing);
-                routing.resume();
+                phase(previous_phase);
+                if let Some(routing) = routing.as_deref_mut() {
+                    routing.resume();
+                }
             }
             _ => {}
         }

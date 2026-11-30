@@ -918,6 +918,126 @@ async fn pd_responses_terminal(metrics: &Metrics) {
     }
 }
 
+async fn pd_responses_output_cap(metrics: &Metrics) {
+    let mut prefill = Worker::start().await;
+    let mut decode = Worker::start().await;
+    let router = router(
+        config(RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![(prefill.server.url.clone(), None)],
+            decode_urls: vec![decode.server.url.clone()],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: None,
+        }),
+        None,
+    )
+    .await;
+    let capped = json!({
+        "id":"resp-d","object":"response","status":"incomplete",
+        "incomplete_details":{"reason":"max_output_tokens"},
+        "output":[{"id":"msg","type":"message","role":"assistant","status":"incomplete",
+            "content":[{"type":"output_text","text":"two tokens","annotations":[]}]}],
+        "usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6}
+    });
+    let mut filtered = capped.clone();
+    filtered["incomplete_details"]["reason"] = json!("content_filter");
+    let mut without_reason = capped.clone();
+    without_reason["incomplete_details"] = Value::Null;
+    let mut without_usage = capped.clone();
+    without_usage["usage"] = Value::Null;
+    let mut with_error = capped.clone();
+    with_error["error"] = json!({"code":"server_error","message":"generation failed"});
+    // vLLM sends response.completed with the actual status inside response.
+    // Other Responses implementations may emit response.incomplete.
+    for (event, response, trailing_error, success, usage) in [
+        (None, &capped, false, true, true),
+        (None, &with_error, false, false, false),
+        (None, &without_reason, false, false, false),
+        (Some("response.completed"), &capped, false, true, true),
+        (Some("response.incomplete"), &capped, false, true, true),
+        (
+            Some("response.incomplete"),
+            &without_usage,
+            false,
+            true,
+            false,
+        ),
+        (Some("response.incomplete"), &filtered, false, false, false),
+        (Some("response.completed"), &capped, true, false, false),
+    ] {
+        let before = metrics.scrape().await;
+        let request = post(
+            &router,
+            RESPONSES,
+            json!({"model":"test-model","input":"hello","max_output_tokens":2,"stream":event.is_some()}),
+        );
+        let p = prefill.call().await;
+        p.respond.send(prefill_reply()).unwrap();
+        let d = decode.call().await;
+        assert_eq!(d.request["max_output_tokens"], 2);
+        assert!(d.request["kv_transfer_params"].is_object());
+        if let Some(event) = event {
+            let tx = stream_reply(d);
+            send(&tx, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"two tokens\"}\n\n").await;
+            tx.send(Ok(Bytes::from(format!(
+                "event: {event}\ndata: {}\n\n",
+                json!({"type":event,"response":response})
+            ))))
+            .await
+            .unwrap();
+            if trailing_error {
+                send(&tx, "event: error\ndata: {\"type\":\"error\",\"message\":\"generation failed\"}\n\n").await;
+            }
+        } else {
+            d.respond
+                .send(Json(response.clone()).into_response())
+                .unwrap();
+        }
+        let body = request
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let result: Value = if let Some(event) = event {
+            let header = format!("event: {event}");
+            let terminal = body
+                .lines()
+                .skip_while(|line| *line != header)
+                .nth(1)
+                .and_then(|line| line.strip_prefix("data: "))
+                .expect("the terminal event must reach the client");
+            assert!(!trailing_error || body.contains("event: error"));
+            serde_json::from_str::<Value>(terminal).unwrap()["response"].clone()
+        } else {
+            serde_json::from_str(&body).unwrap()
+        };
+        assert_eq!(result, *response);
+        let after = metrics.scrape().await;
+        let delta =
+            |metric, labels| sample(&after, metric, labels) - sample(&before, metric, labels);
+        assert_eq!(
+            (
+                delta("pd_handoff_total", &[("result", "ok")]),
+                delta("pd_handoff_total", &[("result", "failed")]),
+                delta("input_tokens_count", &[("route", RESPONSES)]),
+                delta("output_tokens_count", &[("route", RESPONSES)]),
+                delta("requests_cancelled_total", &[]),
+            ),
+            (
+                f64::from(u8::from(success)),
+                f64::from(u8::from(!success)),
+                f64::from(u8::from(usage)),
+                f64::from(u8::from(usage)),
+                0.
+            ),
+            "{event:?}: {response}, trailing error: {trailing_error}"
+        );
+    }
+}
+
 async fn pd_background_responses(metrics: &Metrics, connector: KvConnector) {
     let mut prefill = Worker::start().await;
     let mut decode = Worker::start().await;
@@ -1371,6 +1491,151 @@ async fn program_queue(metrics: &Metrics) {
     }
 }
 
+async fn program_prefill_permit_queue(metrics: &Metrics) {
+    let mut prefill = Worker::start().await;
+    let mut decode = Worker::start().await;
+    let mut cfg = config(RoutingMode::VllmPrefillDecode {
+        prefill_urls: vec![(prefill.server.url.clone(), None)],
+        decode_urls: vec![decode.server.url.clone()],
+        prefill_policy: None,
+        decode_policy: None,
+        discovery_address: None,
+    });
+    cfg.program_scheduling = Some(
+        serde_json::from_value(json!({
+            "token_capacity_per_dp_rank": 4096,
+            "max_active_programs_per_target": 4,
+            "enable_batch_gain_admission": false,
+            "metrics_interval_seconds": 0.05,
+            "queue_timeout_seconds": 20,
+            "force_resume_timeout_seconds": 15,
+            "pd": {"explicit_ttl": true, "max_prefill_requests_per_target": 1}
+        }))
+        .unwrap(),
+    );
+    let router = router(cfg, None).await;
+    let request = |program_id| {
+        json!({
+            "model":"test-model","prompt":[1,2,3],"max_tokens":8,
+            "vllm_xargs":{"agentic_context":{"program_id":program_id,"expected_resume":false}}
+        })
+    };
+    let route = [("stage", "route")];
+    let prefill_dispatch = [("stage", "prefill_dispatch")];
+    let baseline = metrics.scrape().await;
+    let before = |stage| sample(&baseline, "requests_cancelled_total", stage);
+    let first = post(&router, COMPLETIONS, request("holding-prefill"));
+    let first_p = prefill.call().await;
+    let url = format!("{}/get_loads", router.url);
+    let wait_for_decode_admission = || async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let state: Value = reqwest::get(&url)
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                let rank = &state["program_scheduling"]["scheduler"]["ranks"][0];
+                if rank["router_in_flight_requests"] == 2 && rank["router_queued_requests"] == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both requests must already have Decode admission");
+        metrics
+            .wait(|s| {
+                sample(s, "active_requests", &[]) == 2. && sample(s, "stage_requests", &route) == 0.
+            })
+            .await;
+    };
+
+    let second = post(&router, COMPLETIONS, request("cancel-before-prefill"));
+    wait_for_decode_admission().await;
+    assert!(prefill.calls.try_recv().is_err());
+    assert!(decode.calls.try_recv().is_err());
+    assert_eq!(
+        sample(&metrics.scrape().await, "stage_requests", &prefill_dispatch),
+        1.
+    );
+    second.abort();
+    let _ = second.await;
+    metrics
+        .wait(|s| {
+            sample(s, "active_requests", &[]) == 1.
+                && sample(s, "requests_cancelled_total", &[]) == before(&[]) + 1.
+        })
+        .await;
+    let queued = [("stage", "queued")];
+    let routing = [("stage", "routing")];
+    let after = metrics.scrape().await;
+    assert_eq!(
+        sample(&after, "requests_cancelled_total", &queued),
+        before(&queued) + 1.
+    );
+    assert_eq!(
+        sample(&after, "requests_cancelled_total", &routing),
+        before(&routing)
+    );
+
+    let third = post(
+        &router,
+        COMPLETIONS,
+        request("cancel-after-prefill-dispatch"),
+    );
+    wait_for_decode_admission().await;
+    // Use pull metadata so the mock Decode call remains serial and belongs
+    // to the first request, even after the next holder dispatches Prefill.
+    first_p
+        .respond
+        .send(
+            Json(json!({
+                "choices":[{"text":"p"}],
+                "kv_transfer_params":{
+                    "transfer_mode":"pull","do_remote_prefill":true,
+                    "remote_engine_id":"mock-p","remote_block_ids":[1]
+                }
+            }))
+            .into_response(),
+        )
+        .unwrap();
+    let (_third_p, first_d) = tokio::join!(prefill.call(), decode.call());
+    first_d.respond.send(completion_reply()).unwrap();
+    first
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    third.abort();
+    let _ = third.await;
+    let prefill_cancel = [("stage", "prefill")];
+    metrics
+        .wait(|s| {
+            sample(s, "active_requests", &[]) == 0.
+                && sample(s, "stage_requests", &prefill_dispatch) == 0.
+                && sample(s, "requests_cancelled_total", &prefill_cancel)
+                    == before(&prefill_cancel) + 1.
+        })
+        .await;
+    let after = metrics.scrape().await;
+    assert_eq!(
+        sample(&after, "requests_cancelled_total", &[]),
+        before(&[]) + 2.
+    );
+    assert_eq!(
+        sample(&after, "requests_cancelled_total", &queued),
+        before(&queued) + 1.
+    );
+    assert_eq!(sample(&after, "stage_requests", &route), 0.);
+}
+
 async fn logprob_itl_respects_hidden_tokens(metrics: &Metrics) {
     let mut worker = Worker::start().await;
     let router = router(
@@ -1440,6 +1705,8 @@ async fn scrape_http_inference_metrics() {
         pd_aborted_choices(&metrics).await;
         pd_sse_error_settlement(&metrics).await;
         program_queue(&metrics).await;
+        program_prefill_permit_queue(&metrics).await;
+        pd_responses_output_cap(&metrics).await;
     })
     .await
     .unwrap();

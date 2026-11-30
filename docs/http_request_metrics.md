@@ -9,7 +9,8 @@ OpenAI-provider proxy or arbitrary transparent paths.
   model (or `unknown` for an unlabeled worker), with `unresolved` before
   selection. Caller-supplied model names are not metric labels.
 - `requests_cancelled_total{stage}` attributes abandonment once. Waiting in
-  the HTTP admission queue or for Program scheduler dispatch is `queued`.
+  the HTTP admission queue, for Program scheduler dispatch or for a Program
+  Prefill permit is `queued`.
   HTTP preprocessing, selection and retry backoff are `routing`. Waits on
   P or D are `prefill` or `decode`. While
   both P and D are outstanding, P wins because it gates the response. After
@@ -29,7 +30,10 @@ OpenAI-provider proxy or arbitrary transparent paths.
 - `input_tokens{route}` and `output_tokens{route}` use final engine-reported
   usage on successful responses. JSON usage is recorded on clean completion.
   Chat and Completion SSE require a final usage-only event, `[DONE]` and
-  clean EOF. Responses SSE requires `response.completed` and clean EOF.
+  clean EOF. Responses SSE requires a successful terminal event and clean
+  EOF. A Responses result with `status: "incomplete"` is successful only
+  when its reason is `max_output_tokens`. This applies to JSON and to
+  `response.completed` or `response.incomplete` SSE terminal events.
   An error after usage suppresses it. An engine `finish_reason: "abort"` on
   any Chat or Completion choice is a failure even if usage and `[DONE]`
   follow. Non-terminal Responses JSON (`queued` or `in_progress`) is not

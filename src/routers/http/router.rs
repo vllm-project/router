@@ -2015,7 +2015,7 @@ impl Router {
                 // Each backend attempt is a fresh scheduling arrival. The
                 // previous ProgramCompletion finishes exactly once before a
                 // retry invokes this closure again.
-                let program_completion = match request_metrics::program_admission(
+                let program_completion = match request_metrics::admission_wait(
                     self.acquire_program_completion(
                         headers,
                         typed_req,
@@ -2023,7 +2023,7 @@ impl Router {
                         route,
                         arrival,
                     ),
-                    &mut routing_stage,
+                    routing_stage.as_mut(),
                 )
                 .await
                 {
@@ -3746,7 +3746,7 @@ impl RouterTrait for Router {
             RouterMetrics::record_kv_placement_lookup(reason);
         }
         let program_completion = if *method == Method::POST {
-            match request_metrics::program_admission(
+            match request_metrics::admission_wait(
                 self.acquire_program_completion_from_payload(
                     headers,
                     Some(&body),
@@ -3754,7 +3754,7 @@ impl RouterTrait for Router {
                     path,
                     request_text.as_deref().unwrap_or_default(),
                 ),
-                &mut routing_stage,
+                routing_stage.as_mut(),
             )
             .await
             {

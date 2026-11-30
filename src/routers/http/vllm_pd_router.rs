@@ -1609,9 +1609,9 @@ impl VllmPDRouter {
                 .map(|worker| pd_program_adapter::worker_target(&worker))
                 .collect::<Vec<_>>()
         };
-        let completion = match request_metrics::program_admission(
+        let completion = match request_metrics::admission_wait(
             runtime.acquire(headers, &request, path, &decode_targets),
-            &mut routing_stage,
+            routing_stage.as_mut(),
         )
         .await
         {
