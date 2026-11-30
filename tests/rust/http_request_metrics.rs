@@ -988,6 +988,71 @@ async fn pd_aborted_choices(metrics: &Metrics) {
     }
 }
 
+async fn pd_sse_error_settlement(metrics: &Metrics) {
+    let mut prefill = Worker::start().await;
+    let mut decode = Worker::start().await;
+    let router = router(
+        config(RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![(prefill.server.url.clone(), None)],
+            decode_urls: vec![decode.server.url.clone()],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: None,
+        }),
+        None,
+    )
+    .await;
+    for (upstream_error, read_to_eof) in [(true, false), (true, true), (false, false)] {
+        let before = metrics.scrape().await;
+        let request = post(
+            &router,
+            COMPLETIONS,
+            json!({"model":"test-model","prompt":"hello","stream":true}),
+        );
+        prefill.call().await.respond.send(prefill_reply()).unwrap();
+        let call = decode.call().await;
+        assert!(call.request["kv_transfer_params"].is_object());
+        let tx = stream_reply(call);
+        let mut response = request.await.unwrap().error_for_status().unwrap();
+        let event = if upstream_error {
+            "event: error\ndata: {\"error\":{\"message\":\"upstream failed\"}}\n\n"
+        } else {
+            "data: {\"choices\":[{\"index\":0,\"text\":\"partial\"}]}\n\n"
+        };
+        send(&tx, event).await;
+        read_until(&mut response, event).await;
+        assert_eq!(sample(&metrics.scrape().await, "active_requests", &[]), 1.);
+        if read_to_eof {
+            drop(tx);
+            response.bytes().await.unwrap();
+        } else {
+            // Keep the worker side open until the client drop has released
+            // the request. The Router cannot have observed EOF.
+            drop(response);
+            metrics
+                .wait(|scrape| sample(scrape, "active_requests", &[]) == 0.)
+                .await;
+            drop(tx);
+        }
+        let after = metrics.scrape().await;
+        let delta = |metric, labels: &[(&str, &str)]| {
+            sample(&after, metric, labels) - sample(&before, metric, labels)
+        };
+        assert_eq!(
+            delta("pd_handoff_total", &[("result", "failed")]),
+            f64::from(u8::from(upstream_error))
+        );
+        assert_eq!(delta("pd_handoff_total", &[("result", "ok")]), 0.);
+        let cancelled = f64::from(u8::from(!upstream_error));
+        assert_eq!(
+            delta("requests_cancelled_total", &[("stage", "streaming")]),
+            cancelled
+        );
+        assert_eq!(delta("requests_cancelled_total", &[]), cancelled);
+        assert_eq!(sample(&after, "active_requests", &[]), 0.);
+    }
+}
+
 async fn logprob_itl_respects_hidden_tokens(metrics: &Metrics) {
     let mut worker = Worker::start().await;
     let router = router(
@@ -1053,6 +1118,7 @@ async fn scrape_http_inference_metrics() {
         pd_responses_terminal(&metrics).await;
         logprob_itl_respects_hidden_tokens(&metrics).await;
         pd_aborted_choices(&metrics).await;
+        pd_sse_error_settlement(&metrics).await;
     })
     .await
     .unwrap();

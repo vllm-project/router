@@ -518,6 +518,13 @@ impl HttpBody for MeasuredBody {
 
 impl Drop for MeasuredBody {
     fn drop(&mut self) {
+        // The client may stop reading as soon as it sees an upstream error.
+        // EOF and transport errors already settle the pending handoff in poll_frame.
+        if self.observer.as_ref().is_some_and(Observer::failed)
+            && std::mem::take(&mut self.handoff_pending)
+        {
+            Handoff::Failed.record();
+        }
         if self.body.is_end_stream() || self.evidence.as_ref().is_some_and(ProducerEvidence::failed)
         {
             if let Some(guard) = self.guard.take() {

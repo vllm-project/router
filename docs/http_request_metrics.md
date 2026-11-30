@@ -58,6 +58,7 @@ A dispatched nonempty transfer envelope and a clean supported D response
 provide `ok` evidence. HTTP client rejection is `rejected`, 408/504 or a known
 transport deadline is `timeout`, and other known transport, status or
 protocol errors are `failed`. Cancellation alone is not handoff evidence.
+An already observed SSE failure still counts if the client drops the body.
 An unobservable response (for example encoded SSE or an over-limit observer)
 does not imply success or failure. The Router cannot independently confirm
 that any physical KV bytes were moved, or measure their transfer time.
