@@ -40,7 +40,7 @@ pub use kv_aware::{
     SlotManager, StagePick, TemperaturePicker, TieredMatchProvider, TransferCredits,
     WorkerTokenInputs,
 };
-pub use least_load::{least_by_load, LeastLoadPolicy};
+pub use least_load::{least_by_digest, least_by_load, tie_digest, LeastLoadPolicy};
 pub use power_of_two::PowerOfTwoPolicy;
 pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;

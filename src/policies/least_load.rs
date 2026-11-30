@@ -1,8 +1,16 @@
 //! Least-load placement. This policy does not remember a session.
 //!
-//! The signal in this PR is in-flight requests (`Worker::load`). When the
-//! session affinity module is on, that module passes its own active-session
-//! counts into [`least_by_load`] instead of calling this policy.
+//! The signal is whatever [`Worker::load`] the caller put on the slice. Native
+//! P/D admission replaces that with the shared occupancy sample before calling
+//! this policy. Program prefill does the same from `pd_load`, because a
+//! discovery turn builds a fresh worker and its local counter would otherwise
+//! stay at zero. When the session affinity module is on, that module passes
+//! its own active-session counts into [`least_by_load`] instead of calling
+//! this policy.
+//!
+//! Equal loads break on a digest of the request text mixed with the worker
+//! URL. The text is hashed once; each tied worker then hashes that short
+//! digest, not the request body again.
 
 use super::{
     get_healthy_worker_indices, ConsistentHashPolicy, LoadBalancingPolicy, RequestHeaders,
@@ -19,6 +27,26 @@ impl LeastLoadPolicy {
     pub fn new() -> Self {
         Self
     }
+
+    /// Place from an already-hashed tie input.
+    ///
+    /// P/D admission hashes the request text before it takes the load lock and
+    /// calls this, so the lock only mixes the digest with each worker URL.
+    pub fn select_with_digest(&self, workers: &[Arc<dyn Worker>], digest: u64) -> Option<usize> {
+        let healthy = get_healthy_worker_indices(workers);
+        if healthy.is_empty() {
+            return None;
+        }
+        let loads: Vec<(usize, usize, String)> = healthy
+            .iter()
+            .map(|&idx| (idx, workers[idx].load(), workers[idx].url().to_string()))
+            .collect();
+        let idx = least_by_digest(&loads, digest)?;
+        let worker = workers[idx].url();
+        RouterMetrics::record_processed_request(worker);
+        RouterMetrics::record_policy_decision(self.name(), worker);
+        Some(idx)
+    }
 }
 
 impl LoadBalancingPolicy for LeastLoadPolicy {
@@ -28,19 +56,7 @@ impl LoadBalancingPolicy for LeastLoadPolicy {
         request_text: Option<&str>,
         _headers: Option<&RequestHeaders>,
     ) -> Option<usize> {
-        let healthy = get_healthy_worker_indices(workers);
-        if healthy.is_empty() {
-            return None;
-        }
-        let loads: Vec<(usize, usize, String)> = healthy
-            .iter()
-            .map(|&idx| (idx, workers[idx].load(), workers[idx].url().to_string()))
-            .collect();
-        let idx = least_by_load(&loads, request_text.unwrap_or(""))?;
-        let worker = workers[idx].url();
-        RouterMetrics::record_processed_request(worker);
-        RouterMetrics::record_policy_decision(self.name(), worker);
-        Some(idx)
+        self.select_with_digest(workers, tie_digest(request_text.unwrap_or("")))
     }
 
     fn name(&self) -> &'static str {
@@ -60,17 +76,27 @@ impl LoadBalancingPolicy for LeastLoadPolicy {
     }
 }
 
-/// Fewest load, ties by `hash(tie_break:url)`.
+/// Hash a tie input once. Callers under a lock should do this before the lock.
+pub fn tie_digest(tie_break: &str) -> u64 {
+    ConsistentHashPolicy::fbi_hash(tie_break)
+}
+
+/// Fewest load, ties by `hash(digest:url)`.
 ///
-/// `loads` is `(worker index, load, worker url)`.
+/// `loads` is `(worker index, load, worker url)`. The tie text is hashed once
+/// up front; the per-worker hash only sees that digest and the URL.
 pub fn least_by_load(loads: &[(usize, usize, String)], tie_break: &str) -> Option<usize> {
+    least_by_digest(loads, tie_digest(tie_break))
+}
+
+pub fn least_by_digest(loads: &[(usize, usize, String)], digest: u64) -> Option<usize> {
     let min = loads.iter().map(|(_, load, _)| *load).min()?;
     let mut best: Option<(usize, u64)> = None;
     for (idx, load, url) in loads {
         if *load != min {
             continue;
         }
-        let weight = ConsistentHashPolicy::fbi_hash(&format!("{tie_break}:{url}"));
+        let weight = ConsistentHashPolicy::fbi_hash(&format!("{digest:016x}:{url}"));
         match best {
             Some((_, best_weight)) if best_weight >= weight => {}
             _ => best = Some((*idx, weight)),
@@ -107,6 +133,19 @@ mod tests {
         let policy = LeastLoadPolicy::new();
         let workers = workers(&[3, 1, 2]);
         assert_eq!(policy.select_worker(&workers, Some("s")).unwrap(), 1);
+    }
+
+    #[test]
+    fn tie_digest_matches_the_text_helper() {
+        let loads = vec![
+            (0, 1, "http://w0:8000".to_string()),
+            (1, 1, "http://w1:8000".to_string()),
+        ];
+        let text = "a request body that should be hashed once";
+        assert_eq!(
+            least_by_load(&loads, text),
+            least_by_digest(&loads, tie_digest(text))
+        );
     }
 
     #[test]

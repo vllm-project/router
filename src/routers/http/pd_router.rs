@@ -13,7 +13,7 @@ use crate::core::{
     Worker, WorkerRegistry, WorkerResult, WorkerType,
 };
 use crate::policies::WorkerTokenInputs;
-use crate::policies::{kv_aware_ops, LoadBalancingPolicy, PolicyRegistry};
+use crate::policies::{kv_aware_ops, LeastLoadPolicy, LoadBalancingPolicy, PolicyRegistry};
 use crate::routers::header_utils;
 use async_trait::async_trait;
 use axum::{
@@ -409,6 +409,14 @@ fn select_stage(
             },
         )?;
         (picked, None, None)
+    } else if let Some(least_load) = policy.as_any().downcast_ref::<LeastLoadPolicy>() {
+        // The digest was hashed before this admission lock. Falling back hashes
+        // the text once here for callers that did not precompute it.
+        let digest = context
+            .least_load_tie
+            .unwrap_or_else(|| crate::policies::tie_digest(policy_input.unwrap_or("")));
+        let picked = least_load.select_with_digest(&projected, digest)?;
+        (picked, None, None)
     } else {
         let picked =
             policy.select_worker_with_headers(&projected, policy_input, context.headers)?;
@@ -498,6 +506,13 @@ fn select_stage(
         affinity_outcome,
         affinity: affinity_binding,
     })
+}
+
+/// Worker whose [`Worker::load`] reports a sampled occupancy instead of the
+/// object-local counter. Program prefill uses this because discovery rebuilds
+/// the worker on every turn.
+pub(super) fn with_sampled_load(inner: Arc<dyn Worker>, load: usize) -> Arc<dyn Worker> {
+    Arc::new(PolicyWorker { inner, load })
 }
 
 /// Selection-only view: load is an immutable sample from the admission lock.
@@ -767,6 +782,9 @@ impl PdRouterBase {
             .and_then(|state| state.allowed_worker_pairs(prefill_workers, decode_workers));
         let mut context = context.clone();
         context.worker_pairs = pairs.as_ref();
+        // Hash the request text before admission locks the load map. The
+        // selection below only mixes this digest with each worker URL.
+        context.least_load_tie = context.legacy_policy_input.map(crate::policies::tie_digest);
         // Deferred selection has no prefill pair. When any hybrid pairs are
         // configured, commit decode at admission for the entire pool.
         let defer = defer_decode && decode_policy_can_defer(decode_policy.as_ref(), &context);
@@ -1617,6 +1635,7 @@ impl PdRouterBase {
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: None,
+            least_load_tie: None,
             prefill_cache: None,
             decode_cache: None,
             headers: None,
@@ -2152,6 +2171,7 @@ mod tests {
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: None,
+            least_load_tie: None,
             prefill_cache: None,
             decode_cache: None,
             headers: None,
@@ -2185,6 +2205,7 @@ mod tests {
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: None,
+            least_load_tie: None,
             prefill_cache: None,
             decode_cache: None,
             headers: None,
@@ -3089,6 +3110,7 @@ mod admission_tests {
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: Some("original request"),
+            least_load_tie: None,
             prefill_cache: None,
             decode_cache: None,
             headers: None,
@@ -3179,6 +3201,7 @@ mod admission_tests {
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: Some("original request"),
+            least_load_tie: None,
             prefill_cache: None,
             decode_cache: None,
             headers: None,
@@ -3938,6 +3961,7 @@ mod admission_tests {
                 prefill_inputs: None,
                 model_id: Some(model),
                 legacy_policy_input: Some("original request"),
+                least_load_tie: None,
                 prefill_cache: None,
                 decode_cache: None,
                 headers: None,
