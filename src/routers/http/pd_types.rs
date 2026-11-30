@@ -431,6 +431,17 @@ impl PdLoadManager {
         Some(decision)
     }
 
+    /// Admit a bound pair without an observation in CPU lifecycle tests.
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) fn admit_bound(
+        &self,
+        prefill_worker: Arc<dyn Worker>,
+        decode_worker: Arc<dyn Worker>,
+    ) -> PdAttempt {
+        self.admit_bound_with_trace(prefill_worker, decode_worker, None)
+    }
+
     /// Charge a P/D pair the caller already bound.
     ///
     /// Program scheduling picks the decode engine by affinity before dispatch,
@@ -776,7 +787,46 @@ impl PdAttempt {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::core::{BasicWorker, WorkerType};
     use std::fmt;
+
+    #[test]
+    fn bound_pair_without_trace_releases_only_its_own_load() {
+        let manager = PdLoadManager::default();
+        let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://prefill.invalid:8000".into(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://decode.invalid:8000".into(),
+            WorkerType::Decode,
+        ));
+        let first = manager.admit_bound(prefill.clone(), decode.clone());
+        let second = manager.admit_bound(prefill.clone(), decode.clone());
+        assert_eq!((prefill.load(), decode.load()), (2, 2));
+        assert!(first.0.prefill_trace.is_none());
+        assert!(first.0.state.lock().decode_trace.is_none());
+
+        drop(first);
+        assert_eq!((prefill.load(), decode.load()), (1, 1));
+        let remaining = manager.snapshot();
+        let prefill_load = remaining
+            .get(&(Stage::Prefill, PdEndpoint::for_worker(prefill.as_ref())))
+            .unwrap();
+        assert_eq!(prefill_load.prefill_requests, 1);
+        assert_eq!(prefill_load.unknown_prefill_requests, 1);
+        let decode_load = remaining
+            .get(&(Stage::Decode, PdEndpoint::for_worker(decode.as_ref())))
+            .unwrap();
+        assert_eq!(decode_load.pending_decode_requests, 1);
+        assert_eq!(decode_load.unknown_decode_requests, 1);
+
+        drop(second);
+        assert_eq!((prefill.load(), decode.load()), (0, 0));
+        assert!(manager.snapshot().is_empty());
+    }
 
     // Simple custom error for testing error chains
     #[derive(Debug)]
