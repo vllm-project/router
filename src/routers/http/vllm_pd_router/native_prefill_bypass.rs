@@ -21,9 +21,9 @@ use super::prefill_bypass::{
     ERROR_HEADER,
 };
 use super::{
-    grpc_decode_outcome, own_grpc_decode, record_grpc_decode_stream_failure, response_with_body,
-    DecodeCommitInput, DecodePoolSource, PDRouterError, ServiceType, VllmPDRouter,
-    NAMED_LORA_FIELD,
+    grpc_decode_outcome, own_grpc_decode, read_response_body, record_grpc_decode_stream_failure,
+    response_with_body, DecodeCommitInput, DecodePoolSource, PDRouterError, ResponseBody,
+    ServiceType, VllmPDRouter, NAMED_LORA_FIELD, PD_BUFFERED_BODY_LIMIT_BYTES,
 };
 use crate::backend::PreparedRequest;
 use crate::config::{KvConnector, PolicyConfig, RouterConfig};
@@ -255,6 +255,7 @@ impl VllmPDRouter {
         let params = feature.transfer_params();
         attempt.finish_prefill();
         attempt.begin_decode();
+        let dispatch_duration;
         let response = match transport {
             Transport::Http => {
                 let url = worker.endpoint_url(path);
@@ -270,7 +271,12 @@ impl VllmPDRouter {
                         &body,
                     )
                     .await;
-                local_http_response(response, &url)
+                dispatch_duration = start.elapsed();
+                let streaming = request
+                    .get("stream")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                local_http_response(response, &url, streaming, attempt).await
             }
             Transport::Grpc { prepared, .. } => {
                 let response = self
@@ -282,6 +288,7 @@ impl VllmPDRouter {
                         Some(params),
                     )
                     .await;
+                dispatch_duration = start.elapsed();
                 if response
                     .extensions()
                     .get::<tonic::Status>()
@@ -303,7 +310,7 @@ impl VllmPDRouter {
         RouterMetrics::record_pd_decode_request(worker_url);
         let response = if let Some(response) = response {
             RouterMetrics::record_pd_request(path);
-            RouterMetrics::record_pd_request_duration(path, start.elapsed());
+            RouterMetrics::record_pd_request_duration(path, dispatch_duration);
             if response.status().is_success() {
                 record_bypass("accepted");
             } else {
@@ -466,34 +473,55 @@ fn commit_decode(
 }
 
 /// None is reserved for a typed refusal before generation.
-fn local_http_response(result: reqwest::Result<reqwest::Response>, url: &str) -> Option<Response> {
-    if result
-        .as_ref()
-        .is_ok_and(|response| http_rejected(response.status(), response.headers()))
-    {
-        return None;
-    }
-    Some(match result {
-        Ok(response) => {
-            let status = response.status();
-            let mut headers = header_utils::preserve_response_headers(response.headers());
-            headers.remove(ERROR_HEADER);
-            response_with_body(status, &headers, Body::from_stream(response.bytes_stream()))
-                .unwrap_or_else(|error| (StatusCode::BAD_GATEWAY, error).into_response())
+async fn local_http_response(
+    result: reqwest::Result<reqwest::Response>,
+    url: &str,
+    streaming: bool,
+    attempt: &PdAttempt,
+) -> Option<Response> {
+    let result = async {
+        let response = result?;
+        let status = response.status();
+        if http_rejected(status, response.headers()) {
+            return Ok(None);
         }
+        let mut headers = header_utils::preserve_response_headers(response.headers());
+        headers.remove(ERROR_HEADER);
+        let body = if streaming {
+            Body::from_stream(response.bytes_stream())
+        } else {
+            match read_response_body(response, PD_BUFFERED_BODY_LIMIT_BYTES).await? {
+                ResponseBody::Buffered(bytes) => {
+                    attempt.finish_decode();
+                    Body::from(bytes)
+                }
+                ResponseBody::Passthrough(body) => body,
+            }
+        };
+        Ok::<_, reqwest::Error>(Some(
+            response_with_body(status, &headers, body)
+                .unwrap_or_else(|error| (StatusCode::BAD_GATEWAY, error).into_response()),
+        ))
+    }
+    .await;
+    match result {
+        Ok(response) => response,
         Err(error) => {
+            attempt.finish_decode();
             let status = if error.is_timeout() {
                 StatusCode::GATEWAY_TIMEOUT
             } else {
                 StatusCode::BAD_GATEWAY
             };
-            (
-                status,
-                format!("Decode request failed to {url}: {}", error_chain(&error)),
+            Some(
+                (
+                    status,
+                    format!("Decode request failed to {url}: {}", error_chain(&error)),
+                )
+                    .into_response(),
             )
-                .into_response()
         }
-    })
+    }
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]

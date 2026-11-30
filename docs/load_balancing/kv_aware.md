@@ -229,8 +229,13 @@ selection and dispatch within the original API request. Ingress middleware
 and its concurrency limiter run once. HTTP may render the prompt again,
 and gRPC reuses the prepared tokens.
 
-Decode workers opt in with `"nixl_pull_local_prefill": true` in their routing
-capabilities JSON. Router sends both remote transfer flags as `false` and sets
+Bypass requires worker-reported KV event sources and
+`"nixl_pull_local_prefill": true` in the Decode worker's routing capabilities.
+Decode workers configured with `--pd-kv-events` use P→D even if their layout
+sets that capability. Decode workers specified by URL can bypass when Router
+discovers their event sources and capability from the worker.
+
+Router sends both remote transfer flags as `false` and sets
 `kv_transfer_params.max_local_prefill_tokens` to the configured limit minus
 one. Before generation, the worker must reject when the actual uncached token
 count exceeds this inclusive maximum. A configured limit of 2,048 therefore

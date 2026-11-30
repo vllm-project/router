@@ -123,10 +123,11 @@ mod test_pd_routing {
         use vllm_router_rs::server::{build_app, AppContext, AppState};
 
         #[derive(Clone, Copy)]
-        enum Refusal {
+        enum DecodeReply {
             Tagged,
             Untagged,
             NoResponse,
+            Accepted,
         }
 
         let publisher = KvPublisher::bind();
@@ -138,7 +139,11 @@ mod test_pd_routing {
         }});
         let handoff = json!({"do_remote_prefill": true, "remote_engine_id": "P"});
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let refusal = Arc::new(Mutex::new(Refusal::Tagged));
+        let decode_reply = Arc::new(Mutex::new(DecodeReply::Tagged));
+        let direct_body = json!({
+            "choices": [{"text": "answer"}],
+            "usage": {"prompt_tokens": 33, "prompt_tokens_details": {"cached_tokens": 32}},
+        });
         let app = Router::new()
             .route("/p/health", get(|| async { "ok" }))
             .route("/d/health", get(|| async { "ok" }))
@@ -178,7 +183,8 @@ mod test_pd_routing {
                 "/d/v1/completions",
                 post({
                     let calls = calls.clone();
-                    let refusal = refusal.clone();
+                    let decode_reply = decode_reply.clone();
+                    let direct_body = direct_body.clone();
                     move |Json(body): Json<Value>| async move {
                         let params = body["kv_transfer_params"].clone();
                         let direct = params.get("max_local_prefill_tokens").is_some();
@@ -186,15 +192,18 @@ mod test_pd_routing {
                         if !direct {
                             return Json(json!({"choices": [{"text": "answer"}]})).into_response();
                         }
-                        let result = *refusal.lock().unwrap();
+                        let result = *decode_reply.lock().unwrap();
                         match result {
-                            Refusal::Tagged => (
+                            DecodeReply::Tagged => (
                                 StatusCode::UNPROCESSABLE_ENTITY,
                                 [("x-vllm-error-code", "local_prefill_limit_exceeded")],
                             )
                                 .into_response(),
-                            Refusal::Untagged => StatusCode::UNPROCESSABLE_ENTITY.into_response(),
-                            Refusal::NoResponse => std::future::pending::<Response>().await,
+                            DecodeReply::Untagged => {
+                                StatusCode::UNPROCESSABLE_ENTITY.into_response()
+                            }
+                            DecodeReply::NoResponse => std::future::pending::<Response>().await,
+                            DecodeReply::Accepted => Json(direct_body).into_response(),
                         }
                     }
                 }),
@@ -240,6 +249,7 @@ mod test_pd_routing {
             .unwrap();
         // Exercise the API with one ingress slot and no queue.
         let context = Arc::new(AppContext::new(config, client, 1, None, vec![]).unwrap());
+        let workers = context.worker_registry.clone();
         let router = RouterFactory::create_router(&context).await.unwrap();
         router
             .as_any()
@@ -281,17 +291,23 @@ mod test_pd_routing {
         });
         let prompt: Vec<u32> = (0..33).collect();
         publisher.restore(&prompt[..32], 16).await;
-        let request = json!({"model": "mock-model", "prompt": prompt, "max_tokens": 8});
+        let request =
+            json!({"model": "mock-model", "prompt": prompt, "max_tokens": 8, "stream": false});
         let direct = json!({"do_remote_prefill": false, "do_remote_decode": false, "max_local_prefill_tokens": 2047});
 
         let cases = [
-            (Refusal::Tagged, StatusCode::OK, true),
-            (Refusal::Untagged, StatusCode::UNPROCESSABLE_ENTITY, false),
-            (Refusal::NoResponse, StatusCode::GATEWAY_TIMEOUT, false),
+            (DecodeReply::Tagged, StatusCode::OK, true),
+            (
+                DecodeReply::Untagged,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                false,
+            ),
+            (DecodeReply::NoResponse, StatusCode::GATEWAY_TIMEOUT, false),
+            (DecodeReply::Accepted, StatusCode::OK, false),
         ];
         let cases = if discovery { &cases[..1] } else { &cases[..] };
         for &(result, status, splits) in cases {
-            *refusal.lock().unwrap() = result;
+            *decode_reply.lock().unwrap() = result;
             let request = Request::post("/v1/completions")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(request.to_string()))
@@ -313,9 +329,20 @@ mod test_pd_routing {
                 Some(r#"vllm_router_pd_requests_total{route="/v1/completions"} 1"#),
                 "{metrics}"
             );
-            axum::body::to_bytes(response.into_body(), 4096)
+            if matches!(result, DecodeReply::Accepted) {
+                let decode = workers.get_by_url(&format!("{base}/d")).unwrap();
+                assert_eq!(
+                    decode.load(),
+                    0,
+                    "buffering releases Decode before a client reads"
+                );
+            }
+            let body = axum::body::to_bytes(response.into_body(), 4096)
                 .await
                 .unwrap();
+            if matches!(result, DecodeReply::Accepted) {
+                assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), direct_body);
+            }
             let mut expected = vec![("D", direct.clone())];
             if splits {
                 expected.extend([("P", Value::Null), ("D", handoff.clone())]);
