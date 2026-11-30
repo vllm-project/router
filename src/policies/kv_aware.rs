@@ -13,7 +13,12 @@ use parking_lot::Mutex;
 use rand::Rng;
 use sha2::{Digest as _, Sha256};
 
-use super::{get_healthy_worker_indices, pick_tied, LoadBalancingPolicy, RequestHeaders};
+use super::smetric::SMetricStrategy;
+use super::{
+    get_healthy_worker_indices, pick_tied, LoadBalancingPolicy, RequestHeaders, RequestTracker,
+    RoutingContext,
+};
+use crate::config::SMetricConfig;
 use crate::core::Worker;
 use crate::kv_index::{
     CacheKey, PromptKey, RequestHashCache, RoutableTarget, SharedPrefixLookup, StorageTier,
@@ -268,7 +273,9 @@ pub struct StagePick {
 /// Resolve the optional capability at the policy boundary. Keep concrete policy
 /// discovery here so adapters and LoadBalancingPolicy stay independent of it.
 pub fn kv_aware_ops(policy: &dyn LoadBalancingPolicy) -> Option<&dyn KvAwareOps> {
-    kv_aware_policy(policy).map(|policy| policy as &dyn KvAwareOps)
+    kv_aware_policy(policy)
+        .filter(|policy| policy.smetric.is_none())
+        .map(|policy| policy as &dyn KvAwareOps)
 }
 
 pub(crate) fn kv_aware_policy(policy: &dyn LoadBalancingPolicy) -> Option<&KvAwarePolicy> {
@@ -963,6 +970,7 @@ struct EmptyMatchProvider;
 impl TieredMatchProvider for EmptyMatchProvider {}
 
 struct TargetBinding {
+    worker_id: Option<usize>,
     target: RoutableTarget,
     generation: u64,
     cache_key: Option<CacheKey>,
@@ -1066,6 +1074,7 @@ struct SelectionPlan {
 /// Registered `kv_aware` policy. Discovery binds each worker target to the
 /// placement provider for its cache identity.
 pub struct KvAwarePolicy {
+    smetric: Option<SMetricStrategy>,
     matches: Arc<dyn TieredMatchProvider>,
     load: Arc<dyn LoadProvider>,
     slot_manager: Option<Arc<dyn SlotManager>>,
@@ -1117,6 +1126,13 @@ impl KvAwarePolicy {
         self
     }
 
+    pub(crate) fn with_smetric(mut self, config: SMetricConfig) -> Self {
+        self.smetric = Some(SMetricStrategy::new(config));
+        self.matches = Arc::new(EmptyMatchProvider);
+        self.slot_manager = None;
+        self
+    }
+
     pub fn with_components(
         matches: Arc<dyn TieredMatchProvider>,
         load: Arc<dyn LoadProvider>,
@@ -1125,6 +1141,7 @@ impl KvAwarePolicy {
         params: CostParams,
     ) -> Self {
         Self {
+            smetric: None,
             matches,
             load,
             slot_manager: None,
@@ -1145,6 +1162,7 @@ impl KvAwarePolicy {
         self.targets.insert(
             worker_url.into(),
             Arc::new(TargetBinding {
+                worker_id: None,
                 target,
                 generation: self.next_generation.fetch_add(1, Ordering::AcqRel),
                 cache_key: None,
@@ -1168,6 +1186,7 @@ impl KvAwarePolicy {
         self.targets.insert(
             worker_url.into(),
             Arc::new(TargetBinding {
+                worker_id: None,
                 target,
                 generation: self.next_generation.fetch_add(1, Ordering::AcqRel),
                 cache_key: Some(cache_key),
@@ -1195,13 +1214,7 @@ impl KvAwarePolicy {
     }
 
     pub fn target_for_worker(&self, worker: &dyn Worker) -> RoutableTarget {
-        self.targets
-            .get(worker.url())
-            .map(|entry| entry.target.clone())
-            .unwrap_or_else(|| RoutableTarget {
-                instance_id: Arc::from(worker.base_url()),
-                dp_rank: worker.dp_rank().unwrap_or(0) as u32,
-            })
+        self.binding_for_worker(worker).target.clone()
     }
 
     /// Position of a record's target among the candidates while its
@@ -1224,9 +1237,16 @@ impl KvAwarePolicy {
     fn binding_for_worker(&self, worker: &dyn Worker) -> WorkerBinding {
         self.targets
             .get(worker.url())
+            .filter(|entry| {
+                self.smetric.is_none()
+                    || entry
+                        .worker_id
+                        .is_none_or(|id| id == worker as *const dyn Worker as *const () as usize)
+            })
             .map(|entry| WorkerBinding::Registered(entry.value().clone()))
             .unwrap_or_else(|| {
                 WorkerBinding::Unregistered(TargetBinding {
+                    worker_id: None,
                     target: RoutableTarget {
                         instance_id: Arc::from(worker.base_url()),
                         dp_rank: worker.dp_rank().unwrap_or(0) as u32,
@@ -1568,7 +1588,8 @@ impl KvAwarePolicy {
         let mut bindings = Vec::with_capacity(healthy.len());
         // Once lifecycle registration is in use, removed worker handles
         // must not reappear as never-registered load-only fallbacks.
-        if self.next_generation.load(Ordering::Acquire) > 1 {
+        // SMetric keeps unregistered workers routable via unmanaged fallback.
+        if self.smetric.is_none() && self.next_generation.load(Ordering::Acquire) > 1 {
             healthy.retain(|&index| {
                 let Some(binding) = self.targets.get(workers[index].url()) else {
                     return false;
@@ -1939,13 +1960,166 @@ impl Default for KvAwarePolicy {
 }
 
 impl LoadBalancingPolicy for KvAwarePolicy {
+    fn on_worker_removed(&self, worker: &Arc<dyn Worker>) {
+        let Some(strategy) = &self.smetric else {
+            return;
+        };
+        strategy.on_worker_removed(worker);
+        let id = Arc::as_ptr(worker) as *const () as usize;
+        let _guard = self.selection_lock.lock();
+        self.targets
+            .remove_if(worker.url(), |_, binding| binding.worker_id == Some(id));
+    }
+
+    fn uses_kv_discovery(&self) -> bool {
+        true
+    }
+
+    fn allows_kv_discovery(&self, worker_url: &str) -> bool {
+        self.smetric.is_none() || crate::backend::is_grpc_url(worker_url)
+    }
+
+    fn register_kv_worker(
+        &self,
+        worker: &dyn Worker,
+        info: Option<&WorkerKvInfo>,
+        matches: Option<Arc<dyn TieredMatchProvider>>,
+    ) {
+        let id = worker as *const dyn Worker as *const () as usize;
+        if let Some(strategy) = &self.smetric {
+            strategy.with_active_worker(worker, || {
+                let insert_binding = |target, block_size, cache_key, matches, shared_prefix| {
+                    self.targets.insert(
+                        worker.url().to_string(),
+                        Arc::new(TargetBinding {
+                            worker_id: Some(id),
+                            target,
+                            generation: self.next_generation.fetch_add(1, Ordering::AcqRel),
+                            block_size,
+                            cache_key,
+                            matches,
+                            shared_prefix,
+                        }),
+                    );
+                };
+                if let (Some((target, key)), Some(provider)) =
+                    (SMetricStrategy::binding_target(worker, info), matches)
+                {
+                    let shared_prefix = provider.shared_prefix_lookup(target.dp_rank);
+                    let _guard = self.selection_lock.lock();
+                    insert_binding(target, key.block_size, Some(key), provider, shared_prefix);
+                    return;
+                }
+                let _guard = self.selection_lock.lock();
+                let existing = self
+                    .targets
+                    .get(worker.url())
+                    .filter(|b| b.worker_id == Some(id) && b.cache_key.is_some())
+                    .map(|b| (b.target.clone(), b.cache_key.clone()));
+                if let Some((target, cache_key)) = existing {
+                    insert_binding(target, 0, cache_key, Arc::new(EmptyMatchProvider), None);
+                }
+            });
+            return;
+        }
+        KvAwareOps::register_worker(self, worker, info, matches);
+    }
+
+    fn unregister_kv_worker(&self, worker_url: &str) {
+        if self.smetric.is_none() {
+            self.unregister_target(worker_url);
+        }
+    }
+
+    fn select_request(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        text: Option<&str>,
+        headers: Option<&RequestHeaders>,
+        context: &RoutingContext<'_>,
+    ) -> Option<(usize, Option<RequestTracker>)> {
+        let Some(strategy) = &self.smetric else {
+            return self
+                .select_worker_with_headers(workers, text, headers)
+                .map(|idx| (idx, None));
+        };
+        let Some(kv) = &context.kv else {
+            return strategy.select_request(workers, context, None);
+        };
+        let lora_name = kv.lora_name.filter(|s| !s.is_empty());
+        let salted = kv.cache_salt.is_some_and(|s| !s.is_empty());
+        if !kv.allow_credit || salted {
+            let hits = vec![super::smetric::PrefixMatch::Unavailable; workers.len()];
+            return strategy.select_request(workers, context, Some(&hits));
+        }
+        let pre: Vec<(u64, bool, bool)> = workers
+            .iter()
+            .map(|worker| {
+                let binding = self.binding_for_worker(worker.as_ref());
+                if binding.cache_key.is_none() || binding.block_size == 0 {
+                    (binding.generation, false, false)
+                } else {
+                    (
+                        binding.generation,
+                        binding.matches.is_target_ready(&binding.target),
+                        binding
+                            .matches
+                            .is_cold_miss_verified(&binding.target, lora_name),
+                    )
+                }
+            })
+            .collect();
+        let plan = self.prepare_selection(
+            workers,
+            QualifiedKvInput {
+                tokens: KvRequestTokens::Shared(Some(kv.token_ids)),
+                eligibility: None,
+            },
+            lora_name,
+            kv.cache_salt,
+        )?;
+        let mut hits = vec![super::smetric::PrefixMatch::Unavailable; workers.len()];
+        for ((&idx, matches), binding) in plan.healthy.iter().zip(&plan.grouped).zip(&plan.bindings)
+        {
+            hits[idx] = if binding.cache_key.is_none() {
+                super::smetric::PrefixMatch::Unmanaged
+            } else if binding.block_size == 0 || binding.generation != pre[idx].0 {
+                super::smetric::PrefixMatch::Unavailable
+            } else {
+                let ready = pre[idx].1 && binding.matches.is_target_ready(&binding.target);
+                let cold_verified = pre[idx].2
+                    && binding
+                        .matches
+                        .is_cold_miss_verified(&binding.target, lora_name);
+                super::smetric::prefix_match(
+                    &binding.target,
+                    matches,
+                    kv.token_ids.len(),
+                    binding.block_size,
+                    ready,
+                    cold_verified,
+                )
+            };
+        }
+        strategy.select_request(workers, context, Some(&hits))
+    }
+
+    fn needs_affinity_prompt(&self) -> bool {
+        self.smetric.is_some()
+    }
+
     fn select_worker_with_headers(
         &self,
         workers: &[Arc<dyn Worker>],
-        _request_text: Option<&str>,
-        _headers: Option<&RequestHeaders>,
+        request_text: Option<&str>,
+        headers: Option<&RequestHeaders>,
     ) -> Option<usize> {
-        self.select_worker_with_token_ids(workers, None)
+        if self.smetric.is_some() {
+            self.select_request(workers, request_text, headers, &RoutingContext::default())
+                .map(|(idx, _)| idx)
+        } else {
+            self.select_worker_with_token_ids(workers, None)
+        }
     }
 
     fn tracks_request_load(&self) -> bool {
@@ -1958,7 +2132,11 @@ impl LoadBalancingPolicy for KvAwarePolicy {
     }
 
     fn name(&self) -> &'static str {
-        "kv_aware"
+        if self.smetric.is_some() {
+            "smetric"
+        } else {
+            "kv_aware"
+        }
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1974,6 +2152,9 @@ impl KvAwareOps for KvAwarePolicy {
         cache_salt: Option<&str>,
         affinity_key: &AffinityKey,
     ) -> bool {
+        if self.smetric.is_some() {
+            return false;
+        }
         let _guard = self.selection_lock.lock();
         let records = self.affinity.records.lock();
         let record = records.peek(&affinity_key.scoped_digest(lora_name, cache_salt));
@@ -2212,7 +2393,7 @@ impl KvAwareOps for KvAwarePolicy {
     }
 
     fn session_affinity_enabled(&self) -> bool {
-        self.affinity.ttl.is_some()
+        self.smetric.is_none() && self.affinity.ttl.is_some()
     }
 
     fn select_decode(
@@ -2359,6 +2540,11 @@ impl KvAwareOps for KvAwarePolicy {
         )
     }
 }
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "kv_aware_smetric_tests.rs"]
+mod smetric_tests;
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]

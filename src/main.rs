@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use vllm_router_rs::config::{
     CircuitBreakerConfig, ConfigError, ConfigResult, ConnectionMode, DiscoveryConfig,
     HealthCheckConfig, HistoryBackend, KvConnector, MetricsConfig, PolicyConfig,
-    ProgramSchedulingConfig, RetryConfig, RouterConfig, RoutingMode, TraceConfig,
+    ProgramSchedulingConfig, RetryConfig, RouterConfig, RoutingMode, SMetricConfig, TraceConfig,
 };
 use vllm_router_rs::metrics::PrometheusConfig;
 use vllm_router_rs::server::{self, ServerConfig};
@@ -123,8 +123,11 @@ struct CliArgs {
     worker_urls: Vec<String>,
 
     /// Load balancing policy to use. kv_aware uses stage-specific load profiles in PD mode.
-    #[arg(long, default_value = "cache_aware", value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "rendezvous_hash"])]
+    #[arg(long, default_value = "cache_aware", value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "rendezvous_hash", "smetric"])]
     policy: String,
+    /// JSON file of SMetric parameters for the smetric policy or kv_aware in SMetric mode.
+    #[arg(long)]
+    smetric_config: Option<std::path::PathBuf>,
 
     /// Enable Program-level scheduling independently of the request-level
     /// load-balancing policy. Defaults to verified exact counts with estimation fallback.
@@ -165,7 +168,7 @@ struct CliArgs {
     )]
     pd_kv_events: Vec<String>,
     /// Specific policy for prefill nodes in PD mode. kv_aware uses the prefill load profile.
-    #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "rendezvous_hash"])]
+    #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "rendezvous_hash", "smetric"])]
     prefill_policy: Option<String>,
 
     /// Specific policy for decode nodes in PD mode (defaults to --policy).
@@ -453,8 +456,12 @@ impl CliArgs {
     }
 
     /// Convert policy string to PolicyConfig
-    fn parse_policy(&self, policy_str: &str) -> PolicyConfig {
-        match policy_str {
+    fn parse_policy(
+        &self,
+        policy_str: &str,
+        smetric: Option<&SMetricConfig>,
+    ) -> ConfigResult<PolicyConfig> {
+        Ok(match policy_str {
             "random" => PolicyConfig::Random,
             "round_robin" => PolicyConfig::RoundRobin,
             "cache_aware" => PolicyConfig::CacheAware {
@@ -464,12 +471,18 @@ impl CliArgs {
                 eviction_interval_secs: self.eviction_interval,
                 max_tree_size: self.max_tree_size,
             },
-            "kv_aware" => PolicyConfig::KvAware {
-                router_temperature: self.router_temperature,
-                kv_penalty_host: self.kv_penalty_host,
-                kv_penalty_external: self.kv_penalty_external,
-                kv_penalty_disk: self.kv_penalty_disk,
-                static_kv_event_sources: Box::default(),
+            "kv_aware" => match smetric {
+                Some(config) => PolicyConfig::SMetric {
+                    config: Box::new(config.clone()),
+                    static_kv_event_sources: Box::default(),
+                },
+                None => PolicyConfig::KvAware {
+                    router_temperature: self.router_temperature,
+                    kv_penalty_host: self.kv_penalty_host,
+                    kv_penalty_external: self.kv_penalty_external,
+                    kv_penalty_disk: self.kv_penalty_disk,
+                    static_kv_event_sources: Box::default(),
+                },
             },
             "power_of_two" => PolicyConfig::PowerOfTwo {
                 load_check_interval_secs: 5, // Default value
@@ -479,8 +492,17 @@ impl CliArgs {
             },
             "sticky_least_loaded" => PolicyConfig::StickyLeastLoaded,
             "rendezvous_hash" => PolicyConfig::RendezvousHash,
+            "smetric" => PolicyConfig::SMetric {
+                config: smetric
+                    .ok_or_else(|| ConfigError::MissingRequired {
+                        field: "--smetric-config".into(),
+                    })?
+                    .clone()
+                    .into(),
+                static_kv_event_sources: Box::default(),
+            },
             _ => PolicyConfig::RoundRobin, // Fallback
-        }
+        })
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -496,6 +518,51 @@ impl CliArgs {
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
     ) -> ConfigResult<RouterConfig> {
+        let is_pd_mode = self.vllm_pd_disaggregation
+            && !self.enable_igw
+            && !matches!(self.backend, Backend::Openai);
+        if !is_pd_mode && (self.prefill_policy.is_some() || self.decode_policy.is_some()) {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--prefill-policy and --decode-policy require --vllm-pd-disaggregation"
+                    .into(),
+            });
+        }
+        let uses_smetric = |p: &str, allow_kv: bool| {
+            p == "smetric" || (allow_kv && self.smetric_config.is_some() && p == "kv_aware")
+        };
+        let smetric_selected = if is_pd_mode {
+            uses_smetric(self.prefill_policy.as_deref().unwrap_or(&self.policy), true)
+                || uses_smetric(self.decode_policy.as_deref().unwrap_or(&self.policy), false)
+        } else {
+            uses_smetric(&self.policy, true)
+        };
+        let smetric = match (smetric_selected, &self.smetric_config) {
+            (true, Some(path)) => {
+                let raw = std::fs::read_to_string(path).map_err(|error| {
+                    ConfigError::ValidationFailed {
+                        reason: format!("cannot read SMetric config {}: {error}", path.display()),
+                    }
+                })?;
+                let config = serde_json::from_str::<SMetricConfig>(&raw).map_err(|error| {
+                    ConfigError::ValidationFailed {
+                        reason: format!("invalid SMetric config {}: {error}", path.display()),
+                    }
+                })?;
+                Some(config)
+            }
+            (true, None) => {
+                return Err(ConfigError::MissingRequired {
+                    field: "--smetric-config".into(),
+                })
+            }
+            (false, Some(_)) => {
+                return Err(ConfigError::ValidationFailed {
+                    reason: "--smetric-config requires an active kv_aware or smetric policy".into(),
+                })
+            }
+            (false, None) => None,
+        };
+
         // Determine routing mode
         let mode = if self.enable_igw {
             // IGW mode - routing mode is not used in IGW, but we need to provide a placeholder
@@ -557,8 +624,16 @@ impl CliArgs {
             RoutingMode::VllmPrefillDecode {
                 prefill_urls: prefill_urls.clone(),
                 decode_urls: final_decode_urls,
-                prefill_policy: self.prefill_policy.as_ref().map(|p| self.parse_policy(p)),
-                decode_policy: self.decode_policy.as_ref().map(|p| self.parse_policy(p)),
+                prefill_policy: self
+                    .prefill_policy
+                    .as_ref()
+                    .map(|p| self.parse_policy(p, smetric.as_ref()))
+                    .transpose()?,
+                decode_policy: self
+                    .decode_policy
+                    .as_ref()
+                    .map(|p| self.parse_policy(p, None))
+                    .transpose()?,
                 discovery_address: self.vllm_discovery_address.clone(),
             }
         } else {
@@ -586,16 +661,18 @@ impl CliArgs {
         .load(&mode)?;
 
         // Main policy
-        let mut policy = self.parse_policy(&self.policy);
-        if let PolicyConfig::KvAware {
-            static_kv_event_sources: configured,
-            ..
-        } = &mut policy
-        {
-            **configured = kv_sources.regular;
+        let main_smetric =
+            if is_pd_mode && self.prefill_policy.is_some() && self.policy != "smetric" {
+                None
+            } else {
+                smetric.as_ref()
+            };
+        let mut policy = self.parse_policy(&self.policy, main_smetric)?;
+        if let Some(configured) = policy.static_kv_event_sources_mut() {
+            *configured = kv_sources.regular;
         } else if !kv_sources.regular.is_empty() {
             return Err(ConfigError::IncompatibleConfig {
-                reason: "--kv-event-source and --kv-hybrid-layout require --policy kv_aware in regular mode".to_string(),
+                reason: "--kv-event-source and --kv-hybrid-layout require --policy kv_aware or --policy smetric in regular mode".to_string(),
             });
         }
 
@@ -1006,6 +1083,139 @@ mod tests {
         assert_eq!(args.prefill_policy.as_deref(), Some("kv_aware"));
         assert_eq!(args.decode_policy.as_deref(), Some("kv_aware"));
         assert_eq!(args.kv_aware_session_affinity_ttl_secs, Some(1800));
+    }
+
+    #[test]
+    fn smetric_cli_parses_regular_pd_and_rejects_invalid_combinations() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/configs/smetric.json");
+        let pd_prefill = || vec![("http://prefill:8000".into(), None)];
+
+        for policy_flag in ["kv_aware", "smetric"] {
+            let config = CliArgs::try_parse_from([
+                "vllm-router",
+                "--policy",
+                policy_flag,
+                "--smetric-config",
+                path,
+                "--worker-urls",
+                "grpc://worker:50051",
+                "--kv-event-source",
+                "grpc://worker:50051=tcp://127.0.0.1:5557",
+                "--kv-event-model",
+                "model-a",
+            ])
+            .unwrap()
+            .to_router_config(vec![])
+            .unwrap();
+            assert!(matches!(
+                &config.policy,
+                PolicyConfig::SMetric { static_kv_event_sources, .. }
+                    if static_kv_event_sources.contains_key("grpc://worker:50051")
+            ));
+            assert!(config.validate().is_ok());
+            assert!(vllm_router_rs::policies::PolicyFactory::create_from_config(
+                &config.policy,
+                None
+            )
+            .needs_affinity_prompt());
+
+            let pd = CliArgs::try_parse_from([
+                "vllm-router",
+                "--vllm-pd-disaggregation",
+                "--prefill-policy",
+                policy_flag,
+                "--decode-policy",
+                "kv_aware",
+                "--smetric-config",
+                path,
+                "--decode",
+                "http://decode:8000",
+            ])
+            .unwrap()
+            .to_router_config(pd_prefill())
+            .unwrap();
+            assert!(matches!(
+                &pd.mode,
+                RoutingMode::VllmPrefillDecode {
+                    prefill_policy: Some(PolicyConfig::SMetric { .. }),
+                    decode_policy: Some(PolicyConfig::KvAware { .. }),
+                    ..
+                }
+            ));
+            assert!(pd.validate().is_ok());
+        }
+
+        let inherited = CliArgs::try_parse_from([
+            "vllm-router",
+            "--vllm-pd-disaggregation",
+            "--policy",
+            "kv_aware",
+            "--prefill-policy",
+            "smetric",
+            "--smetric-config",
+            path,
+            "--decode",
+            "http://decode:8000",
+        ])
+        .unwrap()
+        .to_router_config(pd_prefill())
+        .unwrap();
+        assert!(
+            matches!(inherited.policy, PolicyConfig::KvAware { .. })
+                && inherited.validate().is_ok()
+        );
+
+        for bad_args in [
+            &[
+                "vllm-router",
+                "--worker-urls",
+                "http://worker:8000",
+                "--prefill-policy",
+                "smetric",
+                "--smetric-config",
+                path,
+            ][..],
+            &[
+                "vllm-router",
+                "--enable-igw",
+                "--prefill-policy",
+                "smetric",
+                "--smetric-config",
+                path,
+            ][..],
+            &[
+                "vllm-router",
+                "--backend",
+                "openai",
+                "--worker-urls",
+                "http://worker:8000",
+                "--decode-policy",
+                "round_robin",
+            ][..],
+            &[
+                "vllm-router",
+                "--vllm-pd-disaggregation",
+                "--policy",
+                "kv_aware",
+                "--prefill-policy",
+                "round_robin",
+                "--decode-policy",
+                "round_robin",
+                "--smetric-config",
+                path,
+                "--decode",
+                "http://decode:8000",
+            ][..],
+        ] {
+            let args = CliArgs::try_parse_from(bad_args).unwrap();
+            assert!(args.to_router_config(pd_prefill()).is_err(), "{bad_args:?}");
+        }
+
+        let args = CliArgs::try_parse_from(["vllm-router"]).unwrap();
+        assert!(matches!(
+            args.parse_policy("smetric", None),
+            Err(ConfigError::MissingRequired { field }) if field == "--smetric-config"
+        ));
     }
 
     #[test]

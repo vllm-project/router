@@ -136,6 +136,11 @@ impl KvBlockIndexer {
             && version.source.generation.load(Ordering::Acquire) == version.generation
     }
 
+    pub(crate) fn is_source_ready(&self, target: &RoutableTarget) -> bool {
+        self.existing_source(target)
+            .is_some_and(|source| source.generation.load(Ordering::Acquire).is_multiple_of(2))
+    }
+
     /// Hide a source while contiguous replay repairs its observations.
     fn suspend_source_unlocked(&self, source: &SourceId, dp_rank: u32) {
         let target = RoutableTarget {
@@ -274,7 +279,11 @@ impl KvBlockIndexer {
             write,
         };
         let result = f(state, &mut tx);
-        if state.lease_id == 0 && state.next_seq.is_none() && !state.visible() {
+        if state.lease_id == 0
+            && state.next_seq.is_none()
+            && !state.visible()
+            && !control.is_history_complete()
+        {
             streams.remove(owner);
         }
         Some(result)

@@ -4,6 +4,7 @@
 //! across both regular and prefill-decode (PD) routing modes.
 
 use crate::core::{Worker, WorkerLoadGuard};
+use crate::protocols::spec::RoutingPrompt;
 use rand::Rng;
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -19,6 +20,7 @@ mod random;
 mod registry;
 mod rendezvous_hash;
 mod round_robin;
+mod smetric;
 mod sticky_least_loaded;
 
 pub use cache_aware::PreparedCacheSelection;
@@ -41,6 +43,10 @@ pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use rendezvous_hash::RendezvousHashPolicy;
 pub use round_robin::RoundRobinPolicy;
+#[doc(hidden)]
+pub use smetric::RequestTracker;
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+pub(crate) use smetric::WorkerState;
 pub use sticky_least_loaded::StickyLeastLoadedPolicy;
 
 /// HTTP headers passed to policies for routing decisions
@@ -56,11 +62,76 @@ pub struct SelectionContext {
     lock: parking_lot::Mutex<()>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KvRequestContext<'a> {
+    pub(crate) token_ids: &'a [u32],
+    pub(crate) lora_name: Option<&'a str>,
+    pub(crate) cache_salt: Option<&'a str>,
+    pub(crate) allow_credit: bool,
+}
+
+/// Optional request metadata for affinity-aware selection.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct RoutingContext<'a> {
+    pub(crate) prompt: Option<RoutingPrompt>,
+    pub(crate) kv: Option<KvRequestContext<'a>>,
+    pub(crate) loads: Option<&'a [usize]>,
+    pub(crate) allow_affinity: bool,
+    pub(crate) colocated: bool,
+    pub(crate) route: &'a str,
+}
+
+impl<'a> RoutingContext<'a> {
+    pub(crate) fn from_json(
+        route: &'a str,
+        body: &serde_json::Value,
+        headers: Option<&http::HeaderMap>,
+        colocated: bool,
+        kv: Option<KvRequestContext<'a>>,
+    ) -> Self {
+        let (prompt, allow_cache) = crate::protocols::spec::extract_json_affinity(route, body);
+        Self {
+            prompt,
+            kv,
+            loads: None,
+            allow_affinity: allow_cache
+                && crate::request_identity::allows_affinity_for_turn(headers),
+            colocated,
+            route,
+        }
+    }
+}
+
 /// Core trait for load balancing policies
 ///
 /// This trait provides a unified interface for implementing routing algorithms
 /// that can work with both regular single-worker selection and PD dual-worker selection.
 pub trait LoadBalancingPolicy: Send + Sync + Debug {
+    fn on_worker_removed(&self, _worker: &Arc<dyn Worker>) {}
+
+    #[doc(hidden)]
+    fn uses_kv_discovery(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn allows_kv_discovery(&self, _worker_url: &str) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn register_kv_worker(
+        &self,
+        _worker: &dyn Worker,
+        _info: Option<&crate::kv_index::WorkerKvInfo>,
+        _matches: Option<Arc<dyn TieredMatchProvider>>,
+    ) {
+    }
+
+    #[doc(hidden)]
+    fn unregister_kv_worker(&self, _worker_url: &str) {}
+
     /// Select a single worker from the available workers
     ///
     /// This is used for regular routing mode where requests go to a single worker.
@@ -102,6 +173,25 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         let _selection = context.lock.lock();
         let idx = self.select_worker_with_headers(workers, request_text, headers)?;
         Some((idx, WorkerLoadGuard::new(workers[idx].as_ref())))
+    }
+
+    /// Select with optional affinity metadata and request-scoped tracking.
+    #[doc(hidden)]
+    fn select_request(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        request_text: Option<&str>,
+        headers: Option<&RequestHeaders>,
+        _context: &RoutingContext<'_>,
+    ) -> Option<(usize, Option<RequestTracker>)> {
+        self.select_worker_with_headers(workers, request_text, headers)
+            .map(|idx| (idx, None))
+    }
+
+    /// Request typed affinity metadata only when the policy consumes it.
+    #[doc(hidden)]
+    fn needs_affinity_prompt(&self) -> bool {
+        false
     }
 
     /// Select a pair of workers (prefill and decode) for PD routing

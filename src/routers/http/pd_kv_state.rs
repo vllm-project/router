@@ -13,21 +13,57 @@ use crate::policies::{
     kv_aware_ops, KvAwareOps, KvAwarePolicy, LoadBalancingPolicy, PrefillWorkEstimate, PromptHashes,
 };
 use axum::http::HeaderMap;
+use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
 
 // The supervisor owns the refresh and recovery deadlines for each source.
 const REFRESH_TICK: Duration = Duration::from_secs(1);
 
-type StagePool<'a> = (&'a [Arc<dyn Worker>], Option<&'a dyn KvAwareOps>);
+type StagePool<'a> = (&'a [Arc<dyn Worker>], Option<&'a dyn LoadBalancingPolicy>);
 
 #[derive(PartialEq, Eq)]
 struct TargetRegistration {
+    worker_id: usize,
     revision: u64,
     decode: bool,
+}
+
+pub(super) fn parse_worker_pairs(
+    pairs: &HashMap<String, Vec<String>>,
+) -> Option<HashMap<String, HashSet<String>>> {
+    (!pairs.is_empty()).then(|| {
+        pairs
+            .iter()
+            .map(|(prefill, decodes)| (prefill.clone(), decodes.iter().cloned().collect()))
+            .collect()
+    })
+}
+
+/// Match Prefill workers with their configured Decode workers.
+pub(super) fn allowed_worker_pairs(
+    configured: Option<&HashMap<String, HashSet<String>>>,
+    prefill: &[Arc<dyn Worker>],
+    decode: &[Arc<dyn Worker>],
+) -> Option<HashSet<(PdEndpoint, PdEndpoint)>> {
+    let configured = configured?;
+    let mut allowed = HashSet::new();
+    for p in prefill {
+        for d in decode {
+            if configured
+                .get(p.base_url())
+                .is_some_and(|decodes| decodes.contains(d.base_url()))
+            {
+                allowed.insert((
+                    PdEndpoint::for_worker(p.as_ref()),
+                    PdEndpoint::for_worker(d.as_ref()),
+                ));
+            }
+        }
+    }
+    Some(allowed)
 }
 
 pub(super) struct PdKvState {
@@ -39,11 +75,11 @@ pub(super) struct PdKvState {
     decode_policy: Option<Arc<dyn LoadBalancingPolicy>>,
     // Serializes updates to the target bindings in both policies.
     targets: Mutex<HashMap<String, TargetRegistration>>,
-    worker_pairs: Option<HashMap<String, HashSet<String>>>,
+    has_worker_pairs: bool,
     allow_hybrid_layouts: bool,
     nixl_decode_replay: bool,
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
-    credit_gate: Mutex<()>,
+    credit_gate: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for PdKvState {
@@ -69,12 +105,7 @@ impl PdKvState {
         allow_hybrid_layouts: bool,
     ) -> Arc<Self> {
         let mut state = Self::new_with_statics(client, sources);
-        state.worker_pairs = (!pairs.is_empty()).then(|| {
-            pairs
-                .into_iter()
-                .map(|(prefill, decodes)| (prefill, decodes.into_iter().collect()))
-                .collect()
-        });
+        state.has_worker_pairs = !pairs.is_empty();
         state.api_key = api_key;
         state.allow_hybrid_layouts = allow_hybrid_layouts;
         state.nixl_decode_replay = connector == KvConnector::Nixl;
@@ -124,36 +155,12 @@ impl PdKvState {
             prefill_policy: None,
             decode_policy: None,
             targets: Mutex::new(HashMap::new()),
-            worker_pairs: None,
+            has_worker_pairs: false,
             allow_hybrid_layouts: true,
             nixl_decode_replay: false,
             #[cfg(all(test, feature = "cpu", feature = "ready"))]
-            credit_gate: Mutex::new(()),
+            credit_gate: tokio::sync::Mutex::new(()),
         }
-    }
-
-    /// Match Prefill workers with their configured Decode workers.
-    pub(super) fn allowed_worker_pairs(
-        &self,
-        prefill: &[Arc<dyn Worker>],
-        decode: &[Arc<dyn Worker>],
-    ) -> Option<HashSet<(PdEndpoint, PdEndpoint)>> {
-        let configured = self.worker_pairs.as_ref()?;
-        let mut allowed = HashSet::new();
-        for p in prefill {
-            for d in decode {
-                if configured
-                    .get(p.base_url())
-                    .is_some_and(|decodes| decodes.contains(d.base_url()))
-                {
-                    allowed.insert((
-                        PdEndpoint::for_worker(p.as_ref()),
-                        PdEndpoint::for_worker(d.as_ref()),
-                    ));
-                }
-            }
-        }
-        Some(allowed)
     }
 
     /// Refresh both stages together so one stage cannot retire a source
@@ -174,8 +181,14 @@ impl PdKvState {
         let Some(registry) = &self.registry else {
             return;
         };
-        let prefill_policy = self.prefill_policy.as_deref().and_then(kv_aware_ops);
-        let decode_policy = self.decode_policy.as_deref().and_then(kv_aware_ops);
+        let prefill_policy = self
+            .prefill_policy
+            .as_deref()
+            .filter(|policy| policy.uses_kv_discovery());
+        let decode_policy = self
+            .decode_policy
+            .as_deref()
+            .filter(|policy| policy.uses_kv_discovery());
         let prefill = registry.get_prefill_workers();
         let decode = registry.get_decode_workers();
         self.bind_pools([
@@ -187,23 +200,22 @@ impl PdKvState {
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    async fn bind(&self, workers: &[Arc<dyn Worker>], policy: &dyn KvAwareOps) {
+    async fn bind(&self, workers: &[Arc<dyn Worker>], policy: &dyn LoadBalancingPolicy) {
         self.bind_pools([(workers, Some(policy)), (&[], None)])
             .await;
     }
 
     async fn bind_pools(&self, pools: [StagePool<'_>; 2]) {
-        let bases: HashSet<String> = pools
-            .iter()
-            .filter(|(_, policy)| policy.is_some())
-            .flat_map(|(workers, _)| workers.iter().map(|worker| worker.base_url().to_owned()))
-            .collect();
-        let (prefill, prefill_policy) = pools[0];
-        let prefill_bases = prefill
-            .iter()
-            .filter(|_| prefill_policy.is_some())
-            .map(|worker| worker.base_url().to_owned())
-            .collect();
+        let stage_bases = |(workers, policy): StagePool<'_>| -> HashSet<String> {
+            workers
+                .iter()
+                .filter(|w| policy.is_some_and(|p| p.allows_kv_discovery(w.base_url())))
+                .map(|w| w.base_url().to_owned())
+                .collect()
+        };
+        let prefill_bases = stage_bases(pools[0]);
+        let mut bases = stage_bases(pools[1]);
+        bases.extend(prefill_bases.iter().cloned());
         let plain_only = if self.allow_hybrid_layouts {
             HashSet::new()
         } else {
@@ -214,7 +226,7 @@ impl PdKvState {
             .refresh_workers(&bases, &plain_only, &prefill_bases)
             .await;
 
-        let mut targets = self.targets.lock().await;
+        let mut targets = self.targets.lock();
         // A source probe may outlive the worker it started for.
         let is_current = |worker: &Arc<dyn Worker>| {
             self.registry.as_ref().is_none_or(|registry| {
@@ -242,29 +254,37 @@ impl PdKvState {
                 if still_registered {
                     return true;
                 }
-                policy.unregister_worker(url);
+                policy.unregister_kv_worker(url);
             }
             false
         });
         for (stage, (workers, policy)) in pools.into_iter().enumerate() {
             let Some(policy) = policy else { continue };
-            for worker in workers.iter().filter(|worker| is_current(worker)) {
+            for worker in workers
+                .iter()
+                .filter(|worker| policy.allows_kv_discovery(worker.url()) && is_current(worker))
+            {
                 let registration = registrations.get(worker.base_url());
                 let target = TargetRegistration {
+                    worker_id: Arc::as_ptr(worker) as *const () as usize,
                     revision: registration.map_or(0, |registration| registration.revision),
                     decode: stage == 1,
                 };
                 if targets.get(worker.url()) == Some(&target) {
                     continue;
                 }
-                policy.unregister_worker(worker.url());
+                policy.unregister_kv_worker(worker.url());
                 let info = registration.and_then(|registration| registration.info.as_ref());
+                let rank = crate::backend::parse_dp_rank(worker.url())
+                    .or_else(|| worker.dp_rank().and_then(|rank| u32::try_from(rank).ok()))
+                    .or_else(|| info.and_then(|info| info.default_rank))
+                    .unwrap_or(0);
                 let provider = info
-                    .filter(|info| info.ranks.contains(&(worker.dp_rank().unwrap_or(0) as u32)))
+                    .filter(|info| info.ranks.contains(&rank))
                     .and_then(|_| {
                         registration.and_then(|registration| registration.provider.clone())
                     });
-                policy.register_worker(worker.as_ref(), info, provider);
+                policy.register_kv_worker(worker.as_ref(), info, provider);
                 targets.insert(worker.url().to_owned(), target);
             }
         }
@@ -294,9 +314,9 @@ impl PdKvState {
         )
     }
 
-    pub(super) async fn unregister_worker(&self, url: &str, policy: &dyn KvAwareOps) {
-        let mut targets = self.targets.lock().await;
-        policy.unregister_worker(url);
+    pub(super) fn unregister_worker(&self, url: &str, policy: &dyn LoadBalancingPolicy) {
+        let mut targets = self.targets.lock();
+        policy.unregister_kv_worker(url);
         targets.remove(url);
         let base = super::dp_utils::parse_worker_url(url).0;
         let base_still_live = self.registry.as_ref().is_some_and(|registry| {
@@ -360,7 +380,7 @@ impl PdKvState {
         // always falls back - after paying for the slowest render. Require the whole set.
         // Decode pricing also never renders on non-gRPC pools: only gRPC router_prompts
         // and direct token-id prompts price without a `/render` fan-out.
-        let decode_expected = (!defer_decode || self.worker_pairs.is_some())
+        let decode_expected = (!defer_decode || self.has_worker_pairs)
             && kv_aware_ops(decode_policy.as_ref()).is_some();
         let decode_requires_render =
             router_prompts.is_none() && http_input_requires_render(request, route);
@@ -670,10 +690,9 @@ mod kv_input_tests {
 
     #[tokio::test]
     async fn configured_worker_pairs_restrict_hybrid_and_preserve_full_workers() {
-        let mut state = PdKvState::new(Client::new());
-        state.worker_pairs = Some(HashMap::from([
-            ("http://p0".into(), HashSet::from(["http://d0".into()])),
-            ("http://p1".into(), HashSet::from(["http://d1".into()])),
+        let configured = parse_worker_pairs(&HashMap::from([
+            ("http://p0".into(), vec!["http://d0".into()]),
+            ("http://p1".into(), vec!["http://d1".into()]),
         ]));
         let workers = |prefix: &str| -> Vec<Arc<dyn Worker>> {
             (0..2)
@@ -687,7 +706,7 @@ mod kv_input_tests {
         };
         let p = workers("p");
         let d = workers("d");
-        let pairs = state.allowed_worker_pairs(&p, &d).unwrap();
+        let pairs = allowed_worker_pairs(configured.as_ref(), &p, &d).unwrap();
         assert_eq!(
             pairs,
             HashSet::from([
@@ -806,9 +825,7 @@ mod kv_input_tests {
             if let Some(auth) = forwarded_auth {
                 headers.insert("authorization", auth.parse().unwrap());
             }
-            state
-                .bind(&workers, kv_aware_ops(policy.as_ref()).unwrap())
-                .await;
+            state.bind(&workers, policy.as_ref()).await;
             let inputs = prepare_prefill(
                 &state,
                 &workers,
@@ -1017,7 +1034,7 @@ mod kv_input_tests {
             ))];
             let tokens: Vec<u32> = (0..33).collect();
             let request = json!({"model":"m", "prompt":tokens});
-            state.bind(&workers, ops).await;
+            state.bind(&workers, policy.as_ref()).await;
             assert_eq!(
                 probes.load(Ordering::Relaxed),
                 if static_source { 0 } else { 3 }
@@ -1116,19 +1133,16 @@ mod kv_input_tests {
             .await
             .expect("source probe did not start");
         registry.remove_by_url(&url).unwrap();
-        tokio::time::timeout(
-            Duration::from_millis(500),
-            state.unregister_worker(&url, policy.as_ref()),
-        )
-        .await
-        .expect("worker removal must finish while the source probe is blocked");
+        state.unregister_worker(&url, policy.as_ref());
         if replace {
-            let worker = Arc::new(BasicWorker::new(url.clone(), WorkerType::Decode));
+            let worker: Arc<dyn Worker> =
+                Arc::new(BasicWorker::new(url.clone(), WorkerType::Decode));
             registry.register(worker.clone());
-            policy.register_worker(worker.as_ref(), None, None);
-            state.targets.lock().await.insert(
+            policy.register_kv_worker(worker.as_ref(), None, None);
+            state.targets.lock().insert(
                 url.clone(),
                 TargetRegistration {
+                    worker_id: Arc::as_ptr(&worker) as *const () as usize,
                     revision: 1,
                     decode: true,
                 },
@@ -1140,7 +1154,6 @@ mod kv_input_tests {
             state
                 .targets
                 .lock()
-                .await
                 .get(&url)
                 .map(|binding| binding.revision),
             replace.then_some(1),
@@ -1333,7 +1346,7 @@ mod kv_input_tests {
         state.bind_refresh().await;
         // A stale refresh snapshot must not revive the removed worker.
         registry.remove_by_url(removed.url());
-        state.unregister_worker(removed.url(), decode_kv).await;
+        state.unregister_worker(removed.url(), decode_policy.as_ref());
         state.bind_refresh().await;
         assert!(
             state

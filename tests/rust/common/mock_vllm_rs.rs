@@ -70,7 +70,12 @@ pub struct MockVllmRs {
     pub aborts: Arc<Mutex<Vec<String>>>,
     /// After `hold_after` recorded requests, wait until [`HoldGate::release`].
     pub hold: Option<HoldGate>,
+    /// Before sending the final frame of a multi-frame stream, wait until [`HoldGate::release`].
+    pub hold_finish: Option<HoldGate>,
     pub kv_block_size: u32,
+    pub instance_id: String,
+    pub model_id: String,
+    pub data_parallel_size: Option<u32>,
 }
 
 /// Blocks requests after the first `hold_after` ones until [`HoldGate::release`].
@@ -80,6 +85,7 @@ pub struct MockVllmRs {
 #[derive(Clone)]
 pub struct HoldGate {
     hold_after: usize,
+    hold_limit: usize,
     seen: Arc<AtomicUsize>,
     released: Arc<watch::Sender<bool>>,
 }
@@ -91,10 +97,17 @@ impl HoldGate {
         gate
     }
 
+    pub fn hold_once() -> Self {
+        let mut gate = Self::hold_all();
+        gate.hold_limit = 1;
+        gate
+    }
+
     pub fn new(hold_after: usize) -> Self {
         let (released, _) = watch::channel(false);
         Self {
             hold_after,
+            hold_limit: usize::MAX,
             seen: Arc::new(AtomicUsize::new(0)),
             released: Arc::new(released),
         }
@@ -106,7 +119,10 @@ impl HoldGate {
 
     pub async fn wait(&self) {
         let seen = self.seen.fetch_add(1, Ordering::SeqCst);
-        if self.hold_after == 0 || seen < self.hold_after {
+        if self.hold_after == 0
+            || seen < self.hold_after
+            || seen - self.hold_after >= self.hold_limit
+        {
             return;
         }
         let mut released = self.released.subscribe();
@@ -133,7 +149,11 @@ impl Default for MockVllmRs {
             aborted_finishes_remaining: Arc::new(AtomicUsize::new(0)),
             aborts: Arc::new(Mutex::new(Vec::new())),
             hold: None,
+            hold_finish: None,
             kv_block_size: 0,
+            instance_id: String::new(),
+            model_id: "mock-model".to_string(),
+            data_parallel_size: None,
         }
     }
 }
@@ -168,7 +188,7 @@ impl MockVllmRsServer {
         .await
     }
 
-    async fn spawn_with_control(
+    pub async fn spawn_with_control(
         state: MockVllmRs,
         kv_event_sources: Option<KvEventSourcesResponse>,
     ) -> Self {
@@ -333,30 +353,32 @@ impl Inference for MockVllmRs {
         }
 
         let (tx, rx) = mpsc::channel(4);
-        let frames = self
+        let mut frames = self
             .frames
             .clone()
             .unwrap_or_else(|| vec![(self.reply_text.clone(), vec![7, 8, 9])]);
+        let finish_reason = if self
+            .aborted_finishes_remaining
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            frames.truncate(1);
+            finish_info::FinishReason::Aborted
+        } else {
+            finish_info::FinishReason::Stop
+        };
         let n_prompt = token_ids.len() as u32;
         let finish_kv = self
             .finish_kv_transfer_params
             .as_ref()
             .map(|params| json_to_proto_struct(params).expect("JSON object"));
         let reply_delay = self.reply_delay;
+        let hold_finish = self.hold_finish.clone();
         let cancelled = self.cancelled.clone();
         let fail_stream = self
             .stream_failures_remaining
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok();
-        let finish_reason = if self
-            .aborted_finishes_remaining
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-            .is_ok()
-        {
-            finish_info::FinishReason::Aborted
-        } else {
-            finish_info::FinishReason::Stop
-        };
         tokio::spawn(async move {
             tokio::select! {
                 _ = tokio::time::sleep(reply_delay) => {}
@@ -382,6 +404,14 @@ impl Inference for MockVllmRs {
             let total: u32 = frames.iter().map(|(_, ids)| ids.len() as u32).sum();
             let mut finish_kv = finish_kv;
             for (index, (text, token_ids)) in frames.into_iter().enumerate() {
+                if index == last && last > 0 {
+                    if let Some(hold) = &hold_finish {
+                        tokio::select! {
+                            _ = hold.wait() => {}
+                            _ = tx.closed() => break,
+                        }
+                    }
+                }
                 let finish_info = (index == last).then(|| FinishInfo {
                     num_output_tokens: total,
                     finish_reason: finish_reason as i32,
@@ -431,8 +461,13 @@ macro_rules! mock_control {
                 &self,
                 _request: Request<pb::GetModelInfoRequest>,
             ) -> Result<Response<pb::ModelInfo>, Status> {
+                let model_id = if self.model_id.is_empty() {
+                    "mock-model".into()
+                } else {
+                    self.model_id.clone()
+                };
                 Ok(Response::new(pb::ModelInfo {
-                    model_id: "mock-model".into(),
+                    model_id,
                     supports_token_ids_input: true,
                     ..Default::default()
                 }))
@@ -444,7 +479,15 @@ macro_rules! mock_control {
             ) -> Result<Response<pb::ServerInfo>, Status> {
                 Ok(Response::new(pb::ServerInfo {
                     engine_version: "mock".into(),
+                    instance_id: self.instance_id.clone(),
                     kv_block_size: self.kv_block_size,
+                    parallelism: self.data_parallel_size.map(|data_parallel_size| {
+                        pb::ParallelismInfo {
+                            data_parallel_size,
+                            tensor_parallel_size: 1,
+                            ..Default::default()
+                        }
+                    }),
                     ..Default::default()
                 }))
             }

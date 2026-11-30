@@ -1,0 +1,7 @@
+{
+    "ttft_slo_secs": 1.0,
+    "ttft_slo_secs_per_1k_tokens": 0.0625,
+    "attention_crossover_tokens": 16384.0,
+    "max_tree_size": 67108864,
+    "eviction_interval_secs": 30
+}

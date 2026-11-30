@@ -1,5 +1,7 @@
 use crate::core::Worker;
-use crate::policies::{AffinityKey, AffinityRecord, RequestHeaders};
+use crate::policies::{
+    AffinityKey, AffinityRecord, RequestHeaders, RequestTracker, RoutingContext,
+};
 use axum::body::Body;
 use futures_util::StreamExt;
 use parking_lot::Mutex;
@@ -197,6 +199,7 @@ pub struct PdRequestContext<'a> {
     /// immediately before Decode is selected. `None` keeps Decode on full
     /// context tokens, or on request counts when those are unknown too.
     pub decode_context: Option<&'a HashMap<String, u64>>,
+    pub(crate) smetric_context: Option<&'a RoutingContext<'a>>,
     pub route: &'a str,
     /// True when this admission is a health probe: it takes a pair but starts
     /// no sequence, so it must not reserve Decode occupancy.
@@ -210,7 +213,7 @@ fn prompt_tokens(prefill: &StageDecision) -> Option<u64> {
         .map(|new| new.saturating_add(prefill.credited_prefix_tokens.unwrap_or(0)))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct StageDecision {
     pub fallback_reason: Option<&'static str>,
     pub credited_prefix_tokens: Option<u64>,
@@ -225,9 +228,10 @@ pub struct StageDecision {
     /// Held binding reference for this stage's decision; the admission
     /// attempt releases it on cleanup.
     pub affinity: Option<Arc<AffinityRecord>>,
+    pub(super) prefill_tracker: Option<RequestTracker>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PdSelection {
     pub prefill: StageDecision,
     pub decode: StageDecision,
@@ -290,7 +294,8 @@ impl PdLoadManager {
         charge_decode: bool,
     ) -> Option<(PdSelection, PdAttempt)> {
         let mut loads = self.loads.lock();
-        let selection = select(&loads)?;
+        let mut selection = select(&loads)?;
+        let prefill_tracker = selection.prefill.prefill_tracker.take();
         let prefill = &selection.prefill;
         let decode = &selection.decode;
         let prompt = prompt_tokens(prefill);
@@ -335,6 +340,7 @@ impl PdLoadManager {
             decode_prompt_tokens: prompt,
             state: Mutex::new(AttemptState {
                 prefill: true,
+                prefill_tracker,
                 decode: decode_state,
                 decode_endpoint,
                 affinity,
@@ -394,6 +400,7 @@ impl PdLoadManager {
         &self,
         prefill_worker: Arc<dyn Worker>,
         decode_worker: Arc<dyn Worker>,
+        prefill_tracker: Option<RequestTracker>,
     ) -> PdAttempt {
         let prefill = PdEndpoint::for_worker(prefill_worker.as_ref());
         let decode = PdEndpoint::for_worker(decode_worker.as_ref());
@@ -422,6 +429,7 @@ impl PdLoadManager {
 
             state: Mutex::new(AttemptState {
                 prefill: true,
+                prefill_tracker,
                 decode: DecodeState::Pending,
                 decode_endpoint: Some(decode),
                 affinity: None,
@@ -445,6 +453,7 @@ enum DecodeState {
 #[derive(Debug)]
 struct AttemptState {
     prefill: bool,
+    prefill_tracker: Option<RequestTracker>,
     decode: DecodeState,
     /// Committed decode endpoint; `None` while the commitment is deferred.
     decode_endpoint: Option<PdEndpoint>,
@@ -487,29 +496,39 @@ impl AttemptInner {
 }
 
 impl AttemptInner {
-    fn finish_prefill(&self) {
-        let mut state = self.state.lock();
-        if !state.prefill {
-            return;
-        }
-        let mut loads = self.loads.lock();
-        let key = (Stage::Prefill, self.prefill.clone());
-        if let Some(load) = loads.get_mut(&key) {
-            load.prefill_requests -= 1;
-            if let Some(tokens) = self.prefill_tokens {
-                load.active_prefill_tokens -= tokens;
+    fn finish_prefill_outcome(&self, succeeded: bool) {
+        let (tracker, worker) = {
+            let mut state = self.state.lock();
+            let tracker = state.prefill_tracker.take();
+            if !state.prefill {
+                (tracker, None)
             } else {
-                load.unknown_prefill_requests -= 1;
+                let mut loads = self.loads.lock();
+                let key = (Stage::Prefill, self.prefill.clone());
+                if let Some(load) = loads.get_mut(&key) {
+                    load.prefill_requests -= 1;
+                    if let Some(tokens) = self.prefill_tokens {
+                        load.active_prefill_tokens -= tokens;
+                    } else {
+                        load.unknown_prefill_requests -= 1;
+                    }
+                    load.publish(Stage::Prefill, &self.prefill);
+                    if load.idle() {
+                        loads.remove(&key);
+                    }
+                }
+                state.prefill = false;
+                (tracker, self.prefill_worker.lock().clone())
             }
-            load.publish(Stage::Prefill, &self.prefill);
-            if load.idle() {
-                loads.remove(&key);
-            }
-        }
-        if let Some(worker) = self.prefill_worker.lock().as_ref() {
+        };
+        if let Some(worker) = worker {
             worker.decrement_load();
         }
-        state.prefill = false;
+        if let Some(mut tracker) = tracker {
+            if succeeded {
+                tracker.on_first_token();
+            }
+        }
     }
 
     fn begin_decode(&self) {
@@ -589,7 +608,7 @@ impl AttemptInner {
 
 impl Drop for AttemptInner {
     fn drop(&mut self) {
-        self.finish_prefill();
+        self.finish_prefill_outcome(false);
         self.finish_decode();
         // Restart the binding's idle clock after this attempt finishes.
         if let Some(record) = self.state.lock().affinity.take() {
@@ -660,8 +679,13 @@ impl PdAttempt {
     pub(super) fn decode_endpoint(&self) -> Option<PdEndpoint> {
         self.0.state.lock().decode_endpoint.clone()
     }
+
+    pub(crate) fn finish_prefill_outcome(&self, succeeded: bool) {
+        self.0.finish_prefill_outcome(succeeded);
+    }
+
     pub fn finish_prefill(&self) {
-        self.0.finish_prefill();
+        self.finish_prefill_outcome(false);
     }
     pub fn begin_decode(&self) {
         self.0.begin_decode();
@@ -670,7 +694,7 @@ impl PdAttempt {
         self.0.finish_decode();
     }
     pub fn release(&self) {
-        self.finish_prefill();
+        self.finish_prefill_outcome(false);
         self.finish_decode();
     }
 

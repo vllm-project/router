@@ -1107,9 +1107,44 @@ impl RoutingMode {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SMetricConfig {
+    /// Base TTFT SLO in seconds (`ttft_slo(L) = ttft_slo_secs + ttft_slo_secs_per_1k_tokens * L / 1000`).
+    #[serde(default)]
+    pub ttft_slo_secs: f64,
+    /// Additional TTFT SLO in seconds per 1,000 prompt tokens.
+    #[serde(default)]
+    pub ttft_slo_secs_per_1k_tokens: f64,
+    /// Context length L_eq (tokens) where quadratic attention cost equals linear FFN/projection
+    /// cost (`cost = n + n * (L - n / 2) / L_eq`). Defaults to 16384; 0 selects a pure linear model.
+    #[serde(default = "default_smetric_attention_crossover_tokens")]
+    pub attention_crossover_tokens: f64,
+    /// Optional fixed processing rate in linear-token equivalents/second (> 0).
+    /// Omit to learn a per-worker rolling P90 rate online from first-token latencies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_rate: Option<f64>,
+    #[serde(default = "default_smetric_tree_size")]
+    pub max_tree_size: usize,
+    #[serde(default = "default_smetric_eviction_interval_secs")]
+    pub eviction_interval_secs: u64,
+}
+
+fn default_smetric_attention_crossover_tokens() -> f64 {
+    16_384.0
+}
+
+fn default_smetric_eviction_interval_secs() -> u64 {
+    30
+}
+
+fn default_smetric_tree_size() -> usize {
+    67_108_864
+}
+
 /// Policy configuration for routing
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[serde(remote = "Self", tag = "type")]
 pub enum PolicyConfig {
     #[serde(rename = "random")]
     Random,
@@ -1172,9 +1207,119 @@ pub enum PolicyConfig {
 
     #[serde(rename = "rendezvous_hash")]
     RendezvousHash,
+
+    #[serde(rename = "smetric")]
+    SMetric {
+        config: Box<SMetricConfig>,
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        static_kv_event_sources: Box<HashMap<String, StaticKvEventSources>>,
+    },
+}
+
+impl Serialize for PolicyConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PolicyConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        match map.get("type").and_then(serde_json::Value::as_str) {
+            Some("smetric") => {
+                map.remove("type");
+                let static_kv_event_sources = map
+                    .remove("static_kv_event_sources")
+                    .filter(|v| !v.is_null())
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(serde::de::Error::custom)?
+                    .unwrap_or_default();
+                let raw = match map.remove("config") {
+                    Some(nested) if map.is_empty() => nested,
+                    Some(_) => {
+                        return Err(serde::de::Error::custom(
+                            "unknown field alongside `config` in smetric policy",
+                        ))
+                    }
+                    None => serde_json::Value::Object(map),
+                };
+                Ok(Self::SMetric {
+                    config: serde_json::from_value(raw).map_err(serde::de::Error::custom)?,
+                    static_kv_event_sources,
+                })
+            }
+            Some("kv_aware") => {
+                let smetric = map
+                    .remove("smetric")
+                    .filter(|v| !v.is_null())
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(serde::de::Error::custom)?;
+                let parsed = Self::deserialize(serde_json::Value::Object(map))
+                    .map_err(serde::de::Error::custom)?;
+                match (smetric, parsed) {
+                    (
+                        Some(config),
+                        Self::KvAware {
+                            static_kv_event_sources,
+                            ..
+                        },
+                    ) => Ok(Self::SMetric {
+                        config,
+                        static_kv_event_sources,
+                    }),
+                    (None, kv) => Ok(kv),
+                    _ => unreachable!(),
+                }
+            }
+            _ => {
+                Self::deserialize(serde_json::Value::Object(map)).map_err(serde::de::Error::custom)
+            }
+        }
+    }
 }
 
 impl PolicyConfig {
+    pub(crate) fn smetric_config(&self) -> Option<&SMetricConfig> {
+        match self {
+            Self::SMetric { config, .. } => Some(config),
+            _ => None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn static_kv_event_sources(&self) -> Option<&HashMap<String, StaticKvEventSources>> {
+        match self {
+            Self::KvAware {
+                static_kv_event_sources,
+                ..
+            }
+            | Self::SMetric {
+                static_kv_event_sources,
+                ..
+            } => Some(static_kv_event_sources),
+            _ => None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn static_kv_event_sources_mut(
+        &mut self,
+    ) -> Option<&mut HashMap<String, StaticKvEventSources>> {
+        match self {
+            Self::KvAware {
+                static_kv_event_sources,
+                ..
+            }
+            | Self::SMetric {
+                static_kv_event_sources,
+                ..
+            } => Some(static_kv_event_sources),
+            _ => None,
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             PolicyConfig::Random => "random",
@@ -1185,6 +1330,7 @@ impl PolicyConfig {
             PolicyConfig::ConsistentHash { .. } => "consistent_hash",
             PolicyConfig::StickyLeastLoaded => "sticky_least_loaded",
             PolicyConfig::RendezvousHash => "rendezvous_hash",
+            PolicyConfig::SMetric { .. } => "smetric",
         }
     }
 }
@@ -1640,6 +1786,68 @@ mod tests {
                 .unwrap()
                 .kv_event_strict_recovery
         );
+    }
+
+    #[test]
+    fn smetric_policy_config_serde_supports_both_entrypoints_and_denies_unknown_fields() {
+        let example: SMetricConfig =
+            serde_json::from_str(include_str!("../../examples/configs/smetric.json")).unwrap();
+        assert_eq!(
+            (
+                example.ttft_slo_secs,
+                example.ttft_slo_secs_per_1k_tokens,
+                example.attention_crossover_tokens,
+                example.prefill_rate,
+                example.max_tree_size,
+                example.eviction_interval_secs,
+            ),
+            (1.0, 0.0625, 16_384.0, None, 67_108_864, 30)
+        );
+
+        let sources = serde_json::json!({
+            "grpc://w:50051": {"endpoints": ["tcp://127.0.0.1:5557"], "block_size": 16, "model": "m"}
+        });
+        for raw in [
+            serde_json::json!({"type": "smetric", "config": {"ttft_slo_secs": 5.0}, "static_kv_event_sources": sources}),
+            serde_json::json!({"type": "smetric", "ttft_slo_secs": 5.0, "static_kv_event_sources": sources}),
+            serde_json::json!({"type": "kv_aware", "smetric": {"ttft_slo_secs": 5.0}, "static_kv_event_sources": sources}),
+        ] {
+            let policy: PolicyConfig = serde_json::from_value(raw).unwrap();
+            assert_eq!(policy.name(), "smetric");
+            assert_eq!(policy.smetric_config().unwrap().ttft_slo_secs, 5.0);
+            assert!(policy
+                .static_kv_event_sources()
+                .unwrap()
+                .contains_key("grpc://w:50051"));
+            let round_trip: PolicyConfig =
+                serde_json::from_value(serde_json::to_value(&policy).unwrap()).unwrap();
+            assert_eq!(round_trip.smetric_config(), policy.smetric_config());
+        }
+
+        for plain_kv in [
+            serde_json::json!({"type": "kv_aware"}),
+            serde_json::json!({"type": "kv_aware", "smetric": null}),
+        ] {
+            let parsed: PolicyConfig = serde_json::from_value(plain_kv).unwrap();
+            assert!(
+                matches!(parsed, PolicyConfig::KvAware { .. }) && parsed.smetric_config().is_none()
+            );
+            let round_trip: PolicyConfig =
+                serde_json::from_value(serde_json::to_value(&parsed).unwrap()).unwrap();
+            assert!(matches!(round_trip, PolicyConfig::KvAware { .. }));
+        }
+
+        for invalid in [
+            serde_json::json!({"type": "smetric", "TTFT_SLO_SECS": 1.0}),
+            serde_json::json!({"type": "smetric", "config": {"ttft_slo_secs": 1.0}, "extra": 1}),
+            serde_json::json!({"type": "kv_aware", "smetric": {"TTFT_SLO_SECS": 1.0}}),
+            serde_json::json!({"type": "kv_aware", "smetric": {"ttft_slo_secs": 1.0}, "router_temperature": "bad"}),
+        ] {
+            assert!(
+                serde_json::from_value::<PolicyConfig>(invalid.clone()).is_err(),
+                "expected error for {invalid}"
+            );
+        }
     }
 
     #[test]

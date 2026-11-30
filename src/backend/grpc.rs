@@ -563,7 +563,7 @@ async fn stream_openai(
         request_timeout,
         mut stages,
         t_req,
-        on_first_output: _,
+        on_first_output,
         fail_on_abort: _,
         abort,
         observer,
@@ -580,6 +580,7 @@ async fn stream_openai(
                 .map(|t| decode_stream(&**t, prompt_ids.as_ref(), skip_special));
             let mut first = true;
             let mut first_token_logged = false;
+            let mut first_output_seen = false;
             let mut prompt_tokens = n_prompt_tokens as u32;
             let mut engine_prompt_tokens: Option<u32> = None;
             let mut completion_tokens = 0u32;
@@ -635,6 +636,12 @@ async fn stream_openai(
                                 }
                             };
                         let generated_output = has_generated_output(&msg, &text);
+                        notify_first_output(
+                            &msg,
+                            &text,
+                            &mut first_output_seen,
+                            on_first_output.as_ref(),
+                        );
                         if !first_token_logged && !text.is_empty() {
                             stages["first_token_ms"] =
                                 serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
@@ -934,12 +941,7 @@ fn notify_first_output(
     first_output_seen: &mut bool,
     callback: Option<&FirstOutputCallback>,
 ) {
-    let aborted = msg
-        .outputs
-        .as_ref()
-        .and_then(|output| output.finish_info.as_ref())
-        .is_some_and(|finish| finish.finish_reason == FinishReason::Aborted as i32);
-    if !*first_output_seen && !aborted && has_generated_output(msg, text) {
+    if !*first_output_seen && has_generated_output(msg, text) {
         *first_output_seen = true;
         if let Some(callback) = callback {
             callback();
@@ -993,7 +995,11 @@ fn output_text_and_finish(
 
 fn has_generated_output(msg: &super::pb::GenerateResponse, text: &str) -> bool {
     msg.outputs.as_ref().is_some_and(|outputs| {
-        outputs.num_tokens > 0 || !outputs.token_ids.is_empty() || !text.is_empty()
+        let aborted = outputs
+            .finish_info
+            .as_ref()
+            .is_some_and(|finish| finish.finish_reason == FinishReason::Aborted as i32);
+        !aborted && (outputs.num_tokens > 0 || !outputs.token_ids.is_empty() || !text.is_empty())
     })
 }
 
@@ -1052,13 +1058,14 @@ mod tests {
             }),
             prompt_info: None,
         };
+        assert!(!has_generated_output(&aborted, "flushed"));
         let decode_started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let decode_started_callback = decode_started.clone();
         let callback: FirstOutputCallback = Arc::new(move || {
             decode_started_callback.fetch_add(1, Ordering::Relaxed);
         });
         let mut first_output_seen = false;
-        notify_first_output(&aborted, "", &mut first_output_seen, Some(&callback));
+        notify_first_output(&aborted, "flushed", &mut first_output_seen, Some(&callback));
         assert!(!first_output_seen);
         assert_eq!(decode_started.load(Ordering::Relaxed), 0);
     }

@@ -75,6 +75,10 @@ pub struct ServerInfo {
     /// Engine revision used to interpret versioned cache lookup rules.
     #[serde(skip)]
     pub(crate) vllm_version: Option<(u32, u32)>,
+    /// Confirmed single-DP rank when an unpinned worker has `data_parallel_size == 1`
+    /// or declares a single static endpoint.
+    #[serde(skip)]
+    pub(crate) default_rank: Option<u32>,
     /// `--served-model-name` aliases, so the router can tell a base-model alias
     /// from a LoRA adapter selected through the request's `model`.
     #[serde(default)]
@@ -148,6 +152,7 @@ pub struct WorkerKvInfo {
     pub instance_id: String,
     pub block_size: Option<u32>,
     pub ranks: Vec<u32>,
+    pub(crate) default_rank: Option<u32>,
     /// Cache identity shared by every worker feeding the same placement index.
     /// Absent when discovery cannot create an index for this worker.
     pub cache_key: Option<CacheKey>,
@@ -401,6 +406,9 @@ impl KvIndexSupervisor {
                 ));
             };
             sources.extend(new_sources);
+            if let Ok(info) = &mut merged.server_info {
+                info.default_rank = None;
+            }
             if merged
                 .model_id
                 .as_ref()
@@ -600,8 +608,18 @@ impl KvIndexSupervisor {
         let (base, _) = split_worker_rank(worker_url);
         let api_key = self.api_key.as_deref();
         let grpc = crate::backend::is_grpc_url(base);
-        let (sources, (model, base_models)) =
-            tokio::join!(fetch_kv_event_sources(&self.client, base, api_key), async {
+        let (sources, server, (model, base_models)) = tokio::join!(
+            fetch_kv_event_sources(&self.client, base, api_key),
+            async {
+                if grpc {
+                    crate::backend::control::get_grpc_server_info(base, CONTROL_TIMEOUT)
+                        .await
+                        .ok()
+                } else {
+                    None
+                }
+            },
+            async {
                 if let Some(model) = discovery
                     .model_id
                     .as_ref()
@@ -627,8 +645,16 @@ impl KvIndexSupervisor {
                         Some(base_model_names(&models)),
                     )
                 }
-            },);
+            },
+        );
         discovery.base_models = base_models;
+        if let (Ok(info), Some(server)) = (&mut discovery.server_info, server) {
+            info.default_rank = grpc_default_rank(&server);
+            if !server.instance_id.is_empty() {
+                info.instance_id = Some(server.instance_id);
+            }
+            info.vllm_version = probe::parse_vllm_version(&server.engine_version);
+        }
         let Ok(sources) = sources else {
             discovery.sources = sources;
             return discovery;
@@ -824,6 +850,14 @@ fn failed_hybrid_discovery(probe: SourcesProbe, error: String) -> WorkerDiscover
     }
 }
 
+fn grpc_default_rank(server: &crate::backend::pb::ServerInfo) -> Option<u32> {
+    server
+        .parallelism
+        .as_ref()
+        .filter(|parallelism| parallelism.data_parallel_size == 1)
+        .map(|parallelism| parallelism.data_parallel_rank)
+}
+
 impl Drop for KvIndexSupervisor {
     fn drop(&mut self) {
         self.shutdown();
@@ -845,6 +879,7 @@ async fn discover_worker(
         );
         let model_id = grpc_model_id(model);
         let server_info = server.map(|server| ServerInfo {
+            default_rank: grpc_default_rank(&server),
             model_id: model_id.as_ref().ok().and_then(Clone::clone),
             instance_id: (!server.instance_id.is_empty()).then_some(server.instance_id),
             kv_block_size: (server.kv_block_size != 0).then_some(server.kv_block_size),
@@ -895,7 +930,7 @@ pub(crate) fn split_worker_rank(worker_url: &str) -> (&str, Option<u32>) {
 fn static_worker_discovery(worker_url: &str, config: &StaticKvEventSources) -> WorkerDiscovery {
     let model = config.model.trim().to_owned();
     let (_, rank_suffix) = split_worker_rank(worker_url);
-    let server_info = ServerInfo {
+    let mut server_info = ServerInfo {
         // Model/block size are declarations; the registry URL is not a boot ID.
         model_id: Some(model.clone()),
         instance_id: Some(worker_url.to_owned()),
@@ -922,6 +957,9 @@ fn static_worker_discovery(worker_url: &str, config: &StaticKvEventSources) -> W
             hybrid: config.hybrid.clone(),
             assumed_plain_full: false,
         };
+    }
+    if rank_suffix.is_none() && config.endpoints.len() == 1 {
+        server_info.default_rank = Some(0);
     }
     let sources = config
         .endpoints

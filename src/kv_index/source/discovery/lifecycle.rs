@@ -250,6 +250,28 @@ impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
         true
     }
 
+    fn is_target_ready(&self, target: &crate::kv_index::RoutableTarget) -> bool {
+        self.indexes.get(&target.dp_rank).is_some_and(|index| {
+            self.lifecycle.trusted(&self.lifecycle.state.lock())
+                && crate::policies::TieredMatchProvider::is_target_ready(index.as_ref(), target)
+        })
+    }
+
+    fn is_cold_miss_verified(
+        &self,
+        target: &crate::kv_index::RoutableTarget,
+        lora_name: Option<&str>,
+    ) -> bool {
+        self.indexes.get(&target.dp_rank).is_some_and(|index| {
+            self.lifecycle.trusted(&self.lifecycle.state.lock())
+                && crate::policies::TieredMatchProvider::is_cold_miss_verified(
+                    index.as_ref(),
+                    target,
+                    lora_name,
+                )
+        })
+    }
+
     fn nixl_decode_credit(&self, rank: u32, prompt_len: usize, reused: u64) -> u64 {
         self.indexes
             .get(&rank)

@@ -237,6 +237,7 @@ The router supports multiple load balancing policies:
 | `power_of_two` | Picks least loaded of two random workers | No | Load-sensitive workloads |
 | `cache_aware` | Optimizes for prefix cache hits | Yes | Repeated prompts, few-shot |
 | [`kv_aware`](docs/load_balancing/kv_aware.md) | Scores observed KV reuse and worker load | Optional | Full and hybrid attention in colocated and P/D deployments |
+| `smetric` | Alias for KV-aware SMetric selection: estimated prefill work with TTFT-gated prefix reuse | Yes (conditional) | Text-based agent workloads |
 
 ```bash
 # Example: Using consistent_hash with HTTP header for session affinity

@@ -19,6 +19,7 @@ pub(crate) const CLAUDE_PARENT_AGENT_HEADER: &str = "x-claude-code-parent-agent-
 pub(crate) const CODEX_SESSION_HEADER: &str = "session-id";
 pub(crate) const CODEX_THREAD_HEADER: &str = "thread-id";
 pub(crate) const GENERIC_SESSION_HEADER: &str = "x-session-id";
+pub(crate) const SESSION_TURN_HEADER: &str = "x-session-turn";
 
 /// Provenance of a stable identity. Affinity routing preserves the source
 /// kind so identical identifiers from different contracts never share a
@@ -400,5 +401,62 @@ pub(crate) fn scoped_program_id(session_id: &str, actor_id: Option<&str>) -> Str
         actor_id.to_string()
     } else {
         format!("{prefix}{actor_id}")
+    }
+}
+
+pub(crate) fn allows_affinity_for_turn(headers: Option<&HeaderMap>) -> bool {
+    headers
+        .and_then(|headers| headers.get(SESSION_TURN_HEADER))
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u32>().ok())
+        .is_none_or(|turn| turn > 1)
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use http::HeaderValue;
+
+    #[test]
+    fn session_turn_header_gates_first_turn_affinity() {
+        assert!(allows_affinity_for_turn(None));
+        assert!(allows_affinity_for_turn(Some(&HeaderMap::new())));
+
+        for (value, expected) in [
+            ("0", false),
+            ("1", false),
+            ("01", false),
+            ("+1", false),
+            ("2", true),
+            ("4294967295", true),
+            ("", true),
+            ("invalid", true),
+            ("-1", true),
+            ("4294967296", true),
+            (" 0", true),
+            ("1 ", true),
+            ("\t1", true),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(SESSION_TURN_HEADER, value.parse().unwrap());
+            assert_eq!(
+                allows_affinity_for_turn(Some(&headers)),
+                expected,
+                "unexpected affinity gate for {value:?}"
+            );
+        }
+
+        let mut binary = HeaderMap::new();
+        binary.insert(
+            SESSION_TURN_HEADER,
+            HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        assert!(allows_affinity_for_turn(Some(&binary)));
+
+        let mut repeated = HeaderMap::new();
+        repeated.append(SESSION_TURN_HEADER, HeaderValue::from_static("1"));
+        repeated.append(SESSION_TURN_HEADER, HeaderValue::from_static("2"));
+        assert!(!allows_affinity_for_turn(Some(&repeated)));
     }
 }

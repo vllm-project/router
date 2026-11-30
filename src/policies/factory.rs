@@ -72,6 +72,9 @@ impl PolicyFactory {
             }
             PolicyConfig::StickyLeastLoaded => Arc::new(StickyLeastLoadedPolicy::new()),
             PolicyConfig::RendezvousHash => Arc::new(RendezvousHashPolicy::new()),
+            PolicyConfig::SMetric { config, .. } => {
+                Arc::new(KvAwarePolicy::default().with_smetric(config.as_ref().clone()))
+            }
         }
     }
 
@@ -186,6 +189,19 @@ mod tests {
         assert!(kv_aware_ops(wired.as_ref())
             .expect("factory builds a KvAwarePolicy")
             .session_affinity_enabled());
+
+        let smetric_cfg = PolicyConfig::SMetric {
+            config: Box::new(
+                serde_json::from_str(include_str!("../../examples/configs/smetric.json")).unwrap(),
+            ),
+            static_kv_event_sources: Default::default(),
+        };
+        let smetric_wired = PolicyFactory::create_from_config(&smetric_cfg, Some(&table));
+        assert_eq!(smetric_wired.name(), "smetric");
+        assert!(kv_aware_ops(smetric_wired.as_ref()).is_none());
+        assert!(smetric_wired.uses_kv_discovery());
+        assert!(!smetric_wired.allows_kv_discovery("http://w:8000"));
+        assert!(smetric_wired.allows_kv_discovery("grpc://w:50051"));
     }
 
     #[test]

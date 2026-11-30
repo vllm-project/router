@@ -2357,3 +2357,204 @@ fn adapter_names_are_not_served_base_models() {
     assert!(worker_serves_base_model(&worker, "alias-a"));
     assert!(!worker_serves_base_model(&worker, "lora1"));
 }
+
+#[test]
+fn layout_worker_provider_gates_target_and_cold_miss_readiness_on_trust() {
+    use crate::kv_index::source::binding::SourceLease;
+    use crate::kv_index::source::test_support::{event_payload, full_binding, full_store};
+    use crate::kv_index::RoutableTarget;
+    use crate::policies::TieredMatchProvider;
+
+    let active = Arc::new(AtomicBool::new(true));
+    let lifecycle = Arc::new(WorkerLifecycle::new(active.clone(), true, None));
+    let target = RoutableTarget {
+        instance_id: "worker".into(),
+        dp_rank: 0,
+    };
+    let lease_gate = SourceLease {
+        gate: Arc::new(Mutex::new(())),
+        active: active.clone(),
+    };
+    let binding = Arc::new(
+        full_binding(target.clone(), 16)
+            .require_root_proof()
+            .with_source_binding(lease_gate),
+    );
+    let stream = crate::kv_index::EventStream::new(binding.clone());
+    let lease = stream.begin_replay().unwrap();
+    let provider = LayoutWorkerProvider {
+        indexes: [(0, binding)].into_iter().collect(),
+        lifecycle,
+    };
+    let state_of = |lora| {
+        (
+            provider.is_target_ready(&target),
+            provider.is_cold_miss_verified(&target, lora),
+        )
+    };
+
+    assert_eq!(state_of(None), (false, false));
+    stream.finish_replay(lease, 0).unwrap();
+    assert_eq!(state_of(None), (false, true));
+    assert!(!provider.is_cold_miss_verified(&target, Some("undeclared-lora")));
+
+    let stored = KVEvent::BlockStored(full_store(&(0..16).collect::<Vec<_>>(), 16, None));
+    stream
+        .apply_payload(lease, 0, &event_payload(1.0, &[stored], Some(0)))
+        .unwrap();
+    assert_eq!(state_of(None), (true, true));
+
+    provider.lifecycle.state.lock().verified_at = Instant::now() - Duration::from_secs(6);
+    assert_eq!(state_of(None), (false, false));
+    assert!(provider.lifecycle.expire_if_needed());
+    assert_eq!(
+        provider
+            .lifecycle
+            .observe_layout(&StaticHybridMatch::Matches),
+        SourceAction::Recover
+    );
+    assert!(!provider.is_cold_miss_verified(&target, None));
+    assert!(provider.lifecycle.finish_layout_recovery(true));
+    assert_eq!(state_of(None), (true, true));
+
+    active.store(false, Ordering::Release);
+    assert_eq!(state_of(None), (false, false));
+}
+
+fn unary_grpc<Req, Resp>(resp: Resp) -> axum::routing::MethodRouter
+where
+    Req: prost::Message + Default + 'static,
+    Resp: prost::Message + Clone + 'static,
+{
+    axum::routing::post(move |req: http::Request<axum::body::Body>| {
+        let resp = resp.clone();
+        async move {
+            let svc = tower::service_fn(move |_| {
+                std::future::ready(Ok::<_, tonic::Status>(tonic::Response::new(resp.clone())))
+            });
+            tonic::server::Grpc::new(tonic_prost::ProstCodec::<Resp, Req>::default())
+                .unary(svc, req)
+                .await
+        }
+    })
+}
+
+async fn spawn_grpc_control_worker(dp_size: u32) -> (String, String, tokio::task::JoinHandle<()>) {
+    use super::probe::GrpcKvEventSourcesResponse;
+    use crate::backend::pb::{self, KvEventSource, ParallelismInfo, ServerInfo as GrpcServerInfo};
+
+    let (endpoint, replay_endpoint, _pub_sock, _rep_sock) = layout_endpoints();
+    let instance = format!("grpc-inst-dp{dp_size}");
+    let par = ParallelismInfo {
+        data_parallel_size: dp_size,
+        data_parallel_rank: 0,
+        ..Default::default()
+    };
+    let info = GrpcServerInfo {
+        engine_version: "0.32.1".into(),
+        instance_id: instance.clone(),
+        kv_block_size: 16,
+        parallelism: Some(par),
+        ..Default::default()
+    };
+    let model = pb::ModelInfo {
+        model_id: "qwen".into(),
+        supports_token_ids_input: true,
+        ..Default::default()
+    };
+    let src = KvEventSource {
+        transport: "zmq".into(),
+        endpoint,
+        replay_endpoint,
+        topic: "kv/grpc-boot".into(),
+        data_parallel_rank: Some(0),
+        encoding: "msgpack".into(),
+        schema_version: 1,
+        ..Default::default()
+    };
+    let sources = GrpcKvEventSourcesResponse {
+        sources: vec![src],
+        kv_routing_capabilities: None,
+    };
+    let app = tonic::service::Routes::default()
+        .into_axum_router()
+        .route(
+            "/vllm.Control/GetServerInfo",
+            unary_grpc::<pb::GetServerInfoRequest, _>(info),
+        )
+        .route(
+            "/vllm.Control/GetModelInfo",
+            unary_grpc::<pb::GetModelInfoRequest, _>(model),
+        )
+        .route(
+            "/vllm.Control/GetKvEventSources",
+            unary_grpc::<pb::GetKvEventSourcesRequest, _>(sources),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let server = tonic::transport::Server::builder().add_routes(tonic::service::Routes::from(app));
+    let handle = tokio::spawn(async move { server.serve_with_incoming(incoming).await.unwrap() });
+    (format!("grpc://{addr}"), instance, handle)
+}
+
+#[tokio::test]
+async fn default_rank_populates_across_single_rank_grpc_and_static_discovery_paths() {
+    let static_rank = |url: &str, cfg: &StaticKvEventSources| {
+        static_worker_discovery(url, cfg)
+            .server_info
+            .unwrap()
+            .default_rank
+    };
+    let mut s = StaticKvEventSources {
+        endpoints: vec!["tcp://127.0.0.1:5557".into()],
+        replay_endpoints: Some(vec!["tcp://127.0.0.1:5558".into()]),
+        block_size: 16,
+        model: "qwen".into(),
+        topic: "kv/static".into(),
+        hybrid: Some(plain_full_layout("qwen", "kv/static", 16)),
+    };
+    assert_eq!(static_rank("grpc://127.0.0.1:50051", &s), Some(0));
+    assert_eq!(static_rank("grpc://127.0.0.1:50051@1", &s), None);
+
+    s.endpoints.push("tcp://127.0.0.1:5559".into());
+    s.replay_endpoints
+        .as_mut()
+        .unwrap()
+        .push("tcp://127.0.0.1:5560".into());
+    let mut two_rank = plain_full_layout("qwen", "kv/static-0", 16);
+    let mut r1 = two_rank.ranks[0].clone();
+    r1.rank = 1;
+    r1.publisher_topic = Some("kv/static-1".into());
+    two_rank.ranks.push(r1);
+    s.hybrid = Some(two_rank);
+    assert_eq!(static_rank("grpc://127.0.0.1:50051", &s), None);
+
+    for (dp_size, expected_rank) in [(1_u32, Some(0_u32)), (2_u32, None)] {
+        let (url, instance, server) = spawn_grpc_control_worker(dp_size).await;
+        let (sup, _) = KvIndexSupervisor::indexed(reqwest::Client::new());
+        let info = sup.on_worker_added(&url).await.unwrap();
+        assert_eq!(
+            (info.default_rank, info.instance_id.as_str()),
+            (expected_rank, instance.as_str())
+        );
+        sup.shutdown();
+
+        let cfg = layout_only_sources("kv/grpc-boot", 16, "qwen");
+        let sup = KvIndexSupervisor::indexed(reqwest::Client::new())
+            .0
+            .with_static_sources(HashMap::from([(url.clone(), cfg)]));
+        let disc = sup.discover(&url).await;
+        let disc_info = disc.server_info.as_ref().unwrap();
+        assert_eq!(disc_info.default_rank, expected_rank);
+        assert_eq!(disc_info.instance_id.as_deref(), Some(instance.as_str()));
+        assert_eq!(disc_info.vllm_version, Some((0, 32)));
+        let installed = sup.on_worker_added(&url).await.unwrap();
+        assert_eq!(
+            (installed.default_rank, installed.instance_id),
+            (expected_rank, instance)
+        );
+        sup.shutdown();
+        server.abort();
+    }
+}

@@ -16,7 +16,8 @@ use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerType};
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::{
-    kv_aware_ops, AffinityKey, LoadBalancingPolicy, PolicyRegistry, WorkerTokenInputs,
+    kv_aware_ops, AffinityKey, KvRequestContext, LoadBalancingPolicy, PolicyRegistry,
+    RoutingContext, WorkerTokenInputs,
 };
 use crate::program_scheduling::ProgramIdentity;
 use crate::routers::{header_utils, RouterTrait, WorkerManagement};
@@ -243,6 +244,26 @@ fn prefill_pins_commitment(
         .and_then(Value::as_str)
         .is_some_and(|mode| mode == "push");
     reported_push || cached_identity
+}
+
+fn is_valid_prefill_receipt(json: &Value, require_epd_kv: bool) -> bool {
+    let Some(obj) = json.as_object() else {
+        return false;
+    };
+    let has_kv = obj.get("kv_transfer_params").is_some_and(Value::is_object);
+    obj.get("error").is_none_or(Value::is_null)
+        && obj.get("object").and_then(Value::as_str) != Some("error")
+        && (!require_epd_kv || has_kv)
+        && (has_kv
+            || obj
+                .get("choices")
+                .and_then(Value::as_array)
+                .is_some_and(|c| !c.is_empty())
+            || obj
+                .get("output")
+                .and_then(Value::as_array)
+                .is_some_and(|o| !o.is_empty())
+            || obj.get("text").is_some_and(|t| !t.is_null()))
 }
 
 /// Buffer budget for stage responses. Oversized Decode bodies are streamed;
@@ -988,6 +1009,7 @@ impl VllmPDRouter {
             handle.abort();
             info!("Cancelled profiling timeout task for {}", worker_url);
         }
+        drop(tasks);
 
         // Stop profiling on the worker
         self.pd_router.stop_profiling(worker_url).await;
@@ -1212,8 +1234,11 @@ impl VllmPDRouter {
         // One hash cache for the request and one credit decision for both stages. The two
         // renders run concurrently - they are the only network work here - and only the
         // local estimation walks the prompts in sequence.
-        let (prefill_inputs, decode_inputs, decode_context) = match self.pd_router.kv_state.as_ref()
-        {
+        let kv_state = self.pd_router.kv_state.as_ref().filter(|_| {
+            kv_aware_ops(prefill_policy.as_ref()).is_some()
+                || kv_aware_ops(decode_policy.as_ref()).is_some()
+        });
+        let (prefill_inputs, decode_inputs, decode_context) = match kv_state {
             Some(state) => {
                 let (stages, decode_inputs) = tokio::join!(
                     state.prepare_stages(
@@ -1286,6 +1311,19 @@ impl VllmPDRouter {
         // The prepared selection gates deferral; token inputs are retained so
         // cache matches can be recomputed against the tree at dispatch.
         let decode_cache = decode_cache.map(Arc::new);
+        let lora_name = request.get(NAMED_LORA_FIELD).and_then(Value::as_str);
+        let smetric_context = prefill_policy.needs_affinity_prompt().then(|| {
+            let kv = router_prompts
+                .filter(|prompts| prompts.len() == 1)
+                .map(|prompts| KvRequestContext {
+                    token_ids: prompts[0].as_slice(),
+                    lora_name,
+                    cache_salt,
+                    allow_credit: crate::backend::preprocess::http_cache_read_fallback(request)
+                        .is_none(),
+                });
+            RoutingContext::from_json(path, request, headers, false, kv)
+        });
         let context = PdRequestContext {
             worker_pairs: None,
             prefill_inputs: prefill_inputs.as_ref(),
@@ -1295,9 +1333,10 @@ impl VllmPDRouter {
             decode_cache: decode_cache.as_deref(),
             headers: policy_headers.as_ref(),
             affinity_key: affinity_key.clone(),
-            lora_name: request.get(NAMED_LORA_FIELD).and_then(Value::as_str),
+            lora_name,
             cache_salt,
             decode_context: decode_context.as_ref(),
+            smetric_context: smetric_context.as_ref(),
             route: path,
             probe: false,
         };
@@ -1487,6 +1526,7 @@ impl VllmPDRouter {
             lora_name: request.get(NAMED_LORA_FIELD).and_then(Value::as_str),
             cache_salt: input.cache_salt.as_deref(),
             decode_context: decode_context.as_ref(),
+            smetric_context: None,
             route: &input.route,
             probe: false,
         };
@@ -1623,7 +1663,7 @@ impl VllmPDRouter {
                     .iter()
                     .map(|(_, worker)| worker.clone())
                     .collect::<Vec<_>>();
-                if let Some(index) =
+                if let Some((index, mut tracker)) =
                     self.select_program_prefill_index(&prefill_workers, &request, path, headers)
                 {
                     // The target and the worker it charges travel together, so
@@ -1646,6 +1686,7 @@ impl VllmPDRouter {
                         &prefills,
                         &decode_targets,
                         index,
+                        &mut tracker,
                         &self.pd_router.pd_load,
                         decode_worker.clone(),
                     )
@@ -1672,11 +1713,11 @@ impl VllmPDRouter {
                     // execute() declined the warm/local protocol for this turn
                     // (request shape, engine capability): the cold path reuses
                     // the P selected above rather than consuming a second one.
-                    selected = Some(prefill_candidates[index].clone());
+                    selected = Some((prefill_candidates[index].clone(), tracker));
                 }
             }
         }
-        let Some((prefill_id, prefill_worker)) = selected
+        let Some(((prefill_id, prefill_worker), prefill_tracker)) = selected
             .or_else(|| self.select_program_prefill(&prefill_candidates, &request, path, headers))
         else {
             RouterMetrics::record_pd_error("server_selection");
@@ -1701,10 +1742,11 @@ impl VllmPDRouter {
         // Program turns bypass native selection, so charge their P and D
         // occupancy explicitly; otherwise they would be invisible to native
         // admission and to `/metrics`.
-        let attempt = self
-            .pd_router
-            .pd_load
-            .admit_bound(prefill_worker.clone(), decode_worker.clone());
+        let attempt = self.pd_router.pd_load.admit_bound(
+            prefill_worker.clone(),
+            decode_worker.clone(),
+            prefill_tracker,
+        );
         let result = self
             .process_vllm_two_stage_request(
                 request,
@@ -1785,7 +1827,10 @@ impl VllmPDRouter {
         request: &Value,
         path: &str,
         headers: Option<&HeaderMap>,
-    ) -> Option<(String, Arc<dyn Worker>)> {
+    ) -> Option<(
+        ProgramPrefillCandidate,
+        Option<crate::policies::RequestTracker>,
+    )> {
         if candidates.is_empty() {
             return None;
         }
@@ -1793,8 +1838,9 @@ impl VllmPDRouter {
             .iter()
             .map(|(_, worker)| worker.clone())
             .collect::<Vec<_>>();
-        let index = self.select_program_prefill_index(&workers, request, path, headers)?;
-        candidates.get(index).cloned()
+        let (index, tracker) =
+            self.select_program_prefill_index(&workers, request, path, headers)?;
+        candidates.get(index).cloned().map(|cand| (cand, tracker))
     }
 
     /// The single place Program turns ask the prefill policy for an index.
@@ -1809,7 +1855,7 @@ impl VllmPDRouter {
         request: &Value,
         path: &str,
         headers: Option<&HeaderMap>,
-    ) -> Option<usize> {
+    ) -> Option<(usize, Option<crate::policies::RequestTracker>)> {
         if workers.is_empty() {
             return None;
         }
@@ -1826,6 +1872,17 @@ impl VllmPDRouter {
         let policy_headers = policy
             .needs_headers()
             .then(|| header_utils::to_policy_headers(headers).unwrap_or_default());
+        if policy.needs_affinity_prompt() {
+            let smetric_ctx = RoutingContext::from_json(path, request, headers, false, None);
+            return policy
+                .select_request(
+                    workers,
+                    request_text.as_deref(),
+                    policy_headers.as_ref(),
+                    &smetric_ctx,
+                )
+                .filter(|(index, _)| *index < workers.len());
+        }
         // Both callers index the worker slice with this value. A policy that
         // returns an out-of-range index is a policy bug, but it must degrade to
         // the same "no feasible P" 503 as an empty pool instead of panicking the
@@ -1833,6 +1890,7 @@ impl VllmPDRouter {
         policy
             .select_worker_with_headers(workers, request_text.as_deref(), policy_headers.as_ref())
             .filter(|index| *index < workers.len())
+            .map(|index| (index, None))
     }
 
     /// Recheck the bound endpoints after a capacity wait: an expired
@@ -1975,7 +2033,16 @@ impl VllmPDRouter {
         response: Result<reqwest::Response, reqwest::Error>,
         base: &str,
         attempt: &PdAttempt,
-    ) -> Result<(StatusCode, Option<http::HeaderValue>, Bytes), PDRouterError> {
+        require_epd_kv: bool,
+    ) -> Result<
+        (
+            StatusCode,
+            Option<http::HeaderValue>,
+            Option<Result<Value, serde_json::Error>>,
+            Bytes,
+        ),
+        PDRouterError,
+    > {
         let result = async {
             let response = response.map_err(|error| PDRouterError::NetworkError {
                 message: format!("Prefill request to {base} failed: {}", error_chain(&error)),
@@ -1983,10 +2050,20 @@ impl VllmPDRouter {
             let status = response.status();
             let content_type = response.headers().get(http::header::CONTENT_TYPE).cloned();
             let bytes = read_prefill_body(response, base).await?;
-            Ok((status, content_type, bytes))
+            let parsed = status
+                .is_success()
+                .then(|| serde_json::from_slice::<Value>(&bytes));
+            Ok((status, content_type, parsed, bytes))
         }
         .await;
-        attempt.finish_prefill();
+        let succeeded = result.as_ref().is_ok_and(|(status, _, parsed, _)| {
+            status.is_success()
+                && parsed
+                    .as_ref()
+                    .and_then(|json| json.as_ref().ok())
+                    .is_some_and(|json| is_valid_prefill_receipt(json, require_epd_kv))
+        });
+        attempt.finish_prefill_outcome(succeeded);
         self.stop_profiling(base).await;
         result
     }
@@ -2443,8 +2520,16 @@ impl VllmPDRouter {
             },
         )
         .await;
+        let require_epd_kv = self.epd.is_some()
+            && !matches!(self.kv_connector, KvConnector::Mooncake)
+            && !matches!(self.moriio_transfer_mode(), Some(MoriIOTransferMode::Write));
         let finished_prefill = self
-            .finish_prefill_response(prefill_response, &prefill_base_url, &attempt)
+            .finish_prefill_response(
+                prefill_response,
+                &prefill_base_url,
+                &attempt,
+                require_epd_kv,
+            )
             .await
             .inspect_err(|_| {
                 RouterMetrics::record_pd_prefill_error(&prefill_base_url);
@@ -2454,7 +2539,7 @@ impl VllmPDRouter {
         // The whole P body has been consumed (or never started): do not hold P
         // admission capacity while D generates the response.
         drop(prefill_permit);
-        let (status, content_type, prefill_bytes) = finished_prefill?;
+        let (status, content_type, parsed_json, prefill_bytes) = finished_prefill?;
         if !status.is_success() {
             RouterMetrics::record_pd_prefill_error(&prefill_base_url);
             RouterMetrics::record_pd_request(path);
@@ -2476,8 +2561,8 @@ impl VllmPDRouter {
             });
         }
 
-        // Parse prefill response to extract kv_transfer_params
-        let prefill_response_json: Value = match serde_json::from_slice(&prefill_bytes) {
+        // Extract kv_transfer_params from the already-parsed prefill response
+        let prefill_response_json: Value = match parsed_json.expect("checked status.is_success()") {
             Ok(json) => json,
             Err(e) => {
                 let duration = start_time.elapsed();
@@ -2490,9 +2575,7 @@ impl VllmPDRouter {
             }
         };
 
-        if self.epd.is_some()
-            && !matches!(self.kv_connector, KvConnector::Mooncake)
-            && !matches!(self.moriio_transfer_mode(), Some(MoriIOTransferMode::Write))
+        if require_epd_kv
             && !prefill_response_json
                 .get("kv_transfer_params")
                 .is_some_and(Value::is_object)
@@ -2539,10 +2622,6 @@ impl VllmPDRouter {
         if let Some(transfers) = ec_transfers.as_mut() {
             transfers.disarm();
         }
-
-        // Stop profiling on prefill server after its work is done
-
-        // P work is complete. D remains pending until its HTTP dispatch.
 
         debug!("✅ vLLM Stage 1 completed, starting Stage 2 - Decode");
 
@@ -2726,7 +2805,7 @@ impl VllmPDRouter {
                 &prefill_params,
             )
             .await;
-        attempt.finish_prefill();
+        attempt.finish_prefill_outcome(prefill_result.is_ok());
         let prefill_kv = match prefill_result {
             Ok(kv) => kv,
             Err(response) => {
@@ -2868,7 +2947,7 @@ impl VllmPDRouter {
 
         let (prefill_kv, response, decode_outcome) = tokio::select! {
             prefill_result = &mut prefill => {
-                attempt.finish_prefill();
+                attempt.finish_prefill_outcome(prefill_result.is_ok());
                 match prefill_result {
                     Ok(kv) => {
                         let (response, _, decode_outcome) = decode.await;
@@ -2893,7 +2972,7 @@ impl VllmPDRouter {
                     prefill_result = &mut prefill => prefill_result,
                     () = decode_failed => return fail(response, false),
                 };
-                attempt.finish_prefill();
+                attempt.finish_prefill_outcome(prefill_result.is_ok());
                 match prefill_result {
                     Ok(kv) => (kv, response, decode_outcome),
                     Err(prefill_response) => return fail(prefill_response, true),
@@ -3029,7 +3108,7 @@ impl VllmPDRouter {
             )
             .await;
             let finished = self
-                .finish_prefill_response(response, &prefill_base_url, &attempt)
+                .finish_prefill_response(response, &prefill_base_url, &attempt, false)
                 .await;
             drop(prefill_permit);
             finished
@@ -3050,10 +3129,8 @@ impl VllmPDRouter {
         );
 
         let prefill_response_json = match prefill_result {
-            Ok((status, _, bytes)) if status.is_success() => {
-                serde_json::from_slice::<Value>(&bytes).ok()
-            }
-            Ok((status, content_type, bytes)) => {
+            Ok((status, _, parsed, _)) if status.is_success() => parsed.and_then(Result::ok),
+            Ok((status, content_type, _, bytes)) => {
                 attempt.finish_decode();
                 self.stop_profiling(&decode_base_url).await;
                 RouterMetrics::record_pd_prefill_error(&prefill_base_url);
@@ -3347,18 +3424,30 @@ impl VllmPDRouter {
         self.pd_router.add_decode_server(url).await
     }
 
+    fn evict_frontend_workers(&self, url: &str) {
+        self.grpc_frontend.remove_worker(url);
+        if !url.contains('@') {
+            let prefix = format!("{url}@");
+            for worker in self.pd_router.worker_registry.get_all() {
+                if worker.url().starts_with(&prefix) {
+                    self.grpc_frontend.remove_worker(worker.url());
+                }
+            }
+        }
+    }
+
     /// Remove a prefill server from the router
     /// Delegates to the underlying PdRouterBase
     pub async fn remove_prefill_server(&self, url: &str) -> Result<String, PDRouterError> {
         self.evict_nixl_info(url);
-        self.grpc_frontend.remove_worker(url);
+        self.evict_frontend_workers(url);
         self.pd_router.remove_prefill_server(url).await
     }
 
     /// Remove a decode server from the router
     /// Delegates to the underlying PdRouterBase
     pub async fn remove_decode_server(&self, url: &str) -> Result<String, PDRouterError> {
-        self.grpc_frontend.remove_worker(url);
+        self.evict_frontend_workers(url);
         self.pd_router.remove_decode_server(url).await
     }
 
@@ -3854,6 +3943,7 @@ impl WorkerManagement for VllmPDRouter {
 
     fn remove_worker(&self, worker_url: &str) {
         self.evict_nixl_info(worker_url);
+        self.evict_frontend_workers(worker_url);
         self.pd_router.remove_worker(worker_url);
     }
 
@@ -7964,5 +8054,67 @@ mod tests {
                 decode.decrement_load();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn grpc_smetric_prefill_with_non_kv_decode_skips_stage_prepare() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = silent.local_addr().unwrap();
+        let _hold = tokio::spawn(async move {
+            let _ = silent.accept().await;
+            std::future::pending::<()>().await;
+        });
+        let mut router = test_vllm_pd_router().await;
+        let smetric = Arc::new(crate::policies::KvAwarePolicy::default().with_smetric(
+            serde_json::from_str(r#"{"ttft_slo_secs": 1.0, "eviction_interval_secs": 0}"#).unwrap(),
+        ));
+        router.policy_registry.set_prefill_policy(smetric.clone());
+        router
+            .policy_registry
+            .set_decode_policy(Arc::new(crate::policies::RoundRobinPolicy::new()));
+        router.pd_router.kv_state = Some(
+            crate::routers::http::pd_kv_state::PdKvState::start(
+                reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(5))
+                    .build()
+                    .unwrap(),
+                None,
+                HashMap::new(),
+                KvConnector::Nixl,
+                HashMap::new(),
+                Arc::clone(&router.pd_router.worker_registry),
+                Some(smetric),
+                None,
+                false,
+                true,
+            )
+            .await,
+        );
+        let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            format!("grpc://{addr}"),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            format!("grpc://{addr}"),
+            WorkerType::Decode,
+        ));
+        let admitted = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            router.admit_pair_with_tokens(
+                std::slice::from_ref(&prefill),
+                std::slice::from_ref(&decode),
+                &json!({"messages": [{"role": "user", "content": "hello"}]}),
+                "/v1/chat/completions",
+                None,
+                false,
+                None,
+                false,
+            ),
+        )
+        .await
+        .expect("must not invoke PdKvState::prepare_stages HTTP /render against grpc://");
+        assert!(admitted.is_some());
     }
 }

@@ -28,6 +28,35 @@ impl ConfigValidator {
 
         Self::validate_mode(&config.mode, has_service_discovery)?;
         Self::validate_policy(&config.policy)?;
+        if let RoutingMode::VllmPrefillDecode {
+            prefill_policy,
+            decode_policy,
+            discovery_address,
+            ..
+        } = &config.mode
+        {
+            if decode_policy
+                .as_ref()
+                .unwrap_or(&config.policy)
+                .smetric_config()
+                .is_some()
+            {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "SMetric is a prefill policy; select another decode policy".into(),
+                });
+            }
+            if discovery_address.is_some()
+                && prefill_policy
+                    .as_ref()
+                    .unwrap_or(&config.policy)
+                    .smetric_config()
+                    .is_some()
+            {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "SMetric requires persistent workers; vLLM ZMQ discovery recreates workers per request".into(),
+                });
+            }
+        }
         Self::validate_server_settings(config)?;
         if let Some(program_scheduling) = &config.program_scheduling {
             Self::validate_program_scheduling(program_scheduling)?;
@@ -454,6 +483,15 @@ impl ConfigValidator {
                     });
                 }
             }
+            PolicyConfig::SMetric {
+                config,
+                static_kv_event_sources,
+            } => {
+                Self::validate_smetric(config)?;
+                for (worker, source) in static_kv_event_sources.iter() {
+                    source.validate(worker)?;
+                }
+            }
             PolicyConfig::KvAware {
                 router_temperature,
                 kv_penalty_host,
@@ -705,6 +743,55 @@ impl ConfigValidator {
         Ok(())
     }
 
+    fn validate_smetric(config: &super::types::SMetricConfig) -> ConfigResult<()> {
+        if let Some(rate) = config.prefill_rate {
+            if !rate.is_finite() || rate <= 0.0 {
+                return Err(ConfigError::InvalidValue {
+                    field: "prefill_rate".into(),
+                    value: rate.to_string(),
+                    reason: "Must be finite and positive when configured".into(),
+                });
+            }
+        }
+        for (field, value) in [
+            ("ttft_slo_secs", config.ttft_slo_secs),
+            (
+                "ttft_slo_secs_per_1k_tokens",
+                config.ttft_slo_secs_per_1k_tokens,
+            ),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(ConfigError::InvalidValue {
+                    field: field.into(),
+                    value: value.to_string(),
+                    reason: "Must be finite and nonnegative".into(),
+                });
+            }
+        }
+        let crossover = config.attention_crossover_tokens;
+        if !crossover.is_finite() || crossover < 0.0 || (crossover > 0.0 && crossover < 1.0) {
+            return Err(ConfigError::InvalidValue {
+                field: "attention_crossover_tokens".into(),
+                value: crossover.to_string(),
+                reason: "Must be 0 (linear) or finite and >= 1.0 tokens".into(),
+            });
+        }
+        if config.ttft_slo_secs == 0.0 && config.ttft_slo_secs_per_1k_tokens == 0.0 {
+            return Err(ConfigError::ValidationFailed {
+                reason: "SMetric requires ttft_slo_secs > 0 or ttft_slo_secs_per_1k_tokens > 0"
+                    .into(),
+            });
+        }
+        if config.max_tree_size == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "max_tree_size".into(),
+                value: "0".into(),
+                reason: "Must be greater than 0".into(),
+            });
+        }
+        Ok(())
+    }
+
     /// Validate compatibility between different configuration sections
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
         if let Some(program) = &config.program_scheduling {
@@ -775,6 +862,19 @@ impl ConfigValidator {
                     reason: "PD scheduling requires per-rank capacity, positive bounded P concurrency and a known KV hash mode; binding_only and uncalibrated batch gain are unsupported".to_string(),
                 });
             }
+        }
+        if (config.policy.smetric_config().is_some()
+            || config
+                .mode
+                .get_prefill_policy(&config.policy)
+                .smetric_config()
+                .is_some())
+            && (config.enable_igw || matches!(config.mode, RoutingMode::OpenAI { .. }))
+        {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "SMetric supports regular routing or vLLM P/D prefill, not OpenAI/IGW"
+                    .into(),
+            });
         }
         // IGW mode is independent - skip other compatibility checks when enabled
         if config.enable_igw {
@@ -947,7 +1047,7 @@ fn validate_pd_worker_pairs(config: &RouterConfig) -> ConfigResult<()> {
     if config.program_scheduling.is_some()
         || !matches!(
             config.mode.get_prefill_policy(&config.policy),
-            PolicyConfig::KvAware { .. }
+            PolicyConfig::KvAware { .. } | PolicyConfig::SMetric { .. }
         )
     {
         return Err(invalid(
@@ -1481,6 +1581,135 @@ mod tests {
 
         let result = ConfigValidator::validate(&config);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn kv_aware_smetric_preserves_prefill_discovery_pair_and_source_restrictions() {
+        let smetric: super::super::types::SMetricConfig =
+            serde_json::from_str(include_str!("../../examples/configs/smetric.json")).unwrap();
+        let selection: PolicyConfig =
+            serde_json::from_value(serde_json::json!({"type":"kv_aware", "smetric":smetric}))
+                .unwrap();
+        let pd_config = |prefill: &str, decode: &str, decode_policy: PolicyConfig| {
+            RouterConfig::new(
+                RoutingMode::VllmPrefillDecode {
+                    prefill_urls: vec![(prefill.into(), None)],
+                    decode_urls: vec![decode.into()],
+                    prefill_policy: Some(selection.clone()),
+                    decode_policy: Some(decode_policy),
+                    discovery_address: None,
+                },
+                PolicyConfig::Random,
+            )
+        };
+        let pd_source = || PdKvEventSources {
+            endpoints: vec!["tcp://127.0.0.1:5557".into()],
+            replay_endpoints: None,
+            block_size: 16,
+            model: Some("m".into()),
+            hybrid: None,
+        };
+
+        let mut config = pd_config(
+            "http://prefill:8000",
+            "http://decode:8000",
+            PolicyConfig::RoundRobin,
+        );
+        assert!(ConfigValidator::validate(&config).is_ok());
+        config.pd_worker_pairs.insert(
+            "http://prefill:8000".into(),
+            vec!["http://decode:8000".into()],
+        );
+        assert!(ConfigValidator::validate(&config).is_ok());
+
+        for (url, decode_url, ok) in [
+            ("http://prefill:8000", "http://decode:8000", false),
+            ("grpc://prefill:50051", "grpc://decode:50052", true),
+        ] {
+            let mut c = pd_config(url, decode_url, PolicyConfig::RoundRobin);
+            c.pd_kv_event_sources.insert(url.into(), pd_source());
+            assert_eq!(ConfigValidator::validate(&c).is_ok(), ok);
+        }
+
+        let mut bad_igw_pd = pd_config(
+            "http://prefill:8000",
+            "http://decode:8000",
+            PolicyConfig::RoundRobin,
+        );
+        bad_igw_pd.enable_igw = true;
+        let bad_decode = pd_config(
+            "http://prefill:8000",
+            "http://decode:8000",
+            selection.clone(),
+        );
+        let mut bad_disc = pd_config(
+            "http://prefill:8000",
+            "http://decode:8000",
+            PolicyConfig::RoundRobin,
+        );
+        if let RoutingMode::VllmPrefillDecode {
+            discovery_address, ..
+        } = &mut bad_disc.mode
+        {
+            *discovery_address = Some("tcp://discovery:5557".into());
+        }
+        let mut bad_igw_reg = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker:8000".into()],
+            },
+            selection,
+        );
+        bad_igw_reg.enable_igw = true;
+        for bad in [bad_igw_pd, bad_decode, bad_disc, bad_igw_reg] {
+            assert!(matches!(
+                ConfigValidator::validate(&bad),
+                Err(ConfigError::IncompatibleConfig { .. })
+            ));
+        }
+
+        for (url, ok) in [("http://worker:8000", false), ("grpc://worker:50051", true)] {
+            let regular = RouterConfig::new(
+                RoutingMode::Regular {
+                    worker_urls: vec![url.into()],
+                },
+                serde_json::from_value(serde_json::json!({
+                    "type": "smetric",
+                    "ttft_slo_secs": 1.0,
+                    "static_kv_event_sources": {
+                        url: {"endpoints": ["tcp://127.0.0.1:5557"], "block_size": 16, "model": "m"}
+                    }
+                }))
+                .unwrap(),
+            );
+            assert_eq!(ConfigValidator::validate(&regular).is_ok(), ok);
+        }
+    }
+
+    #[test]
+    fn kv_aware_smetric_validates_the_nested_cost_model() {
+        let mut smetric: super::super::types::SMetricConfig =
+            serde_json::from_str(include_str!("../../examples/configs/smetric.json")).unwrap();
+        let wrap = |cfg: &super::super::types::SMetricConfig| -> PolicyConfig {
+            serde_json::from_value(serde_json::json!({"type": "kv_aware", "smetric": cfg})).unwrap()
+        };
+        smetric.attention_crossover_tokens = 0.0;
+        assert!(ConfigValidator::validate_policy(&wrap(&smetric)).is_ok());
+
+        for bad in [-1.0, 0.5] {
+            smetric.attention_crossover_tokens = bad;
+            assert!(matches!(
+                ConfigValidator::validate_policy(&wrap(&smetric)),
+                Err(ConfigError::InvalidValue { field, .. }) if field == "attention_crossover_tokens"
+            ));
+        }
+
+        let zero_slo: super::super::types::SMetricConfig =
+            serde_json::from_str(r#"{"ttft_slo_secs": 0, "ttft_slo_secs_per_1k_tokens": 0}"#)
+                .unwrap();
+        assert!(matches!(
+            ConfigValidator::validate_policy(&wrap(&zero_slo)),
+            Err(ConfigError::ValidationFailed { .. })
+        ));
     }
 
     #[test]

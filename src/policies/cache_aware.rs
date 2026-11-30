@@ -194,6 +194,20 @@ impl CacheAwarePolicy {
             .insert(request_text, target_id);
     }
 
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn has_cached_tenant(&self, model_id: &str, text: &str, target_id: &str) -> bool {
+        self.evaluate_initial_placement(
+            model_id,
+            text,
+            &[CacheAwareCandidate {
+                target_id,
+                kv_pressure: 0.0,
+            }],
+        )
+        .is_some_and(|p| p.match_rate > 0.0)
+    }
+
     /// Remove one unavailable target from a model's affinity tree.
     pub fn remove_placement_target(&self, model_id: &str, target_id: &str) {
         if let Some(tree) = self.trees.get(normalize_model_key(model_id)) {
@@ -583,6 +597,10 @@ impl CacheAwarePolicy {
 }
 
 impl LoadBalancingPolicy for CacheAwarePolicy {
+    fn on_worker_removed(&self, worker: &Arc<dyn Worker>) {
+        self.remove_worker_by_url(worker.url());
+    }
+
     fn select_worker_with_headers(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -1538,6 +1556,38 @@ mod tests {
         // All requests should now go to worker2
         let idx = policy.select_worker(&workers, Some("test1")).unwrap();
         assert_eq!(idx, 1);
+
+        // Request-model-scoped trees are also purged when an unlabeled worker is removed.
+        let tokens = [10_u32, 20, 30, 40];
+        workers[0].set_healthy(true);
+        policy.commit_placement(
+            "custom-adapter",
+            &cache_routing::token_ids(&tokens),
+            workers[0].url(),
+        );
+        assert_eq!(
+            policy.select_worker_with_inputs(
+                &workers,
+                KvRequestTokens::Shared(Some(&tokens)),
+                Some("custom-adapter"),
+                None,
+                None,
+                "regular",
+            ),
+            Some(0)
+        );
+        LoadBalancingPolicy::on_worker_removed(&policy, &workers[0]);
+        assert_eq!(
+            policy
+                .trees
+                .get("custom-adapter")
+                .unwrap()
+                .prefix_match_tenant_char_count(
+                    &cache_routing::token_ids(&tokens),
+                    workers[0].url()
+                ),
+            0
+        );
     }
 
     #[test]

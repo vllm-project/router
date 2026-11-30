@@ -370,11 +370,7 @@ fn validate_pd_kv_endpoint(endpoint: &str) -> Result<(), String> {
 }
 
 pub(crate) fn validate_regular_sources(config: &RouterConfig) -> ConfigResult<()> {
-    if let PolicyConfig::KvAware {
-        static_kv_event_sources,
-        ..
-    } = &config.policy
-    {
+    if let Some(static_kv_event_sources) = config.policy.static_kv_event_sources() {
         if !static_kv_event_sources.is_empty() {
             let RoutingMode::Regular { worker_urls } = &config.mode else {
                 return Err(ConfigError::IncompatibleConfig {
@@ -382,11 +378,22 @@ pub(crate) fn validate_regular_sources(config: &RouterConfig) -> ConfigResult<()
                         .to_string(),
                 });
             };
-            if !config
+            let has_discovery = config
                 .discovery
                 .as_ref()
-                .is_some_and(|discovery| discovery.enabled)
+                .is_some_and(|discovery| discovery.enabled);
+            if config.policy.smetric_config().is_some()
+                && (has_discovery
+                    || static_kv_event_sources
+                        .keys()
+                        .chain(worker_urls.iter())
+                        .any(|url| !crate::backend::is_grpc_url(url)))
             {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "SMetric uses the request-history prefix tree on HTTP workers; static KV event sources require grpc:// workers".to_string(),
+                });
+            }
+            if !has_discovery {
                 for worker in static_kv_event_sources.keys() {
                     use crate::kv_index::source::discovery::split_worker_rank;
                     let (base, pinned) = split_worker_rank(worker);
@@ -453,17 +460,26 @@ pub(crate) fn validate_pd_sources(config: &RouterConfig) -> ConfigResult<()> {
                         ),
                     });
                 }
+                let prefill_policy = config.mode.get_prefill_policy(&config.policy);
+                let prefill_smetric = matches!(prefill_policy, PolicyConfig::SMetric { .. });
                 let prefill_kv = prefill_keyed
-                    && matches!(
-                        config.mode.get_prefill_policy(&config.policy),
-                        PolicyConfig::KvAware { .. }
-                    );
+                    && (matches!(prefill_policy, PolicyConfig::KvAware { .. })
+                        || (prefill_smetric && crate::backend::is_grpc_url(url)));
                 let decode_kv = decode_keyed
                     && matches!(
                         config.mode.get_decode_policy(&config.policy),
                         PolicyConfig::KvAware { .. }
                     );
                 if !prefill_kv && !decode_kv {
+                    if prefill_keyed && prefill_smetric && !crate::backend::is_grpc_url(url) {
+                        return Err(ConfigError::IncompatibleConfig {
+                            reason: format!(
+                                "pd_kv_event_sources['{url}'] belongs to an HTTP prefill stage \
+                                 using SMetric; SMetric only consumes KV event sources on grpc:// \
+                                 prefill workers"
+                            ),
+                        });
+                    }
                     let stage = match (prefill_keyed, decode_keyed) {
                         (true, true) => "prefill and decode",
                         (true, false) => "prefill",

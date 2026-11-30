@@ -643,6 +643,7 @@ pub(super) async fn execute(
     prefills: &[(ProgramTarget, Arc<dyn Worker>)],
     targets: &[ProgramTarget],
     policy_prefill: usize,
+    prefill_tracker: &mut Option<crate::policies::RequestTracker>,
     pd_load: &Arc<super::pd_types::PdLoadManager>,
     decode_worker: Arc<dyn Worker>,
 ) -> Option<Result<(Response, Option<PdResponseContext>), String>> {
@@ -823,7 +824,11 @@ pub(super) async fn execute(
     // the published PD occupancy metrics see Program traffic too.
     // admit_bound charges PdLoadManager and attaches the workers itself, so
     // do not attach again: finish/Drop decrement exactly once.
-    let attempt = pd_load.admit_bound(prefill_worker.clone(), decode_worker);
+    let mut tracker = prefill_tracker.take();
+    if route == PdPath::WarmRemote {
+        tracker = tracker.map(crate::policies::RequestTracker::without_rate_sample);
+    }
+    let attempt = pd_load.admit_bound(prefill_worker.clone(), decode_worker, tracker);
     let result = async {
         let d_params = if route == PdPath::LocalAppend {
             attempt.finish_prefill();
@@ -898,7 +903,7 @@ pub(super) async fn execute(
                 .await;
             }
             drop(permit);
-            attempt.finish_prefill();
+            attempt.finish_prefill_outcome(value.is_ok());
             let value = match value {
                 Ok(value) => value,
                 Err(PrefillError::Upstream(response)) => {

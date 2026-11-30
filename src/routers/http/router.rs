@@ -1,3 +1,4 @@
+use super::completion_output::{FirstTokenObserver, Observation};
 use super::completion_route::{prepare_completion_route, reject_full_report, CompletionRoute};
 use super::program_adapter::{
     prepare_stream_usage_body, settle_grpc_response, ProgramCompletion, SseUsageStripper, StreamEnd,
@@ -27,8 +28,8 @@ use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::kv_aware_policy;
 use crate::policies::KvRequestTokens;
 use crate::policies::{
-    kv_aware_ops, AffinityKey, KvRequestSlot, KvSelectionReceipt, LoadBalancingPolicy,
-    PolicyRegistry,
+    kv_aware_ops, AffinityKey, KvRequestContext, KvRequestSlot, KvSelectionReceipt,
+    LoadBalancingPolicy, PolicyRegistry, RequestTracker, RoutingContext,
 };
 use crate::program_scheduling::{
     ArrivalTokenFacts, BackendObservationProvider, ProgramIdentity, ProgramScheduler,
@@ -36,11 +37,13 @@ use crate::program_scheduling::{
     VllmMetricsObservationProvider,
 };
 use crate::protocols::spec::{
-    ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest, GenerationRequest,
-    GrpcRequestRef, InferenceGenerateRequest, RerankRequest, RerankResponse, RerankResult,
-    ResponsesRequest,
+    json_echoes_prompt, ChatCompletionRequest, CompletionRequest, EmbeddingRequest,
+    GenerateRequest, GenerationRequest, GrpcRequestRef, InferenceGenerateRequest, RerankRequest,
+    RerankResponse, RerankResult, ResponsesRequest,
 };
-use crate::request_identity::{resolve_affinity_identity, IdentityFields};
+use crate::request_identity::{
+    allows_affinity_for_turn, resolve_affinity_identity, IdentityFields,
+};
 use crate::routers::header_utils;
 use crate::routers::http::dp_utils;
 use crate::routers::{RouterTrait, WorkerManagement};
@@ -106,14 +109,20 @@ fn emit_http_first_sse<E>(
     }
 }
 
+enum BodyObservation {
+    None,
+    FirstFrame,
+    OutputFrame(OutputFrameConsumer),
+    FirstToken(Option<FirstTokenObserver>),
+    CommitOnEof,
+}
+
 struct LoadTrackedBody {
     inner: Pin<
         Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, axum::Error>> + Send + 'static>,
     >,
     load: RequestLoadGuard,
-    /// gRPC and Completion streams report the frame containing model output.
-    /// Other HTTP streams retain their first-frame behavior.
-    output_frame: Option<OutputFrameConsumer>,
+    observation: BodyObservation,
     producer_abort: Option<tokio::task::AbortHandle>,
 }
 
@@ -121,6 +130,35 @@ struct RequestLoadState {
     worker: Option<Arc<dyn Worker>>,
     kv_slot: Option<KvRequestSlot>,
     released: AtomicBool,
+    tracker: Mutex<Option<RequestTracker>>,
+    prefill_timer: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl RequestLoadState {
+    fn abort_prefill_timer(&self) {
+        if let Some(handle) = self.prefill_timer.lock().take() {
+            handle.abort();
+        }
+    }
+
+    fn finish_prefill(&self, sample_ttft: bool) {
+        if self.released.load(Ordering::Acquire) {
+            return;
+        }
+        self.abort_prefill_timer();
+        // Release the tracker lock before running callbacks (`Tree::insert`, `RateHistory`).
+        let tracker = self.tracker.lock().take();
+        if let Some(mut tracker) = tracker {
+            if sample_ttft {
+                tracker.on_first_token();
+            } else {
+                tracker.commit_without_sample();
+            }
+        }
+        if let Some(slot) = &self.kv_slot {
+            slot.begin_decode();
+        }
+    }
 }
 
 /// Owns an admitted attempt across dispatch and response consumption. Any
@@ -137,6 +175,8 @@ impl RequestLoadGuard {
                 worker,
                 kv_slot,
                 released: AtomicBool::new(false),
+                tracker: Mutex::new(None),
+                prefill_timer: Mutex::new(None),
             }),
         }
     }
@@ -159,13 +199,90 @@ impl RequestLoadGuard {
         )
     }
 
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) fn for_worker(worker: Arc<dyn Worker>) -> Self {
+        worker.increment_load();
+        RouterMetrics::set_running_requests(worker.url(), worker.load());
+        Self::new(Some(worker), None)
+    }
+
+    fn with_tracker(self, tracker: Option<RequestTracker>) -> Self {
+        *self.state.tracker.lock() = tracker;
+        self
+    }
+
+    /// `Some(true)` observes the first generated token, `Some(false)` defers until `[DONE]`.
+    fn stream_tracker_mode(&self) -> Option<bool> {
+        self.state
+            .tracker
+            .lock()
+            .as_ref()
+            .map(RequestTracker::observes_first_token)
+    }
+
+    fn discard_tracker(&self) {
+        self.state.abort_prefill_timer();
+        let _dropped = self.state.tracker.lock().take();
+    }
+
     fn tracks_worker(&self) -> bool {
         self.state.worker.is_some()
     }
 
-    fn begin_decode(&self) {
-        if let Some(slot) = &self.state.kv_slot {
-            slot.begin_decode();
+    fn finish_prefill(&self, sample_ttft: bool) {
+        self.state.finish_prefill(sample_ttft);
+    }
+
+    fn observe_sse_chunk(
+        &self,
+        first_token: &mut Option<FirstTokenObserver>,
+        decode_notified: &mut bool,
+        bytes: &[u8],
+    ) {
+        if let Some(observer) = first_token.as_mut() {
+            match observer.observe(bytes) {
+                Observation::Output => {
+                    self.finish_prefill(true);
+                    *first_token = None;
+                }
+                Observation::End => {
+                    self.discard_tracker();
+                    *first_token = None;
+                }
+                Observation::Pending => {}
+            }
+        } else if !*decode_notified {
+            *decode_notified = true;
+            self.finish_prefill(true);
+        }
+    }
+
+    fn spawn_non_streaming_prefill_release(&self) {
+        if let Some(duration) = self
+            .state
+            .tracker
+            .lock()
+            .as_ref()
+            .and_then(|t| t.estimated_prefill)
+        {
+            let weak = Arc::downgrade(&self.state);
+            let handle = tokio::spawn(async move {
+                tokio::time::sleep(duration).await;
+                let Some(state) = weak.upgrade() else {
+                    return;
+                };
+                if state.released.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(tracker) = state.tracker.lock().as_mut() {
+                    tracker.release_pending_without_sample();
+                }
+                if let Some(slot) = &state.kv_slot {
+                    slot.begin_decode();
+                }
+            });
+            *self.state.prefill_timer.lock() = Some(handle.abort_handle());
         }
     }
 
@@ -173,6 +290,7 @@ impl RequestLoadGuard {
         if self.state.released.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.discard_tracker();
         if let Some(slot) = &self.state.kv_slot {
             slot.release();
         }
@@ -198,20 +316,43 @@ impl LoadTrackedBody {
 impl futures_util::Stream for LoadTrackedBody {
     type Item = Result<bytes::Bytes, axum::Error>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let item = self.inner.as_mut().poll_next(cx);
-        if matches!(&item, Poll::Ready(Some(Ok(_)))) {
-            let output_started = self
-                .output_frame
-                .as_mut()
-                .is_none_or(OutputFrameConsumer::on_frame);
-            if output_started {
-                self.load.begin_decode();
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let item = this.inner.as_mut().poll_next(cx);
+        if let Poll::Ready(Some(Ok(bytes))) = &item {
+            match &mut this.observation {
+                BodyObservation::OutputFrame(output) => {
+                    if output.on_frame() {
+                        this.load.finish_prefill(true);
+                        this.observation = BodyObservation::None;
+                    }
+                }
+                BodyObservation::FirstToken(observer) => {
+                    this.load.observe_sse_chunk(observer, &mut true, bytes);
+                    if observer.is_none() {
+                        this.observation = BodyObservation::None;
+                    }
+                }
+                BodyObservation::FirstFrame => {
+                    this.observation = BodyObservation::None;
+                    this.load.finish_prefill(true);
+                }
+                BodyObservation::None | BodyObservation::CommitOnEof => {}
             }
         }
-        if matches!(item, Poll::Ready(None)) {
-            self.release();
-            self.producer_abort.take();
+        if matches!(&item, Poll::Ready(None))
+            && matches!(this.observation, BodyObservation::CommitOnEof)
+        {
+            this.observation = BodyObservation::None;
+            this.load.finish_prefill(false);
+        }
+        if matches!(&item, Poll::Ready(None) | Poll::Ready(Some(Err(_)))) {
+            this.release();
+            if let Some(abort) = this.producer_abort.take() {
+                if matches!(&item, Poll::Ready(Some(Err(_)))) {
+                    abort.abort();
+                }
+            }
         }
         item
     }
@@ -256,6 +397,24 @@ fn hold_request_load_with_output_frame(
     producer: Option<tokio::task::JoinHandle<()>>,
     output_frame: Option<OutputFrameConsumer>,
 ) -> Response {
+    let observation = if let Some(output_frame) = output_frame {
+        BodyObservation::OutputFrame(output_frame)
+    } else if producer.is_some() {
+        BodyObservation::None
+    } else if let Some(observes_first) = load.stream_tracker_mode() {
+        BodyObservation::FirstToken(Some(FirstTokenObserver::new(!observes_first)))
+    } else {
+        BodyObservation::FirstFrame
+    };
+    hold_request_load_with_observation(response, load, producer, observation)
+}
+
+fn hold_request_load_with_observation(
+    response: Response,
+    load: RequestLoadGuard,
+    producer: Option<tokio::task::JoinHandle<()>>,
+    observation: BodyObservation,
+) -> Response {
     let producer_abort = producer.as_ref().map(tokio::task::JoinHandle::abort_handle);
     if let Some(producer) = producer {
         let producer_load = load.clone();
@@ -268,7 +427,7 @@ fn hold_request_load_with_output_frame(
     let stream = LoadTrackedBody {
         inner: Box::pin(body.into_data_stream()),
         load,
-        output_frame,
+        observation,
         producer_abort,
     };
     Response::from_parts(parts, Body::from_stream(stream))
@@ -289,6 +448,18 @@ struct TypedDispatch<'a> {
 struct SelectedWorker {
     worker: Arc<dyn Worker>,
     kv_receipt: Option<KvSelectionReceipt>,
+    tracker: Option<RequestTracker>,
+}
+
+struct SelectionArgs<'a> {
+    model_id: Option<&'a str>,
+    text: Option<&'a str>,
+    headers: Option<&'a HeaderMap>,
+    token_ids: KvRequestTokens<'a>,
+    lora_name: Option<&'a str>,
+    cache_salt: Option<&'a str>,
+    affinity_key: Option<&'a AffinityKey>,
+    context: Option<&'a RoutingContext<'a>>,
 }
 
 /// Regular router that uses injected load balancing policies
@@ -403,18 +574,25 @@ impl Router {
         // All-http or all-grpc. Mixed schemes fail here (not a silent fallback).
         let pool_kind = crate::backend::classify_worker_urls(&worker_urls)?;
         let default_policy = ctx.policy_registry.get_default_policy();
-        let pending_kv_supervisor = if kv_aware_ops(default_policy.as_ref()).is_some() {
+        let http_only = pool_kind == Some(crate::backend::WorkerPoolKind::Http)
+            || ctx
+                .router_config
+                .discovery
+                .as_ref()
+                .is_some_and(|d| d.enabled);
+        let uses_supervisor = default_policy.uses_kv_discovery()
+            && (!http_only || default_policy.allows_kv_discovery("http://x"));
+        let pending_kv_supervisor = if uses_supervisor {
             let (mut supervisor, signals) =
                 crate::kv_index::KvIndexSupervisor::new_http_full_attention(ctx.client.clone());
             supervisor.set_api_key(ctx.router_config.api_key.clone());
             supervisor.set_strict_recovery(ctx.router_config.kv_event_strict_recovery);
-            let static_sources = match &ctx.router_config.policy {
-                crate::config::PolicyConfig::KvAware {
-                    static_kv_event_sources,
-                    ..
-                } => static_kv_event_sources.as_ref().clone(),
-                _ => HashMap::new(),
-            };
+            let static_sources = ctx
+                .router_config
+                .policy
+                .static_kv_event_sources()
+                .cloned()
+                .unwrap_or_default();
             let supervisor = supervisor.with_static_sources(static_sources);
             Some((supervisor, signals))
         } else {
@@ -496,15 +674,16 @@ impl Router {
             drop(signals);
             let supervisor = Arc::new(supervisor);
             for worker_url in &kv_discovery_urls {
+                if !default_policy.allows_kv_discovery(worker_url) {
+                    continue;
+                }
                 match supervisor.on_worker_added_with_models(worker_url).await {
                     Ok(discovery) => {
                         kv_worker_info.insert(worker_url.clone(), discovery);
                     }
-                    Err(error) => warn!(
-                        worker_url,
-                        %error,
-                        "kv_aware discovery failed; worker will use load-only scoring"
-                    ),
+                    Err(error) => {
+                        Self::log_kv_discovery_error(default_policy.as_ref(), worker_url, &error);
+                    }
                 }
             }
             Some(supervisor)
@@ -515,7 +694,7 @@ impl Router {
             let (base_url, dp_rank) = dp_utils::parse_worker_url(url);
             // KV-aware placement distinguishes base aliases from adapter names.
             // Other policies retain the original unlabeled worker behavior.
-            let labels = if kv_aware_ops(default_policy.as_ref()).is_some() {
+            let labels = if default_policy.allows_kv_discovery(&base_url) {
                 let base_models = kv_worker_info
                     .get(&base_url)
                     .filter(|_| dp_rank.is_none())
@@ -555,11 +734,11 @@ impl Router {
             };
             ctx.worker_registry.register(worker_arc.clone());
 
-            if let Some(kv_aware) = kv_aware_ops(default_policy.as_ref()) {
+            if default_policy.uses_kv_discovery() {
                 let provider = kv_index_supervisor.as_ref().and_then(|supervisor| {
                     supervisor.match_provider_for_worker(worker_arc.base_url())
                 });
-                kv_aware.register_worker(
+                default_policy.register_kv_worker(
                     worker_arc.as_ref(),
                     kv_worker_info
                         .get(worker_arc.base_url())
@@ -825,17 +1004,36 @@ impl Router {
     )> {
         let supervisor = self.kv_index_supervisor.as_ref()?;
         let policy = self.policy_registry.get_default_policy();
-        kv_aware_ops(policy.as_ref())?;
+        if !policy.allows_kv_discovery(worker_url) {
+            return None;
+        }
         match supervisor.on_worker_added_with_models(worker_url).await {
             Ok(info) => Some(info),
             Err(error) => {
-                warn!(
-                    worker_url,
-                    %error,
-                    "kv_aware discovery failed; worker will use load-only scoring"
-                );
+                Self::log_kv_discovery_error(policy.as_ref(), worker_url, &error);
                 None
             }
+        }
+    }
+
+    fn log_kv_discovery_error(
+        policy: &dyn LoadBalancingPolicy,
+        worker_url: &str,
+        error: &impl std::fmt::Display,
+    ) {
+        if kv_aware_ops(policy).is_some() {
+            warn!(
+                worker_url,
+                %error,
+                "kv_aware discovery failed; worker will use load-only scoring"
+            );
+        } else {
+            warn!(
+                worker_url,
+                policy = policy.name(),
+                %error,
+                "KV event discovery failed; worker will receive no event-derived cache credit"
+            );
         }
     }
 
@@ -859,13 +1057,9 @@ impl Router {
     ) {
         let policy = policies.get_policy_or_default(worker.model_id());
         let default = policies.get_default_policy();
-        if let Some(kv_aware) = kv_aware_ops(policy.as_ref()) {
-            kv_aware.register_worker(worker, info, provider.clone());
-        }
+        policy.register_kv_worker(worker, info, provider.clone());
         if !Arc::ptr_eq(&policy, &default) {
-            if let Some(kv_aware) = kv_aware_ops(default.as_ref()) {
-                kv_aware.register_worker(worker, info, provider);
-            }
+            default.register_kv_worker(worker, info, provider);
         }
     }
 
@@ -892,13 +1086,9 @@ impl Router {
     pub(crate) fn unregister_kv_target(policies: &PolicyRegistry, worker: &dyn Worker) {
         let policy = policies.get_policy_or_default(worker.model_id());
         let default = policies.get_default_policy();
-        if let Some(kv_aware) = kv_aware_ops(policy.as_ref()) {
-            kv_aware.unregister_worker(worker.url());
-        }
+        policy.unregister_kv_worker(worker.url());
         if !Arc::ptr_eq(&policy, &default) {
-            if let Some(kv_aware) = kv_aware_ops(default.as_ref()) {
-                kv_aware.unregister_worker(worker.url());
-            }
+            default.unregister_kv_worker(worker.url());
         }
     }
 
@@ -1677,44 +1867,63 @@ impl Router {
     }
 
     /// Select worker for a specific model considering circuit breaker state
-    #[allow(clippy::too_many_arguments)]
     fn select_worker_for_model(
         &self,
-        model_id: Option<&str>,
         available: &[Arc<dyn Worker>],
-        text: Option<&str>,
-        headers: Option<&HeaderMap>,
-        token_ids: KvRequestTokens<'_>,
         eligibility: Option<&[bool]>,
-        lora_name: Option<&str>,
-        cache_salt: Option<&str>,
-        affinity_key: Option<&AffinityKey>,
         excluded_workers: &[String],
+        args: &SelectionArgs<'_>,
     ) -> Option<SelectedWorker> {
         if available.is_empty() {
             return None;
         }
 
-        let policy = self.policy_for_model(model_id);
-
-        // Convert headers for policies that need them (e.g., consistent_hash)
-        let request_headers = Self::headers_to_request_headers(headers);
+        let policy = self.policy_for_model(args.model_id);
+        let request_headers = Self::headers_to_request_headers(args.headers);
 
         if let Some(kv_aware) = kv_aware_ops(policy.as_ref()) {
             // The policy sees the full list: a retry exclusion must not
             // rewrite a still-valid binding.
             let receipt = kv_aware.select_worker_with_qualified_inputs(
                 available,
-                token_ids,
-                lora_name,
-                cache_salt,
-                affinity_key,
+                args.token_ids,
+                args.lora_name,
+                args.cache_salt,
+                args.affinity_key,
                 excluded_workers,
                 eligibility,
             )?;
             return Some(SelectedWorker {
                 worker: available.get(receipt.worker_index)?.clone(),
                 kv_receipt: Some(receipt),
+                tracker: None,
+            });
+        }
+
+        if policy.needs_affinity_prompt() {
+            let default_ctx = RoutingContext::default();
+            let context = args.context.unwrap_or(&default_ctx);
+            let filtered: Vec<Arc<dyn Worker>>;
+            let candidates: &[Arc<dyn Worker>] = if excluded_workers.is_empty() {
+                available
+            } else {
+                filtered = available
+                    .iter()
+                    .filter(|worker| !excluded_workers.iter().any(|url| url == worker.url()))
+                    .cloned()
+                    .collect();
+                if filtered.is_empty() {
+                    available
+                } else {
+                    &filtered
+                }
+            };
+            let (idx, tracker) =
+                policy.select_request(candidates, args.text, request_headers.as_ref(), context)?;
+            return Some(SelectedWorker {
+                worker: candidates.get(idx)?.clone(),
+                kv_receipt: None,
+                tracker,
             });
         }
 
@@ -1723,14 +1932,68 @@ impl Router {
             .downcast_ref::<crate::policies::CacheAwarePolicy>()
         {
             cache.select_worker_with_inputs(
-                available, token_ids, model_id, lora_name, cache_salt, "regular",
+                available,
+                args.token_ids,
+                args.model_id,
+                args.lora_name,
+                args.cache_salt,
+                "regular",
             )?
         } else {
-            policy.select_worker_with_headers(available, text, request_headers.as_ref())?
+            policy.select_worker_with_headers(available, args.text, request_headers.as_ref())?
         };
         Some(SelectedWorker {
             worker: available.get(idx)?.clone(),
             kv_receipt: None,
+            tracker: None,
+        })
+    }
+
+    fn select_forced_worker(
+        &self,
+        policy: &dyn LoadBalancingPolicy,
+        worker: Arc<dyn Worker>,
+        eligibility_model: Option<&str>,
+        has_cache_fallback: bool,
+        args: &SelectionArgs<'_>,
+    ) -> Option<SelectedWorker> {
+        let slice = std::slice::from_ref(&worker);
+        if policy.needs_affinity_prompt() {
+            let default_ctx = RoutingContext::default();
+            let request_headers = Self::headers_to_request_headers(args.headers);
+            let (_, tracker) = policy.select_request(
+                slice,
+                args.text,
+                request_headers.as_ref(),
+                args.context.unwrap_or(&default_ctx),
+            )?;
+            return Some(SelectedWorker {
+                worker,
+                kv_receipt: None,
+                tracker,
+            });
+        }
+        let kv_receipt = kv_aware_ops(policy).and_then(|ops| {
+            let eligibility = self.kv_placement_eligibility(
+                slice,
+                eligibility_model,
+                args.lora_name,
+                has_cache_fallback,
+            );
+            ops.select_worker_with_qualified_inputs(
+                slice,
+                args.token_ids,
+                args.lora_name,
+                args.cache_salt,
+                args.affinity_key,
+                &[],
+                eligibility.as_deref(),
+            )
+        });
+        Some(SelectedWorker {
+            worker,
+            kv_receipt,
+            tracker: None,
         })
     }
 
@@ -1754,7 +2017,7 @@ impl Router {
         model_id: Option<&str>,
         raw_body: Option<axum::body::Bytes>,
     ) -> Response {
-        if self.kv_index_supervisor.is_some() {
+        if self.monitors_kv_events() {
             // Check the bytes actually forwarded by the raw completion path.
             // Typed requests can borrow their passthrough fields without
             // serializing long prompts or multimodal payloads.
@@ -1945,12 +2208,18 @@ impl Router {
                 None
             }
         };
-        let text = match (pool, typed_req.grpc_request()) {
-            (
-                Some(crate::backend::WorkerPoolKind::Grpc),
-                Some(GrpcRequestRef::Completion(completion)),
-            ) if route == "/v1/completions" => completion.extract_text_for_grpc_routing(),
-            _ => typed_req.extract_text_for_routing(),
+        let routing_policy = self.policy_for_model(model_id);
+        let is_grpc_pool = matches!(pool, Some(crate::backend::WorkerPoolKind::Grpc));
+        let text = if routing_policy.needs_affinity_prompt() {
+            String::new()
+        } else {
+            match (pool, typed_req.grpc_request()) {
+                (
+                    Some(crate::backend::WorkerPoolKind::Grpc),
+                    Some(GrpcRequestRef::Completion(completion)),
+                ) if route == "/v1/completions" => completion.extract_text_for_grpc_routing(),
+                _ => typed_req.extract_text_for_routing(),
+            }
         };
         let text = &text;
         let prepared = &prepared;
@@ -1964,16 +2233,39 @@ impl Router {
         // KV-aware retries may bypass a target without rewriting its binding.
         let failed_workers = Mutex::new(Vec::new());
         let (declared_lora, cache_salt) = typed_req.cache_identity();
-        let cache_read_fallback =
-            kv_aware_ops(self.policy_for_model(model_id).as_ref()).and_then(|_| match completion {
+        let needs_cache_fallback = kv_aware_ops(routing_policy.as_ref()).is_some()
+            || (is_grpc_pool && routing_policy.uses_kv_discovery());
+        let cache_read_fallback = needs_cache_fallback
+            .then(|| match completion {
                 Some(completion) => completion.cache_read_fallback,
                 None => serde_json::to_value(typed_req)
                     .map(|body| http_cache_read_fallback(&body))
                     .unwrap_or(Some("unsupported_cache_read")),
-            });
+            })
+            .flatten();
         if let Some(reason) = cache_read_fallback {
             RouterMetrics::record_kv_placement_lookup(reason);
         }
+        let context = RoutingContext {
+            prompt: routing_policy
+                .needs_affinity_prompt()
+                .then(|| typed_req.extract_affinity_prompt())
+                .flatten(),
+            allow_affinity: typed_req.allows_cache_affinity() && allows_affinity_for_turn(headers),
+            colocated: true,
+            route,
+            loads: None,
+            kv: prepared
+                .as_ref()
+                .filter(|_| is_grpc_pool)
+                .map(|prepared| KvRequestContext {
+                    token_ids: prepared.tokenized.token_ids.as_ref(),
+                    lora_name: declared_lora,
+                    cache_salt,
+                    allow_credit: cache_read_fallback.is_none(),
+                }),
+        };
+        let context = &context;
         let affinity_key = self
             .kv_aware_session_affinity_ttl_secs
             .filter(|_| kv_aware_ops(self.policy_for_model(model_id).as_ref()).is_some())
@@ -2097,6 +2389,20 @@ impl Router {
                         .map(KvRequestTokens::PerWorker)
                         .unwrap_or(KvRequestTokens::Shared(None))
                 };
+                let sel_args = SelectionArgs {
+                    model_id,
+                    text: Some(if forced_worker_url.is_none() && policy.needs_cache_routing_key() {
+                        cache_key.get_or_init(|| typed_req.extract_cache_routing_key())
+                    } else {
+                        text
+                    }),
+                    headers,
+                    token_ids: request_tokens,
+                    lora_name,
+                    cache_salt,
+                    affinity_key: affinity_key.as_ref(),
+                    context: Some(context),
+                };
                 let selected_worker = if let Some(target) = forced_worker_url {
                     let worker = self
                         .worker_registry
@@ -2110,49 +2416,34 @@ impl Router {
                     }) {
                         return Self::program_target_unavailable_response(route);
                     }
-                    let kv_receipt = kv_aware_ops(policy.as_ref()).and_then(|kv_aware| {
-                        let eligibility = self.kv_placement_eligibility(
-                            std::slice::from_ref(&worker),
+                    self.select_forced_worker(
+                        policy.as_ref(),
+                        worker,
+                        typed_req.get_model(),
+                        cache_read_fallback.is_some(),
+                        &sel_args,
+                    )
+                } else {
+                    let eligibility = kv_ops.and_then(|_| {
+                        self.kv_placement_eligibility(
+                            &workers,
                             typed_req.get_model(),
                             lora_name,
                             cache_read_fallback.is_some(),
-                        );
-                        kv_aware.select_worker_with_qualified_inputs(
-                            std::slice::from_ref(&worker),
-                            request_tokens,
-                            lora_name,
-                            cache_salt,
-                            affinity_key.as_ref(),
-                            &[],
-                            eligibility.as_deref(),
                         )
                     });
-                    Some(SelectedWorker { worker, kv_receipt })
-                } else {
-                    let eligibility = kv_ops.and_then(|_| self.kv_placement_eligibility(
-                        &workers,
-                        typed_req.get_model(),
-                        lora_name,
-                        cache_read_fallback.is_some(),
-                    ));
                     self.select_worker_for_model(
-                        model_id,
                         &workers,
-                        Some(if policy.needs_cache_routing_key() {
-                            cache_key.get_or_init(|| typed_req.extract_cache_routing_key())
-                        } else {
-                            text
-                        }),
-                        headers,
-                        request_tokens,
                         eligibility.as_deref(),
-                        lora_name,
-                        cache_salt,
-                        affinity_key.as_ref(),
                         &excluded_workers,
+                        &sel_args,
                     )
                 };
-                let SelectedWorker { worker, kv_receipt } = match selected_worker {
+                let SelectedWorker {
+                    worker,
+                    kv_receipt,
+                    tracker,
+                } = match selected_worker {
                     Some(selection) => selection,
                     None => {
                         RouterMetrics::record_request_error(route, "no_available_workers");
@@ -2171,11 +2462,17 @@ impl Router {
                     };
                     debug!(attempt, worker_url = worker.url(), target = %receipt.decision.target.instance_id, rank = receipt.decision.target.dp_rank, new_prefill_tokens = receipt.new_prefill_tokens, input_known = input_tokens.is_some(), input_tokens, "KV request selected");
                 }
+                let tracker = if typed_req.echoes_prompt() {
+                    tracker.map(RequestTracker::without_first_token_observation)
+                } else {
+                    tracker
+                };
                 let load = RequestLoadGuard::from_selection(
                     worker.clone(),
                     kv_receipt,
                     policy.tracks_request_load() || program_completion.is_some(),
-                );
+                )
+                .with_tracker(tracker);
 
                 let response = self
                     .send_typed_request(
@@ -2202,7 +2499,7 @@ impl Router {
                 if was_available != worker.is_available() {
                     self.worker_registry.notify_worker_state_change();
                 }
-                if is_retryable_status(status) && kv_ops.is_some() {
+                if is_retryable_status(status) && (kv_ops.is_some() || policy.needs_affinity_prompt()) {
                     failed_workers.lock().push(worker.url().to_string());
                 }
 
@@ -2394,13 +2691,13 @@ impl Router {
                 )
                     .into_response();
             };
-            let on_first_output = if is_stream {
-                None
-            } else {
-                let load = load.clone();
-                Some(Arc::new(move || load.begin_decode())
-                    as crate::backend::grpc::FirstOutputCallback)
-            };
+            let on_first_output = (load.stream_tracker_mode().is_some()
+                || (!is_stream && load.state.kv_slot.is_some()))
+            .then(|| {
+                let state = Arc::clone(&load.state);
+                Arc::new(move || state.finish_prefill(true))
+                    as crate::backend::grpc::FirstOutputCallback
+            });
             let engine_observer = program_completion
                 .as_ref()
                 .map(|completion| completion.engine_observer());
@@ -2415,6 +2712,8 @@ impl Router {
             }
             if is_stream && response.status().is_success() {
                 response = hold_request_load_until_body_done(response, load);
+            } else if !is_stream && response.status().is_success() {
+                load.finish_prefill(false);
             }
             return response;
         }
@@ -2507,6 +2806,10 @@ impl Router {
         // stage split reports worker header wait and first SSE byte only.
         let stages_on = crate::backend::stages_enabled();
 
+        if !is_stream || load.stream_tracker_mode() == Some(false) {
+            load.spawn_non_streaming_prefill_release();
+        }
+
         let t_send = Instant::now();
         let res = match otel_http::send_client_request(
             request_builder,
@@ -2537,6 +2840,9 @@ impl Router {
 
         let status = StatusCode::from_u16(res.status().as_u16())
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        if !status.is_success() {
+            load.discard_tracker();
+        }
         let http_ttfb_ms = t_send.elapsed().as_secs_f64() * 1000.0;
 
         if strip_usage
@@ -2569,6 +2875,9 @@ impl Router {
 
             let response = match res.bytes().await {
                 Ok(body) => {
+                    if status.is_success() {
+                        load.finish_prefill(false);
+                    }
                     if let Some(completion) = &program_completion {
                         completion.observe_json(&body);
                     }
@@ -2624,6 +2933,10 @@ impl Router {
             // Spawn task to forward stream and detect completion
             let producer_load = load.clone();
             let producer = tokio::spawn(async move {
+                let mut first_token = producer_load
+                    .stream_tracker_mode()
+                    .map(|observes_first| FirstTokenObserver::new(!observes_first));
+                let mut decode_notified = first_token.is_some() || completion_echo.is_some();
                 let mut stream = stream;
                 let mut usage_stripper = strip_usage.then(SseUsageStripper::default);
                 let mut first_sse = true;
@@ -2631,9 +2944,11 @@ impl Router {
                 while let Some(chunk) = stream.next().await {
                     match chunk {
                         Ok(bytes) => {
-                            if completion_echo.is_none() {
-                                producer_load.begin_decode();
-                            }
+                            producer_load.observe_sse_chunk(
+                                &mut first_token,
+                                &mut decode_notified,
+                                &bytes,
+                            );
                             if first_sse {
                                 first_sse = false;
                                 let first_ms = t_send.elapsed().as_secs_f64() * 1000.0;
@@ -2655,6 +2970,7 @@ impl Router {
                             }
                             // Check for stream end marker
                             if completion_echo.is_none()
+                                && first_token.is_none()
                                 && bytes
                                     .as_ref()
                                     .windows(12)
@@ -2670,7 +2986,7 @@ impl Router {
                                     Ok(Some(bytes)) => bytes,
                                     Ok(None) => {
                                         if has_output {
-                                            producer_load.begin_decode();
+                                            producer_load.finish_prefill(true);
                                         }
                                         continue;
                                     }
@@ -2693,7 +3009,7 @@ impl Router {
                                 break;
                             }
                             if has_output {
-                                producer_load.begin_decode();
+                                producer_load.finish_prefill(true);
                             }
                         }
                         Err(e) => {
@@ -2861,7 +3177,7 @@ impl Router {
                             info!("Added worker: {}", dp_url);
                             let (base_url, dp_rank) = dp_utils::parse_worker_url(dp_url);
                             let policy = self.policy_registry.get_default_policy();
-                            let labels = if kv_aware_ops(policy.as_ref()).is_some() {
+                            let labels = if policy.allows_kv_discovery(&base_url) {
                                 crate::kv_index::discovery::served_model_labels(
                                     &self.client,
                                     &base_url,
@@ -2920,7 +3236,7 @@ impl Router {
                         // adapter selected through `model` stays distinguishable
                         // from a base-model alias.
                         let policy = self.policy_registry.get_default_policy();
-                        let labels = if kv_aware_ops(policy.as_ref()).is_some() {
+                        let labels = if policy.allows_kv_discovery(worker_url) {
                             let (_, dp_rank) = dp_utils::parse_worker_url(worker_url);
                             let base_models = kv_info
                                 .as_ref()
@@ -2992,83 +3308,35 @@ impl Router {
     }
 
     pub fn remove_worker(&self, worker_url: &str) {
-        if self.intra_node_data_parallel_size > 1 {
-            // remove dp-aware workers in a prefix-matching fashion
-            // without contacting the remote worker
-            let mut removed_workers = Vec::new();
-            let worker_url_prefix = format!("{}@", worker_url);
-
-            // Find and remove all workers with matching prefix
-            let all_workers = self.worker_registry.get_all();
-            for w in all_workers.iter() {
-                if w.url().starts_with(&worker_url_prefix) {
-                    let removed_url = w.url().to_string();
-                    // Get model_id before removing
-                    let model_id = w.model_id().to_string();
-
-                    if let Some(removed) = self.worker_registry.remove_by_url(&removed_url) {
-                        self.frontend.remove_worker(&removed_url);
-                        info!("Removed worker: {}", removed_url);
-                        removed_workers.push(removed);
-
-                        // Notify PolicyRegistry about the removed worker
-                        self.policy_registry.on_worker_removed(&model_id);
-                    } else {
-                        warn!("Worker {} not found, skipping removal", w.url());
-                    }
-                }
-            }
-
-            RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
-            self.remove_kv_workers(&removed_workers);
-
-            // If any models are using cache aware policy, remove the workers from the tree
-            // Check each removed worker's model and get its policy
-            for removed in &removed_workers {
-                let dp_url = removed.url();
-                if let Some(worker) = self.worker_registry.get_by_url(dp_url) {
-                    let model_id = worker.model_id();
-                    if let Some(policy) = self.policy_registry.get_policy(model_id) {
-                        if let Some(cache_aware) = policy
-                            .as_any()
-                            .downcast_ref::<crate::policies::CacheAwarePolicy>()
-                        {
-                            cache_aware.remove_worker_by_url(dp_url);
-                            info!("Removed worker from cache-aware tree: {}", dp_url);
-                        }
-                    }
-                }
-            }
+        let workers = if self.intra_node_data_parallel_size > 1 {
+            let prefix = format!("{}@", worker_url);
+            self.worker_registry
+                .get_all()
+                .into_iter()
+                .filter(|worker| worker.url() == worker_url || worker.url().starts_with(&prefix))
+                .collect::<Vec<_>>()
         } else {
-            // Get the worker first to extract model_id
-            let model_id = if let Some(worker) = self.worker_registry.get_by_url(worker_url) {
-                worker.model_id().to_string()
-            } else {
-                warn!("Worker {} not found, skipping removal", worker_url);
-                return;
-            };
-
-            if let Some(removed) = self.worker_registry.remove_by_url(worker_url) {
-                self.frontend.remove_worker(worker_url);
-                info!("Removed worker: {}", worker_url);
-
-                // Notify PolicyRegistry about the removed worker
-                self.policy_registry.on_worker_removed(&model_id);
-
-                RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
-                self.remove_kv_workers(std::slice::from_ref(&removed));
+            self.worker_registry
+                .get_by_url(worker_url)
+                .into_iter()
+                .collect()
+        };
+        if workers.is_empty() {
+            warn!("Worker {} not found, skipping removal", worker_url);
+            return;
+        }
+        let mut removed_workers = Vec::new();
+        for worker in workers {
+            if let Some(removed) = self.worker_registry.remove_by_url(worker.url()) {
+                self.frontend.remove_worker(removed.url());
+                info!("Removed worker: {}", removed.url());
+                removed_workers.push(removed);
             }
-
-            // If the model is using cache aware policy, remove the worker from the tree
-            if let Some(policy) = self.policy_registry.get_policy(&model_id) {
-                if let Some(cache_aware) = policy
-                    .as_any()
-                    .downcast_ref::<crate::policies::CacheAwarePolicy>()
-                {
-                    cache_aware.remove_worker_by_url(worker_url);
-                    info!("Removed worker from cache-aware tree: {}", worker_url);
-                }
-            }
+        }
+        RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
+        self.remove_kv_workers(&removed_workers);
+        for removed in &removed_workers {
+            self.policy_registry.notify_worker_removed(removed);
         }
     }
 
@@ -3566,6 +3834,11 @@ impl RouterTrait for Router {
 
     fn monitors_kv_events(&self) -> bool {
         self.kv_index_supervisor.is_some()
+            && self.worker_registry.get_all().first().is_none_or(|w| {
+                self.policy_registry
+                    .get_default_policy()
+                    .allows_kv_discovery(w.base_url())
+            })
     }
 
     fn router_type(&self) -> &'static str {
@@ -3608,7 +3881,7 @@ impl RouterTrait for Router {
         body: serde_json::Value,
     ) -> Response {
         if let Some(response) =
-            reject_full_report(self.kv_index_supervisor.is_some(), body.get("vllm_xargs"))
+            reject_full_report(self.monitors_kv_events(), body.get("vllm_xargs"))
         {
             return response;
         }
@@ -3714,84 +3987,51 @@ impl RouterTrait for Router {
         } else {
             None
         };
+        let context = policy
+            .needs_affinity_prompt()
+            .then(|| RoutingContext::from_json(path, &body, headers, true, None));
+        let cache_key = (program_completion.is_none() && policy.needs_cache_routing_key())
+            .then(|| crate::protocols::spec::cache_routing::for_route(&body, path));
+        let sel_args = SelectionArgs {
+            model_id: routing_model,
+            text: cache_key.as_deref().or(request_text.as_deref()),
+            headers,
+            token_ids: request_tokens,
+            lora_name,
+            cache_salt,
+            affinity_key: affinity_key.as_ref(),
+            context: context.as_ref(),
+        };
         let selection = if let Some(completion) = &program_completion {
             self.worker_registry
                 .get_by_url(&completion.dispatch().target_id)
                 .filter(|worker| worker.is_available())
-                .map(|worker| {
-                    let kv_receipt = kv_ops.and_then(|ops| {
-                        let eligibility = self.kv_placement_eligibility(
-                            std::slice::from_ref(&worker),
-                            model_id,
-                            lora_name,
-                            cache_read_fallback.is_some(),
-                        );
-                        ops.select_worker_with_qualified_inputs(
-                            std::slice::from_ref(&worker),
-                            request_tokens,
-                            lora_name,
-                            cache_salt,
-                            affinity_key.as_ref(),
-                            &[],
-                            eligibility.as_deref(),
-                        )
-                    });
-                    SelectedWorker { worker, kv_receipt }
-                })
-        } else if let Some(ops) = kv_ops {
-            let eligibility = self.kv_placement_eligibility(
-                &workers,
-                model_id,
-                lora_name,
-                cache_read_fallback.is_some(),
-            );
-            ops.select_worker_with_qualified_inputs(
-                &workers,
-                request_tokens,
-                lora_name,
-                cache_salt,
-                affinity_key.as_ref(),
-                &[],
-                eligibility.as_deref(),
-            )
-            .map(|receipt| SelectedWorker {
-                worker: workers[receipt.worker_index].clone(),
-                kv_receipt: Some(receipt),
-            })
-        } else if let Some(cache) = policy
-            .as_any()
-            .downcast_ref::<crate::policies::CacheAwarePolicy>()
-        {
-            cache
-                .select_worker_with_inputs(
-                    &workers,
-                    request_tokens,
-                    model_id,
-                    lora_name,
-                    cache_salt,
-                    "regular",
-                )
-                .map(|index| SelectedWorker {
-                    worker: workers[index].clone(),
-                    kv_receipt: None,
+                .and_then(|worker| {
+                    self.select_forced_worker(
+                        policy.as_ref(),
+                        worker,
+                        model_id,
+                        cache_read_fallback.is_some(),
+                        &sel_args,
+                    )
                 })
         } else {
-            let cache_key = (policy.needs_cache_routing_key())
-                .then(|| crate::protocols::spec::cache_routing::for_route(&body, path));
-            let request_headers = Self::headers_to_request_headers(headers);
-            policy
-                .select_worker_with_headers(
+            let eligibility = kv_ops.and_then(|_| {
+                self.kv_placement_eligibility(
                     &workers,
-                    cache_key.as_deref().or(request_text.as_deref()),
-                    request_headers.as_ref(),
+                    model_id,
+                    lora_name,
+                    cache_read_fallback.is_some(),
                 )
-                .and_then(|index| workers.get(index).cloned())
-                .map(|worker| SelectedWorker {
-                    worker,
-                    kv_receipt: None,
-                })
+            });
+            self.select_worker_for_model(&workers, eligibility.as_deref(), &[], &sel_args)
         };
-        let Some(SelectedWorker { worker, kv_receipt }) = selection else {
+        let Some(SelectedWorker {
+            worker,
+            kv_receipt,
+            tracker,
+        }) = selection
+        else {
             if let Some(completion) = &program_completion {
                 completion.finish(false);
             }
@@ -3804,9 +4044,15 @@ impl RouterTrait for Router {
         };
         let url = worker.endpoint_url(path);
 
+        let tracker = if json_echoes_prompt(&body) {
+            tracker.map(RequestTracker::without_first_token_observation)
+        } else {
+            tracker
+        };
         let load_tracked = policy.tracks_request_load() || program_completion.is_some();
-        let load = load_tracked
-            .then(|| RequestLoadGuard::from_selection(worker.clone(), kv_receipt, true));
+        let load = load_tracked.then(|| {
+            RequestLoadGuard::from_selection(worker.clone(), kv_receipt, true).with_tracker(tracker)
+        });
 
         let (body, mut transfers) = if let Some(epd) = &self.epd {
             if *method == Method::POST && path == "/v1/chat/completions" {
@@ -3890,6 +4136,16 @@ impl RouterTrait for Router {
         if let Some(ref key) = self.api_key {
             request_builder = request_builder.header("Authorization", format!("Bearer {}", key));
         }
+
+        if let Some(load) = load
+            .as_ref()
+            .filter(|load| !is_stream || load.stream_tracker_mode() == Some(false))
+        {
+            load.spawn_non_streaming_prefill_release();
+        }
+        let direct_non_stream =
+            !is_stream && Self::should_proxy_transparent_directly(program_completion.is_some());
+        let mut stream_producer = None;
 
         // Send request
         let response = match otel_http::send_client_request(
@@ -3983,12 +4239,25 @@ impl RouterTrait for Router {
                     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
                     let completion = status.is_success().then_some(program_completion).flatten();
                     let stream_end = StreamEnd::for_http_route(path);
-                    tokio::spawn(async move {
+                    let producer_load = load.clone();
+                    let producer = tokio::spawn(async move {
+                        let mut first_token = producer_load
+                            .as_ref()
+                            .and_then(RequestLoadGuard::stream_tracker_mode)
+                            .map(|observes_first| FirstTokenObserver::new(!observes_first));
+                        let mut decode_notified = first_token.is_some();
                         let mut stream = stream;
                         let mut stream_ok = true;
                         while let Some(chunk) = stream.next().await {
                             match chunk {
                                 Ok(bytes) => {
+                                    if let Some(load) = &producer_load {
+                                        load.observe_sse_chunk(
+                                            &mut first_token,
+                                            &mut decode_notified,
+                                            &bytes,
+                                        );
+                                    }
                                     if let Some(completion) = &completion {
                                         completion.observe_sse_chunk(&bytes);
                                     }
@@ -4008,6 +4277,7 @@ impl RouterTrait for Router {
                             completion.finish_http_stream(stream_ok, stream_end);
                         }
                     });
+                    stream_producer = Some(producer);
                     response_builder
                         .body(Body::from_stream(UnboundedReceiverStream::new(rx)))
                         .unwrap_or_else(|error| {
@@ -4045,11 +4315,28 @@ impl RouterTrait for Router {
         } else {
             RouterMetrics::record_request_error(path, "backend_error");
         }
+        let succeeded = response.status().is_success();
+        if let Some(load) = &load {
+            if !succeeded {
+                load.discard_tracker();
+            } else if !is_stream && !direct_non_stream {
+                load.finish_prefill(false);
+            }
+        }
         if load_tracked {
-            hold_request_load_until_body_done(
-                response,
-                load.expect("tracked requests must own a load guard"),
-            )
+            let load = load.expect("tracked requests must own a load guard");
+            if let Some(producer) = stream_producer {
+                hold_request_load_with_output_frame(response, load, Some(producer), None)
+            } else if direct_non_stream && succeeded {
+                hold_request_load_with_observation(
+                    response,
+                    load,
+                    None,
+                    BodyObservation::CommitOnEof,
+                )
+            } else {
+                hold_request_load_until_body_done(response, load)
+            }
         } else {
             response
         }
@@ -8041,6 +8328,22 @@ mod tests {
         assert!(result.unwrap().is_empty());
     }
 
+    fn basic_selection_args<'a>(
+        text: Option<&'a str>,
+        headers: Option<&'a HeaderMap>,
+    ) -> SelectionArgs<'a> {
+        SelectionArgs {
+            model_id: None,
+            text,
+            headers,
+            token_ids: KvRequestTokens::Shared(None),
+            lora_name: None,
+            cache_salt: None,
+            affinity_key: None,
+            context: None,
+        }
+    }
+
     #[test]
     fn test_select_worker_for_model_with_consistent_hash_uses_headers() {
         // Verify that select_worker_for_model passes headers through to the policy,
@@ -8055,16 +8358,10 @@ mod tests {
         for _ in 0..10 {
             let worker = router
                 .select_worker_for_model(
-                    None,
                     &router.available_workers(None),
-                    Some(r#"{"prompt": "test"}"#),
-                    Some(&header_map),
-                    KvRequestTokens::Shared(None),
-                    None,
-                    None,
-                    None,
                     None,
                     &[],
+                    &basic_selection_args(Some(r#"{"prompt": "test"}"#), Some(&header_map)),
                 )
                 .expect("Should select a worker");
             selected_urls.push(worker.worker.url().to_string());
@@ -8096,16 +8393,10 @@ mod tests {
 
         let worker = router
             .select_worker_for_model(
-                None,
                 &router.available_workers(None),
-                Some(r#"{"prompt": "test"}"#),
-                None,
-                KvRequestTokens::Shared(None),
-                None,
-                None,
-                None,
                 None,
                 &[],
+                &basic_selection_args(Some(r#"{"prompt": "test"}"#), None),
             )
             .expect("Should select the remaining healthy worker");
 
@@ -8128,16 +8419,10 @@ mod tests {
         }
 
         let result = router.select_worker_for_model(
-            None,
             &router.available_workers(None),
-            Some(r#"{"prompt": "test"}"#),
-            None,
-            KvRequestTokens::Shared(None),
-            None,
-            None,
-            None,
             None,
             &[],
+            &basic_selection_args(Some(r#"{"prompt": "test"}"#), None),
         );
         assert!(
             result.is_none(),
@@ -8151,16 +8436,10 @@ mod tests {
         let select = |excluded: &[String]| {
             router
                 .select_worker_for_model(
-                    None,
                     &router.available_workers(None),
-                    Some(r#"{"prompt": "test"}"#),
-                    None,
-                    KvRequestTokens::Shared(None),
-                    None,
-                    None,
-                    None,
                     None,
                     excluded,
+                    &basic_selection_args(Some(r#"{"prompt": "test"}"#), None),
                 )
                 .expect("Should select a worker")
                 .worker
@@ -8183,16 +8462,10 @@ mod tests {
             header_map.insert("x-session-id", HeaderValue::from_str(&session_id).unwrap());
 
             if let Some(worker) = router.select_worker_for_model(
-                None,
                 &router.available_workers(None),
-                Some(r#"{"prompt": "test"}"#),
-                Some(&header_map),
-                KvRequestTokens::Shared(None),
-                None,
-                None,
-                None,
                 None,
                 &[],
+                &basic_selection_args(Some(r#"{"prompt": "test"}"#), Some(&header_map)),
             ) {
                 worker_urls_seen.insert(worker.worker.url().to_string());
             }
@@ -9039,6 +9312,139 @@ mod tests {
         }
     }
 
+    #[test]
+    fn worker_removal_clears_last_model_policy_for_regular_and_dp_workers() {
+        for dp_size in [1, 2] {
+            let mut router = create_test_regular_router();
+            router.worker_registry = Arc::new(WorkerRegistry::new());
+            router.intra_node_data_parallel_size = dp_size;
+            let base = "http://removed:8080";
+            let urls: Vec<_> = (0..dp_size)
+                .map(|r| {
+                    if dp_size == 1 {
+                        base.into()
+                    } else {
+                        format!("{base}@{r}")
+                    }
+                })
+                .collect();
+            let mut model_policy = None;
+            for url in &urls {
+                let worker: Arc<dyn Worker> = Arc::new(
+                    BasicWorker::new(url.clone(), WorkerType::Regular)
+                        .with_labels(HashMap::from([("model_id".into(), "removed-model".into())])),
+                );
+                router.worker_registry.register(worker);
+                let policy = router
+                    .policy_registry
+                    .on_worker_added("removed-model", Some("cache_aware"));
+                policy
+                    .as_any()
+                    .downcast_ref::<crate::policies::CacheAwarePolicy>()
+                    .unwrap()
+                    .commit_placement("removed-model", "shared history", url);
+                model_policy = Some(policy);
+            }
+
+            router.remove_worker(base);
+            assert!(router.worker_registry.get_all().is_empty());
+            assert!(router.policy_registry.get_policy("removed-model").is_none());
+            let cache = model_policy.unwrap();
+            let cache = cache
+                .as_any()
+                .downcast_ref::<crate::policies::CacheAwarePolicy>()
+                .unwrap();
+            for url in &urls {
+                assert!(!cache.has_cached_tenant("removed-model", "shared history", url));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn smetric_body_observation_handles_first_token_errors_and_echo_done() {
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://stream-worker".into(),
+            WorkerType::Regular,
+        ));
+        for input in [
+            "data: {\"error\":\"backend failed\"}\n\n",
+            ": router-stages {}\n\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\ndata: [DONE]\n\n",
+        ] {
+            let state = crate::policies::WorkerState::for_test(&worker);
+            let mut tracker = RequestTracker::new(state.clone(), 64);
+            tracker.backdate_for_test(Duration::from_millis(1));
+            let load = RequestLoadGuard::for_worker(worker.clone()).with_tracker(Some(tracker));
+            let response = hold_request_load_until_body_done(Response::new(Body::from(input)), load);
+            assert_eq!(to_bytes(response.into_body(), usize::MAX).await.unwrap(), input);
+            assert_eq!((state.test_pending(), state.test_sample_count(), worker.load()), (0, 0, 0));
+        }
+
+        let state = crate::policies::WorkerState::for_test(&worker);
+        let mut tracker = RequestTracker::new(state.clone(), 64);
+        tracker.backdate_for_test(Duration::from_millis(1));
+        let chunks = [
+            ": keepalive\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"he",
+            "llo\"}}]}\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" again\"}}]}\n\ndata: [DONE]\n\n",
+        ];
+        let stream = futures_util::stream::iter(
+            chunks
+                .into_iter()
+                .map(|c| Ok::<_, std::io::Error>(bytes::Bytes::from_static(c.as_bytes()))),
+        );
+        let load = RequestLoadGuard::new(None, None).with_tracker(Some(tracker));
+        let mut body =
+            hold_request_load_until_body_done(Response::new(Body::from_stream(stream)), load)
+                .into_body()
+                .into_data_stream();
+        for (index, chunk) in chunks.iter().enumerate() {
+            assert_eq!(body.next().await.unwrap().unwrap(), *chunk);
+            assert_eq!(state.test_sample_count(), usize::from(index >= 3));
+        }
+        assert!(body.next().await.is_none());
+
+        // Echo mode (`without_first_token_observation`): commits Tree ONLY when `data: [DONE]` arrives,
+        // discarding on SSE error frames or truncated streams without `[DONE]`.
+        for (payload, expected_chars) in [
+            (
+                "data: {\"choices\":[{\"text\":\"echo\"}]}\n\ndata: [DONE]\n\n",
+                11,
+            ),
+            (
+                "data: {\"choices\":[{\"text\":\"echo\"}]}\n\ndata: {\"error\":\"abort\"}\n\n",
+                0,
+            ),
+            ("data: {\"choices\":[{\"text\":\"echo\"}]}\n\n", 0),
+        ] {
+            let state = crate::policies::WorkerState::for_test(&worker);
+            let mut tracker =
+                RequestTracker::new(state.clone(), 64).without_first_token_observation();
+            tracker.commit_text = Some("echo-prefix".into());
+            tracker.backdate_for_test(Duration::from_millis(1));
+            let load = RequestLoadGuard::for_worker(worker.clone()).with_tracker(Some(tracker));
+            let resp = hold_request_load_until_body_done(Response::new(Body::from(payload)), load);
+            assert_eq!(
+                to_bytes(resp.into_body(), usize::MAX).await.unwrap(),
+                payload
+            );
+            assert_eq!(
+                (
+                    state.test_pending(),
+                    state.test_sample_count(),
+                    worker.load()
+                ),
+                (0, 0, 0)
+            );
+            assert_eq!(
+                state.test_matched_chars("echo-prefix"),
+                expected_chars,
+                "{payload}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn injected_usage_preserves_content_deltas_and_client_usage_opt_in() {
         let captured = Arc::new(Mutex::new(Vec::new()));
@@ -9313,5 +9719,126 @@ mod tests {
             .unwrap_err();
 
         silent_server.abort();
+    }
+
+    #[tokio::test]
+    async fn response_body_error_releases_load_before_body_drop() {
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://body-error".into(),
+            WorkerType::Regular,
+        ));
+        worker.increment_load();
+        let response = Response::new(Body::from_stream(futures_util::stream::once(async {
+            Err::<bytes::Bytes, _>(std::io::Error::other("body failed"))
+        })));
+        let producer = tokio::spawn(std::future::pending::<()>());
+        let abort = producer.abort_handle();
+        let response = hold_request_load_with_output_frame(
+            response,
+            RequestLoadGuard::new(Some(worker.clone()), None),
+            Some(producer),
+            None,
+        );
+        let mut body = response.into_body().into_data_stream();
+        assert!(body.next().await.unwrap().is_err());
+        assert_eq!(worker.load(), 0);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !abort.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(body);
+        assert_eq!(worker.load(), 0);
+    }
+
+    #[tokio::test]
+    async fn smetric_empty_or_k8s_http_pool_does_not_monitor_kv_events() {
+        use crate::config::{DiscoveryConfig, PolicyConfig, RouterConfig};
+        let smetric_policy = || PolicyConfig::SMetric {
+            config: Box::new(serde_json::from_str(r#"{"ttft_slo_secs": 1.0}"#).unwrap()),
+            static_kv_event_sources: Default::default(),
+        };
+        let (k8s_router, _) = start_router(
+            RouterConfig {
+                policy: smetric_policy(),
+                discovery: Some(DiscoveryConfig {
+                    enabled: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await;
+        assert!(k8s_router.kv_index_supervisor.is_none());
+        assert!(!k8s_router.monitors_kv_events());
+
+        let (dyn_router, _) = start_router(
+            RouterConfig {
+                policy: smetric_policy(),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await;
+        assert!(dyn_router.kv_index_supervisor.is_some());
+        let (http_url, server) = start_healthy_mock_server().await;
+        dyn_router.add_worker(&http_url).await.unwrap();
+        assert!(!dyn_router.monitors_kv_events());
+        let resp = dyn_router
+            .route_transparent(
+                None,
+                "/v1/completions",
+                &Method::POST,
+                serde_json::json!({"prompt": "hi", "vllm_xargs": {"kv_cache_report_mode": "full"}}),
+            )
+            .await;
+        assert_ne!(resp.status(), StatusCode::BAD_REQUEST);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn non_streaming_prefill_timer_releases_pending_without_releasing_worker_load() {
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://non-streaming-slow".into(),
+            WorkerType::Regular,
+        ));
+        for expect_commit in [true, false] {
+            worker.increment_load();
+            let observed = crate::policies::WorkerState::for_test(&worker);
+            let mut tracker = RequestTracker::new(observed.clone(), 128);
+            tracker.estimated_prefill = Some(Duration::from_millis(10));
+            tracker.commit_text = Some("committed-prefix".into());
+            let load =
+                RequestLoadGuard::new(Some(worker.clone()), None).with_tracker(Some(tracker));
+            load.spawn_non_streaming_prefill_release();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while observed.test_pending() != 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                (
+                    observed.test_sample_count(),
+                    observed.test_matched_chars("committed-prefix"),
+                    worker.load()
+                ),
+                (0, 0, 1)
+            );
+            if expect_commit {
+                load.finish_prefill(false);
+                load.finish_prefill(true);
+                assert_eq!(observed.test_matched_chars("committed-prefix"), 16);
+            } else {
+                load.discard_tracker();
+                assert_eq!(observed.test_matched_chars("committed-prefix"), 0);
+            }
+            drop(load);
+            assert_eq!(worker.load(), 0);
+        }
     }
 }

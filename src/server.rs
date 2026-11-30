@@ -66,12 +66,8 @@ impl AppContext {
         rate_limit_tokens_per_second: Option<usize>,
         api_key_validation_urls: Vec<String>,
     ) -> Result<Self, String> {
-        if let crate::config::PolicyConfig::KvAware {
-            static_kv_event_sources,
-            ..
-        } = &router_config.policy
-        {
-            for (worker, source) in static_kv_event_sources.iter() {
+        if let Some(sources) = router_config.policy.static_kv_event_sources() {
+            for (worker, source) in sources {
                 source.validate(worker).map_err(|error| error.to_string())?;
             }
         }

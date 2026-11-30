@@ -52,6 +52,24 @@ pub trait TieredMatchProvider: Send + Sync {
     fn nixl_decode_credit(&self, _rank: u32, _prompt_len: usize, reused: u64) -> u64 {
         reused
     }
+
+    /// Whether the target's KV event stream is live and unsuspended so positive
+    /// cache hits from this provider are current.
+    #[doc(hidden)]
+    fn is_target_ready(&self, _target: &crate::kv_index::RoutableTarget) -> bool {
+        true
+    }
+
+    /// Whether a 0-block match on `target` for `lora_name` is a confirmed GPU
+    /// cold miss across the worker's complete cache history.
+    #[doc(hidden)]
+    fn is_cold_miss_verified(
+        &self,
+        target: &crate::kv_index::RoutableTarget,
+        _lora_name: Option<&str>,
+    ) -> bool {
+        self.is_target_ready(target)
+    }
 }
 
 /// Cache domain and hash contract for a plain group-zero prefix lookup.
@@ -94,6 +112,15 @@ impl SourceBinding {
             && self.replay_tokens == 0
             && self.tail_drop_group.is_none()
     }
+
+    fn is_active_target(&self, target: &crate::kv_index::RoutableTarget) -> bool {
+        *target == self.target
+            && self
+                .binding
+                .as_ref()
+                .is_none_or(crate::kv_index::source::binding::SourceLease::is_active)
+            && self.index.is_source_ready(target)
+    }
 }
 
 impl crate::policies::TieredMatchProvider for SourceBinding {
@@ -110,6 +137,22 @@ impl crate::policies::TieredMatchProvider for SourceBinding {
 
     fn target_scoped(&self) -> bool {
         true
+    }
+
+    fn is_target_ready(&self, target: &crate::kv_index::RoutableTarget) -> bool {
+        self.is_active_target(target) && self.control.generation() != 0
+    }
+
+    fn is_cold_miss_verified(
+        &self,
+        target: &crate::kv_index::RoutableTarget,
+        lora_name: Option<&str>,
+    ) -> bool {
+        self.is_active_target(target)
+            && self.control.is_history_complete()
+            && lora_name
+                .filter(|s| !s.is_empty())
+                .is_none_or(|name| self.adapter_path(name).is_some())
     }
 
     fn matches(
@@ -431,5 +474,62 @@ mod tests {
         let sibling = generator.generate_block_keys(&changed);
         assert_eq!(original[..2], sibling[..2]);
         assert_ne!(original[2..], sibling[2..]);
+    }
+
+    #[test]
+    fn cold_miss_verification_checks_adapters_lease_and_retired_source_lock() {
+        use crate::kv_index::source::binding::SourceLease;
+        use crate::kv_index::source::test_support::full_binding_with_adapter;
+        use crate::kv_index::RoutableTarget;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let target = RoutableTarget {
+            instance_id: "worker".into(),
+            dp_rank: 0,
+        };
+        let other = RoutableTarget {
+            instance_id: "worker".into(),
+            dp_rank: 1,
+        };
+        let active = Arc::new(AtomicBool::new(true));
+        let binding = full_binding_with_adapter(target.clone(), 16, "declared-lora", "/lora/a")
+            .with_source_binding(SourceLease {
+                gate: Arc::new(parking_lot::Mutex::new(())),
+                active: active.clone(),
+            });
+        let state = || {
+            (
+                binding.is_target_ready(&target),
+                binding.is_cold_miss_verified(&target, None),
+            )
+        };
+
+        assert_eq!(state(), (false, false));
+        binding.begin_empty(0);
+        assert_eq!(state(), (true, true));
+        for (lora, ok) in [
+            (Some(""), true),
+            (Some("declared-lora"), true),
+            (Some("undeclared-lora"), false),
+        ] {
+            assert_eq!(binding.is_cold_miss_verified(&target, lora), ok);
+        }
+        assert!(!binding.is_cold_miss_verified(&other, None));
+
+        binding.suspend_for_test();
+        assert_eq!(state(), (false, false));
+        binding.resume_for_test();
+        assert_eq!(state(), (true, true));
+
+        binding
+            .index
+            .retire_source(&target.instance_id, target.dp_rank);
+        assert!(!binding.index.is_source_ready(&target));
+        assert_eq!(state(), (false, false));
+
+        binding.begin_empty(0);
+        assert_eq!(state(), (true, true));
+        active.store(false, Ordering::Release);
+        assert_eq!(state(), (false, false));
     }
 }

@@ -6,7 +6,6 @@
 
 use crate::config::RouterConfig;
 use crate::core::{CircuitBreakerConfig, Worker, WorkerFactory, WorkerRegistry, WorkerType};
-use crate::policies::kv_aware_ops;
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest,
     InferenceGenerateRequest, RerankRequest, ResponsesRequest,
@@ -221,10 +220,10 @@ impl RouterManager {
         // whose blocks the engine caches under a separate identity.
         let default_policy = self.policy_registry.get_default_policy();
         let model_policy = self.policy_registry.get_policy(&model_id);
-        let uses_kv = kv_aware_ops(default_policy.as_ref()).is_some()
+        let uses_kv = default_policy.allows_kv_discovery(&config.url)
             || model_policy
                 .as_ref()
-                .is_some_and(|policy| kv_aware_ops(policy.as_ref()).is_some())
+                .is_some_and(|policy| policy.allows_kv_discovery(&config.url))
             || labels.get("policy").is_some_and(|hint| hint == "kv_aware");
         if uses_kv && !labels.contains_key("served_model_aliases") {
             labels.extend(
@@ -296,14 +295,10 @@ impl RouterManager {
                     );
                 }
             } else {
-                if let Some(kv) = kv_aware_ops(policy.as_ref()) {
-                    kv.register_worker(worker_arc.as_ref(), None, None);
-                }
+                policy.register_kv_worker(worker_arc.as_ref(), None, None);
                 let default = self.policy_registry.get_default_policy();
                 if !Arc::ptr_eq(&policy, &default) {
-                    if let Some(kv) = kv_aware_ops(default.as_ref()) {
-                        kv.register_worker(worker_arc.as_ref(), None, None);
-                    }
+                    default.register_kv_worker(worker_arc.as_ref(), None, None);
                 }
             }
         }
@@ -362,7 +357,7 @@ impl RouterManager {
                     );
                 }
             }
-            self.policy_registry.on_worker_removed(worker.model_id());
+            self.policy_registry.notify_worker_removed(&worker);
             info!(
                 "Removed worker with URL {} for model {}",
                 url,
@@ -1018,6 +1013,8 @@ impl std::fmt::Debug for RouterManager {
 mod tests {
     use super::*;
     use crate::config::PolicyConfig;
+    use crate::core::BasicWorker;
+    use crate::policies::{CacheAwarePolicy, PolicyRegistry};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
@@ -1081,5 +1078,52 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    #[test]
+    fn worker_removal_clears_default_and_last_model_policy_state() {
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let policy_registry = Arc::new(PolicyRegistry::new(
+            crate::config::PolicyConfig::CacheAware {
+                cache_threshold: 0.5,
+                balance_abs_threshold: 32,
+                balance_rel_threshold: 1.1,
+                eviction_interval_secs: 0,
+                max_tree_size: 1000,
+            },
+        ));
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://removed-manager".into(),
+            WorkerType::Regular,
+        ));
+        worker_registry.register(worker.clone());
+        let model_policy = policy_registry.on_worker_added(worker.model_id(), Some("cache_aware"));
+        let default_policy = policy_registry.get_default_policy();
+        for policy in [&default_policy, &model_policy] {
+            let cache_aware = policy.as_any().downcast_ref::<CacheAwarePolicy>().unwrap();
+            cache_aware.commit_placement(worker.model_id(), "shared history", worker.url());
+            cache_aware.commit_placement("request-model-alias", "shared history", worker.url());
+        }
+        let manager = RouterManager::new(
+            RouterConfig::default(),
+            reqwest::Client::new(),
+            worker_registry,
+            policy_registry.clone(),
+        );
+
+        assert!(
+            manager
+                .remove_worker_from_registry(worker.url())
+                .unwrap()
+                .success
+        );
+
+        assert!(policy_registry.get_policy(worker.model_id()).is_none());
+        for policy in [default_policy, model_policy] {
+            let cache = policy.as_any().downcast_ref::<CacheAwarePolicy>().unwrap();
+            for model in [worker.model_id(), "request-model-alias"] {
+                assert!(!cache.has_cached_tenant(model, "shared history", worker.url()));
+            }
+        }
     }
 }

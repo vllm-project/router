@@ -3,6 +3,7 @@
 use super::*;
 use smallvec::SmallVec;
 use std::borrow::Cow;
+use std::sync::atomic::AtomicBool;
 
 /// A batch holds the write lock for one source. Its closure must not re-enter
 /// any locking `KvBlockIndexer` method.
@@ -221,11 +222,16 @@ impl IndexBatch<'_> {
 #[derive(Default)]
 pub(crate) struct StreamControl {
     visible_generation: AtomicU64,
+    history_complete: AtomicBool,
 }
 
 impl StreamControl {
     pub(crate) fn generation(&self) -> u64 {
         self.visible_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_history_complete(&self) -> bool {
+        self.history_complete.load(Ordering::Acquire)
     }
 }
 
@@ -236,6 +242,7 @@ pub(crate) struct StreamState {
     pub(crate) lease_id: u64,
     pub(crate) phase: StreamPhase,
     pub(crate) root_verified: bool,
+    pub(crate) anchored_at_zero: bool,
     pub(crate) rejection_reported: bool,
 }
 
@@ -256,6 +263,7 @@ fn next_generation() -> u64 {
 impl StreamState {
     pub(crate) fn new(control: Arc<StreamControl>) -> Self {
         control.visible_generation.store(0, Ordering::Release);
+        control.history_complete.store(false, Ordering::Release);
         Self {
             control,
             reset_generation: 0,
@@ -263,6 +271,7 @@ impl StreamState {
             lease_id: 0,
             phase: StreamPhase::Retired,
             root_verified: false,
+            anchored_at_zero: false,
             rejection_reported: false,
         }
     }
@@ -281,8 +290,15 @@ impl StreamState {
             .store(self.reset_generation, Ordering::Release);
     }
 
+    pub(crate) fn set_history_complete(&self, complete: bool) {
+        self.control
+            .history_complete
+            .store(complete, Ordering::Release);
+    }
+
     pub(crate) fn hide(&self) {
         self.control.visible_generation.store(0, Ordering::Release);
+        self.set_history_complete(false);
     }
 
     pub(crate) fn bump_generation(&mut self) {
@@ -297,6 +313,7 @@ impl StreamState {
         self.bump_generation();
         self.next_seq = next_seq;
         self.root_verified = false;
+        self.anchored_at_zero = visible || next_seq == Some(0);
         self.phase = if visible {
             StreamPhase::Live
         } else if next_seq.is_some() {
@@ -306,8 +323,9 @@ impl StreamState {
         };
         if visible {
             self.publish();
+            self.set_history_complete(true);
         } else {
-            self.control.visible_generation.store(0, Ordering::Release);
+            self.hide();
         }
     }
 

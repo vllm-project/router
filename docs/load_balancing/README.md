@@ -14,7 +14,8 @@ the policy is the same for `grpc://host:port`.
 | `consistent_hash` | Multi-turn conversations, KV cache reuse | Yes | No |
 | `power_of_two` | Load-sensitive workloads | No | Yes |
 | `cache_aware` | Prefix caching optimization | Yes (cache-based) | Yes |
-| `kv_aware` | KV reuse and stage-aware load scoring | Optional | Yes |
+| `kv_aware` | KV reuse and stage-aware load scoring; optional SMetric TTFT gate | Optional (conditional in SMetric mode) | Yes |
+| `smetric` (alias of KV-aware SMetric selection) | Text-based agent workloads with a TTFT budget | Yes (conditional cache affinity) | Yes |
 
 ---
 
@@ -236,6 +237,8 @@ Trees are trimmed to `max_tree_size` during periodic eviction and may grow beyon
 
 If several candidate workers have the same lowest load, the policy picks one of them uniformly at random.
 
+Transparent proxy requests count toward worker load while in flight, including open streaming responses.
+
 ### Best For
 
 - Workloads with repeated prompt prefixes (system prompts, few-shot examples)
@@ -244,9 +247,57 @@ If several candidate workers have the same lowest load, the policy picks one of 
 
 ---
 
+## SMetric
+
+SMetric balances queued prefill work across workers and reuses a cached prefix only when the reusable-history gate and estimated first-token latency (TTFT) budget allow it. It is available in the Rust `vllm-router` binary for colocated workers and P/D prefill stages (`--policy smetric` or `--policy kv_aware` with `--smetric-config`; the Python launcher does not expose SMetric flags).
+
+### Configuration
+
+```bash
+# Colocated HTTP workers
+vllm-router --policy smetric \
+  --smetric-config examples/configs/smetric.json \
+  --worker-urls http://worker1:8000 http://worker2:8000
+
+# Equivalent selection under kv_aware, or as a P/D prefill policy
+vllm-router --vllm-pd-disaggregation \
+  --prefill http://prefill1:8000 --prefill http://prefill2:8000 \
+  --decode http://decode1:8001 --decode-policy kv_aware \
+  --prefill-policy kv_aware --smetric-config examples/configs/smetric.json
+```
+
+`--smetric-config` reads a standalone JSON object (unknown fields are rejected). Programmatic `RouterConfig` JSON accepts `{"type": "smetric", "config": {...}}`, flattened `{"type": "smetric", "ttft_slo_secs": 1.0, ...}`, or `{"type": "kv_aware", "smetric": {...}}`. Default `kv_aware` flags (`--router-temperature`, `--kv-penalty-*`, and `--kv-aware-session-affinity-ttl-secs`) apply only to default `kv_aware` scoring (including a `kv_aware` P/D decode stage), not to SMetric selection.
+
+### Parameters (`--smetric-config`)
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `ttft_slo_secs` | `0.0` | Base TTFT budget in seconds (`ttft_slo_secs + ttft_slo_secs_per_1k_tokens * L / 1000`, where `L` is prompt length in tokens). Must be nonnegative, with at least one of `ttft_slo_secs` or `ttft_slo_secs_per_1k_tokens` positive. |
+| `ttft_slo_secs_per_1k_tokens` | `0.0` | Additional TTFT budget in seconds per 1,000 prompt tokens. Must be nonnegative. |
+| `attention_crossover_tokens` | `16384.0` | Context length `L_eq` (in tokens, `0` or `>= 1.0`) where quadratic attention cost equals linear prefill cost (`n + n * (L - n / 2) / L_eq` for `n = max(L - hit, 0)` uncached tokens). Set `0` for a pure linear cost model. |
+| `prefill_rate` | `unset` | Optional fixed processing rate in linear-token equivalents per second (`> 0`). Omit to learn a per-worker rolling P90 rate online from streaming/gRPC first-token or P/D prefill latencies; set explicitly for pure non-streaming HTTP deployments. |
+| `max_tree_size` | `67108864` (`2^26`) | Character budget per worker per model for the HTTP request-history prefix tree (`> 0`). |
+| `eviction_interval_secs` | `30` | Seconds between prefix-tree eviction cycles (`0` disables background eviction). |
+
+### Affinity Gate and Cache State
+
+- **History and turn gate**: Cache affinity applies to text `/v1/chat/completions` (including serialized tool metadata), single-string `/v1/completions`, and tokenized `grpc://` `/v1/completions` when reusable prior prefix history covers at least 50% of the prompt and `skip_reading_prefix_cache` is not set. Sending the `x-session-turn` HTTP header with value `0` or `1` marks the first turn of a session and disables cache affinity even when assistant history is present; integer values greater than `1` (or omitting the header) allow normal history-gated affinity.
+- **HTTP workers (colocated and P/D prefill)**: Estimate prompt length as `chars / 4` and track cached prefixes per cache scope inside each model's request-history prefix tree, committing prefixes only after first streamed output or a 2xx completion.
+- **gRPC workers (colocated and P/D prefill)**: Reuse KV Events discovery (or static `grpc://` event sources) and prepared token IDs to credit contiguous local GPU blocks in cache group 0 (capped before the final prompt token; non-device tiers and nonempty `cache_salt` requests receive zero prefix credit). Unpinned `grpc://` URLs require single-rank worker metadata or a single-endpoint static source; `@rank` URLs bind to that rank. Unbound `grpc://` workers fall back to the prefix tree on text prompts while still pricing exact prepared token counts.
+
+```bash
+vllm-router --policy smetric \
+  --smetric-config examples/configs/smetric.json \
+  --worker-urls grpc://worker1:50051 grpc://worker2:50051
+```
+
+- **Fallback inputs**: Multimodal chat parts, out-of-band multimodal/embedding fields, unrecognized message roles, batched or `suffix` completions, token-ID prompts without bound KV Events, and other endpoints fall back to least-inflight balancing (with round-robin tie-breaking) without updating the prefix tree or online rate samples. Request load is held until completion, error, or cancellation, with separate reservations per retry attempt.
+
+---
+
 ## KV Aware
 
-See the [KV-aware deployment guide](kv_aware.md) for worker requirements, routing modes and model recipes.
+See the [KV-aware deployment guide](kv_aware.md) for worker requirements, routing modes and model recipes. Passing `--smetric-config <file>` enables the SMetric TTFT-gated selection mode described above (in colocated mode or as the P/D prefill policy; HTTP workers use the request-history prefix tree).
 
 ### P/D decode load
 

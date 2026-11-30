@@ -240,7 +240,12 @@ impl SourceBinding {
                 return Self::fail(state, tx, &self.owner, error);
             }
             if clear {
+                state.anchored_at_zero = true;
                 state.bump_generation();
+                if state.phase == StreamPhase::Live {
+                    tx.resume_source(&self.target.instance_id, self.target.dp_rank);
+                    state.set_history_complete(true);
+                }
             }
         }
         state.next_seq = Some(seq + 1);

@@ -289,13 +289,29 @@ impl SourceBinding {
     /// Begin tracking from an externally established empty-cache barrier.
     /// This is not a snapshot or replay implementation. Never call it merely
     /// because a subscription started or a gap occurred.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn begin_empty(&self, next_seq: u64) {
         self.with_active_binding(|| {
             self.with_stream_batch(|state, tx| {
                 self.reset_stream(state, tx, Some(next_seq), true);
             });
+        });
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn suspend_for_test(&self) {
+        self.with_stream_batch(|_, tx| {
+            tx.suspend_source(&self.target.instance_id, self.target.dp_rank);
+        });
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn resume_for_test(&self) {
+        self.with_stream_batch(|_, tx| {
+            tx.resume_source(&self.target.instance_id, self.target.dp_rank);
         });
     }
 
@@ -346,10 +362,14 @@ impl SourceBinding {
         if state.phase != StreamPhase::Replaying || state.next_seq != Some(expected_next_seq) {
             return Self::fail(state, tx, &self.owner, SourceError::Sequence);
         }
-        if !self.requires_root_proof || state.root_verified {
+        let publish_visible = !self.requires_root_proof || state.root_verified;
+        if publish_visible || state.anchored_at_zero {
             tx.resume_source(&self.target.instance_id, self.target.dp_rank);
+        }
+        if publish_visible {
             state.publish();
         }
+        state.set_history_complete(state.anchored_at_zero);
         // Track subsequent sequences even if no root store has been seen yet.
         state.phase = StreamPhase::Live;
         Ok(())

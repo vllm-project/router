@@ -168,6 +168,9 @@ impl EventStream {
                     return Err(StreamError::InvalidState);
                 }
                 self.index.reset_stream(state, tx, Some(seq), false);
+                if !cleared {
+                    state.anchored_at_zero = false;
+                }
             }
             let result = match (&batch, prepared) {
                 (Ok(batch), Some(prepared)) => {
@@ -555,6 +558,102 @@ mod tests {
             .unwrap();
         assert_ne!(index.control.generation(), 0);
         assert_eq!(index.reusable_tokens(&tokens, usize::MAX), 32);
+    }
+
+    #[test]
+    fn cold_miss_verification_distinguishes_empty_replay_live_fallback_and_clear() {
+        use crate::kv_index::source::test_support::{event_payload, full_binding, full_store};
+        use crate::kv_index::AllBlocksCleared;
+        use crate::policies::TieredMatchProvider;
+
+        let target = RoutableTarget {
+            instance_id: Arc::from("worker"),
+            dp_rank: 0,
+        };
+        let index = Arc::new(full_binding(target.clone(), 16).require_root_proof());
+        let stream = EventStream::new(index.clone());
+        let state = || {
+            (
+                index.is_target_ready(&target),
+                index.is_cold_miss_verified(&target, None),
+            )
+        };
+        assert_eq!(state(), (false, false));
+
+        let lease = stream.begin_replay().unwrap();
+        assert_eq!(state(), (false, false));
+
+        // Empty replay from seq 0 verifies 0 base-model GPU blocks while keeping unverified hits hidden.
+        index.suspend_for_test();
+        stream.finish_replay(lease, 0).unwrap();
+        assert_eq!((index.control.generation(), state()), (0, (false, true)));
+        assert!(index.is_cold_miss_verified(&target, Some("")));
+        assert!(!index.is_cold_miss_verified(&target, Some("undeclared-lora")));
+
+        let tokens: Vec<_> = (0..17).collect();
+        let root_payload = event_payload(
+            1.0,
+            &[KVEvent::BlockStored(full_store(&tokens[..16], 16, None))],
+            Some(0),
+        );
+        let clear_payload = event_payload(
+            2.0,
+            &[KVEvent::AllBlocksCleared(AllBlocksCleared::default())],
+            Some(0),
+        );
+
+        stream
+            .apply_publisher_payload(lease, 0, &root_payload)
+            .unwrap();
+        assert_eq!(state(), (true, true));
+
+        stream
+            .suspend_for_replay(lease, Reason::SequenceGap)
+            .unwrap();
+        assert_eq!(state(), (false, false));
+        stream
+            .apply_publisher_payload(lease, 1, &root_payload)
+            .unwrap();
+        stream.finish_replay(lease, 2).unwrap();
+        assert_eq!(state(), (true, true));
+
+        // Retry-exhausted live fallback at seq > 0 without AllBlocksCleared publishes hits once
+        // root-verified, but pre-gap residency remains unverified across subsequent gap repairs.
+        stream
+            .restart_replay(lease, true, Reason::RetryExhausted)
+            .unwrap();
+        assert_eq!(state(), (false, false));
+        stream.observe_live(lease, 20, &root_payload).unwrap();
+        assert_eq!(state(), (true, false));
+        stream
+            .suspend_for_replay(lease, Reason::SequenceGap)
+            .unwrap();
+        stream
+            .apply_publisher_payload(lease, 21, &root_payload)
+            .unwrap();
+        stream.finish_replay(lease, 22).unwrap();
+        assert_eq!(state(), (true, false));
+
+        // AllBlocksCleared establishes an empty-cache barrier in both live apply and fresh observation.
+        stream
+            .apply_publisher_payload(lease, 22, &clear_payload)
+            .unwrap();
+        assert_eq!(state(), (true, true));
+        stream
+            .restart_replay(lease, true, Reason::RetryExhausted)
+            .unwrap();
+        stream.observe_live(lease, 30, &clear_payload).unwrap();
+        assert_eq!(state(), (false, true));
+
+        assert!(stream.apply_publisher_payload(lease, 31, &[0xc1]).is_err());
+        assert_eq!(state(), (false, false));
+        stream
+            .restart_replay(lease, true, Reason::ValidationFailed)
+            .unwrap();
+        stream.finish_replay(lease, 0).unwrap();
+        assert_eq!(state(), (false, true));
+        stream.retire(lease).unwrap();
+        assert_eq!(state(), (false, false));
     }
 
     #[test]

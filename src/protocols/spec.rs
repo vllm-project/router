@@ -283,6 +283,48 @@ impl UserMessageContent {
     }
 }
 
+fn is_text_part(part: &Value) -> bool {
+    part.get("type").and_then(Value::as_str) == Some("text")
+        && part.get("text").is_some_and(Value::is_string)
+}
+
+fn tool_content_is_text_only(content: &Value, is_content_part: bool) -> bool {
+    match content {
+        Value::Array(parts) => parts
+            .iter()
+            .all(|part| tool_content_is_text_only(part, is_content_part)),
+        Value::Object(object) => {
+            if is_content_part && object.contains_key("type") && !is_text_part(content) {
+                return false;
+            }
+            if matches!(
+                object.get("type").and_then(Value::as_str),
+                Some(
+                    "image_url"
+                        | "image_embeds"
+                        | "audio_embeds"
+                        | "video_embeds"
+                        | "input_image"
+                        | "input_audio"
+                        | "audio"
+                        | "image"
+                        | "video"
+                        | "video_url"
+                        | "input_video"
+                        | "file"
+                        | "input_file"
+                )
+            ) {
+                return false;
+            }
+            object
+                .iter()
+                .all(|(key, value)| tool_content_is_text_only(value, key == "content"))
+        }
+        _ => true,
+    }
+}
+
 // ============= Response Format Types =============
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -669,6 +711,10 @@ impl GenerationRequest for ChatCompletionRequest {
         self.stream
     }
 
+    fn echoes_prompt(&self) -> bool {
+        self.echo.unwrap_or(false) || fields_echo_prompt(&self.other)
+    }
+
     fn get_model(&self) -> Option<&str> {
         self.model.as_deref()
     }
@@ -681,6 +727,75 @@ impl GenerationRequest for ChatCompletionRequest {
             .filter(|session_id| !session_id.trim().is_empty())
             .unwrap_or_default()
             .to_string()
+    }
+
+    fn extract_affinity_prompt(&self) -> Option<RoutingPrompt> {
+        if has_out_of_band_multimodal_or_embeds(&self.other) {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        // Stable static metadata precedes messages, so appending a turn preserves prefixes.
+        if let Some(tools) = &self.tools {
+            bytes.extend_from_slice(b"tools:");
+            serde_json::to_writer(&mut bytes, tools).ok()?;
+            bytes.push(b'\n');
+        }
+        if let Some(functions) = &self.functions {
+            bytes.extend_from_slice(b"functions:");
+            serde_json::to_writer(&mut bytes, functions).ok()?;
+            bytes.push(b'\n');
+        }
+        let mut hit_byte_len = 0;
+        for message in &self.messages {
+            let content = match message {
+                ChatMessage::System { content, .. } | ChatMessage::User { content, .. } => {
+                    Some(content)
+                }
+                ChatMessage::Assistant { content, .. } => content.as_ref(),
+                ChatMessage::Other(_) => return None,
+                ChatMessage::Tool { content, .. }
+                    if !tool_content_is_text_only(content, content.is_array()) =>
+                {
+                    return None;
+                }
+                _ => None,
+            };
+            if matches!(content, Some(UserMessageContent::Parts(parts)) if !parts.iter().all(is_text_part))
+            {
+                return None; // No text-only approximation for multimodal input.
+            }
+            serde_json::to_writer(&mut bytes, message).ok()?;
+            bytes.push(b'\n');
+            if matches!(message, ChatMessage::Assistant { .. }) {
+                hit_byte_len = bytes.len();
+            }
+        }
+        let text = String::from_utf8(bytes).ok()?;
+        let est_hit_chars = text[..hit_byte_len].chars().count();
+        Some(RoutingPrompt {
+            text,
+            est_hit_chars,
+            cache_identity: extract_http_cache_identity(
+                self.model.as_deref(),
+                self.lora_path.as_ref(),
+                self.chat_template_kwargs.as_ref(),
+                self.reasoning_effort.as_ref(),
+                self.echo.unwrap_or(false),
+                self.logprobs || self.top_logprobs.is_some(),
+                &self.other,
+            ),
+        })
+    }
+
+    fn allows_cache_affinity(&self) -> bool {
+        allows_prefix_cache_read(
+            &self.other,
+            self.echo.unwrap_or(false),
+            self.logprobs || self.top_logprobs.is_some(),
+        ) && self
+            .messages
+            .iter()
+            .any(|m| matches!(m, ChatMessage::Assistant { .. }))
     }
 
     fn grpc_request(&self) -> Option<GrpcRequestRef<'_>> {
@@ -936,6 +1051,10 @@ impl GenerationRequest for CompletionRequest {
         self.stream
     }
 
+    fn echoes_prompt(&self) -> bool {
+        self.echo || fields_echo_prompt(&self.other)
+    }
+
     fn get_model(&self) -> Option<&str> {
         self.model.as_deref()
     }
@@ -945,6 +1064,34 @@ impl GenerationRequest for CompletionRequest {
         // affinity and Program token estimation. gRPC completions apply
         // session affinity at the typed routing boundary below.
         self.prompt.extract_text_for_routing()
+    }
+    fn extract_affinity_prompt(&self) -> Option<RoutingPrompt> {
+        if self.suffix.as_deref().is_some_and(|s| !s.is_empty())
+            || has_out_of_band_multimodal_or_embeds(&self.other)
+        {
+            return None;
+        }
+        match &self.prompt {
+            PromptInput::String(text) => Some(RoutingPrompt {
+                text: text.clone(),
+                est_hit_chars: text.chars().count(),
+                cache_identity: extract_http_cache_identity(
+                    self.model.as_deref(),
+                    self.lora_path.as_ref(),
+                    None,
+                    None,
+                    self.echo,
+                    self.logprobs.is_some(),
+                    &self.other,
+                ),
+            }),
+            _ => None,
+        }
+    }
+
+    fn allows_cache_affinity(&self) -> bool {
+        // Completion lacks a structured turn boundary; still check cache and TTFT.
+        allows_prefix_cache_read(&self.other, self.echo, self.logprobs.is_some())
     }
 
     fn grpc_request(&self) -> Option<GrpcRequestRef<'_>> {
@@ -2603,6 +2750,199 @@ pub enum GrpcRequestRef<'a> {
     Completion(&'a CompletionRequest),
 }
 
+/// Cache isolation identity for HTTP text-tree prefix lookups.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum CacheIdentity {
+    #[default]
+    Shared,
+    /// Fixed-length SHA-256 hex digest over canonical JSON-tuple cache-affecting fields.
+    Scoped(String),
+    Unknown,
+}
+
+const NESTED_PARAM_CONTAINERS: [&str; 3] = ["extra_body", "sampling_params", "sampling_parameters"];
+
+fn has_out_of_band_multimodal_or_embeds(other: &serde_json::Map<String, Value>) -> bool {
+    [
+        "multi_modal_data",
+        "mm_processor_kwargs",
+        "prompt_embeds",
+        "input_embeds",
+        "input_embeddings",
+        "features",
+    ]
+    .iter()
+    .any(|key| other.get(*key).is_some_and(|v| !v.is_null()))
+}
+
+fn allows_prefix_cache_read(
+    fields: &serde_json::Map<String, Value>,
+    mut echo: bool,
+    mut logprobs: bool,
+) -> bool {
+    fn inspect(
+        fields: &serde_json::Map<String, Value>,
+        echo: &mut bool,
+        logprobs: &mut bool,
+    ) -> bool {
+        if !matches!(
+            fields.get("skip_reading_prefix_cache"),
+            None | Some(Value::Null | Value::Bool(false))
+        ) || fields
+            .get("prompt_logprobs")
+            .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)))
+            || ["prompt_logprob_token_ids", "prompt_logprob_start"]
+                .iter()
+                .any(|k| fields.get(*k).is_some_and(|v| !v.is_null()))
+        {
+            return false;
+        }
+        match fields.get("echo") {
+            None | Some(Value::Null | Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => *echo = true,
+            Some(_) => return false,
+        }
+        *logprobs |= ["logprobs", "top_logprobs"].iter().any(|k| {
+            fields
+                .get(*k)
+                .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)))
+        });
+        for key in NESTED_PARAM_CONTAINERS {
+            if let Some(value) = fields.get(key).filter(|v| !v.is_null()) {
+                let Some(nested) = value.as_object() else {
+                    return false;
+                };
+                if !inspect(nested, echo, logprobs) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    inspect(fields, &mut echo, &mut logprobs) && !(echo && logprobs)
+}
+
+fn fields_echo_prompt(fields: &serde_json::Map<String, Value>) -> bool {
+    if fields.get("echo").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    NESTED_PARAM_CONTAINERS.iter().any(|key| {
+        fields
+            .get(*key)
+            .and_then(Value::as_object)
+            .is_some_and(fields_echo_prompt)
+    })
+}
+
+fn extract_http_cache_identity(
+    model: Option<&str>,
+    lora_path: Option<&LoRAPath>,
+    chat_template_kwargs: Option<&HashMap<String, Value>>,
+    reasoning_effort: Option<&ReasoningEffort>,
+    echo: bool,
+    logprobs: bool,
+    other: &serde_json::Map<String, Value>,
+) -> CacheIdentity {
+    use sha2::Digest;
+    const OPAQUE: [&str; 12] = [
+        "lora_request",
+        "lora_id",
+        "lora_int_id",
+        "prompt_adapter_request",
+        "prompt_adapter_name",
+        "prompt_adapter_id",
+        "chat_template",
+        "truncate_prompt_tokens",
+        "documents",
+        "extra_body",
+        "sampling_params",
+        "sampling_parameters",
+    ];
+    if OPAQUE
+        .iter()
+        .any(|k| other.get(*k).is_some_and(|v| !v.is_null()))
+        || !allows_prefix_cache_read(other, echo, logprobs)
+    {
+        return CacheIdentity::Unknown;
+    }
+    let opt_str = |k: &str| match other.get(k).filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => v.as_str().map(|s| (!s.is_empty()).then_some(s)).ok_or(()),
+    };
+    let path_lora = match lora_path {
+        Some(LoRAPath::Single(Some(s))) if !s.is_empty() => Some(s.as_str()),
+        Some(LoRAPath::Single(_)) | None => None,
+        Some(LoRAPath::Batch(_)) => return CacheIdentity::Unknown,
+    };
+    let Ok(other_lora) = opt_str("lora_name") else {
+        return CacheIdentity::Unknown;
+    };
+    let adapter = match (path_lora, other_lora) {
+        (Some(a), Some(b)) if a != b => return CacheIdentity::Unknown,
+        (a, b) => a.or(b),
+    };
+    let Ok(salt) = opt_str("cache_salt") else {
+        return CacheIdentity::Unknown;
+    };
+    let add_special = match other.get("add_special_tokens").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => match v.as_bool() {
+            Some(b) => Some(b),
+            None => return CacheIdentity::Unknown,
+        },
+    };
+    let model = model.filter(|m| !m.is_empty());
+    let sorted_kwargs = chat_template_kwargs
+        .filter(|m| !m.is_empty())
+        .map(|m| m.iter().collect::<std::collections::BTreeMap<_, _>>());
+    let key = (
+        model,
+        adapter,
+        salt,
+        add_special,
+        reasoning_effort,
+        sorted_kwargs,
+    );
+    if matches!(key, (None, None, None, None, None, None)) {
+        return CacheIdentity::Shared;
+    }
+    let mut hasher = sha2::Sha256::new();
+    if serde_json::to_writer(&mut hasher, &key).is_err() {
+        return CacheIdentity::Unknown;
+    }
+    CacheIdentity::Scoped(format!("{:x}", hasher.finalize()))
+}
+
+/// Text-only affinity input with the historical boundary at the last assistant turn.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutingPrompt {
+    pub(crate) text: String,
+    pub(crate) est_hit_chars: usize,
+    pub(crate) cache_identity: CacheIdentity,
+}
+
+/// Extract optional affinity prompt and cache-affinity eligibility in one pass.
+pub(crate) fn extract_json_affinity(route: &str, body: &Value) -> (Option<RoutingPrompt>, bool) {
+    fn extract<T: GenerationRequest + for<'de> Deserialize<'de>>(
+        body: &Value,
+    ) -> (Option<RoutingPrompt>, bool) {
+        match T::deserialize(body) {
+            Ok(req) => (req.extract_affinity_prompt(), req.allows_cache_affinity()),
+            Err(_) => (None, false),
+        }
+    }
+    match route {
+        "/v1/chat/completions" => extract::<ChatCompletionRequest>(body),
+        "/v1/completions" => extract::<CompletionRequest>(body),
+        _ => (None, false),
+    }
+}
+
+pub(crate) fn json_echoes_prompt(body: &Value) -> bool {
+    body.as_object().is_some_and(fields_echo_prompt)
+}
+
 /// Common trait for all generation requests across different APIs
 pub trait GenerationRequest: Send + Sync {
     /// Prefix/session hint for cache-aware placement. Separate from
@@ -2619,6 +2959,22 @@ pub trait GenerationRequest: Send + Sync {
 
     /// Extract text content for routing decisions
     fn extract_text_for_routing(&self) -> String;
+    /// Return a text prompt and historical prefix length; multimodal and token-ID inputs are unsupported.
+    #[doc(hidden)]
+    fn extract_affinity_prompt(&self) -> Option<RoutingPrompt> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn allows_cache_affinity(&self) -> bool {
+        false
+    }
+
+    /// True when the request asks the engine to echo the prompt back in response text.
+    #[doc(hidden)]
+    fn echoes_prompt(&self) -> bool {
+        false
+    }
 
     /// Extract prompt content used only by opted-in Program scheduling.
     fn extract_text_for_program_scheduling(&self) -> String {
@@ -3493,6 +3849,262 @@ mod tests {
             serde_json::from_value(serde_json::json!({"text": "hi"})).unwrap();
         assert_eq!(generate.cache_identity(), (None, None));
     }
+
+    #[test]
+    fn smetric_chat_history_is_an_append_only_prefix() {
+        let tools = serde_json::json!([{
+            "type": "function",
+            "function": {"name": "lookup", "parameters": {}}
+        }]);
+        let history: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "tools": tools, "messages": [
+                {"role": "user", "content": "你好"},
+                {"role": "assistant", "content": "hello"}
+            ]
+        }))
+        .unwrap();
+        let full: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "tools": tools, "messages": [
+                {"role": "user", "content": "你好"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "next"}
+            ]
+        }))
+        .unwrap();
+        let history_text = history.extract_affinity_prompt().unwrap().text;
+        let prompt = full.extract_affinity_prompt().unwrap();
+        assert!(prompt.text.starts_with(&history_text));
+        assert_eq!(prompt.est_hit_chars, history_text.chars().count());
+        assert!(full.allows_cache_affinity());
+    }
+
+    #[test]
+    fn smetric_non_text_and_unknown_role_messages_reject_affinity_and_roundtrip() {
+        use serde_json::json;
+        let audio =
+            json!({"type": "input_audio", "input_audio": {"data": "AQID", "format": "wav"}});
+        let image = json!({"type": "image_url", "image_url": {"url": "https://example.com/i.png"}});
+        let tool =
+            |content: Value| json!({"role": "tool", "tool_call_id": "c1", "content": content});
+        for message in [
+            json!({"role": "user", "content": [{"type": "text", "text": "p"}, audio.clone()]}),
+            json!({"role": "developer", "content": "instructions", "metadata": {"priority": 1}}),
+            json!({"role": "developer", "content": [{"type": "text", "text": "p"}, audio.clone()]}),
+            tool(json!([{"type": "text", "text": "r"}, image.clone()])),
+            tool(json!([{"type": "future_media", "payload": "AQID"}])),
+            tool(json!({"type": "image_embeds", "image_embeds": {"image_grid_thw": [1, 2, 3]}})),
+            tool(json!({"type": "audio_embeds", "audio_embeds": {"length": 128}})),
+            tool(json!({"type": "video_embeds", "video_embeds": {"frames": 4}})),
+            tool(image.clone()),
+            tool(json!({"result": {"content": [{"type": "text", "text": "r"}, audio]}})),
+            tool(json!({"result": {"content": [{"type": "future_media", "payload": "AQID"}]}})),
+            tool(json!([[image]])),
+        ] {
+            let body = json!({
+                "messages": [{"role": "assistant", "content": "previous completion"}, message]
+            });
+            assert!(
+                extract_json_affinity("/v1/chat/completions", &body)
+                    .0
+                    .is_none(),
+                "unexpected affinity for {message}"
+            );
+            let request: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(request).unwrap()["messages"],
+                body["messages"]
+            );
+        }
+    }
+
+    #[test]
+    fn smetric_out_of_band_multimodal_and_completion_suffix_reject_affinity() {
+        use serde_json::json;
+        for key in [
+            "multi_modal_data",
+            "mm_processor_kwargs",
+            "prompt_embeds",
+            "input_embeds",
+            "input_embeddings",
+            "features",
+        ] {
+            let chat = json!({"messages": [{"role": "user", "content": "<image>"}], key: [1]});
+            let comp = json!({"prompt": "<image>", key: [1]});
+            assert!(extract_json_affinity("/v1/chat/completions", &chat)
+                .0
+                .is_none());
+            assert!(extract_json_affinity("/v1/completions", &comp).0.is_none());
+            let null_field = json!({"prompt": "plain text", key: null});
+            assert!(extract_json_affinity("/v1/completions", &null_field)
+                .0
+                .is_some());
+        }
+        assert!(extract_json_affinity(
+            "/v1/completions",
+            &json!({"prompt": "def f():\n", "suffix": "return 0"})
+        )
+        .0
+        .is_none());
+        for empty in [json!(null), json!("")] {
+            assert!(extract_json_affinity(
+                "/v1/completions",
+                &json!({"prompt": "def f():\n", "suffix": empty})
+            )
+            .0
+            .is_some());
+        }
+    }
+
+    #[test]
+    fn smetric_http_cache_identity_and_cache_read_gates() {
+        use serde_json::json;
+        let chat_eval = |body: Value| {
+            let (p, allow) = extract_json_affinity("/v1/chat/completions", &body);
+            (p.unwrap().cache_identity, allow)
+        };
+        let msg =
+            json!([{"role": "assistant", "content": "prior"}, {"role": "user", "content": "hi"}]);
+        for allowed in [
+            json!({"messages": msg}),
+            json!({"messages": msg, "skip_reading_prefix_cache": false, "prompt_logprobs": false, "extra_body": null}),
+            json!({"messages": msg, "prompt_logprobs": null, "echo": true}),
+            json!({"messages": msg, "logprobs": true, "top_logprobs": 2}),
+        ] {
+            assert_eq!(chat_eval(allowed), (CacheIdentity::Shared, true));
+        }
+        assert_ne!(
+            chat_eval(json!({"model": "base", "messages": msg})).0,
+            chat_eval(json!({"model": "sql-lora", "messages": msg})).0
+        );
+        assert_ne!(
+            chat_eval(json!({"messages": msg, "lora_name": "a\0salt=b", "cache_salt": "c"})).0,
+            chat_eval(json!({"messages": msg, "lora_name": "a", "cache_salt": "b\0salt=c"})).0
+        );
+        assert_eq!(
+            chat_eval(json!({"messages": msg, "chat_template_kwargs": {"a": 1, "b": 2}})).0,
+            chat_eval(json!({"messages": msg, "chat_template_kwargs": {"b": 2, "a": 1}})).0
+        );
+
+        for opaque_only in [
+            json!({"messages": msg, "lora_path": "a", "lora_name": "b"}),
+            json!({"messages": msg, "lora_path": ["a", "b"]}),
+            json!({"messages": msg, "cache_salt": 123}),
+            json!({"messages": msg, "lora_request": {"lora_name": "a"}}),
+            json!({"messages": msg, "chat_template": "{{ messages }}"}),
+            json!({"messages": msg, "truncate_prompt_tokens": 128}),
+            json!({"messages": msg, "extra_body": {"cache_salt": "t1"}}),
+            json!({"messages": msg, "sampling_params": {"top_k": 4}}),
+            json!({"messages": msg, "sampling_parameters": {"top_k": 4}}),
+        ] {
+            assert_eq!(chat_eval(opaque_only), (CacheIdentity::Unknown, true));
+        }
+
+        for disabled in [
+            json!({"messages": msg, "skip_reading_prefix_cache": true}),
+            json!({"messages": msg, "skip_reading_prefix_cache": "yes"}),
+            json!({"messages": msg, "extra_body": {"skip_reading_prefix_cache": true}}),
+            json!({"messages": msg, "sampling_params": {"skip_reading_prefix_cache": true}}),
+            json!({"messages": msg, "sampling_parameters": {"skip_reading_prefix_cache": true}}),
+            json!({"messages": msg, "prompt_logprobs": 1}),
+            json!({"messages": msg, "extra_body": {"prompt_logprobs": 0}}),
+            json!({"messages": msg, "prompt_logprob_token_ids": [1]}),
+            json!({"messages": msg, "sampling_params": {"prompt_logprob_start": 0}}),
+            json!({"messages": msg, "echo": true, "logprobs": true}),
+            json!({"messages": msg, "echo": true, "top_logprobs": 1}),
+            json!({"messages": msg, "echo": true, "extra_body": {"logprobs": 1}}),
+            json!({"messages": msg, "top_logprobs": 1, "sampling_params": {"echo": true}}),
+        ] {
+            assert_eq!(
+                chat_eval(disabled.clone()),
+                (CacheIdentity::Unknown, false),
+                "{disabled}"
+            );
+        }
+
+        assert_eq!(
+            extract_json_affinity("/v1/completions", &json!({"prompt": [101, 102, 103]})),
+            (None, true)
+        );
+        for bad_comp in [
+            json!({"prompt": "hi", "prompt_logprobs": 1}),
+            json!({"prompt": "hi", "echo": true, "logprobs": 1}),
+            json!({"prompt": "hi", "logprobs": 1, "extra_body": {"echo": true}}),
+        ] {
+            let (p, allow) = extract_json_affinity("/v1/completions", &bad_comp);
+            assert_eq!(
+                (p.unwrap().cache_identity, allow),
+                (CacheIdentity::Unknown, false)
+            );
+        }
+        assert_eq!(
+            extract_json_affinity(
+                "/v1/completions",
+                &json!({"prompt": [101, 102], "skip_reading_prefix_cache": true})
+            ),
+            (None, false)
+        );
+        assert_eq!(
+            extract_json_affinity("/v1/embeddings", &json!({"prompt": [101, 102]})),
+            (None, false)
+        );
+    }
+
+    #[test]
+    fn smetric_echoes_prompt_checks_top_level_and_nested_containers() {
+        use serde_json::json;
+        let check = |extra: Value, expected: bool| {
+            let mut chat_body = json!({"messages": [{"role": "user", "content": "hi"}]});
+            let mut comp_body = json!({"prompt": "hi"});
+            for (k, v) in extra.as_object().unwrap() {
+                chat_body[k] = v.clone();
+                comp_body[k] = v.clone();
+            }
+            let chat: ChatCompletionRequest = serde_json::from_value(chat_body.clone()).unwrap();
+            let comp: CompletionRequest = serde_json::from_value(comp_body.clone()).unwrap();
+            assert_eq!(chat.echoes_prompt(), expected);
+            assert_eq!(comp.echoes_prompt(), expected);
+            assert_eq!(json_echoes_prompt(&chat_body), expected);
+            assert_eq!(json_echoes_prompt(&comp_body), expected);
+        };
+        check(json!({}), false);
+        check(json!({"echo": false, "extra_body": {"echo": false}}), false);
+        check(json!({"echo": true}), true);
+        for container in ["extra_body", "sampling_params", "sampling_parameters"] {
+            check(json!({container: {"echo": true}}), true);
+        }
+    }
+
+    #[test]
+    fn smetric_tool_text_and_business_json_preserve_affinity() {
+        for content in [
+            serde_json::json!("tool result"),
+            serde_json::json!([{ "type": "text", "text": "tool result" }]),
+            serde_json::json!({
+                "type": "invoice", "total": 21,
+                "items": [{"type": "product", "name": "image_url"}],
+                "image_url": "https://example.com/product.png"
+            }),
+            serde_json::json!({"result": {"content": [{"type": "text", "text": "tool result"}]}}),
+        ] {
+            let body = serde_json::json!({
+                "messages": [
+                    {"role": "assistant", "content": "previous completion"},
+                    {"role": "tool", "tool_call_id": "call_1", "content": content}
+                ]
+            });
+            let (Some(prompt), cache_affinity) =
+                extract_json_affinity("/v1/chat/completions", &body)
+            else {
+                panic!("expected affinity prompt for {content}");
+            };
+            assert!(cache_affinity);
+            assert_eq!(prompt.est_hit_chars, 53);
+            let tool_message: Value =
+                serde_json::from_str(prompt.text.lines().nth(1).unwrap()).unwrap();
+            assert_eq!(tool_message["content"], body["messages"][1]["content"]);
+        }
+    }
+
     use serde_json;
 
     // ==================================================================

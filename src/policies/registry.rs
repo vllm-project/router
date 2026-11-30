@@ -5,11 +5,12 @@
 /// All subsequent workers of the same model use the established policy.
 /// When the last worker of a model is removed, the policy mapping is cleaned up.
 use super::{
-    CacheAwareConfig, CacheAwarePolicy, ConsistentHashPolicy, CostParams, KvAffinityTable,
-    KvAwarePolicy, LoadBalancingPolicy, PowerOfTwoPolicy, RandomPolicy, RendezvousHashPolicy,
-    RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
+    CacheAwarePolicy, ConsistentHashPolicy, KvAffinityTable, KvAwarePolicy, LoadBalancingPolicy,
+    PowerOfTwoPolicy, RandomPolicy, RendezvousHashPolicy, RoundRobinPolicy,
+    StickyLeastLoadedPolicy,
 };
 use crate::config::types::PolicyConfig;
+use crate::core::{Worker, WorkerType};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -110,6 +111,25 @@ impl PolicyRegistry {
         }
 
         policy
+    }
+
+    pub(crate) fn notify_worker_removed(&self, worker: &Arc<dyn Worker>) {
+        let mut policies = vec![self.get_default_policy()];
+        policies.extend(self.get_policy(worker.model_id()));
+        match worker.worker_type() {
+            WorkerType::Prefill { .. } => policies.push(self.get_prefill_policy()),
+            WorkerType::Decode => policies.push(self.get_decode_policy()),
+            _ => {}
+        }
+        for (index, policy) in policies.iter().enumerate() {
+            if !policies[..index]
+                .iter()
+                .any(|previous| Arc::ptr_eq(previous, policy))
+            {
+                policy.on_worker_removed(worker);
+            }
+        }
+        self.on_worker_removed(worker.model_id());
     }
 
     /// Called when a worker is removed
@@ -214,49 +234,7 @@ impl PolicyRegistry {
         config: &PolicyConfig,
         kv_affinity_table: &Arc<KvAffinityTable>,
     ) -> Arc<dyn LoadBalancingPolicy> {
-        match config {
-            PolicyConfig::RoundRobin => Arc::new(RoundRobinPolicy::new()),
-            PolicyConfig::Random => Arc::new(RandomPolicy::new()),
-            PolicyConfig::CacheAware {
-                cache_threshold,
-                balance_abs_threshold,
-                balance_rel_threshold,
-                eviction_interval_secs,
-                max_tree_size,
-            } => {
-                let cache_config = CacheAwareConfig {
-                    cache_threshold: *cache_threshold,
-                    balance_abs_threshold: *balance_abs_threshold,
-                    balance_rel_threshold: *balance_rel_threshold,
-                    eviction_interval_secs: *eviction_interval_secs,
-                    max_tree_size: *max_tree_size,
-                };
-                Arc::new(CacheAwarePolicy::with_config(cache_config))
-            }
-            PolicyConfig::KvAware {
-                router_temperature,
-                kv_penalty_host,
-                kv_penalty_external,
-                kv_penalty_disk,
-                ..
-            } => Arc::new(
-                KvAwarePolicy::new(CostParams {
-                    router_temperature: *router_temperature,
-                    transfer_credits: TransferCredits {
-                        device: 1.0,
-                        host_pinned: *kv_penalty_host,
-                        external: *kv_penalty_external,
-                        disk: *kv_penalty_disk,
-                    },
-                    ..CostParams::default()
-                })
-                .with_shared_affinity(Arc::clone(kv_affinity_table)),
-            ),
-            PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
-            PolicyConfig::ConsistentHash { .. } => Arc::new(ConsistentHashPolicy::new()),
-            PolicyConfig::StickyLeastLoaded => Arc::new(StickyLeastLoadedPolicy::new()),
-            PolicyConfig::RendezvousHash => Arc::new(RendezvousHashPolicy::new()),
-        }
+        super::PolicyFactory::create_from_config(config, Some(kv_affinity_table))
     }
 
     /// Get current model->policy mappings (for debugging/monitoring)
@@ -412,5 +390,46 @@ mod tests {
         // Get default directly
         let default = registry.get_default_policy();
         assert_eq!(default.name(), "round_robin");
+    }
+
+    #[test]
+    fn notify_worker_removed_clears_default_model_and_stage_policies() {
+        use crate::core::BasicWorker;
+        let registry = PolicyRegistry::new(PolicyConfig::CacheAware {
+            cache_threshold: 0.5,
+            balance_abs_threshold: 32,
+            balance_rel_threshold: 1.1,
+            eviction_interval_secs: 0,
+            max_tree_size: 1000,
+        });
+        let stage = Arc::new(CacheAwarePolicy::new());
+        registry.set_prefill_policy(stage.clone());
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorker::new(
+                "http://w:8000".into(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            )
+            .with_labels(HashMap::from([("model_id".into(), "m".into())])),
+        );
+        let model_policy = registry.on_worker_added("m", Some("cache_aware"));
+        let default = registry.get_default_policy();
+        for p in [
+            &default,
+            &model_policy,
+            &(stage.clone() as Arc<dyn LoadBalancingPolicy>),
+        ] {
+            p.as_any()
+                .downcast_ref::<CacheAwarePolicy>()
+                .unwrap()
+                .commit_placement("m", "shared history", w.url());
+        }
+        registry.notify_worker_removed(&w);
+        assert!(registry.get_policy("m").is_none());
+        for p in [default, model_policy, stage] {
+            let cache = p.as_any().downcast_ref::<CacheAwarePolicy>().unwrap();
+            assert!(!cache.has_cached_tenant("m", "shared history", w.url()));
+        }
     }
 }

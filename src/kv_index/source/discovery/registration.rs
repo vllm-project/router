@@ -60,6 +60,7 @@ impl KvIndexSupervisor {
                 ..Default::default()
             }
         });
+        let default_rank = server_info.default_rank;
 
         let instance_id = server_instance_id(&server_info, worker_url);
         let block_size = discovered_block_size(&server_info);
@@ -102,6 +103,7 @@ impl KvIndexSupervisor {
                     ),
                 }
                 return Ok(WorkerKvInfo {
+                    default_rank,
                     instance_id,
                     block_size,
                     ranks: vec![],
@@ -117,6 +119,7 @@ impl KvIndexSupervisor {
                 metadata_source_label(worker_url)
             );
             return Ok(WorkerKvInfo {
+                default_rank,
                 instance_id,
                 block_size: None,
                 ranks: vec![],
@@ -125,6 +128,7 @@ impl KvIndexSupervisor {
         };
         let Some(model_id) = model_id else {
             return Ok(WorkerKvInfo {
+                default_rank,
                 instance_id,
                 block_size: Some(block_size),
                 ranks: vec![],
@@ -137,6 +141,7 @@ impl KvIndexSupervisor {
                 "no verified sha256_cbor cache contract; skipping KV subscription"
             );
             return Ok(WorkerKvInfo {
+                default_rank,
                 instance_id,
                 block_size: Some(block_size),
                 ranks: vec![],
@@ -365,6 +370,7 @@ impl KvIndexSupervisor {
             },
         );
         let info = WorkerKvInfo {
+            default_rank,
             instance_id,
             block_size: Some(block_size),
             ranks,
