@@ -26,6 +26,7 @@ use super::*;
 use crate::backend::frontend::{EngineFrontend, PreparedRequest};
 use crate::backend::pb;
 use crate::protocols::spec::ChatCompletionRequest;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::sync::Arc;
 
 /// Request fields vllm-proto 0.2 cannot carry to the encoder or PD.
@@ -52,6 +53,24 @@ impl EncoderStage {
     /// Mooncake producers push to the consumer's address.
     pub(in crate::routers::http) fn encodes_after_selection(&self) -> bool {
         !self.config.consumer_zmq_addrs.is_empty()
+    }
+
+    /// gRPC encoders with an empty worker list still select the typed handler.
+    /// An `http://` worker added later would skip the encoder stage.
+    pub(in crate::routers::http) fn worker_scheme_error(&self, worker_url: &str) -> Option<String> {
+        let encoders_grpc = self
+            .config
+            .encoder_urls
+            .iter()
+            .all(|url| url.starts_with("grpc://"));
+        if encoders_grpc && !crate::backend::is_grpc_url(worker_url) {
+            Some(
+                "Experimental gRPC EPD cannot add an http:// worker while every encoder is grpc://"
+                    .into(),
+            )
+        } else {
+            None
+        }
     }
 
     /// Encode `prepared`'s media and fill `prepared.media`; a no-op once
@@ -116,22 +135,36 @@ impl EncoderStage {
             })
             .collect();
 
-        let replies = join_all(groups.iter().map(|(encoder, indices)| {
-            encode_group_grpc(
+        // The first encoder error fails the request. Drop the other calls
+        // instead of waiting out a stalled sibling.
+        let mut inflight = FuturesUnordered::new();
+        for (group_index, (encoder, indices)) in groups.iter().enumerate() {
+            let encoder_url = &self.config.encoder_urls[*encoder];
+            let request_label = format!(
+                "{request_id}:{}:{:.6}",
+                indices[0], items[indices[0]].transfer_id
+            );
+            let call = encode_group_grpc(
                 frontend,
-                &self.config.encoder_urls[*encoder],
-                format!(
-                    "{request_id}:{}:{:.6}",
-                    indices[0], items[indices[0]].transfer_id
-                ),
+                encoder_url,
+                request_label,
                 &items,
                 indices,
                 request,
                 consumer_addr.map(String::as_str),
-            )
-        }))
-        .await;
-        let replies: Vec<EncoderReply> = replies.into_iter().collect::<Result<_, _>>()?;
+            );
+            inflight.push(async move { call.await.map(|reply| (group_index, reply)) });
+        }
+        let mut replies: Vec<Option<EncoderReply>> = (0..groups.len()).map(|_| None).collect();
+        while let Some(item) = inflight.next().await {
+            let (group_index, reply) = item?;
+            replies[group_index] = Some(reply);
+        }
+        drop(inflight);
+        let replies: Vec<EncoderReply> = replies
+            .into_iter()
+            .map(|reply| reply.expect("encoder fan-out lost a completed group"))
+            .collect();
 
         let mut expansions: HashMap<(usize, usize), Expansion> = HashMap::new();
         for ((_, indices), reply) in groups.iter().zip(&replies) {
@@ -225,11 +258,18 @@ impl EncoderStage {
             }
         }
         if !handles.is_empty() {
-            transfers.sort_by_key(|(position, _)| *position);
-            handles.insert(
-                "ec_items".into(),
-                Value::Array(transfers.into_iter().map(|(_, entry)| entry).collect()),
-            );
+            // `placed` is placeholder order. Sorting by content position
+            // would pair a non-identity media_order with the wrong item.
+            let by_position: HashMap<(usize, usize), Value> = transfers.into_iter().collect();
+            let ordered = placed
+                .iter()
+                .filter_map(|item| {
+                    by_position
+                        .get(&(item.message_index, item.content_index))
+                        .cloned()
+                })
+                .collect();
+            handles.insert("ec_items".into(), Value::Array(ordered));
             media.ec_transfer_params = Some(Value::Object(handles));
         }
         media.items = placed.into_iter().map(|placed| placed.item).collect();
@@ -561,6 +601,7 @@ fn encoder_status(status: &tonic::Status) -> StatusCode {
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

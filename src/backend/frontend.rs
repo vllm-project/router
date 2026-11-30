@@ -9,15 +9,16 @@ use std::time::{Duration, Instant};
 
 use axum::response::Response;
 
+use super::convert::{prepare_grpc_completion_prompts, CompletionPrompt};
 use super::grpc::{FirstOutputCallback, GrpcEngineBackend, KvHandoff};
 use super::l1_encode_cache::{L1CacheConfig, L1CacheStats};
 use super::pb;
 use super::preprocess::{
-    tokenize_chat_request_timed, tokenize_chat_request_with_media, FrontendHandle, TokenizeOut,
-    TokenizerCache,
+    tokenize_chat_request_timed, tokenize_chat_request_with_media, tokenize_completion_text,
+    FrontendHandle, TokenizeOut, TokenizerCache,
 };
 pub use super::vllm_frontend::MediaPartSource;
-use crate::protocols::spec::ChatCompletionRequest;
+use crate::protocols::spec::{ChatCompletionRequest, CompletionRequest};
 use crate::tokenizer::{TokenizerCacheConfig, TokenizerCacheStats};
 
 /// Client-facing response shape. The internal pipeline is always chat-shaped;
@@ -245,18 +246,24 @@ impl EngineFrontend {
         mut request: ChatCompletionRequest,
     ) -> Result<PreparedRequest, PrepareError> {
         let (handle, t_req, resolve_ms) = self.resolve_with_defaults(&mut request).await?;
-        if request
-            .other
-            .get("truncate_prompt_tokens")
-            .is_some_and(|value| !value.is_null())
-        {
-            // Truncation could cut a marker away from its media item.
-            return Err(PrepareError::Invalid(
-                "truncate_prompt_tokens is not supported with gRPC EPD media".into(),
-            ));
-        }
-        let (tokenized, order) = tokenize_chat_request_with_media(&request, &handle)
+        let (mut tokenized, order) = tokenize_chat_request_with_media(&request, &handle)
             .map_err(|e| PrepareError::Invalid(format!("preprocess: {e}")))?;
+        // A positive limit can separate a marker from its media. Text-only
+        // chat on an EPD pool still truncates, including the no-op value 0.
+        if order.as_ref().is_some_and(|parts| !parts.is_empty()) {
+            if request
+                .other
+                .get("truncate_prompt_tokens")
+                .and_then(|value| value.as_u64())
+                .is_some_and(|limit| limit > 0)
+            {
+                return Err(PrepareError::Invalid(
+                    "truncate_prompt_tokens is not supported with gRPC EPD media".into(),
+                ));
+            }
+        } else {
+            truncate_grpc_prompt(&request, &mut tokenized)?;
+        }
         Ok(PreparedRequest {
             request: Arc::new(request),
             tokenized,
@@ -269,6 +276,29 @@ impl EngineFrontend {
                 order,
                 ..Default::default()
             }),
+        })
+    }
+
+    pub async fn prepare_for_token_count(
+        &self,
+        mut request: ChatCompletionRequest,
+    ) -> Result<PreparedRequest, PrepareError> {
+        let (handle, t_req, resolve_ms) = self.resolve_with_defaults(&mut request).await?;
+        let mut tokenized =
+            crate::backend::preprocess::tokenize_chat_request_for_count_timed(&request, &handle)
+                .map_err(|e| PrepareError::Invalid(format!("preprocess: {e}")))?;
+        // The Engine applies the same left truncation, so counting the
+        // untruncated rendering would overstate the Engine input.
+        truncate_grpc_prompt(&request, &mut tokenized)?;
+        Ok(PreparedRequest {
+            request: Arc::new(request),
+            tokenized,
+            handle,
+            resolve_ms,
+            t_req,
+            shape: ResponseShape::Chat,
+            emit_token_ids: false,
+            media: None,
         })
     }
 
@@ -294,6 +324,79 @@ impl EngineFrontend {
         request: pb::GenerateRequest,
     ) -> Result<pb::GenerateResponse, Result<tonic::Status, String>> {
         self.grpc.generate(worker_url, request).await
+    }
+
+    /// Wire adapter path for `/v1/completions` on the regular gRPC pool.
+    ///
+    /// Accepts every prompt form. Text is tokenized once here (outside policy
+    /// and retry) through the same `PromptEncoder` chat uses, so L0 applies
+    /// (L1 prefix reuse only when `add_special_tokens` is false); client ids
+    /// pass through untouched. One `PreparedRequest` comes back per prompt sequence, in client order —
+    /// that is the fan-out unit Stage 3 will dispatch. The HTTP route serves
+    /// exactly one sequence and rejects a batch with 400 before any
+    /// tokenization happens; fanning out batched prompts is Stage 3.
+    /// The gRPC P/D route never calls this: it lowers through the
+    /// token-id-only `prepare_grpc_completion` and `prepare_token_ids`.
+    pub async fn prepare_completions(
+        &self,
+        request: &CompletionRequest,
+    ) -> Result<Vec<PreparedRequest>, PrepareError> {
+        let lowered = prepare_grpc_completion_prompts(request).map_err(PrepareError::Invalid)?;
+        let crate::backend::convert::PreparedCompletionPrompts {
+            mut chat,
+            prompts,
+            emit_token_ids,
+        } = lowered;
+        let add_special_tokens = match request.other.get("add_special_tokens") {
+            None => true,
+            Some(value) => value.as_bool().ok_or_else(|| {
+                PrepareError::Invalid("add_special_tokens must be a boolean".to_string())
+            })?,
+        };
+        let (handle, t_req, resolve_ms) = self.resolve_with_defaults(&mut chat).await?;
+        let cache_salt = chat
+            .other
+            .get("cache_salt")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let chat = Arc::new(chat);
+        let mut prepared = Vec::with_capacity(prompts.len());
+        for prompt in prompts {
+            let mut tokenized = match prompt {
+                CompletionPrompt::Ids(ids) => TokenizeOut {
+                    token_ids: Arc::from(ids),
+                    adapt_ms: 0.0,
+                    template_ms: 0.0,
+                    encode_ms: 0.0,
+                    encode_backend: "completions-token-ids",
+                    cached_tokens: 0,
+                },
+                CompletionPrompt::Text(text) => tokenize_completion_text(
+                    &handle,
+                    &text,
+                    add_special_tokens,
+                    cache_salt.as_deref(),
+                )
+                .map_err(|error| PrepareError::Invalid(error.to_string()))?,
+            };
+            if tokenized.token_ids.is_empty() {
+                return Err(PrepareError::Invalid(
+                    "completion prompt produced no token ids".to_string(),
+                ));
+            }
+            truncate_grpc_prompt(chat.as_ref(), &mut tokenized)?;
+            prepared.push(PreparedRequest {
+                request: chat.clone(),
+                tokenized,
+                handle: handle.clone(),
+                resolve_ms,
+                t_req,
+                shape: ResponseShape::Completion,
+                emit_token_ids,
+                media: None,
+            });
+        }
+        Ok(prepared)
     }
 
     /// Wire adapter path for `/v1/completions` on the gRPC pool: the client
@@ -329,7 +432,7 @@ impl EngineFrontend {
 
     /// Convert + GenerateStream + detok on the selected worker URL.
     pub async fn dispatch(&self, worker_url: &str, prepared: PreparedRequest) -> Response {
-        self.dispatch_with_first_output(worker_url, prepared, None)
+        self.dispatch_with_first_output(worker_url, prepared, None, None)
             .await
     }
 
@@ -338,9 +441,16 @@ impl EngineFrontend {
         worker_url: &str,
         prepared: PreparedRequest,
         on_first_output: Option<FirstOutputCallback>,
+        observer: Option<std::sync::Arc<super::outcome::EngineOutcomeObserver>>,
     ) -> Response {
         self.grpc
-            .dispatch_prepared(worker_url, prepared, on_first_output, KvHandoff::default())
+            .dispatch_prepared(
+                worker_url,
+                prepared,
+                on_first_output,
+                KvHandoff::default(),
+                observer,
+            )
             .await
     }
 
@@ -376,7 +486,7 @@ impl EngineFrontend {
             kv_transfer_params,
         };
         self.grpc
-            .dispatch_prepared(worker_url, prepared, None, handoff)
+            .dispatch_prepared(worker_url, prepared, None, handoff, None)
             .await
     }
 }
@@ -427,6 +537,7 @@ fn ignored_cache_switches(read: impl Fn(&str) -> Option<String>) -> Vec<&'static
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -470,5 +581,20 @@ mod tests {
             ])),
             ["VLLM_ROUTER_L0_CACHE", "VLLM_ROUTER_L1_CACHE"]
         );
+    }
+
+    #[tokio::test]
+    async fn completion_tokenize_failure_is_a_client_error() {
+        // The tokenizer is already resolved by the time text is encoded, so
+        // an encode failure is the client's input, not an outage: 400,
+        // like chat's tokenize failures — not 503.
+        let frontend = EngineFrontend::new();
+        frontend.pin_test_token_ids(Vec::new());
+        let request: CompletionRequest =
+            serde_json::from_value(serde_json::json!({"prompt": "hello"})).unwrap();
+        match frontend.prepare_completions(&request).await {
+            Ok(_) => panic!("empty test pin must fail text encode"),
+            Err(error) => assert!(matches!(error, PrepareError::Invalid(_)), "{error}"),
+        }
     }
 }
