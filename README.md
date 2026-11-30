@@ -17,11 +17,7 @@ A high-performance and light-weight request forwarding system for vLLM large sca
 
 ## Architecture
 
-OpenAI-compatible clients reach the Axum HTTP API (`:30000`) over HTTP. The API optionally validates a bearer token, then `route_chat` calls the Router (`RouterTrait`).
-
 ![vLLM Router runtime architecture. Clients reach the Axum HTTP API over HTTP. Inside the vLLM Router process: HTTP API (Axum :30000), Router (RouterTrait), service discovery (K8s / ZMQ), policies agent-aware and kv-aware, worker registry, and KV index. Regular, prefill, and decode worker boxes have no protocol caption. Edges: HTTP into the API, route_chat, HTTP or gRPC to regular workers, Stage 1 HTTP or gRPC to prefill workers, Stage 2 HTTP or gRPC to decode workers, and a dashed KV transfer from prefill to decode.](docs/assets/vllm-router-runtime-architecture.png)
-
-The worker boxes do not name a protocol. The edges do: HTTP or gRPC to regular vLLM workers, Stage 1 HTTP or gRPC to prefill workers, and Stage 2 HTTP or gRPC to decode workers. Policies are `agent-aware` and `kv-aware`. Service discovery (K8s / ZMQ) registers workers. KV transfer is the dashed link from prefill workers to decode workers, outside the router process.
 
 ## Quick Start
 
