@@ -145,11 +145,11 @@ steps:
   # ============================================================================
   # One Qwen hybrid scenario; larger models remain explicit manual acceptance.
   # ============================================================================
-  - label: ":satellite: Hybrid KV-aware Qwen smoke (4 L4 GPUs)"
+  - label: ":satellite: Hybrid KV-aware Qwen smoke (2 L4 GPUs)"
     key: "kv-aware-hybrid-qwen-smoke"
     if: build.env("ROCM_ONLY") != "1"
     timeout_in_minutes: 60
-    mirror_hardwares: l4_4
+    mirror_hardwares: l4_2
     command: |
       bash <<'BASH'
       set -euo pipefail
@@ -160,8 +160,7 @@ steps:
         --require-gpu-platform=cuda \
         --basetemp=/tmp/kv-aware-hybrid-qwen/pytest \
         --junitxml=/tmp/kv-aware-hybrid-qwen/results.xml \
-        'tests/python/e2e/function/kv_aware/test_kv_aware_hybrid_prefix_cache.py::test_kv_aware_hybrid_prefix_reuse[qwen3_5_4b-http]' \
-        2>&1 | tee /tmp/kv-aware-hybrid-qwen/pytest.log
+        'tests/python/e2e/function/kv_aware/test_kv_aware_hybrid_prefix_cache.py::test_kv_aware_hybrid_prefix_reuse[qwen3_5_4b-http]'
       BASH
     depends_on:
       - "upload-ready-pipeline"
