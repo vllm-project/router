@@ -143,7 +143,9 @@ PD stage using an explicit power-of-two policy needs two workers for that stage.
 | `--pd-prefill-bypass-max-tokens` | `usize` | unset | `integer` | unset | Override the 2,048-token exclusive limit. A positive value opts in and zero disables bypass. |
 | `--pd-prefill-bypass-max-ratio` | `f64` | `0.7` | `float` | `0.7` | Maximum uncached fraction of the prompt, in `(0, 1]`. |
 | `--pd-prefill-bypass-policy` | `short_suffix, busy_prefill, short_suffix_or_busy_prefill` | `short_suffix` | `short_suffix, busy_prefill, short_suffix_or_busy_prefill` | `short_suffix` | Check the uncached fraction, Prefill load, or either. |
-| `--pd-prefill-bypass-p-busy-requests` | `usize` | unset | `integer` | unset | Minimum number of other requests on the selected Prefill rank. Required for policies that check Prefill load. |
+| `--pd-prefill-bypass-p-busy-requests` | `usize` | unset | `integer` | unset | Minimum number of other requests on the selected Prefill rank. Use either this or the token ratio for policies that check Prefill load. |
+| `--pd-prefill-bypass-p-busy-token-ratio` | `f64` | unset | `float` | unset | Minimum active-token fraction on the selected Prefill rank, in `(0, 1]`. Requires `--pd-prefill-bypass-p-token-capacity`. |
+| `--pd-prefill-bypass-p-token-capacity` | `u64` | unset | `integer` | unset | Positive token budget per Prefill rank, used with the busy token ratio. |
 
 PD workers can come from static URLs, vLLM ZMQ discovery, or Kubernetes
 discovery. When `--api-key` is set, initial and periodic HTTP health probes

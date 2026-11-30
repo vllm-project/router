@@ -224,6 +224,12 @@ struct CliArgs {
     /// Minimum number of other Prefill requests for Prefill to be busy.
     #[arg(long)]
     pd_prefill_bypass_p_busy_requests: Option<usize>,
+    /// Minimum fraction of the Prefill token capacity occupied by other requests.
+    #[arg(long)]
+    pd_prefill_bypass_p_busy_token_ratio: Option<f64>,
+    /// Configured token capacity per Prefill rank.
+    #[arg(long)]
+    pd_prefill_bypass_p_token_capacity: Option<u64>,
     /// Static KV event publishers for regular kv_aware workers.
     #[arg(long = "kv-event-source", action = ArgAction::Append, value_name = "WORKER_URL=ENDPOINT[,ENDPOINT...]")]
     kv_event_source: Vec<String>,
@@ -748,6 +754,8 @@ impl CliArgs {
             max_ratio: self.pd_prefill_bypass_max_ratio,
             policy,
             p_busy_requests: self.pd_prefill_bypass_p_busy_requests,
+            p_busy_token_ratio: self.pd_prefill_bypass_p_busy_token_ratio,
+            p_token_capacity: self.pd_prefill_bypass_p_token_capacity,
         })
     }
 
@@ -1080,6 +1088,18 @@ mod tests {
             PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill
         );
         assert_eq!(bypass.p_busy_requests, Some(4));
+        let token_based = CliArgs::try_parse_from([
+            "vllm-router",
+            "--pd-prefill-bypass-p-busy-token-ratio",
+            "0.8",
+            "--pd-prefill-bypass-p-token-capacity",
+            "8192",
+        ])
+        .unwrap()
+        .prefill_bypass_config()
+        .unwrap();
+        assert_eq!(token_based.p_busy_token_ratio, Some(0.8));
+        assert_eq!(token_based.p_token_capacity, Some(8192));
         let defaults = CliArgs::try_parse_from(["vllm-router", "--pd-prefill-bypass"])
             .unwrap()
             .prefill_bypass_config()

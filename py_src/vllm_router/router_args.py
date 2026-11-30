@@ -26,6 +26,8 @@ class RouterArgs:
     pd_prefill_bypass_max_ratio: float = 0.7
     pd_prefill_bypass_policy: str = "short_suffix"
     pd_prefill_bypass_p_busy_requests: Optional[int] = None
+    pd_prefill_bypass_p_busy_token_ratio: Optional[float] = None
+    pd_prefill_bypass_p_token_capacity: Optional[int] = None
 
     # Routing policy
     policy: str = "cache_aware"
@@ -268,6 +270,18 @@ class RouterArgs:
             type=int,
             default=RouterArgs.pd_prefill_bypass_p_busy_requests,
             help="Count of other Prefill requests at which Prefill is busy",
+        )
+        parser.add_argument(
+            f"--{prefix}pd-prefill-bypass-p-busy-token-ratio",
+            type=float,
+            default=RouterArgs.pd_prefill_bypass_p_busy_token_ratio,
+            help="Minimum fraction of the Prefill token capacity occupied by other requests",
+        )
+        parser.add_argument(
+            f"--{prefix}pd-prefill-bypass-p-token-capacity",
+            type=int,
+            default=RouterArgs.pd_prefill_bypass_p_token_capacity,
+            help="Configured token capacity per Prefill rank",
         )
         parser.add_argument(
             f"--{prefix}kv-aware-session-affinity-ttl-secs",

@@ -670,6 +670,10 @@ impl Drop for DecodeBodyGuard {
 }
 
 impl PdAttempt {
+    pub(super) fn prefill_token_charge(&self) -> Option<u64> {
+        self.0.prefill_tokens
+    }
+
     pub(super) fn attach_workers(
         &self,
         prefill_worker: Arc<dyn Worker>,

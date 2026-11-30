@@ -409,7 +409,9 @@ impl Router {
         kv_event_strict_recovery = false,
         kv_hybrid_layout = None,
         kv_event_topic = vec![],
-        pd_pair = vec![]
+        pd_pair = vec![],
+        pd_prefill_bypass_p_busy_token_ratio = None,
+        pd_prefill_bypass_p_token_capacity = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -496,6 +498,8 @@ impl Router {
         kv_hybrid_layout: Option<std::path::PathBuf>,
         kv_event_topic: Vec<String>,
         pd_pair: Vec<String>,
+        pd_prefill_bypass_p_busy_token_ratio: Option<f64>,
+        pd_prefill_bypass_p_token_capacity: Option<u64>,
     ) -> PyResult<Self> {
         if wasm_middleware_sha256
             .as_deref()
@@ -529,6 +533,8 @@ impl Router {
                 policy: clap::ValueEnum::from_str(&pd_prefill_bypass_policy, false)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?,
                 p_busy_requests: pd_prefill_bypass_p_busy_requests,
+                p_busy_token_ratio: pd_prefill_bypass_p_busy_token_ratio,
+                p_token_capacity: pd_prefill_bypass_p_token_capacity,
             },
             pd_kv_events,
             kv_event_source,

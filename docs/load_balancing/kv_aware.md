@@ -186,6 +186,18 @@ active Decode requests in the Router. Its estimated uncached prompt tokens must
 be below the configured token limit for every policy. Requests with prompt
 echo, logprobs, or tool calls in the message history use the usual P/D path.
 
+`busy_prefill` checks the selected Prefill rank's load.
+`short_suffix_or_busy_prefill` also allows bypass when the suffix check passes.
+Choose either `--pd-prefill-bypass-p-busy-requests` or the token ratio options.
+For example, `--pd-prefill-bypass-p-busy-token-ratio 0.8
+--pd-prefill-bypass-p-token-capacity 8192` considers the rank busy at 6,554
+active Prefill tokens from other requests. Set the capacity to the per-rank
+Prefill token budget, for example the P workers' `--max-num-batched-tokens`.
+The same capacity applies to all P ranks. Router excludes this request's own
+reservation and uses estimated token work after any KV credit recorded at
+admission. If any other active request has unknown token work, the token
+ratio cannot trigger bypass.
+
 The hook runs before Prefill dispatch. On a typed refusal, HTTP re-enters the
 Router's internal `route_transparent` method and gRPC re-enters
 `route_grpc_prepared`, each once with bypass disabled. The retry reruns P/D

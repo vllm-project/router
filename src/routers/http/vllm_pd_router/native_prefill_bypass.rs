@@ -222,6 +222,7 @@ impl VllmPDRouter {
             .into_iter()
             .find(|worker| self.use_discovery || Arc::ptr_eq(worker, pair.decode))?;
         let prefill_endpoint = PdEndpoint::for_worker(pair.prefill.as_ref());
+        let attempt = pair.attempt;
         let allows = |loads: &Loads, reservation| {
             state.local_prefill_revision(worker.as_ref()) == Some(revision)
                 && load_allows(
@@ -231,9 +232,9 @@ impl VllmPDRouter {
                     &endpoint,
                     reservation,
                     estimate,
+                    attempt.prefill_token_charge(),
                 )
         };
-        let attempt = pair.attempt;
         if let Some(commit) = pair.commit {
             commit_decode(
                 &self.pd_router.pd_load,
@@ -359,6 +360,7 @@ fn load_allows(
     decode: &PdEndpoint,
     reservation: DecodeReservation,
     estimate: PrefillEstimate,
+    own_prefill_tokens: Option<u64>,
 ) -> bool {
     let decode_load = loads
         .get(&(Stage::Decode, decode.clone()))
@@ -368,14 +370,19 @@ fn load_allows(
     let own_pending = usize::from(matches!(reservation, DecodeReservation::Held));
     let decode_idle = decode_load.active_decode_requests == 0
         && decode_load.pending_decode_requests == own_pending;
-    let other_prefills = if feature.needs_prefill_load() {
-        loads
-            .get(&(Stage::Prefill, prefill.clone()))
-            .and_then(|load| load.prefill_requests.checked_sub(1))
-    } else {
-        None
-    };
-    feature.allows(estimate, decode_idle, other_prefills)
+    let prefill_load = feature
+        .needs_prefill_load()
+        .then(|| loads.get(&(Stage::Prefill, prefill.clone())))
+        .flatten();
+    let other_prefills = prefill_load.and_then(|load| load.prefill_requests.checked_sub(1));
+    // A missing charge for this request does not obscure known work from others.
+    let other_prefill_tokens = prefill_load
+        .filter(|load| load.unknown_prefill_requests == usize::from(own_prefill_tokens.is_none()))
+        .and_then(|load| {
+            load.active_prefill_tokens
+                .checked_sub(own_prefill_tokens.unwrap_or(0))
+        });
+    feature.allows(estimate, decode_idle, other_prefills, other_prefill_tokens)
 }
 
 async fn prepare_estimate(
@@ -553,7 +560,15 @@ mod tests {
                 .unwrap();
             let allowed = || {
                 let check = |loads: &Loads| {
-                    load_allows(&bypass, loads, &endpoint, &endpoint, reservation, estimate)
+                    load_allows(
+                        &bypass,
+                        loads,
+                        &endpoint,
+                        &endpoint,
+                        reservation,
+                        estimate,
+                        attempt.prefill_token_charge(),
+                    )
                 };
                 match reservation {
                     DecodeReservation::Deferred => {
@@ -576,5 +591,81 @@ mod tests {
             other.release();
             assert!(allowed());
         }
+    }
+
+    #[test]
+    fn token_ratio_uses_only_known_work_from_other_prefills() {
+        let endpoint = PdEndpoint {
+            http_url: "http://worker".into(),
+            dp_rank: None,
+        };
+        let ledger = PdLoadManager::default();
+        let admit = |new_prefill_tokens| {
+            let decision = StageDecision {
+                endpoint: endpoint.clone(),
+                new_prefill_tokens,
+                worker_index: 0,
+                fallback_reason: None,
+                credited_prefix_tokens: None,
+                score: None,
+                affinity_outcome: None,
+                affinity: None,
+            };
+            ledger
+                .admit_with(
+                    |_| {
+                        Some(PdSelection {
+                            prefill: decision.clone(),
+                            decode: decision,
+                        })
+                    },
+                    false,
+                )
+                .unwrap()
+                .1
+        };
+        let bypass = PrefillBypass::from_config(PdPrefillBypassConfig {
+            enabled: true,
+            policy: super::super::PdPrefillBypassPolicy::BusyPrefill,
+            p_busy_token_ratio: Some(0.8),
+            p_token_capacity: Some(10),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let allowed = |attempt: &PdAttempt| {
+            let mut allowed = false;
+            ledger.commit_decode(attempt, |loads| {
+                allowed = load_allows(
+                    &bypass,
+                    loads,
+                    &endpoint,
+                    &endpoint,
+                    DecodeReservation::Deferred,
+                    PrefillEstimate {
+                        prompt_tokens: 10,
+                        remaining_tokens: 8,
+                    },
+                    attempt.prefill_token_charge(),
+                );
+                None
+            });
+            allowed
+        };
+
+        let attempt = admit(Some(9));
+        let short = admit(Some(2));
+        assert!(!allowed(&attempt));
+        short.release();
+
+        let long = admit(Some(8));
+        assert!(allowed(&attempt));
+        let unknown = admit(None);
+        assert!(!allowed(&attempt));
+
+        attempt.release();
+        assert!(allowed(&unknown));
+        long.release();
+        assert!(!allowed(&unknown));
     }
 }
