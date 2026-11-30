@@ -297,7 +297,7 @@ impl From<&crate::config::HealthCheckConfig> for HealthConfig {
     }
 }
 
-/// Append the health path to the worker's HTTP base, preserving any path prefix.
+/// Append a health path to an HTTP worker URL, stripping any internal rank suffix.
 pub(crate) fn worker_health_url(worker_url: &str, endpoint: &str) -> String {
     let base = crate::backend::strip_dp_suffix(worker_url).trim_end_matches('/');
     format!("{base}/{}", endpoint.trim_start_matches('/'))
@@ -1093,18 +1093,30 @@ mod tests {
 
     #[test]
     fn test_health_config_custom() {
-        let config = HealthConfig {
+        let config = HealthConfig::from(&crate::config::HealthCheckConfig {
             timeout_secs: 10,
-            check_interval_secs: 60,
+            check_interval_secs: 41,
             endpoint: "/healthz".to_string(),
             failure_threshold: 5,
             success_threshold: 3,
-        };
+        });
         assert_eq!(config.timeout_secs, 10);
-        assert_eq!(config.check_interval_secs, 60);
+        assert_eq!(config.check_interval_secs, 41);
         assert_eq!(config.endpoint, "/healthz");
         assert_eq!(config.failure_threshold, 5);
         assert_eq!(config.success_threshold, 3);
+    }
+
+    #[test]
+    fn worker_health_url_normalizes_paths_and_dp_suffix() {
+        assert_eq!(
+            worker_health_url("http://worker@[::1]:8000/prefix/@2", "/readyz"),
+            "http://worker@[::1]:8000/prefix/readyz"
+        );
+        assert_eq!(
+            worker_health_url("http://host:8000/prefix", "readyz"),
+            "http://host:8000/prefix/readyz"
+        );
     }
 
     // Test BasicWorker

@@ -1340,7 +1340,7 @@ impl Router {
         loop {
             if budget.remaining().is_zero() {
                 let message = format!(
-                    "Timeout {}s waiting for hosts {:?} to become healthy (last health check: {:?}). Please set --router-worker-startup-timeout-secs (vllm_router.launch_server) or --worker-startup-timeout-secs (vllm_worker.router) to a larger value",
+                    "Timeout {}s waiting for hosts {:?} to become healthy (last health check: {:?}). Check the probe target and worker availability. To wait longer, increase --router-worker-startup-timeout-secs (vllm_router.launch_server) or --worker-startup-timeout-secs (vllm_worker.router)",
                     worker_startup_timeout_secs, unique_hosts_vec, unhealthy_hosts
                 );
                 error!("{}", message);
@@ -1366,20 +1366,18 @@ impl Router {
                             Err(e) => Some((url_clone, e)),
                         }
                     } else {
-                        match worker_get(&client_clone, &health_url, api_key.as_deref())
+                        let response = worker_get(&client_clone, &health_url, api_key.as_deref())
                             .timeout(probe_timeout)
                             .send()
-                            .await
-                        {
-                            Ok(res) => {
-                                if res.status().is_success() {
-                                    None
-                                } else {
-                                    Some((url_clone, format!("status: {}", res.status())))
-                                }
-                            }
-                            Err(_) => Some((url_clone, "not ready".to_string())),
-                        }
+                            .await;
+                        let reason = match response {
+                            Ok(res) if res.status().is_success() => return None,
+                            Ok(res) => format!("status: {}", res.status()),
+                            Err(_) => "not ready".to_string(),
+                        };
+                        // Query and fragment data are unnecessary for identifying the path.
+                        let target = health_url.split(['?', '#']).next().unwrap_or(&health_url);
+                        Some((target.to_owned(), reason))
                     }
                 });
 
@@ -7926,18 +7924,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_wait_for_healthy_workers_invalid_urls() {
-        // This test will timeout quickly since the URLs are invalid
-        let result = Router::wait_for_healthy_workers(
-            &["http://nonexistent:8080".to_string()],
+    async fn test_wait_for_healthy_workers_reports_failed_probe_endpoint() {
+        let (url, server) = start_healthy_mock_server("/worker/readyz").await;
+        let worker = format!("{url}/worker");
+        let error = Router::wait_for_healthy_workers(
+            std::slice::from_ref(&worker),
             1,
             1,
-            "/health",
+            "/missing?probe=1",
             None,
         )
-        .await;
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Timeout"));
+        .await
+        .unwrap_err();
+        assert!(error.contains("Timeout"), "{error}");
+        assert!(error.contains("404 Not Found"), "{error}");
+        assert!(error.contains(&format!("{worker}/missing")), "{error}");
+        assert!(!error.contains("probe=1"), "{error}");
+        server.abort();
     }
 
     // =============================
@@ -8249,7 +8252,7 @@ mod tests {
             ..Default::default()
         };
         let startup = format!("{url}/startup");
-        let added = format!("{url}/added");
+        let added = format!("{url}/added/");
         let (router, ctx) = start_router(config, vec![startup]).await;
         router.add_worker(&added).await.unwrap();
         let worker = ctx.worker_registry.get_by_url(&added).unwrap();
