@@ -276,8 +276,15 @@ pub async fn start_service_discovery(
         );
     }
 
-    // Create the task that will run in the background
-    let handle = task::spawn(async move {
+    Ok(spawn_pod_watcher(client, config, router))
+}
+
+fn spawn_pod_watcher(
+    client: Client,
+    config: ServiceDiscoveryConfig,
+    router: Arc<dyn RouterTrait>,
+) -> task::JoinHandle<()> {
+    task::spawn(async move {
         // Track pods by namespace-qualified key ("namespace/name") so same-name pods in
         // different namespaces are isolated. Each entry stores the URL and PD role captured
         // at registration time, ensuring accurate rank-aware removal even after label changes.
@@ -343,9 +350,7 @@ pub async fn start_service_discovery(
             );
             time::sleep(config.check_interval).await;
         }
-    });
-
-    Ok(handle)
+    })
 }
 
 type PodTracker = Arc<Mutex<HashMap<String, TrackedPod>>>;
@@ -723,6 +728,8 @@ async fn remove_worker_from_router(
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    mod watcher;
+
     use super::*;
     use k8s_openapi::api::core::v1::{Pod, PodCondition, PodSpec, PodStatus};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
