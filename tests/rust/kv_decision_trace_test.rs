@@ -767,6 +767,84 @@ async fn assert_http_builder_error_is_preserved(exporter: &InMemorySpanExporter,
     assert_eq!(client.parent_span_id, root.span_context.span_id());
 }
 
+async fn assert_cached_grpc_channel_releases_request_span(exporter: &InMemorySpanExporter) {
+    use futures_util::StreamExt;
+    use std::time::Duration;
+    use vllm_router_rs::backend::{pb::inference_server::InferenceServer, EngineFrontend};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker_url = format!("grpc://{}", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let accepted = connections.clone();
+    let incoming =
+        tokio_stream::wrappers::TcpListenerStream::new(listener).inspect(move |stream| {
+            if stream.is_ok() {
+                accepted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    let worker = MockVllmRs::default();
+    let service = InferenceServer::new(worker.clone());
+    let mut server = tokio::task::JoinSet::new();
+    server.spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
+
+    let model = fixture::model_fixture();
+    // A fresh frontend has no startup probe or prewarmed backend channel.
+    let frontend = EngineFrontend::with_request_timeout(Duration::from_secs(5));
+    assert!(otel_trace::is_otel_enabled());
+    for (index, phase) in ["cold", "cached"].into_iter().enumerate() {
+        let prepared = frontend
+            .prepare(fixture::chat_request(&model, "channel lifetime", false))
+            .await
+            .unwrap();
+        async {
+            // This reaches GrpcEngineBackend::channel_for, including its
+            // Endpoint executor registration, rather than calling execute directly.
+            let response = frontend.dispatch(&worker_url, prepared).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let reply: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(reply["choices"].as_array().unwrap().len(), 1);
+        }
+        .instrument(tracing::info_span!(
+            target: "otel_trace",
+            "grpc_channel_connect_request",
+            phase
+        ))
+        .await;
+
+        assert_eq!(worker.captured.lock().unwrap().len(), index + 1);
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            1,
+            "the cached request must reuse the original TCP connection"
+        );
+        // Keep the frontend, cached channel and server alive while waiting.
+        // Without channel_for's executor registration the connection retains
+        // the cold request span, even though the RPC and response have finished.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if exporter.get_finished_spans().unwrap().iter().any(|span| {
+                    span.name == "grpc_channel_connect_request"
+                        && attribute(span, "phase").as_str() == phase
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a completed gRPC request span must close while its cached channel is alive");
+    }
+}
+
 /// One current-thread test owns process-global OTel state for the whole matrix.
 #[tokio::test(flavor = "current_thread")]
 async fn kv_decisions_follow_real_http_and_grpc_dispatches() {
@@ -779,6 +857,7 @@ async fn kv_decisions_follow_real_http_and_grpc_dispatches() {
     let _subscriber = tracing::subscriber::set_default(subscriber);
     otel_trace::activate_otel(prepared);
 
+    assert_cached_grpc_channel_releases_request_span(&exporter).await;
     assert_numeric_export_boundaries(&exporter);
 
     let regular = HttpWorker::spawn(false, false, false).await;
