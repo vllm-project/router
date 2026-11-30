@@ -111,6 +111,33 @@ mod service_contract {
     }
 
     #[test]
+    fn rejects_padded_annotations_at_the_annotation_field() {
+        for (key, value) in [
+            (MODEL_ID_ANNOTATION, " model-a"),
+            (MODEL_ID_ANNOTATION, "model-a "),
+            (MODEL_ID_ANNOTATION, "\tmodel-a\n"),
+            (INFERENCE_PORT_ANNOTATION, " http"),
+            (INFERENCE_PORT_ANNOTATION, "http "),
+            (INFERENCE_PORT_ANNOTATION, "\thttp\n"),
+        ] {
+            let mut input = service();
+            input
+                .metadata
+                .annotations
+                .as_mut()
+                .unwrap()
+                .insert(key.into(), value.into());
+            let error = parse_service(&input).unwrap_err();
+            assert_eq!(error.resource, "Service inference/chat");
+            assert_eq!(error.field, format!("metadata.annotations[{key}]"));
+            assert_eq!(
+                error.message,
+                "must not contain leading or trailing whitespace"
+            );
+        }
+    }
+
+    #[test]
     fn requires_a_selector_and_rejects_publish_not_ready_addresses() {
         for (field, value) in [
             ("selector", Value::Null),

@@ -77,6 +77,7 @@ fn tcp_port(port: Option<i32>, protocol: Option<&str>) -> Option<u16> {
 }
 
 /// The caller selects Services by namespace and label before invoking this parser.
+/// Model ID and inference-port annotations must not have leading or trailing whitespace.
 pub fn parse_service(service: &Service) -> Result<ServiceBinding, DiscoveryError> {
     let metadata = &service.metadata;
     let resource = format!(
@@ -92,15 +93,24 @@ pub fn parse_service(service: &Service) -> Result<ServiceBinding, DiscoveryError
     )?;
     let uid = required(metadata.uid.as_deref(), &resource, "metadata.uid")?;
     let annotation = |key| {
-        required(
+        let field = format!("metadata.annotations[{key}]");
+        let value = required(
             metadata
                 .annotations
                 .as_ref()
                 .and_then(|a| a.get(key))
                 .map(String::as_str),
             &resource,
-            &format!("metadata.annotations[{key}]"),
-        )
+            &field,
+        )?;
+        if value != value.trim() {
+            return Err(DiscoveryError::new(
+                &resource,
+                &field,
+                "must not contain leading or trailing whitespace",
+            ));
+        }
+        Ok(value)
     };
     let model_id = annotation(MODEL_ID_ANNOTATION)?;
     let port_name = annotation(INFERENCE_PORT_ANNOTATION)?;
