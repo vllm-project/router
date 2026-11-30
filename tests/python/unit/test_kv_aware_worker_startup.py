@@ -288,13 +288,6 @@ def test_pd_rejects_single_worker_configuration(worker_startup, protocol):
     assert not run.workers
 
 
-def test_single_gpu_pool_preserves_dual_lane_requirement(monkeypatch):
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3")
-    assert config.kv_aware_gpu_pool() == [3]
-    with pytest.raises(RuntimeError, match="dual-lane case requires at least two GPUs"):
-        config.kv_aware_worker_gpu_ids()
-
-
 @pytest.mark.parametrize("platform", ["cuda", "rocm"])
 @pytest.mark.parametrize(
     "available,count,accepted", [(True, 1, True), (True, 0, False), (False, 2, False)]

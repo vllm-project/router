@@ -53,49 +53,6 @@ def pytest_sessionstart(session):
             )
 
 
-# Release these GPUs before another real-model case needs the full GPU pool.
-@pytest.fixture
-def kv_aware_two_workers():
-    """``vllm-rs serve`` ×2; health via each worker OpenAI ``/health`` port."""
-    from tests.python.e2e.function.helpers.workers import (
-        spawn_two_vllm_rs_grpc_workers,
-        terminate_workers,
-    )
-    from tests.python.e2e.function.kv_aware.config import (
-        kv_aware_e2e_model,
-        load_kv_aware_case,
-    )
-
-    case = load_kv_aware_case("qwen3_0_6b")
-    assert (case["protocol"], case["worker_count"]) == ("grpc", 2)
-    workers: list = []
-    try:
-        workers = spawn_two_vllm_rs_grpc_workers(kv_aware_e2e_model())
-        yield workers
-    finally:
-        terminate_workers(workers)
-
-
-@pytest.fixture
-def kv_aware_router(kv_aware_two_workers):
-    """Router with ``--worker-urls`` (regular mode requires workers at startup)."""
-    from tests.python.e2e.function.helpers.router import (
-        spawn_kv_aware_router,
-        terminate_router,
-    )
-    from tests.python.e2e.function.kv_aware.config import kv_aware_e2e_model
-
-    urls = [w.url for w in kv_aware_two_workers]
-    handle = spawn_kv_aware_router(
-        worker_urls=urls,
-        router_model=kv_aware_e2e_model(),
-    )
-    try:
-        yield handle
-    finally:
-        terminate_router(handle)
-
-
 @pytest.fixture
 def hybrid_kv_aware_stack(request, tmp_path):
     """Run P/D merge or 1P1D workers with explicit KV sources and debug logs."""

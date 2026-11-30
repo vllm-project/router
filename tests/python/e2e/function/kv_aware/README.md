@@ -24,6 +24,12 @@ two workers, one for Prefill and one for Decode. Their JSON files are separate;
 `case_id` preserves the original pytest IDs for the P/D configurations. The CPU
 hybrid mocks cover selection of the worker holding the cached prefix.
 
+The former Qwen3-0.6B dual-worker acceptance case and its CUDA ready/ROCm
+nightly jobs are retired. CPU integration mocks cover cache-holder routing,
+gRPC, streaming and overlapping requests; the hybrid cases validate real
+worker cache accounting. A replacement ROCm smoke for the retired case is
+not configured.
+
 The ready GPU lane selects only `qwen3_5_4b-http` in Merge mode on the `l4_1`
 preset, using one TP=1 worker. It does not run the larger model matrix.
 

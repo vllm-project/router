@@ -10,7 +10,6 @@ from pathlib import Path
 import pytest
 
 from tests.python.e2e.function.helpers import launch
-from tests.python.e2e.function.helpers import workers as worker_helpers
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
@@ -160,51 +159,3 @@ def test_delayed_zmq_binds_do_not_collide(candidates):
                 for connection in sockets:
                     connection.close(linger=0)
                 context.term()
-
-
-@pytest.mark.parametrize("failure", [None, "first_spawn", "second_health"])
-def test_dual_lane_keeps_port_leases_until_workers_stop(
-    candidates, monkeypatch, tmp_path, failure
-):
-    spawned = []
-    stopped = []
-    monkeypatch.setattr(worker_helpers, "_require_worker_launch", lambda: None)
-    monkeypatch.setattr(worker_helpers, "kv_aware_worker_gpu_ids", lambda: (0, 1))
-    monkeypatch.setattr(worker_helpers, "kv_aware_kv_events_enabled", lambda: True)
-    monkeypatch.setattr(
-        worker_helpers, "kv_aware_kv_events_replay_enabled", lambda: True
-    )
-    monkeypatch.setattr(worker_helpers, "worker_serve_extra_argv", lambda: [])
-    monkeypatch.setattr(worker_helpers, "SubprocessLogPump", lambda *a, **kw: None)
-
-    def spawn(*args, **kwargs):
-        if failure == "first_spawn":
-            raise RuntimeError("first spawn failed")
-        worker = object()
-        spawned.append(worker)
-        return worker
-
-    def wait_health(url, timeout, proc):
-        if failure == "second_health" and len(spawned) == 2 and proc is spawned[1]:
-            raise RuntimeError("second health failed")
-
-    monkeypatch.setattr(launch, "popen_launch_vllm_rs_grpc_worker", spawn)
-    monkeypatch.setattr(launch, "wait_worker_health", wait_health)
-    monkeypatch.setattr(launch, "terminate_process", stopped.append)
-
-    if failure:
-        with pytest.raises(RuntimeError, match="failed"):
-            worker_helpers.spawn_two_vllm_rs_grpc_workers("test", log_dir=tmp_path)
-    else:
-        workers = worker_helpers.spawn_two_vllm_rs_grpc_workers(
-            "test", log_dir=tmp_path
-        )
-        try:
-            with pytest.raises(RuntimeError, match="Could not reserve 1"):
-                with launch.reserve_available_ports(1):
-                    pytest.fail("Live worker leases were released too early")
-        finally:
-            worker_helpers.terminate_workers(workers)
-    assert stopped == spawned
-    with launch.reserve_available_ports(8) as released:
-        assert released == candidates

@@ -64,7 +64,7 @@ shell. A build-level `HF_TOKEN` would override a pod env entry of the same name.
 | `mi300_2` | `router_rocm_mi300_2`, same-host xGMI Docker devices |
 | `mi300_rdma` | `router_rocm_mi300_2` coordinator, no Docker plugin |
 
-CPU steps keep `medium_cpu_queue_premerge` inline. Their command lives in the Docker plugin, so they do not use a preset. Dependency sets live in `ci_apt_packages.conf`, `requirements/`, and `scripts/install_packages.sh`. `rust` and `nvidia_pd` install apt packages. `router-bin` downloads the release binary and checks it. `lm-eval` installs the ROCm accuracy harness; `rocm-kv-aware` installs the pinned pytest/requests pair without building the router. A sourced `python` call downloads the binary and installs `.[dev]` into `/tmp/venv`. `python-wheel` uses that apt set and venv for `python -m build`.
+CPU steps keep `medium_cpu_queue_premerge` inline. Their command lives in the Docker plugin, so they do not use a preset. Dependency sets live in `ci_apt_packages.conf`, `requirements/`, and `scripts/install_packages.sh`. `rust` and `nvidia_pd` install apt packages. `router-bin` downloads the release binary and checks it. `lm-eval` installs the ROCm accuracy harness. A sourced `python` call downloads the binary and installs `.[dev]` into `/tmp/venv`. `python-wheel` uses that apt set and venv for `python -m build`.
 
 ### Rust coverage artifacts
 
@@ -278,24 +278,6 @@ Comprehensive test suite:
 - Rust integration tests
 - Python tests with coverage
 
-### ROCm KV-aware e2e
-
-`rocm-kv-aware-e2e` in `test-nightly.yml` reuses the L4 functional test on
-two MI300X GPUs on one host. It supports `ROCM_ONLY=1` and does not require
-the NVIDIA image build.
-The pinned ROCm image supplies `vllm-rs`; the router binary comes from this
-build. See the [test configuration](../tests/python/e2e/function/kv_aware/config.py)
-for the prefix-reuse scenario and worker settings; this is not a P/D test.
-This lane runs only on scheduled `NIGHTLY=1` builds, not PR-triggered L3
-builds, to avoid adding long lease waits to the shared PR queue.
-
-Router installation and Python dependency installation each have a ten-minute
-bound; pytest has a separate 30-minute bound. On forced termination, container
-teardown remains the final cleanup boundary for workers. Worker logs
-are collected under `target/ci-logs/kv-aware-rocm`; pytest output is in the
-Buildkite console. See [shared host leases](#shared-host-leases-and-timeouts)
-for the overall job timeout.
-
 ### Benchmarks
 Not part of the pipeline. Run them locally with `scripts/run_benchmarks.py`
 (criterion) or the router overhead harness; see
@@ -309,7 +291,7 @@ Builds Docker image for the router.
 - `medium_cpu_queue_premerge`: CPU-only tasks (builds, lints, unit tests)
 - `l4-k8s`: NVIDIA L4 GPU tests on EKS (4-GPU P/D disaggregation; 4-GPU router_policy c16)
 - `mithril-h100-pool`: NVIDIA H100 SXM tests (2-GPU gRPC prefix-KV perf)
-- `router_rocm_mi300_2`: MI300X MoRI tests and the single-host, two-GPU KV-aware functional lane (`spawn=1`)
+- `router_rocm_mi300_2`: MI300X MoRI tests (`spawn=1`)
 - `default`: General purpose queue
 
 ### Shared host leases and timeouts

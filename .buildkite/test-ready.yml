@@ -123,25 +123,6 @@ steps:
     artifact_paths:
       - "/tmp/router.log"
 
-  # kv_aware functional e2e. Two vllm-rs workers, default model
-  # Qwen/Qwen3-0.6B.
-  - label: ":satellite: kv_aware e2e"
-    key: "kv-aware-e2e"
-    if: build.env("ROCM_ONLY") != "1"
-    timeout_in_minutes: 60
-    retry:
-      manual:
-        allowed: true
-        reason: "GPU tests can be flaky - retry if needed"
-    mirror_hardwares: l4_2
-    command: |
-      pytest tests/python/e2e/function/kv_aware/test_kv_aware_prefix_cache.py \
-        --confcutdir=tests/python/e2e/function/kv_aware \
-        --require-gpu-platform=cuda -m "e2e and L4 and cards_2" -v -s
-    depends_on:
-      - "upload-ready-pipeline"
-      - "image-build"
-
   # ============================================================================
   # One Qwen hybrid scenario; larger models remain explicit manual acceptance.
   # ============================================================================
