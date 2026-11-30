@@ -472,8 +472,8 @@ impl KvIndexSupervisor {
                 .server_info
                 .as_ref()
                 .ok()
-                .and_then(|info| info.vllm_instance.as_ref());
-            Some((hashes, instance.map(|instance| instance.id.clone())))
+                .and_then(|info| info.vllm_instance.clone());
+            Some((hashes, instance))
         });
         let installation = self.install_observed_worker(
             worker_url,
@@ -486,8 +486,8 @@ impl KvIndexSupervisor {
             .as_ref()
             .is_ok_and(|info| info.cache_key.is_some())
         {
-            if let Some((hashes, id)) = previous_report {
-                self.fence_failed_registration(worker_url, &lifecycle, &hashes, id);
+            if let Some((hashes, instance)) = previous_report {
+                self.fence_failed_registration(worker_url, &lifecycle, &hashes, instance.as_ref());
             }
         }
         Ok((installation?, models))

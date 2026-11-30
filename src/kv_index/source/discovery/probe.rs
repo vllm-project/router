@@ -77,7 +77,7 @@ impl KvIndexSupervisor {
         deadline: Instant,
     ) -> Result<RegistrationProbe, String> {
         let mut worker = self.discover_for_role(base, connector).await;
-        let fenced = lifecycle.state.lock().fenced_vllm_instance_id.is_some();
+        let fenced = lifecycle.state.lock().hash_fence.is_some();
         if fenced {
             self.probe_static_vllm_instance(base, &mut worker).await;
             let report = worker.server_info.as_ref().ok();

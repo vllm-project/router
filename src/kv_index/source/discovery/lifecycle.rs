@@ -15,8 +15,8 @@ use super::reconcile::{
     BoundSource, BoundSources, StaticHybridMatch,
 };
 use super::{
-    CacheKey, InstalledWorkers, KvIndexSupervisor, ServerInfo, WorkerDiscovery, WorkerKvInfo,
-    WorkerSubs,
+    CacheKey, InstalledWorkers, KvIndexSupervisor, ServerInfo, VllmInstance, WorkerDiscovery,
+    WorkerKvInfo, WorkerSubs,
 };
 use crate::kv_index::routing_provider::PlacementMatch;
 use crate::kv_index::subscriber::EventSource;
@@ -47,12 +47,30 @@ pub(super) struct WorkerLifecycle {
     pub(super) state: Mutex<LifecycleState>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum HashFence {
+    Instance(String),
+    Unattributed,
+}
+
+impl HashFence {
+    pub(super) fn from_mismatch(instance: &VllmInstance, expected: &str) -> Self {
+        // Metrics and native metadata may straddle a restart. A compatible
+        // native report cannot identify the instance that produced the mismatch.
+        if instance.prefix_hash.as_deref() == Some(expected) {
+            Self::Unattributed
+        } else {
+            Self::Instance(instance.id.clone())
+        }
+    }
+}
+
 pub(super) struct LifecycleState {
     pub(super) revision: u64,
     pub(super) info: Option<WorkerKvInfo>,
     pub(super) base_models: HashSet<String>,
     pub(super) descriptor: Option<WorkerDescriptor>,
-    pub(super) fenced_vllm_instance_id: Option<String>,
+    pub(super) hash_fence: Option<HashFence>,
     // None schedules immediate descriptor discovery after a layout change.
     pub(super) checked: Option<Instant>,
     pub(super) probe_failures: u8,
@@ -62,9 +80,9 @@ pub(super) struct LifecycleState {
 
 impl LifecycleState {
     pub(super) fn readmission_hash<'a>(&self, report: Option<&'a ServerInfo>) -> Option<&'a str> {
-        let fenced = self.fenced_vllm_instance_id.as_ref()?;
+        let fenced = self.hash_fence.as_ref()?;
         let instance = report?.vllm_instance.as_ref()?;
-        if &instance.id == fenced {
+        if matches!(fenced, HashFence::Instance(id) if id == &instance.id) {
             return None;
         }
         instance.prefix_hash.as_deref()
@@ -93,7 +111,7 @@ impl WorkerLifecycle {
                 info: None,
                 base_models: HashSet::new(),
                 descriptor,
-                fenced_vllm_instance_id: None,
+                hash_fence: None,
                 checked: Some(Instant::now()),
                 probe_failures: 0,
                 trusted: true,
@@ -171,7 +189,7 @@ impl WorkerLifecycle {
     pub(super) fn refresh_due(&self) -> bool {
         let state = self.state.lock();
         state.checked.is_none_or(|checked| {
-            let interval = if state.fenced_vllm_instance_id.is_some()
+            let interval = if state.hash_fence.is_some()
                 || (state.info.is_some() && (!self.layout || self.trusted(&state)))
             {
                 REFRESH_INTERVAL
@@ -211,7 +229,7 @@ impl WorkerLifecycle {
     ) -> SourceAction {
         let mut state = self.state.lock();
         state.checked = Some(Instant::now());
-        if state.fenced_vllm_instance_id.is_some() {
+        if state.hash_fence.is_some() {
             // Keep the load-only registration until admission publishes a replacement.
             let report = discovery.and_then(|worker| worker.server_info.as_ref().ok());
             return if descriptor.is_some() && state.readmission_hash(report).is_some() {
@@ -277,7 +295,7 @@ impl WorkerLifecycle {
         }
         state.trusted = false;
         // An in-flight layout probe may finish after the last rank was fenced.
-        if state.fenced_vllm_instance_id.is_some() {
+        if state.hash_fence.is_some() {
             return;
         }
         state.base_models.clear();
@@ -308,13 +326,14 @@ impl LayoutWorkerProvider {
         &self,
         worker: &str,
         configs: &EngineCacheConfigs,
-        vllm_instance_id: Option<String>,
+        instance: Option<&VllmInstance>,
     ) {
         let mut state = self.lifecycle.state.lock();
         let Some(layout) = state.descriptor.as_ref().and_then(WorkerDescriptor::layout) else {
             return;
         };
         let mut fenced = Vec::new();
+        let mut hash_fence = None;
         for (&rank, index) in &self.indexes {
             let Some(lease) = index.binding.as_ref().filter(|lease| lease.is_active()) else {
                 continue;
@@ -333,6 +352,7 @@ impl LayoutWorkerProvider {
                 reported,
                 "KV credit disabled after failed worker re-registration"
             );
+            hash_fence = instance.map(|instance| HashFence::from_mismatch(instance, expected));
             lease.fence_hash();
             fenced.push((rank, index, lease));
         }
@@ -344,9 +364,9 @@ impl LayoutWorkerProvider {
                     worker,
                     "No KV ranks remain after failed worker re-registration"
                 );
-                if vllm_instance_id.is_some() {
+                if hash_fence.is_some() {
                     info.cache_key = None;
-                    state.fenced_vllm_instance_id = vllm_instance_id;
+                    state.hash_fence = hash_fence;
                     state.revision = crate::kv_index::next_owner_incarnation();
                 }
             }
@@ -413,7 +433,7 @@ impl KvIndexSupervisor {
         worker_url: &str,
         observed: &Arc<WorkerLifecycle>,
         configs: &EngineCacheConfigs,
-        vllm_instance_id: Option<String>,
+        instance: Option<&VllmInstance>,
     ) {
         let mut workers = self.installed.workers.lock();
         if let Some(previous) = workers
@@ -422,8 +442,8 @@ impl KvIndexSupervisor {
         {
             previous
                 .provider
-                .fence_runtime_hashes(worker_url, configs, vllm_instance_id);
-            if observed.state.lock().fenced_vllm_instance_id.is_some() {
+                .fence_runtime_hashes(worker_url, configs, instance);
+            if observed.state.lock().hash_fence.is_some() {
                 self.installed
                     .retire_worker(workers.remove(worker_url).expect("checked owner"));
             }

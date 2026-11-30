@@ -2323,18 +2323,30 @@ async fn fenced_workers_readmit_only_after_a_reported_vllm_restart() {
     let compatible = Some("sha256_cbor");
     let incompatible = METRICS_ONLY.replace("sha256_cbor", "sha256");
     let invalid = "tcp://127.0.0.1:invalid";
-    for (static_source, layout_only) in [(false, false), (true, false), (true, true)] {
+    for (static_source, layout_only, restart_during_probe) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
         let initial_hash = if static_source {
             Some("sha256")
         } else {
             compatible
         };
         let boot = Arc::new(Mutex::new(("initial", initial_hash)));
+        let restart = Arc::new(Mutex::new(None::<Arc<Mutex<String>>>));
         let routes = Router::new().route(
             "/server_info",
             get({
                 let boot = boot.clone();
+                let restart = restart.clone();
                 move || {
+                    if let Some(metrics) = restart.lock().take() {
+                        // The static path already collected the old boot's metrics.
+                        *boot.lock() = ("replacement", compatible);
+                        *metrics.lock() = METRICS_ONLY.to_owned();
+                    }
                     let (id, hash) = *boot.lock();
                     std::future::ready(Json(json!({"vllm_config": {
                         "instance_id": id,
@@ -2370,18 +2382,34 @@ async fn fenced_workers_readmit_only_after_a_reported_vllm_restart() {
                 .with_static_sources(HashMap::from([(worker.url.clone(), config)]));
         }
 
+        if restart_during_probe {
+            *restart.lock() = Some(worker.metrics.clone());
+        }
         let (supervisor, url) = (&worker.supervisor, &worker.url);
         let initial = supervisor.on_worker_added(url).await.unwrap();
         assert_eq!(initial.ranks.is_empty(), static_source);
         let old = supervisor.lifecycle_for_worker(url);
-        assert_eq!(
-            old.state.lock().fenced_vllm_instance_id.as_deref(),
-            static_source.then_some("initial"),
-        );
         let refresh = || async {
             old.state.lock().checked = None;
             supervisor.refresh_discovered_workers().await
         };
+
+        if restart_during_probe {
+            assert_eq!(*boot.lock(), ("replacement", compatible));
+            assert!(initial.cache_key.is_none());
+            let registrations = refresh().await;
+            assert!(
+                registrations
+                    .get(url)
+                    .is_some_and(|entry| entry.provider.is_some()),
+                "the compatible boot must not inherit the previous boot's fence"
+            );
+            continue;
+        }
+        assert_eq!(
+            old.state.lock().hash_fence,
+            static_source.then(|| super::lifecycle::HashFence::Instance("initial".into())),
+        );
 
         let sources = worker.sources.lock().clone();
         if !static_source {

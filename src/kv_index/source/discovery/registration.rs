@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use tracing::{debug, info, warn};
 
-use super::lifecycle::{LayoutWorkerProvider, WorkerLifecycle};
+use super::lifecycle::{HashFence, LayoutWorkerProvider, WorkerLifecycle};
 use super::metrics_meta::reported_prefix_hash;
 use super::probe::{layout_model, server_instance_id, worker_descriptor};
 use super::{
@@ -177,6 +177,7 @@ impl KvIndexSupervisor {
         let mut bindings = HashMap::new();
         let reported_ranks = event_sources.len();
         let mut incompatible_ranks = 0;
+        let mut hash_fence = None;
         event_sources.retain(|source| {
             let rank = source.dp_rank;
             let reported = discovery
@@ -199,6 +200,10 @@ impl KvIndexSupervisor {
                     "KV credit disabled for incompatible worker prefix hash algorithm"
                 );
                 incompatible_ranks += 1;
+                hash_fence = server_info
+                    .vllm_instance
+                    .as_ref()
+                    .map(|instance| HashFence::from_mismatch(instance, expected));
                 return false;
             }
             match capability
@@ -310,8 +315,14 @@ impl KvIndexSupervisor {
             self.installed.retire_worker(previous);
         }
         if load_only {
-            lifecycle.state.lock().fenced_vllm_instance_id =
-                server_info.vllm_instance.map(|instance| instance.id);
+            if hash_fence == Some(HashFence::Unattributed) {
+                // Retain a known older fence when the new reports disagree.
+                hash_fence = expected_lifecycle
+                    .as_ref()
+                    .and_then(|old| old.state.lock().hash_fence.clone())
+                    .or(hash_fence);
+            }
+            lifecycle.state.lock().hash_fence = hash_fence;
             let info = WorkerKvInfo {
                 instance_id,
                 block_size: Some(block_size),

@@ -189,7 +189,7 @@ impl KvIndexSupervisor {
                 .lock()
                 .iter()
                 .filter(|(base, lifecycle)| {
-                    if lifecycle.state.lock().fenced_vllm_instance_id.is_some() {
+                    if lifecycle.state.lock().hash_fence.is_some() {
                         return lifecycle.refresh_due();
                     }
                     lifecycle.layout_rebind_due()
