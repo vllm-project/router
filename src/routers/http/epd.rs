@@ -264,10 +264,13 @@ impl EncoderStage {
         let mut replies = vec![None; groups.len()];
         while let Some(item) = inflight.next().await {
             let (group_index, reply) = item?;
-            // A 2xx body can already be unusable. Reject duplicate or invalid
-            // item indices before the other groups finish, so a blocked
-            // sibling is dropped instead of holding the request open.
-            reject_unusable_item_indices(&groups[group_index].1, &reply)?;
+            // A 2xx body can already be unusable. Reject it before the other
+            // groups finish, so a blocked sibling is dropped instead of
+            // holding the request open. Metadata is checked only for the
+            // entry this group would actually apply.
+            let indices = &groups[group_index].1;
+            reject_unusable_item_indices(indices, &reply)?;
+            reject_unusable_matched_metadata(indices, &items, &reply)?;
             replies[group_index] = Some(reply);
         }
         // The queue is already empty, so this does not cancel anything. It ends
@@ -297,48 +300,12 @@ impl EncoderStage {
             // Position is the reliable correlation when the engine rehashes
             // uuids with processing options; the uuid key and the single-entry
             // shape are fallbacks for encoders without position metadata.
-            let mut by_position: HashMap<usize, (&String, &Value)> = HashMap::new();
-            if indices.len() > 1 {
-                // `reject_unusable_item_indices` already returned 502 for a
-                // duplicate or out-of-range index, before the other groups
-                // finished. This loop only records a position for the rewrite.
-                for (mm_hash, reported) in params.iter() {
-                    let Some(item_indices) = reported.get("item_indices").and_then(Value::as_array)
-                    else {
-                        continue;
-                    };
-                    for local in item_indices {
-                        let Some(local) = local
-                            .as_u64()
-                            .map(|v| v as usize)
-                            .filter(|&v| v < indices.len())
-                        else {
-                            continue;
-                        };
-                        by_position.entry(local).or_insert((mm_hash, reported));
-                    }
-                }
-            }
+            // `reject_unusable_item_indices` already returned 502 for a
+            // duplicate or out-of-range index, before the other groups finished.
             for (local, &index) in indices.iter().enumerate() {
                 let item = &items[index];
-                let entry = by_position
-                    .get(&local)
-                    .map(|(hash, reported)| ((*hash).clone(), (*reported).clone()))
-                    .or_else(|| {
-                        params
-                            .get_key_value(&item.content_id)
-                            .map(|(hash, reported)| (hash.clone(), reported.clone()))
-                    })
-                    .or_else(|| {
-                        if indices.len() == 1 && params.len() == 1 {
-                            params
-                                .iter()
-                                .next()
-                                .map(|(hash, reported)| (hash.clone(), reported.clone()))
-                        } else {
-                            None
-                        }
-                    });
+                let entry = matched_encoder_report(indices, local, &item.content_id, &params)
+                    .map(|(hash, reported)| (hash.clone(), reported.clone()));
                 let Some((hash, reported)) = entry else {
                     // Unreported item (e.g. an encoder-side processor cache
                     // hit): keep the raw media with its uuid pinned.
@@ -531,6 +498,62 @@ async fn encode_group(
     })
 }
 
+/// The report this group would apply for `local`, or none when the item
+/// stays on its raw media. An extra params entry that does not match is left
+/// unused and must not fail the request.
+fn matched_encoder_report<'a>(
+    indices: &[usize],
+    local: usize,
+    content_id: &str,
+    params: &'a Map<String, Value>,
+) -> Option<(&'a String, &'a Value)> {
+    if indices.len() > 1 {
+        for (mm_hash, reported) in params.iter() {
+            let Some(item_indices) = reported.get("item_indices").and_then(Value::as_array) else {
+                continue;
+            };
+            let matches_local = item_indices
+                .iter()
+                .any(|value| value.as_u64() == Some(local as u64));
+            if matches_local {
+                return Some((mm_hash, reported));
+            }
+        }
+    }
+    if let Some((hash, reported)) = params.get_key_value(content_id) {
+        return Some((hash, reported));
+    }
+    if indices.len() == 1 && params.len() == 1 {
+        return params.iter().next();
+    }
+    None
+}
+
+fn reject_unusable_matched_metadata(
+    indices: &[usize],
+    items: &[MediaItem],
+    reply: &Value,
+) -> Result<(), EpdError> {
+    let Some(params) = reply.get("ec_transfer_params").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for (local, &index) in indices.iter().enumerate() {
+        let Some((_, reported)) =
+            matched_encoder_report(indices, local, &items[index].content_id, params)
+        else {
+            continue;
+        };
+        if let Some(metadata) = reported
+            .get("metadata")
+            .and_then(Value::as_object)
+            .filter(|metadata| !metadata.is_empty())
+        {
+            flatten_metadata(metadata)?;
+        }
+    }
+    Ok(())
+}
+
 fn reject_unusable_item_indices(indices: &[usize], reply: &Value) -> Result<(), EpdError> {
     if indices.len() <= 1 {
         return Ok(());
@@ -652,6 +675,12 @@ mod tests {
                     "peer_port": 4321,
                     "size_bytes": 128,
                 }),
+            );
+        }
+        if state.mode == "unused-bad" {
+            params.insert(
+                "unused".into(),
+                json!({"metadata": {"image_grid_thw": "not-an-array"}}),
             );
         }
         (StatusCode::OK, Json(json!({"ec_transfer_params": params})))
@@ -917,11 +946,13 @@ mod tests {
 
     #[tokio::test]
     async fn failed_encoder_cancels_a_blocked_sibling() {
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let gate = CancelGate::new();
         let slow = Router::new()
             .route("/v1/chat/completions", post(slow_encode))
-            .with_state(cancelled.clone());
-        let fail = Router::new().route("/v1/chat/completions", post(fail_encode));
+            .with_state(gate.clone());
+        let fail = Router::new()
+            .route("/v1/chat/completions", post(fail_encode))
+            .with_state(gate.clone());
         let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let fail_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let slow_url = format!("http://{}", slow_listener.local_addr().unwrap());
@@ -953,7 +984,7 @@ mod tests {
         assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
         assert!(started.elapsed() < Duration::from_secs(2));
         let became_cancelled = tokio::time::timeout(Duration::from_secs(2), async {
-            while !cancelled.load(Ordering::SeqCst) {
+            while !gate.cancelled.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
             }
         })
@@ -971,11 +1002,13 @@ mod tests {
         // fan-out is switched back to `try_join_all`. Group 0 blocks on the
         // first encoder. Group 1 returns 503. The stage must return without
         // waiting out the blocked call.
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let gate = CancelGate::new();
         let slow = Router::new()
             .route("/v1/chat/completions", post(slow_encode))
-            .with_state(cancelled.clone());
-        let fail = Router::new().route("/v1/chat/completions", post(fail_encode));
+            .with_state(gate.clone());
+        let fail = Router::new()
+            .route("/v1/chat/completions", post(fail_encode))
+            .with_state(gate.clone());
         let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let fail_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let slow_url = format!("http://{}", slow_listener.local_addr().unwrap());
@@ -1009,7 +1042,7 @@ mod tests {
         assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
         assert!(started.elapsed() < Duration::from_secs(2));
         let became_cancelled = tokio::time::timeout(Duration::from_secs(2), async {
-            while !cancelled.load(Ordering::SeqCst) {
+            while !gate.cancelled.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
             }
         })
@@ -1024,11 +1057,13 @@ mod tests {
         // Three images on two encoders: the first batches two items and
         // returns 200 with a repeated item index. That reply is already a
         // 502, so the blocked sibling must be cancelled rather than awaited.
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let gate = CancelGate::new();
         let slow = Router::new()
             .route("/v1/chat/completions", post(slow_encode))
-            .with_state(cancelled.clone());
-        let duplicate = Router::new().route("/v1/chat/completions", post(duplicate_index_encode));
+            .with_state(gate.clone());
+        let duplicate = Router::new()
+            .route("/v1/chat/completions", post(duplicate_index_encode))
+            .with_state(gate.clone());
         let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let duplicate_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let slow_url = format!("http://{}", slow_listener.local_addr().unwrap());
@@ -1062,7 +1097,7 @@ mod tests {
         assert_eq!(error.1, "Duplicate encoder item index");
         assert!(started.elapsed() < Duration::from_secs(2));
         let became_cancelled = tokio::time::timeout(Duration::from_secs(2), async {
-            while !cancelled.load(Ordering::SeqCst) {
+            while !gate.cancelled.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
             }
         })
@@ -1072,30 +1107,131 @@ mod tests {
         duplicate_server.abort();
     }
 
-    async fn slow_encode(State(cancelled): State<Arc<AtomicBool>>) -> StatusCode {
-        struct Mark(Arc<AtomicBool>);
-        impl Drop for Mark {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
+    #[tokio::test]
+    async fn malformed_matched_metadata_cancels_a_blocked_sibling() {
+        // Two singleton image groups. The fast encoder's only report is the
+        // match, and its metadata is not a numeric array. The sibling is
+        // already inside its handler, so the 502 must cancel it.
+        let gate = CancelGate::new();
+        let slow = Router::new()
+            .route("/v1/chat/completions", post(slow_encode))
+            .with_state(gate.clone());
+        let malformed = Router::new()
+            .route("/v1/chat/completions", post(malformed_metadata_encode))
+            .with_state(gate.clone());
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let malformed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_url = format!("http://{}", slow_listener.local_addr().unwrap());
+        let malformed_url = format!("http://{}", malformed_listener.local_addr().unwrap());
+        let slow_server =
+            tokio::spawn(async move { axum::serve(slow_listener, slow).await.unwrap() });
+        let malformed_server =
+            tokio::spawn(async move { axum::serve(malformed_listener, malformed).await.unwrap() });
+        let stage = EncoderStage::new(EpdConfig {
+            encoder_urls: vec![malformed_url, slow_url],
+            consumer_zmq_addrs: Default::default(),
+        });
+        let input = json!({
+            "model": "test",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "http://example.test/a.png"}},
+                    {"type": "image_url", "image_url": {"url": "http://example.test/b.png"}},
+                ],
+            }],
+        });
+        let started = Instant::now();
+        let error = stage
+            .prepare(&Client::new(), input, "pd", None, None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.0, StatusCode::BAD_GATEWAY);
+        assert_eq!(error.1, "Encoder metadata must contain numeric arrays");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let became_cancelled = tokio::time::timeout(Duration::from_secs(2), async {
+            while !gate.cancelled.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
             }
+        })
+        .await;
+        assert!(became_cancelled.is_ok());
+        slow_server.abort();
+        malformed_server.abort();
+    }
+
+    #[tokio::test]
+    async fn unused_metadata_does_not_reject_a_matched_group() {
+        let (stage, _, server) = mock("unused-bad").await;
+        let (body, _) = stage
+            .prepare(&Client::new(), request(), "pd", None, None)
+            .await
+            .unwrap();
+        let content = &body["messages"][0]["content"];
+        assert_eq!(
+            content[0]["image_embeds"]["image_grid_thw"],
+            json!([1, 2, 3])
+        );
+        assert_eq!(
+            content[2]["image_embeds"]["image_grid_thw"],
+            json!([1, 2, 3])
+        );
+        server.abort();
+    }
+
+    struct CancelGate {
+        cancelled: AtomicBool,
+        started: tokio::sync::Notify,
+    }
+
+    impl CancelGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                cancelled: AtomicBool::new(false),
+                started: tokio::sync::Notify::new(),
+            })
         }
-        let _mark = Mark(cancelled);
+    }
+
+    struct CancelOnDrop(Arc<CancelGate>);
+
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+
+    async fn slow_encode(State(gate): State<Arc<CancelGate>>) -> StatusCode {
+        let _mark = CancelOnDrop(gate.clone());
+        gate.started.notify_one();
         tokio::time::sleep(Duration::from_secs(30)).await;
         StatusCode::OK
     }
 
-    async fn fail_encode() -> StatusCode {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    async fn fail_encode(State(gate): State<Arc<CancelGate>>) -> StatusCode {
+        gate.started.notified().await;
         StatusCode::SERVICE_UNAVAILABLE
     }
 
-    async fn duplicate_index_encode() -> Json<Value> {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    async fn duplicate_index_encode(State(gate): State<Arc<CancelGate>>) -> Json<Value> {
+        gate.started.notified().await;
         Json(json!({
             "ec_transfer_params": {
                 "engine-dup": {
                     "metadata": {"image_grid_thw": [[1, 2, 3]]},
                     "item_indices": [0, 0],
+                }
+            }
+        }))
+    }
+
+    async fn malformed_metadata_encode(State(gate): State<Arc<CancelGate>>) -> Json<Value> {
+        gate.started.notified().await;
+        Json(json!({
+            "ec_transfer_params": {
+                "matched": {
+                    "metadata": {"image_grid_thw": "not-an-array"},
                 }
             }
         }))
