@@ -309,7 +309,7 @@ fn spawn_pod_watcher(
             futures::pin_mut!(stream);
             // This buffer belongs to a single watch attempt. An error or EOF discards
             // an incomplete list without changing the live registry.
-            membership.snapshot = PodClaims::default();
+            membership.snapshot = PodSnapshot::default();
             let result = loop {
                 match stream.try_next().await {
                     Ok(Some(event)) => {
@@ -399,18 +399,26 @@ impl PodClaims {
 }
 
 #[derive(Default)]
+struct PodSnapshot {
+    eligible: PodClaims,
+    // Reasons for existing registrations filtered out of this list.
+    exclusions: HashMap<String, &'static str>,
+}
+
+#[derive(Default)]
 struct PodMembership {
     claims: PodClaims,
     // Elected, not necessarily installed: failed adds are absent from PodTracker
     // and the next reconciliation of this endpoint retries registration.
     owners: HashMap<IpAddr, String>,
-    snapshot: PodClaims,
+    snapshot: PodSnapshot,
 }
 
 impl PodMembership {
     async fn reconcile(
         &mut self,
         changed: impl IntoIterator<Item = IpAddr>,
+        cause: &'static str,
         config: &ServiceDiscoveryConfig,
         tracked: &PodTracker,
         router: &Arc<dyn RouterTrait>,
@@ -421,15 +429,21 @@ impl PodMembership {
             let owner = self.claims.owner(ip, self.owners.get(&ip)).cloned();
             if self.owners.get(&ip) != owner.as_ref() {
                 if let Some(previous) = self.owners.remove(&ip) {
-                    remove_registration(
-                        &previous,
-                        None,
-                        tracked,
-                        router,
-                        config.pd_mode,
-                        "ownership change",
-                    )
-                    .await;
+                    let cause = if self.claims.pods.contains_key(&previous) {
+                        "address changed"
+                    } else {
+                        self.snapshot
+                            .exclusions
+                            .get(&previous)
+                            .copied()
+                            .unwrap_or(cause)
+                    };
+                    let reason = match &owner {
+                        Some(next) => format!("{cause}, replaced by {next}"),
+                        None => cause.to_owned(),
+                    };
+                    remove_registration(&previous, None, tracked, router, config.pd_mode, &reason)
+                        .await;
                 }
             }
             if let Some(key) = owner {
@@ -467,18 +481,34 @@ async fn process_watch_event(
         members.remove(&key, pod.metadata.uid.as_deref())
     };
     match event {
-        Event::Init => membership.snapshot = PodClaims::default(),
+        Event::Init => membership.snapshot = PodSnapshot::default(),
         Event::InitApply(pod) => {
-            if pod.metadata.deletion_timestamp.is_none() && PodInfo::should_include(&pod, config) {
+            let terminating = pod.metadata.deletion_timestamp.is_some();
+            if !terminating && PodInfo::should_include(&pod, config) {
                 if let Some(info) =
                     PodInfo::from_pod(&pod, Some(config)).filter(PodInfo::is_healthy)
                 {
-                    membership.snapshot.insert(info);
+                    membership.snapshot.eligible.insert(info);
+                    return;
+                }
+            }
+            let key = PodInfo::pod_key_from_meta(
+                pod.metadata.namespace.as_deref(),
+                pod.metadata.name.as_deref(),
+            );
+            if let Some(old) = membership.claims.pods.get(&key) {
+                if old.uid == pod.metadata.uid && membership.owners.get(&old.ip) == Some(&key) {
+                    let reason = if terminating {
+                        "terminating"
+                    } else {
+                        "ineligible"
+                    };
+                    membership.snapshot.exclusions.insert(key, reason);
                 }
             }
         }
         Event::InitDone => {
-            membership.claims = std::mem::take(&mut membership.snapshot);
+            membership.claims = std::mem::take(&mut membership.snapshot.eligible);
             let ips = membership
                 .claims
                 .by_ip
@@ -486,7 +516,10 @@ async fn process_watch_event(
                 .chain(membership.owners.keys())
                 .copied()
                 .collect::<HashSet<_>>();
-            membership.reconcile(ips, config, tracked, router).await;
+            membership
+                .reconcile(ips, "gone at relist", config, tracked, router)
+                .await;
+            membership.snapshot.exclusions.clear();
         }
         Event::Apply(pod) => {
             if !PodInfo::should_allow_event(&pod, config, &membership.claims.pods) {
@@ -494,23 +527,35 @@ async fn process_watch_event(
             }
             if pod.metadata.deletion_timestamp.is_some() {
                 if let Some(ip) = removed(&pod, &mut membership.claims) {
-                    membership.reconcile([ip], config, tracked, router).await;
+                    membership
+                        .reconcile([ip], "terminating", config, tracked, router)
+                        .await;
                 }
             } else if let Some(info) = PodInfo::from_pod(&pod, Some(config)) {
                 if info.is_healthy() && PodInfo::should_include(&pod, config) {
                     let ip = info.ip;
                     let old = membership.claims.insert(info).filter(|old| *old != ip);
                     membership
-                        .reconcile(old.into_iter().chain([ip]), config, tracked, router)
+                        .reconcile(
+                            old.into_iter().chain([ip]),
+                            "address changed",
+                            config,
+                            tracked,
+                            router,
+                        )
                         .await;
                 } else if let Some(ip) = removed(&pod, &mut membership.claims) {
-                    membership.reconcile([ip], config, tracked, router).await;
+                    membership
+                        .reconcile([ip], "ineligible", config, tracked, router)
+                        .await;
                 }
             }
         }
         Event::Delete(pod) => {
             if let Some(ip) = removed(&pod, &mut membership.claims) {
-                membership.reconcile([ip], config, tracked, router).await;
+                membership
+                    .reconcile([ip], "deletion", config, tracked, router)
+                    .await;
             }
         }
     }
@@ -524,6 +569,9 @@ impl TrackedPod {
     }
 }
 
+// Reconcile supplies an eligible owner. The lower-level eviction path is also
+// exercised by the legacy tracker tests (namespace isolation, stored role/URL
+// and poisoned locks). Watch-event eviction is tested against the live registry.
 async fn handle_pod_event(
     pod_info: &PodInfo,
     tracked_pods: Arc<Mutex<HashMap<String, TrackedPod>>>,

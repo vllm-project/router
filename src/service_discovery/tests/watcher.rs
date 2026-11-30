@@ -220,6 +220,15 @@ async fn apply_and_relist_evictions_reach_the_registry() {
         process_watch_event(event, &mut membership, &config, &tracked, &router).await;
         assert_routes(&router, config.port, &expected);
     }
+    assert_eq!(
+        membership.snapshot.exclusions.get("/a"),
+        Some(&"ineligible")
+    );
+    assert_eq!(
+        membership.snapshot.exclusions.get("/b"),
+        Some(&"terminating")
+    );
+
     for (event, expected) in [
         (Event::InitDone, vec![]),
         (Event::Apply(a.clone()), vec!["127.0.0.1"]),
