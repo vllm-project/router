@@ -498,6 +498,75 @@ fn native_layout_rejection_identifies_the_rank_and_reason() {
 }
 
 #[tokio::test]
+async fn initially_hash_rejected_grpc_worker_readmits_with_a_new_instance() {
+    let url = "grpc://127.0.0.1:5551";
+    let topic = "fixed";
+    let (endpoint, replay, _publisher, _replayer) = layout_endpoints();
+    let sources = HashMap::from([(
+        "0".into(),
+        KvEventSourceEntry {
+            endpoint,
+            replay_endpoint: Some(replay),
+            publisher: Some("zmq".into()),
+            topic: topic.into(),
+            ..Default::default()
+        },
+    )]);
+    let discovery = |id: &str, hash: &str| {
+        let mut layout = plain_full_layout("model", topic, 16);
+        layout.ranks[0].hash_algorithm = hash.into();
+        let info = ServerInfo {
+            instance_id: Some(id.into()),
+            model_id: Some("model".into()),
+            kv_block_size: Some(16),
+            ..Default::default()
+        };
+        let mut worker = native_worker_discovery(
+            url,
+            Ok(info),
+            Ok(sources.clone()),
+            Ok(Some("model".into())),
+            Ok(Some(layout)),
+        );
+        worker.native_startup = Some((id.into(), Some(hash.into())));
+        worker
+    };
+
+    let (supervisor, _) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
+    let mut wrong = discovery("old", "sha256");
+    assert!(wrong.hybrid.is_none());
+    wrong.native_startup = supervisor.probe_startup_hash(url, &mut wrong, false).await;
+    let lifecycle = supervisor.lifecycle_for_worker(url);
+    let rejected = supervisor
+        .install_observed_worker(url, wrong, None, Some(lifecycle), None)
+        .unwrap();
+    assert!(rejected.cache_key.is_none() && rejected.ranks.is_empty());
+    let fenced = supervisor.lifecycle_for_worker(url);
+    assert_eq!(fenced.state.lock().hash_fence, Some(Some("old".into())));
+
+    for (id, hash, action) in [
+        ("old", "sha256_cbor", SourceAction::Keep),
+        ("new", "sha256", SourceAction::Keep),
+        ("new", "sha256_cbor", SourceAction::Rebuild),
+    ] {
+        let mut worker = discovery(id, hash);
+        worker.native_startup = supervisor.probe_startup_hash(url, &mut worker, true).await;
+        let mut probe = super::probe::RegistrationProbe {
+            descriptor: worker_descriptor(&worker).unwrap(),
+            worker,
+        };
+        assert_eq!(fenced.observe_descriptor(Some(&mut probe)), action);
+        if action == SourceAction::Rebuild {
+            let admitted = supervisor
+                .install_observed_worker(url, probe.worker, None, Some(fenced.clone()), None)
+                .unwrap();
+            assert_eq!(admitted.instance_id, "new");
+            assert_eq!(admitted.ranks, [0]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn http_full_attention_uses_the_worker_hash_contract_when_verified() {
     use axum::{http::StatusCode, routing::get, Json, Router};
     use serde_json::json;

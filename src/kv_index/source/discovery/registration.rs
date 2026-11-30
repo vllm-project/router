@@ -137,12 +137,35 @@ impl KvIndexSupervisor {
                 worker_url,
                 "no verified sha256_cbor cache contract; skipping KV subscription"
             );
-            return Ok(WorkerKvInfo {
+            let info = WorkerKvInfo {
                 instance_id,
                 block_size: Some(block_size),
-                ranks: vec![],
-                cache_key: None,
-            });
+                ..Default::default()
+            };
+            if grpc && observed.is_none() {
+                if let (Some(previous), Some(fence)) =
+                    (expected_lifecycle, hash_fence(report, "sha256_cbor", None))
+                {
+                    let workers = self.installed.workers.lock();
+                    if !workers.contains_key(worker_url)
+                        && self.lifecycle_is_current(worker_url, &previous)
+                    {
+                        let lifecycle = Arc::new(WorkerLifecycle::new(
+                            Arc::new(AtomicBool::new(false)),
+                            false,
+                            descriptor,
+                        ));
+                        lifecycle.state.lock().hash_fence = Some(fence);
+                        self.publish_registration(
+                            worker_url,
+                            lifecycle,
+                            &info,
+                            discovery.base_models,
+                        );
+                    }
+                }
+            }
+            return Ok(info);
         };
         // Policy intervals use this unit to translate hits back into tokens.
         // A hybrid hash boundary can lie inside the physical attention page.
@@ -256,12 +279,9 @@ impl KvIndexSupervisor {
             (None, None) => true,
             _ => false,
         };
-        let lifecycle_unchanged = expected_lifecycle.as_ref().is_none_or(|observed| {
-            self.lifecycles
-                .lock()
-                .get(worker_url)
-                .is_some_and(|current| Arc::ptr_eq(observed, current))
-        });
+        let lifecycle_unchanged = expected_lifecycle
+            .as_ref()
+            .is_none_or(|observed| self.lifecycle_is_current(worker_url, observed));
         if !unchanged || !lifecycle_unchanged {
             return Err("KV worker was registered while discovery was pending".into());
         }

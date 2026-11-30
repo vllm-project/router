@@ -530,11 +530,19 @@ impl KvIndexSupervisor {
                 discovery
             }
             None => {
+                let verify_grpc_instance = self.full_attention_http
+                    && crate::backend::is_grpc_url(worker_url)
+                    && self
+                        .lifecycles
+                        .lock()
+                        .get(worker_url)
+                        .is_some_and(|worker| worker.state.lock().hash_fence.is_some());
                 let mut discovery = discover_worker(
                     &self.client,
                     worker_url,
                     self.http_pd || self.full_attention_http,
                     self.api_key.as_deref(),
+                    verify_grpc_instance,
                 )
                 .await;
                 if discovery.assumed_plain_full
@@ -871,14 +879,48 @@ async fn discover_worker(
     worker_url: &str,
     http_pd: bool,
     api_key: Option<&str>,
+    verify_grpc_instance: bool,
 ) -> WorkerDiscovery {
     if crate::backend::is_grpc_url(worker_url) {
+        use crate::backend::control::{get_grpc_model_info, get_grpc_server_info};
+
         let timeout = Duration::from_secs(10);
-        let (server, model, (sources, layout)) = tokio::join!(
-            crate::backend::control::get_grpc_server_info(worker_url, timeout),
-            crate::backend::control::get_grpc_model_info(worker_url, timeout),
-            fetch_native_sources(client, worker_url, api_key, timeout),
-        );
+        let metadata = async {
+            let server = get_grpc_server_info(worker_url, timeout);
+            let sources = fetch_native_sources(client, worker_url, api_key, timeout);
+            if verify_grpc_instance {
+                (server.await, sources.await)
+            } else {
+                tokio::join!(server, sources)
+            }
+        };
+        let ((server, (sources, layout)), model) =
+            tokio::join!(metadata, get_grpc_model_info(worker_url, timeout));
+        let report = server
+            .as_ref()
+            .ok()
+            .zip(layout.as_ref().ok().and_then(Option::as_ref))
+            .and_then(|(server, layout)| {
+                let [rank] = layout.ranks.as_slice() else {
+                    return None;
+                };
+                let sources = sources.as_ref().ok()?;
+                (rank.rank == 0
+                    && server
+                        .parallelism
+                        .as_ref()
+                        .is_some_and(|p| p.data_parallel_size == 1)
+                    && sources.len() == 1
+                    && sources.get("0").is_some_and(events_enabled)
+                    && !server.instance_id.trim().is_empty()
+                    && !rank.hash_algorithm.trim().is_empty())
+                .then(|| {
+                    (
+                        server.instance_id.clone(),
+                        Some(rank.hash_algorithm.clone()),
+                    )
+                })
+            });
         let model_id = grpc_model_id(model);
         let server_info = server.map(|server| ServerInfo {
             model_id: model_id.as_ref().ok().and_then(Clone::clone),
@@ -899,6 +941,17 @@ async fn discover_worker(
         let mut discovery =
             native_worker_discovery(worker_url, server_info, sources, model_id, layout);
         discovery.base_models = Some(base_models);
+        discovery.native_startup = report;
+        if verify_grpc_instance && discovery.hybrid.is_some() {
+            // Bracket the layout RPC with instance IDs across a same-address restart.
+            if let Some((id, _)) = &discovery.native_startup {
+                let instance = get_grpc_server_info(worker_url, timeout).await;
+                if !instance.is_ok_and(|server| &server.instance_id == id) {
+                    discovery.native_startup = None;
+                    discovery.hybrid = None;
+                }
+            }
+        }
         return discovery;
     }
     if !http_pd {

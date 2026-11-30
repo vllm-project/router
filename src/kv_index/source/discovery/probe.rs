@@ -140,15 +140,22 @@ impl KvIndexSupervisor {
         worker: &mut WorkerDiscovery,
         fenced: bool,
     ) -> Option<StartupHashReport> {
+        if !self.full_attention_http || split_worker_rank(url).1.is_some() {
+            return None;
+        }
+        if crate::backend::is_grpc_url(url) {
+            return worker.native_startup.take().filter(|(_, hash)| {
+                if fenced {
+                    worker.hybrid.is_some() && hash.as_deref() == Some("sha256_cbor")
+                } else {
+                    worker.hybrid.is_none()
+                        && hash.as_deref().is_some_and(|hash| hash != "sha256_cbor")
+                }
+            });
+        }
         let layout = worker.hybrid.as_ref()?;
         let sources = worker.sources.as_ref().ok()?;
-        if !self.full_attention_http
-            || crate::backend::is_grpc_url(url)
-            || split_worker_rank(url).1.is_some()
-            || layout.ranks.len() != 1
-            || sources.len() != 1
-            || !sources.contains_key("0")
-        {
+        if layout.ranks.len() != 1 || sources.len() != 1 || !sources.contains_key("0") {
             return None;
         }
         let contract = layout.rank_capability(0)?;

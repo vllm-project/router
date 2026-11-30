@@ -102,6 +102,13 @@ impl KvIndexSupervisor {
             .clone()
     }
 
+    pub(super) fn lifecycle_is_current(&self, url: &str, observed: &Arc<WorkerLifecycle>) -> bool {
+        self.lifecycles
+            .lock()
+            .get(url)
+            .is_some_and(|current| Arc::ptr_eq(observed, current))
+    }
+
     /// Clone policy inputs without exposing or duplicating the source state machine.
     pub(crate) fn worker_registrations(&self) -> HashMap<String, WorkerRegistration> {
         let workers = self.installed.workers.lock();
@@ -255,12 +262,7 @@ impl KvIndexSupervisor {
         .await;
         let mut changed = HashSet::new();
         for (base, lifecycle, owner, connector, mut probe) in probes {
-            if !self
-                .lifecycles
-                .lock()
-                .get(&base)
-                .is_some_and(|current| Arc::ptr_eq(current, &lifecycle))
-            {
+            if !self.lifecycle_is_current(&base, &lifecycle) {
                 continue;
             }
             match lifecycle.observe_descriptor(probe.as_mut()) {
