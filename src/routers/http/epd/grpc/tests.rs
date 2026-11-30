@@ -1,6 +1,10 @@
+#![cfg(all(test, feature = "cpu", feature = "ready"))]
+
 use super::*;
 use crate::backend::pb::inference_server::{Inference, InferenceServer};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 // Marker ids: 1 = image pad, 2 = video pad; 50.. are text.
 const IMAGE: u32 = 1;
@@ -373,6 +377,16 @@ fn unplaceable_raw_items_send_every_item_raw() {
 struct MockEncoder {
     mode: &'static str,
     seen: Arc<Mutex<Vec<pb::GenerateRequest>>>,
+    started: Option<Arc<tokio::sync::Notify>>,
+    cancelled: Option<Arc<AtomicBool>>,
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 const EXPANSION: usize = 3;
@@ -390,8 +404,21 @@ impl Inference for MockEncoder {
         let request = request.into_inner();
         self.seen.lock().unwrap().push(request.clone());
         match self.mode {
-            "invalid" => return Err(tonic::Status::invalid_argument("bad image")),
+            "invalid" => {
+                if let Some(started) = &self.started {
+                    started.notified().await;
+                }
+                return Err(tonic::Status::invalid_argument("bad image"));
+            }
             "unavailable" => return Err(tonic::Status::unavailable("loading")),
+            "slow" => {
+                let _mark = CancelOnDrop(self.cancelled.clone().expect("slow gate"));
+                if let Some(started) = &self.started {
+                    started.notify_one();
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                return Err(tonic::Status::cancelled("slow encoder dropped"));
+            }
             _ => {}
         }
         let Some(pb::generate_request::Prompt::TokenIds(prompt)) = request.prompt else {
@@ -460,6 +487,8 @@ async fn spawn_encoder(mode: &'static str) -> (String, Arc<Mutex<Vec<pb::Generat
     let service = InferenceServer::new(MockEncoder {
         mode,
         seen: seen.clone(),
+        started: None,
+        cancelled: None,
     });
     tokio::spawn(async move {
         tonic::transport::Server::builder()
@@ -598,6 +627,65 @@ async fn unavailable_encoders_leave_their_items_to_pd() {
     let ec_items = &media.ec_transfer_params.as_ref().unwrap()["ec_items"];
     assert_eq!(ec_items.as_array().unwrap().len(), 1);
     assert_eq!(ec_items[0]["mm_hash"], "vid");
+}
+
+#[test]
+fn grpc_encoders_reject_an_http_worker() {
+    let stage = EncoderStage::new(EpdConfig {
+        encoder_urls: vec!["grpc://127.0.0.1:1".into()],
+        consumer_zmq_addrs: Default::default(),
+    });
+    assert!(stage.worker_scheme_error("http://127.0.0.1:9").is_some());
+    assert!(stage.worker_scheme_error("grpc://127.0.0.1:9").is_none());
+    let http = EncoderStage::new(EpdConfig {
+        encoder_urls: vec!["http://127.0.0.1:1".into()],
+        consumer_zmq_addrs: Default::default(),
+    });
+    assert!(http.worker_scheme_error("http://127.0.0.1:9").is_none());
+}
+
+#[tokio::test]
+async fn hard_rejection_cancels_a_blocked_sibling() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let spawn = |mode: &'static str, gate: bool| {
+        let started = started.clone();
+        let cancelled = cancelled.clone();
+        async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("grpc://{}", listener.local_addr().unwrap());
+            let service = InferenceServer::new(MockEncoder {
+                mode,
+                seen: Arc::new(Mutex::new(Vec::new())),
+                started: Some(started),
+                cancelled: gate.then_some(cancelled),
+            });
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(service)
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                    .await
+                    .unwrap();
+            });
+            url
+        }
+    };
+    // Images share encoder 0. The video is the blocked sibling on encoder 1.
+    let invalid = spawn("invalid", false).await;
+    let slow = spawn("slow", true).await;
+    let started_at = std::time::Instant::now();
+    let (_, result) = run(vec![invalid, slow]).await;
+    let error = result.err().unwrap();
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert!(error.1.contains("bad image"));
+    assert!(started_at.elapsed() < Duration::from_secs(2));
+    let became_cancelled = tokio::time::timeout(Duration::from_secs(2), async {
+        while !cancelled.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(became_cancelled.is_ok());
 }
 
 #[tokio::test]

@@ -81,21 +81,6 @@ impl MomentumTokenEstimator {
         )
     }
 
-    /// An exactly known prompt length. Its calibration observes nothing: the
-    /// tokens may not come from the text the coefficient models (e.g. media).
-    pub(crate) fn exact(
-        scope: TokenEstimateScope,
-        prompt_tokens: usize,
-    ) -> (usize, TokenEstimateCalibration) {
-        (
-            prompt_tokens.max(1),
-            TokenEstimateCalibration {
-                scope,
-                input_bytes: 0,
-            },
-        )
-    }
-
     pub(crate) fn observe(
         &self,
         calibration: &TokenEstimateCalibration,
@@ -154,6 +139,7 @@ impl MomentumTokenEstimator {
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

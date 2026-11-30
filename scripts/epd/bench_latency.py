@@ -51,13 +51,24 @@ def long_text(tokenizer):
 
 
 def png(index):
-    color = ((index * 47) % 256, (index * 29) % 256, (index * 13) % 256)
+    # The low byte repeats every 256 indexes. Mix the high bytes into the
+    # color so warmup index 44 and measured index 300 are different images.
+    high = index // 256
+    color = (
+        (index * 47 + high * 17) % 256,
+        (index * 29 + high * 29) % 256,
+        (index * 13 + high * 13) % 256,
+    )
     image = Image.new("RGB", (896, 896), color)
     # A second block keeps two indexes from collapsing to one flat color
     # that some decoders might treat as identical after quantization.
     for x in range(40):
         for y in range(40):
-            image.putpixel((x, y), ((index * 13 + x) % 256, y, index % 256))
+            image.putpixel(
+                (x, y),
+                ((index * 13 + x + high) % 256, (y + high * 3) % 256, (index + high) % 256),
+            )
+    image.putpixel((41, 41), (high % 256, (high // 256) % 256, index % 256))
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
     return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
@@ -90,13 +101,21 @@ def one(url, model, text, index):
     ttft = None
     answer = []
     prompt = None
+    saw_done = False
+    stream_error = None
     try:
         with urllib.request.urlopen(request, timeout=300) as response:
             for raw in response:
                 line = raw.decode().strip()
-                if not line.startswith("data: ") or line == "data: [DONE]":
+                if not line.startswith("data: "):
+                    continue
+                if line == "data: [DONE]":
+                    saw_done = True
                     continue
                 event = json.loads(line[6:])
+                if "error" in event:
+                    stream_error = str(event["error"])[:240]
+                    break
                 usage = event.get("usage") or {}
                 if usage.get("prompt_tokens"):
                     prompt = usage["prompt_tokens"]
@@ -113,10 +132,21 @@ def one(url, model, text, index):
     except Exception as error:  # noqa: BLE001
         return {"ok": False, "error": repr(error)[:240],
                 "e2e_ms": (time.perf_counter() - started) * 1000}
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    if stream_error is not None:
+        return {"ok": False, "error": stream_error, "e2e_ms": elapsed_ms,
+                "ttft_ms": None if ttft is None else ttft * 1000}
+    if not saw_done:
+        return {"ok": False, "error": "stream ended without [DONE]", "e2e_ms": elapsed_ms,
+                "ttft_ms": None if ttft is None else ttft * 1000}
+    if ttft is None:
+        return {"ok": False, "error": "successful completion had no content",
+                "e2e_ms": elapsed_ms, "ttft_ms": None, "prompt": prompt,
+                "answer": ""}
     return {
         "ok": True,
-        "ttft_ms": None if ttft is None else ttft * 1000,
-        "e2e_ms": (time.perf_counter() - started) * 1000,
+        "ttft_ms": ttft * 1000,
+        "e2e_ms": elapsed_ms,
         "prompt": prompt,
         "answer": "".join(answer)[:80],
     }
@@ -139,7 +169,7 @@ def summary(rows):
     return {
         "ok": len(good),
         "failed": len(bad),
-        "error": bad[0]["error"] if bad else None,
+        "error": (bad[0].get("error") or "empty successful completion") if bad else None,
         "ttft_p50_ms": pct(ttft, 50),
         "ttft_p90_ms": pct(ttft, 90),
         "e2e_p50_ms": pct(e2e, 50),

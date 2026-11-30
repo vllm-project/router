@@ -28,6 +28,7 @@ use super::*;
 use crate::backend::frontend::{EngineFrontend, MediaModality, MediaPartSource, PreparedRequest};
 use crate::backend::pb;
 use crate::protocols::spec::ChatCompletionRequest;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -74,6 +75,24 @@ impl EncoderStage {
     /// Mooncake producers push to the consumer's address.
     pub(in crate::routers::http) fn encodes_after_selection(&self) -> bool {
         !self.config.consumer_zmq_addrs.is_empty()
+    }
+
+    /// gRPC encoders with an empty worker list still select the typed handler.
+    /// An `http://` worker added later would skip the encoder stage.
+    pub(in crate::routers::http) fn worker_scheme_error(&self, worker_url: &str) -> Option<String> {
+        let encoders_grpc = self
+            .config
+            .encoder_urls
+            .iter()
+            .all(|url| url.starts_with("grpc://"));
+        if encoders_grpc && !crate::backend::is_grpc_url(worker_url) {
+            Some(
+                "Experimental gRPC EPD cannot add an http:// worker while every encoder is grpc://"
+                    .into(),
+            )
+        } else {
+            None
+        }
     }
 
     /// Encode `prepared`'s media and fill `prepared.media`; a no-op once
@@ -170,7 +189,12 @@ impl EncoderStage {
                 Vec::new()
             }
         };
-        let replies = join_all(groups.iter().map(|(encoder, indices)| {
+        // A hard rejection is the request's fault, so PD would fail the same
+        // way. Drop the other calls instead of waiting out a stalled sibling.
+        // A transport or encoder failure still waits: those items degrade to
+        // raw media and the rest of the fan-out is still useful.
+        let mut inflight = FuturesUnordered::new();
+        for (group_index, (encoder, indices)) in groups.iter().enumerate() {
             let markers = markers.as_deref().unwrap_or_default();
             let ids = indices
                 .iter()
@@ -187,29 +211,33 @@ impl EncoderStage {
                 consumer_addr.map(String::as_str),
                 &options,
             );
-            async move {
+            let encoder_url = &self.config.encoder_urls[*encoder];
+            inflight.push(async move {
                 let generate = generate?;
-                Ok::<_, EpdError>(
-                    frontend
-                        .generate(&self.config.encoder_urls[*encoder], generate)
-                        .await,
-                )
+                Ok::<_, EpdError>((group_index, frontend.generate(encoder_url, generate).await))
+            });
+        }
+        let mut replies = vec![None; groups.len()];
+        while let Some(item) = inflight.next().await {
+            let (group_index, reply) = item?;
+            if let Err(Ok(status)) = &reply {
+                if rejects_request(status) {
+                    return Err((
+                        encoder_status(status),
+                        format!("Encoder rejected the request: {}", status.message()),
+                    ));
+                }
             }
-        }))
-        .await;
+            replies[group_index] = Some(reply);
+        }
+        drop(inflight);
 
         let mut outcomes: Vec<Option<Published>> = vec![None; items.len()];
         let mut handles = Map::new();
         let mut failed_calls = 0;
         for ((encoder, indices), reply) in groups.iter().zip(replies) {
-            let outcome = match reply? {
+            let outcome = match reply.expect("encoder fan-out lost a completed group") {
                 Ok(reply) => split_reply(&reply, indices.len()),
-                Err(Ok(status)) if rejects_request(&status) => {
-                    return Err((
-                        encoder_status(&status),
-                        format!("Encoder rejected the request: {}", status.message()),
-                    ));
-                }
                 Err(Ok(status)) => Err(format!("{:?}: {}", status.code(), status.message())),
                 Err(Err(error)) => Err(error),
             };
@@ -767,4 +795,5 @@ fn encoder_status(status: &tonic::Status) -> StatusCode {
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
