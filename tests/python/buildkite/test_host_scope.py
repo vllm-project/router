@@ -45,9 +45,10 @@ def test_rendered_rocm_steps_use_hardware_scope():
     for filename in ("test-ready.yml", "test-merge.yml", "test-nightly.yml"):
         source = yaml.safe_load((root / ".buildkite" / filename).read_text())
         rendered = yaml.safe_load(render(root / ".buildkite" / filename))
-        for original, expanded in zip(
-            walk(source["steps"]), walk(rendered["steps"]), strict=True
-        ):
+        original_steps = list(walk(source["steps"]))
+        expanded_steps = list(walk(rendered["steps"]))
+        assert len(original_steps) == len(expanded_steps)
+        for original, expanded in zip(original_steps, expanded_steps):
             name = original.get("mirror_hardwares")
             if name in ("mi300_2", "mi300_rdma"):
                 assert expanded["env"]["ROCM_CI_HOST_SCOPE"] == (
