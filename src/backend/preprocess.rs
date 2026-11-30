@@ -437,6 +437,7 @@ pub(crate) async fn prepare_http_token_inputs(
     } else {
         1
     };
+    let deadline = tokio::time::Instant::now() + budget;
     let tokenize_fallback = std::sync::OnceLock::new();
     let mut inputs: std::collections::HashMap<_, _> = urls
         .iter()
@@ -447,45 +448,53 @@ pub(crate) async fn prepare_http_token_inputs(
             let tokenize_fallback = &tokenize_fallback;
             async move {
                 let result = async {
-                    let (prompts, source, image) =
-                        match http_input_json(client, &url, path, render_body, headers, api_key)
-                            .await
-                        {
-                            Ok(rendered) if image => {
-                                let (tokens, image) = http_rendered_image(&rendered)?;
-                                (Arc::from(vec![tokens]), "render", Some(image))
-                            }
-                            Ok(rendered) => (http_rendered_tokens(&rendered)?, "render", None),
-                            Err("render_unavailable") if !image => {
-                                let requests = tokenize_fallback
-                                    .get_or_init(|| http_tokenize_fallback(body, route))
-                                    .as_ref()
-                                    .ok_or("render_unavailable")?;
-                                let mut prompts = Vec::with_capacity(requests.len());
-                                for request in requests {
-                                    let tokenized = http_input_json(
-                                        client,
-                                        &url,
-                                        "/tokenize",
-                                        request,
-                                        headers,
-                                        api_key,
-                                    )
-                                    .await?;
-                                    let ids = dense_token_ids(&tokenized["tokens"])?;
-                                    if tokenized["count"].as_u64() != Some(ids.len() as u64)
-                                        || tokenized["max_model_len"]
-                                            .as_u64()
-                                            .is_some_and(|limit| ids.len() as u64 > limit)
-                                    {
-                                        return Err("invalid_preparation_response");
-                                    }
-                                    prompts.push(ids);
+                    let (prompts, source, image) = match http_input_json(
+                        client,
+                        &url,
+                        path,
+                        render_body,
+                        headers,
+                        api_key,
+                        deadline,
+                    )
+                    .await
+                    {
+                        Ok(rendered) if image => {
+                            let (tokens, image) = http_rendered_image(&rendered)?;
+                            (Arc::from(vec![tokens]), "render", Some(image))
+                        }
+                        Ok(rendered) => (http_rendered_tokens(&rendered)?, "render", None),
+                        Err("render_unavailable") if !image => {
+                            let requests = tokenize_fallback
+                                .get_or_init(|| http_tokenize_fallback(body, route))
+                                .as_ref()
+                                .ok_or("render_unavailable")?;
+                            let mut prompts = Vec::with_capacity(requests.len());
+                            for request in requests {
+                                let tokenized = http_input_json(
+                                    client,
+                                    &url,
+                                    "/tokenize",
+                                    request,
+                                    headers,
+                                    api_key,
+                                    deadline,
+                                )
+                                .await?;
+                                let ids = dense_token_ids(&tokenized["tokens"])?;
+                                if tokenized["count"].as_u64() != Some(ids.len() as u64)
+                                    || tokenized["max_model_len"]
+                                        .as_u64()
+                                        .is_some_and(|limit| ids.len() as u64 > limit)
+                                {
+                                    return Err("invalid_preparation_response");
                                 }
-                                (Arc::from(prompts), "tokenize", None)
+                                prompts.push(ids);
                             }
-                            Err(reason) => return Err(reason),
-                        };
+                            (Arc::from(prompts), "tokenize", None)
+                        }
+                        Err(reason) => return Err(reason),
+                    };
                     if prompts.len() != expected_prompts {
                         return Err("invalid_preparation_response");
                     }
@@ -501,7 +510,6 @@ pub(crate) async fn prepare_http_token_inputs(
         })
         .buffer_unordered(8);
     futures_util::pin_mut!(results);
-    let deadline = tokio::time::Instant::now() + budget;
     while let Ok(Some((url, result))) = tokio::time::timeout_at(deadline, results.next()).await {
         inputs.insert(url, result);
     }
@@ -515,10 +523,15 @@ async fn http_input_json(
     body: &serde_json::Value,
     headers: Option<&http::HeaderMap>,
     api_key: Option<&str>,
+    deadline: tokio::time::Instant,
 ) -> Result<serde_json::Value, &'static str> {
+    // The request timeout is the remaining preparation budget, not a fixed
+    // cap: that is what lets a raised budget reach slow /render and /tokenize
+    // responses within the same deadline the outer loop enforces.
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     let mut request = client
         .post(format!("{}{path}", base.trim_end_matches('/')))
-        .timeout(std::time::Duration::from_secs(5))
+        .timeout(remaining)
         .json(body);
     if let Some(key) = api_key {
         request = request.bearer_auth(key);
@@ -544,6 +557,9 @@ async fn http_input_json(
 
 /// Per-call budget for pre-dispatch token preparation (/render, then the
 /// /tokenize fallback), resolved from `RouterConfig::preparation_timeout_secs`.
+/// The same deadline bounds both layers: each /render and /tokenize request
+/// times out on the remaining budget, and the outer prepare loop stops
+/// waiting when it passes.
 /// The 1s default starves large prompts: a several-hundred-K-token body
 /// renders in more than a second, the client times out, and the request
 /// becomes an "unknown prefill" that latches pool-wide cost comparison into
@@ -1407,6 +1423,90 @@ mod tests {
             &[vec![7, 8, 9]]
         );
         assert!(results[&bad].is_err());
+        server.abort();
+    }
+
+    /// A /render slower than the old fixed 5s per-request timeout must still
+    /// complete when the preparation budget covers it: raising the budget
+    /// has to reach the inner /render and /tokenize calls, not just the
+    /// outer loop deadline.
+    #[tokio::test]
+    async fn slow_render_completes_within_full_preparation_budget() {
+        use super::prepare_http_token_inputs;
+        use axum::{routing::post, Json, Router};
+        use serde_json::json;
+        use std::time::Duration;
+        let app = Router::new().route(
+            "/slow/v1/chat/completions/render",
+            post(|| async {
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                Json(json!({"token_ids":[7,8,9]}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let slow = format!("{base}/slow");
+        let body = json!({"messages":[{"role":"user","content":"hi"}]});
+        let results = prepare_http_token_inputs(
+            &reqwest::Client::new(),
+            vec![slow.clone()],
+            &body,
+            "/v1/chat/completions",
+            None,
+            None,
+            Duration::from_secs(10),
+            false,
+        )
+        .await;
+        let input = results[&slow].as_ref().expect("slow render completes");
+        assert_eq!(input.prompts.as_ref(), &[vec![7, 8, 9]]);
+        assert_eq!(input.source, "render");
+        server.abort();
+    }
+
+    /// The budget bounds total wait: a never-answering /render is cut well
+    /// inside the old fixed 5s per-request timeout, and the outer prepare
+    /// loop stops waiting at the same deadline.
+    #[tokio::test]
+    async fn hanging_render_is_cut_by_preparation_deadline() {
+        use super::prepare_http_token_inputs;
+        use axum::{routing::post, Router};
+        use serde_json::json;
+        use std::time::Duration;
+        let app = Router::new().route(
+            "/hang/v1/chat/completions/render",
+            post(|| async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                axum::http::StatusCode::OK
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let hang = format!("{base}/hang");
+        let body = json!({"messages":[{"role":"user","content":"hi"}]});
+        let started = std::time::Instant::now();
+        let results = prepare_http_token_inputs(
+            &reqwest::Client::new(),
+            vec![hang.clone()],
+            &body,
+            "/v1/chat/completions",
+            None,
+            None,
+            Duration::from_secs(1),
+            false,
+        )
+        .await;
+        assert_eq!(
+            results[&hang].as_ref().err(),
+            Some(&"preparation_unavailable")
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "budget cut expected around 1s, took {:?}",
+            started.elapsed()
+        );
         server.abort();
     }
 

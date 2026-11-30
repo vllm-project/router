@@ -47,13 +47,15 @@ pub struct RouterConfig {
     /// Intra-node data parallel size (number of DP replicas per worker URL). When > 1, the router will create multiple worker instances per URL, one for each DP rank.
     #[serde(default = "default_intra_node_data_parallel_size")]
     pub intra_node_data_parallel_size: usize,
-    /// Per-call budget (seconds) for pre-dispatch token preparation
-    /// (/render, then the /tokenize fallback). Default 1 preserves upstream
-    /// behavior; large-prompt stacks raise it to cover their largest body
-    /// (a ~400K-token prompt renders in ~1s on our serving stack). Effective
-    /// values are floored at 1s and capped at 3600s: the request path adds
-    /// the resolved budget to a Tokio Instant, which oversized values would
-    /// panic.
+    /// Budget (seconds) for pre-dispatch token preparation (/render, then
+    /// the /tokenize fallback). Every /render and /tokenize request times
+    /// out on the remaining budget, so a raised budget lets slow renders
+    /// finish instead of hitting a fixed per-request cap. Default 1 preserves
+    /// upstream behavior; large-prompt stacks raise it to cover their largest
+    /// body (a ~400K-token prompt renders in ~1s on our serving stack).
+    /// Effective values are floored at 1s and capped at 3600s: the request
+    /// path adds the resolved budget to a Tokio Instant, which oversized
+    /// values would panic.
     #[serde(default = "default_preparation_timeout_secs")]
     pub preparation_timeout_secs: u64,
     /// The api key used for the authorization with the worker
