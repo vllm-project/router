@@ -99,9 +99,10 @@ steps:
       set -euo pipefail
       buildkite-agent artifact download "target/release/vllm-router" .
       chmod +x target/release/vllm-router
-      if ldd target/release/vllm-router | grep -qE 'lib(ssl|crypto)\.so'; then
+      ldd_out="$$(ldd target/release/vllm-router)"
+      if grep -qE 'lib(ssl|crypto)\.so' <<<"$$ldd_out"; then
         echo "ERROR: vllm-router dynamically links OpenSSL:" >&2
-        ldd target/release/vllm-router | grep -E 'lib(ssl|crypto)\.so' >&2
+        grep -E 'lib(ssl|crypto)\.so' <<<"$$ldd_out" >&2
         exit 1
       fi
       docker run --rm -v "$$PWD:/workdir" -w /workdir debian:bookworm ./target/release/vllm-router --version
