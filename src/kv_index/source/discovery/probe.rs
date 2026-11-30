@@ -16,7 +16,7 @@ use super::{
     KvEventSourceEntry, KvEventSourcesResponse, KvIndexSupervisor, ServerInfo, SourcesProbe,
     SourcesUnavailable, StartupHashReport, WorkerDiscovery, CONTROL_TIMEOUT,
 };
-use crate::backend::control::control_channel;
+use crate::backend::control::{control_channel, get_grpc_server_info};
 use crate::backend::pb::{GetKvEventSourcesRequest, KvEventSource};
 use crate::core::worker::{worker_get, UNLABELED_WORKER_MODEL_ID};
 use crate::core::Worker;
@@ -144,14 +144,37 @@ impl KvIndexSupervisor {
             return None;
         }
         if crate::backend::is_grpc_url(url) {
-            return worker.native_startup.take().filter(|(_, hash)| {
-                if fenced {
-                    worker.hybrid.is_some() && hash.as_deref() == Some("sha256_cbor")
-                } else {
-                    worker.hybrid.is_none()
-                        && hash.as_deref().is_some_and(|hash| hash != "sha256_cbor")
-                }
-            });
+            let (instance, hash) = worker.native_startup.take()?;
+            let hash = hash?;
+            if fenced {
+                return (worker.hybrid.is_some() && hash == "sha256_cbor")
+                    .then_some((instance, Some(hash)));
+            }
+            if worker.hybrid.is_some() || hash == "sha256_cbor" {
+                return None;
+            }
+            // The first layout and instance probes run in parallel. Re-read the layout
+            // after observing the ID, then verify the ID again before attributing the fence.
+            let confirm = async {
+                let (sources, layout) = fetch_native_sources(
+                    &self.client,
+                    url,
+                    self.api_key.as_deref(),
+                    CONTROL_TIMEOUT,
+                )
+                .await;
+                sources.is_ok_and(|sources| {
+                    sources.len() == 1 && sources.get("0").is_some_and(events_enabled)
+                }) && layout.ok().flatten().is_some_and(|layout| {
+                    matches!(layout.ranks.as_slice(), [rank] if rank.rank == 0 && rank.hash_algorithm == hash)
+                }) && get_grpc_server_info(url, CONTROL_TIMEOUT)
+                    .await
+                    .is_ok_and(|server| server.instance_id == instance)
+            };
+            let attributed = tokio::time::timeout(CONTROL_TIMEOUT, confirm)
+                .await
+                .unwrap_or(false);
+            return Some((instance, attributed.then_some(hash)));
         }
         let layout = worker.hybrid.as_ref()?;
         let sources = worker.sources.as_ref().ok()?;

@@ -143,9 +143,7 @@ impl KvIndexSupervisor {
                 ..Default::default()
             };
             if grpc && observed.is_none() {
-                if let (Some(previous), Some(fence)) =
-                    (expected_lifecycle, hash_fence(report, "sha256_cbor", None))
-                {
+                if let (Some(previous), Some((id, confirmed_hash))) = (expected_lifecycle, report) {
                     let workers = self.installed.workers.lock();
                     if !workers.contains_key(worker_url)
                         && self.lifecycle_is_current(worker_url, &previous)
@@ -155,7 +153,9 @@ impl KvIndexSupervisor {
                             false,
                             descriptor,
                         ));
-                        lifecycle.state.lock().hash_fence = Some(fence);
+                        // A rejection without a confirmed ID still needs descriptor refresh.
+                        lifecycle.state.lock().hash_fence =
+                            Some(confirmed_hash.as_ref().map(|_| id.clone()));
                         self.publish_registration(
                             worker_url,
                             lifecycle,

@@ -499,7 +499,7 @@ fn native_layout_rejection_identifies_the_rank_and_reason() {
 
 #[tokio::test]
 async fn initially_hash_rejected_grpc_worker_readmits_with_a_new_instance() {
-    let url = "grpc://127.0.0.1:5551";
+    let url = "grpc://127.0.0.1:0";
     let topic = "fixed";
     let (endpoint, replay, _publisher, _replayer) = layout_endpoints();
     let sources = HashMap::from([(
@@ -533,9 +533,8 @@ async fn initially_hash_rejected_grpc_worker_readmits_with_a_new_instance() {
     };
 
     let (supervisor, _) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
-    let mut wrong = discovery("old", "sha256");
+    let wrong = discovery("old", "sha256");
     assert!(wrong.hybrid.is_none());
-    wrong.native_startup = supervisor.probe_startup_hash(url, &mut wrong, false).await;
     let lifecycle = supervisor.lifecycle_for_worker(url);
     let rejected = supervisor
         .install_observed_worker(url, wrong, None, Some(lifecycle), None)
@@ -564,6 +563,29 @@ async fn initially_hash_rejected_grpc_worker_readmits_with_a_new_instance() {
             assert_eq!(admitted.ranks, [0]);
         }
     }
+
+    supervisor.on_worker_removed(url);
+    // A layout read that cannot be confirmed must not block the observed ID.
+    let mut wrong = discovery("new", "sha256");
+    wrong.native_startup = supervisor.probe_startup_hash(url, &mut wrong, false).await;
+    assert_eq!(wrong.native_startup, Some(("new".into(), None)));
+    let lifecycle = supervisor.lifecycle_for_worker(url);
+    let rejected = supervisor
+        .install_observed_worker(url, wrong, None, Some(lifecycle), None)
+        .unwrap();
+    assert!(rejected.ranks.is_empty());
+    let mut worker = discovery("new", "sha256_cbor");
+    worker.native_startup = supervisor.probe_startup_hash(url, &mut worker, true).await;
+    let mut probe = super::probe::RegistrationProbe {
+        descriptor: worker_descriptor(&worker).unwrap(),
+        worker,
+    };
+    let fenced = supervisor.lifecycle_for_worker(url);
+    assert_eq!(fenced.state.lock().hash_fence, Some(None));
+    assert_eq!(
+        fenced.observe_descriptor(Some(&mut probe)),
+        SourceAction::Rebuild
+    );
 }
 
 #[tokio::test]
