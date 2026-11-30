@@ -265,7 +265,12 @@ impl KvIndexSupervisor {
             }
             let (descriptor, worker) = probe
                 .as_mut()
-                .map(|probe| (&probe.descriptor, &mut probe.worker))
+                .map(|probe| {
+                    (
+                        &probe.descriptor,
+                        (&mut probe.worker, probe.startup_hash.as_ref()),
+                    )
+                })
                 .unzip();
             match lifecycle.observe_descriptor(descriptor, worker) {
                 SourceAction::Keep => {}
@@ -279,6 +284,7 @@ impl KvIndexSupervisor {
                         owner,
                         Some(lifecycle.clone()),
                         connector,
+                        probe.startup_hash.as_ref(),
                     );
                     if !installation.is_ok_and(|info| info.cache_key.is_some()) {
                         self.installed.retire_if_current(&base, &lifecycle);

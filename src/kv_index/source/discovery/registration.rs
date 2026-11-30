@@ -11,8 +11,8 @@ use super::metrics_meta::reported_prefix_hash;
 use super::probe::{layout_model, server_instance_id, worker_descriptor};
 use super::{
     discovered_block_size, event_source_label, event_sources_for_worker, metadata_source_label,
-    CacheKey, KvIndexSupervisor, LiveSource, ServerInfo, SourcesProbe, WorkerDiscovery,
-    WorkerKvInfo, WorkerSubs,
+    CacheKey, KvIndexSupervisor, LiveSource, ServerInfo, SourcesProbe, StartupHashReport,
+    WorkerDiscovery, WorkerKvInfo, WorkerSubs,
 };
 use crate::config::KvConnector;
 use crate::kv_index::{EventStream, SourceId};
@@ -31,7 +31,7 @@ impl KvIndexSupervisor {
             .lock()
             .get(worker_url)
             .map(|worker| worker.active.clone());
-        self.install_observed_worker(worker_url, discovery, observed, None, None)
+        self.install_observed_worker(worker_url, discovery, observed, None, None, None)
     }
 
     pub(super) fn install_observed_worker(
@@ -41,6 +41,7 @@ impl KvIndexSupervisor {
         observed: Option<Arc<AtomicBool>>,
         expected_lifecycle: Option<Arc<WorkerLifecycle>>,
         connector: Option<KvConnector>,
+        startup_hash: Option<&StartupHashReport>,
     ) -> Result<WorkerKvInfo, String> {
         let descriptor = worker_descriptor(&discovery).ok().map(|mut descriptor| {
             descriptor.connector = connector;
@@ -171,7 +172,6 @@ impl KvIndexSupervisor {
         let nixl_truncates_replay = server_info
             .vllm_version
             .is_none_or(|version| version >= (0, 32));
-        let startup_hash = server_info.startup_hash.as_ref();
         let native_hash = expected_lifecycle
             .as_ref()
             .and_then(|old| old.state.lock().readmission_hash(startup_hash));

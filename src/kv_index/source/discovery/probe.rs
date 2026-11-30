@@ -14,7 +14,7 @@ use super::metrics_meta::EngineCacheConfigs;
 use super::{
     discovered_block_size, events_enabled, metrics_meta, split_worker_rank, CacheCapabilities,
     KvEventSourceEntry, KvEventSourcesResponse, KvIndexSupervisor, ServerInfo, SourcesProbe,
-    SourcesUnavailable, WorkerDiscovery, CONTROL_TIMEOUT,
+    SourcesUnavailable, StartupHashReport, WorkerDiscovery, CONTROL_TIMEOUT,
 };
 use crate::backend::control::control_channel;
 use crate::backend::pb::{GetKvEventSourcesRequest, KvEventSource};
@@ -24,6 +24,7 @@ use crate::core::Worker;
 pub(super) struct RegistrationProbe {
     pub(super) descriptor: WorkerDescriptor,
     pub(super) worker: WorkerDiscovery,
+    pub(super) startup_hash: Option<StartupHashReport>,
 }
 
 #[derive(PartialEq)]
@@ -49,9 +50,7 @@ impl WorkerDescriptor {
 }
 
 pub(super) fn worker_descriptor(worker: &WorkerDiscovery) -> Result<WorkerDescriptor, String> {
-    let mut server_info = worker.server_info.as_ref().map_err(Clone::clone)?.clone();
-    // Native restart evidence is used only to re-admit a fenced registration.
-    server_info.startup_hash = None;
+    let server_info = worker.server_info.as_ref().map_err(Clone::clone)?.clone();
     let sources = match &worker.sources {
         Ok(sources) => Some(sources.clone()),
         Err(unavailable) if !unavailable.probe.retryable() => None,
@@ -78,10 +77,15 @@ impl KvIndexSupervisor {
     ) -> Result<RegistrationProbe, String> {
         let mut worker = self.discover_for_role(base, connector).await;
         let fenced = lifecycle.state.lock().hash_fence.is_some();
+        let mut startup_hash = None;
         if fenced {
-            self.probe_static_startup_hash(base, &mut worker).await;
-            let report = worker.startup_hash();
-            if lifecycle.state.lock().readmission_hash(report).is_none() {
+            startup_hash = self.probe_startup_hash(base, &worker, true).await;
+            if lifecycle
+                .state
+                .lock()
+                .readmission_hash(startup_hash.as_ref())
+                .is_none()
+            {
                 return Err("hash-fenced worker has no verified replacement instance".into());
             }
         }
@@ -125,8 +129,69 @@ impl KvIndexSupervisor {
         if fenced || !lifecycle.keeps_descriptor(&lifecycle.state.lock(), &descriptor) {
             self.probe_admission_hashes(base, &mut worker, Some(deadline))
                 .await;
+            if !fenced {
+                startup_hash = self.probe_startup_hash(base, &worker, false).await;
+            }
         }
-        Ok(RegistrationProbe { descriptor, worker })
+        Ok(RegistrationProbe {
+            descriptor,
+            worker,
+            startup_hash,
+        })
+    }
+
+    pub(super) async fn probe_startup_hash(
+        &self,
+        url: &str,
+        worker: &WorkerDiscovery,
+        fenced: bool,
+    ) -> Option<StartupHashReport> {
+        let layout = worker.hybrid.as_ref()?;
+        let sources = worker.sources.as_ref().ok()?;
+        if !self.full_attention_http
+            || crate::backend::is_grpc_url(url)
+            || split_worker_rank(url).1.is_some()
+            || layout.ranks.len() != 1
+            || sources.len() != 1
+            || !sources.contains_key("0")
+        {
+            return None;
+        }
+        let contract = layout.rank_capability(0)?;
+        if !fenced {
+            let reported =
+                metrics_meta::reported_prefix_hash(worker.engine_cache_configs.as_ref()?, url, 0);
+            contract.reported_hash_mismatch(reported)?;
+        }
+        let config: serde_json::Value = tokio::time::timeout(
+            CONTROL_TIMEOUT,
+            query_worker_json(
+                &self.client,
+                url,
+                "server_info?config_format=json",
+                true,
+                self.api_key.as_deref(),
+            ),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let config = &config["vllm_config"];
+        let id = config["instance_id"].as_str()?.trim();
+        let parallel = &config["parallel_config"];
+        if id.is_empty()
+            || parallel["data_parallel_size"].as_u64() != Some(1)
+            || parallel["_api_process_count"]
+                .as_u64()
+                .is_some_and(|count| count != 1)
+        {
+            return None;
+        }
+        let hash = config["cache_config"]["prefix_caching_hash_algo"]
+            .as_str()
+            .filter(|hash| !hash.trim().is_empty())
+            .map(str::to_owned);
+        Some((id.to_owned(), hash))
     }
 
     pub(super) async fn probe_admission_hashes(
@@ -565,8 +630,7 @@ async fn query_worker_control_metadata(
     worker_url: &str,
     api_key: Option<&str>,
 ) -> Result<ServerInfo, String> {
-    // 1. Multi-backend control metadata. Native vLLM restart evidence comes
-    // from /server_info, which this path does not query on success.
+    // 1. Multi-backend control metadata. Absent from stock vLLM.
     let first_error = match validate_worker_metadata(
         worker_url,
         "get_server_info",
@@ -643,30 +707,9 @@ pub(super) async fn query_server_info_json(
             }),
         _ => None,
     };
-    let parallel = &config["parallel_config"];
-    // Older vLLM versions can omit the internal API process count. Require a
-    // single DP rank and reject any explicit count other than one.
-    let startup_hash = config["instance_id"]
-        .as_str()
-        .map(str::trim)
-        .filter(|id| {
-            !id.is_empty()
-                && parallel["data_parallel_size"].as_u64() == Some(1)
-                && parallel["_api_process_count"]
-                    .as_u64()
-                    .is_none_or(|count| count == 1)
-        })
-        .map(|id| {
-            let hash = config["cache_config"]["prefix_caching_hash_algo"]
-                .as_str()
-                .filter(|algorithm| !algorithm.trim().is_empty())
-                .map(str::to_owned);
-            (id.to_owned(), hash)
-        });
     Ok(ServerInfo {
         model_id: model.clone(),
         model_path: model,
-        startup_hash,
         kv_block_size: block_size,
         effective_attention_block_size,
         mooncake_truncates_compressed,

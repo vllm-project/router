@@ -232,13 +232,13 @@ impl WorkerLifecycle {
     pub(super) fn observe_descriptor(
         &self,
         descriptor: Option<&WorkerDescriptor>,
-        discovery: Option<&mut WorkerDiscovery>,
+        discovery: Option<(&mut WorkerDiscovery, Option<&StartupHashReport>)>,
     ) -> SourceAction {
         let mut state = self.state.lock();
         state.checked = Some(Instant::now());
         if state.hash_fence.is_some() {
             // Keep the load-only registration until admission publishes a replacement.
-            let report = discovery.and_then(|worker| worker.startup_hash());
+            let report = discovery.and_then(|(_, report)| report);
             return if descriptor.is_some() && state.readmission_hash(report).is_some() {
                 SourceAction::Rebuild
             } else {
@@ -248,7 +248,7 @@ impl WorkerLifecycle {
         match descriptor {
             Some(descriptor) if self.keeps_descriptor(&state, descriptor) => {
                 state.probe_failures = 0;
-                if let Some(worker) = discovery {
+                if let Some((worker, _)) = discovery {
                     state.base_models = worker.base_models.take().unwrap_or_default();
                 }
                 SourceAction::Keep
@@ -257,7 +257,7 @@ impl WorkerLifecycle {
                 state.info = None;
                 // Keep the aliases available if replacement admission fails.
                 state.base_models = discovery
-                    .and_then(|worker| worker.base_models.clone())
+                    .and_then(|(worker, _)| worker.base_models.clone())
                     .unwrap_or_default();
                 state.trusted = false;
                 state.revision = crate::kv_index::next_owner_incarnation();

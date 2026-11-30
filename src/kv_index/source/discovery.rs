@@ -76,9 +76,6 @@ pub struct ServerInfo {
     /// Engine revision used to interpret versioned cache lookup rules.
     #[serde(skip)]
     pub(crate) vllm_version: Option<(u32, u32)>,
-    /// Startup ID and prefix hash algorithm from one native /server_info response.
-    #[serde(skip)]
-    startup_hash: Option<StartupHashReport>,
     /// `--served-model-name` aliases, so the router can tell a base-model alias
     /// from a LoRA adapter selected through the request's `model`.
     #[serde(default)]
@@ -173,12 +170,6 @@ pub(crate) struct WorkerDiscovery {
     /// None means no usable snapshot was collected, for example when probing
     /// was inapplicable, skipped for budget, or failed.
     engine_cache_configs: Option<EngineCacheConfigs>,
-}
-
-impl WorkerDiscovery {
-    fn startup_hash(&self) -> Option<&StartupHashReport> {
-        self.server_info.as_ref().ok()?.startup_hash.as_ref()
-    }
 }
 
 /// What the optional KV event source control probe found. A 404/405 means the
@@ -468,22 +459,26 @@ impl KvIndexSupervisor {
         };
         let discovery = self.discover(worker_url).await;
         let models = discovery.base_models.clone();
-        let previous_report = observed.as_ref().and_then(|_| {
-            let hashes = discovery.engine_cache_configs.clone()?;
-            Some((hashes, discovery.startup_hash().cloned()))
-        });
+        let fenced = lifecycle.state.lock().hash_fence.is_some();
+        let report = self
+            .probe_startup_hash(worker_url, &discovery, fenced)
+            .await;
+        let hashes = observed
+            .as_ref()
+            .and_then(|_| discovery.engine_cache_configs.clone());
         let installation = self.install_observed_worker(
             worker_url,
             discovery,
             observed,
             Some(lifecycle.clone()),
             None,
+            report.as_ref(),
         );
         if !installation
             .as_ref()
             .is_ok_and(|info| info.cache_key.is_some())
         {
-            if let Some((hashes, report)) = previous_report {
+            if let Some(hashes) = hashes {
                 self.fence_failed_registration(worker_url, &lifecycle, &hashes, report.as_ref());
             }
         }
@@ -495,21 +490,6 @@ impl KvIndexSupervisor {
         let mut discovery = self.discover_for_role(worker_url, None).await;
         self.probe_admission_hashes(worker_url, &mut discovery, None)
             .await;
-        // Only initial single-rank fences need an extra startup metadata probe.
-        if let Some((layout, configs)) = discovery
-            .hybrid
-            .as_ref()
-            .zip(discovery.engine_cache_configs.as_ref())
-        {
-            let hash = metrics_meta::reported_prefix_hash(configs, worker_url, 0);
-            if layout
-                .rank_capability(0)
-                .is_some_and(|rank| rank.reported_hash_mismatch(hash).is_some())
-            {
-                self.probe_static_startup_hash(worker_url, &mut discovery)
-                    .await;
-            }
-        }
         discovery
     }
 
@@ -577,11 +557,6 @@ impl KvIndexSupervisor {
                 discovery
             }
         };
-        if !self.supports_startup_hash(worker_url, &discovery) {
-            if let Ok(info) = &mut discovery.server_info {
-                info.startup_hash = None;
-            }
-        }
         let Some(layout) = discovery.hybrid.as_ref() else {
             return discovery;
         };
@@ -647,36 +622,6 @@ impl KvIndexSupervisor {
             }
         }
         discovery
-    }
-
-    async fn probe_static_startup_hash(&self, worker_url: &str, discovery: &mut WorkerDiscovery) {
-        if !self.supports_startup_hash(worker_url, discovery)
-            || self.resolved_static_source(worker_url).is_none()
-        {
-            return;
-        }
-        let Ok(info) = &mut discovery.server_info else {
-            return;
-        };
-        let request =
-            probe::query_server_info_json(&self.client, worker_url, self.api_key.as_deref());
-        if let Ok(Ok(native)) = tokio::time::timeout(CONTROL_TIMEOUT, request).await {
-            info.startup_hash = native.startup_hash;
-        }
-    }
-
-    fn supports_startup_hash(&self, worker_url: &str, discovery: &WorkerDiscovery) -> bool {
-        self.full_attention_http
-            && !crate::backend::is_grpc_url(worker_url)
-            && split_worker_rank(worker_url).1.is_none()
-            && discovery
-                .hybrid
-                .as_ref()
-                .is_some_and(|layout| layout.ranks.len() == 1)
-            && discovery
-                .sources
-                .as_ref()
-                .is_ok_and(|sources| sources.len() == 1 && sources.contains_key("0"))
     }
 
     async fn discover_declared_layout(
