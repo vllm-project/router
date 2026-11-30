@@ -2718,7 +2718,10 @@ impl VllmPDRouter {
             }
         };
 
-        Handoff::pending(has_envelope && decode_response.status().is_success());
+        Handoff::pending_after_prefill(
+            has_envelope && decode_response.status().is_success(),
+            !super::response_metrics::is_pending_response(path, &prefill_response_json),
+        );
         self.handle_decode_response(
             decode_response,
             Some(&prefill_response_json),

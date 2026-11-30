@@ -18,7 +18,7 @@ use tokio::{
 };
 use tokio_stream::wrappers::ReceiverStream;
 use vllm_router_rs::{
-    config::{PolicyConfig, RouterConfig, RoutingMode},
+    config::{KvConnector, PolicyConfig, RouterConfig, RoutingMode},
     metrics::{start_prometheus, PrometheusConfig},
     middleware::QueuedRequest,
     routers::{RouterFactory, RouterTrait},
@@ -64,6 +64,10 @@ impl Worker {
         let (tx, calls) = mpsc::channel(8);
         let app = Router::new()
             .route("/health", get(|| async { StatusCode::OK }))
+            .route(
+                "/query",
+                get(|| async { Json(json!({"0":{"engine_id":"mock-p"}})) }),
+            )
             .route(
                 "/get_server_info",
                 get(|| async { Json(json!({"model_id":"test-model","data_parallel_size":1})) }),
@@ -914,40 +918,47 @@ async fn pd_responses_terminal(metrics: &Metrics) {
     }
 }
 
-async fn pd_background_responses(metrics: &Metrics) {
+async fn pd_background_responses(metrics: &Metrics, connector: KvConnector) {
     let mut prefill = Worker::start().await;
     let mut decode = Worker::start().await;
-    let router = router(
-        config(RoutingMode::VllmPrefillDecode {
-            prefill_urls: vec![(prefill.server.url.clone(), None)],
-            decode_urls: vec![decode.server.url.clone()],
-            prefill_policy: None,
-            decode_policy: None,
-            discovery_address: None,
-        }),
-        None,
-    )
-    .await;
-    // Learn the prefill engine's push identity on a foreground request.
-    let seed = post(
-        &router,
-        COMPLETIONS,
-        json!({"model":"test-model","prompt":"seed"}),
-    );
-    prefill.call().await.respond.send(prefill_reply()).unwrap();
-    decode
-        .call()
-        .await
-        .respond
-        .send(completion_reply())
-        .unwrap();
-    seed.await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
+    let concurrent = matches!(connector, KvConnector::Nixl);
+    let bootstrap_port = (!concurrent).then(|| {
+        url::Url::parse(&prefill.server.url)
+            .unwrap()
+            .port()
+            .unwrap()
+    });
+    let mut cfg = config(RoutingMode::VllmPrefillDecode {
+        prefill_urls: vec![(prefill.server.url.clone(), bootstrap_port)],
+        decode_urls: vec![decode.server.url.clone()],
+        prefill_policy: None,
+        decode_policy: None,
+        discovery_address: None,
+    });
+    cfg.kv_connector = connector;
+    let router = router(cfg, None).await;
+    if concurrent {
+        // Learn the NIXL engine's push identity on a foreground request.
+        let seed = post(
+            &router,
+            COMPLETIONS,
+            json!({"model":"test-model","prompt":"seed"}),
+        );
+        prefill.call().await.respond.send(prefill_reply()).unwrap();
+        decode
+            .call()
+            .await
+            .respond
+            .send(completion_reply())
+            .unwrap();
+        seed.await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+    }
 
     for (p_status, d_status, ok, failed, usage) in [
         ("queued", "queued", 0., 0., 0.),
@@ -965,11 +976,15 @@ async fn pd_background_responses(metrics: &Metrics) {
             RESPONSES,
             json!({"model":"test-model","input":"hello","background":background,"store":true}),
         );
-        // Both workers receive the request before either replies.
-        let (p, d) = tokio::join!(prefill.call(), decode.call());
+        let p = prefill.call().await;
         assert_eq!(p.request["background"], background);
-        assert_eq!(d.request["background"], background);
-        assert!(d.request["kv_transfer_params"].is_object());
+        // NIXL push reaches D before P replies. Mooncake dispatches D after P
+        // and uses its bootstrap metadata even if P returns a queued ack.
+        let concurrent_decode = if concurrent {
+            Some(decode.call().await)
+        } else {
+            None
+        };
         let reply = |id, status| {
             let mut body = json!({
                 "id":id,"object":"response","status":status,"background":background,"output":[],"usage":null
@@ -980,6 +995,12 @@ async fn pd_background_responses(metrics: &Metrics) {
             Json(body).into_response()
         };
         p.respond.send(reply("resp-p", p_status)).unwrap();
+        let d = match concurrent_decode {
+            Some(call) => call,
+            None => decode.call().await,
+        };
+        assert_eq!(d.request["background"], background);
+        assert!(d.request["kv_transfer_params"].is_object());
         d.respond.send(reply("resp-d", d_status)).unwrap();
         let body: Value = request
             .await
@@ -1413,7 +1434,8 @@ async fn scrape_http_inference_metrics() {
         pd(&metrics).await;
         chat_and_responses(&metrics).await;
         pd_responses_terminal(&metrics).await;
-        pd_background_responses(&metrics).await;
+        pd_background_responses(&metrics, KvConnector::Nixl).await;
+        pd_background_responses(&metrics, KvConnector::Mooncake).await;
         logprob_itl_respects_hidden_tokens(&metrics).await;
         pd_aborted_choices(&metrics).await;
         pd_sse_error_settlement(&metrics).await;
