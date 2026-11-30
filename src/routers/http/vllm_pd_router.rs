@@ -16,7 +16,7 @@ use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, Service
 use crate::backend::preprocess::{ADAPTER_FIELDS, NAMED_LORA_FIELD};
 use crate::config::KvConnector;
 use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerType};
-use crate::kv_observation::{KvRouteAttempt, UnavailableReason};
+use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::{
@@ -4526,7 +4526,7 @@ mod tests {
 
     #[tokio::test]
     async fn reconciled_dual_dialect_json_observes_the_rewritten_field() {
-        use crate::kv_observation::test_helpers::{has_outcome, prediction};
+        use crate::kv_index::observation::test_helpers::{has_outcome, prediction};
 
         for nested in [false, true] {
             for already_reconciled in [false, true] {
@@ -4621,7 +4621,7 @@ mod tests {
 
     #[tokio::test]
     async fn merged_pd_observation_compares_prefill_usage_for_json_and_sse() {
-        use crate::kv_observation::KvRoutePrediction;
+        use crate::policies::KvRoutePrediction;
         let decode =
             json!({"usage":{"prompt_tokens":96,"prompt_tokens_details":{"cached_tokens":0}}});
         let event = format!("data: {decode}\n\ndata: [DONE]\n\n");
@@ -4684,7 +4684,7 @@ mod tests {
 
     #[tokio::test]
     async fn prefill_dual_dialect_uses_its_own_usage_for_json_and_sse() {
-        use crate::kv_observation::test_helpers::{has_outcome, prediction};
+        use crate::kv_index::observation::test_helpers::{has_outcome, prediction};
         let decode = json!({"usage": {
             "prompt_tokens": 64, "prompt_tokens_details": {"cached_tokens": 4},
             "input_tokens": 64, "input_tokens_details": {"cached_tokens": 8, "future": 7},
@@ -4792,7 +4792,7 @@ mod tests {
 
     #[tokio::test]
     async fn cross_dialect_pd_usage_keeps_prefill_counts_and_details_together() {
-        use crate::kv_observation::test_helpers::{has_outcome, prediction};
+        use crate::kv_index::observation::test_helpers::{has_outcome, prediction};
         let completions_prefill = json!({"usage": {
             "prompt_tokens": 64,
             "prompt_tokens_details": {"cached_tokens": 48, "audio_tokens": 3},
@@ -4924,7 +4924,7 @@ mod tests {
 
     #[tokio::test]
     async fn details_only_prefill_cache_respects_explicit_decode_input() {
-        use crate::kv_observation::test_helpers::{has_outcome, prediction};
+        use crate::kv_index::observation::test_helpers::{has_outcome, prediction};
         let prefill = json!({"usage": {"prompt_tokens_details": {"cached_tokens": 48}}});
         for input in [1, 64] {
             let decode = json!({"usage": {"input_tokens": input,
@@ -5014,7 +5014,7 @@ mod tests {
 
     #[tokio::test]
     async fn pd_sse_passthrough_invalidates_earlier_usage() {
-        use crate::kv_observation::KvRoutePrediction;
+        use crate::policies::KvRoutePrediction;
         let usage =
             r#"data: {"usage":{"prompt_tokens":33,"prompt_tokens_details":{"cached_tokens":0}}}"#;
         let oversized = format!(
@@ -5129,7 +5129,7 @@ mod tests {
     #[tokio::test]
     async fn pd_dispatch_distinguishes_request_and_response_body_errors() {
         use super::super::pd_types::{PdSelection, StageDecision};
-        use crate::kv_observation::test_helpers::{has_outcome, prediction};
+        use crate::kv_index::observation::test_helpers::{has_outcome, prediction};
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
         for concurrent in [false, true] {

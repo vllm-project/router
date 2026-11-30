@@ -5,7 +5,7 @@ use super::{
     sse::{is_error_envelope, sse_lines, FrameScanner},
     usage_merge,
 };
-use crate::kv_observation::{KvRouteAttempt, UnavailableReason, MAX_USAGE_BYTES};
+use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason, MAX_USAGE_BYTES};
 use bytes::Bytes;
 use futures_util::{stream, Stream, StreamExt};
 use http::StatusCode;
@@ -1047,7 +1047,7 @@ mod tests {
 
     #[test]
     fn reconciled_dual_dialect_sse_observation_uses_selected_field() {
-        use crate::kv_observation::test_helpers::*;
+        use crate::kv_index::observation::test_helpers::*;
         for nested in [false, true] {
             for unchanged in [false, true] {
                 for actual in [Some(0_u64), Some(32), None] {
@@ -1128,7 +1128,7 @@ mod tests {
 
     #[test]
     fn reconciliation_observation_covers_parse_growth_and_unchanged_frames() {
-        use crate::kv_observation::test_helpers::*;
+        use crate::kv_index::observation::test_helpers::*;
         for (input, cached, limit, reason) in [
             ("data: {\"usage\":invalid}\n\n", 32, 256, "malformed_usage"),
             (
@@ -1187,7 +1187,7 @@ mod tests {
 
     #[test]
     fn reconciled_usage_is_provisional_until_clean_eof() {
-        use crate::kv_observation::test_helpers::*;
+        use crate::kv_index::observation::test_helpers::*;
         use futures_util::FutureExt;
         let input = Bytes::from_static(
             b"data: {\"usage\":{\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n",
@@ -1242,7 +1242,7 @@ mod tests {
 
     #[test]
     fn sse_wire_error_invalidates_pending_usage_without_changing_bytes() {
-        use crate::kv_observation::test_helpers::{has_outcome, prediction, render};
+        use crate::kv_index::observation::test_helpers::{has_outcome, prediction, render};
         use futures_util::FutureExt;
 
         let usage = "data: {\"usage\":{\"prompt_tokens_details\":{\"cached_tokens\":32}}}\n\n";
@@ -1301,7 +1301,7 @@ mod tests {
 
     #[test]
     fn keep_mode_forwards_fragments_before_the_next_upstream_chunk() {
-        use crate::kv_observation::test_helpers::*;
+        use crate::kv_index::observation::test_helpers::*;
         use futures_util::FutureExt;
         let first = Bytes::from_static(b"data: {\"usage\":");
         let metrics = render(|| {
@@ -1325,7 +1325,7 @@ mod tests {
 
     #[test]
     fn one_framer_preserves_keep_bytes_and_rejects_untrustworthy_usage() {
-        use crate::kv_observation::test_helpers::*;
+        use crate::kv_index::observation::test_helpers::*;
         use futures_util::FutureExt;
         let valid = "data: {\"usage\":{\"prompt_tokens\":64,\"prompt_tokens_details\":{\"cached_tokens\":32}}}\n\n";
         let mut cases = vec![(String::new(), "none")];

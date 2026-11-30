@@ -22,7 +22,7 @@ use crate::core::{
     RetryExecutor, Worker, WorkerRegistry, WorkerType,
 };
 use crate::kv_index::discovery::inferred_lora_name;
-use crate::kv_observation::{KvRouteAttempt, UnavailableReason};
+use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -4183,7 +4183,7 @@ impl RouterTrait for Router {
 mod tests {
     use super::*;
     use crate::backend::outcome::EngineUsage;
-    use crate::kv_observation::KvRoutePrediction;
+    use crate::policies::KvRoutePrediction;
     use crate::routers::http::program_adapter::MAX_SSE_LINE_BYTES;
     use std::collections::HashMap;
 
@@ -6248,7 +6248,7 @@ mod tests {
 
     #[tokio::test]
     async fn multi_prompt_json_and_sse_do_not_report_prediction_error() {
-        use crate::kv_observation::test_helpers::has_outcome;
+        use crate::kv_index::observation::test_helpers::has_outcome;
         for transparent in [false, true] {
             for streaming in [false, true] {
                 let recorder =
@@ -6305,7 +6305,7 @@ mod tests {
 
     #[tokio::test]
     async fn transparent_kv_json_forwards_without_waiting_for_backend_eof() {
-        use crate::kv_observation::test_helpers::has_outcome;
+        use crate::kv_index::observation::test_helpers::has_outcome;
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
@@ -9463,9 +9463,9 @@ mod tests {
 
     #[tokio::test]
     async fn injected_program_usage_is_observed_before_client_filtering() {
+        use crate::kv_index::observation::test_helpers::has_outcome;
         use crate::kv_index::source::test_support::{full_binding, warm_full};
         use crate::kv_index::{CacheKey, RoutableTarget};
-        use crate::kv_observation::test_helpers::has_outcome;
         use crate::program_scheduling::TokenCountMode;
 
         for encoded in [false, true] {

@@ -1,8 +1,8 @@
 use crate::core::Worker;
-use crate::kv_observation::{KvRouteAttempt, KvRoutePrediction};
+use crate::kv_index::observation::KvRouteAttempt;
 use crate::policies::{
-    AffinityKey, AffinityRecord, PdWorkPrices, PrefillWorkEstimate, RequestHeaders,
-    ValidatedWorkPrices,
+    AffinityKey, AffinityRecord, KvRoutePrediction, PdWorkPrices, PrefillWorkEstimate,
+    RequestHeaders, ValidatedWorkPrices,
 };
 use axum::body::Body;
 use futures_util::StreamExt;

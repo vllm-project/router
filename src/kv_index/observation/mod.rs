@@ -1,41 +1,16 @@
-//! Transport-independent prediction and exactly-once accounting for KV routing.
-use crate::kv_index::RoutableTarget;
-use crate::metrics::RouterMetrics;
+//! Exactly-once observation of KV route predictions.
+
+use crate::policies::KvRoutePrediction;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+pub(crate) mod route_outcome;
 
 /// Shared limit for the retained JSON observation body, the SSE frame
 /// accumulator, and the post-reconciliation SSE frame size check. JSON overflow
 /// discards the sample; SSE overflow makes the frame unavailable for observation
 /// (accumulator overflow also switches that frame to passthrough).
 pub(crate) const MAX_USAGE_BYTES: usize = 1024 * 1024;
-
-/// Multi-prompt usage cannot carry a comparable aggregate count under the
-/// current backend usage contract. Unknown/untrusted predictions use `None`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KvRoutePrediction {
-    Single {
-        target: RoutableTarget,
-        cached_tokens: u64,
-    },
-    MultiPrompt {
-        target: RoutableTarget,
-    },
-}
-
-impl KvRoutePrediction {
-    pub fn target(&self) -> &RoutableTarget {
-        match self {
-            Self::Single { target, .. } | Self::MultiPrompt { target } => target,
-        }
-    }
-    pub fn cached_tokens(&self) -> Option<u64> {
-        match self {
-            Self::Single { cached_tokens, .. } => Some(*cached_tokens),
-            Self::MultiPrompt { .. } => None,
-        }
-    }
-}
 
 pub(crate) struct KvRouteAttempt {
     prediction: KvRoutePrediction,
@@ -135,7 +110,7 @@ fn record_observation(prediction: &KvRoutePrediction, observation: Result<u64, U
         Err(reason) => ("unavailable", Some(reason), None),
     };
     let reason = reason.map_or("none", UnavailableReason::as_str);
-    RouterMetrics::record_kv_route_outcome(
+    route_outcome::record_kv_route_outcome(
         status,
         reason,
         prediction.cached_tokens(),
@@ -150,6 +125,7 @@ fn record_observation(prediction: &KvRoutePrediction, observation: Result<u64, U
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) mod test_helpers {
     use super::*;
+    use crate::kv_index::RoutableTarget;
     pub(crate) fn prediction() -> KvRoutePrediction {
         KvRoutePrediction::Single {
             target: RoutableTarget {

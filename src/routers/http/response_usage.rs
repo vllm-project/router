@@ -1,6 +1,6 @@
 //! HTTP adapters for the shared attempt accounting kernel.
 use super::usage_merge;
-use crate::kv_observation::{KvRouteAttempt, UnavailableReason, MAX_USAGE_BYTES};
+use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason, MAX_USAGE_BYTES};
 use bytes::Bytes;
 use futures_util::{stream, Stream, StreamExt};
 use http::StatusCode;
@@ -239,7 +239,7 @@ impl Drop for SseUsageObservation {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::kv_observation::test_helpers::*;
+    use crate::kv_index::observation::test_helpers::*;
 
     #[test]
     fn json_usage_dialects_and_http_failures_use_the_shared_receipt() {

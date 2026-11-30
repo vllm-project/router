@@ -19,7 +19,6 @@ use crate::kv_index::{
     CacheKey, PlacementEvidence, PlacementPinError, PromptKey, RequestHashCache, RoutableTarget,
     SharedPrefixLookup, SourceReadGuard, StorageTier, TierMatch, WorkerKvInfo,
 };
-use crate::kv_observation::KvRoutePrediction;
 use crate::request_identity::StableIdentity;
 
 pub use crate::kv_index::TieredMatchProvider;
@@ -688,6 +687,33 @@ pub struct CostDecision {
     pub target: RoutableTarget,
     pub cost: f64,
     pub components: CostComponents,
+}
+
+/// Multi-prompt usage cannot carry a comparable aggregate count under the
+/// current backend usage contract. Unknown/untrusted predictions use `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KvRoutePrediction {
+    Single {
+        target: RoutableTarget,
+        cached_tokens: u64,
+    },
+    MultiPrompt {
+        target: RoutableTarget,
+    },
+}
+
+impl KvRoutePrediction {
+    pub fn target(&self) -> &RoutableTarget {
+        match self {
+            Self::Single { target, .. } | Self::MultiPrompt { target } => target,
+        }
+    }
+    pub fn cached_tokens(&self) -> Option<u64> {
+        match self {
+            Self::Single { cached_tokens, .. } => Some(*cached_tokens),
+            Self::MultiPrompt { .. } => None,
+        }
+    }
 }
 
 /// Result of an admitted KV-aware selection. Worker load is already reserved;

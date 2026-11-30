@@ -1,7 +1,26 @@
+use crate::kv_index::observation::route_outcome;
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
+
+const TOKEN_BUCKETS: &[f64] = &[
+    0.0,
+    128.0,
+    256.0,
+    512.0,
+    1_024.0,
+    2_048.0,
+    4_096.0,
+    8_192.0,
+    16_384.0,
+    32_768.0,
+    65_536.0,
+    131_072.0,
+    262_144.0,
+    524_288.0,
+    1_048_576.0,
+];
 
 #[derive(Debug, Clone)]
 pub struct PrometheusConfig {
@@ -91,22 +110,7 @@ pub fn init_metrics() {
         "vllm_router_kv_replay_outcomes_total",
         "KV event replay attempts aggregated by outcome"
     );
-    describe_counter!(
-        "vllm_router_kv_route_outcomes_total",
-        "KV-aware route predictions correlated with backend cache observations; SSE stream_error includes in-band error envelopes, upstream body failures and downstream cancellations before EOF"
-    );
-    describe_histogram!(
-        "vllm_router_kv_predicted_cached_tokens",
-        "Predicted total cached prefix tokens on paired HTTP attempts"
-    );
-    describe_histogram!(
-        "vllm_router_kv_actual_cached_tokens",
-        "Engine-reported cached prompt tokens on paired HTTP attempts"
-    );
-    describe_histogram!(
-        "vllm_router_kv_cached_token_absolute_error",
-        "Absolute error between predicted and observed cached prompt tokens"
-    );
+    route_outcome::describe_metrics();
     describe_counter!(
         "vllm_router_policy_decisions_total",
         "Total routing policy decisions by policy and worker"
@@ -551,7 +555,8 @@ pub fn start_prometheus(config: PrometheusConfig) {
     let builder = PrometheusBuilder::new()
         .with_http_listener(socket_addr)
         .upkeep_timeout(Duration::from_secs(5 * 60));
-    let builder = set_program_scheduling_buckets(builder);
+    let builder =
+        route_outcome::set_token_buckets(set_program_scheduling_buckets(builder), TOKEN_BUCKETS);
     builder
         .set_buckets_for_metric(duration_matcher, &duration_bucket)
         .expect("failed to set duration bucket")
@@ -568,23 +573,6 @@ fn set_program_scheduling_buckets(builder: PrometheusBuilder) -> PrometheusBuild
     ];
     const ARMED_TTL_SECONDS: &[f64] = &[
         0.0, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0,
-    ];
-    const TOKEN_BUCKETS: &[f64] = &[
-        0.0,
-        128.0,
-        256.0,
-        512.0,
-        1_024.0,
-        2_048.0,
-        4_096.0,
-        8_192.0,
-        16_384.0,
-        32_768.0,
-        65_536.0,
-        131_072.0,
-        262_144.0,
-        524_288.0,
-        1_048_576.0,
     ];
     const RATIO_BUCKETS: &[f64] = &[0.25, 0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 2.0, 3.0, 4.0];
     const REQUEST_BUCKETS: &[f64] = &[0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0];
@@ -619,9 +607,6 @@ fn set_program_scheduling_buckets(builder: PrometheusBuilder) -> PrometheusBuild
         "vllm_router_agent_aware_admission_used_tokens",
         "vllm_router_agent_aware_admission_required_tokens",
         "vllm_router_agent_aware_admission_growth_reserve_tokens",
-        "vllm_router_kv_predicted_cached_tokens",
-        "vllm_router_kv_actual_cached_tokens",
-        "vllm_router_kv_cached_token_absolute_error",
         "vllm_router_pd_new_prefill_tokens",
     ] {
         builder = set(builder, name, TOKEN_BUCKETS);
@@ -701,40 +686,6 @@ impl RouterMetrics {
 
     pub fn record_kv_placement_lookup(result: &'static str) {
         kv_placement_lookup_counter(result).increment(1);
-    }
-
-    pub fn record_kv_route_outcome(
-        status: &'static str,
-        reason: &'static str,
-        predicted_cached_tokens: Option<u64>,
-        actual_cached_tokens: Option<u64>,
-    ) {
-        counter!("vllm_router_kv_route_outcomes_total",
-            "status" => status,
-            "reason" => reason)
-        .increment(1);
-        let (Some(predicted_cached_tokens), Some(actual_cached_tokens)) =
-            (predicted_cached_tokens, actual_cached_tokens)
-        else {
-            return;
-        };
-        histogram!("vllm_router_kv_predicted_cached_tokens").record(predicted_cached_tokens as f64);
-        histogram!("vllm_router_kv_actual_cached_tokens").record(actual_cached_tokens as f64);
-        let (direction, absolute_error) = if actual_cached_tokens > predicted_cached_tokens {
-            (
-                "underpredicted",
-                actual_cached_tokens - predicted_cached_tokens,
-            )
-        } else if actual_cached_tokens < predicted_cached_tokens {
-            (
-                "overpredicted",
-                predicted_cached_tokens - actual_cached_tokens,
-            )
-        } else {
-            ("exact", 0)
-        };
-        histogram!("vllm_router_kv_cached_token_absolute_error", "direction" => direction)
-            .record(absolute_error as f64);
     }
 
     pub(crate) fn record_kv_source_recovery(strict: bool, reason: &'static str) {

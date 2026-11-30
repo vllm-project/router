@@ -3311,7 +3311,7 @@ mod admission_tests {
     #[cfg(all(feature = "cpu", feature = "ready"))]
     #[test]
     fn deferred_decode_commit_preserves_prefill_observation_and_full_context_charge() {
-        use crate::kv_observation::test_helpers::*;
+        use crate::kv_index::observation::test_helpers::*;
         let metrics = render(|| {
             let manager = Arc::new(PdLoadManager::default());
             let p = pool("p", 2);
