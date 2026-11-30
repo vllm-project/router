@@ -3969,6 +3969,10 @@ impl WorkerManagement for VllmPDRouter {
     fn remove_worker(&self, worker_url: &str) {
         self.evict_nixl_info(worker_url);
         self.pd_router.remove_worker(worker_url);
+        // Match remove_prefill_server: a plain removal must also drop
+        // Mooncake metadata, or a replacement at the same URL whose
+        // bootstrap query fails would inherit this worker's engine IDs.
+        self.evict_mooncake_info(worker_url);
     }
 
     fn get_worker_urls(&self) -> Vec<String> {
@@ -4279,6 +4283,33 @@ mod tests {
         (url, port)
     }
 
+    /// A bootstrap server whose `/query` starts failing once the flag is set,
+    /// so a re-add at the same port exercises the failed-query path.
+    async fn spawn_flippable_mooncake_bootstrap() -> (u16, Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let failing = Arc::new(AtomicBool::new(false));
+        let flag = failing.clone();
+        let url = spawn_test_server(axum::Router::new().route(
+            "/query",
+            axum::routing::get(move || {
+                let flag = flag.clone();
+                async move {
+                    if flag.load(Ordering::SeqCst) {
+                        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "down")
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            r#"{"0": {"engine_id": "engine-0"}}"#,
+                        )
+                    }
+                }
+            }),
+        ))
+        .await;
+        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        (port, failing)
+    }
+
     #[tokio::test]
     async fn mooncake_bootstrap_registered_for_runtime_added_prefill() {
         let worker_url = spawn_mock_prefill_worker().await;
@@ -4368,6 +4399,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mooncake_metadata_not_inherited_after_remove_worker_and_failed_readd() {
+        // Found in review: the plain WorkerManagement::remove_worker path
+        // evicted only NIXL metadata, so a replacement at the same URL and
+        // port whose bootstrap query fails inherited the previous worker's
+        // engine IDs instead of taking the no-metadata fallback.
+        let worker_url = spawn_mock_prefill_worker().await;
+        let (bootstrap_port, failing) = spawn_flippable_mooncake_bootstrap().await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+
+        router
+            .add_prefill_server(worker_url.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), None)
+            .is_some());
+
+        // Plain worker removal must drop the Mooncake metadata too.
+        router.remove_worker(&worker_url);
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), None)
+            .is_none());
+
+        // A replacement at the same URL and port whose bootstrap server is
+        // now failing still joins (fail-open) but must not serve the
+        // previous worker's engine IDs.
+        failing.store(true, std::sync::atomic::Ordering::SeqCst);
+        router
+            .add_prefill_server(worker_url.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        let worker = BasicWorker::new(
+            worker_url.clone(),
+            WorkerType::Prefill {
+                bootstrap_port: Some(bootstrap_port),
+            },
+        );
+        assert!(router
+            .build_decode_kv_transfer_params(&worker, None, Some("xfer-1"), None)
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn mooncake_bootstrap_failure_keeps_runtime_added_prefill() {
         let worker_url = spawn_mock_prefill_worker().await;
 
@@ -4433,7 +4509,14 @@ mod tests {
         // default): the Kubernetes watcher processes add events serially.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { while let Ok((_socket, _)) = listener.accept().await {} });
+        tokio::spawn(async move {
+            // Hold every accepted socket open without replying, so the
+            // query can only fail by timing out, not by connection closure.
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
         let bootstrap_addr = format!("http://{addr}");
 
         // A bare client has no default timeout, so only the per-request
@@ -4447,11 +4530,11 @@ mod tests {
             Some(Duration::from_secs(1)),
         )
         .await;
+        let elapsed = started.elapsed();
         assert!(result.is_err());
         assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "bootstrap query must be bounded by its per-request timeout, took {:?}",
-            started.elapsed()
+            elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(10),
+            "bootstrap query must be bounded by its per-request timeout, took {elapsed:?}"
         );
     }
 
