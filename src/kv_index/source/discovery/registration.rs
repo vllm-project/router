@@ -177,7 +177,6 @@ impl KvIndexSupervisor {
         let mut bindings = HashMap::new();
         let reported_ranks = event_sources.len();
         let mut incompatible_ranks = 0;
-        let mut hash_fence = None;
         event_sources.retain(|source| {
             let rank = source.dp_rank;
             let reported = discovery
@@ -200,10 +199,6 @@ impl KvIndexSupervisor {
                     "KV credit disabled for incompatible worker prefix hash algorithm"
                 );
                 incompatible_ranks += 1;
-                hash_fence = server_info
-                    .vllm_instance
-                    .as_ref()
-                    .map(|instance| HashFence::from_mismatch(instance, expected));
                 return false;
             }
             match capability
@@ -315,14 +310,13 @@ impl KvIndexSupervisor {
             self.installed.retire_worker(previous);
         }
         if load_only {
-            if hash_fence == Some(HashFence::Unattributed) {
-                // Retain a known older fence when the new reports disagree.
-                hash_fence = expected_lifecycle
-                    .as_ref()
-                    .and_then(|old| old.state.lock().hash_fence.clone())
-                    .or(hash_fence);
-            }
-            lifecycle.state.lock().hash_fence = hash_fence;
+            lifecycle.state.lock().hash_fence = HashFence::from_mismatch(
+                server_info.vllm_instance.as_ref(),
+                capability
+                    .rank_capability(0)
+                    .map(|rank| rank.hash_algorithm.as_str()),
+                expected_lifecycle.as_deref(),
+            );
             let info = WorkerKvInfo {
                 instance_id,
                 block_size: Some(block_size),

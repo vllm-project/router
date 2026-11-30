@@ -47,21 +47,25 @@ pub(super) struct WorkerLifecycle {
     pub(super) state: Mutex<LifecycleState>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum HashFence {
-    Instance(String),
-    Unattributed,
+pub(super) struct HashFence {
+    pub(super) instance_id: Option<String>,
 }
 
 impl HashFence {
-    pub(super) fn from_mismatch(instance: &VllmInstance, expected: &str) -> Self {
-        // Metrics and native metadata may straddle a restart. A compatible
-        // native report cannot identify the instance that produced the mismatch.
-        if instance.prefix_hash.as_deref() == Some(expected) {
-            Self::Unattributed
+    pub(super) fn from_mismatch(
+        instance: Option<&VllmInstance>,
+        expected: Option<&str>,
+        previous: Option<&WorkerLifecycle>,
+    ) -> Option<Self> {
+        let (instance, expected) = instance.zip(expected)?;
+        // Conflicting reports can straddle a restart. Retain any known fence
+        // and leave the compatible instance eligible for another probe.
+        let instance_id = if instance.prefix_hash.as_deref() == Some(expected) {
+            previous.and_then(|old| old.state.lock().hash_fence.as_ref()?.instance_id.clone())
         } else {
-            Self::Instance(instance.id.clone())
-        }
+            Some(instance.id.clone())
+        };
+        Some(Self { instance_id })
     }
 }
 
@@ -82,7 +86,7 @@ impl LifecycleState {
     pub(super) fn readmission_hash<'a>(&self, report: Option<&'a ServerInfo>) -> Option<&'a str> {
         let fenced = self.hash_fence.as_ref()?;
         let instance = report?.vllm_instance.as_ref()?;
-        if matches!(fenced, HashFence::Instance(id) if id == &instance.id) {
+        if fenced.instance_id.as_ref() == Some(&instance.id) {
             return None;
         }
         instance.prefix_hash.as_deref()
@@ -352,7 +356,7 @@ impl LayoutWorkerProvider {
                 reported,
                 "KV credit disabled after failed worker re-registration"
             );
-            hash_fence = instance.map(|instance| HashFence::from_mismatch(instance, expected));
+            hash_fence = HashFence::from_mismatch(instance, Some(expected), None);
             lease.fence_hash();
             fenced.push((rank, index, lease));
         }
@@ -364,9 +368,9 @@ impl LayoutWorkerProvider {
                     worker,
                     "No KV ranks remain after failed worker re-registration"
                 );
-                if hash_fence.is_some() {
+                if let Some(fence) = hash_fence {
                     info.cache_key = None;
-                    state.hash_fence = hash_fence;
+                    state.hash_fence = Some(fence);
                     state.revision = crate::kv_index::next_owner_incarnation();
                 }
             }

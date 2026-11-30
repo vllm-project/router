@@ -1980,12 +1980,12 @@ struct HashAdmissionWorker {
 
 impl HashAdmissionWorker {
     async fn start(ranks: usize, metrics: &str) -> Self {
-        Self::with_native_routes(ranks, metrics, None).await
+        Self::with_native_routes(ranks, Arc::new(Mutex::new(metrics.to_owned())), None).await
     }
 
     async fn with_native_routes(
         ranks: usize,
-        metrics: &str,
+        metrics: Arc<Mutex<String>>,
         native_routes: Option<axum::Router>,
     ) -> Self {
         use serde_json::json;
@@ -2006,7 +2006,6 @@ impl HashAdmissionWorker {
                 })
                 .collect(),
         )));
-        let metrics = Arc::new(Mutex::new(metrics.to_owned()));
         let (app, requests) = metrics_and_models_router({
             let metrics = metrics.clone();
             move || metrics.lock().clone()
@@ -2329,25 +2328,26 @@ async fn fenced_workers_readmit_only_after_a_reported_vllm_restart() {
         (true, true, false),
         (true, false, true),
     ] {
-        let initial_hash = if static_source {
-            Some("sha256")
+        let (initial_hash, initial_metrics) = if static_source {
+            (Some("sha256"), incompatible.as_str())
         } else {
-            compatible
+            (compatible, METRICS_ONLY)
         };
         let boot = Arc::new(Mutex::new(("initial", initial_hash)));
-        let restart = Arc::new(Mutex::new(None::<Arc<Mutex<String>>>));
+        let metrics = Arc::new(Mutex::new(initial_metrics.to_owned()));
         let routes = Router::new().route(
             "/server_info",
             get({
                 let boot = boot.clone();
-                let restart = restart.clone();
+                let metrics = metrics.clone();
                 move || {
-                    if let Some(metrics) = restart.lock().take() {
-                        // The static path already collected the old boot's metrics.
-                        *boot.lock() = ("replacement", compatible);
+                    let mut boot = boot.lock();
+                    if restart_during_probe && boot.0 == "initial" {
+                        // Static discovery has already scraped the old boot.
+                        *boot = ("replacement", compatible);
                         *metrics.lock() = METRICS_ONLY.to_owned();
                     }
-                    let (id, hash) = *boot.lock();
+                    let (id, hash) = *boot;
                     std::future::ready(Json(json!({"vllm_config": {
                         "instance_id": id,
                         "model_config": {"model": "mock-model"},
@@ -2357,11 +2357,6 @@ async fn fenced_workers_readmit_only_after_a_reported_vllm_restart() {
                 }
             }),
         );
-        let metrics = if static_source {
-            &incompatible
-        } else {
-            METRICS_ONLY
-        };
         let mut worker = HashAdmissionWorker::with_native_routes(1, metrics, Some(routes)).await;
         if static_source {
             let (endpoint, replay, _, _) = &worker.sockets[0];
@@ -2382,9 +2377,6 @@ async fn fenced_workers_readmit_only_after_a_reported_vllm_restart() {
                 .with_static_sources(HashMap::from([(worker.url.clone(), config)]));
         }
 
-        if restart_during_probe {
-            *restart.lock() = Some(worker.metrics.clone());
-        }
         let (supervisor, url) = (&worker.supervisor, &worker.url);
         let initial = supervisor.on_worker_added(url).await.unwrap();
         assert_eq!(initial.ranks.is_empty(), static_source);
@@ -2397,65 +2389,65 @@ async fn fenced_workers_readmit_only_after_a_reported_vllm_restart() {
         if restart_during_probe {
             assert_eq!(*boot.lock(), ("replacement", compatible));
             assert!(initial.cache_key.is_none());
-            let registrations = refresh().await;
-            assert!(
-                registrations
-                    .get(url)
-                    .is_some_and(|entry| entry.provider.is_some()),
-                "the compatible boot must not inherit the previous boot's fence"
+        } else {
+            assert_eq!(
+                old.state
+                    .lock()
+                    .hash_fence
+                    .as_ref()
+                    .map(|fence| fence.instance_id.as_deref()),
+                static_source.then_some(Some("initial")),
             );
-            continue;
-        }
-        assert_eq!(
-            old.state.lock().hash_fence,
-            static_source.then(|| super::lifecycle::HashFence::Instance("initial".into())),
-        );
 
-        let sources = worker.sources.lock().clone();
-        if !static_source {
-            *boot.lock() = ("later", compatible);
+            let sources = worker.sources.lock().clone();
+            if !static_source {
+                *boot.lock() = ("later", compatible);
+                assert!(
+                    refresh().await.is_empty(),
+                    "healthy workers use transport recovery"
+                );
+
+                *boot.lock() = ("later", Some("sha256"));
+                *worker.metrics.lock() = incompatible.clone();
+                worker.sources.lock()["0"]["replay_endpoint"] = invalid.into();
+                let revision = old.state.lock().revision;
+                assert!(supervisor.on_worker_added(url).await.is_err());
+                assert!(supervisor.match_provider_for_worker(url).is_none());
+                let registration = &supervisor.worker_registrations()[url];
+                assert!(registration.revision > revision);
+                assert!(registration.info.as_ref().unwrap().cache_key.is_none());
+                *worker.sources.lock() = sources.clone();
+            }
+
+            let fenced_instance = if static_source { "initial" } else { "later" };
+            *worker.metrics.lock() = METRICS_ONLY.to_owned();
+            for (id, hash) in [(fenced_instance, compatible), ("replacement", None)] {
+                *boot.lock() = (id, hash);
+                assert!(
+                    refresh().await.is_empty(),
+                    "unexpected readmission for {id} with {hash:?}"
+                );
+            }
+
+            *boot.lock() = ("replacement", compatible);
+            *worker.sources.lock() = json!([]);
             assert!(
                 refresh().await.is_empty(),
-                "healthy workers use transport recovery"
+                "the source report must be usable"
             );
-
-            *boot.lock() = ("later", Some("sha256"));
-            *worker.metrics.lock() = incompatible.clone();
-            worker.sources.lock()["0"]["replay_endpoint"] = invalid.into();
-            let revision = old.state.lock().revision;
-            assert!(supervisor.on_worker_added(url).await.is_err());
-            assert!(supervisor.match_provider_for_worker(url).is_none());
-            let registration = &supervisor.worker_registrations()[url];
-            assert!(registration.revision > revision);
-            assert!(registration.info.as_ref().unwrap().cache_key.is_none());
             *worker.sources.lock() = sources.clone();
+            if !static_source {
+                worker.sources.lock()["0"]["replay_endpoint"] = invalid.into();
+                assert!(refresh().await[url].provider.is_none());
+                *worker.sources.lock() = sources;
+            }
+            assert!(Arc::ptr_eq(&old, &supervisor.lifecycle_for_worker(url)));
         }
 
-        let fenced_instance = if static_source { "initial" } else { "later" };
-        *worker.metrics.lock() = METRICS_ONLY.to_owned();
-        for (id, hash) in [(fenced_instance, compatible), ("replacement", None)] {
-            *boot.lock() = (id, hash);
-            assert!(
-                refresh().await.is_empty(),
-                "unexpected readmission for {id} with {hash:?}"
-            );
-        }
-
-        *boot.lock() = ("replacement", compatible);
-        *worker.sources.lock() = json!([]);
-        assert!(
-            refresh().await.is_empty(),
-            "the source report must be usable"
-        );
-        *worker.sources.lock() = sources.clone();
-        if !static_source {
-            worker.sources.lock()["0"]["replay_endpoint"] = invalid.into();
-            assert!(refresh().await[url].provider.is_none());
-            *worker.sources.lock() = sources;
-        }
-        assert!(Arc::ptr_eq(&old, &supervisor.lifecycle_for_worker(url)));
-
-        let registration = &refresh().await[url];
+        let registrations = refresh().await;
+        let registration = registrations
+            .get(url)
+            .expect("restarted instance is eligible");
         let admitted = registration.info.as_ref().unwrap();
         assert_eq!(admitted.instance_id, initial.instance_id);
         assert_eq!(admitted.ranks, [0]);
