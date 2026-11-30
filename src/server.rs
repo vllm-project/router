@@ -867,7 +867,8 @@ fn validate_extra_generate_paths(paths: &[String]) -> std::io::Result<()> {
         let invalid_shape = path.len() < 2
             || !path.starts_with('/')
             || path.contains(['?', '#', '{', '}', '*'])
-            || path.split('/').any(|segment| segment.starts_with(':'));
+            || path.split('/').any(|segment| segment.starts_with(':'))
+            || path.parse::<http::uri::PathAndQuery>().is_err();
         let conflicts_with_builtin = RESERVED_PATHS.contains(&path.as_str())
             || path.starts_with("/v1/responses/")
             || path.starts_with("/workers/");
@@ -1450,7 +1451,9 @@ mod tests {
     fn validates_extra_generate_paths() {
         assert!(validate_extra_generate_paths(&["/custom/v1/generate".to_string()]).is_ok());
         assert!(validate_extra_generate_paths(&["/custom:generate".to_string()]).is_ok());
+        assert!(validate_extra_generate_paths(&["/custom%20v1/generate".to_string()]).is_ok());
         assert!(validate_extra_generate_paths(&["custom/v1/generate".to_string()]).is_err());
+        assert!(validate_extra_generate_paths(&["/custom v1/generate".to_string()]).is_err());
         assert!(validate_extra_generate_paths(&["/inference/v1/generate".to_string()]).is_err());
         assert!(validate_extra_generate_paths(&["/finish_session".to_string()]).is_err());
         assert!(validate_extra_generate_paths(&[

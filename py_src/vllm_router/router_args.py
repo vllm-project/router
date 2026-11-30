@@ -31,6 +31,23 @@ _RESERVED_GENERATE_PATHS = {
     "/workers",
 }
 
+_MAX_HTTP_PATH_AND_QUERY_BYTES = 65534
+_INVALID_HTTP_PATH_ASCII_BYTES = frozenset((0x3C, 0x3E, 0x60))
+
+
+def _is_valid_http_path_and_query(path: str) -> bool:
+    try:
+        encoded = path.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    if not encoded or len(encoded) > _MAX_HTTP_PATH_AND_QUERY_BYTES:
+        return False
+    return all(
+        byte >= 0x80
+        or (0x21 <= byte <= 0x7E and byte not in _INVALID_HTTP_PATH_ASCII_BYTES)
+        for byte in encoded
+    )
+
 
 @dataclasses.dataclass
 class RouterArgs:
@@ -724,6 +741,7 @@ class RouterArgs:
                 or not path.startswith("/")
                 or any(character in path for character in "?#{}*")
                 or any(segment.startswith(":") for segment in path.split("/"))
+                or not _is_valid_http_path_and_query(path)
                 or path in _RESERVED_GENERATE_PATHS
                 or path.startswith(("/v1/responses/", "/workers/"))
             ):

@@ -407,6 +407,7 @@ class TestLaunchValidation:
                 "/custom/v1/generate",
                 "/extension/generate",
                 "/custom:generate",
+                "/custom%20v1/generate",
             ]
         )
 
@@ -416,6 +417,7 @@ class TestLaunchValidation:
         "paths",
         [
             ["custom/v1/generate"],
+            ["/custom v1/generate"],
             ["/custom/{path}"],
             ["/:generate"],
             ["/custom/:generate"],
