@@ -30,8 +30,27 @@ gRPC, streaming and overlapping requests; the hybrid cases validate real
 worker cache accounting. A replacement ROCm smoke for the retired case is
 not configured.
 
-The ready GPU lane selects only `qwen3_5_4b-http` in Merge mode on the `l4_1`
-preset, using one TP=1 worker. It does not run the larger model matrix.
+The ready GPU lane has two jobs: `qwen3_5_4b-http` and
+`deepseek_v4_tiny-http`, both in Merge mode. Each job uses the `h100_1`
+preset with one TP=1 worker and carries `ready`, `H100`, `cuda`, `gpu` and
+`cards_1` marks. The other 37 scenarios carry `H20`, `cuda`, `gpu` and
+`cards_N`, where N is the total GPU count across workers; they remain manual
+acceptance cases.
+
+Select the two ready cases by hardware and CI level:
+
+```bash
+python -m pytest -q -s -p no:cacheprovider \
+  --confcutdir=tests/python/e2e/function/kv_aware \
+  --require-gpu-platform=cuda \
+  -m 'ready and H100 and cuda and cards_1' \
+  tests/python/e2e/function/kv_aware/test_kv_aware_hybrid_prefix_cache.py
+```
+
+For manual acceptance, use e.g. `-m 'H20 and cards_8'` together with `-k`
+to narrow the model or protocol. The hardware marks select scenarios; they do
+not detect the GPU SKU or change model parameters. H100 hardware validation
+is pending.
 
 The Flash Next FP8 Merge case uses TP=2, an explicit 8 GiB KV cache budget
 per GPU, and `max_num_seqs=8`. The concurrency limit keeps Mamba cache-block

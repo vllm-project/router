@@ -29,6 +29,9 @@ from tests.python.e2e.function.kv_aware.request_builder import (
     build_hybrid_prefix_requests,
     shared_prefix_length,
 )
+from tests.python.helpers.mark import hardware_marks
+
+_READY_SMOKE_CASES = {("qwen3_5_4b", "http"), ("deepseek_v4_tiny", "http")}
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _PREFIX_DECISION = re.compile(
@@ -73,7 +76,25 @@ def _hybrid_parameters(deployment: str):
             case_id = f"{name}-{protocol}"
             assert case_id not in case_ids, f"Duplicate {deployment} case: {case_id}"
             case_ids.add(case_id)
-            parameters.append(pytest.param((case, protocol, deployment), id=case_id))
+            ready = deployment == "merge" and (name, protocol) in _READY_SMOKE_CASES
+            cards = case["worker_count"] * case["worker_params"].get(
+                "tensor_parallel_size", 1
+            )
+            # The fixture owns admission, including cross-node P/D, and fails
+            # insufficient allocations. Keep hardware selection marks without
+            # the generic helper's automatic multi-card skips.
+            marks = [
+                mark
+                for mark in hardware_marks(
+                    res={"cuda": "H100" if ready else "H20"}, num_cards=cards
+                )
+                if mark.name != "skipif"
+            ]
+            if ready:
+                marks.append(pytest.mark.ready)
+            parameters.append(
+                pytest.param((case, protocol, deployment), id=case_id, marks=marks)
+            )
     return parameters
 
 
