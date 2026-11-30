@@ -51,7 +51,16 @@ pub struct LMDeployPDRouter {
     /// Keep scrapes on the first configured prefill, independent of hash-map iteration and load.
     metrics_prefill_url: Option<String>,
     /// Per-pair, single-flight P2P connection initialization.
-    p2p_pool: Arc<DashMap<ConnectionKey, Arc<OnceCell<()>>>>,
+    p2p_pool: Arc<DashMap<ConnectionKey, Arc<OnceCell<Instant>>>>,
+    /// Single-flight cold discovery; hot reads never wait for a background refresh.
+    engine_info: Arc<DashMap<String, Arc<OnceCell<Value>>>>,
+    info_refresh_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for LMDeployPDRouter {
+    fn drop(&mut self) {
+        self.info_refresh_task.abort();
+    }
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -184,19 +193,48 @@ impl LMDeployPDRouter {
             LMDeployMigrationProtocol::Nvlink => None,
         };
 
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120))
+            .build()
+            .map_err(|e| format!("Failed to build LMDeploy control-plane client: {e}"))?;
+        let engine_info = Arc::new(DashMap::<String, Arc<OnceCell<Value>>>::new());
+        let p2p_pool = Arc::new(DashMap::<ConnectionKey, Arc<OnceCell<Instant>>>::new());
+        let info_refresh_task = {
+            let (client, cache, connections) =
+                (http_client.clone(), engine_info.clone(), p2p_pool.clone());
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    let peers: Vec<_> = cache
+                        .iter()
+                        .filter(|entry| entry.value().get().is_some())
+                        .map(|entry| (entry.key().clone(), entry.value().clone()))
+                        .collect();
+                    futures_util::future::join_all(peers.into_iter().map(|(url, cell)| {
+                        Self::refresh_engine_info(
+                            client.clone(),
+                            cache.clone(),
+                            connections.clone(),
+                            url,
+                            cell,
+                        )
+                    }))
+                    .await;
+                }
+            })
+        };
         Ok(Self {
             pd_router,
-            http_client: reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(120))
-                .build()
-                .map_err(|e| format!("Failed to build LMDeploy control-plane client: {e}"))?,
+            http_client,
             policy_registry: ctx.policy_registry.clone(),
             migration_protocol,
             rdma_config,
             dummy_prefill,
             metrics_prefill_url: prefill_urls.first().cloned(),
-            p2p_pool: Arc::new(DashMap::new()),
+            p2p_pool,
+            engine_info,
+            info_refresh_task,
         })
     }
 
@@ -332,26 +370,16 @@ impl LMDeployPDRouter {
         &self,
         prefill_base_url: &str,
         decode_base_url: &str,
-    ) -> Result<(), String> {
+    ) -> Result<ConnectionKey, String> {
         let (prefill_info, decode_info) = tokio::try_join!(
-            self.fetch_engine_info(prefill_base_url),
-            self.fetch_engine_info(decode_base_url),
+            self.cached_engine_info(prefill_base_url),
+            self.cached_engine_info(decode_base_url),
         )?;
-        let epoch = |info: &Value| -> Result<String, String> {
-            if info.get("protocol_version").and_then(Value::as_u64) != Some(2) {
-                return Err("LMDeploy PD requires protocol version 2".to_string());
-            }
-            info.get("engine_epoch")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-                .ok_or_else(|| "LMDeploy engine_info is missing its incarnation".to_string())
-        };
         let key = ConnectionKey {
             prefill: prefill_base_url.to_string(),
             decode: decode_base_url.to_string(),
-            prefill_epoch: epoch(&prefill_info)?,
-            decode_epoch: epoch(&decode_info)?,
+            prefill_epoch: Self::engine_epoch(&prefill_info)?.to_owned(),
+            decode_epoch: Self::engine_epoch(&decode_info)?.to_owned(),
         };
         self.p2p_pool.retain(|existing, _| {
             existing.prefill != key.prefill || existing.decode != key.decode || existing == &key
@@ -370,21 +398,24 @@ impl LMDeployPDRouter {
                     prefill_info,
                     decode_info,
                 )
-                .await
+                .await?;
+                Ok::<_, String>(Instant::now())
             })
             .await
             .map(|_| ());
 
         if result.is_err() {
+            self.engine_info.remove(prefill_base_url);
+            self.engine_info.remove(decode_base_url);
             // Remove only the cell that failed. Another request may already have
             // replaced it with a new initialization attempt.
-            if let Entry::Occupied(entry) = self.p2p_pool.entry(key) {
+            if let Entry::Occupied(entry) = self.p2p_pool.entry(key.clone()) {
                 if Arc::ptr_eq(entry.get(), &cell) {
                     entry.remove();
                 }
             }
         }
-        result
+        result.map(|()| key)
     }
 
     async fn establish_p2p_connection(
@@ -399,6 +430,12 @@ impl LMDeployPDRouter {
             prefill_base_url, decode_base_url, self.migration_protocol
         );
 
+        let key = ConnectionKey {
+            prefill: prefill_base_url.to_owned(),
+            decode: decode_base_url.to_owned(),
+            prefill_epoch: Self::engine_epoch(&prefill_engine_info)?.to_owned(),
+            decode_epoch: Self::engine_epoch(&decode_engine_info)?.to_owned(),
+        };
         let result = async {
             let prefill_tp_size = Self::engine_tp_size(&prefill_engine_info, prefill_base_url)?;
             let decode_tp_size = Self::engine_tp_size(&decode_engine_info, decode_base_url)?;
@@ -436,8 +473,7 @@ impl LMDeployPDRouter {
         .await;
 
         if result.is_err() {
-            self.drop_p2p_connection(prefill_base_url, decode_base_url)
-                .await;
+            self.drop_p2p_connection(&key).await;
         } else {
             info!(
                 "P2P connection established successfully: prefill={}, decode={}",
@@ -447,11 +483,74 @@ impl LMDeployPDRouter {
         result
     }
 
-    /// GET {base_url}/distserve/engine_info -> DistServeEngineConfig JSON
-    async fn fetch_engine_info(&self, base_url: &str) -> Result<Value, String> {
+    fn engine_epoch(info: &Value) -> Result<&str, String> {
+        if info.get("protocol_version").and_then(Value::as_u64) != Some(2) {
+            return Err("LMDeploy PD requires protocol version 2".to_string());
+        }
+        info.get("engine_epoch")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "LMDeploy engine_info is missing its incarnation".to_string())
+    }
+
+    async fn cached_engine_info(&self, url: &str) -> Result<Value, String> {
+        let cell = self
+            .engine_info
+            .entry(url.to_owned())
+            .or_insert_with(|| Arc::new(OnceCell::new()))
+            .clone();
+        cell.get_or_try_init(|| Self::fetch_engine_info(&self.http_client, url))
+            .await
+            .cloned()
+    }
+
+    async fn refresh_engine_info(
+        client: reqwest::Client,
+        cache: Arc<DashMap<String, Arc<OnceCell<Value>>>>,
+        connections: Arc<DashMap<ConnectionKey, Arc<OnceCell<Instant>>>>,
+        url: String,
+        previous: Arc<OnceCell<Value>>,
+    ) {
+        let queried_at = Instant::now();
+        match Self::fetch_engine_info(&client, &url).await {
+            Ok(value) => {
+                // Removal or a newer refresh wins over this in-flight query.
+                if let Entry::Occupied(mut entry) = cache.entry(url.clone()) {
+                    if Arc::ptr_eq(entry.get(), &previous) {
+                        let epoch = value["engine_epoch"].as_str().unwrap();
+                        let peers = value.get("control_peers").and_then(Value::as_object);
+                        connections.retain(|key, connected| {
+                            let (local_epoch, remote, remote_epoch) = if key.prefill == url {
+                                (&key.prefill_epoch, &key.decode, &key.decode_epoch)
+                            } else if key.decode == url {
+                                (&key.decode_epoch, &key.prefill, &key.prefill_epoch)
+                            } else {
+                                return true;
+                            };
+                            if local_epoch != epoch {
+                                return false;
+                            }
+                            // A query started before this handshake cannot disprove it.
+                            if connected.get().is_some_and(|at| *at <= queried_at) {
+                                if let Some(peers) = peers {
+                                    return peers.get(remote).and_then(Value::as_str)
+                                        == Some(remote_epoch.as_str());
+                                }
+                            }
+                            true
+                        });
+                        entry.insert(Arc::new(OnceCell::new_with(Some(value))));
+                    }
+                }
+            }
+            Err(error) => warn!("LMDeploy engine_info refresh failed for {}: {}", url, error),
+        }
+    }
+
+    /// GET {base_url}/distserve/engine_info, only for discovery/refresh.
+    async fn fetch_engine_info(client: &reqwest::Client, base_url: &str) -> Result<Value, String> {
         let url = format!("{}/distserve/engine_info", base_url);
-        let resp = self
-            .http_client
+        let resp = client
             .get(&url)
             .send()
             .await
@@ -465,7 +564,10 @@ impl LMDeployPDRouter {
             .json::<Value>()
             .await
             .map_err(|e| format!("Failed to parse engine_info from {}: {}", url, e))?;
-        Self::parse_engine_info_value(value)
+        let value = Self::parse_engine_info_value(value)?;
+        Self::engine_epoch(&value)?;
+        Self::engine_tp_size(&value, base_url)?;
+        Ok(value)
     }
 
     fn parse_engine_info_value(value: Value) -> Result<Value, String> {
@@ -594,19 +696,28 @@ impl LMDeployPDRouter {
         Ok(())
     }
 
-    async fn drop_p2p_connection(&self, prefill_base_url: &str, decode_base_url: &str) {
-        let requests = [
-            (prefill_base_url, decode_base_url),
-            (decode_base_url, prefill_base_url),
-        ];
-        for (local, remote) in requests {
+    async fn drop_p2p_connection(&self, key: &ConnectionKey) {
+        for (local, remote, epoch, remote_epoch) in [
+            (
+                &key.prefill,
+                &key.decode,
+                &key.prefill_epoch,
+                &key.decode_epoch,
+            ),
+            (
+                &key.decode,
+                &key.prefill,
+                &key.decode_epoch,
+                &key.prefill_epoch,
+            ),
+        ] {
             let url = format!("{}/distserve/p2p_drop_connect", local);
             if let Err(error) = self
                 .http_client
                 .post(&url)
                 .json(&json!({
-                    "engine_id": local,
-                    "remote_engine_id": remote,
+                    "engine_id": local, "remote_engine_id": remote,
+                    "engine_epoch": epoch, "remote_engine_epoch": remote_epoch,
                 }))
                 .send()
                 .await
@@ -616,30 +727,22 @@ impl LMDeployPDRouter {
         }
     }
 
-    async fn invalidate_p2p_connection(&self, prefill_base_url: &str, decode_base_url: &str) {
-        self.p2p_pool
-            .retain(|key, _| key.prefill != prefill_base_url || key.decode != decode_base_url);
-        self.drop_p2p_connection(prefill_base_url, decode_base_url)
-            .await;
-    }
-
     fn invalidate_worker_connections(&self, worker_url: &str) {
+        self.engine_info.remove(worker_url);
         self.p2p_pool
             .retain(|key, _| key.prefill != worker_url && key.decode != worker_url);
     }
 
     async fn invalidate_worker_connections_and_drop(&self, worker_url: &str) {
-        let keys: Vec<(String, String)> = self
+        let keys: Vec<_> = self
             .p2p_pool
             .iter()
-            .filter(|entry| {
-                let key = entry.key();
-                key.prefill == worker_url || key.decode == worker_url
-            })
-            .map(|entry| (entry.key().prefill.clone(), entry.key().decode.clone()))
+            .filter(|entry| entry.key().prefill == worker_url || entry.key().decode == worker_url)
+            .map(|entry| entry.key().clone())
             .collect();
-        for (prefill, decode) in keys {
-            self.invalidate_p2p_connection(&prefill, &decode).await;
+        self.invalidate_worker_connections(worker_url);
+        for key in keys {
+            self.drop_p2p_connection(&key).await;
         }
     }
 
@@ -692,18 +795,18 @@ impl LMDeployPDRouter {
 
             // Establish the transport before preserving a prefill cache. This avoids
             // retaining KV blocks when the control-plane handshake itself fails.
-            if let Err(message) = self
+            let connection = self
                 .ensure_p2p_connection(&prefill_base_url, &decode_base_url)
                 .await
-            {
-                RouterMetrics::record_pd_prefill_error(&prefill_base_url);
-                return Err(PDRouterError::NetworkError {
-                    message: format!(
-                        "P2P connection setup failed for ({}, {}): {}",
-                        prefill_base_url, decode_base_url, message
-                    ),
-                });
-            }
+                .map_err(|message| {
+                    RouterMetrics::record_pd_prefill_error(&prefill_base_url);
+                    PDRouterError::NetworkError {
+                        message: format!(
+                            "P2P connection setup failed for ({}, {}): {}",
+                            prefill_base_url, decode_base_url, message
+                        ),
+                    }
+                })?;
 
             if profile_phases {
                 info!(target: "vllm_router_rs::lmdeploy_pd_profile", %request_id, phase = "connect",
@@ -750,6 +853,9 @@ impl LMDeployPDRouter {
             {
                 Ok(response) => response,
                 Err(error) => {
+                    if error.is_connect() {
+                        self.engine_info.remove(&prefill_base_url);
+                    }
                     prefill_worker.decrement_load();
                     RouterMetrics::record_pd_prefill_error(&prefill_base_url);
                     return Err(PDRouterError::NetworkError {
@@ -785,6 +891,9 @@ impl LMDeployPDRouter {
             }
 
             if !prefill_status.is_success() {
+                if prefill_status == StatusCode::CONFLICT || prefill_status.is_server_error() {
+                    self.engine_info.remove(&prefill_base_url);
+                }
                 RouterMetrics::record_pd_prefill_error(&prefill_base_url);
                 return Err(PDRouterError::NetworkError {
                     message: format!(
@@ -821,6 +930,21 @@ impl LMDeployPDRouter {
                 session_id,
                 handoff,
             );
+            if let Some(handoff) = cache_guard.handoff.as_ref() {
+                if handoff["engine_epoch"].as_str() != Some(connection.prefill_epoch.as_str()) {
+                    self.engine_info.remove(&prefill_base_url);
+                    let refreshed = self
+                        .ensure_p2p_connection(&prefill_base_url, &decode_base_url)
+                        .await
+                        .map_err(|message| PDRouterError::NetworkError { message })?;
+                    if handoff["engine_epoch"].as_str() != Some(refreshed.prefill_epoch.as_str()) {
+                        return Err(PDRouterError::NetworkError {
+                            message: "Prefill incarnation changed after publishing this handoff"
+                                .into(),
+                        });
+                    }
+                }
+            }
             let mut migration_request = self
                 .build_migration_request(&prefill_base_url, &prefill_response_json)
                 .map_err(|message| {
@@ -883,9 +1007,10 @@ impl LMDeployPDRouter {
             Ok(resp) => resp,
             Err(e) => {
                 decode_worker.decrement_load();
-                if !self.dummy_prefill {
-                    self.invalidate_p2p_connection(&prefill_base_url, &decode_base_url)
-                        .await;
+                if e.is_connect() {
+                    // An HTTP connection failure warrants rediscovery, not tearing
+                    // down the ZMQ channel used by unrelated transfers.
+                    self.engine_info.remove(&decode_base_url);
                 }
                 let full_error = error_chain(&e);
                 let duration = start_time.elapsed();
@@ -909,9 +1034,9 @@ impl LMDeployPDRouter {
                 total_ms = start_time.elapsed().as_secs_f64() * 1000.0, %status);
         }
 
-        if !status.is_success() && !self.dummy_prefill {
-            self.invalidate_p2p_connection(&prefill_base_url, &decode_base_url)
-                .await;
+        if status == StatusCode::CONFLICT || status.is_server_error() {
+            // Rediscover on the next request. Only an epoch change rebuilds P2P.
+            self.engine_info.remove(&decode_base_url);
         }
 
         let duration = start_time.elapsed();
@@ -1388,6 +1513,227 @@ impl WorkerManagement for LMDeployPDRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct PeerState {
+        epoch: std::sync::RwLock<String>,
+        controls: std::sync::RwLock<HashMap<String, String>>,
+        infos: std::sync::atomic::AtomicUsize,
+        initializes: std::sync::atomic::AtomicUsize,
+        connects: std::sync::atomic::AtomicUsize,
+        drops: std::sync::atomic::AtomicUsize,
+        revokes: std::sync::atomic::AtomicUsize,
+        decode_status: std::sync::atomic::AtomicU16,
+        block_info: std::sync::atomic::AtomicBool,
+        info_started: tokio::sync::Notify,
+        info_resume: tokio::sync::Notify,
+    }
+
+    async fn peer_server() -> (String, Arc<PeerState>, tokio::task::JoinHandle<()>) {
+        use axum::{
+            extract::State,
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::sync::atomic::Ordering::SeqCst;
+        let state = Arc::new(PeerState::default());
+        *state.epoch.write().unwrap() = Uuid::new_v4().to_string();
+        state.decode_status.store(200, SeqCst);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route("/distserve/engine_info", get(|State(s): State<Arc<PeerState>>| async move {
+                s.infos.fetch_add(1, SeqCst);
+                if s.block_info.load(SeqCst) {
+                    s.info_started.notify_one();
+                    s.info_resume.notified().await;
+                }
+                Json(json!({"tp_size":1,"protocol_version":2,"engine_epoch":*s.epoch.read().unwrap(), "control_peers":*s.controls.read().unwrap()}))
+            }))
+            .route("/distserve/p2p_initialize", post(|State(s): State<Arc<PeerState>>, Json(body): Json<Value>| async move {
+                s.initializes.fetch_add(1, SeqCst);
+                s.controls.write().unwrap().insert(body["remote_engine_id"].as_str().unwrap().into(),
+                    body["remote_engine_config"]["engine_epoch"].as_str().unwrap().into());
+                Json(json!({"status":1,"engine_endpoint_info":{"zmq_address":"tcp://peer:1"},
+                            "kvtransfer_endpoint_info":[]}))
+            }))
+            .route("/distserve/p2p_connect", post(|State(s): State<Arc<PeerState>>| async move {
+                s.connects.fetch_add(1, SeqCst);
+                Json(json!({"status":1}))
+            }))
+            .route("/distserve/p2p_drop_connect", post(|State(s): State<Arc<PeerState>>, Json(body): Json<Value>| async move {
+                assert!(body["engine_epoch"].is_string() && body["remote_engine_epoch"].is_string());
+                s.drops.fetch_add(1, SeqCst);
+                Json(json!({"success":true}))
+            }))
+            .route("/distserve/pd_control", post(|State(s): State<Arc<PeerState>>| async move {
+                s.revokes.fetch_add(1, SeqCst);
+                Json(json!({"status":"SUCCESS"}))
+            }))
+            .route("/v1/chat/completions", post(|State(s): State<Arc<PeerState>>, Json(body): Json<Value>| async move {
+                if body["pd_prefill"] == true {
+                    Json(json!({"prompt_token_ids":[1,2],"pd_handoff":{
+                        "version":4,"transfer_id":Uuid::new_v4().to_string(),"session_id":1,
+                        "engine_epoch":*s.epoch.read().unwrap()}})).into_response()
+                } else {
+                    (StatusCode::from_u16(s.decode_status.load(SeqCst)).unwrap(), Json(json!({"result":"ok"}))).into_response()
+                }
+            })).with_state(state.clone());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, state, task)
+    }
+
+    #[tokio::test]
+    async fn hot_connections_skip_discovery_and_refresh_rebuilds_only_new_epochs() {
+        use crate::{config::RouterConfig, server::AppContext};
+        use std::sync::atomic::Ordering::SeqCst;
+        let (p, ps, pt) = peer_server().await;
+        let (d, ds, dt) = peer_server().await;
+        let ctx = Arc::new(
+            AppContext::new(
+                RouterConfig::default(),
+                reqwest::Client::new(),
+                10,
+                None,
+                vec![],
+            )
+            .unwrap(),
+        );
+        let router = LMDeployPDRouter::new(
+            vec![p.clone()],
+            vec![d.clone()],
+            LMDeployMigrationProtocol::Rdma,
+            None,
+            false,
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let results =
+            futures_util::future::join_all((0..20).map(|_| router.ensure_p2p_connection(&p, &d)))
+                .await;
+        assert!(results.iter().all(Result::is_ok));
+        for peer in [&ps, &ds] {
+            assert_eq!(peer.infos.load(SeqCst), 1);
+            assert_eq!(peer.initializes.load(SeqCst), 1);
+            assert_eq!(peer.connects.load(SeqCst), 1);
+        }
+        // A slow periodic query cannot put a hot request back on the HTTP critical path.
+        ds.block_info.store(true, SeqCst);
+        let cell = router.engine_info.get(&d).unwrap().clone();
+        let refresh = tokio::spawn(LMDeployPDRouter::refresh_engine_info(
+            router.http_client.clone(),
+            router.engine_info.clone(),
+            router.p2p_pool.clone(),
+            d.clone(),
+            cell,
+        ));
+        ds.info_started.notified().await;
+        tokio::time::timeout(Duration::from_secs(1), router.ensure_p2p_connection(&p, &d))
+            .await
+            .unwrap()
+            .unwrap();
+        *ds.epoch.write().unwrap() = "restarted".into();
+        ds.block_info.store(false, SeqCst);
+        ds.info_resume.notify_one();
+        refresh.await.unwrap();
+        assert!(router.p2p_pool.is_empty());
+        let key = router.ensure_p2p_connection(&p, &d).await.unwrap();
+        assert_eq!(key.decode_epoch, "restarted");
+        assert_eq!(ps.infos.load(SeqCst), 1);
+        assert_eq!(ds.infos.load(SeqCst), 2);
+        assert_eq!(ps.initializes.load(SeqCst), 2);
+        assert_eq!(ds.initializes.load(SeqCst), 2);
+        assert_eq!(ps.drops.load(SeqCst) + ds.drops.load(SeqCst), 0);
+        ds.controls.write().unwrap().remove(&p);
+        let cell = router.engine_info.get(&d).unwrap().clone();
+        LMDeployPDRouter::refresh_engine_info(
+            router.http_client.clone(),
+            router.engine_info.clone(),
+            router.p2p_pool.clone(),
+            d.clone(),
+            cell,
+        )
+        .await;
+        assert!(router.p2p_pool.is_empty());
+        router.ensure_p2p_connection(&p, &d).await.unwrap();
+        assert_eq!(ds.initializes.load(SeqCst), 3);
+        pt.abort();
+        dt.abort();
+    }
+
+    #[tokio::test]
+    async fn request_errors_preserve_shared_connection_and_handoff_detects_restart() {
+        use crate::{config::RouterConfig, server::AppContext};
+        use std::sync::atomic::Ordering::SeqCst;
+        let (p, ps, pt) = peer_server().await;
+        let (d, ds, dt) = peer_server().await;
+        let ctx = Arc::new(
+            AppContext::new(
+                RouterConfig::default(),
+                reqwest::Client::new(),
+                10,
+                None,
+                vec![],
+            )
+            .unwrap(),
+        );
+        let router = LMDeployPDRouter::new(
+            vec![p.clone()],
+            vec![d.clone()],
+            LMDeployMigrationProtocol::Rdma,
+            None,
+            false,
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let pw = ctx.worker_registry.get_prefill_workers()[0].clone();
+        let dw = ctx.worker_registry.get_decode_workers()[0].clone();
+        for status in [200, 400, 429, 500, 200] {
+            ds.decode_status.store(status, SeqCst);
+            let response = router
+                .process_lmd_two_stage_request(
+                    json!({"messages":[{"role":"user","content":"hi"}],"max_tokens":2}),
+                    Some(pw.clone()),
+                    dw.clone(),
+                    "/v1/chat/completions",
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status);
+        }
+        for peer in [&ps, &ds] {
+            assert_eq!(peer.initializes.load(SeqCst), 1);
+            assert_eq!(peer.drops.load(SeqCst), 0);
+        }
+        // A P restart between metadata checks is also visible in the actual handoff.
+        *ps.epoch.write().unwrap() = "new-prefill".into();
+        router
+            .process_lmd_two_stage_request(
+                json!({"messages":[{"role":"user","content":"hi"}]}),
+                Some(pw),
+                dw,
+                "/v1/chat/completions",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ps.initializes.load(SeqCst), 2);
+        assert_eq!(ds.initializes.load(SeqCst), 2);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while ps.revokes.load(SeqCst) < 6 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(ps.drops.load(SeqCst) + ds.drops.load(SeqCst), 0);
+        pt.abort();
+        dt.abort();
+    }
 
     #[tokio::test]
     async fn metrics_stays_on_first_configured_prefill() {
