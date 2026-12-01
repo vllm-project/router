@@ -86,6 +86,7 @@ struct Router {
     worker_urls: Vec<String>,
     policy: config::RoutingPolicy,
     kv_aware_session_affinity_ttl_secs: Option<u64>,
+    pd_prefill_bypass: routers::http::vllm_pd_router::PdPrefillBypassConfig,
     pd_kv_events: Vec<String>,
     kv_event_source: Vec<String>,
     kv_event_replay_source: Vec<String>,
@@ -383,6 +384,11 @@ impl Router {
         kv_penalty_external = 0.6,
         kv_penalty_disk = 0.3,
         kv_aware_session_affinity_ttl_secs = None,
+        pd_prefill_bypass = false,
+        pd_prefill_bypass_max_tokens = None,
+        pd_prefill_bypass_max_ratio = 0.7,
+        pd_prefill_bypass_policy = "short_suffix".to_string(),
+        pd_prefill_bypass_p_busy_requests = None,
         pd_kv_events = vec![],
         kv_event_source = vec![],
         kv_event_replay_source = vec![],
@@ -391,7 +397,9 @@ impl Router {
         kv_event_strict_recovery = false,
         kv_hybrid_layout = None,
         kv_event_topic = vec![],
-        pd_pair = vec![]
+        pd_pair = vec![],
+        pd_prefill_bypass_p_busy_token_ratio = None,
+        pd_prefill_bypass_p_token_capacity = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -463,6 +471,11 @@ impl Router {
         kv_penalty_external: f64,
         kv_penalty_disk: f64,
         kv_aware_session_affinity_ttl_secs: Option<u64>,
+        pd_prefill_bypass: bool,
+        pd_prefill_bypass_max_tokens: Option<usize>,
+        pd_prefill_bypass_max_ratio: f64,
+        pd_prefill_bypass_policy: String,
+        pd_prefill_bypass_p_busy_requests: Option<usize>,
         pd_kv_events: Vec<String>,
         kv_event_source: Vec<String>,
         kv_event_replay_source: Vec<String>,
@@ -472,6 +485,8 @@ impl Router {
         kv_hybrid_layout: Option<std::path::PathBuf>,
         kv_event_topic: Vec<String>,
         pd_pair: Vec<String>,
+        pd_prefill_bypass_p_busy_token_ratio: Option<f64>,
+        pd_prefill_bypass_p_token_capacity: Option<u64>,
     ) -> PyResult<Self> {
         if wasm_middleware_sha256
             .as_deref()
@@ -507,6 +522,16 @@ impl Router {
             worker_urls,
             policy,
             kv_aware_session_affinity_ttl_secs,
+            pd_prefill_bypass: routers::http::vllm_pd_router::PdPrefillBypassConfig {
+                enabled: pd_prefill_bypass,
+                max_tokens: pd_prefill_bypass_max_tokens,
+                max_ratio: pd_prefill_bypass_max_ratio,
+                policy: clap::ValueEnum::from_str(&pd_prefill_bypass_policy, false)
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?,
+                p_busy_requests: pd_prefill_bypass_p_busy_requests,
+                p_busy_token_ratio: pd_prefill_bypass_p_busy_token_ratio,
+                p_token_capacity: pd_prefill_bypass_p_token_capacity,
+            },
             pd_kv_events,
             kv_event_source,
             kv_event_replay_source,
@@ -621,6 +646,7 @@ impl Router {
         // Block on the async startup function
         runtime.block_on(async move {
             server::startup(server::ServerConfig {
+                pd_prefill_bypass: self.pd_prefill_bypass,
                 host: self.host.clone(),
                 port: self.port,
                 router_config,
