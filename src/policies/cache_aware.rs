@@ -237,10 +237,11 @@ impl CacheAwarePolicy {
     }
 
     /// Test-only read of the affinity credit `tenant` holds for the chars of
-    /// `request_text`, scanning every model tree the same way
-    /// [`Self::remove_worker_by_url`] does. Zero means the tenant holds no
-    /// credit anywhere (evicted, or never inserted). Does not touch LRU state.
+    /// `request_text`, scanned across every model tree. Zero means the tenant
+    /// holds no credit anywhere (evicted, or never inserted). Does not touch
+    /// LRU state.
     #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn tenant_prefix_credit(&self, request_text: &str, tenant: &str) -> usize {
         self.trees
             .iter()

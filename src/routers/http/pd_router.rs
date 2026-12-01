@@ -1102,21 +1102,15 @@ impl PdRouterBase {
         match worker_arc.worker_type() {
             WorkerType::Prefill { .. } => self.add_prefill_role_tenant(worker_arc.as_ref()),
             WorkerType::Decode => self.add_decode_role_tenant(worker_arc.as_ref()),
+            // Only Prefill and Decode track role-specific policy trees;
+            // Regular workers register through the general per-model
+            // policy refreshed above.
             _ => {}
         }
     }
 
-    /// Register the added worker as a root tenant in the prefill ROLE
-    /// policy instance. Under Kubernetes service discovery workers
-    /// register only after router construction, so the constructor-time
-    /// role-policy init (which the direct-URL branch performs) never runs
-    /// for them, and `register_and_notify` only refreshed the general
-    /// per-model policy: the role-specific cache_aware trees would stay
-    /// empty forever and every PD selection falls into the no-affinity
-    /// random arm (see #468). Registering exactly the one added worker,
-    /// instead of re-initializing from the whole pool, keeps each
-    /// registration O(1), touches neither other models nor the unchanged
-    /// role, and never disturbs tenants already bound in a tree.
+    /// Registers exactly this worker as a root tenant in the prefill role
+    /// policy, without re-walking the pool.
     fn add_prefill_role_tenant(&self, worker: &dyn Worker) {
         self.add_role_policy_tenant(self.policy_registry.get_prefill_policy().as_ref(), worker);
     }
@@ -1207,7 +1201,8 @@ impl PdRouterBase {
                     }
                 }
             }
-            info!("Removed prefill server: {}", url);
+            let removed_role = if decode { "decode" } else { "prefill" };
+            info!("Removed {} server: {}", removed_role, url);
             match removed.worker_type() {
                 WorkerType::Prefill { .. } => self.evict_prefill_role_tenants(url),
                 WorkerType::Decode => self.evict_decode_role_tenants(url),
@@ -1246,7 +1241,8 @@ impl PdRouterBase {
                     }
                 }
             }
-            info!("Removed decode server: {}", url);
+            let removed_role = if decode { "decode" } else { "prefill" };
+            info!("Removed {} server: {}", removed_role, url);
             match removed.worker_type() {
                 WorkerType::Prefill { .. } => self.evict_prefill_role_tenants(url),
                 WorkerType::Decode => self.evict_decode_role_tenants(url),
@@ -1283,7 +1279,7 @@ impl PdRouterBase {
                     // returned, as the exact-URL paths do.
                     let model_id = removed.model_id().to_string();
                     let decode = matches!(removed.worker_type(), WorkerType::Decode);
-                    self.unregister_kv_worker(w.url(), decode).await;
+                    self.unregister_kv_worker(removed.url(), decode).await;
                     self.policy_registry.on_worker_removed(&model_id);
                     if let Some(policy) = self.policy_registry.get_policy(&model_id) {
                         if policy.name() == "cache_aware" {
@@ -1291,16 +1287,16 @@ impl PdRouterBase {
                                 .as_any()
                                 .downcast_ref::<crate::policies::CacheAwarePolicy>(
                             ) {
-                                cache_aware.remove_worker_by_url(w.url());
+                                cache_aware.remove_worker_by_url(removed.url());
                             }
                         }
                     }
                     match removed.worker_type() {
                         WorkerType::Prefill { .. } => {
-                            self.evict_prefill_role_tenants(w.url());
+                            self.evict_prefill_role_tenants(removed.url());
                         }
                         WorkerType::Decode => {
-                            self.evict_decode_role_tenants(w.url());
+                            self.evict_decode_role_tenants(removed.url());
                         }
                         _ => {}
                     }
