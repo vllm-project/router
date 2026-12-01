@@ -176,8 +176,8 @@ For KV-aware Decode, add `--decode-policy kv_aware` and run the event setup on D
 
 #### Prefill bypass
 
-Pass all `--pd-prefill-bypass-*` flags to Router. Set
-`--pd-prefill-bypass-policy short_suffix` to enable bypass with the default
+Pass all `--pd-bypass-*` flags to Router. Set
+`--pd-bypass-policy short_suffix` to enable bypass with the default
 thresholds. Omit the policy to leave bypass off. Bypass requires sequential
 NIXL P/D, `--decode-policy kv_aware`, and HTTP or gRPC Decode workers that report
 their own KV event sources and support local prefill. Router uses standard P/D
@@ -194,18 +194,18 @@ that can reuse the prompt prefix.
 
 | Router option | Applies to | Default and effect |
 | --- | --- | --- |
-| `--pd-prefill-bypass-max-tokens` | **D** | Fewer than 2,048 uncached tokens for every policy. |
-| `--pd-prefill-bypass-max-ratio` | **D** | Less than 70% uncached for the short-suffix check. |
-| `--pd-prefill-bypass-p-busy-token-ratio` | **P** | Unset. Marks P busy when active Prefill tokens exceed this fraction of the selected rank's batch token budget. |
-| `--pd-prefill-bypass-p-token-capacity` | **P** | Uses the worker-reported budget. Set a shared per-rank budget to override it. |
+| `--pd-bypass-d-max-tokens` | **D** | Fewer than 2,048 uncached tokens for every policy. |
+| `--pd-bypass-d-max-ratio` | **D** | Less than 70% uncached for the short-suffix check. |
+| `--pd-bypass-p-busy-ratio` | **P** | Unset. Marks P busy when active Prefill tokens exceed this fraction of the selected rank's batch token budget. |
+| `--pd-bypass-p-capacity` | **P** | Uses the worker-reported budget. Set a shared per-rank budget to override it. |
 
 With no P load threshold, `busy_prefill` uses standard P/D and
 `short_suffix_or_busy_prefill` uses the short-suffix check. This example marks
 P busy above 80% of its budget.
 
 ```bash
---pd-prefill-bypass-policy busy_prefill \
---pd-prefill-bypass-p-busy-token-ratio 0.8
+--pd-bypass-policy busy_prefill \
+--pd-bypass-p-busy-ratio 0.8
 ```
 
 The P load check needs a known budget. `--max-num-batched-tokens` sets this

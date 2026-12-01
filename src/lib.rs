@@ -405,11 +405,11 @@ impl Router {
         kv_hybrid_layout = None,
         kv_event_topic = vec![],
         pd_pair = vec![],
-        pd_prefill_bypass_max_tokens = None,
-        pd_prefill_bypass_max_ratio = 0.7,
-        pd_prefill_bypass_policy = None,
-        pd_prefill_bypass_p_busy_token_ratio = None,
-        pd_prefill_bypass_p_token_capacity = None
+        pd_bypass_d_max_tokens = None,
+        pd_bypass_d_max_ratio = 0.7,
+        pd_bypass_policy = None,
+        pd_bypass_p_busy_ratio = None,
+        pd_bypass_p_capacity = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -491,11 +491,11 @@ impl Router {
         kv_hybrid_layout: Option<std::path::PathBuf>,
         kv_event_topic: Vec<String>,
         pd_pair: Vec<String>,
-        pd_prefill_bypass_max_tokens: Option<usize>,
-        pd_prefill_bypass_max_ratio: f64,
-        pd_prefill_bypass_policy: Option<String>,
-        pd_prefill_bypass_p_busy_token_ratio: Option<f64>,
-        pd_prefill_bypass_p_token_capacity: Option<u64>,
+        pd_bypass_d_max_tokens: Option<usize>,
+        pd_bypass_d_max_ratio: f64,
+        pd_bypass_policy: Option<String>,
+        pd_bypass_p_busy_ratio: Option<f64>,
+        pd_bypass_p_capacity: Option<u64>,
     ) -> PyResult<Self> {
         if wasm_middleware_sha256
             .as_deref()
@@ -523,15 +523,15 @@ impl Router {
             kv_penalty_disk,
             kv_aware_session_affinity_ttl_secs,
             pd_prefill_bypass: routers::http::vllm_pd_router::PdPrefillBypassConfig {
-                max_tokens: pd_prefill_bypass_max_tokens,
-                max_ratio: pd_prefill_bypass_max_ratio,
-                policy: pd_prefill_bypass_policy
+                max_tokens: pd_bypass_d_max_tokens,
+                max_ratio: pd_bypass_d_max_ratio,
+                policy: pd_bypass_policy
                     .as_deref()
                     .map(|policy| clap::ValueEnum::from_str(policy, false))
                     .transpose()
                     .map_err(pyo3::exceptions::PyValueError::new_err)?,
-                p_busy_token_ratio: pd_prefill_bypass_p_busy_token_ratio,
-                p_token_capacity: pd_prefill_bypass_p_token_capacity,
+                p_busy_token_ratio: pd_bypass_p_busy_ratio,
+                p_token_capacity: pd_bypass_p_capacity,
             },
             pd_kv_events,
             kv_event_source,

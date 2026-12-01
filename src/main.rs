@@ -211,19 +211,19 @@ struct CliArgs {
     kv_aware_session_affinity_ttl_secs: Option<u64>,
     /// D-side uncached token limit for all bypass policies (exclusive, default 2048).
     #[arg(long)]
-    pd_prefill_bypass_max_tokens: Option<usize>,
+    pd_bypass_d_max_tokens: Option<usize>,
     /// D-side uncached prompt fraction limit for short-suffix checks (exclusive).
     #[arg(long, default_value_t = 0.7)]
-    pd_prefill_bypass_max_ratio: f64,
+    pd_bypass_d_max_ratio: f64,
     /// Router bypass policy. Unset leaves bypass off.
     #[arg(long, value_parser = ["short_suffix", "busy_prefill", "short_suffix_or_busy_prefill"])]
-    pd_prefill_bypass_policy: Option<String>,
+    pd_bypass_policy: Option<String>,
     /// P-side busy threshold for active tokens as a fraction of the batch budget.
     #[arg(long)]
-    pd_prefill_bypass_p_busy_token_ratio: Option<f64>,
+    pd_bypass_p_busy_ratio: Option<f64>,
     /// P-side batch token budget per rank. Overrides the worker-reported value.
     #[arg(long)]
-    pd_prefill_bypass_p_token_capacity: Option<u64>,
+    pd_bypass_p_capacity: Option<u64>,
     /// Static KV event publishers for regular kv_aware workers.
     #[arg(long = "kv-event-source", action = ArgAction::Append, value_name = "WORKER_URL=ENDPOINT[,ENDPOINT...]")]
     kv_event_source: Vec<String>,
@@ -735,22 +735,22 @@ impl CliArgs {
         use vllm_router_rs::routers::http::vllm_pd_router::PdPrefillBypassConfig;
 
         let policy = self
-            .pd_prefill_bypass_policy
+            .pd_bypass_policy
             .as_deref()
             .map(|value| {
                 ValueEnum::from_str(value, false).map_err(|reason| ConfigError::InvalidValue {
-                    field: "pd-prefill-bypass-policy".to_string(),
+                    field: "pd-bypass-policy".to_string(),
                     value: value.to_owned(),
                     reason,
                 })
             })
             .transpose()?;
         Ok(PdPrefillBypassConfig {
-            max_tokens: self.pd_prefill_bypass_max_tokens,
-            max_ratio: self.pd_prefill_bypass_max_ratio,
+            max_tokens: self.pd_bypass_d_max_tokens,
+            max_ratio: self.pd_bypass_d_max_ratio,
             policy,
-            p_busy_token_ratio: self.pd_prefill_bypass_p_busy_token_ratio,
-            p_token_capacity: self.pd_prefill_bypass_p_token_capacity,
+            p_busy_token_ratio: self.pd_bypass_p_busy_ratio,
+            p_token_capacity: self.pd_bypass_p_capacity,
         })
     }
 
@@ -1064,13 +1064,13 @@ mod tests {
             "vllm-router",
             "--policy",
             "kv_aware",
-            "--pd-prefill-bypass-max-tokens",
+            "--pd-bypass-d-max-tokens",
             "256",
-            "--pd-prefill-bypass-max-ratio",
+            "--pd-bypass-d-max-ratio",
             "0.25",
-            "--pd-prefill-bypass-policy",
+            "--pd-bypass-policy",
             "short_suffix_or_busy_prefill",
-            "--pd-prefill-bypass-p-busy-token-ratio",
+            "--pd-bypass-p-busy-ratio",
             "0.8",
         ])
         .unwrap();
@@ -1085,9 +1085,9 @@ mod tests {
         assert_eq!(bypass.p_busy_token_ratio, Some(0.8));
         let thresholds_only = CliArgs::try_parse_from([
             "vllm-router",
-            "--pd-prefill-bypass-max-tokens",
+            "--pd-bypass-d-max-tokens",
             "256",
-            "--pd-prefill-bypass-p-token-capacity",
+            "--pd-bypass-p-capacity",
             "8192",
         ])
         .unwrap()
@@ -1096,7 +1096,7 @@ mod tests {
         assert_eq!(thresholds_only.policy, None);
         assert_eq!(thresholds_only.p_token_capacity, Some(8192));
         let defaults =
-            CliArgs::try_parse_from(["vllm-router", "--pd-prefill-bypass-policy", "short_suffix"])
+            CliArgs::try_parse_from(["vllm-router", "--pd-bypass-policy", "short_suffix"])
                 .unwrap()
                 .prefill_bypass_config()
                 .unwrap();

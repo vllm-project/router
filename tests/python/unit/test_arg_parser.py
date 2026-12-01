@@ -28,27 +28,25 @@ class TestKvLauncherArgs:
         args = RouterArgs.from_cli_args(
             parser.parse_args([]), use_router_prefix=use_prefix
         )
-        assert args.pd_prefill_bypass_policy is None
+        assert args.pd_bypass_policy is None
 
-        threshold = parser.parse_args(
-            [f"--{prefix}pd-prefill-bypass-max-tokens", "512"]
-        )
+        threshold = parser.parse_args([f"--{prefix}pd-bypass-d-max-tokens", "512"])
         args = RouterArgs.from_cli_args(threshold, use_router_prefix=use_prefix)
-        assert args.pd_prefill_bypass_max_tokens == 512
-        assert args.pd_prefill_bypass_policy is None
+        assert args.pd_bypass_d_max_tokens == 512
+        assert args.pd_bypass_policy is None
 
         policy = parser.parse_args(
             [
-                f"--{prefix}pd-prefill-bypass-policy",
+                f"--{prefix}pd-bypass-policy",
                 "busy_prefill",
-                f"--{prefix}pd-prefill-bypass-p-busy-token-ratio",
+                f"--{prefix}pd-bypass-p-busy-ratio",
                 "0.8",
             ]
         )
         args = RouterArgs.from_cli_args(policy, use_router_prefix=use_prefix)
-        assert args.pd_prefill_bypass_policy == "busy_prefill"
-        assert args.pd_prefill_bypass_p_busy_token_ratio == 0.8
-        assert args.pd_prefill_bypass_p_token_capacity is None
+        assert args.pd_bypass_policy == "busy_prefill"
+        assert args.pd_bypass_p_busy_ratio == 0.8
+        assert args.pd_bypass_p_capacity is None
 
     def test_prefill_bypass_preserves_positional_arguments(self):
         sources = ["http://p:8000=tcp://p:5557"]
@@ -66,7 +64,7 @@ class TestKvLauncherArgs:
         assert params[params.index("pd_pair") + 1 :] == [
             name
             for name in signature(RouterArgs).parameters
-            if name.startswith("pd_prefill_bypass")
+            if name.startswith("pd_bypass_")
         ]
 
     def test_defaults(self):

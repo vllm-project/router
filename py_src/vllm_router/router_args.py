@@ -109,11 +109,11 @@ class RouterArgs:
     disable_circuit_breaker: bool = False
 
     # Prefill bypass configuration
-    pd_prefill_bypass_max_tokens: Optional[int] = None
-    pd_prefill_bypass_max_ratio: float = 0.7
-    pd_prefill_bypass_policy: Optional[str] = None
-    pd_prefill_bypass_p_busy_token_ratio: Optional[float] = None
-    pd_prefill_bypass_p_token_capacity: Optional[int] = None
+    pd_bypass_d_max_tokens: Optional[int] = None
+    pd_bypass_d_max_ratio: float = 0.7
+    pd_bypass_policy: Optional[str] = None
+    pd_bypass_p_busy_ratio: Optional[float] = None
+    pd_bypass_p_capacity: Optional[int] = None
 
     @staticmethod
     def add_cli_args(
@@ -243,33 +243,33 @@ class RouterArgs:
             help="Disk-tier KV transfer credit for kv_aware (0.0-1.0)",
         )
         parser.add_argument(
-            f"--{prefix}pd-prefill-bypass-max-tokens",
+            f"--{prefix}pd-bypass-d-max-tokens",
             type=int,
-            default=RouterArgs.pd_prefill_bypass_max_tokens,
+            default=RouterArgs.pd_bypass_d_max_tokens,
             help="D-side uncached token limit for all bypass policies (exclusive, default 2048)",
         )
         parser.add_argument(
-            f"--{prefix}pd-prefill-bypass-max-ratio",
+            f"--{prefix}pd-bypass-d-max-ratio",
             type=float,
-            default=RouterArgs.pd_prefill_bypass_max_ratio,
+            default=RouterArgs.pd_bypass_d_max_ratio,
             help="D-side uncached prompt fraction limit for short-suffix checks (exclusive)",
         )
         parser.add_argument(
-            f"--{prefix}pd-prefill-bypass-policy",
+            f"--{prefix}pd-bypass-policy",
             choices=("short_suffix", "busy_prefill", "short_suffix_or_busy_prefill"),
-            default=RouterArgs.pd_prefill_bypass_policy,
+            default=RouterArgs.pd_bypass_policy,
             help="Router bypass policy. Unset leaves bypass off.",
         )
         parser.add_argument(
-            f"--{prefix}pd-prefill-bypass-p-busy-token-ratio",
+            f"--{prefix}pd-bypass-p-busy-ratio",
             type=float,
-            default=RouterArgs.pd_prefill_bypass_p_busy_token_ratio,
+            default=RouterArgs.pd_bypass_p_busy_ratio,
             help="P-side busy threshold for active tokens as a fraction of the batch budget",
         )
         parser.add_argument(
-            f"--{prefix}pd-prefill-bypass-p-token-capacity",
+            f"--{prefix}pd-bypass-p-capacity",
             type=int,
-            default=RouterArgs.pd_prefill_bypass_p_token_capacity,
+            default=RouterArgs.pd_bypass_p_capacity,
             help="P-side batch token budget per rank. Overrides the worker-reported value.",
         )
         parser.add_argument(

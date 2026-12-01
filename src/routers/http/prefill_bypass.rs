@@ -102,23 +102,19 @@ impl PrefillBypass {
             return Ok(None);
         };
         if config.token_limit() == 0 {
-            return Err(
-                "pd-prefill-bypass-max-tokens must be positive when bypass is enabled".into(),
-            );
+            return Err("pd-bypass-d-max-tokens must be positive when bypass is enabled".into());
         }
         if !(0.0 < config.max_ratio && config.max_ratio <= 1.0) {
-            return Err("pd-prefill-bypass-max-ratio must be in (0, 1]".into());
+            return Err("pd-bypass-d-max-ratio must be in (0, 1]".into());
         }
         if config
             .p_busy_token_ratio
             .is_some_and(|ratio| !ratio.is_finite() || ratio < 0.0)
         {
-            return Err(
-                "pd-prefill-bypass-p-busy-token-ratio must be finite and non-negative".into(),
-            );
+            return Err("pd-bypass-p-busy-ratio must be finite and non-negative".into());
         }
         if config.p_token_capacity == Some(0) {
-            return Err("pd-prefill-bypass-p-token-capacity must be positive".into());
+            return Err("pd-bypass-p-capacity must be positive".into());
         }
         if policy == PdPrefillBypassPolicy::BusyPrefill && config.p_busy_token_ratio.is_none() {
             return Ok(None);
