@@ -81,6 +81,23 @@ pub fn tie_digest(tie_break: &str) -> u64 {
     ConsistentHashPolicy::fbi_hash(tie_break)
 }
 
+/// Digest for a P/D admission, or nothing when neither stage is `least_load`.
+///
+/// `sticky_least_loaded` also receives the request text and does not read this
+/// digest. Hashing that text on its path would be a full-body hash nobody uses.
+pub fn stage_tie_digest(
+    prefill: &dyn LoadBalancingPolicy,
+    decode: &dyn LoadBalancingPolicy,
+    text: Option<&str>,
+) -> Option<u64> {
+    let needed =
+        prefill.as_any().is::<LeastLoadPolicy>() || decode.as_any().is::<LeastLoadPolicy>();
+    if !needed {
+        return None;
+    }
+    text.map(tie_digest)
+}
+
 /// Fewest load, ties by `hash(digest:url)`.
 ///
 /// `loads` is `(worker index, load, worker url)`. The tie text is hashed once
@@ -133,6 +150,17 @@ mod tests {
         let policy = LeastLoadPolicy::new();
         let workers = workers(&[3, 1, 2]);
         assert_eq!(policy.select_worker(&workers, Some("s")).unwrap(), 1);
+    }
+
+    #[test]
+    fn tie_digest_is_computed_only_for_least_load() {
+        let least = LeastLoadPolicy::new();
+        let other = crate::policies::RoundRobinPolicy::new();
+        let text = Some("a request body that sticky_least_loaded also carries");
+        assert!(stage_tie_digest(&other, &other, text).is_none());
+        assert_eq!(stage_tie_digest(&least, &other, text), text.map(tie_digest));
+        assert_eq!(stage_tie_digest(&other, &least, text), text.map(tie_digest));
+        assert!(stage_tie_digest(&least, &least, None).is_none());
     }
 
     #[test]
