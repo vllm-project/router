@@ -2761,6 +2761,27 @@ mod tests {
             "pinned decode rank must hold full-text credit before removal"
         );
 
+        // Warm the prefill role tree as well by pinning the same prompt on
+        // the prefill rank @0: without credit on the prefill side, the
+        // post-removal zero-credit assertion below would pass vacuously
+        // even if the prefill eviction arm were skipped. @0 is the only
+        // prefill worker, so a single-element slice pins it
+        // deterministically.
+        let prefill_policy = router.policy_registry.get_prefill_policy();
+        let prefill_candidates: Vec<Arc<dyn Worker>> = vec![workers[0].clone()];
+        let prefill_pin = prefill_policy
+            .select_worker_with_headers(&prefill_candidates, Some(text), None)
+            .expect("prefill pin selection");
+        assert_eq!(
+            prefill_pin, 0,
+            "fixture expects the pin on the prefill rank"
+        );
+        assert_eq!(
+            role_policy_credit(&prefill_policy, text, "http://shared:8000@0"),
+            text.chars().count(),
+            "prefill rank must hold full-text credit before removal"
+        );
+
         // The bare family URL is not registered as-is, so the prefill
         // entry point routes to remove_dp_expanded_workers(url, "prefill").
         router
@@ -2777,7 +2798,6 @@ mod tests {
             0,
             "decode rank must be evicted from the decode role tree"
         );
-        let prefill_policy = router.policy_registry.get_prefill_policy();
         assert_eq!(
             role_policy_credit(&prefill_policy, text, "http://shared:8000@0"),
             0,
