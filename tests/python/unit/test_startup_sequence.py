@@ -533,6 +533,24 @@ class TestStartupValidation:
                 # Should create router instance
                 router_mod.from_args.assert_called_once()
 
+    def test_policy_info_igw_without_pd_flag(self):
+        """IGW applies stage overrides without --vllm-pd-disaggregation, so it logs them too."""
+        args = RouterArgs(
+            enable_igw=True,
+            vllm_pd_disaggregation=False,
+            policy="cache_aware",
+            prefill_policy="power_of_two",
+            decode_policy="round_robin",
+        )
+
+        with patch("vllm_router.router_args.logger") as mock_logger:
+            args._validate_router_args()
+
+            mock_logger.info.assert_called_once()
+            info_call = mock_logger.info.call_args[0][0]
+            assert "prefill_policy='power_of_two'" in info_call
+            assert "decode_policy='round_robin'" in info_call
+
     def test_policy_info_during_startup(self):
         """Test policy info logging during startup in PD mode."""
         # Test with only prefill policy specified

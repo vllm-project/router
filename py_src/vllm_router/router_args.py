@@ -701,7 +701,9 @@ class RouterArgs:
                 if not self.decode_urls:
                     raise ValueError("PD disaggregation mode requires --decode")
 
-            # Report which policy each PD stage uses
+        # Report which policy each PD stage uses. IGW hosts a PD router with or
+        # without --vllm-pd-disaggregation, so the overrides apply there too.
+        if self.vllm_pd_disaggregation or self.enable_igw:
             if self.prefill_policy and self.decode_policy and self.policy:
                 logger.info(
                     "Using stage-specific policies for PD mode: "
