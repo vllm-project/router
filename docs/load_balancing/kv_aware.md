@@ -176,42 +176,20 @@ For KV-aware Decode, add `--decode-policy kv_aware` and run the event setup on D
 
 #### Prefill bypass
 
-Pass all `--pd-bypass-*` flags to Router. Set
-`--pd-bypass-policy short_suffix` to enable bypass with the default
-thresholds. Omit the policy to leave bypass off. Bypass requires sequential
-NIXL P/D, `--decode-policy kv_aware`, and HTTP or gRPC Decode workers that report
-their own KV event sources and support local prefill. Router uses standard P/D
-for Decode workers configured with `--pd-kv-events`.
+Add `--pd-bypass-policy short_suffix` to the Router command. Bypass requires sequential NIXL P/D,
+`--decode-policy kv_aware`, and Decode workers that report their own KV event sources
+and support local prefill. Eligible text requests with `n=1` can skip Prefill.
 
-Eligible text requests with `n=1` can go directly to an idle Decode worker
-that can reuse the prompt prefix.
-
-| Policy | When to bypass |
-| --- | --- |
-| `short_suffix` | The Decode (D) short-suffix check passes. |
-| `busy_prefill` | The selected Prefill (P) rank exceeds the load threshold. |
-| `short_suffix_or_busy_prefill` | Either check passes. |
-
-| Router option | Applies to | Default and effect |
+| Router option | Default | What it controls |
 | --- | --- | --- |
-| `--pd-bypass-d-max-tokens` | **D** | Fewer than 2,048 uncached tokens for every policy. |
-| `--pd-bypass-d-max-ratio` | **D** | Less than 70% uncached for the short-suffix check. |
-| `--pd-bypass-p-busy-ratio` | **P** | Unset. Marks P busy when active Prefill tokens exceed this fraction of the selected rank's batch token budget. |
-| `--pd-bypass-p-capacity` | **P** | Uses the worker-reported budget. Set a shared per-rank budget to override it. |
+| `--pd-bypass-policy` | Off | `short_suffix` needs a short D suffix. `busy_prefill` needs a busy P. `short_suffix_or_busy_prefill` accepts either. |
+| `--pd-bypass-d-max-tokens` | `2048` | D's uncached token count must be below this limit for every policy. |
+| `--pd-bypass-d-max-ratio` | `0.7` | Short-suffix checks require D's uncached fraction to be below this limit. |
+| `--pd-bypass-p-busy-ratio` | Unset | P is busy above this fraction of its batch token budget. |
+| `--pd-bypass-p-capacity` | Worker-reported | Override P's batch token budget per rank (`--max-num-batched-tokens` on vLLM). |
 
-With no P load threshold, `busy_prefill` uses standard P/D and
-`short_suffix_or_busy_prefill` uses the short-suffix check. This example marks
-P busy above 80% of its budget.
-
-```bash
---pd-bypass-policy busy_prefill \
---pd-bypass-p-busy-ratio 0.8
-```
-
-The P load check needs a known budget. `--max-num-batched-tokens` sets this
-budget on the vLLM Prefill worker.
-
-See [Prefill/decode CLI options](../cli_reference.md#prefilldecode-disaggregation).
+Set `--pd-bypass-p-busy-ratio 0.8` to check for P load above 80%. Without a threshold,
+`busy_prefill` uses standard P/D and the combined policy checks D only.
 
 ## Layout files
 

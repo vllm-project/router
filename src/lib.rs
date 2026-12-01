@@ -405,7 +405,7 @@ impl Router {
         kv_hybrid_layout = None,
         kv_event_topic = vec![],
         pd_pair = vec![],
-        pd_bypass_d_max_tokens = None,
+        pd_bypass_d_max_tokens = 2048,
         pd_bypass_d_max_ratio = 0.7,
         pd_bypass_policy = None,
         pd_bypass_p_busy_ratio = None,

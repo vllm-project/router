@@ -109,7 +109,7 @@ class RouterArgs:
     disable_circuit_breaker: bool = False
 
     # Prefill bypass configuration
-    pd_bypass_d_max_tokens: Optional[int] = None
+    pd_bypass_d_max_tokens: Optional[int] = 2048
     pd_bypass_d_max_ratio: float = 0.7
     pd_bypass_policy: Optional[str] = None
     pd_bypass_p_busy_ratio: Optional[float] = None
@@ -246,7 +246,7 @@ class RouterArgs:
             f"--{prefix}pd-bypass-d-max-tokens",
             type=int,
             default=RouterArgs.pd_bypass_d_max_tokens,
-            help="D-side uncached token limit for all bypass policies (exclusive, default 2048)",
+            help="D-side uncached token limit for all bypass policies (exclusive)",
         )
         parser.add_argument(
             f"--{prefix}pd-bypass-d-max-ratio",

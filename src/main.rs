@@ -209,9 +209,9 @@ struct CliArgs {
     /// Omit to disable session affinity while keeping KV-aware routing enabled.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=31_536_000))]
     kv_aware_session_affinity_ttl_secs: Option<u64>,
-    /// D-side uncached token limit for all bypass policies (exclusive, default 2048).
-    #[arg(long)]
-    pd_bypass_d_max_tokens: Option<usize>,
+    /// D-side uncached token limit for all bypass policies (exclusive).
+    #[arg(long, default_value_t = 2048)]
+    pd_bypass_d_max_tokens: usize,
     /// D-side uncached prompt fraction limit for short-suffix checks (exclusive).
     #[arg(long, default_value_t = 0.7)]
     pd_bypass_d_max_ratio: f64,
@@ -746,7 +746,7 @@ impl CliArgs {
             })
             .transpose()?;
         Ok(PdPrefillBypassConfig {
-            max_tokens: self.pd_bypass_d_max_tokens,
+            max_tokens: Some(self.pd_bypass_d_max_tokens),
             max_ratio: self.pd_bypass_d_max_ratio,
             policy,
             p_busy_token_ratio: self.pd_bypass_p_busy_ratio,
@@ -1101,7 +1101,7 @@ mod tests {
                 .prefill_bypass_config()
                 .unwrap();
         assert_eq!(defaults.policy, Some(PdPrefillBypassPolicy::ShortSuffix));
-        assert_eq!(defaults.max_tokens, None);
+        assert_eq!(defaults.max_tokens, Some(2048));
         assert_eq!(defaults.max_ratio, 0.7);
     }
 

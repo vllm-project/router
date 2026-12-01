@@ -29,6 +29,7 @@ class TestKvLauncherArgs:
             parser.parse_args([]), use_router_prefix=use_prefix
         )
         assert args.pd_bypass_policy is None
+        assert args.pd_bypass_d_max_tokens == 2048
 
         threshold = parser.parse_args([f"--{prefix}pd-bypass-d-max-tokens", "512"])
         args = RouterArgs.from_cli_args(threshold, use_router_prefix=use_prefix)
@@ -56,7 +57,9 @@ class TestKvLauncherArgs:
         assert args.pd_kv_events == sources
         assert args.policy == "kv_aware"
 
-        params = list(signature(NativeRouter).parameters)
+        native_params = signature(NativeRouter).parameters
+        assert native_params["pd_bypass_d_max_tokens"].default == 2048
+        params = list(native_params)
         assert (
             params[params.index("kv_aware_session_affinity_ttl_secs") + 1]
             == "pd_kv_events"
