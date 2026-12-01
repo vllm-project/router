@@ -54,6 +54,8 @@ class KvEventProxy:
         self.next_sequence = 0
         self.forward_worker = True
         self.automatic_replay = True
+        self.keep_live = False
+        self.next_live_heartbeat = 0.0
         self.pause_requested: Future | None = None
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -117,6 +119,9 @@ class KvEventProxy:
                             self.pause_requested.set_result(None)
                             self.pause_requested = None
                 now = time.monotonic()
+                if self.keep_live and now >= self.next_live_heartbeat:
+                    self._append(empty_batch(), True)
+                    self.next_live_heartbeat = now + 0.1
                 while self.scheduled and self.scheduled[0][0] <= now:
                     _, _, frames = heapq.heappop(self.scheduled)
                     replay.send_multipart(frames)
@@ -171,6 +176,28 @@ class KvEventProxy:
 
         return self.call(append)
 
+    def inject_gap(self, *, count=2):
+        """Record the cursor and publish one gap in a single socket-owner command."""
+
+        def inject():
+            assert not self.automatic_replay, "Pause replay before injecting a gap"
+            self.keep_live = False
+            before = len(self.requests)
+            missing = [self._append(empty_batch(), False) for _ in range(count)]
+            trigger = self._append(empty_batch(), True)
+            return missing, trigger, before
+
+        return self.call(inject)
+
+    def keep_live_until_gap(self):
+        """Prevent the idle timer from racing the test's next live-gap injection."""
+
+        def start():
+            self.keep_live = True
+            self.next_live_heartbeat = time.monotonic()
+
+        self.call(start)
+
     def _record_worker_batch(self, payload):
         sequence = self._append(payload, self.forward_worker)
         self.worker_sequences.append(sequence)
@@ -187,6 +214,14 @@ class KvEventProxy:
                 self._emit(sequence, body)
 
         self.call(publish)
+
+    def emit_raw(self, frames):
+        """Inject a deliberately malformed live message on the socket owner."""
+        self.call(lambda: self.publisher.send_multipart(frames))
+
+    def reply_raw(self, request, frames):
+        """Frames exclude the ROUTER identity, which is supplied here."""
+        self.call(lambda: self.replay.send_multipart([request.identity, *frames]))
 
     def snapshot(self) -> dict[int, bytes]:
         return self.call(lambda: dict(self.history))
@@ -316,13 +351,14 @@ class KvEventProxy:
             self.requests.clear()
             self.forward_worker = True
             self.automatic_replay = True
+            self.keep_live = False
             self.subscribed.clear()
 
         self.call(reset)
 
-    def source(self):
-        return {
-            "0": {
+    def source(self, *, rank=0, replay=True):
+        source = {
+            str(rank): {
                 "endpoint": self.endpoint,
                 "replay_endpoint": self.replay_endpoint,
                 "topic": self.topic.decode(),
@@ -333,6 +369,9 @@ class KvEventProxy:
                 "hwm": 32768,
             }
         }
+        if not replay:
+            source[str(rank)].pop("replay_endpoint")
+        return source
 
     def close(self):
         self.stopping.set()

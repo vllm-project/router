@@ -41,14 +41,7 @@ class RequestPause:
             self.command("-gdb-set mi-async on")
             self.command(f"-target-attach {process_id}")
             self.command("-exec-continue --all")
-            for _ in range(5):
-                if 'state="stopped"' not in self.command("-thread-info"):
-                    break
-                self.command("-exec-continue --all")
-            else:
-                raise AssertionError(
-                    "Router threads stayed stopped after debugger attach"
-                )
+            self._resume_other_threads()
         except BaseException:
             self.close()
             raise
@@ -84,6 +77,25 @@ class RequestPause:
         if ignore:
             self.command(f"-break-after {self.breakpoint} {ignore}")
 
+    def _resume_other_threads(self, stopped=None):
+        # Non-stop attach notifications arrive asynchronously. Five immediate
+        # continues can finish before the remaining SIGSTOP notifications arrive.
+        deadline = time.monotonic() + 5
+        quiet = 0
+        while time.monotonic() < deadline:
+            threads = re.split(r'\{id="(\d+)"', self.command("-thread-info"))
+            resumed = False
+            for index in range(1, len(threads), 2):
+                thread_id, details = threads[index : index + 2]
+                if thread_id != stopped and 'state="stopped"' in details:
+                    self.command(f"-exec-continue --thread {thread_id}")
+                    resumed = True
+            quiet = 0 if resumed else quiet + 1
+            if quiet >= 2:
+                return
+            time.sleep(0.05)
+        raise AssertionError("Router peer threads stayed stopped after debugger attach")
+
     def wait(self):
         try:
             stop = self.stops.get(timeout=15)
@@ -95,13 +107,7 @@ class RequestPause:
         stopped = re.search(r'thread-id="(\d+)"', stop).group(1)
         # Attach notifications can stop another thread after the initial continue.
         # Keep only the request at its breakpoint while event subscribers run.
-        for _ in range(3):
-            threads = re.split(r'\{id="(\d+)"', self.command("-thread-info"))
-            for index in range(1, len(threads), 2):
-                thread_id, details = threads[index : index + 2]
-                if thread_id != stopped and 'state="stopped"' in details:
-                    self.command(f"-exec-continue --thread {thread_id}")
-            time.sleep(0.02)
+        self._resume_other_threads(stopped)
 
     def resume(self, *, keep_breakpoint=False):
         if self.breakpoint is not None and not keep_breakpoint:

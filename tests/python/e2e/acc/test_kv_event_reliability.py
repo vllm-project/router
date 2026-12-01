@@ -37,7 +37,9 @@ def test_01_live_gap_isolated_to_a(acc_case, missing_count):
     case = acc_case
     case.gap(count=missing_count)
     _paused(case)
+    applied = case.recovery_count("replay_applied")
     _restored(case)
+    assert case.recovery_count("replay_applied") > applied
 
 
 def test_missing_store_is_indexed_only_after_replay(acc_case):
@@ -106,10 +108,18 @@ def test_02_missing_cache_removal_is_replayed(acc_case, operation):
 def test_03_early_eof_retries_from_unapplied_event(acc_case):
     case = acc_case
     missing, _, request = case.gap()
+    failed = case.recovery_count("replay_failed")
+    exhausted = case.recovery_count("retry_exhausted")
+    failed_outcomes = case.replay_count("failed")
     after = case.a.request_count()
     case.a.reply(request, _batches(case.a, missing[:1]))
     retry = case.a.request(missing[1], after=after)
     assert retry.start == missing[1]
+    # The gap already suspended the stream: a partial reply does not perform
+    # another Live -> Replaying transition, but its failed outcome is counted.
+    assert case.recovery_count("replay_failed") == failed
+    assert case.recovery_count("retry_exhausted") == exhausted
+    assert case.replay_count("failed") > failed_outcomes
     _paused(case)
     _restored(case)
 
@@ -117,12 +127,18 @@ def test_03_early_eof_retries_from_unapplied_event(acc_case):
 def test_04_five_second_idle_timeout_preserves_progress(acc_case):
     case = acc_case
     missing, _, request = case.gap()
+    failed = case.recovery_count("replay_failed")
+    exhausted = case.recovery_count("retry_exhausted")
+    failed_outcomes = case.replay_count("failed")
     after = case.a.request_count()
     case.a.reply(request, _batches(case.a, missing[:1]), eof=False)
     _paused(case)
     retry = case.a.request(missing[1], after=after, timeout=10)
     elapsed = retry.received_at - request.received_at
     assert 4.5 <= elapsed <= 9, f"Unexpected production idle timeout: {elapsed:.3f}s"
+    assert case.recovery_count("replay_failed") == failed
+    assert case.recovery_count("retry_exhausted") == exhausted
+    assert case.replay_count("failed") > failed_outcomes
     _restored(case)
 
 
@@ -153,25 +169,39 @@ def test_06_retry_budget_uses_configured_recovery_mode(acc_case):
 
     case = acc_case
     missing, trigger, request = case.gap()
+    requests_before_attempts = case.a.request_count() - 1
     for failure in range(3):
         after = case.a.request_count()
+        if failure == 2:
+            # The old acknowledgment must not satisfy the replacement SUB wait.
+            case.a.subscribed.clear()
         case.a.reply(request, [])
         if failure < 2:
             request = case.a.request(missing[0], after=after)
-    wait_for(
-        lambda: (
+
+    def exhausted_after_three_attempts():
+        attempts = case.a.request_count() - requests_before_attempts
+        assert attempts == 3, f"Expected exactly 3 replay attempts, observed {attempts}"
+        return (
             case.metric(
                 "vllm_router_kv_replay_outcomes_total", outcome="retry_exhausted"
             )
             >= 1
-        ),
-        "replay retry budget exhaustion",
+        )
+
+    wait_for(
+        exhausted_after_three_attempts, "replay exhaustion after exactly 3 attempts"
+    )
+    assert case.a.request_count() - requests_before_attempts == 3
+    assert case.a.subscribed.wait(15), (
+        "Router did not establish the replacement KV subscription"
     )
     case.assert_a_credit(False, actual_cached=32)
     case.check_b(updates=True)
     # A genuinely new Store, created after the fresh SUB connection, supplies
     # fresh evidence only in compatible mode. Strict mode waits for Clear.
     fresh = case.new_prompt()
+    fresh_before = case.recovery_count("fresh_observation")
     store_seq = case.prime(0, fresh, applied=False)
     assert any(
         event["type"] == "BlockStored"
@@ -192,6 +222,7 @@ def test_06_retry_budget_uses_configured_recovery_mode(acc_case):
             "fresh Store validated after replay exhaustion",
         )
         case.assert_a_credit(True, tokens=fresh, actual_cached=32)
+        case.wait_recovery("fresh_observation", fresh_before)
     case.a.resume()
     case.clear_worker(0)
     renewed = case.new_prompt()
@@ -208,7 +239,9 @@ def test_07_truncated_history_recovers_from_worker_clear(acc_case):
     case.prime(0, fresh, applied=False)
     case.a.truncate_before(clear)
     case.check_b(updates=True)
+    barrier = case.recovery_count("clear_barrier")
     case.recover()
+    assert case.recovery_count("clear_barrier") > barrier
     case.assert_a_credit(True, tokens=fresh, actual_cached=32)
 
 
@@ -229,7 +262,9 @@ def test_08_clear_still_requires_complete_tail(acc_case):
     case.a.request(missing, after=after)
     case.assert_a_credit(False, tokens=fresh, actual_cached=32)
     case.check_b(updates=True)
+    barrier = case.recovery_count("clear_barrier")
     case.recover()
+    assert case.recovery_count("clear_barrier") > barrier
     case.assert_a_credit(True, tokens=fresh, actual_cached=32)
 
 
@@ -385,7 +420,15 @@ def test_15_repeated_faults_recover(acc_case):
         _restored(case)
         memory.append(case.rss_bytes())
     (case.directory / "recovery-rss.json").write_text(
-        json.dumps(memory), encoding="utf-8"
+        json.dumps(
+            {
+                "samples_bytes": memory,
+                "unavailable_reason": (
+                    "procfs status or VmRSS is unavailable" if None in memory else None
+                ),
+            }
+        ),
+        encoding="utf-8",
     )
     assert case.router.proc.poll() is None
 

@@ -71,12 +71,7 @@ def test_pd_reprices_revoked_candidate_and_releases_ledger(
                 if fault == "clear":
                     case.wait_sequence(affected, case.clear_worker(affected))
                 else:
-                    proxy = case.proxies[affected]
-                    proxy.pause()
-                    after = proxy.request_count()
-                    missing = proxy.append_empty(live=False)[0]
-                    proxy.append_empty()
-                    proxy.request(missing, after=after)
+                    case.gap(index=affected, count=1)
                 pause.resume()
                 assert gate.entered.wait(15), (
                     "Repriced healthy candidate did not receive request"
@@ -235,3 +230,40 @@ def test_commit_retries_use_current_evidence(credit_case, revocations):
         == revocations
     )
     assert_worker_idle(case)
+
+
+def test_disconnect_between_credit_pin_and_commit(credit_case):
+    case = credit_case
+    prompt = case.a_prompts[0]
+    revoked = case.metric(
+        "vllm_router_kv_placement_lookups_total", result="credit_pin_revoked"
+    )
+    with case.hold_b_receipt():
+        with RequestPause(
+            case.router.proc.pid, case.directory / "request-pause.log"
+        ) as pause:
+            pause.arm(POLICY + "pin_credit")
+            before = len(case.lines())
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                pending = executor.submit(case.completion, prompt)
+                try:
+                    pause.wait()
+                    resets = case.recovery_count("incarnation_reset")
+                    case.a.disconnect_live()
+                    case.wait_recovery("incarnation_reset", resets)
+                finally:
+                    pause.resume()
+                result = pending.result(timeout=15)
+    assert result["worker"] == 0
+    assert result["usage"]["prompt_tokens_details"]["cached_tokens"] == 32
+    assert case.decision(0, after=before) == 33
+    assert (
+        case.metric(
+            "vllm_router_kv_placement_lookups_total", result="credit_pin_revoked"
+        )
+        > revoked
+    )
+    assert_worker_idle(case)
+    case.a.reconnect_live()
+    case.recover()
+    case.assert_a_credit(True, tokens=prompt, actual_cached=32)

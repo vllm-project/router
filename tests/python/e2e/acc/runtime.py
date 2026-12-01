@@ -49,6 +49,9 @@ class Worker:
         self.events = events
         self.reported_hash = reported_hash
         self.valid_event_hash = True
+        self.rank = 0
+        self.transform_events = None
+        self.capabilities = None
         self.cache: dict[bytes, None] = {}
         self.lock = threading.Lock()
         self.start()
@@ -66,7 +69,9 @@ class Worker:
     def clear(self):
         with self.lock:
             self.cache.clear()
-            return self.events.publish_worker_events([{"type": "AllBlocksCleared"}])
+            return self.events.publish_worker_events(
+                [{"type": "AllBlocksCleared"}], rank=self.rank
+            )
 
     def prime(self, tokens):
         with self.lock:
@@ -102,7 +107,9 @@ class Worker:
                         )
                     )
                 if events:
-                    self.events.publish_worker_events(events)
+                    if self.transform_events is not None:
+                        events = self.transform_events(events)
+                    self.events.publish_worker_events(events, rank=self.rank)
             return cached_tokens
 
 
@@ -117,6 +124,13 @@ class WorkerGateway:
 
     def __init__(self, worker: Worker):
         self.worker = worker
+        self.rank_workers = {0: worker}
+        self.received_ranks = {}
+        self.native_only = False
+        self.native_info_requests = 0
+        self.replay_enabled = True
+        self.render_status = 404
+        self.render_requests = 0
         self.gates: dict[str, ResponseGate] = {}
         self.received: dict[str, int] = {}
         self.metrics_gate: ResponseGate | None = None
@@ -145,16 +159,48 @@ class WorkerGateway:
                     elif self.path in ("/health", "/health_generate"):
                         self.send_json({"status": "ok"})
                     elif self.path == "/get_server_info":
+                        if gateway.native_only:
+                            self.send_json({}, 404)
+                            return
                         self.send_json(
                             {
                                 "model_id": "acc-model",
                                 "kv_block_size": BLOCK_SIZE,
                                 "instance_id": worker.instance_id,
-                                "dp_size": 1,
+                                "dp_size": len(gateway.rank_workers),
                             }
                         )
                     elif self.path == "/kv_event_sources":
-                        self.send_json(worker.events.source())
+                        sources = {}
+                        for rank, member in gateway.rank_workers.items():
+                            sources.update(
+                                member.events.source(
+                                    rank=rank, replay=gateway.replay_enabled
+                                )
+                            )
+                        self.send_json(sources)
+                    elif self.path == "/kv_routing_capabilities":
+                        self.send_json(
+                            worker.capabilities or {},
+                            200 if worker.capabilities else 404,
+                        )
+                    elif self.path.startswith("/server_info"):
+                        gateway.native_info_requests += 1
+                        self.send_json(
+                            {
+                                "vllm_config": {
+                                    "instance_id": worker.instance_id,
+                                    "parallel_config": {
+                                        "data_parallel_size": len(gateway.rank_workers)
+                                    },
+                                    "model_config": {"model": "acc-model"},
+                                    "cache_config": {
+                                        "block_size": BLOCK_SIZE,
+                                        "prefix_caching_hash_algo": worker.reported_hash,
+                                    },
+                                }
+                            }
+                        )
                     elif self.path == "/v1/models":
                         self.send_json(
                             {
@@ -171,13 +217,14 @@ class WorkerGateway:
                             gate.entered.set()
                             if not gate.release.wait(10):
                                 raise TimeoutError("Metrics gate was not released")
-                        labels = f'engine="0",block_size="{BLOCK_SIZE}",enable_prefix_caching="True"'
-                        if worker.reported_hash is not None:
-                            labels += (
-                                f',prefix_caching_hash_algo="{worker.reported_hash}"'
-                            )
+                        samples = []
+                        for rank, member in gateway.rank_workers.items():
+                            labels = f'engine="{rank}",block_size="{BLOCK_SIZE}",enable_prefix_caching="True"'
+                            if member.reported_hash is not None:
+                                labels += f',prefix_caching_hash_algo="{member.reported_hash}"'
+                            samples.append(f"vllm:cache_config_info{{{labels}}} 1\n")
                         self.send_body(
-                            f"vllm:cache_config_info{{{labels}}} 1\n".encode(),
+                            "".join(samples).encode(),
                             "text/plain",
                             gateway.metrics_status,
                         )
@@ -191,6 +238,18 @@ class WorkerGateway:
 
             def do_POST(self):
                 try:
+                    if self.path in (
+                        "/render",
+                        "/tokenize",
+                        "/v1/completions/render",
+                        "/v1/chat/completions/render",
+                    ):
+                        gateway.render_requests += 1
+                        self.send_json(
+                            {"error": "token preparation unavailable"},
+                            gateway.render_status,
+                        )
+                        return
                     if self.path != "/v1/completions":
                         self.send_json({}, 404)
                         return
@@ -200,15 +259,20 @@ class WorkerGateway:
                     length = int(self.headers["Content-Length"])
                     request = json.loads(self.rfile.read(length))
                     tokens = request["prompt"]
+                    if isinstance(tokens, str):
+                        tokens = [100 + ord(character) for character in tokens]
                     prompts = tokens if isinstance(tokens[0], list) else [tokens]
+                    rank = int(self.headers.get("X-data-parallel-rank", "0"))
+                    selected_worker = gateway.rank_workers[rank]
                     input_tokens = sum(len(prompt) for prompt in prompts)
-                    cached = sum(worker.prime(prompt) for prompt in prompts)
+                    cached = sum(selected_worker.prime(prompt) for prompt in prompts)
                     tag = request.get("user", "")
                     gateway.received[tag] = gateway.received.get(tag, 0) + 1
+                    gateway.received_ranks[tag] = rank
                     gate = gateway.gates.get(tag)
                     if gate is not None:
                         gate.entered.set()
-                        if not gate.release.wait(15):
+                        if not gate.release.wait(60):
                             raise TimeoutError("Completion gate was not released")
                     usage = {
                         "prompt_tokens": input_tokens,
@@ -314,14 +378,21 @@ class Scenario:
         with self.router.lock:
             return [ANSI_ESCAPE.sub("", line) for line in self.router.lines]
 
-    def wait_sequence(self, index, sequence, *, after=0, timeout=15):
+    def wait_sequence(self, index, sequence, *, after=0, timeout=15, channel=None):
         source = (
-            self.gateways[index].url if self.pd else self.workers[index].instance_id
+            self.gateways[index].url
+            if self.pd or self.gateways[index].native_only
+            else self.workers[index].instance_id
         )
 
         def applied():
             for line in self.lines()[after:]:
                 if "sequence advanced" not in line or f"source={source}" not in line:
+                    continue
+                if (
+                    channel is not None
+                    and f"kv_index {channel} sequence advanced" not in line
+                ):
                     continue
                 match = re.search(r"\bseq=(\d+)", line)
                 if match and int(match.group(1)) >= sequence:
@@ -330,7 +401,16 @@ class Scenario:
 
         return wait_for(applied, f"rank {index} applied sequence {sequence}", timeout)
 
-    def start_router(self, *, worker_indices=(0, 1), cache_workers=None, pd=False):
+    def start_router(
+        self,
+        *,
+        worker_indices=(0, 1),
+        cache_workers=None,
+        pd=False,
+        policy="kv_aware",
+        extra_args=(),
+        static_events=True,
+    ):
         self.pd = pd
         port, metrics_port = find_distinct_available_ports(2)
         self.url = f"http://127.0.0.1:{port}"
@@ -344,23 +424,27 @@ class Scenario:
             worker_startup_timeout_secs=120,
             prometheus_host="127.0.0.1",
             prometheus_port=metrics_port,
-            policy="kv_aware",
+            policy=policy,
             router_temperature=0,
             kv_event_strict_recovery=self.strict,
             disable_retries=True,
             log_level="debug",
         )
         command[1:1] = prefix[1:]
+        command.extend(extra_args)
         if pd:
             start = command.index("--worker-urls")
             del command[start : start + 1 + len(worker_indices)]
             command.append("--vllm-pd-disaggregation")
-            command.extend(["--kv-event-model", "acc-model"])
+            if static_events:
+                command.extend(["--kv-event-model", "acc-model"])
             for index in worker_indices:
                 gateway = self.gateways[index]
                 proxy = self.proxies[index]
                 role = "--prefill" if index < 2 else "--decode"
                 command.extend([role, gateway.url])
+                if not static_events:
+                    continue
                 command.extend(["--pd-kv-events", f"{gateway.url}={proxy.endpoint}"])
                 command.extend(
                     [
@@ -382,7 +466,7 @@ class Scenario:
                 "RUST_LOG": "info,vllm_router_rs::kv_index=debug,vllm_router_rs::policies::kv_aware=debug,vllm_router_rs::routers::http::router=debug",
                 "NO_PROXY": "127.0.0.1,localhost",
                 "RUST_LOG_STYLE": "never",
-                "TOKIO_WORKER_THREADS": "4",
+                "TOKIO_WORKER_THREADS": "8",
             },
         )
         for index in worker_indices if cache_workers is None else cache_workers:
@@ -424,7 +508,9 @@ class Scenario:
             self.wait_sequence(index, stored)
         return stored
 
-    def completion(self, tokens, *, tag=None, stream=False, model="acc-model"):
+    def completion(
+        self, tokens, *, tag=None, stream=False, model="acc-model", extra=None
+    ):
         tag = tag or uuid4().hex
         started = time.perf_counter()
         usage = {}
@@ -442,6 +528,7 @@ class Scenario:
                     "user": tag,
                     "stream": stream,
                     **({"stream_options": {"include_usage": True}} if stream else {}),
+                    **(extra or {}),
                 },
                 stream=stream,
                 timeout=120,
@@ -485,6 +572,7 @@ class Scenario:
         result = {
             "tag": tag,
             "worker": selected[0],
+            "rank": self.gateways[selected[0]].received_ranks[tag],
             "input_tokens": usage["prompt_tokens"],
             "usage": usage,
             "elapsed_seconds": time.perf_counter() - started,
@@ -495,8 +583,10 @@ class Scenario:
             result["decode_worker"] = selected[1]
         return result
 
-    def decision(self, worker_index, *, after, input_tokens=None):
+    def decision(self, worker_index, *, after, input_tokens=None, rank=None):
         worker = self.gateways[worker_index].url
+        if rank is not None:
+            worker = f"{worker}@{rank}"
 
         def find():
             for line in reversed(self.lines()[after:]):
@@ -562,7 +652,10 @@ class Scenario:
             before_log = len(self.lines())
             result = self.completion(self.b_prompts[0], stream=True)
             assert result["worker"] == 1, result
-            assert self.decision(1, after=before_log) == 1
+            assert (
+                self.decision(1, after=before_log, input_tokens=result["input_tokens"])
+                == 1
+            )
             return result
 
     def monitor_b(self):
@@ -589,20 +682,27 @@ class Scenario:
             assert not self.b_thread.is_alive(), "Background B probe did not stop"
         assert not self.b_errors, self.b_errors
 
-    def gap(self, *, count=2):
-        self.pause_a()
-        after = self.a.request_count()
-        missing = self.a.append_empty(count=count, live=False)
-        trigger = self.a.append_empty()[0]
-        request = self.a.request(missing[0], after=after)
+    def gap(self, *, count=2, index=0):
+        before = self.recovery_count("sequence_gap")
+        self.pause_source(index, keep_live=True)
+        proxy = self.proxies[index]
+        missing, trigger, after = proxy.inject_gap(count=count)
+        request = proxy.request(missing[0], after=after)
+        self.wait_recovery("sequence_gap", before)
         return missing, trigger, request
 
     def pause_a(self):
-        self.a.pause_at_idle()
+        self.pause_source(0)
+
+    def pause_source(self, index, *, keep_live=False):
+        proxy = self.proxies[index]
+        proxy.pause_at_idle()
+        if keep_live:
+            proxy.keep_live_until_gap()
         # This live barrier proves the just-completed idle replay handed back
         # to live ingestion. The following gap then enters the live-gap path.
-        barrier = self.a.append_empty()[0]
-        self.wait_sequence(0, barrier)
+        barrier = proxy.append_empty()[0]
+        self.wait_sequence(index, barrier, channel="live")
 
     def metric(self, name, **labels):
         response = requests.get(self.metrics_url, timeout=10)
@@ -615,15 +715,47 @@ class Scenario:
             and all(sample.labels.get(key) == value for key, value in labels.items())
         )
 
-    def rss_bytes(self):
-        status = Path(f"/proc/{self.router.proc.pid}/status").read_text()
-        return int(re.search(r"^VmRSS:\s+(\d+)", status, re.MULTILINE).group(1)) * 1024
+    def recovery_count(self, reason):
+        return self.metric(
+            "vllm_router_kv_source_recovery_events_total",
+            mode="strict" if self.strict else "compatible",
+            reason=reason,
+        )
+
+    def wait_recovery(self, reason, before):
+        try:
+            wait_for(
+                lambda: self.recovery_count(reason) > before,
+                f"recovery reason {reason}",
+            )
+        except AssertionError as error:
+            raise AssertionError(
+                f"Recovery {reason}: before={before}, after={self.recovery_count(reason)}"
+            ) from error
+
+    def replay_count(self, outcome):
+        return self.metric("vllm_router_kv_replay_outcomes_total", outcome=outcome)
+
+    def rss_bytes(self) -> int | None:
+        try:
+            status = Path(f"/proc/{self.router.proc.pid}/status").read_text()
+        except (FileNotFoundError, PermissionError):
+            return None
+        match = re.search(r"^VmRSS:\s+(\d+)", status, re.MULTILINE)
+        return int(match.group(1)) * 1024 if match else None
 
     def recover(self):
+        applied = self.replay_count("applied")
         after = len(self.lines())
         target = self.a.last_sequence()
         self.a.resume()
         self.wait_sequence(0, target, after=after)
+        # A caller may already have resumed the stream and only be draining
+        # bootstrap replay. Assert transition reasons in the specific scenarios
+        # that actually change trust; every successful replay counts an outcome.
+        wait_for(
+            lambda: self.replay_count("applied") > applied, "applied replay outcome"
+        )
         self.check_b(updates=True)
 
     def close(self):
