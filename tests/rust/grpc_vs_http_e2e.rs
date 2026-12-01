@@ -704,6 +704,57 @@ async fn grpc_completions_stream_echo_carries_prompt_token_ids() {
     );
 }
 
+/// Streaming `/v1/completions` without `echo` must also carry the
+/// prompt IDs in the first chunk's separate `prompt_token_ids` field
+/// when `return_token_ids` is set, exactly once — as in the buffered
+/// reply and vLLM HTTP.
+#[tokio::test]
+async fn grpc_completions_stream_carries_prompt_token_ids_without_echo() {
+    let (_grpc, app) = completion_app(MockVllmRs::default()).await;
+
+    let response = post_completion(
+        app,
+        json!({
+            "model": "test-model",
+            "prompt": [1, 2, 3],
+            "max_tokens": 8,
+            "return_token_ids": true,
+            "stream": true
+        }),
+    )
+    .await;
+    assert!(
+        response.status().is_success(),
+        "status {}",
+        response.status()
+    );
+    let text = body_text(response).await;
+    assert!(text.contains("data: [DONE]"), "{text}");
+
+    let choice_chunks: Vec<serde_json::Value> = sse_events(&text)
+        .into_iter()
+        .filter(|chunk| {
+            chunk["choices"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        })
+        .collect();
+    let (streamed_text, streamed_ids) = streamed(&choice_chunks);
+    assert_eq!(streamed_text, "hello from worker", "{text}");
+    assert_eq!(streamed_ids, vec![7, 8, 9], "{text}");
+    assert_eq!(
+        choice_chunks[0]["choices"][0]["prompt_token_ids"],
+        json!([1, 2, 3]),
+        "{text}"
+    );
+    assert!(
+        choice_chunks[1..]
+            .iter()
+            .all(|chunk| chunk["choices"][0]["prompt_token_ids"].is_null()),
+        "{text}"
+    );
+}
+
 /// `token_ids` is opt-in, exactly as in the OpenAI schema.
 #[tokio::test]
 async fn grpc_completions_hides_token_ids_unless_requested() {

@@ -568,6 +568,9 @@ struct SequenceAccum {
     finish: Option<String>,
     num_tokens: u32,
     echoed: bool,
+    /// Whether this sequence's first chunk already carried the prompt
+    /// ids in `prompt_token_ids` (`return_token_ids`); sent once.
+    prompt_token_ids_sent: bool,
     /// Character offset of the next output token in the client-visible text.
     next_offset: u32,
 }
@@ -581,6 +584,7 @@ impl SequenceAccum {
             finish: None,
             num_tokens: 0,
             echoed: false,
+            prompt_token_ids_sent: false,
             next_offset,
         }
     }
@@ -1425,22 +1429,34 @@ async fn stream_openai(
                         } else {
                             None
                         };
-                        // The echo chunk carries the prompt text, so the
-                        // prompt ids go in the separate field, on the
-                        // first echo chunk only.
-                        let chunk_prompt_token_ids =
-                            if echo_now && echo && emit_token_ids {
-                                Some(prompt_ids.to_vec())
-                            } else {
-                                None
-                            };
-                        if !chunk_text.is_empty()
+                        // Whether this message produces a chunk for
+                        // another reason: text, logprobs, generated ids,
+                        // finish, or the chat role chunk.
+                        let emits_chunk = !chunk_text.is_empty()
                             || chunk_logprobs.is_some()
                             || chunk_ids.is_some()
-                            || chunk_prompt_token_ids.is_some()
                             || finish.is_some()
-                            || (first && shape == ResponseShape::Chat)
+                            || (first && shape == ResponseShape::Chat);
+                        // `return_token_ids` reports the prompt ids in the
+                        // separate field on the first chunk for each
+                        // sequence, echo or not — as in the buffered path
+                        // and vLLM HTTP. Only the echo chunk used to carry
+                        // them, so a non-echo stream left token-exact
+                        // clients without the prompt ids. They ride the
+                        // first emitted chunk and are sent once; an
+                        // otherwise empty first message does not force a
+                        // chunk out.
+                        let chunk_prompt_token_ids = if emits_chunk
+                            && emit_token_ids
+                            && !sequence.prompt_token_ids_sent
                         {
+                            Some(prompt_ids.to_vec())
+                        } else {
+                            None
+                        };
+                        if emits_chunk {
+                            let prompt_token_ids_sent_now =
+                                chunk_prompt_token_ids.is_some();
                             let line = sse_chunk(
                                 shape,
                                 index as u32,
@@ -1464,6 +1480,9 @@ async fn stream_openai(
                             }
                             if chunk_has_output_logprobs {
                                 sent_output_logprobs = true;
+                            }
+                            if prompt_token_ids_sent_now {
+                                sequence.prompt_token_ids_sent = true;
                             }
                             first = false;
                         }

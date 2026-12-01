@@ -1071,6 +1071,72 @@ async fn grpc_completion_echo_stream_token_ids_are_generated_only() {
 }
 
 #[tokio::test]
+async fn grpc_completion_stream_token_ids_carry_prompt_ids_without_echo() {
+    use axum::body::to_bytes;
+    use common::mock_vllm_rs::MockVllmRs;
+    use vllm_router_rs::config::{PolicyConfig, RouterConfig};
+    use vllm_router_rs::routers::http::router::Router;
+
+    let state = MockVllmRs {
+        frames: Some(vec![
+            ("".to_string(), vec![7, 8]),
+            ("".to_string(), vec![9]),
+        ]),
+        ..Default::default()
+    };
+    let model = fixture::model_fixture();
+    let worker = common::mock_vllm_rs::MockVllmRsServer::spawn_with_state(state).await;
+    let config = RouterConfig {
+        policy: PolicyConfig::KvAware {
+            router_temperature: 0.0,
+            kv_penalty_host: 0.8,
+            kv_penalty_external: 0.6,
+            kv_penalty_disk: 0.3,
+            static_kv_event_sources: Default::default(),
+        },
+        disable_circuit_breaker: true,
+        ..Default::default()
+    };
+    let context = common::create_test_context(config);
+    let router = Router::new(vec![worker.grpc_url.clone()], &context)
+        .await
+        .unwrap();
+
+    // Non-echo streaming with `return_token_ids`: the first chunk
+    // carries the prompt ids in the separate `prompt_token_ids` field,
+    // exactly once — as in the buffered reply and vLLM HTTP. Before
+    // this fix only the echo chunk carried them, so a non-echo stream
+    // left token-exact clients without the prompt ids.
+    let request: CompletionRequest = serde_json::from_value(json!({
+        "model": model.path().to_str().unwrap(),
+        "prompt": [1, 2, 3],
+        "stream": true,
+        "return_token_ids": true,
+    }))
+    .unwrap();
+    let response = router
+        .route_typed_request(None, &request, "/v1/completions", None)
+        .await;
+    assert!(response.status().is_success());
+    let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert!(text.trim_end().ends_with("data: [DONE]"), "{text}");
+    let chunks: Vec<serde_json::Value> = text
+        .split("\n\n")
+        .filter_map(|frame| frame.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    assert_eq!(chunks.len(), 2, "{text}");
+    let first = &chunks[0]["choices"][0];
+    assert_eq!(first["token_ids"], json!([7, 8]));
+    assert_eq!(first["prompt_token_ids"], json!([1, 2, 3]));
+    let second = &chunks[1]["choices"][0];
+    assert_eq!(second["token_ids"], json!([9]));
+    assert!(second["prompt_token_ids"].is_null());
+}
+
+#[tokio::test]
 async fn grpc_completion_logprobs_echo_streams_monotonic_offsets_as_token_ids() {
     use axum::body::to_bytes;
     use common::mock_vllm_rs::{FrameLogprobs, MockVllmRs};
