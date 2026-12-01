@@ -2063,12 +2063,12 @@ impl VllmPDRouter {
                 decode_worker,
                 path,
                 headers,
-                attempt.clone(),
+                attempt,
                 commit.as_ref(),
             )
             .await
         {
-            Ok(response) => attempt.track_response(response),
+            Ok(response) => response,
             Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
         }
     }
@@ -3972,12 +3972,12 @@ impl RouterTrait for VllmPDRouter {
                     decode_worker.clone(),
                     path,
                     headers,
-                    attempt.clone(),
+                    attempt,
                     commit.as_ref(),
                 )
                 .await
             {
-                Ok(response) => attempt.track_response(response),
+                Ok(response) => response,
                 Err(e) => {
                     error!(
                         "Transparent proxy request failed: prefill={}, decode={}, error={}",

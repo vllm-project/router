@@ -21,13 +21,6 @@ class RouterArgs:
     )  # List of (url, bootstrap_port)
     decode_urls: List[str] = dataclasses.field(default_factory=list)
     pd_kv_events: List[str] = dataclasses.field(default_factory=list)
-    pd_prefill_bypass: bool = False
-    pd_prefill_bypass_max_tokens: Optional[int] = None
-    pd_prefill_bypass_max_ratio: float = 0.7
-    pd_prefill_bypass_policy: str = "short_suffix"
-    pd_prefill_bypass_p_busy_requests: Optional[int] = None
-    pd_prefill_bypass_p_busy_token_ratio: Optional[float] = None
-    pd_prefill_bypass_p_token_capacity: Optional[int] = None
 
     # Routing policy
     policy: str = "cache_aware"
@@ -114,6 +107,15 @@ class RouterArgs:
     cb_timeout_duration_secs: int = 60
     cb_window_duration_secs: int = 120
     disable_circuit_breaker: bool = False
+
+    # Prefill bypass configuration
+    pd_prefill_bypass: bool = False
+    pd_prefill_bypass_max_tokens: Optional[int] = None
+    pd_prefill_bypass_max_ratio: float = 0.7
+    pd_prefill_bypass_policy: str = "short_suffix"
+    pd_prefill_bypass_p_busy_requests: Optional[int] = None
+    pd_prefill_bypass_p_busy_token_ratio: Optional[float] = None
+    pd_prefill_bypass_p_token_capacity: Optional[int] = None
 
     @staticmethod
     def add_cli_args(

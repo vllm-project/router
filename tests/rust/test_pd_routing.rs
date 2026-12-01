@@ -106,13 +106,15 @@ mod test_pd_routing {
         use crate::kv_fixture::{KvPublisher, TOPIC};
         use axum::{
             body::Body,
-            http::{header, Request, StatusCode},
+            http::{header, Method, Request, StatusCode},
             response::{IntoResponse, Response},
             routing::{get, post},
             Json, Router,
         };
+        use futures_util::{stream, StreamExt};
         use metrics_exporter_prometheus::PrometheusBuilder;
         use serde_json::{json, Value};
+        use std::convert::Infallible;
         use std::future::{poll_fn, Future};
         use std::pin::pin;
         use std::sync::{Arc, Mutex};
@@ -128,6 +130,7 @@ mod test_pd_routing {
             Untagged,
             NoResponse,
             Accepted,
+            Live,
         }
 
         let publisher = KvPublisher::bind();
@@ -204,6 +207,22 @@ mod test_pd_routing {
                             }
                             DecodeReply::NoResponse => std::future::pending::<Response>().await,
                             DecodeReply::Accepted => Json(direct_body).into_response(),
+                            DecodeReply::Live => {
+                                let chunk = stream::iter([Ok::<_, Infallible>(
+                                    axum::body::Bytes::from_static(b"data: [DONE]\n\n"),
+                                )]);
+                                let response = Response::builder();
+                                if body["stream"] == true {
+                                    response
+                                        .header(header::CONTENT_TYPE, "text/event-stream")
+                                        .body(Body::from_stream(chunk))
+                                } else {
+                                    response
+                                        .header(header::CONTENT_LENGTH, 65 * 1024 * 1024)
+                                        .body(Body::from_stream(chunk.chain(stream::pending())))
+                                }
+                                .unwrap()
+                            }
                         }
                     }
                 }),
@@ -260,9 +279,10 @@ mod test_pd_routing {
                 ..Default::default()
             })
             .unwrap();
+        let router: Arc<dyn vllm_router_rs::routers::RouterTrait> = Arc::from(router);
         let app = build_app(
             Arc::new(AppState {
-                router: Arc::from(router),
+                router: router.clone(),
                 context,
                 concurrency_queue_tx: None,
                 router_manager: None,
@@ -348,6 +368,48 @@ mod test_pd_routing {
                 expected.extend([("P", Value::Null), ("D", handoff.clone())]);
             }
             assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected);
+        }
+        if !discovery {
+            let route =
+                |request| router.route_transparent(None, "/v1/completions", &Method::POST, request);
+            let decode = workers.get_by_url(&format!("{base}/d")).unwrap();
+            for streaming in [true, false] {
+                *decode_reply.lock().unwrap() = DecodeReply::Live;
+                let mut live_request = request.clone();
+                live_request["stream"] = json!(streaming);
+                let live = route(live_request).await;
+                assert_eq!(live.status(), StatusCode::OK);
+                assert_eq!(decode.load(), 1, "the live body still holds Decode");
+
+                *decode_reply.lock().unwrap() = DecodeReply::Accepted;
+                let split = route(request.clone()).await;
+                assert_eq!(split.status(), StatusCode::OK);
+                assert_eq!(
+                    std::mem::take(&mut *calls.lock().unwrap()),
+                    [
+                        ("D", direct.clone()),
+                        ("P", Value::Null),
+                        ("D", handoff.clone())
+                    ]
+                );
+                assert_eq!(decode.load(), 1);
+                if streaming {
+                    assert_eq!(
+                        axum::body::to_bytes(live.into_body(), 4096).await.unwrap(),
+                        b"data: [DONE]\n\n".as_slice()
+                    );
+                } else {
+                    drop(live);
+                }
+                assert_eq!(decode.load(), 0, "ending the body releases Decode");
+
+                let local = route(request.clone()).await;
+                assert_eq!(local.status(), StatusCode::OK);
+                assert_eq!(
+                    std::mem::take(&mut *calls.lock().unwrap()),
+                    [("D", direct.clone())]
+                );
+            }
         }
         server.abort();
     }

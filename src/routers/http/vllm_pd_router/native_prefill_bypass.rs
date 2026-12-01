@@ -152,9 +152,17 @@ impl VllmPDRouter {
             return Ok(response);
         }
         self.process_vllm_two_stage_request(
-            request, prefill, decode, path, headers, attempt, None, commit,
+            request,
+            prefill,
+            decode,
+            path,
+            headers,
+            attempt.clone(),
+            None,
+            commit,
         )
         .await
+        .map(|response| attempt.track_response(response))
     }
 
     pub(super) async fn try_grpc_prefill_bypass(
@@ -505,7 +513,7 @@ async fn local_http_response(
     }
     .await;
     match result {
-        Ok(response) => response,
+        Ok(response) => response.map(|response| attempt.clone().track_response(response)),
         Err(error) => {
             attempt.finish_decode();
             let status = if error.is_timeout() {
