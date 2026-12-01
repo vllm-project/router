@@ -310,7 +310,7 @@ Use vLLM `0.34.1rc0` or later over HTTP with `tencent/Hy4-flash-FP8` (FP8) or `t
 }
 ```
 
-- For colocated FP8 with five DFly tokens, set `speculative_tokens` to `5`, `hash_lookahead_tokens` to `0` (also required for single-image HTTP chat Prefill scoring), `tail_drop_groups` to `[]`, and `groups[1].block_size` to `16`.
+- For colocated FP8 with five DFly tokens, set `speculative_tokens` to `5`, `hash_lookahead_tokens` to `0` (also required for image and multi-image HTTP chat Prefill scoring), `tail_drop_groups` to `[]`, and `groups[1].block_size` to `16`.
 - For NIXL P/D, use the Prefill worker URL and leave DFly disabled.
 
 </details>
@@ -532,7 +532,7 @@ Serve HY4 Flash over HTTP using the image from the [vLLM-Ascend HY4 Flash recipe
 }
 ```
 
-- For colocated DFly with five speculative tokens, set `speculative_tokens` to `5`, `hash_lookahead_tokens` to `0` (also required for single-image HTTP chat Prefill scoring), and `tail_drop_groups` to `[]`.
+- For colocated DFly with five speculative tokens, set `speculative_tokens` to `5`, `hash_lookahead_tokens` to `0` (also required for image and multi-image HTTP chat Prefill scoring), and `tail_drop_groups` to `[]`.
 - For P/D, use the Prefill worker URL and set `--kv-connector mooncake-v2`.
 
 </details>

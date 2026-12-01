@@ -1,0 +1,1000 @@
+{
+  "schema_version": 1,
+  "algorithm": "sha256_cbor",
+  "generated_by": "tests/rust/fixtures/kv_cbor/generate_mm_extra_keys_oracle.py",
+  "vllm_version": "0.34.1rc1.dev173+g5aea30579",
+  "kv_cache_utils_sha256": "ffac984988ac0d2d250d4536c01bf4344c193130ad702ff2c0f34fde4907a88d",
+  "mm_extra_keys_sha256": "b7886f59849b49dedef0b7c3489d5b1fe6a67059eb1abb52a5d1b8fa162b417a",
+  "cases": [
+    {
+      "name": "zero_images_plain_chain",
+      "seed": "vllm-none-hash",
+      "none_hash": "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0",
+      "block_size": 8,
+      "token_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23
+      ],
+      "features": [],
+      "block_extra_keys": [
+        null,
+        null,
+        null
+      ],
+      "block_hashes": [
+        "f4d65c9756bf16967bb27ae2e4f1a60bd806850c6544aa27a047bc03c2aa4f91",
+        "ef1a146f2a9e4d0acfa6ea67e99b075d8e3d745f6f8a0ed34ac96e24368fe64f",
+        "504569ff7b7f120028af2a1f8fafc73d0c4e41e53239a536b5dd53ae81795c8f"
+      ]
+    },
+    {
+      "name": "one_image_spanning_two_blocks",
+      "seed": "vllm-none-hash",
+      "none_hash": "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0",
+      "block_size": 8,
+      "token_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31
+      ],
+      "features": [
+        {
+          "identifier": "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+          "offset": 3,
+          "length": 6
+        }
+      ],
+      "block_extra_keys": [
+        [
+          [
+            "mm",
+            "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+            3
+          ]
+        ],
+        [
+          [
+            "mm",
+            "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+            -5
+          ]
+        ],
+        null,
+        null
+      ],
+      "block_hashes": [
+        "d7ce95a1bc8c662c6b3a63d4b65bd451e87439556c3ce1fbb84ee050cc7709e8",
+        "1d05bc6c634e9a53ae3d89d079328540f077557a48b0666b63070778170ecba9",
+        "07dc92d30c4c58928090eae7bcff20774cf1f162c725b489fc86a262451d8dbe",
+        "1019ad30e403fef062647c359a87677031dd8bd45f7b591209f44bf72f6a305d"
+      ]
+    },
+    {
+      "name": "two_images_in_separate_blocks",
+      "seed": "vllm-none-hash",
+      "none_hash": "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0",
+      "block_size": 8,
+      "token_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31
+      ],
+      "features": [
+        {
+          "identifier": "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+          "offset": 2,
+          "length": 2
+        },
+        {
+          "identifier": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "offset": 9,
+          "length": 3
+        }
+      ],
+      "block_extra_keys": [
+        [
+          [
+            "mm",
+            "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+            2
+          ]
+        ],
+        [
+          [
+            "mm",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            1
+          ]
+        ],
+        null,
+        null
+      ],
+      "block_hashes": [
+        "c00b48790713beca69f9dedd6d4fcce4431886f833cd8fef7e252e5cf32d8187",
+        "70a66b8c3d4d93a05b356113a36e7cb2192dcc77342c2ef85cf328963db630e4",
+        "6e4760f972c6b22023978dcc58990d68b68e7e82d7cc7903d956f99daefe5f03",
+        "86bb5d1f5c8fa337ab2acc915d6036aadc7232111ce79af87c2c90332e4221c3"
+      ]
+    },
+    {
+      "name": "three_images_in_one_block",
+      "seed": "vllm-none-hash",
+      "none_hash": "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0",
+      "block_size": 16,
+      "token_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31
+      ],
+      "features": [
+        {
+          "identifier": "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+          "offset": 1,
+          "length": 2
+        },
+        {
+          "identifier": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "offset": 4,
+          "length": 3
+        },
+        {
+          "identifier": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "offset": 10,
+          "length": 2
+        }
+      ],
+      "block_extra_keys": [
+        [
+          [
+            "mm",
+            "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+            1
+          ],
+          [
+            "mm",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            4
+          ],
+          [
+            "mm",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            10
+          ]
+        ],
+        null
+      ],
+      "block_hashes": [
+        "da909147c9ae8f88d8efa62bc06eb61552a018fadc02a1679b6be69fc4896bec",
+        "53369512a41fa7f54c08da8950e732e08ae6b657eb57a3e456c210b554c7ef74"
+      ]
+    },
+    {
+      "name": "three_images_spanning_and_crossing_blocks",
+      "seed": "vllm-none-hash",
+      "none_hash": "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0",
+      "block_size": 8,
+      "token_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39
+      ],
+      "features": [
+        {
+          "identifier": "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+          "offset": 0,
+          "length": 6
+        },
+        {
+          "identifier": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "offset": 6,
+          "length": 6
+        },
+        {
+          "identifier": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "offset": 14,
+          "length": 10
+        }
+      ],
+      "block_extra_keys": [
+        [
+          [
+            "mm",
+            "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+            0
+          ],
+          [
+            "mm",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            6
+          ]
+        ],
+        [
+          [
+            "mm",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            -2
+          ],
+          [
+            "mm",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            6
+          ]
+        ],
+        [
+          [
+            "mm",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            -2
+          ]
+        ],
+        null,
+        null
+      ],
+      "block_hashes": [
+        "034c553ccb2bc62b235578f1dc8f433f3dc8bb4ba9828b24886858c9f2eef685",
+        "4606ced4f876590819f1daf87ee48b3dd349390f3c87c739510c1c084a5d6730",
+        "1c2ee1e68917aa57727f52c9036a611ae5d1fe56cceca22ed8d9cc4b82842111",
+        "0cefea032a06e921463204a951ddaee324ceab88b0fb30a4241c35636c50ad87",
+        "d3c27bb625f9cefda7d1844328edd3a79e8ecc76a2a57f683a8b2b00235127d7"
+      ]
+    },
+    {
+      "name": "feature_ends_exactly_at_block_boundary",
+      "seed": "vllm-none-hash",
+      "none_hash": "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0",
+      "block_size": 8,
+      "token_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23
+      ],
+      "features": [
+        {
+          "identifier": "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+          "offset": 0,
+          "length": 8
+        }
+      ],
+      "block_extra_keys": [
+        [
+          [
+            "mm",
+            "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+            0
+          ]
+        ],
+        null,
+        null
+      ],
+      "block_hashes": [
+        "0fee3008d924a013266e4f0b68969ef11c679635362976597d21d96ee481bce3",
+        "c06b1f267fb8b0b0c3ba2e9da7754a2f009e6097a36e52cdbc794a06dd62a121",
+        "223a7f750dde995dbb6e64c7c22f53ed41ae78eaf571920a792c008d2a82ed83"
+      ]
+    },
+    {
+      "name": "repeated_identical_image_in_one_block",
+      "seed": "vllm-none-hash",
+      "none_hash": "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0",
+      "block_size": 16,
+      "token_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31
+      ],
+      "features": [
+        {
+          "identifier": "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+          "offset": 2,
+          "length": 2
+        },
+        {
+          "identifier": "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+          "offset": 5,
+          "length": 2
+        }
+      ],
+      "block_extra_keys": [
+        [
+          [
+            "mm",
+            "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+            2
+          ],
+          [
+            "mm",
+            "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+            5
+          ]
+        ],
+        null
+      ],
+      "block_hashes": [
+        "da1768fe240c3b334f4c07df570d2f90ce1f904aeb237237b02e96c6c12ea85d",
+        "8737c0ca00c76f335905c74a9dbb4cf7706af0ab597803f24a1af55173dec322"
+      ]
+    },
+    {
+      "name": "repeated_identical_image_across_blocks",
+      "seed": "vllm-none-hash",
+      "none_hash": "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0",
+      "block_size": 8,
+      "token_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23
+      ],
+      "features": [
+        {
+          "identifier": "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+          "offset": 2,
+          "length": 2
+        },
+        {
+          "identifier": "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+          "offset": 10,
+          "length": 2
+        }
+      ],
+      "block_extra_keys": [
+        [
+          [
+            "mm",
+            "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+            2
+          ]
+        ],
+        [
+          [
+            "mm",
+            "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+            2
+          ]
+        ],
+        null
+      ],
+      "block_hashes": [
+        "c00b48790713beca69f9dedd6d4fcce4431886f833cd8fef7e252e5cf32d8187",
+        "ee9044b266ce5d43c4af4af9e66e2e244e11acabd15b809d587b7698fec4a4da",
+        "882cca86a9ec45cb92a4a8d5c3c58e1da39a0ccab1926b0faf6355f25bffd8fa"
+      ]
+    },
+    {
+      "name": "single_image_existing_seed_zero_vector",
+      "seed": "0",
+      "none_hash": "4e1195df020de59e0d65a33a4279f1183e7ae4e5d980e309f8b55adff2e61c3e",
+      "block_size": 64,
+      "token_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53,
+        54,
+        55,
+        56,
+        57,
+        58,
+        59,
+        60,
+        61,
+        62,
+        63,
+        64,
+        65,
+        66,
+        67,
+        68,
+        69,
+        70,
+        71,
+        72,
+        73,
+        74,
+        75,
+        76,
+        77,
+        78,
+        79,
+        80,
+        81,
+        82,
+        83,
+        84,
+        85,
+        86,
+        87,
+        88,
+        89,
+        90,
+        91,
+        92,
+        93,
+        94,
+        95,
+        96,
+        97,
+        98,
+        99,
+        100,
+        101,
+        102,
+        103,
+        104,
+        105,
+        106,
+        107,
+        108,
+        109,
+        110,
+        111,
+        112,
+        113,
+        114,
+        115,
+        116,
+        117,
+        118,
+        119,
+        120,
+        121,
+        122,
+        123,
+        124,
+        125,
+        126,
+        127
+      ],
+      "features": [
+        {
+          "identifier": "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+          "offset": 60,
+          "length": 8
+        }
+      ],
+      "block_extra_keys": [
+        [
+          [
+            "mm",
+            "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+            60
+          ]
+        ],
+        [
+          [
+            "mm",
+            "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+            -4
+          ]
+        ]
+      ],
+      "block_hashes": [
+        "702e3c6a2d000b3eb7efba64ac0d2faecbc18c68da6e7b43bbf3a61dfcc4d110",
+        "0ade0d242ddfcfc955a0bdc7a83168cf2cce2c9b3543a93320e976c369e01ca7"
+      ]
+    },
+    {
+      "name": "single_image_content_prefix_seed_zero_vector",
+      "seed": "0",
+      "none_hash": "4e1195df020de59e0d65a33a4279f1183e7ae4e5d980e309f8b55adff2e61c3e",
+      "block_size": 64,
+      "token_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53,
+        54,
+        55,
+        56,
+        57,
+        58,
+        59,
+        60,
+        61,
+        62,
+        63,
+        64,
+        65,
+        66,
+        67,
+        68,
+        69,
+        70,
+        71,
+        72,
+        73,
+        74,
+        75,
+        76,
+        77,
+        78,
+        79,
+        80,
+        81,
+        82,
+        83,
+        84,
+        85,
+        86,
+        87,
+        88,
+        89,
+        90,
+        91,
+        92,
+        93,
+        94,
+        95,
+        96,
+        97,
+        98,
+        99,
+        100,
+        101,
+        102,
+        103,
+        104,
+        105,
+        106,
+        107,
+        108,
+        109,
+        110,
+        111,
+        112,
+        113,
+        114,
+        115,
+        116,
+        117,
+        118,
+        119,
+        120,
+        121,
+        122,
+        123,
+        124,
+        125,
+        126,
+        127
+      ],
+      "features": [
+        {
+          "identifier": "content:4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+          "offset": 60,
+          "length": 8
+        }
+      ],
+      "block_extra_keys": [
+        [
+          [
+            "mm",
+            "content:4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+            60
+          ]
+        ],
+        [
+          [
+            "mm",
+            "content:4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+            -4
+          ]
+        ]
+      ],
+      "block_hashes": [
+        "6521a2f6cff15637a5767844512eb22531d85a1834d4ad81fa398c5d601895f7",
+        "8e23a619de5fe86153b8ed771642bd6ad6e326a11ff920a45c889d9617411d76"
+      ]
+    },
+    {
+      "name": "multi_image_seed_zero_credit_vector",
+      "seed": "0",
+      "none_hash": "4e1195df020de59e0d65a33a4279f1183e7ae4e5d980e309f8b55adff2e61c3e",
+      "block_size": 8,
+      "token_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32
+      ],
+      "features": [
+        {
+          "identifier": "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+          "offset": 3,
+          "length": 6
+        },
+        {
+          "identifier": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "offset": 20,
+          "length": 4
+        },
+        {
+          "identifier": "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+          "offset": 26,
+          "length": 2
+        }
+      ],
+      "block_extra_keys": [
+        [
+          [
+            "mm",
+            "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+            3
+          ]
+        ],
+        [
+          [
+            "mm",
+            "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+            -5
+          ]
+        ],
+        [
+          [
+            "mm",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            4
+          ]
+        ],
+        [
+          [
+            "mm",
+            "4de7f18a2817e217a8658d9ebb2b92460614615a862572c4c162f9f822393993",
+            2
+          ]
+        ]
+      ],
+      "block_hashes": [
+        "86dc9da9c1744587137248e251b61346ff835a4ad5eb2f14394a1d0335abdf06",
+        "d6f6cbb3102c7d783cf4cc71e9a00ffb3117c21058f14dcf2f1a39d38d002415",
+        "09b3a5e8766670ff2496c120cb20ab33c6fdb7d9f6e5c2375185a1d1ecddd1c6",
+        "0200cc44929d21417e2f78655acafbd6dd056967f53111ac79baa557fff54855"
+      ]
+    }
+  ]
+}

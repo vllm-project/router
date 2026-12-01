@@ -654,7 +654,7 @@ impl PdRouterBase {
                         base,
                         PdPrefillInput {
                             prompts,
-                            image: None,
+                            images: None,
                             allow_credit: false,
                             fallback_reason: reason,
                         },
@@ -2816,7 +2816,7 @@ mod admission_tests {
                     worker.base_url().to_owned(),
                     PdPrefillInput {
                         prompts: Some(prompts.clone()),
-                        image: None,
+                        images: None,
                         allow_credit: true,
                         fallback_reason: None,
                     },

@@ -5,6 +5,7 @@
 //! verified fixed default. Unsupported extra-key contracts remain uncredited.
 
 use sha2::{Digest, Sha256};
+use smallvec::SmallVec;
 
 /// Full 32-byte, engine-compatible `sha256_cbor` sequence digest.
 ///
@@ -12,15 +13,15 @@ use sha2::{Digest, Sha256};
 /// corresponding request chain for the supported `sha256_cbor` contracts.
 pub type SequenceHash = [u8; 32];
 
-/// Worker-rendered identity for a single image in a chat prompt.
-#[derive(Debug, Clone)]
-pub(crate) struct ImagePrefix {
+/// Worker-rendered identity for one image placeholder in a chat prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImageFeature {
     hash: String,
     offset: usize,
     end: usize,
 }
 
-impl ImagePrefix {
+impl ImageFeature {
     pub(crate) fn new(hash: &str, offset: usize, length: usize, tokens: usize) -> Option<Self> {
         let end = offset.checked_add(length)?;
         (length != 0 && end <= tokens && is_image_hash(hash)).then(|| Self {
@@ -33,6 +34,59 @@ impl ImagePrefix {
     fn key(&self, start: usize, end: usize) -> Option<(&str, i64)> {
         (start < self.end && self.offset < end)
             .then_some((self.hash.as_str(), self.offset as i64 - start as i64))
+    }
+}
+
+/// Ordered, validated image features rendered for one prompt.
+///
+/// vLLM's `_gen_mm_extra_hash_keys` assumes `mm_features` is sorted by
+/// `mm_position.offset` and includes every feature intersecting the block.
+/// This collection enforces the same non-overlapping positional order before
+/// any hash is credited. An empty collection is not a valid image identity;
+/// text-only prompts carry `None` instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImageFeatures {
+    features: Vec<ImageFeature>,
+}
+
+impl ImageFeatures {
+    pub(crate) fn new(features: Vec<ImageFeature>) -> Option<Self> {
+        if features.is_empty() {
+            return None;
+        }
+        // Sorted offsets plus `next.offset >= previous.end` rejects both
+        // out-of-order and overlapping geometry.
+        if features.windows(2).any(|pair| pair[1].offset < pair[0].end) {
+            return None;
+        }
+        Some(Self { features })
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    #[cfg(test)]
+    pub(crate) fn single(hash: &str, offset: usize, length: usize, tokens: usize) -> Option<Self> {
+        Self::new(vec![ImageFeature::new(hash, offset, length, tokens)?])
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.features.is_empty()
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.features.len()
+    }
+
+    /// Every feature intersecting `[start, end)`, in positional order, as the
+    /// `("mm", identifier, relative_offset)` keys vLLM hashes for this block.
+    pub(crate) fn keys(&self, start: usize, end: usize) -> SmallVec<[(&str, i64); 4]> {
+        self.features
+            .iter()
+            .filter_map(|feature| feature.key(start, end))
+            .collect()
     }
 }
 
@@ -107,15 +161,15 @@ impl BlockKeyGenerator {
         self.keys_after_with_extra(self.none_hash, token_ids, None, None)
     }
 
-    pub(crate) fn generate_block_keys_for_image(
+    pub(crate) fn generate_block_keys_for_images(
         &self,
         token_ids: &[u32],
-        image: &ImagePrefix,
+        images: &ImageFeatures,
     ) -> Vec<SequenceHash> {
         if self.lookahead_tokens != 0 {
             return Vec::new();
         }
-        self.keys_after_with_extra(self.none_hash, token_ids, None, Some(image))
+        self.keys_after_with_extra(self.none_hash, token_ids, None, Some(images))
     }
 
     /// Recompute a plain first block with the same encoding as request lookup.
@@ -160,7 +214,7 @@ impl BlockKeyGenerator {
         parent: SequenceHash,
         token_ids: &[u32],
         adapter: Option<(&str, &str)>,
-        image: Option<&ImagePrefix>,
+        images: Option<&ImageFeatures>,
     ) -> Vec<SequenceHash> {
         let mut parent = parent;
         let mut encoded = Vec::new();
@@ -170,14 +224,16 @@ impl BlockKeyGenerator {
             .enumerate()
             .map(|(index, tokens)| {
                 let end = (index + 1) * self.block_size;
+                let start = end - self.block_size;
                 let lookahead = &token_ids[end..end + self.lookahead_tokens];
-                let image_key = image.and_then(|image| image.key(end - self.block_size, end));
+                let image_keys: SmallVec<[(&str, i64); 4]> =
+                    images.map_or_else(SmallVec::new, |images| images.keys(start, end));
                 parent = hash_block(
                     &mut encoded,
                     &parent,
                     tokens,
                     adapter,
-                    image_key.as_slice(),
+                    image_keys.as_slice(),
                     lookahead,
                 );
                 parent
@@ -333,16 +389,16 @@ mod tests {
         // Python hashlib over canonical CBOR for the vLLM 0.33 hash layout.
         let generator = BlockKeyGenerator::from_root_hash(2, std::array::from_fn(|i| i as u8));
         let lookahead = generator.clone().with_lookahead(1);
-        let image = ImagePrefix::new(
+        let image = ImageFeatures::single(
             crate::kv_index::source::test_support::TEST_IMAGE_HASH,
             0,
             2,
             5,
         )
         .unwrap();
-        assert!(image.key(2, 4).is_none());
+        assert!(image.keys(2, 4).is_empty());
         assert!(lookahead
-            .generate_block_keys_for_image(&[1, 2, 3, 4, 5], &image)
+            .generate_block_keys_for_images(&[1, 2, 3, 4, 5], &image)
             .is_empty());
         let hashes = lookahead.generate_block_keys(&[1, 2, 3, 4, 5]);
         assert_eq!(
@@ -430,6 +486,203 @@ mod tests {
                 "trailing partial tokens must not alter complete block hashes"
             );
         }
+    }
+
+    #[test]
+    fn mm_extra_keys_match_installed_vllm_multi_image_oracle() {
+        #[derive(serde::Deserialize)]
+        struct OracleFeature {
+            identifier: String,
+            offset: usize,
+            length: usize,
+        }
+        #[derive(serde::Deserialize)]
+        struct OracleCase {
+            name: String,
+            none_hash: String,
+            block_size: usize,
+            token_ids: Vec<u32>,
+            features: Vec<OracleFeature>,
+            block_extra_keys: Vec<Option<Vec<(String, String, i64)>>>,
+            block_hashes: Vec<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Oracle {
+            schema_version: u32,
+            algorithm: String,
+            vllm_version: String,
+            kv_cache_utils_sha256: String,
+            mm_extra_keys_sha256: String,
+            cases: Vec<OracleCase>,
+        }
+
+        // Frozen from the installed vLLM 0.34.1rc1.dev173 owner by
+        // tests/rust/fixtures/kv_cbor/generate_mm_extra_keys_oracle.py. The
+        // vectors are the engine's own _gen_mm_extra_hash_keys and
+        // hash_block_tokens output, not a Rust reimplementation.
+        let oracle: Oracle = serde_json::from_str(include_str!(
+            "../../tests/rust/fixtures/kv_cbor/mm_extra_keys_oracle.json"
+        ))
+        .unwrap();
+        assert_eq!(oracle.schema_version, 1);
+        assert_eq!(oracle.algorithm, "sha256_cbor");
+        assert_eq!(oracle.vllm_version, "0.34.1rc1.dev173+g5aea30579");
+        assert_eq!(
+            oracle.kv_cache_utils_sha256,
+            "ffac984988ac0d2d250d4536c01bf4344c193130ad702ff2c0f34fde4907a88d"
+        );
+        assert_eq!(
+            oracle.mm_extra_keys_sha256,
+            "b7886f59849b49dedef0b7c3489d5b1fe6a67059eb1abb52a5d1b8fa162b417a"
+        );
+        assert_eq!(oracle.cases.len(), 11);
+
+        for case in oracle.cases {
+            let generator =
+                BlockKeyGenerator::from_root_hash(case.block_size, from_hex(&case.none_hash));
+            let expected: Vec<_> = case
+                .block_hashes
+                .iter()
+                .map(|hash| from_hex(hash))
+                .collect();
+            assert!(!expected.is_empty(), "{}", case.name);
+            if case.features.is_empty() {
+                // Zero-image prompts stay on the plain text chain.
+                assert_eq!(
+                    generator.generate_block_keys(&case.token_ids),
+                    expected,
+                    "{}",
+                    case.name
+                );
+                assert!(
+                    case.block_extra_keys.iter().all(|keys| keys.is_none()),
+                    "{}",
+                    case.name
+                );
+                continue;
+            }
+            let features = case
+                .features
+                .iter()
+                .map(|feature| {
+                    ImageFeature::new(
+                        &feature.identifier,
+                        feature.offset,
+                        feature.length,
+                        case.token_ids.len(),
+                    )
+                })
+                .collect::<Option<Vec<_>>>()
+                .unwrap();
+            let images = ImageFeatures::new(features).unwrap();
+            assert_eq!(
+                generator.generate_block_keys_for_images(&case.token_ids, &images),
+                expected,
+                "{}",
+                case.name
+            );
+            assert_eq!(case.block_extra_keys.len(), expected.len());
+            for (index, expected_keys) in case.block_extra_keys.iter().enumerate() {
+                let start = index * case.block_size;
+                let actual: Vec<(String, i64)> = images
+                    .keys(start, start + case.block_size)
+                    .into_iter()
+                    .map(|(hash, offset)| (hash.to_owned(), offset))
+                    .collect();
+                let expected_keys: Vec<(String, i64)> = expected_keys
+                    .as_ref()
+                    .map(|keys| {
+                        keys.iter()
+                            .map(|(tag, hash, offset)| {
+                                assert_eq!(tag, "mm", "{}", case.name);
+                                (hash.clone(), *offset)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                assert_eq!(
+                    actual, expected_keys,
+                    "{} block {} extra keys",
+                    case.name, index
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn existing_single_image_vectors_remain_byte_identical() {
+        use crate::kv_index::source::test_support::TEST_IMAGE_HASH;
+
+        let generator = BlockKeyGenerator::new(64, 0);
+        let tokens: Vec<u32> = (0..128).collect();
+        for (identifier, expected) in [
+            (
+                TEST_IMAGE_HASH.to_owned(),
+                [
+                    "702e3c6a2d000b3eb7efba64ac0d2faecbc18c68da6e7b43bbf3a61dfcc4d110",
+                    "0ade0d242ddfcfc955a0bdc7a83168cf2cce2c9b3543a93320e976c369e01ca7",
+                ],
+            ),
+            (
+                format!("content:{TEST_IMAGE_HASH}"),
+                [
+                    "6521a2f6cff15637a5767844512eb22531d85a1834d4ad81fa398c5d601895f7",
+                    "8e23a619de5fe86153b8ed771642bd6ad6e326a11ff920a45c889d9617411d76",
+                ],
+            ),
+        ] {
+            let images = ImageFeatures::single(&identifier, 60, 8, tokens.len()).unwrap();
+            assert_eq!(
+                generator.generate_block_keys_for_images(&tokens, &images),
+                expected.map(from_hex).to_vec()
+            );
+            assert_eq!(images.keys(0, 64).to_vec(), vec![(identifier.as_str(), 60)]);
+            assert_eq!(
+                images.keys(64, 128).to_vec(),
+                vec![(identifier.as_str(), -4)]
+            );
+        }
+    }
+
+    #[test]
+    fn image_features_reject_ambiguous_geometry() {
+        let hash = "a".repeat(64);
+        let other = "b".repeat(64);
+        let feature = |hash: &str, offset, length| ImageFeature::new(hash, offset, length, 32);
+        assert!(ImageFeatures::new(Vec::new()).is_none());
+        assert!(ImageFeatures::single(&hash, 0, 0, 32).is_none());
+        assert!(ImageFeatures::single(&hash, 31, 2, 32).is_none());
+        assert!(ImageFeatures::single("uuid:client-image", 0, 1, 32).is_none());
+        assert!(ImageFeatures::single(&hash[..63], 0, 1, 32).is_none());
+
+        let out_of_order = vec![
+            feature(&hash, 10, 2).unwrap(),
+            feature(&other, 2, 2).unwrap(),
+        ];
+        assert!(ImageFeatures::new(out_of_order).is_none());
+        let overlap = vec![
+            feature(&hash, 2, 4).unwrap(),
+            feature(&other, 4, 2).unwrap(),
+        ];
+        assert!(ImageFeatures::new(overlap).is_none());
+        let same_offset = vec![
+            feature(&hash, 2, 2).unwrap(),
+            feature(&other, 2, 2).unwrap(),
+        ];
+        assert!(ImageFeatures::new(same_offset).is_none());
+
+        let valid = ImageFeatures::new(vec![
+            feature(&hash, 2, 2).unwrap(),
+            feature(&other, 4, 3).unwrap(),
+            feature(&hash, 20, 2).unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(valid.len(), 3);
+        assert!(!valid.is_empty());
+        assert_eq!(
+            valid.keys(0, 8).to_vec(),
+            vec![(hash.as_str(), 2), (other.as_str(), 4)]
+        );
     }
 
     #[test]

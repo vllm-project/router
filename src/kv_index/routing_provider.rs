@@ -1,7 +1,7 @@
 //! Adapt index lookups to the routing policy.
 
 use crate::kv_index::layout::align_down;
-use crate::kv_index::request_hash::{BlockKeyGenerator, ImagePrefix, SequenceHash};
+use crate::kv_index::request_hash::{BlockKeyGenerator, ImageFeatures, SequenceHash};
 use crate::kv_index::source::binding::{PlacementSnapshot, SourceLease};
 use crate::kv_index::storage::source_transaction::StreamControl;
 use crate::kv_index::storage::{GroupPages, PageQuery, SourceReadGuard};
@@ -307,7 +307,7 @@ pub struct RequestHashCache<'a> {
     pub(crate) stop_at_gap: bool,
     /// NIXL Decode counts resident pages even when rebuilding the sliding window.
     pub(crate) count_replay_pages: bool,
-    images: HashMap<PromptKey<'a>, (&'a ImagePrefix, Vec<PreparedChain>), RandomState>,
+    images: HashMap<PromptKey<'a>, (&'a ImageFeatures, Vec<PreparedChain>), RandomState>,
     seen: HashMap<PromptKey<'a>, usize, RandomState>,
     prompts: HashMap<&'a [u32], usize, RandomState>,
     prepared: Vec<(&'a [u32], Vec<PreparedChain>)>,
@@ -328,10 +328,10 @@ impl<'a> RequestHashCache<'a> {
         }
     }
 
-    pub(crate) fn register_image(&mut self, tokens: &'a [u32], image: &'a ImagePrefix) {
+    pub(crate) fn register_images(&mut self, tokens: &'a [u32], images: &'a ImageFeatures) {
         self.images
             .entry(PromptKey(tokens))
-            .or_insert((image, Vec::new()));
+            .or_insert((images, Vec::new()));
     }
 
     pub(crate) fn has_images(&self) -> bool {
@@ -406,9 +406,9 @@ impl<'a> RequestHashCache<'a> {
         domain_index: &Arc<KvBlockIndexer>,
     ) -> (&[SequenceHash], &mut GroupPages) {
         let prompt = PromptKey(tokens);
-        let (tokens, image, chains) = if self.images.contains_key(&prompt) {
-            let (image, chains) = self.images.get_mut(&prompt).unwrap();
-            (tokens, Some(*image), chains)
+        let (tokens, images, chains) = if self.images.contains_key(&prompt) {
+            let (images, chains) = self.images.get_mut(&prompt).unwrap();
+            (tokens, Some(*images), chains)
         } else {
             let slot = self.prompt_slot(tokens);
             let (tokens, chains) = &mut self.prepared[slot];
@@ -423,12 +423,12 @@ impl<'a> RequestHashCache<'a> {
                     == adapter
         });
         let index = index.unwrap_or_else(|| {
-            let hashes = match (adapter, image) {
+            let hashes = match (adapter, images) {
                 (Some(_), Some(_)) => Vec::new(),
                 (Some((name, path)), None) => {
                     generator.generate_block_keys_for_adapter(tokens, name, path)
                 }
-                (None, Some(image)) => generator.generate_block_keys_for_image(tokens, image),
+                (None, Some(images)) => generator.generate_block_keys_for_images(tokens, images),
                 (None, None) => generator.generate_block_keys(tokens),
             };
             chains.push(PreparedChain {
@@ -482,9 +482,9 @@ mod tests {
         use crate::kv_index::wire::KVEvent;
 
         let hash = format!("{namespace}{TEST_IMAGE_HASH}");
-        let same_image = ImagePrefix::new(&hash, 60, 8, 129).unwrap();
+        let same_image = ImageFeatures::single(&hash, 60, 8, 129).unwrap();
         let other_hash = format!("{namespace}{}", "a".repeat(64));
-        let other_image = ImagePrefix::new(&other_hash, 60, 8, 129).unwrap();
+        let other_image = ImageFeatures::single(&other_hash, 60, 8, 129).unwrap();
         let tokens: Vec<u32> = (0..129).collect();
         let identical_ids = tokens.clone();
         let text_ids = tokens.clone();
@@ -510,8 +510,8 @@ mod tests {
                 .unwrap();
         }
         let mut cache = RequestHashCache::default();
-        cache.register_image(&tokens, &same_image);
-        cache.register_image(&identical_ids, &other_image);
+        cache.register_images(&tokens, &same_image);
+        cache.register_images(&identical_ids, &other_image);
         let hits = binding.matches_with_cache(&tokens, 64, None, 0, &mut cache);
         assert_eq!(hits[0].segments, [(0, 2)]);
         assert!(binding
@@ -519,6 +519,125 @@ mod tests {
             .is_empty());
         assert!(binding
             .matches_with_cache(&text_ids, 64, None, 0, &mut cache)
+            .is_empty());
+    }
+
+    #[test]
+    fn multi_image_prefix_requires_the_exact_positional_identity() {
+        use crate::kv_index::source::test_support::{event_batch, full_binding, full_store};
+        use crate::kv_index::wire::{ExternalBlockHash, KVEvent};
+
+        #[derive(serde::Deserialize)]
+        struct OracleFeature {
+            identifier: String,
+            offset: usize,
+            length: usize,
+        }
+        #[derive(serde::Deserialize)]
+        struct OracleCase {
+            name: String,
+            block_size: usize,
+            token_ids: Vec<u32>,
+            features: Vec<OracleFeature>,
+            block_extra_keys: Vec<Option<Vec<(String, String, i64)>>>,
+            block_hashes: Vec<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Oracle {
+            cases: Vec<OracleCase>,
+        }
+
+        let oracle: Oracle = serde_json::from_str(include_str!(
+            "../../tests/rust/fixtures/kv_cbor/mm_extra_keys_oracle.json"
+        ))
+        .unwrap();
+        let case = oracle
+            .cases
+            .iter()
+            .find(|case| case.name == "multi_image_seed_zero_credit_vector")
+            .unwrap();
+        let features = |offset_shift: usize| {
+            ImageFeatures::new(
+                case.features
+                    .iter()
+                    .enumerate()
+                    .map(|(index, feature)| {
+                        crate::kv_index::request_hash::ImageFeature::new(
+                            &feature.identifier,
+                            feature.offset + if index == 0 { offset_shift } else { 0 },
+                            feature.length,
+                            case.token_ids.len(),
+                        )
+                        .unwrap()
+                    })
+                    .collect(),
+            )
+            .unwrap()
+        };
+        let images = features(0);
+        // Events publish complete blocks only; the request carries one extra
+        // trailing token so the reusable-prompt cap covers all four blocks.
+        let event_tokens = &case.token_ids[..case.block_size * case.block_hashes.len()];
+        let mut store = full_store(event_tokens, case.block_size as u32, None);
+        store.block_hashes = case
+            .block_hashes
+            .iter()
+            .map(|hash| {
+                ExternalBlockHash::Bytes(
+                    (0..hash.len())
+                        .step_by(2)
+                        .map(|index| u8::from_str_radix(&hash[index..index + 2], 16).unwrap())
+                        .collect(),
+                )
+            })
+            .collect();
+        store.extra_keys = Some(
+            case.block_extra_keys
+                .iter()
+                .map(|keys| match keys {
+                    None => rmpv::Value::Nil,
+                    Some(features) => rmpv::Value::Array(
+                        features
+                            .iter()
+                            .map(|(tag, hash, offset)| {
+                                assert_eq!(tag, "mm");
+                                rmpv::Value::Array(vec![hash.as_str().into(), (*offset).into()])
+                            })
+                            .collect(),
+                    ),
+                })
+                .collect(),
+        );
+        let binding = full_binding(
+            crate::kv_index::RoutableTarget {
+                instance_id: "multi-image-worker".into(),
+                dp_rank: 0,
+            },
+            case.block_size as u32,
+        );
+        binding.begin_empty(0);
+        binding
+            .apply_batch(0, &event_batch(vec![KVEvent::BlockStored(store)]))
+            .unwrap();
+
+        let mut cache = RequestHashCache::default();
+        cache.register_images(&case.token_ids, &images);
+        let hits = binding.matches_with_cache(
+            &case.token_ids,
+            case.block_size as u32,
+            None,
+            0,
+            &mut cache,
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].segments, [(0, 4)]);
+
+        // A different offset is a different engine identity and earns nothing.
+        let shifted = features(1);
+        let mut cache = RequestHashCache::default();
+        cache.register_images(&case.token_ids, &shifted);
+        assert!(binding
+            .matches_with_cache(&case.token_ids, case.block_size as u32, None, 0, &mut cache)
             .is_empty());
     }
 
