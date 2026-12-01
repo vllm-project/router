@@ -1,6 +1,7 @@
 //! Multi-tier KV cache placement index, fed by engine events.
 
 pub(crate) mod config;
+pub(crate) mod mooncake;
 pub use config::apply_kv_layout_file;
 pub mod request_hash;
 mod routing_provider;
@@ -32,8 +33,10 @@ pub use discovery::{
     CacheKey, KvEventSourceEntry, KvEventSourcesResponse, KvIndexSupervisor, WorkerKvInfo,
 };
 pub use layout::{
-    AdapterCapability, CacheCapabilities, CacheGroup, GroupCapability, GroupRule, RankCapability,
+    AdapterCapability, CacheCapabilities, CacheGroup, GroupCapability, GroupRule,
+    MooncakePoolConfig, RankCapability,
 };
+pub use mooncake::{PoolAccess, PoolGroup};
 pub use source::binding::SourceBinding;
 pub(crate) use source::endpoints::canonical_endpoint;
 pub use source::events::decode::decode_batch;

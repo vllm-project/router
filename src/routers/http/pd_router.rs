@@ -366,12 +366,13 @@ fn select_stage(
             })
         };
         decode_prices_used = decode_prices.is_some();
-        let pick = kv.select_decode(
+        let pick = kv.select_decode_with_pool(
             &projected,
             context.affinity_key.as_ref(),
             context.lora_name,
             context.cache_salt,
             decode_prices,
+            context.decode_pool_credits(),
         )?;
         (
             pick.index,

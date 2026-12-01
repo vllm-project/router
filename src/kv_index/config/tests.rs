@@ -216,6 +216,63 @@ fn loads_one_kv_layout_for_both_pd_stages() {
 }
 
 #[test]
+fn operator_layout_binds_mooncake_pools_to_the_configured_event_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("layout.json");
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "http://worker:8000": {
+                "ranks": [{"rank": 0, "model": "model", "hash_block_size": 16,
+                    "declared_groups": 1, "speculative_tokens": 0,
+                    "groups": [{"kind": "full_attention", "block_size": 16}]}],
+                "mooncake_pools": [{"access": {"data_master": "master:50051",
+                    "backend_id": "pool", "tenant_id": "default", "groups": [{
+                        "group_idx": 0, "chunk_tokens": 16,
+                        "object_prefixes": ["model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0@"]
+                    }]}}]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mode = RoutingMode::Regular {
+        worker_urls: vec!["http://worker:8000".into()],
+    };
+    let load = |endpoint| {
+        KvSourceOptions {
+            layout: Some(&path),
+            mooncake_endpoint: endpoint,
+            publishers: &[],
+            pd_publishers: &[],
+            replay: &[],
+            topics: &[],
+            model: None,
+            block_size: 16,
+        }
+        .load(&mode)
+        .unwrap()
+    };
+    let sources = load(Some("tcp://127.0.0.1:5557"));
+    let pool = &sources.regular["http://worker:8000"]
+        .hybrid
+        .as_ref()
+        .unwrap()
+        .mooncake_pools[0];
+    assert_eq!(pool.endpoint.as_deref(), Some("tcp://127.0.0.1:5557"));
+    assert_eq!(pool.access.data_master, "master:50051");
+    assert_eq!(pool.access.groups[0].chunk_tokens, 16);
+    let disabled = load(None);
+    assert!(disabled.regular["http://worker:8000"]
+        .hybrid
+        .as_ref()
+        .unwrap()
+        .mooncake_pools[0]
+        .endpoint
+        .is_none());
+}
+
+#[test]
 fn rejects_empty_worker_layout_before_creating_a_source() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("layout.json");

@@ -107,6 +107,134 @@ use crate::kv_index::wire::KVEvent;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+#[test]
+fn mooncake_pool_access_comes_only_from_the_matching_operator_layout() {
+    let (supervisor, _) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
+    assert!(supervisor
+        .operator_pools("http://unconfigured:8000", 0)
+        .is_empty());
+    let mut layout = plain_full_layout("model", "", 16);
+    layout
+        .mooncake_pools
+        .push(crate::kv_index::MooncakePoolConfig {
+            endpoint: Some("tcp://127.0.0.1:5557".into()),
+            namespace: None,
+            access: crate::kv_index::PoolAccess {
+                data_master: "master:50051".into(),
+                backend_id: "pool".into(),
+                tenant_id: "default".into(),
+                allow_mixed_media: false,
+                groups: vec![crate::kv_index::PoolGroup {
+                    group_idx: 0,
+                    chunk_tokens: 16,
+                    object_prefixes: vec!["model@".into()],
+                }],
+            },
+        });
+    let mut sources = HashMap::new();
+    sources.insert(
+        "http://worker:8000@1".to_owned(),
+        StaticKvEventSources {
+            endpoints: vec![],
+            replay_endpoints: None,
+            topic: String::new(),
+            block_size: 16,
+            model: "model".into(),
+            hybrid: Some(layout),
+        },
+    );
+    let supervisor = supervisor.with_static_sources(sources);
+    assert_eq!(supervisor.operator_pools("http://worker:8000", 1).len(), 1);
+    assert!(supervisor
+        .operator_pools("http://worker:8000", 0)
+        .is_empty());
+    assert!(supervisor.operator_pools("http://other:8000", 1).is_empty());
+}
+
+#[test]
+fn mooncake_pool_chunks_must_align_to_the_verified_rank_layout() {
+    let binding = crate::kv_index::SourceBinding::new(
+        crate::kv_index::RoutableTarget {
+            instance_id: "worker".into(),
+            dp_rank: 0,
+        },
+        vec![crate::kv_index::CacheGroup {
+            group_idx: 3,
+            block_size: 64,
+            kind: crate::kv_index::GroupRule::FullAttention,
+        }],
+        16,
+        0,
+        1024,
+    )
+    .unwrap();
+    let mut access = crate::kv_index::PoolAccess {
+        data_master: "master".into(),
+        backend_id: "pool".into(),
+        tenant_id: "default".into(),
+        allow_mixed_media: false,
+        groups: vec![crate::kv_index::PoolGroup {
+            group_idx: 3,
+            chunk_tokens: 32,
+            object_prefixes: vec!["model@".into()],
+        }],
+    };
+    assert!(binding.accepts_pool(&access));
+    for invalid in [0, 8, 48, 128] {
+        access.groups[0].chunk_tokens = invalid;
+        assert!(!binding.accepts_pool(&access), "chunk {invalid}");
+    }
+    access.groups[0].chunk_tokens = 32;
+    access.groups[0].group_idx = 4;
+    assert!(!binding.accepts_pool(&access));
+}
+
+#[test]
+fn mooncake_pool_index_survives_the_last_worker_and_is_released_on_shutdown() {
+    let (supervisor, _) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
+    let key = CacheKey {
+        model: "model".into(),
+        block_size: 16,
+    };
+    let index = supervisor.installed.acquire_identity(&key);
+    supervisor.pin_mooncake_identity(&key, &index);
+    supervisor.pin_mooncake_identity(&key, &index);
+    // Removing the only worker must leave the Store's index domain available.
+    supervisor.installed.release_identity(&key);
+    let later_worker_index = supervisor.installed.acquire_identity(&key);
+    assert!(Arc::ptr_eq(&index, &later_worker_index));
+    supervisor.installed.release_identity(&key);
+    supervisor.shutdown();
+    assert!(!supervisor.installed.indexers.contains_key(&key));
+}
+
+#[test]
+fn mooncake_pool_can_use_a_trusted_rank_with_a_cold_local_stream() {
+    use crate::kv_index::source::test_support::full_binding;
+    let lifecycle = WorkerLifecycle::new(Arc::new(AtomicBool::new(true)), true, None);
+    let rank = full_binding(
+        crate::kv_index::RoutableTarget {
+            instance_id: "p".into(),
+            dp_rank: 0,
+        },
+        16,
+    );
+    assert_eq!(rank.control.generation(), 0);
+    assert_eq!(
+        lifecycle.read_rank(&rank, None, Instant::now, || Some(42)),
+        None
+    );
+    assert_eq!(
+        lifecycle.read_rank_inner(&rank, None, Instant::now, true, || Some(42)),
+        Some(42)
+    );
+    lifecycle.state.lock().trusted = false;
+    assert_eq!(
+        lifecycle.read_rank_inner(&rank, None, Instant::now, true, || Some(42)),
+        None
+    );
+}
+
 #[tokio::test]
 async fn registration_probe_reuses_aliases_until_the_worker_changes() {
     use axum::{routing::get, Json, Router};

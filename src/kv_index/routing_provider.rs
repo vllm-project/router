@@ -4,9 +4,12 @@ use crate::kv_index::layout::align_down;
 use crate::kv_index::request_hash::{BlockKeyGenerator, ImagePrefix, SequenceHash};
 use crate::kv_index::source::binding::{PlacementSnapshot, SourceLease};
 use crate::kv_index::storage::source_transaction::StreamControl;
+use crate::kv_index::storage::PageTiers;
 use crate::kv_index::storage::{GroupPages, PageQuery, SourceReadGuard};
+use crate::kv_index::types::TierBits;
 use crate::kv_index::SourceBinding;
-use crate::kv_index::{KvBlockIndexer, RoutableTarget, TierMatch};
+use crate::kv_index::{KvBlockIndexer, RoutableTarget, StorageTier, TierMatch};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -122,6 +125,7 @@ impl PlacementMatch {
     ) -> Vec<TierMatch> {
         if let Some(placement) = &mut cache.placement {
             placement.push(PlacementEvidence {
+                target: binding.target.clone(),
                 snapshot: self.snapshot,
                 control: binding.control.clone(),
                 lease: binding.binding.clone(),
@@ -133,6 +137,7 @@ impl PlacementMatch {
 
 /// Trust evidence for a hit, carried to the routing commit boundary.
 pub(crate) struct PlacementEvidence {
+    pub(crate) target: RoutableTarget,
     snapshot: PlacementSnapshot,
     control: Arc<StreamControl>,
     lease: Option<SourceLease>,
@@ -146,7 +151,11 @@ pub(crate) enum PlacementPinError {
 
 impl PlacementEvidence {
     pub(crate) fn target(&self) -> &RoutableTarget {
-        self.snapshot.version.target()
+        &self.target
+    }
+
+    pub(crate) fn is_pool(&self) -> bool {
+        self.snapshot.version.target() != &self.target
     }
 
     pub(crate) fn is_revoked(&self) -> bool {
@@ -179,6 +188,7 @@ impl PlacementEvidence {
 impl crate::policies::TieredMatchProvider for SourceBinding {
     fn shared_prefix_lookup(&self, rank: u32) -> Option<SharedPrefixLookup> {
         (rank == self.target.dp_rank
+            && self.pool_access.is_empty()
             && self.plain_attention_match()
             && self.groups[0].group_idx == 0
             && self.groups[0].block_size as usize == self.keys.block_size())
@@ -216,12 +226,193 @@ impl crate::policies::TieredMatchProvider for SourceBinding {
         dp_rank: u32,
         cache: &mut RequestHashCache<'a>,
     ) -> Vec<TierMatch> {
-        self.lookup_placement(tokens, block_size, lora_name, dp_rank, cache)
-            .map_or_else(Vec::new, |hit| hit.publish(self, cache))
+        let mut local = self
+            .lookup_placement(tokens, block_size, lora_name, dp_rank, cache)
+            .map_or_else(Vec::new, |hit| hit.publish(self, cache));
+        if dp_rank == self.target.dp_rank {
+            let pool = self.pool_matches(tokens, block_size, lora_name, cache);
+            Self::append_pool_matches(&mut local, pool, cache);
+        }
+        local
     }
 }
 
 impl SourceBinding {
+    pub(in crate::kv_index) fn append_pool_matches(
+        local: &mut Vec<TierMatch>,
+        (hits, proofs): (Vec<TierMatch>, Vec<PlacementEvidence>),
+        cache: &mut RequestHashCache<'_>,
+    ) {
+        if !hits.is_empty() {
+            cache.local_only = Some(local.clone());
+            local.extend(hits);
+            if let Some(evidence) = &mut cache.placement {
+                evidence.extend(proofs);
+            }
+        }
+    }
+
+    /// Project Store chunk endpoints to the cache-group block endpoints that
+    /// the existing restore rules consume. Check every chunk within each block.
+    pub(in crate::kv_index) fn pool_matches<'a>(
+        &self,
+        tokens: &'a [u32],
+        block_size: u32,
+        namespace: Option<&str>,
+        cache: &mut RequestHashCache<'a>,
+    ) -> (Vec<TierMatch>, Vec<PlacementEvidence>) {
+        let cap = self.reusable_prompt_cap(tokens.len());
+        let unit = self.keys.block_size();
+        if !cache.allow_pool
+            || self.pool_access.is_empty()
+            || block_size == 0
+            || unit == 0
+            || cap < block_size as usize
+        {
+            return (Vec::new(), Vec::new());
+        }
+        if self
+            .binding
+            .as_ref()
+            .is_some_and(|lease| !lease.is_active())
+        {
+            return (Vec::new(), Vec::new());
+        }
+        let Some(adapter) = namespace.map_or(Some(None), |name| {
+            self.adapter_path(name).map(|path| Some((name, path)))
+        }) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut hits = Vec::new();
+        let mut proofs = Vec::new();
+        for source in self
+            .pool_access
+            .iter()
+            .filter(|pool| pool.namespace.as_deref() == namespace)
+        {
+            if source.control.generation() == 0 {
+                continue;
+            }
+            let queries = self.groups.iter().map(|group| PageQuery {
+                group: group.group_idx,
+                stop_at_gap: false,
+            });
+            let (keys, evidence) =
+                cache.pages(tokens, &self.keys, adapter, &self.index, queries.clone());
+            let Some((chunks, snapshot)) = self
+                .index
+                .with_source_snapshot(&source.owner.target(), |view| {
+                    let state = view.stream(&source.owner)?;
+                    if !state.visible() {
+                        return None;
+                    }
+                    Some((
+                        view.hash_page_runs(&source.owner, namespace, keys, evidence, queries),
+                        PlacementSnapshot::new(view.source_version(), state.reset_generation),
+                    ))
+                })
+                .flatten()
+            else {
+                continue;
+            };
+            let mut pool_hits = Vec::new();
+            // Compare a RAM-only restore with a disk-assisted restore. A pool
+            // page in RAM can satisfy a chunk in either plan.
+            for tier in [StorageTier::External, StorageTier::Disk] {
+                let pages = self
+                    .groups
+                    .iter()
+                    .zip(&chunks)
+                    .map(|(group, chunks)| {
+                        let layout = source
+                            .access
+                            .groups
+                            .iter()
+                            .find(|layout| layout.group_idx == group.group_idx)
+                            .expect("validated Mooncake cache group");
+                        let chunk = layout.chunk_tokens as usize / unit;
+                        let stride = group.block_size as usize / unit;
+                        let mut tail = vec![TierBits::default(); keys.len()];
+                        for end in (stride..=keys.len()).step_by(stride) {
+                            let covers =
+                                (end - stride + chunk..=end).step_by(chunk).all(|offset| {
+                                    chunks.get(offset - 1).is_some_and(|bits| {
+                                        bits.contains(tier)
+                                            || (tier == StorageTier::Disk
+                                                && source.access.allow_mixed_media
+                                                && bits.contains(StorageTier::External))
+                                    })
+                                });
+                            if covers {
+                                // Existing restore rules evaluate shape and
+                                // alignment independent of the external price.
+                                tail[end - 1].add(StorageTier::HostPinned);
+                            }
+                        }
+                        PageTiers {
+                            prefix_len: 0,
+                            prefix: TierBits::default(),
+                            tail: Cow::Owned(tail),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                if self.plain_attention_match() {
+                    let mut matches = crate::kv_index::layout::full_attention_matches(
+                        &self.target,
+                        &self.groups[0],
+                        pages.into_iter().next().unwrap(),
+                        unit,
+                        block_size,
+                        cap as u64,
+                    );
+                    // Mooncake independently finds a Store prefix before
+                    // deducting already-computed local GPU tokens.
+                    for hit in &mut matches {
+                        hit.tier = tier;
+                        hit.segments.retain(|&(start, _)| start == 0);
+                    }
+                    matches.retain(|hit| !hit.segments.is_empty());
+                    pool_hits.extend(matches);
+                } else {
+                    let (tokens, _) = self.credit_for_pages(&pages, cap, self.replay_tokens);
+                    let Ok(blocks) = u32::try_from(tokens / u64::from(block_size)) else {
+                        continue;
+                    };
+                    if blocks != 0 {
+                        pool_hits.push(TierMatch {
+                            target: self.target.clone(),
+                            tier,
+                            segments: vec![(0, blocks)],
+                        });
+                    }
+                }
+            }
+            // A disk-assisted candidate that adds no coverage has
+            // the same restore as an existing RAM-only candidate.
+            if source.access.allow_mixed_media && pool_hits.len() == 2 {
+                let (ram, disk) = pool_hits.split_at_mut(1);
+                if ram[0].tier == StorageTier::External && disk[0].tier == StorageTier::Disk {
+                    disk[0].segments.retain(|&(start, end)| {
+                        !ram[0].segments.iter().any(|&(a, b)| a <= start && end <= b)
+                    });
+                    if disk[0].segments.is_empty() {
+                        pool_hits.pop();
+                    }
+                }
+            }
+            if !pool_hits.is_empty() {
+                proofs.push(PlacementEvidence {
+                    target: self.target.clone(),
+                    snapshot,
+                    control: source.control.clone(),
+                    lease: self.binding.clone(),
+                });
+                hits.extend(pool_hits);
+            }
+        }
+        (hits, proofs)
+    }
+
     pub(in crate::kv_index) fn lookup_placement<'a>(
         &self,
         tokens: &'a [u32],
@@ -299,6 +490,8 @@ impl Hash for PromptKey<'_> {
 #[derive(Default)]
 pub struct RequestHashCache<'a> {
     pub(crate) placement: Option<Vec<PlacementEvidence>>,
+    pub(crate) allow_pool: bool,
+    pub(crate) local_only: Option<Vec<TierMatch>>,
     /// Lower bound used only for the initial trust check within this routing stage.
     pub(crate) first_trust_check: Option<std::time::Instant>,
     /// A single candidate reads its own source snapshot without collecting other ranks.

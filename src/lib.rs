@@ -57,6 +57,7 @@ struct Router {
     kv_event_model: Option<String>,
     kv_event_strict_recovery: bool,
     kv_hybrid_layout: Option<std::path::PathBuf>,
+    mooncake_store_events: Option<String>,
     kv_event_topic: Vec<String>,
     pd_pair: Vec<String>,
     worker_startup_timeout_secs: u64,
@@ -189,6 +190,7 @@ impl Router {
         let mut policy = convert_policy(&self.policy);
         let sources = config::KvSourceOptions {
             layout: self.kv_hybrid_layout.as_deref(),
+            mooncake_endpoint: self.mooncake_store_events.as_deref(),
             publishers: &self.kv_event_source,
             pd_publishers: &self.pd_kv_events,
             replay: &self.kv_event_replay_source,
@@ -403,7 +405,8 @@ impl Router {
         kv_event_strict_recovery = false,
         kv_hybrid_layout = None,
         kv_event_topic = vec![],
-        pd_pair = vec![]
+        pd_pair = vec![],
+        mooncake_store_events = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -485,6 +488,7 @@ impl Router {
         kv_hybrid_layout: Option<std::path::PathBuf>,
         kv_event_topic: Vec<String>,
         pd_pair: Vec<String>,
+        mooncake_store_events: Option<String>,
     ) -> PyResult<Self> {
         if wasm_middleware_sha256
             .as_deref()
@@ -518,6 +522,7 @@ impl Router {
             kv_event_model,
             kv_event_strict_recovery,
             kv_hybrid_layout,
+            mooncake_store_events,
             kv_event_topic,
             pd_pair,
             worker_startup_timeout_secs,

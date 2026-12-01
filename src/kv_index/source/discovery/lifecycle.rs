@@ -149,15 +149,26 @@ impl WorkerLifecycle {
     pub(super) fn read_rank<T>(
         &self,
         rank: &SourceBinding,
+        first_trust_check: Option<Instant>,
+        now: impl Fn() -> Instant,
+        query: impl FnMut() -> Option<T>,
+    ) -> Option<T> {
+        self.read_rank_inner(rank, first_trust_check, now, false, query)
+    }
+
+    pub(super) fn read_rank_inner<T>(
+        &self,
+        rank: &SourceBinding,
         mut first_trust_check: Option<Instant>,
         now: impl Fn() -> Instant,
+        allow_cold_local: bool,
         mut query: impl FnMut() -> Option<T>,
     ) -> Option<T> {
         for _ in 0..2 {
             let generation = rank.control.generation();
             let initial = {
                 let state = self.state.lock();
-                if generation == 0
+                if (generation == 0 && !allow_cold_local)
                     || !self.trusted_at(&state, || first_trust_check.take().unwrap_or_else(&now))
                 {
                     return None;
@@ -427,6 +438,29 @@ impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
         let Some(index) = self.indexes.get(&dp_rank) else {
             return Vec::new();
         };
+        if cache.allow_pool && !index.pool_access.is_empty() {
+            let first_trust_check = self
+                .lifecycle
+                .layout
+                .then(|| *cache.first_trust_check.get_or_insert_with(Instant::now));
+            let result = self.lifecycle.read_rank_inner(
+                index,
+                first_trust_check,
+                Instant::now,
+                true,
+                || {
+                    let local = index.lookup_placement(tokens, block_size, lora, dp_rank, cache);
+                    let pool = index.pool_matches(tokens, block_size, lora, cache);
+                    Some((local, pool))
+                },
+            );
+            let Some((local, pool)) = result else {
+                return Vec::new();
+            };
+            let mut hits = local.map_or_else(Vec::new, |hit| hit.publish(index, cache));
+            SourceBinding::append_pool_matches(&mut hits, pool, cache);
+            return hits;
+        }
         self.lifecycle.match_rank(index, cache, |cache| {
             index.lookup_placement(tokens, block_size, lora, dp_rank, cache)
         })
@@ -615,6 +649,10 @@ impl KvIndexSupervisor {
         let mut workers = self.installed.workers.lock();
         for (_url, subs) in workers.drain() {
             self.installed.retire_worker(subs);
+        }
+        self.mooncake_adapters.lock().clear();
+        for key in self.mooncake_pins.lock().drain() {
+            self.installed.release_identity(&key);
         }
         self.lifecycles.lock().clear();
         drop(workers);

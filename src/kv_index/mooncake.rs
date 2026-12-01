@@ -1,0 +1,661 @@
+//! Project Mooncake Master object events into the existing hash-page index.
+
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use super::request_hash::SequenceHash;
+use super::source::events::transport::ConnectionMonitor;
+use super::storage::source_transaction::StreamControl;
+use super::{next_owner_incarnation, KvBlockIndexer, ResidencyOwner, StorageTier};
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PoolAccess {
+    pub data_master: String,
+    pub backend_id: String,
+    pub tenant_id: String,
+    #[serde(default)]
+    pub allow_mixed_media: bool,
+    pub groups: Vec<PoolGroup>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PoolGroup {
+    pub group_idx: u32,
+    pub chunk_tokens: u32,
+    /// The full key prefix through the delimiter before the SHA-256 hash.
+    pub object_prefixes: Vec<String>,
+}
+
+pub(crate) struct PoolSource {
+    pub(super) owner: ResidencyOwner,
+    pub(super) control: Arc<StreamControl>,
+    pub(super) namespace: Option<String>,
+    pub(super) access: PoolAccess,
+    index: Arc<KvBlockIndexer>,
+    max_entries: usize,
+}
+
+#[derive(Default)]
+struct Projection {
+    live: bool,
+    /// Each vector entry represents one required object and its readable media.
+    chunks: HashMap<(u32, SequenceHash), Vec<u8>>,
+}
+
+const RAM: u8 = 1;
+const DISK: u8 = 2;
+const POLL: Duration = Duration::from_secs(1);
+
+#[derive(Deserialize)]
+struct StoreEvent {
+    event_type: EventType,
+    backend_id: String,
+    tenant_id: String,
+    object_key: Option<String>,
+    medium: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum EventType {
+    Stored,
+    Removed,
+    Cleared,
+}
+
+pub(crate) struct MooncakeKvEventAdapter {
+    sources: Mutex<Vec<(Arc<PoolSource>, Projection)>>,
+}
+
+impl MooncakeKvEventAdapter {
+    pub(crate) fn start(endpoint: &str) -> Result<Arc<Self>, String> {
+        if !endpoint.starts_with("tcp://") {
+            return Err("Mooncake event endpoint must be a tcp:// address".into());
+        }
+        let context = zmq::Context::new();
+        let first = ConnectionMonitor::fresh_sub(&context, endpoint, "", None)
+            .map_err(|error| error.to_string())?;
+        let adapter = Arc::new(Self {
+            sources: Mutex::default(),
+        });
+        tokio::spawn(Self::subscribe(
+            Arc::downgrade(&adapter),
+            context,
+            endpoint.to_owned(),
+            first,
+        ));
+        Ok(adapter)
+    }
+
+    pub(crate) fn register(
+        self: &Arc<Self>,
+        mut access: PoolAccess,
+        index: Arc<KvBlockIndexer>,
+        namespace: Option<String>,
+        max_entries: usize,
+    ) -> Result<Arc<PoolSource>, String> {
+        if access.data_master.trim().is_empty()
+            || access.backend_id.trim().is_empty()
+            || access.tenant_id.trim().is_empty()
+            || access.groups.is_empty()
+            || max_entries == 0
+        {
+            return Err("incomplete Mooncake pool declaration".into());
+        }
+        access.groups.sort_by_key(|group| group.group_idx);
+        if access
+            .groups
+            .windows(2)
+            .any(|pair| pair[0].group_idx == pair[1].group_idx)
+        {
+            return Err("duplicate Mooncake group".into());
+        }
+        let mut prefixes = std::collections::HashSet::new();
+        for group in &mut access.groups {
+            if group.chunk_tokens == 0 || group.object_prefixes.is_empty() {
+                return Err("missing Mooncake chunk size or object prefixes".into());
+            }
+            group.object_prefixes.sort_unstable();
+            for prefix in &group.object_prefixes {
+                if !prefix.ends_with('@') || prefix.len() < 2 || !prefixes.insert(prefix.clone()) {
+                    return Err("invalid or duplicate Mooncake object prefix".into());
+                }
+            }
+        }
+
+        let mut sources = self.sources.lock();
+        for (source, _) in sources.iter() {
+            if source.access.backend_id == access.backend_id
+                && source.access.tenant_id == access.tenant_id
+            {
+                if source.access.data_master != access.data_master {
+                    return Err("one Mooncake backend/tenant maps to multiple data Masters".into());
+                }
+                if Arc::ptr_eq(&source.index, &index)
+                    && source.namespace == namespace
+                    && source.access == access
+                {
+                    return Ok(source.clone());
+                }
+            }
+        }
+        let incarnation = next_owner_incarnation();
+        let slot = u32::try_from(incarnation).map_err(|_| "Mooncake index address exhausted")?;
+        let source = Arc::new(PoolSource {
+            owner: ResidencyOwner {
+                source: "".into(),
+                dp_rank: slot,
+                incarnation,
+            },
+            control: Arc::default(),
+            namespace,
+            access,
+            index,
+            max_entries,
+        });
+        tracing::debug!(slot, "registered Mooncake pool source");
+        sources.push((source.clone(), Projection::default()));
+        Ok(source)
+    }
+
+    async fn subscribe(
+        adapter: Weak<Self>,
+        context: zmq::Context,
+        endpoint: String,
+        first: (
+            super::source::events::transport::ReadableSocket,
+            ConnectionMonitor,
+        ),
+    ) {
+        let mut sockets = Some(first);
+        loop {
+            let (mut socket, mut monitor) = match sockets.take() {
+                Some(initial) => initial,
+                None => match ConnectionMonitor::fresh_sub(&context, &endpoint, "", None) {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not subscribe to Mooncake event publisher");
+                        if adapter.strong_count() == 0 {
+                            return;
+                        }
+                        tokio::time::sleep(POLL).await;
+                        continue;
+                    }
+                },
+            };
+            let mut expected = None;
+            loop {
+                if adapter.strong_count() == 0 {
+                    return;
+                }
+                let result = tokio::select! {
+                    biased;
+                    ready = monitor.wait() => {
+                        ready.ok().and_then(|_| monitor.drain().ok()).is_some_and(|(lost, _)| !lost)
+                    }
+                    ready = socket.wait() => {
+                        ready.is_ok() && Self::drain_live(&adapter, &socket, &mut expected)
+                    }
+                    _ = tokio::time::sleep(POLL) => adapter.strong_count() != 0,
+                };
+                if !result {
+                    break;
+                }
+                // Bound the work per wakeup and let another subscriber or request run.
+                tokio::task::yield_now().await;
+            }
+            let Some(adapter) = adapter.upgrade() else {
+                return;
+            };
+            adapter.invalidate();
+            drop(adapter);
+            // Recreate the socket so frames queued before disconnect cannot supply a baseline.
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    fn drain_live(
+        adapter: &Weak<Self>,
+        socket: &super::source::events::transport::ReadableSocket,
+        expected: &mut Option<u64>,
+    ) -> bool {
+        let Some(adapter) = adapter.upgrade() else {
+            return false;
+        };
+        for _ in 0..64 {
+            let frames = match socket.socket().recv_multipart(zmq::DONTWAIT) {
+                Ok(frames) => frames,
+                Err(zmq::Error::EAGAIN) => return true,
+                Err(_) => return false,
+            };
+            let [topic, seq, payload] = frames.as_slice() else {
+                return false;
+            };
+            let Ok(seq) = <[u8; 8]>::try_from(seq.as_slice()) else {
+                return false;
+            };
+            let seq = u64::from_be_bytes(seq);
+            if !topic.is_empty() || seq == u64::MAX {
+                return false;
+            }
+            if expected.is_some_and(|next| seq < next) {
+                return false;
+            }
+            if expected.is_some_and(|next| seq > next) {
+                adapter.invalidate();
+                tracing::warn!("Mooncake event sequence gap; waiting for a tenant clear");
+            }
+            *expected = Some(seq + 1);
+            let events = match rmp_serde::from_slice::<(
+                serde::de::IgnoredAny,
+                Vec<StoreEvent>,
+                serde::de::IgnoredAny,
+            )>(payload)
+            {
+                Ok((_, events, _)) => events,
+                Err(error) => {
+                    tracing::warn!(%error, "invalid Mooncake event batch");
+                    return false;
+                }
+            };
+            adapter.apply(seq, events);
+        }
+        true
+    }
+
+    fn invalidate(&self) {
+        for (source, projection) in self.sources.lock().iter_mut() {
+            if projection.live {
+                source.reset(None, false);
+                *projection = Projection::default();
+            }
+        }
+    }
+
+    fn apply(&self, seq: u64, events: Vec<StoreEvent>) {
+        let mut sources = self.sources.lock();
+        for (source, projection) in sources.iter_mut() {
+            let mut events = events
+                .iter()
+                .filter(|event| {
+                    event.backend_id == source.access.backend_id
+                        && event.tenant_id == source.access.tenant_id
+                })
+                .peekable();
+            if events.peek().is_none() {
+                continue;
+            }
+            let target = source.owner.target();
+            source.index.with_stream_batch(
+                &target,
+                &source.owner,
+                &source.control,
+                |state, batch| {
+                    let mut withdrawn = false;
+                    for event in events {
+                        if matches!(event.event_type, EventType::Cleared) {
+                            batch.clear_owner_exact(&source.owner);
+                            projection.chunks.clear();
+                            projection.live = true;
+                            tracing::debug!(
+                                slot = target.dp_rank,
+                                seq,
+                                "Mooncake pool received tenant clear"
+                            );
+                            state.reset(Some(seq + 1), true);
+                        } else if projection.live {
+                            match source.apply_object(projection, batch, event) {
+                                Ok(removed) => withdrawn |= removed,
+                                Err(()) => {
+                                    tracing::warn!(
+                                        "invalid Mooncake event or pool index capacity exhausted"
+                                    );
+                                    projection.chunks.clear();
+                                    projection.live = false;
+                                    batch.clear_owner_exact(&source.owner);
+                                    state.reset(None, false);
+                                }
+                            }
+                        }
+                    }
+                    if projection.live {
+                        state.next_seq = Some(seq + 1);
+                        if withdrawn {
+                            state.bump_generation();
+                        }
+                    }
+                },
+            );
+        }
+    }
+}
+
+impl Drop for MooncakeKvEventAdapter {
+    fn drop(&mut self) {
+        self.invalidate();
+    }
+}
+
+impl PoolSource {
+    fn reset(&self, next_seq: Option<u64>, visible: bool) {
+        self.index.with_stream_batch(
+            &self.owner.target(),
+            &self.owner,
+            &self.control,
+            |state, batch| {
+                batch.clear_owner_exact(&self.owner);
+                state.reset(next_seq, visible);
+            },
+        );
+    }
+
+    fn apply_object(
+        &self,
+        projection: &mut Projection,
+        batch: &mut super::storage::IndexBatch<'_>,
+        event: &StoreEvent,
+    ) -> Result<bool, ()> {
+        let key = event.object_key.as_deref().ok_or(())?;
+        let Some((group, slot, suffix)) = self.access.groups.iter().find_map(|group| {
+            group
+                .object_prefixes
+                .iter()
+                .enumerate()
+                .find_map(|(slot, prefix)| {
+                    key.strip_prefix(prefix).map(|suffix| (group, slot, suffix))
+                })
+        }) else {
+            return Ok(false);
+        };
+        let hash = decode_hash(suffix).ok_or(())?;
+        let medium = match event.medium.as_deref() {
+            Some("cpu") => RAM,
+            Some("disk") => DISK,
+            _ => return Err(()),
+        };
+        let id = (group.group_idx, hash);
+        let stored = matches!(event.event_type, EventType::Stored);
+        if !projection.chunks.contains_key(&id) {
+            if !stored {
+                return Ok(false);
+            }
+            if projection.chunks.len() >= self.max_entries {
+                return Err(());
+            }
+        }
+        let media = projection
+            .chunks
+            .entry(id)
+            .or_insert_with(|| vec![0; group.object_prefixes.len()]);
+        let before = complete_tiers(media, self.access.allow_mixed_media);
+        if stored {
+            media[slot] |= medium;
+        } else {
+            media[slot] &= !medium;
+        }
+        let after = complete_tiers(media, self.access.allow_mixed_media);
+        if media.iter().all(|bits| *bits == 0) {
+            projection.chunks.remove(&id);
+        }
+        for (mask, tier) in [(RAM, StorageTier::External), (DISK, StorageTier::Disk)] {
+            match (before & mask != 0, after & mask != 0) {
+                (true, false) => batch
+                    .remove_hash_pages(&self.owner, group.group_idx, tier, &[hash], false)
+                    .map_err(|_| ())?,
+                (false, true) => batch
+                    .store_hash_pages(
+                        &self.owner,
+                        group.group_idx,
+                        tier,
+                        self.namespace.as_deref(),
+                        &[hash],
+                        false,
+                        self.max_entries,
+                    )
+                    .map_err(|_| ())?,
+                _ => {}
+            }
+        }
+        tracing::trace!(
+            group = group.group_idx,
+            before,
+            after,
+            "applied Mooncake object event"
+        );
+        Ok(before & !after != 0)
+    }
+}
+
+/// A disk-assisted chunk can contain RAM objects. The reader prices the
+/// whole continuation at the disk weight whenever any needed object is on disk.
+fn complete_tiers(media: &[u8], allow_mixed_media: bool) -> u8 {
+    if media.contains(&0) {
+        return 0;
+    }
+    let ram = media.iter().all(|bits| bits & RAM != 0);
+    let disk = if allow_mixed_media {
+        media.iter().any(|bits| bits & DISK != 0)
+    } else {
+        media.iter().all(|bits| bits & DISK != 0)
+    };
+    (if ram { RAM } else { 0 }) | (if disk { DISK } else { 0 })
+}
+
+fn decode_hash(hex: &str) -> Option<SequenceHash> {
+    let mut result = SequenceHash::default();
+    if hex.len() != result.len() * 2
+        || !hex
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    for (i, slot) in result.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(result)
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+mod tests {
+    use super::*;
+    use crate::kv_index::layout::{CacheGroup, GroupRule};
+    use crate::kv_index::{RequestHashCache, RoutableTarget, SourceBinding, TieredMatchProvider};
+
+    fn access(chunk_tokens: u32) -> PoolAccess {
+        PoolAccess {
+            data_master: "pool:50051".into(),
+            backend_id: "test".into(),
+            tenant_id: "tenant".into(),
+            allow_mixed_media: true,
+            groups: vec![PoolGroup {
+                group_idx: 0,
+                chunk_tokens,
+                object_prefixes: vec!["a@".into(), "b@".into()],
+            }],
+        }
+    }
+
+    fn event(kind: EventType, prefix: &str, hash: SequenceHash, medium: &str) -> StoreEvent {
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        StoreEvent {
+            event_type: kind,
+            backend_id: "test".into(),
+            tenant_id: "tenant".into(),
+            object_key: Some(format!("{prefix}@{hex}")),
+            medium: Some(medium.into()),
+        }
+    }
+
+    #[test]
+    fn coverage_waits_for_shards_and_chunks_and_revokes_ram_before_disk() {
+        let adapter = Arc::new(MooncakeKvEventAdapter {
+            sources: Mutex::default(),
+        });
+        let index = Arc::new(KvBlockIndexer::new());
+        let source = adapter
+            .register(access(16), index.clone(), None, 32)
+            .unwrap();
+        let binding = SourceBinding::new(
+            RoutableTarget {
+                instance_id: "worker".into(),
+                dp_rank: 0,
+            },
+            vec![CacheGroup {
+                group_idx: 0,
+                block_size: 32,
+                kind: GroupRule::FullAttention,
+            }],
+            16,
+            0,
+            32,
+        )
+        .unwrap()
+        .with_shared_index(index)
+        .with_pool_access(source.clone());
+        const PROMPT: [u32; 33] = [7; 33];
+        let keys = binding.keys.generate_block_keys(&PROMPT);
+        let query = |cache: &mut RequestHashCache<'_>| {
+            cache.allow_pool = true;
+            cache.placement = Some(Vec::new());
+            binding.matches_with_cache(&PROMPT, 32, None, 0, cache)
+        };
+
+        // A publisher may start mid-stream. No event may supply credit
+        // before the tenant becomes known-empty.
+        adapter.apply(1, vec![event(EventType::Stored, "a", keys[0], "cpu")]);
+        assert!(query(&mut RequestHashCache::default()).is_empty());
+        adapter.apply(2, vec![event(EventType::Cleared, "", [0; 32], "")]);
+        adapter.apply(
+            3,
+            vec![
+                event(EventType::Stored, "a", keys[0], "cpu"),
+                event(EventType::Stored, "b", keys[0], "cpu"),
+                event(EventType::Stored, "a", keys[1], "cpu"),
+            ],
+        );
+        assert!(query(&mut RequestHashCache::default()).is_empty());
+        adapter.apply(4, vec![event(EventType::Stored, "b", keys[1], "cpu")]);
+        let mut cache = RequestHashCache::default();
+        let hits = query(&mut cache);
+        assert!(hits
+            .iter()
+            .any(|hit| hit.tier == StorageTier::External && hit.segments == [(0, 1)]));
+        let proofs = cache.placement.take().unwrap();
+        assert!(proofs.iter().all(|proof| !proof.is_revoked()));
+        assert!(proofs
+            .iter()
+            .all(|proof| proof.target() == &binding.target && proof.is_pool()));
+
+        adapter.apply(
+            5,
+            vec![
+                event(EventType::Stored, "b", keys[1], "disk"),
+                event(EventType::Removed, "b", keys[1], "cpu"),
+                event(EventType::Removed, "b", keys[1], "cpu"),
+            ],
+        );
+        assert!(proofs.iter().all(|proof| proof.is_revoked()));
+        let hits = query(&mut RequestHashCache::default());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].tier, StorageTier::Disk);
+
+        // A tail that merely touches the local prefix cannot establish a
+        // Store prefix. Keep only the second physical block in the pool.
+        const LONG_PROMPT: [u32; 65] = [7; 65];
+        let long_keys = binding.keys.generate_block_keys(&LONG_PROMPT);
+        adapter.apply(
+            6,
+            vec![
+                event(EventType::Removed, "a", keys[0], "cpu"),
+                event(EventType::Stored, "a", long_keys[2], "cpu"),
+                event(EventType::Stored, "b", long_keys[2], "cpu"),
+                event(EventType::Stored, "a", long_keys[3], "cpu"),
+                event(EventType::Stored, "b", long_keys[3], "cpu"),
+            ],
+        );
+        let mut cache = RequestHashCache::default();
+        cache.allow_pool = true;
+        assert!(binding
+            .matches_with_cache(&LONG_PROMPT, 32, None, 0, &mut cache)
+            .is_empty());
+
+        adapter.invalidate();
+        assert!(query(&mut RequestHashCache::default()).is_empty());
+        assert_eq!(source.control.generation(), 0);
+    }
+
+    #[test]
+    fn hybrid_store_match_requires_the_checkpoint_at_its_restore_boundary() {
+        use EventType::{Cleared, Removed, Stored};
+
+        let adapter = Arc::new(MooncakeKvEventAdapter {
+            sources: Mutex::default(),
+        });
+        let index = Arc::new(KvBlockIndexer::new());
+        let mut layout = access(16);
+        layout.groups.push(PoolGroup {
+            group_idx: 1,
+            chunk_tokens: 16,
+            object_prefixes: vec!["state@".into()],
+        });
+        let source = adapter.register(layout, index.clone(), None, 32).unwrap();
+        let binding = SourceBinding::new(
+            RoutableTarget {
+                instance_id: "hybrid".into(),
+                dp_rank: 0,
+            },
+            vec![
+                CacheGroup {
+                    group_idx: 0,
+                    block_size: 16,
+                    kind: GroupRule::FullAttention,
+                },
+                CacheGroup {
+                    group_idx: 1,
+                    block_size: 16,
+                    kind: GroupRule::Checkpoint,
+                },
+            ],
+            16,
+            0,
+            32,
+        )
+        .unwrap()
+        .with_shared_index(index)
+        .with_pool_access(source);
+        const PROMPT: [u32; 33] = [9; 33];
+        let hashes = binding.keys.generate_block_keys(&PROMPT);
+        let query = || {
+            let mut cache = RequestHashCache::default();
+            cache.allow_pool = true;
+            binding.matches_with_cache(&PROMPT, 16, None, 0, &mut cache)
+        };
+        adapter.apply(1, vec![event(Cleared, "", [0; 32], "")]);
+        adapter.apply(
+            2,
+            hashes
+                .iter()
+                .flat_map(|&hash| {
+                    [
+                        event(Stored, "a", hash, "cpu"),
+                        event(Stored, "b", hash, "cpu"),
+                    ]
+                })
+                .collect(),
+        );
+        assert!(query().is_empty());
+        adapter.apply(3, vec![event(Stored, "state", hashes[1], "cpu")]);
+        let hits = query();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].tier, StorageTier::External);
+        assert_eq!(hits[0].segments, [(0, 2)]);
+        adapter.apply(4, vec![event(Removed, "state", hashes[1], "cpu")]);
+        assert!(query().is_empty());
+    }
+}

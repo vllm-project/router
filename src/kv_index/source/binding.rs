@@ -84,6 +84,7 @@ pub struct SourceBinding {
     /// state live here; cache residency lives only in this shared index.
     pub(in crate::kv_index) index: Arc<KvBlockIndexer>,
     pub(in crate::kv_index) owner: ResidencyOwner,
+    pub(in crate::kv_index) pool_access: Vec<Arc<crate::kv_index::mooncake::PoolSource>>,
     pub(in crate::kv_index) control: Arc<StreamControl>,
     pub(in crate::kv_index) binding: Option<crate::kv_index::source::binding::SourceLease>,
 }
@@ -95,6 +96,13 @@ pub(in crate::kv_index) struct PlacementSnapshot {
 }
 
 impl PlacementSnapshot {
+    pub(in crate::kv_index) fn new(version: SourceVersion, generation: u64) -> Self {
+        Self {
+            version,
+            generation,
+        }
+    }
+
     pub(in crate::kv_index) fn is_current(
         &self,
         control: &StreamControl,
@@ -160,9 +168,42 @@ impl SourceBinding {
             requires_root_proof: false,
             index: Arc::new(KvBlockIndexer::new()),
             owner,
+            pool_access: Vec::new(),
             control: Arc::new(StreamControl::default()),
             binding: None,
         }
+    }
+
+    pub(crate) fn with_pool_access(
+        mut self,
+        source: Arc<crate::kv_index::mooncake::PoolSource>,
+    ) -> Self {
+        if self.accepts_pool(&source.access) {
+            self.pool_access.push(source);
+        }
+        self
+    }
+
+    /// A Store chunk must align to this rank's verified hash and group layout.
+    pub(crate) fn accepts_pool(&self, access: &crate::kv_index::mooncake::PoolAccess) -> bool {
+        let unit = self.keys.block_size();
+        unit != 0
+            && self.groups.len() == access.groups.len()
+            && self.groups.iter().all(|group| {
+                access
+                    .groups
+                    .iter()
+                    .filter(|layout| {
+                        let chunk = layout.chunk_tokens as usize;
+                        group.group_idx == layout.group_idx
+                            && chunk != 0
+                            && chunk.is_multiple_of(unit)
+                            && group.block_size != 0
+                            && (group.block_size as usize).is_multiple_of(chunk)
+                    })
+                    .count()
+                    == 1
+            })
     }
 
     /// Bind an admitted layout to its supervisor's cache domain before replay.
@@ -447,7 +488,10 @@ impl CacheCapabilities {
         model: Option<&str>,
         max_entries: usize,
     ) -> Result<SourceBinding, &'static str> {
-        if target.dp_rank != source.dp_rank || target.instance_id != source.source {
+        if target.instance_id.is_empty()
+            || target.dp_rank != source.dp_rank
+            || target.instance_id != source.source
+        {
             return Err("invalid capability or source binding");
         }
         if max_entries == 0 {
@@ -617,21 +661,10 @@ impl SourceBinding {
         {
             return None;
         }
-        let (credited, tier) = crate::kv_index::layout::credit_from_pages(
-            &self.groups,
-            &claims,
-            self.keys.block_size(),
-            self.reusable_prompt_cap(tokens.len())
-                .min(max_reusable_tokens) as u64,
-            replay_tokens,
-            TailDrop {
-                group: self.tail_drop_group,
-                fine_grained: self.partial_hash_hits,
-                aligned: self.aligned_tail_drop.as_ref(),
-                proof_within_cap: self.tail_proof_within_cap,
-                dense_lookups: &self.dense_lookups,
-            },
-        );
+        let cap = self
+            .reusable_prompt_cap(tokens.len())
+            .min(max_reusable_tokens);
+        let (credited, tier) = self.credit_for_pages(&claims, cap, replay_tokens);
         let tier = tier?;
         if u32::try_from(credited / self.keys.block_size() as u64).is_err()
             || !self.snapshot_is_current(&snapshot)
@@ -640,6 +673,29 @@ impl SourceBinding {
         }
         Some((credited, tier, snapshot))
     }
+
+    pub(in crate::kv_index) fn credit_for_pages(
+        &self,
+        pages: &[PageTiers<'_>],
+        cap: usize,
+        replay_tokens: u32,
+    ) -> (u64, Option<StorageTier>) {
+        crate::kv_index::layout::credit_from_pages(
+            &self.groups,
+            pages,
+            self.keys.block_size(),
+            cap as u64,
+            replay_tokens,
+            TailDrop {
+                group: self.tail_drop_group,
+                fine_grained: self.partial_hash_hits,
+                aligned: self.aligned_tail_drop.as_ref(),
+                proof_within_cap: self.tail_proof_within_cap,
+                dense_lookups: &self.dense_lookups,
+            },
+        )
+    }
+
     pub(in crate::kv_index) fn snapshot_is_current(&self, snapshot: &PlacementSnapshot) -> bool {
         snapshot.is_current(&self.control, self.binding.as_ref())
     }
