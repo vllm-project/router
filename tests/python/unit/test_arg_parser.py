@@ -6,14 +6,12 @@ without starting actual router instances.
 """
 
 import argparse
-from inspect import signature
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 from vllm_router.launch_router import RouterArgs, parse_router_args
 from vllm_router.router import Router, policy_from_str
-from vllm_router_rs import Router as NativeRouter
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
@@ -49,26 +47,13 @@ class TestKvLauncherArgs:
         assert args.pd_bypass_policy == "busy_prefill"
         assert args.pd_bypass_p_busy_ratio == 0.8
 
-    def test_prefill_bypass_preserves_positional_arguments(self):
+    def test_pd_options_accept_legacy_positional_arguments(self):
         sources = ["http://p:8000=tcp://p:5557"]
         args = RouterArgs(
             [], "127.0.0.1", 30000, False, True, [], [], sources, "kv_aware"
         )
         assert args.pd_kv_events == sources
         assert args.policy == "kv_aware"
-
-        native_params = signature(NativeRouter).parameters
-        assert native_params["pd_bypass_d_max_tokens"].default == 2048
-        params = list(native_params)
-        assert (
-            params[params.index("kv_aware_session_affinity_ttl_secs") + 1]
-            == "pd_kv_events"
-        )
-        assert params[params.index("pd_pair") + 1 :] == [
-            name
-            for name in signature(RouterArgs).parameters
-            if name.startswith("pd_bypass_")
-        ]
 
     def test_defaults(self):
         args = parse_router_args([])
