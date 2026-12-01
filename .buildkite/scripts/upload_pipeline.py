@@ -271,8 +271,10 @@ def expand_steps(
             merged["env"] = {**step_env, **preset["env"]}
         shared_queue = preset.get("shared_gpu_queue")
         merged.pop("shared_gpu_queue", None)
-        if shared_count is not None and (
-            not isinstance(shared_queue, str) or not shared_queue.strip()
+        if (
+            rocm_shared
+            and shared_count is not None
+            and (not isinstance(shared_queue, str) or not shared_queue.strip())
         ):
             raise SystemExit(
                 f"hardware preset {name!r} does not declare shared_gpu_queue"

@@ -32,6 +32,23 @@ def leaves(steps):
 
 
 class SharedGpuPipelineTest(unittest.TestCase):
+    def test_exclusive_resources_do_not_require_a_shared_queue(self):
+        presets = uploader.load_presets()
+        preset = presets["mi300_2"]
+        preset.pop("shared_gpu_queue")
+        step = {
+            "mirror_hardwares": "mi300_2",
+            "resources": {"nodes": 1, "gpus_per_node": 2},
+            "command": "echo job",
+        }
+        result = uploader.expand_steps([step], presets)[0]
+        self.assertEqual(result["agents"], preset["agents"])
+        self.assertEqual(result["plugins"], preset["plugins"])
+        self.assertEqual(result["command"], step["command"])
+        self.assertEqual(result["env"]["AMD_CI_NODES"], "1")
+        with self.assertRaisesRegex(SystemExit, "does not declare shared_gpu_queue"):
+            uploader.expand_steps([step], presets, rocm_shared=True)
+
     def test_undeclared_job_keeps_original_lane(self):
         common = {"mirror_hardwares": "mi300_2", "command": "echo job"}
         presets = uploader.load_presets()
