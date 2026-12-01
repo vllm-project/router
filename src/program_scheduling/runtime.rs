@@ -61,6 +61,7 @@ impl ProgramRuntime {
                     placement_epoch: 0,
                     placement_start_request_pending: false,
                     context,
+                    has_dispatched: false,
                     in_flight_requests: 0,
                     active_attempts: HashSet::new(),
                 },
@@ -129,6 +130,7 @@ impl ProgramRuntime {
             dispatched_at,
             request.context,
             starts_placement,
+            std::mem::replace(&mut program.has_dispatched, true),
             request.routing_text,
             request.hints,
         ))
@@ -157,6 +159,7 @@ impl ProgramRuntime {
             now,
             old.context_facts(),
             old.placement_start_request(),
+            old.is_continuation(),
             old.routing_text().map(str::to_string),
             old.request_hints().clone(),
         );
@@ -487,6 +490,7 @@ struct RuntimeProgram {
     placement_epoch: u64,
     placement_start_request_pending: bool,
     context: ContextTokens,
+    has_dispatched: bool,
     in_flight_requests: usize,
     active_attempts: HashSet<u64>,
 }
@@ -563,6 +567,7 @@ mod tests {
         assert_eq!(runtime.placement(new_dispatch.program()), Some("rank-1"));
         assert_eq!(old_dispatch.program().generation(), 0);
         assert_eq!(new_dispatch.program().generation(), 1);
+        assert!(!new_dispatch.is_continuation());
     }
 
     #[test]
@@ -595,6 +600,8 @@ mod tests {
         let second_dispatch = runtime
             .admit_front(&second, "rank-0".into(), Instant::now())
             .unwrap();
+        assert!(!first_dispatch.is_continuation());
+        assert!(second_dispatch.is_continuation());
         assert!(!second_dispatch.placement_start_request());
         assert_eq!(
             first_dispatch.placement_epoch(),

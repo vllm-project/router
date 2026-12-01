@@ -105,6 +105,10 @@ impl PrefillBypass {
         Ok(enabled.then_some(Self { config }))
     }
 
+    pub(super) fn is_short_suffix(&self) -> bool {
+        self.config.policy == PdPrefillBypassPolicy::ShortSuffix
+    }
+
     pub(in crate::routers::http) fn needs_prefill_load(&self) -> bool {
         self.config.policy.uses_prefill_load()
     }

@@ -13,7 +13,10 @@ use uuid::Uuid;
 
 use super::super::{
     pd_kv_state::PdKvState,
-    pd_types::{error_chain, Loads, PdAttempt, PdEndpoint, PdLoadManager, PdRequestContext, Stage},
+    pd_types::{
+        error_chain, Loads, PdAttempt, PdEndpoint, PdLoadManager, PdLoadSample, PdRequestContext,
+        Stage,
+    },
 };
 use super::prefill_bypass::{
     grpc_rejected, http_rejected, PdPrefillBypassConfig, PrefillBypass, PrefillEstimate,
@@ -152,7 +155,10 @@ impl VllmPDRouter {
             commit,
         };
         let policy = self.policy_registry.get_decode_policy();
-        match self.try_prefill_bypass(input, pair, policy.as_ref()).await {
+        match self
+            .try_prefill_bypass(input, pair, policy.as_ref(), "native")
+            .await
+        {
             Some(BypassResult::Done(response)) => return Ok(response),
             Some(BypassResult::Refused) => {
                 return Ok(SPLIT_RETRY
@@ -190,6 +196,7 @@ impl VllmPDRouter {
                 },
                 pair,
                 policy.as_ref(),
+                "native",
             )
             .await?
         {
@@ -219,6 +226,7 @@ impl VllmPDRouter {
 
     /// A Program owns the Decode admission across a refused bypass and its split retry.
     /// Check before waiting for a P permit; a direct Decode never uses one.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn try_program_prefill_bypass(
         &self,
         request: &Value,
@@ -226,12 +234,35 @@ impl VllmPDRouter {
         headers: Option<&HeaderMap>,
         prefill: &Arc<dyn Worker>,
         decode: &Arc<dyn Worker>,
+        continuation: bool,
         prefill_work: impl FnOnce() -> PdAttempt,
     ) -> Option<Response> {
-        self.prefill_bypass.get()?;
-        let state = self.pd_router.kv_state.as_ref()?;
-        state.local_prefill_revision(decode.as_ref())?;
-        let policy = state.decode_policy.as_deref()?;
+        let feature = self.prefill_bypass.get()?;
+        let turn = if continuation {
+            "continuation"
+        } else {
+            "first"
+        };
+        // These gates precede our own D reservation. Do not acquire one just to measure load.
+        let early_skip = |reason| {
+            feature.record_short_suffix(turn, reason, || {
+                let load = self
+                    .pd_router
+                    .pd_load
+                    .decode_load(&PdEndpoint::for_worker(decode.as_ref()));
+                DecodeReservation::Deferred.idle(load)
+            });
+            None
+        };
+        let Some(state) = self.pd_router.kv_state.as_ref() else {
+            return early_skip("state_unavailable");
+        };
+        if state.local_prefill_revision(decode.as_ref()).is_none() {
+            return early_skip("source_unavailable");
+        }
+        let Some(policy) = state.decode_policy.as_deref() else {
+            return early_skip("policy_unavailable");
+        };
         let attempt = prefill_work();
         let result = self
             .try_prefill_bypass(
@@ -248,6 +279,7 @@ impl VllmPDRouter {
                     commit: None,
                 },
                 policy,
+                turn,
             )
             .await;
         match result {
@@ -261,30 +293,58 @@ impl VllmPDRouter {
         input: BeforePrefill<'_>,
         pair: SelectedPair<'_>,
         policy: &dyn LoadBalancingPolicy,
+        turn: &'static str,
     ) -> Option<BypassResult> {
         let feature = self.prefill_bypass.get()?;
-        let state = self.pd_router.kv_state.as_deref()?;
+        if SPLIT_RETRY.try_with(|_| ()).is_ok() {
+            return None; // Already counted the original decision.
+        }
+        let endpoint = PdEndpoint::for_worker(pair.decode.as_ref());
+        let reservation = if pair.commit.is_some() {
+            DecodeReservation::Deferred
+        } else {
+            DecodeReservation::Held
+        };
+        let skip = |reason| {
+            feature.record_short_suffix(turn, reason, || {
+                reservation.idle(self.pd_router.pd_load.decode_load(&endpoint))
+            });
+            None
+        };
+        let Some(state) = self.pd_router.kv_state.as_deref() else {
+            return skip("state_unavailable");
+        };
         let BeforePrefill {
             request,
             path,
             headers,
             transport,
         } = input;
-        if SPLIT_RETRY.try_with(|_| ()).is_ok()
-            || self.kv_connector != KvConnector::Nixl
-            || self.epd.is_some()
-            || !PrefillBypass::eligible_request(path, request)
-            || self
-                .get_nixl_push_identity(pair.prefill.base_url(), pair.prefill.dp_rank())
-                .is_some()
+        if self.kv_connector != KvConnector::Nixl || self.epd.is_some() {
+            return skip("transport_ineligible");
+        }
+        if !PrefillBypass::eligible_request(path, request) {
+            return skip("request_ineligible");
+        }
+        if self
+            .get_nixl_push_identity(pair.prefill.base_url(), pair.prefill.dp_rank())
+            .is_some()
         {
-            return None;
+            return skip("prefill_push");
         }
 
         let (estimate, revision) =
-            prepare_estimate(state, pair.decode.as_ref(), policy, input).await?;
+            match prepare_estimate(state, pair.decode.as_ref(), policy, input).await {
+                Ok(facts) => facts,
+                Err(reason) => return skip(reason),
+            };
         if !feature.within_limit(estimate) {
-            return None;
+            if feature.is_short_suffix()
+                && state.local_prefill_revision(pair.decode.as_ref()) != Some(revision)
+            {
+                return skip("source_changed");
+            }
+            return skip("cache_shortfall");
         }
 
         let pool = if self.use_discovery {
@@ -293,17 +353,23 @@ impl VllmPDRouter {
             DecodePoolSource::Registry
         };
         let model = request.get("model").and_then(Value::as_str);
-        let endpoint = PdEndpoint::for_worker(pair.decode.as_ref());
         let mut candidates = self.live_decode_candidates(pool);
         Self::retain_commit_candidates(&mut candidates, model, Some(&endpoint));
-        let worker = candidates
+        let Some(worker) = candidates
             .into_iter()
-            .find(|worker| self.use_discovery || Arc::ptr_eq(worker, pair.decode))?;
+            .find(|worker| self.use_discovery || Arc::ptr_eq(worker, pair.decode))
+        else {
+            return skip("target_unavailable");
+        };
         let prefill_endpoint = PdEndpoint::for_worker(pair.prefill.as_ref());
         let attempt = pair.attempt;
         let own_prefill_tokens = attempt.prefill_token_charge();
-        let allows = |loads: &Loads, reservation| {
-            state.local_prefill_revision(worker.as_ref()) == Some(revision)
+        // Capture the load used for the decision under the same reservation lock.
+        // Publish after releasing it. A failed commit can also skip the closure entirely.
+        let mut gated = None;
+        let mut allows = |loads: &Loads, reservation: DecodeReservation| {
+            let current = state.local_prefill_revision(worker.as_ref()) == Some(revision);
+            let allowed = current
                 && load_allows(
                     feature,
                     loads,
@@ -312,9 +378,21 @@ impl VllmPDRouter {
                     reservation,
                     estimate,
                     own_prefill_tokens,
-                )
+                );
+            if feature.is_short_suffix() && !allowed {
+                let idle = reservation.idle(decode_load(loads, &endpoint));
+                let reason = if !current {
+                    "source_changed"
+                } else if feature.allows(estimate, true, None, None) {
+                    "decode_busy"
+                } else {
+                    "cache_shortfall"
+                };
+                gated = Some((reason, idle));
+            }
+            allowed
         };
-        if let Some(commit) = pair.commit {
+        let committed = if let Some(commit) = pair.commit {
             commit_decode(
                 &self.pd_router.pd_load,
                 attempt,
@@ -323,11 +401,17 @@ impl VllmPDRouter {
                 policy,
                 input,
                 |loads| allows(loads, DecodeReservation::Deferred),
-            )?;
-        } else if !attempt
-            .check_reserved_decode(&endpoint, |loads| allows(loads, DecodeReservation::Held))
-        {
-            return None;
+            )
+            .is_some()
+        } else {
+            attempt.check_reserved_decode(&endpoint, |loads| allows(loads, DecodeReservation::Held))
+        };
+        if !committed {
+            if let Some((reason, idle)) = gated {
+                feature.record_short_suffix(turn, reason, || idle);
+                return None;
+            }
+            return skip("reservation_changed");
         }
 
         let start = Instant::now();
@@ -391,16 +475,34 @@ impl VllmPDRouter {
             RouterMetrics::record_pd_request(path);
             RouterMetrics::record_pd_request_duration(path, dispatch_duration);
             if response.status().is_success() {
+                feature.record_short_suffix(turn, "accepted", || true);
                 record_bypass("accepted");
             } else {
                 RouterMetrics::record_pd_decode_error(worker_url);
+                feature.record_short_suffix(turn, "failed", || true);
                 record_bypass("failed");
             }
             Some(BypassResult::Done(response))
         } else {
             attempt.release();
+            feature.record_short_suffix(turn, "worker_refused", || true);
             record_bypass("refused");
             Some(BypassResult::Refused)
+        }
+    }
+}
+
+impl PrefillBypass {
+    fn record_short_suffix(
+        &self,
+        turn: &'static str,
+        reason: &'static str,
+        idle: impl FnOnce() -> bool,
+    ) {
+        if self.is_short_suffix() {
+            metrics::counter!("vllm_router_pd_short_suffix_decisions_total",
+                "turn" => turn, "reason" => reason, "decode_load" => if idle() { "idle" } else { "busy" })
+                .increment(1);
         }
     }
 }
@@ -415,6 +517,21 @@ enum DecodeReservation {
     Held,
 }
 
+impl DecodeReservation {
+    fn idle(self, load: PdLoadSample) -> bool {
+        // Exclude this attempt's pending slot if it already owns one.
+        let own_pending = usize::from(matches!(self, Self::Held));
+        load.active_decode_requests == 0 && load.pending_decode_requests == own_pending
+    }
+}
+
+fn decode_load(loads: &Loads, decode: &PdEndpoint) -> PdLoadSample {
+    loads
+        .get(&(Stage::Decode, decode.clone()))
+        .copied()
+        .unwrap_or_default()
+}
+
 fn load_allows(
     feature: &PrefillBypass,
     loads: &Loads,
@@ -424,14 +541,7 @@ fn load_allows(
     estimate: PrefillEstimate,
     own_prefill_tokens: Option<u64>,
 ) -> bool {
-    let decode_load = loads
-        .get(&(Stage::Decode, decode.clone()))
-        .copied()
-        .unwrap_or_default();
-    // A held reservation is this request's own pending slot.
-    let own_pending = usize::from(matches!(reservation, DecodeReservation::Held));
-    let decode_idle = decode_load.active_decode_requests == 0
-        && decode_load.pending_decode_requests == own_pending;
+    let decode_idle = reservation.idle(decode_load(loads, decode));
     let prefill_load = feature
         .needs_prefill_load()
         .then(|| loads.get(&(Stage::Prefill, prefill.clone())))
@@ -452,7 +562,7 @@ async fn prepare_estimate(
     worker: &dyn Worker,
     policy: &dyn LoadBalancingPolicy,
     input: BeforePrefill<'_>,
-) -> Option<(PrefillEstimate, u64)> {
+) -> Result<(PrefillEstimate, u64), &'static str> {
     let BeforePrefill {
         request,
         path,
@@ -463,22 +573,32 @@ async fn prepare_estimate(
         Transport::Http => None,
         Transport::Grpc { prompts, .. } => Some(prompts),
     };
-    let worker_revision = state.local_prefill_revision(worker)?;
-    let policy = kv_aware_ops(policy)?;
+    let worker_revision = state
+        .local_prefill_revision(worker)
+        .ok_or("source_unavailable")?;
+    let policy = kv_aware_ops(policy).ok_or("policy_unavailable")?;
     let bases = vec![worker.base_url().to_owned()];
     let verified = state.credit_by_base(&bases, request).await;
     if verified.get(worker.base_url()) != Some(&true) {
-        return None;
+        return Err("model_unverified");
     }
     let inputs = state.tokenize(bases, request, path, headers, prompts).await;
-    let prompts = &inputs.get(worker.base_url())?.as_ref().ok()?.prompts;
+    let prompts = &inputs
+        .get(worker.base_url())
+        .and_then(|entry| entry.as_ref().ok())
+        .ok_or("prompt_unavailable")?
+        .prompts;
     let [prompt] = prompts.as_ref() else {
-        return None;
+        return Err("prompt_unavailable");
     };
     let estimates =
         policy.estimate_decode_work(&[(worker, prompts, true)], &mut PromptHashes::new());
-    let remaining_tokens = usize::try_from(estimates.first()?.additional_tokens?).ok()?;
-    Some((
+    let remaining_tokens = estimates
+        .first()
+        .and_then(|e| e.additional_tokens)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or("estimate_unverified")?;
+    Ok((
         PrefillEstimate {
             prompt_tokens: prompt.len(),
             remaining_tokens,

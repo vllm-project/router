@@ -353,6 +353,22 @@ mod test_pd_routing {
                 );
             }
             let metrics = recorder.handle().render();
+            let expected_reason = match result {
+                DecodeReply::Tagged => "worker_refused",
+                DecodeReply::Accepted => "accepted",
+                _ => "failed",
+            };
+            let decisions: Vec<_> = metrics
+                .lines()
+                .filter(|line| line.starts_with("vllm_router_pd_short_suffix_decisions_total{"))
+                .collect();
+            assert_eq!(decisions.len(), 1, "{metrics}");
+            assert!(
+                decisions[0].contains(&format!("reason=\"{expected_reason}\""))
+                    && decisions[0].contains("decode_load=\"idle\"")
+                    && decisions[0].ends_with(" 1"),
+                "{metrics}"
+            );
             let request_counter = metrics
                 .lines()
                 .find(|line| line.starts_with("vllm_router_pd_requests_total{"));
@@ -380,6 +396,46 @@ mod test_pd_routing {
                 expected.extend([("P", Value::Null), ("D", handoff.clone())]);
             }
             assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected);
+        }
+        if program {
+            // A cache miss is counted once even though the normal split request contacts both workers.
+            request["prompt"] = json!(vec![997; 33]);
+            request["vllm_xargs"] =
+                json!({"agentic_context":{"program_id":"cold","session_id":"cold"}});
+            for turn in ["first", "continuation"] {
+                let req = Request::post("/v1/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(request.to_string()))
+                    .unwrap();
+                let recorder = PrometheusBuilder::new().build_recorder();
+                let mut response = pin!(app.clone().oneshot(req));
+                let response = poll_fn(|cx| {
+                    metrics::with_local_recorder(&recorder, || response.as_mut().poll(cx))
+                })
+                .await
+                .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let metrics = recorder.handle().render();
+                let decisions: Vec<_> = metrics
+                    .lines()
+                    .filter(|line| line.starts_with("vllm_router_pd_short_suffix_decisions_total{"))
+                    .collect();
+                assert_eq!(decisions.len(), 1, "{metrics}");
+                assert!(
+                    decisions[0].contains("reason=\"cache_shortfall\"")
+                        && decisions[0].contains("decode_load=\"idle\"")
+                        && decisions[0].contains(&format!("turn=\"{turn}\""))
+                        && decisions[0].ends_with(" 1"),
+                    "{metrics}"
+                );
+                assert_eq!(
+                    std::mem::take(&mut *calls.lock().unwrap()),
+                    vec![("P", Value::Null), ("D", handoff.clone())]
+                );
+            }
         }
         server.abort();
     }

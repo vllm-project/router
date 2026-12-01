@@ -1805,6 +1805,7 @@ mod tests {
             Instant::now(),
             crate::program_scheduling::ContextTokens::estimated(3),
             false,
+            false,
             None,
             ProgramRequestHints::default(),
         )

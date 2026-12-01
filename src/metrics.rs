@@ -284,6 +284,10 @@ pub fn init_metrics() {
 
     // PD-specific metrics
     describe_counter!(
+        "vllm_router_pd_short_suffix_decisions_total",
+        "One short_suffix decision per evaluated request by Program turn, gate outcome and selected Decode rank load"
+    );
+    describe_counter!(
         "vllm_router_pd_requests_total",
         "Total PD requests by route"
     );

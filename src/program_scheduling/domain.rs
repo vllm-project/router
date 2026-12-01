@@ -95,6 +95,7 @@ pub struct ProgramDispatch {
     dispatched_at: Instant,
     context: ContextTokens,
     placement_start_request: bool,
+    continuation: bool,
     routing_text: Option<String>,
     request_hints: ProgramRequestHints,
     expected_resume: bool,
@@ -114,6 +115,7 @@ impl ProgramDispatch {
         dispatched_at: Instant,
         context: ContextTokens,
         placement_start_request: bool,
+        continuation: bool,
         routing_text: Option<String>,
         request_hints: ProgramRequestHints,
     ) -> Self {
@@ -126,6 +128,7 @@ impl ProgramDispatch {
             dispatched_at,
             context,
             placement_start_request,
+            continuation,
             routing_text,
             request_hints,
             expected_resume: true,
@@ -203,6 +206,11 @@ impl ProgramDispatch {
     /// Whether this is the first request after admission or resume.
     pub fn placement_start_request(&self) -> bool {
         self.placement_start_request
+    }
+
+    /// A prior logical request was dispatched in this Program generation, including before a pause.
+    pub(crate) fn is_continuation(&self) -> bool {
+        self.continuation
     }
 
     /// Request text retained for a deferred Cache-aware binding commit.

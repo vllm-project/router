@@ -123,6 +123,15 @@ impl PdLoadManager {
         self.loads.lock().clone()
     }
 
+    /// Sample just one rank when an early gate skips the normal commit-time load check.
+    pub(super) fn decode_load(&self, endpoint: &PdEndpoint) -> PdLoadSample {
+        self.loads
+            .lock()
+            .get(&(Stage::Decode, endpoint.clone()))
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// The router supplies selection; this manager owns only admission and
     /// lifecycle state. No policy, worker registry, or connector lives here.
     ///

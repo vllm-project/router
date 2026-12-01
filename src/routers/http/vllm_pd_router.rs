@@ -1880,6 +1880,7 @@ impl VllmPDRouter {
                     headers,
                     &prefill_worker,
                     &decode_worker,
+                    completion.dispatch().is_continuation(),
                     reserve_pair,
                 )
                 .await

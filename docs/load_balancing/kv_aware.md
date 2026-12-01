@@ -211,6 +211,25 @@ bound Decode rank and remaining queue deadline. Regular turns retain their
 Decode binding. Configure each Decode worker to report its own event sources,
 layout and supported local-prefill guard, including in static URL pools.
 
+For `short_suffix`, the Prometheus counter
+`vllm_router_pd_short_suffix_decisions_total{turn,reason,decode_load}` records
+each evaluated request once. Program turns are `first` or `continuation` within
+a Program generation (including resumption on an existing generation). Native
+requests use `native`. The rank is busy if it has another pending or active
+Decode request at the check. To distinguish overlapping gates:
+
+| Reason | Decode load | Interpretation |
+| --- | --- | --- |
+| `cache_shortfall` | `idle` / `busy` | The verified estimate fails the absolute or relative suffix threshold. A busy rank here failed both checks. |
+| `decode_busy` | `busy` | The verified suffix fits, but another request occupies the selected rank. |
+| `source_unavailable`, `model_unverified`, `prompt_unavailable`, `estimate_unverified` | `idle` / `busy` | No verified suffix size was available. |
+| `accepted`, `worker_refused`, `failed` | `idle` | The router sent the request directly. A typed refusal means the worker's real cache exceeded its prefill limit. |
+
+Other prerequisite or reservation failures retain their own reason label.
+The load on an early skip is sampled from the selected rank's routing ledger,
+excluding the request's own reservation. Direct dispatch uses the commit-time
+load. A retry after a typed refusal does not record a second decision.
+
 ##### Configure Prefill load
 
 Choose one threshold for `busy_prefill` or `short_suffix_or_busy_prefill`.
