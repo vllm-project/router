@@ -1189,12 +1189,13 @@ impl PdRouterBase {
         // Exact URL match (with @rank or dp_size==1). The registry takes
         // its locks per call, so on the multithreaded runtime a concurrent
         // same-URL registration on another worker thread can replace the
-        // worker between registry calls — the model bookkeeping and the
-        // role eviction below therefore derive from the worker
-        // remove_by_url returns, mirroring the DP-family path.
+        // worker between registry calls — the KV unregistration, the model
+        // bookkeeping and the role eviction below therefore derive from
+        // the worker remove_by_url returns, mirroring the DP-family path.
         if let Some(removed) = self.worker_registry.remove_by_url(url) {
             let model_id = removed.model_id().to_string();
-            self.unregister_kv_worker(url, false).await;
+            let decode = matches!(removed.worker_type(), WorkerType::Decode);
+            self.unregister_kv_worker(url, decode).await;
             self.policy_registry.on_worker_removed(&model_id);
             if let Some(policy) = self.policy_registry.get_policy(&model_id) {
                 if policy.name() == "cache_aware" {
@@ -1228,11 +1229,12 @@ impl PdRouterBase {
         // Same binding as remove_prefill_server above: the registry takes
         // its locks per call, so a concurrent same-URL registration on
         // another worker thread can replace the worker between registry
-        // calls — model bookkeeping and role eviction derive from the
-        // worker remove_by_url returns.
+        // calls — KV unregistration, model bookkeeping and role eviction
+        // derive from the worker remove_by_url returns.
         if let Some(removed) = self.worker_registry.remove_by_url(url) {
             let model_id = removed.model_id().to_string();
-            self.unregister_kv_worker(url, true).await;
+            let decode = matches!(removed.worker_type(), WorkerType::Decode);
+            self.unregister_kv_worker(url, decode).await;
             self.policy_registry.on_worker_removed(&model_id);
             if let Some(policy) = self.policy_registry.get_policy(&model_id) {
                 if policy.name() == "cache_aware" {
@@ -1275,12 +1277,13 @@ impl PdRouterBase {
                     // The registry removes whatever worker the URL points
                     // at at removal time, which can differ from this
                     // snapshot if the URL was re-registered with a
-                    // different role or model mid-sweep. Per-model
-                    // bookkeeping and role eviction below therefore read
-                    // the worker remove_by_url actually returned, as the
-                    // exact-URL paths do.
+                    // different role or model mid-sweep. KV unregistration,
+                    // per-model bookkeeping and role eviction below
+                    // therefore read the worker remove_by_url actually
+                    // returned, as the exact-URL paths do.
                     let model_id = removed.model_id().to_string();
-                    self.unregister_kv_worker(w.url(), role == "decode").await;
+                    let decode = matches!(removed.worker_type(), WorkerType::Decode);
+                    self.unregister_kv_worker(w.url(), decode).await;
                     self.policy_registry.on_worker_removed(&model_id);
                     if let Some(policy) = self.policy_registry.get_policy(&model_id) {
                         if policy.name() == "cache_aware" {
