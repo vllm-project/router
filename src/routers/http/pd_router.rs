@@ -782,9 +782,15 @@ impl PdRouterBase {
             .and_then(|state| state.allowed_worker_pairs(prefill_workers, decode_workers));
         let mut context = context.clone();
         context.worker_pairs = pairs.as_ref();
-        // Hash the request text before admission locks the load map. The
-        // selection below only mixes this digest with each worker URL.
-        context.least_load_tie = context.legacy_policy_input.map(crate::policies::tie_digest);
+        // Hash the request text before admission locks the load map, and only
+        // when a stage is least_load. The selection then mixes this digest
+        // with each worker URL. sticky_least_loaded carries the same text and
+        // does not read the digest.
+        context.least_load_tie = crate::policies::stage_tie_digest(
+            prefill_policy.as_ref(),
+            decode_policy.as_ref(),
+            context.legacy_policy_input,
+        );
         // Deferred selection has no prefill pair. When any hybrid pairs are
         // configured, commit decode at admission for the entire pool.
         let defer = defer_decode && decode_policy_can_defer(decode_policy.as_ref(), &context);
