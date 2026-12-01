@@ -8,6 +8,7 @@ use axum::{
 };
 use vllm_router_rs::{
     config::RouterConfig,
+    core::{DPAwareWorker, HealthConfig, Worker, WorkerType},
     protocols::worker_spec::WorkerConfigRequest,
     routers::{http::pd_router::PdRouterBase, router_manager::RouterManager},
     server::AppContext,
@@ -27,9 +28,12 @@ impl Drop for HealthServer {
 
 impl HealthServer {
     async fn new(key: Option<&str>, endpoint: &str) -> Self {
+        Self::with_authorization(key.map(|key| format!("Bearer {key}")), endpoint).await
+    }
+
+    async fn with_authorization(expected: Option<String>, endpoint: &str) -> Self {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let captured = requests.clone();
-        let expected = key.map(|key| format!("Bearer {key}"));
         let app = axum::Router::new().route(
             endpoint,
             get(move |headers: HeaderMap| {
@@ -130,6 +134,26 @@ async fn pd_health_auth_sends_key_to_startup_runtime_and_dynamic_workers() {
 #[tokio::test]
 async fn pd_health_auth_without_key_sends_no_header() {
     check_pd_health(None, 1, "/health").await;
+}
+
+#[tokio::test]
+async fn dp_worker_periodic_health_uses_prefixed_endpoint_with_userinfo() {
+    // The URL's "probe" username produces Basic auth for "probe:".
+    let server =
+        HealthServer::with_authorization(Some("Basic cHJvYmU6".into()), "/prefix/readyz").await;
+    let host = server.url.strip_prefix("http://").unwrap();
+    let worker = DPAwareWorker::new(
+        format!("http://probe@{host}/prefix/"),
+        1,
+        2,
+        WorkerType::Regular,
+    )
+    .with_health_config(HealthConfig {
+        endpoint: "/readyz".into(),
+        ..Default::default()
+    });
+
+    worker.check_health_async().await.unwrap();
 }
 
 /// Dynamic IGW registration accepts arbitrary destinations, so it must not forward the shared router credential.

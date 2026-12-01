@@ -452,9 +452,8 @@ impl Worker for BasicWorker {
 
         let health_result: Result<(), String> = match &self.metadata.connection_mode {
             ConnectionMode::Http => {
-                // Perform HTTP health check
-                let url = self.normalised_url()?;
-                let health_url = worker_health_url(url, &self.metadata.health_config.endpoint);
+                let health_url =
+                    worker_health_url(self.url(), &self.metadata.health_config.endpoint);
                 let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
 
                 // Use the shared client with a custom timeout for this request
