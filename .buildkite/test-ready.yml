@@ -4,7 +4,7 @@
 # when ROCM_ONLY=1, because a skipped image-build is treated as satisfied.
 # Full GSM8K is test-nightly.yml.
 # tests/python/e2e stays ignored on the CPU pytest job. kv_aware runs on
-# the H100 steps below. regular-router, embeddings, and test_pd_router.py
+# the H100 step below. regular-router, embeddings, and test_pd_router.py
 # are not wired to a GPU lane in this split.
 
 env:
@@ -124,11 +124,11 @@ steps:
       - "/tmp/router.log"
 
   # ============================================================================
-  # One Qwen and one DeepSeek hybrid scenario, each on a single H100.
+  # Run the Qwen and DeepSeek hybrid scenarios sequentially on one H100.
   # The remaining H20 cases stay explicit manual acceptance.
   # ============================================================================
-  - label: ":satellite: Hybrid KV-aware Qwen smoke (1 H100 GPU)"
-    key: "kv-aware-hybrid-qwen-smoke"
+  - label: ":satellite: Hybrid KV-aware smoke (Qwen + DeepSeek tiny, 1 H100 GPU)"
+    key: "kv-aware-hybrid-smoke"
     if: build.env("ROCM_ONLY") != "1"
     timeout_in_minutes: 60
     mirror_hardwares: h100_1
@@ -136,48 +136,22 @@ steps:
       bash <<'BASH'
       set -euo pipefail
       python -c 'from importlib.metadata import version; assert version("vllm") == "0.30.0", version("vllm")'
-      mkdir -p /tmp/kv-aware-hybrid-qwen
+      mkdir -p /tmp/kv-aware-hybrid
       python -m pytest -q -s -p no:cacheprovider \
         --confcutdir=tests/python/e2e/function/kv_aware \
         --require-gpu-platform=cuda \
         -m 'ready and H100 and cuda and cards_1' \
-        --basetemp=/tmp/kv-aware-hybrid-qwen/pytest \
-        --junitxml=/tmp/kv-aware-hybrid-qwen/results.xml \
-        'tests/python/e2e/function/kv_aware/test_kv_aware_hybrid_prefix_cache.py::test_kv_aware_hybrid_prefix_reuse[qwen3_5_4b-http]'
+        --basetemp=/tmp/kv-aware-hybrid/pytest \
+        --junitxml=/tmp/kv-aware-hybrid/results.xml \
+        tests/python/e2e/function/kv_aware/test_kv_aware_hybrid_prefix_cache.py
       BASH
     depends_on:
       - "upload-ready-pipeline"
       - "image-build"
     artifact_paths:
-      - "/tmp/kv-aware-hybrid-qwen/**/*.log"
-      - "/tmp/kv-aware-hybrid-qwen/results.xml"
-      - "/tmp/kv-aware-hybrid-qwen/**/cache_layout.json"
-
-  - label: ":satellite: Hybrid KV-aware DeepSeek tiny smoke (1 H100 GPU)"
-    key: "kv-aware-hybrid-deepseek-smoke"
-    if: build.env("ROCM_ONLY") != "1"
-    timeout_in_minutes: 60
-    mirror_hardwares: h100_1
-    command: |
-      bash <<'BASH'
-      set -euo pipefail
-      python -c 'from importlib.metadata import version; assert version("vllm") == "0.30.0", version("vllm")'
-      mkdir -p /tmp/kv-aware-hybrid-deepseek
-      python -m pytest -q -s -p no:cacheprovider \
-        --confcutdir=tests/python/e2e/function/kv_aware \
-        --require-gpu-platform=cuda \
-        -m 'ready and H100 and cuda and cards_1' \
-        --basetemp=/tmp/kv-aware-hybrid-deepseek/pytest \
-        --junitxml=/tmp/kv-aware-hybrid-deepseek/results.xml \
-        'tests/python/e2e/function/kv_aware/test_kv_aware_hybrid_prefix_cache.py::test_kv_aware_hybrid_prefix_reuse[deepseek_v4_tiny-http]'
-      BASH
-    depends_on:
-      - "upload-ready-pipeline"
-      - "image-build"
-    artifact_paths:
-      - "/tmp/kv-aware-hybrid-deepseek/**/*.log"
-      - "/tmp/kv-aware-hybrid-deepseek/results.xml"
-      - "/tmp/kv-aware-hybrid-deepseek/**/cache_layout.json"
+      - "/tmp/kv-aware-hybrid/**/*.log"
+      - "/tmp/kv-aware-hybrid/results.xml"
+      - "/tmp/kv-aware-hybrid/**/cache_layout.json"
 
   # L1 Rust gRPC P/D smoke returns 400 for /v1/completions; use chat.
   - label: ":satellite: gRPC P/D Disaggregation Smoke (4 GPUs)"
