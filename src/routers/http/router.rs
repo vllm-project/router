@@ -117,10 +117,6 @@ struct LoadTrackedBody {
     /// gRPC and Completion streams report the frame containing model output.
     /// Other HTTP streams retain their first-frame behavior.
     output_frame: Option<OutputFrameConsumer>,
-    /// Set while the load holds a peer fetch slot on a successful SSE response
-    /// of a route with a known output event: watches the frames sent to the
-    /// client for the first engine output.
-    peer_output: Option<CompletionOutputObserver>,
     producer_abort: Option<tokio::task::AbortHandle>,
 }
 
@@ -128,9 +124,10 @@ struct RequestLoadState {
     worker: Option<Arc<dyn Worker>>,
     kv_slot: Option<KvRequestSlot>,
     /// Active-mode peer fetch slot against the source. Freed at the route's
-    /// first output event (see `peer_output`; the fetch ends during prefill)
-    /// or, for any other response, with the load. Transport chunks alone, such
-    /// as SSE heartbeats, do not free it.
+    /// first output event, seen by the task that reads the engine's stream (the
+    /// fetch ends during prefill), or, for any other response, with the load.
+    /// Transport chunks alone, such as SSE heartbeats, do not free it, and a
+    /// client that reads slowly does not hold it.
     peer_permit: Option<PeerFetchPermit>,
     /// How the request's route shows engine output; `None` holds the permit
     /// until the response ends.
@@ -199,10 +196,23 @@ impl RequestLoadGuard {
         }
     }
 
-    /// The output event that frees this request's peer fetch slot, if it holds
-    /// one and its route has such an event.
-    fn peer_output(&self) -> Option<PeerFetchOutput> {
-        self.state.peer_permit.as_ref().and(self.state.peer_output)
+    /// Watches the engine's stream for the route's first output event, which
+    /// frees this request's peer fetch slot (call `release_peer_fetch` when
+    /// `observe` returns true). Run it where the engine's stream is read, not in
+    /// the client's body, so a slow client cannot hold the slot. `None` when the
+    /// request holds no slot, its route has no such event, or the response is
+    /// not a successful SSE stream: the slot is then freed with the load.
+    fn peer_output_observer(
+        &self,
+        status: StatusCode,
+        headers: &HeaderMap,
+    ) -> Option<CompletionOutputObserver> {
+        self.state
+            .peer_permit
+            .as_ref()
+            .and(self.state.peer_output)
+            .filter(|_| status.is_success() && is_sse(headers))
+            .map(CompletionOutputObserver::peer_fetch)
     }
 
     fn tracks_worker(&self) -> bool {
@@ -210,8 +220,8 @@ impl RequestLoadGuard {
     }
 
     /// Move the KV slot to decode. The peer fetch slot is not freed here: some
-    /// callers see only transport chunks, so `LoadTrackedBody` frees it on
-    /// the first engine output instead.
+    /// callers see only transport chunks, so the engine stream's reader frees
+    /// it on the first engine output instead (`peer_output_observer`).
     fn begin_decode(&self) {
         if let Some(slot) = &self.state.kv_slot {
             slot.begin_decode();
@@ -250,16 +260,6 @@ impl futures_util::Stream for LoadTrackedBody {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let item = self.inner.as_mut().poll_next(cx);
-        if let Poll::Ready(Some(Ok(bytes))) = &item {
-            if self
-                .peer_output
-                .as_mut()
-                .is_some_and(|observer| observer.observe(bytes))
-            {
-                self.peer_output = None;
-                self.load.release_peer_fetch();
-            }
-        }
         if matches!(&item, Poll::Ready(Some(Ok(_)))) {
             let output_started = self
                 .output_frame
@@ -325,15 +325,10 @@ fn hold_request_load_with_output_frame(
         });
     }
     let (parts, body) = response.into_parts();
-    let peer_output = load
-        .peer_output()
-        .filter(|_| parts.status.is_success() && is_sse(&parts.headers))
-        .map(CompletionOutputObserver::peer_fetch);
     let stream = LoadTrackedBody {
         inner: Box::pin(body.into_data_stream()),
         load,
         output_frame,
-        peer_output,
         producer_abort,
     };
     Response::from_parts(parts, Body::from_stream(stream))
@@ -2524,11 +2519,18 @@ impl Router {
                 )
                     .into_response();
             };
-            let on_first_output = if is_stream {
-                None
-            } else {
+            // Runs in the task that reads the engine's stream, at the first
+            // generated output: the peer fetch is over then, however fast the
+            // client reads. A stream moves to decode at the frame the client
+            // receives (its output frame tracking), a unary reply here.
+            let on_first_output = {
                 let load = load.clone();
-                Some(Arc::new(move || load.begin_decode())
+                Some(Arc::new(move || {
+                    load.release_peer_fetch();
+                    if !is_stream {
+                        load.begin_decode();
+                    }
+                })
                     as crate::backend::grpc::FirstOutputCallback)
             };
             let engine_observer = program_completion
@@ -2768,6 +2770,7 @@ impl Router {
 
             // Spawn task to forward stream and detect completion
             let producer_load = load.clone();
+            let mut peer_output = load.peer_output_observer(status, &response_headers);
             let producer = tokio::spawn(async move {
                 let mut stream = stream;
                 let mut usage_stripper = strip_usage.then(SseUsageStripper::default);
@@ -2776,6 +2779,13 @@ impl Router {
                 while let Some(chunk) = stream.next().await {
                     match chunk {
                         Ok(bytes) => {
+                            if peer_output
+                                .as_mut()
+                                .is_some_and(|observer| observer.observe(&bytes))
+                            {
+                                peer_output = None;
+                                producer_load.release_peer_fetch();
+                            }
                             if completion_echo.is_none() {
                                 producer_load.begin_decode();
                             }
@@ -4107,7 +4117,14 @@ impl RouterTrait for Router {
                     }
                 }
 
-                if Self::should_proxy_transparent_directly(program_completion.is_some()) {
+                // A stream that holds a peer fetch slot is read by a task, which
+                // frees the slot at the first output whatever the client's pace.
+                let mut peer_output = load
+                    .as_ref()
+                    .and_then(|load| load.peer_output_observer(status, response.headers()));
+                if peer_output.is_none()
+                    && Self::should_proxy_transparent_directly(program_completion.is_some())
+                {
                     response_builder
                         .body(Body::from_stream(response.bytes_stream()))
                         .unwrap_or_else(|error| {
@@ -4157,12 +4174,22 @@ impl RouterTrait for Router {
                     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
                     let completion = status.is_success().then_some(program_completion).flatten();
                     let stream_end = StreamEnd::for_http_route(path);
+                    let producer_load = load.clone();
                     tokio::spawn(async move {
                         let mut stream = stream;
                         let mut stream_ok = true;
                         while let Some(chunk) = stream.next().await {
                             match chunk {
                                 Ok(bytes) => {
+                                    if peer_output
+                                        .as_mut()
+                                        .is_some_and(|observer| observer.observe(&bytes))
+                                    {
+                                        peer_output = None;
+                                        if let Some(load) = &producer_load {
+                                            load.release_peer_fetch();
+                                        }
+                                    }
                                     if let Some(completion) = &completion {
                                         completion.observe_sse_chunk(&bytes);
                                     }
@@ -4276,26 +4303,27 @@ mod tests {
     /// heartbeat or a lifecycle event: the first `choices` event on chat and
     /// completions (vLLM's role-only delta comes after the engine's first
     /// output), the first `*.delta` event on Responses. A route without an
-    /// output event, or a body that is not SSE, keeps the slot to EOF.
-    #[tokio::test]
-    async fn peer_fetch_slot_waits_for_the_routes_output_event() {
-        use bytes::Bytes;
-        use http_body_util::BodyExt as _;
-
+    /// output event, a body that is not SSE, or an error status gets no
+    /// observer and keeps the slot until the load ends.
+    #[test]
+    fn peer_fetch_slot_waits_for_the_routes_output_event() {
         const SSE: &str = "text/event-stream; charset=utf-8";
         const CHAT_ROLE: &str =
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n";
-        // (route, content type, frames that keep the slot, frame that frees
-        // it; `None` frees it only at EOF)
-        let cases: [(&str, &str, &[&str], Option<&str>); 5] = [
+        // (route, status, content type, frames that keep the slot, frame that
+        // frees it; `None`: no observer, the slot is freed with the load)
+        type Case<'a> = (&'a str, StatusCode, &'a str, &'a [&'a str], Option<&'a str>);
+        let cases: [Case<'_>; 6] = [
             (
                 "/v1/chat/completions",
+                StatusCode::OK,
                 SSE,
                 &[": keepalive\n\n", "event: ping\ndata: {}\n\n"],
                 Some(CHAT_ROLE),
             ),
             (
                 "/v1/completions",
+                StatusCode::OK,
                 SSE,
                 &[
                     ": keepalive\n\n",
@@ -4305,6 +4333,7 @@ mod tests {
             ),
             (
                 "/v1/responses",
+                StatusCode::OK,
                 SSE,
                 &[
                     ": keepalive\n\n",
@@ -4318,22 +4347,25 @@ mod tests {
                     "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Paris\"}\n\n",
                 ),
             ),
+            ("/generate", StatusCode::OK, SSE, &[], None),
             (
-                "/generate",
-                SSE,
-                &[CHAT_ROLE, "data: {\"text\":\"Paris\"}\n\n"],
+                "/v1/chat/completions",
+                StatusCode::OK,
+                "application/json",
+                &[],
                 None,
             ),
             (
                 "/v1/chat/completions",
-                "application/json",
-                &["{\"choices\":[{\"message\":{\"content\":\"Paris\"}}]}"],
+                StatusCode::SERVICE_UNAVAILABLE,
+                SSE,
+                &[],
                 None,
             ),
         ];
 
         let limiter = crate::policies::PeerFetchLimiter::new(1);
-        for (route, content_type, held, frees) in cases {
+        for (route, status, content_type, held, frees) in cases {
             let permit = limiter.try_acquire("http://a").expect("slot");
             let load = RequestLoadGuard::with_peer_permit(
                 None,
@@ -4341,40 +4373,33 @@ mod tests {
                 Some(permit),
                 PeerFetchOutput::for_route(route),
             );
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
-            let mut response = Response::new(Body::from_stream(UnboundedReceiverStream::new(rx)));
-            response
-                .headers_mut()
-                .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-            let mut body = hold_request_load_until_body_done(response, load).into_body();
-            let send = |frame: &str| {
-                tx.send(Ok(Bytes::from(frame.to_owned()))).unwrap();
-            };
-
-            for frame in held {
-                send(frame);
-                body.frame().await.expect("frame").expect("frame ok");
-                assert_eq!(
-                    limiter.inflight("http://a"),
-                    1,
-                    "{route} {content_type}: {frame:?} freed the slot"
-                );
-            }
-            if let Some(frame) = frees {
-                send(frame);
-                body.frame().await.expect("frame").expect("frame ok");
-                assert_eq!(
-                    limiter.inflight("http://a"),
-                    0,
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+            let observer = load.peer_output_observer(status, &headers);
+            assert_eq!(
+                observer.is_some(),
+                frees.is_some(),
+                "{route} {status} {content_type}"
+            );
+            if let (Some(mut observer), Some(frame)) = (observer, frees) {
+                for held_frame in held {
+                    assert!(
+                        !observer.observe(held_frame.as_bytes()),
+                        "{route}: {held_frame:?} must not free the slot"
+                    );
+                }
+                assert!(
+                    observer.observe(frame.as_bytes()),
                     "{route}: {frame:?} must free the slot"
                 );
+                load.release_peer_fetch();
+                assert_eq!(limiter.inflight("http://a"), 0, "{route}");
             }
-            drop(tx);
-            assert!(body.frame().await.is_none());
+            drop(load);
             assert_eq!(
                 limiter.inflight("http://a"),
                 0,
-                "{route}: EOF frees the slot"
+                "{route}: the load's end frees the slot"
             );
         }
     }

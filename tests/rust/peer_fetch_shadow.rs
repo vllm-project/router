@@ -1048,15 +1048,32 @@ async fn s14b_prompt_logprobs_request_is_not_planned_in_active_mode() {
     fx.finish().await;
 }
 
-/// 15: the source's in-flight cap counts a fetch until the response's first
-/// output frame (decode start) or, failing that, until its body ends. With
-/// `max_inflight_per_source = 1`, a streaming request that got a fetch and
-/// whose body is not read yet holds the only slot, so the next planned request
-/// goes out unchanged (`inflight_cap`); reading the body frees the slot and a
-/// third request is sent again. A third worker keeps an idle, cold destination
-/// available while the first request occupies the other.
+/// Wait until `source`'s in-flight peer fetch count is `want`. The count moves
+/// in the router's task that reads the engine's stream, not in the test's task.
+async fn wait_for_inflight(kv: &KvAwarePolicy, source: &str, want: usize, why: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while kv.peer_fetch_inflight(source) != want {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{why}: in-flight stayed at {}, wanted {want}",
+            kv.peer_fetch_inflight(source)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// 15: the source's in-flight cap counts a fetch until the engine's first
+/// output, which the router sees while it reads the engine's stream, whether
+/// or not the client reads its body. With `max_inflight_per_source = 1`, a
+/// streaming request that got a fetch and whose engine has sent only an SSE
+/// heartbeat holds the only slot, so the next planned request goes out
+/// unchanged (`inflight_cap`). Once the engine sends output the slot is freed,
+/// although the client has not read a byte (a stalled client must not hold the
+/// source through decode), and a third request is fetched again. A third
+/// worker keeps an idle, cold destination available while the first request
+/// occupies the other.
 #[tokio::test]
-async fn s15_inflight_cap_holds_until_the_response_is_read() {
+async fn s15_slot_is_freed_at_output_even_if_the_client_never_reads() {
     let mut options = Options::new(&[("a", "m"), ("b", "m"), ("c", "m")]).active(&[
         ("a", PeerLookupMock::new("fp")),
         ("b", PeerLookupMock::new("fp")),
@@ -1064,6 +1081,9 @@ async fn s15_inflight_cap_holds_until_the_response_is_read() {
     ]);
     options.transfer.max_inflight_per_source = 1;
     let (fx, prompt) = active_fixture(33, options).await;
+    for instance in ["a", "b", "c"] {
+        fx.mock(instance).heartbeat_streams();
+    }
     let policy = kv_policy(&fx);
     let kv = policy
         .as_any()
@@ -1071,40 +1091,46 @@ async fn s15_inflight_cap_holds_until_the_response_is_read() {
         .expect("kv_aware policy");
     let source_url = fx.mock("a").url.clone();
 
-    // First request: fetched, and its body stays unread.
+    // First request: fetched. Its body is never read until the end.
     let (response, sent) = request_outcomes_of(fx.open_stream(&prompt)).await;
     assert_eq!(response.status().as_u16(), 200);
     assert_eq!(sent, outcomes(&[("sent", 1)]));
     assert_eq!(kv.peer_fetch_inflight(&source_url), 1);
 
-    // Second request: the source is at its cap.
+    // Second request: the engine has sent only a heartbeat, so the source is
+    // still at its cap.
     let (status, sent) = request_outcomes_of(fx.complete(&prompt, None)).await;
     assert_eq!(status, 200);
     assert_eq!(sent, outcomes(&[("inflight_cap", 1)]));
+    assert_eq!(kv.peer_fetch_inflight(&source_url), 1);
 
-    // Draining the first body frees the slot.
-    let _ = axum::body::to_bytes(response.into_body(), usize::MAX).await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while kv.peer_fetch_inflight(&source_url) != 0 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the slot leaked after the stream ended"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    // The engine sends its output; the client still reads nothing.
+    for instance in ["a", "b", "c"] {
+        fx.mock(instance).release_stream_tails();
     }
+    wait_for_inflight(
+        kv,
+        &source_url,
+        0,
+        "output must free the unread stream's slot",
+    )
+    .await;
 
     // Third request: fetched again.
     let (status, sent) = request_outcomes_of(fx.complete(&prompt, None)).await;
     assert_eq!(status, 200);
     assert_eq!(sent, outcomes(&[("sent", 1)]));
+
+    let _ = axum::body::to_bytes(response.into_body(), usize::MAX).await;
     fx.finish().await;
 }
 
 /// 15b: the fetch ends during prefill, so the source's slot is freed at the
-/// response's first output frame, not at the end of the stream. With
-/// `max_inflight_per_source = 1`, a stream whose first frame has been read but
-/// whose tail is still held open no longer blocks the source: the next planned
-/// request is fetched (`sent`), not refused (`inflight_cap`).
+/// engine's first output frame, not at the end of the stream, and without the
+/// client reading it. With `max_inflight_per_source = 1`, a stream whose first
+/// frame has arrived but whose tail is still held open no longer blocks the
+/// source: the next planned request is fetched (`sent`), not refused
+/// (`inflight_cap`).
 #[tokio::test]
 async fn s15b_slot_is_freed_at_the_first_output_frame() {
     use http_body_util::BodyExt as _;
@@ -1126,13 +1152,19 @@ async fn s15b_slot_is_freed_at_the_first_output_frame() {
         .expect("kv_aware policy");
     let source_url = fx.mock("a").url.clone();
 
-    // First request: fetched; the slot is held until output starts.
+    // First request: fetched. The engine sends its first output frame at once
+    // and holds the tail; the client has not read anything yet.
     let (response, sent) = request_outcomes_of(fx.open_stream(&prompt)).await;
     assert_eq!(response.status().as_u16(), 200);
     assert_eq!(sent, outcomes(&[("sent", 1)]));
-    assert_eq!(kv.peer_fetch_inflight(&source_url), 1);
+    wait_for_inflight(kv, &source_url, 0, "the first output frame frees the slot").await;
 
-    // Read the first output frame only; the mock holds the stream's tail.
+    // Second request, while the first stream is still open: fetched.
+    let (status, sent) = request_outcomes_of(fx.complete(&prompt, None)).await;
+    assert_eq!(status, 200);
+    assert_eq!(sent, outcomes(&[("sent", 1)]));
+
+    // The client gets the first output frame, and the stream is still open.
     let mut body = response.into_body();
     let first = tokio::time::timeout(Duration::from_secs(10), body.frame())
         .await
@@ -1146,18 +1178,6 @@ async fn s15b_slot_is_freed_at_the_first_output_frame() {
             .contains("\"text\":\"ok\""),
         "{first:?}"
     );
-    assert_eq!(
-        kv.peer_fetch_inflight(&source_url),
-        0,
-        "the slot is freed at the first output frame"
-    );
-
-    // Second request, while the first stream is still open: fetched.
-    let (status, sent) = request_outcomes_of(fx.complete(&prompt, None)).await;
-    assert_eq!(status, 200);
-    assert_eq!(sent, outcomes(&[("sent", 1)]));
-
-    // The first stream was open all along: its tail is still held.
     assert!(
         tokio::time::timeout(Duration::from_millis(100), body.frame())
             .await
@@ -1172,12 +1192,13 @@ async fn s15b_slot_is_freed_at_the_first_output_frame() {
 }
 
 /// 15c: events before the model's output do not free the slot. Each route is
-/// read by its own output event: a chat stream that has sent only an SSE
-/// heartbeat, and a Responses stream that has sent only its lifecycle events
-/// (`response.created` ... `response.content_part.added`), are still in
-/// prefill. The slot stays held and the next planned request is refused
-/// (`inflight_cap`). The slot is freed once the output event is read (the
-/// chat delta, `response.output_text.delta`).
+/// watched for its own output event: a chat stream (typed path) that has sent
+/// only an SSE heartbeat, and a Responses stream (transparent proxy path) that
+/// has sent only its lifecycle events (`response.created` ...
+/// `response.content_part.added`), are still in prefill. The slot stays held
+/// and the next planned request is refused (`inflight_cap`). The slot is freed
+/// once the engine sends the output event (the chat delta,
+/// `response.output_text.delta`), before the client reads it.
 #[tokio::test]
 async fn s15c_events_before_output_keep_the_slot() {
     use http_body_util::BodyExt as _;
@@ -1249,10 +1270,18 @@ async fn s15c_events_before_output_keep_the_slot() {
         assert_eq!(status, 200, "{route}");
         assert_eq!(sent, outcomes(&[("inflight_cap", 1)]), "{route}");
 
-        // Output arrives: reading it frees the slot, before the body ends.
+        // The engine sends its output: the slot is freed before the client
+        // reads it.
         for instance in ["a", "b", "c"] {
             fx.mock(instance).release_stream_tails();
         }
+        wait_for_inflight(
+            kv,
+            &source_url,
+            0,
+            &format!("{route}: the output event must free the slot"),
+        )
+        .await;
         let mut read = String::new();
         while !read.contains(output) {
             let frame = tokio::time::timeout(Duration::from_secs(10), body.frame())
@@ -1264,11 +1293,6 @@ async fn s15c_events_before_output_keep_the_slot() {
                 .expect("data frame");
             read.push_str(std::str::from_utf8(&frame).unwrap());
         }
-        assert_eq!(
-            kv.peer_fetch_inflight(&source_url),
-            0,
-            "{route}: the output event must free the slot"
-        );
         let _ = body.collect().await;
         fx.finish().await;
     }
