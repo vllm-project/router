@@ -33,6 +33,22 @@ cargo --version
 
 ```
 
+**C compiler, Perl and make (Linux source builds):**
+
+On Linux, the build compiles OpenSSL from source (vendored via `openssl-src`)
+and links it statically. This applies to `cargo build`, `python -m build`, and
+`pip install vllm-router` when pip falls back to the source distribution.
+OpenSSL's configure step needs Perl with its core modules.
+```bash
+# Debian/Ubuntu
+sudo apt-get install -y build-essential perl
+# RHEL/Fedora/manylinux
+sudo dnf install -y gcc make perl-core
+```
+
+To link the system OpenSSL instead, set `OPENSSL_NO_VENDOR=1`. That needs the
+OpenSSL development headers (`libssl-dev` or `openssl-devel`) and `pkg-config`.
+
 **Python with pip installed**
 
 ### Installation & Basic Usage
