@@ -79,12 +79,57 @@ impl AppContext {
         let rate_limiter = Arc::new(TokenBucket::new(max_concurrent_requests, rate_limit_tokens));
 
         let worker_registry = Arc::new(WorkerRegistry::new());
-        let policy_registry = Arc::new(PolicyRegistry::new_with_affinity_ttl(
+        let policy_registry = PolicyRegistry::new_with_affinity_ttl(
             router_config.policy.clone(),
             router_config
                 .kv_aware_session_affinity_ttl_secs
                 .map(std::time::Duration::from_secs),
-        ));
+        );
+        let session_module = |mode: crate::config::SessionAffinityMode, ttl_secs: u64| match mode {
+            crate::config::SessionAffinityMode::Off => {
+                Arc::new(crate::session_affinity::SessionAffinity::off())
+            }
+            crate::config::SessionAffinityMode::Hard => {
+                Arc::new(crate::session_affinity::SessionAffinity::hard(ttl_secs))
+            }
+        };
+        let prefill_mode = router_config
+            .prefill_session_affinity
+            .unwrap_or(crate::config::SessionAffinityMode::Off);
+        let decode_mode = router_config
+            .decode_session_affinity
+            .unwrap_or(router_config.session_affinity);
+        let policy_registry = Arc::new(
+            policy_registry
+                .with_session_affinity(session_module(
+                    router_config.session_affinity,
+                    router_config.session_affinity_ttl_secs,
+                ))
+                .with_prefill_session_affinity(
+                    session_module(
+                        prefill_mode,
+                        router_config
+                            .prefill_session_affinity_ttl_secs
+                            .unwrap_or(router_config.session_affinity_ttl_secs),
+                    ),
+                    router_config
+                        .mode
+                        .get_prefill_policy(&router_config.policy)
+                        .name(),
+                )
+                .with_decode_session_affinity(
+                    session_module(
+                        decode_mode,
+                        router_config
+                            .decode_session_affinity_ttl_secs
+                            .unwrap_or(router_config.session_affinity_ttl_secs),
+                    ),
+                    router_config
+                        .mode
+                        .get_decode_policy(&router_config.policy)
+                        .name(),
+                ),
+        );
 
         let router_manager = None;
 

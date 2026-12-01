@@ -1218,6 +1218,31 @@ impl VllmPDRouter {
         Some(AffinityKey::from_identity(identity, model_scope))
     }
 
+    /// Pin key for the stage session module. Resolved only while a stage pin is on.
+    fn stage_session_key(
+        &self,
+        headers: Option<&HeaderMap>,
+        request: &Value,
+        model_id: Option<&str>,
+    ) -> Option<String> {
+        if !self.policy_registry.prefill_session_affinity().is_enabled()
+            && !self.policy_registry.decode_session_affinity().is_enabled()
+        {
+            return None;
+        }
+        let identity = crate::request_identity::resolve_affinity_identity(
+            headers,
+            crate::request_identity::IdentityFields::from_body(request),
+        )
+        .ok()
+        .flatten()?;
+        Some(crate::session_affinity::pin_key(
+            identity.source.as_str(),
+            &identity.program_id,
+            model_id.unwrap_or(""),
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn admit_pair(
         &self,
@@ -1352,6 +1377,7 @@ impl VllmPDRouter {
             policy.prepare_cache_selection(workers, inputs, model_id, None, cache_salt)
         });
         let affinity_key = Self::extract_affinity_key(decode_policy.as_ref(), headers, request);
+        let session_key = self.stage_session_key(headers, request, model_id);
         // The prepared selection gates deferral; token inputs are retained so
         // cache matches can be recomputed against the tree at dispatch.
         let decode_cache = decode_cache.map(Arc::new);
@@ -1360,6 +1386,10 @@ impl VllmPDRouter {
             prefill_inputs: prefill_inputs.as_ref(),
             model_id,
             legacy_policy_input: text.as_deref(),
+            least_load_tie: None,
+            session_key: None,
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
             prefill_cache: prefill_cache.as_ref(),
             decode_cache: decode_cache.as_deref(),
             headers: policy_headers.as_ref(),
@@ -1371,6 +1401,8 @@ impl VllmPDRouter {
             route: path,
             probe: false,
         };
+        let mut context = context;
+        context.session_key = session_key.as_deref();
         // Existing deployments configure a common connector. Discovery parses
         // registrations with that connector; no new pair compatibility is
         // inferred from KV overlap or DP rank equality.
@@ -1551,6 +1583,10 @@ impl VllmPDRouter {
             prefill_inputs: None,
             model_id: input.model_id.as_deref(),
             legacy_policy_input: None,
+            least_load_tie: None,
+            session_key: None,
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
             prefill_cache: None,
             decode_cache: decode_cache.as_ref(),
             headers: None,
@@ -1562,6 +1598,11 @@ impl VllmPDRouter {
             route: &input.route,
             probe: false,
         };
+        let decode_affinity = self.policy_registry.decode_session_affinity();
+        let session_key = self.stage_session_key(headers, request, input.model_id.as_deref());
+        let mut context = context;
+        context.session_key = session_key.as_deref();
+        context.decode_session_affinity = Some(decode_affinity.as_ref());
         let committed = {
             // Keep the source guards until the deferred Decode commit finishes.
             let mut validated = None;
@@ -1896,6 +1937,19 @@ impl VllmPDRouter {
             return None;
         }
         let policy = self.policy_registry.get_prefill_policy();
+        // Discovery builds a new worker object every turn, so its local load
+        // counter starts at zero. Sample the shared prefill occupancy that
+        // `admit_bound` already charges, and hand `least_load` that view.
+        // Other policies keep the worker the caller passed.
+        let sampled = (policy.name() == "least_load").then(|| {
+            let loads = self.pd_router.pd_load.prefill_loads(workers);
+            workers
+                .iter()
+                .zip(loads)
+                .map(|(worker, load)| super::pd_router::with_sampled_load(worker.clone(), load))
+                .collect::<Vec<_>>()
+        });
+        let workers = sampled.as_deref().unwrap_or(workers);
         let request_text = if policy.needs_cache_routing_key() {
             Some(crate::protocols::spec::cache_routing::for_route(
                 request, path,
@@ -4015,6 +4069,45 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn program_prefill_least_load_uses_shared_occupancy() {
+        let router = test_vllm_pd_router().await;
+        router
+            .policy_registry
+            .set_prefill_policy(Arc::new(crate::policies::LeastLoadPolicy::new()));
+        let request = json!({"model": "m", "prompt": "hello"});
+        let text = serde_json::to_string(&request).unwrap();
+        let fresh = |url: &str| -> Arc<dyn Worker> {
+            Arc::new(BasicWorker::new(
+                url.to_string(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ))
+        };
+        let first = vec![fresh("http://p0:8000"), fresh("http://p1:8000")];
+        let tie = crate::policies::LeastLoadPolicy::new()
+            .select_worker(&first, Some(&text))
+            .unwrap();
+        let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://d0:8000".to_string(),
+            WorkerType::Decode,
+        ));
+        // A new object with the same URL has a zero local counter. The shared
+        // ledger is what the next turn has to see.
+        let _in_flight = router
+            .pd_router
+            .pd_load
+            .admit_bound(fresh(first[tie].url()), decode);
+        let second = vec![fresh("http://p0:8000"), fresh("http://p1:8000")];
+        assert_eq!(second[0].load(), 0);
+        assert_eq!(second[1].load(), 0);
+        let picked = router
+            .select_program_prefill_index(&second, &request, "/v1/completions", None)
+            .unwrap();
+        assert_ne!(picked, tie);
+    }
 
     fn mooncake_test_router() -> VllmPDRouter {
         // Only construction needs a runtime; metadata access below must not.

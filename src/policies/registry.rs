@@ -6,8 +6,8 @@
 /// When the last worker of a model is removed, the policy mapping is cleaned up.
 use super::{
     CacheAwareConfig, CacheAwarePolicy, ConsistentHashPolicy, CostParams, KvAffinityTable,
-    KvAwarePolicy, LoadBalancingPolicy, PowerOfTwoPolicy, RandomPolicy, RendezvousHashPolicy,
-    RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
+    KvAwarePolicy, LeastLoadPolicy, LoadBalancingPolicy, PowerOfTwoPolicy, RandomPolicy,
+    RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
 };
 use crate::config::types::PolicyConfig;
 use std::collections::HashMap;
@@ -36,6 +36,15 @@ pub struct PolicyRegistry {
     /// Affinity table shared by every KV-aware policy this registry creates,
     /// bounding affinity state across models.
     kv_affinity_table: Arc<KvAffinityTable>,
+
+    /// Hard session pin for stateless policies. Off until the CLI turns it on.
+    session_affinity: Arc<crate::session_affinity::SessionAffinity>,
+
+    /// Prefill pin. A separate map from decode, so a prefill URL cannot move a decode count.
+    prefill_session_affinity: Arc<crate::session_affinity::SessionAffinity>,
+
+    /// Decode pin. Unset CLI inherits the regular `--session-affinity` mode.
+    decode_session_affinity: Arc<crate::session_affinity::SessionAffinity>,
 }
 
 impl PolicyRegistry {
@@ -60,7 +69,76 @@ impl PolicyRegistry {
             prefill_policy: Arc::new(RwLock::new(None)),
             decode_policy: Arc::new(RwLock::new(None)),
             kv_affinity_table,
+            session_affinity: Arc::new(crate::session_affinity::SessionAffinity::off()),
+            prefill_session_affinity: Arc::new(crate::session_affinity::SessionAffinity::off()),
+            decode_session_affinity: Arc::new(crate::session_affinity::SessionAffinity::off()),
         }
+    }
+
+    /// Turn on the hard session pin. Policies that already pin keep their own map.
+    pub fn with_session_affinity(
+        mut self,
+        affinity: Arc<crate::session_affinity::SessionAffinity>,
+    ) -> Self {
+        if affinity.is_enabled()
+            && !crate::session_affinity::SessionAffinity::applies(self.default_policy.name())
+        {
+            warn!(
+                policy = self.default_policy.name(),
+                "session affinity is off for this policy; it keeps its own placement"
+            );
+            return self;
+        }
+        self.session_affinity = affinity;
+        self
+    }
+
+    /// Turn on the prefill pin. The stage policy name decides, not the default policy.
+    pub fn with_prefill_session_affinity(
+        mut self,
+        affinity: Arc<crate::session_affinity::SessionAffinity>,
+        policy_name: &str,
+    ) -> Self {
+        self.prefill_session_affinity = Self::stage_affinity(affinity, policy_name, "prefill");
+        self
+    }
+
+    /// Turn on the decode pin. The stage policy name decides, not the default policy.
+    pub fn with_decode_session_affinity(
+        mut self,
+        affinity: Arc<crate::session_affinity::SessionAffinity>,
+        policy_name: &str,
+    ) -> Self {
+        self.decode_session_affinity = Self::stage_affinity(affinity, policy_name, "decode");
+        self
+    }
+
+    fn stage_affinity(
+        affinity: Arc<crate::session_affinity::SessionAffinity>,
+        policy_name: &str,
+        stage: &'static str,
+    ) -> Arc<crate::session_affinity::SessionAffinity> {
+        if affinity.is_enabled() && !crate::session_affinity::SessionAffinity::applies(policy_name)
+        {
+            warn!(
+                policy = policy_name,
+                stage, "session affinity is off for this stage policy; it keeps its own placement"
+            );
+            return Arc::new(crate::session_affinity::SessionAffinity::off());
+        }
+        affinity
+    }
+
+    pub fn session_affinity(&self) -> Arc<crate::session_affinity::SessionAffinity> {
+        Arc::clone(&self.session_affinity)
+    }
+
+    pub fn prefill_session_affinity(&self) -> Arc<crate::session_affinity::SessionAffinity> {
+        Arc::clone(&self.prefill_session_affinity)
+    }
+
+    pub fn decode_session_affinity(&self) -> Arc<crate::session_affinity::SessionAffinity> {
+        Arc::clone(&self.decode_session_affinity)
     }
 
     /// Called when a worker is added
@@ -201,6 +279,7 @@ impl PolicyRegistry {
             "power_of_two" => Arc::new(PowerOfTwoPolicy::new()),
             "consistent_hash" => Arc::new(ConsistentHashPolicy::new()),
             "sticky_least_loaded" => Arc::new(StickyLeastLoadedPolicy::new()),
+            "least_load" => Arc::new(LeastLoadPolicy::new()),
             "rendezvous_hash" => Arc::new(RendezvousHashPolicy::new()),
             _ => {
                 warn!("Unknown policy type '{}', using default", policy_type);
@@ -255,6 +334,7 @@ impl PolicyRegistry {
             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
             PolicyConfig::ConsistentHash { .. } => Arc::new(ConsistentHashPolicy::new()),
             PolicyConfig::StickyLeastLoaded => Arc::new(StickyLeastLoadedPolicy::new()),
+            PolicyConfig::LeastLoad => Arc::new(LeastLoadPolicy::new()),
             PolicyConfig::RendezvousHash => Arc::new(RendezvousHashPolicy::new()),
         }
     }
@@ -281,6 +361,9 @@ impl PolicyRegistry {
     /// prefill/decode policies (for PD mode), since we don't know which policy
     /// instance is tracking the session.
     pub fn finish_session(&self, session_id: &str) {
+        self.session_affinity.finish_session(session_id);
+        self.prefill_session_affinity.finish_session(session_id);
+        self.decode_session_affinity.finish_session(session_id);
         self.default_policy.finish_session(session_id);
 
         {
@@ -412,5 +495,29 @@ mod tests {
         // Get default directly
         let default = registry.get_default_policy();
         assert_eq!(default.name(), "round_robin");
+    }
+
+    #[test]
+    fn prefill_kv_aware_does_not_disable_decode_least_load() {
+        let decode = Arc::new(crate::session_affinity::SessionAffinity::hard(60));
+        let registry = PolicyRegistry::new(PolicyConfig::LeastLoad)
+            .with_prefill_session_affinity(
+                Arc::new(crate::session_affinity::SessionAffinity::hard(60)),
+                "kv_aware",
+            )
+            .with_decode_session_affinity(Arc::clone(&decode), "least_load");
+        assert!(!registry.prefill_session_affinity().is_enabled());
+        assert!(registry.decode_session_affinity().is_enabled());
+
+        let workers = vec![Arc::new(crate::core::BasicWorker::new(
+            "http://d0:8000".to_string(),
+            crate::core::WorkerType::Decode,
+        )) as Arc<dyn crate::core::Worker>];
+        decode
+            .route(Some("body|s|model"), &workers, &[], |_| Some(0))
+            .unwrap();
+        assert_eq!(decode.active_sessions("http://d0:8000"), 1);
+        registry.finish_session("s");
+        assert_eq!(decode.active_sessions("http://d0:8000"), 0);
     }
 }
