@@ -19,12 +19,12 @@ use super::super::{
     dp_utils,
     pd_kv_state::PdKvState,
     pd_router::select_decode_stage,
-    pd_types::{error_chain, Loads, PdAttempt, PdEndpoint, PdLoadManager, PdRequestContext, Stage},
+    pd_types::{error_chain, Loads, PdAttempt, PdEndpoint, Stage},
 };
 use super::{
     grpc_decode_outcome, own_grpc_decode, read_response_body, record_grpc_decode_stream_failure,
     response_with_body, DecodeCommitInput, DecodePoolSource, PDRouterError, ResponseBody,
-    ServiceType, VllmPDRouter, NAMED_LORA_FIELD, PD_BUFFERED_BODY_LIMIT_BYTES,
+    ServiceType, VllmPDRouter, PD_BUFFERED_BODY_LIMIT_BYTES,
 };
 use crate::backend::{preprocess::http_cache_read_fallback, PreparedRequest};
 use crate::config::{KvConnector, PolicyConfig, RouterConfig};
@@ -270,14 +270,17 @@ pub(crate) fn prepare_prefill_bypass(
 ) -> Result<Option<PrefillBypass>, String> {
     let feature = PrefillBypass::from_config(config)?;
     if feature.is_some()
-        && (!router.mode.is_pd_mode()
+        && (router.enable_igw
+            || !router.mode.is_pd_mode()
             || router.kv_connector != KvConnector::Nixl
             || !matches!(
                 router.mode.get_decode_policy(&router.policy),
                 PolicyConfig::KvAware { .. }
             ))
     {
-        return Err("prefill bypass requires vLLM P/D with NIXL and kv_aware Decode".into());
+        return Err(
+            "prefill bypass requires single-router vLLM P/D with NIXL and kv_aware Decode".into(),
+        );
     }
     Ok(feature)
 }
@@ -371,17 +374,22 @@ impl VllmPDRouter {
                     .iter()
                     .map(|worker| worker.base_url().to_owned())
                     .collect();
+                    capacities.write().retain(|base, _| bases.contains(base));
                     let state = state.as_ref();
-                    let current = stream::iter(bases)
+                    let mut probes = stream::iter(bases)
                         .map(|base| async move {
-                            let capacity = state.query_prefill_capacity(&base).await?;
-                            Some((base, (capacity, Instant::now())))
+                            let capacity = state.query_prefill_capacity(&base).await;
+                            (base, capacity)
                         })
-                        .buffer_unordered(8)
-                        .filter_map(futures_util::future::ready)
-                        .collect()
-                        .await;
-                    *capacities.write() = current;
+                        .buffer_unordered(8);
+                    while let Some((base, capacity)) = probes.next().await {
+                        let mut capacities = capacities.write();
+                        if let Some(capacity) = capacity {
+                            capacities.insert(base, (capacity, Instant::now()));
+                        } else {
+                            capacities.remove(&base);
+                        }
+                    }
                 }
             });
         }
@@ -535,6 +543,11 @@ impl VllmPDRouter {
             return None;
         }
 
+        if feature.config.policy == Some(PdPrefillBypassPolicy::BusyPrefill)
+            && feature.prefill_capacity(pair.prefill.as_ref()).is_none()
+        {
+            return None;
+        }
         let policy = self.policy_registry.get_decode_policy();
         let (estimate, revision) =
             prepare_estimate(state, pair.decode.as_ref(), policy.as_ref(), input).await?;
@@ -572,15 +585,16 @@ impl VllmPDRouter {
                 )
         };
         if let Some(commit) = pair.commit {
-            commit_decode(
-                &self.pd_router.pd_load,
-                attempt,
-                commit,
-                &worker,
-                policy.as_ref(),
-                input,
-                |loads| allows(loads, DecodeReservation::Deferred),
-            )?;
+            // Only the rank whose local KV was checked can take this commitment.
+            let candidates = std::slice::from_ref(&worker);
+            let context = commit.policy_context(request);
+            let decision = self.pd_router.pd_load.commit_decode(attempt, |loads| {
+                if !allows(loads, DecodeReservation::Deferred) {
+                    return None;
+                }
+                select_decode_stage(loads, candidates, policy.as_ref(), &context)
+            })?;
+            commit.attach_committed_worker(attempt, &decision, candidates)?;
         } else if !attempt
             .check_reserved_decode(&endpoint, |loads| allows(loads, DecodeReservation::Held))
         {
@@ -767,46 +781,6 @@ async fn prepare_estimate(
     ))
 }
 
-fn commit_decode(
-    load: &PdLoadManager,
-    attempt: &PdAttempt,
-    commit: &DecodeCommitInput,
-    worker: &Arc<dyn Worker>,
-    policy: &dyn LoadBalancingPolicy,
-    input: BeforePrefill<'_>,
-    allows: impl FnOnce(&Loads) -> bool,
-) -> Option<()> {
-    // Only the rank whose local KV was checked can take this commitment.
-    let context = PdRequestContext {
-        worker_pairs: None,
-        prefill_inputs: None,
-        model_id: commit.model_id.as_deref(),
-        legacy_policy_input: None,
-        prefill_cache: None,
-        decode_cache: None,
-        headers: None,
-        affinity_key: commit.affinity_key.clone(),
-        lora_name: input.request.get(NAMED_LORA_FIELD).and_then(Value::as_str),
-        cache_salt: commit.cache_salt.as_deref(),
-        prefill_pricing: None,
-        decode_pricing: None,
-        route: input.path,
-        probe: false,
-    };
-    let decision = load.commit_decode(attempt, |loads| {
-        if !allows(loads) {
-            return None;
-        }
-        select_decode_stage(loads, std::slice::from_ref(worker), policy, &context)
-    })?;
-    RouterMetrics::record_pd_decode_commit("same");
-    if let Some(affinity) = decision.affinity_outcome {
-        RouterMetrics::record_pd_affinity_decision("decode", affinity);
-    }
-    attempt.attach_decode_worker(worker.clone());
-    Some(())
-}
-
 /// None is reserved for a typed refusal before generation.
 async fn local_http_response(
     result: reqwest::Result<reqwest::Response>,
@@ -863,7 +837,7 @@ async fn local_http_response(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::routers::http::pd_types::{PdSelection, StageDecision};
+    use crate::routers::http::pd_types::{PdLoadManager, PdSelection, StageDecision};
 
     #[test]
     fn opt_in_defaults_require_both_suffix_thresholds() {

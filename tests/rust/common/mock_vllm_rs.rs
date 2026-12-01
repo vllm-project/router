@@ -170,7 +170,7 @@ impl MockVllmRsServer {
         .await
     }
 
-    pub async fn spawn_with_control(
+    async fn spawn_with_control(
         state: MockVllmRs,
         kv_event_sources: Option<KvEventSourcesResponse>,
     ) -> Self {

@@ -425,11 +425,9 @@ mod test_pd_routing {
                     0,
                     "buffering releases Decode before a client reads"
                 );
-            }
-            let body = axum::body::to_bytes(response.into_body(), 4096)
-                .await
-                .unwrap();
-            if matches!(result, DecodeReply::Accepted) {
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
                 assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), direct_body);
             }
             let mut expected = vec![("D", direct.clone())];

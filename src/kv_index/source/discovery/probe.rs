@@ -671,6 +671,12 @@ pub(crate) async fn query_prefill_capacity(
     worker_url: &str,
     api_key: Option<&str>,
 ) -> Option<u64> {
+    #[derive(serde::Deserialize)]
+    struct PrefillCapacity {
+        #[serde(alias = "max_batched_tokens")]
+        max_num_batched_tokens: Option<u64>,
+    }
+
     if crate::backend::is_grpc_url(worker_url) {
         let info = get_grpc_server_info(worker_url, CONTROL_TIMEOUT)
             .await
@@ -678,39 +684,53 @@ pub(crate) async fn query_prefill_capacity(
         return (info.max_batched_tokens > 0).then_some(info.max_batched_tokens);
     }
     tokio::time::timeout(CONTROL_TIMEOUT, async {
-        if let Some(capacity) =
-            query_worker_json::<ServerInfo>(client, worker_url, "get_server_info", true, api_key)
-                .await
-                .ok()
-                .and_then(|info| info.max_num_batched_tokens)
-                .filter(|&tokens| tokens > 0)
+        if let Some(capacity) = query_worker_json::<PrefillCapacity>(
+            client,
+            worker_url,
+            "get_server_info",
+            true,
+            api_key,
+        )
+        .await
+        .ok()
+        .and_then(|info| info.max_num_batched_tokens)
+        .filter(|&tokens| tokens > 0)
         {
             return Some(capacity);
         }
-        query_server_info_json(client, worker_url, api_key)
+        query_native_server_info(client, worker_url, api_key)
             .await
             .ok()?
-            .0
-            .max_num_batched_tokens
+            .pointer("/vllm_config/scheduler_config/max_num_batched_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&tokens| tokens > 0)
     })
     .await
     .ok()?
 }
 
 /// Engine configuration exposed by `vllm serve` behind `VLLM_SERVER_DEV_MODE=1`.
-pub(super) async fn query_server_info_json(
+async fn query_native_server_info(
     client: &reqwest::Client,
     worker_url: &str,
     api_key: Option<&str>,
-) -> Result<(ServerInfo, Option<StartupHashReport>), String> {
-    let body: serde_json::Value = query_worker_json(
+) -> Result<serde_json::Value, String> {
+    query_worker_json(
         client,
         worker_url,
         "server_info?config_format=json",
         true,
         api_key,
     )
-    .await?;
+    .await
+}
+
+pub(super) async fn query_server_info_json(
+    client: &reqwest::Client,
+    worker_url: &str,
+    api_key: Option<&str>,
+) -> Result<(ServerInfo, Option<StartupHashReport>), String> {
+    let body = query_native_server_info(client, worker_url, api_key).await?;
     let config = body
         .get("vllm_config")
         .ok_or("server_info: missing vllm_config")?;
@@ -728,10 +748,6 @@ pub(super) async fn query_server_info_json(
         .and_then(serde_json::Value::as_u64)
         .and_then(|size| u32::try_from(size).ok())
         .filter(|size| *size > 0);
-    let max_num_batched_tokens = config
-        .pointer("/scheduler_config/max_num_batched_tokens")
-        .and_then(serde_json::Value::as_u64)
-        .filter(|&tokens| tokens > 0);
     let mooncake_truncates_compressed = match config
         .pointer("/kv_transfer_config/kv_connector")
         .and_then(serde_json::Value::as_str)
@@ -753,7 +769,6 @@ pub(super) async fn query_server_info_json(
         model_path: model,
         kv_block_size: block_size,
         effective_attention_block_size,
-        max_num_batched_tokens,
         mooncake_truncates_compressed,
         ..Default::default()
     };
@@ -985,10 +1000,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let (info, _) = query_server_info_json(&reqwest::Client::new(), &url, None)
-            .await
-            .unwrap();
-        assert_eq!(info.max_num_batched_tokens, Some(8192));
+        let capacity = query_prefill_capacity(&reqwest::Client::new(), &url, None).await;
+        assert_eq!(capacity, Some(8192));
         server.abort();
     }
 

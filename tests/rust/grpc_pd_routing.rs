@@ -847,12 +847,9 @@ async fn grpc_pd_prefill_bypass_uses_verified_decode_kv_and_retries_typed_refusa
     let publisher = KvPublisher::bind();
     let mut capabilities = publisher.layout("mock-model", 16);
     capabilities.nixl_pull_local_prefill = Some(true);
-    let decode = MockVllmRsServer::spawn_with_control(
-        MockVllmRs {
-            kv_block_size: 16,
-            ..Default::default()
-        },
-        Some(KvEventSourcesResponse {
+    let decode = MockVllmRsServer::spawn_with_kv_event_sources(
+        16,
+        KvEventSourcesResponse {
             sources: vec![KvEventSource {
                 transport: "zmq".into(),
                 endpoint: publisher.endpoint.clone(),
@@ -864,7 +861,7 @@ async fn grpc_pd_prefill_bypass_uses_verified_decode_kv_and_retries_typed_refusa
                 ..Default::default()
             }],
             kv_routing_capabilities: Some(serde_json::to_vec(&capabilities).unwrap()),
-        }),
+        },
     )
     .await;
     let prefill_urls = vec![(prefill.grpc_url.clone(), None)];

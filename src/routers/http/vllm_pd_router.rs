@@ -8,7 +8,7 @@ use super::pd_program_adapter::{self, PdProgramRuntime};
 use super::pd_router::PdRouterBase;
 use super::pd_types::{
     error_chain, PDRouterError, PdAttempt, PdEndpoint, PdPrefillInput, PdRequestContext,
-    StagePricing,
+    StageDecision, StagePricing,
 };
 use super::router::{hold_request_load_until_body_done, prepare_error_status, RequestLoadGuard};
 use super::usage_merge;
@@ -184,6 +184,53 @@ impl DecodeCommitInput {
                 .map(str::to_owned),
             route: route.to_string(),
         }
+    }
+
+    fn policy_context<'a>(&'a self, request: &'a Value) -> PdRequestContext<'a> {
+        PdRequestContext {
+            worker_pairs: None,
+            prefill_inputs: None,
+            model_id: self.model_id.as_deref(),
+            legacy_policy_input: None,
+            prefill_cache: None,
+            decode_cache: None,
+            headers: None,
+            affinity_key: self.affinity_key.clone(),
+            lora_name: request.get(NAMED_LORA_FIELD).and_then(Value::as_str),
+            cache_salt: self.cache_salt.as_deref(),
+            prefill_pricing: None,
+            decode_pricing: None,
+            route: &self.route,
+            probe: false,
+        }
+    }
+
+    fn attach_committed_worker(
+        &self,
+        attempt: &PdAttempt,
+        decision: &StageDecision,
+        candidates: &[Arc<dyn Worker>],
+    ) -> Option<Arc<dyn Worker>> {
+        let outcome = if decision.endpoint == self.provisional_endpoint {
+            "same"
+        } else {
+            "changed"
+        };
+        RouterMetrics::record_pd_decode_commit(outcome);
+        if let Some(affinity) = decision.affinity_outcome {
+            RouterMetrics::record_pd_affinity_decision("decode", affinity);
+        }
+        let worker = candidates.get(decision.worker_index)?.clone();
+        attempt.attach_decode_worker(worker.clone());
+        debug!(
+            version = 1,
+            decode = %worker.url(),
+            outcome,
+            provisional = ?self.provisional_endpoint,
+            committed = ?decision.endpoint,
+            "P/D decode committed at dispatch"
+        );
+        Some(worker)
     }
 }
 
@@ -1569,20 +1616,9 @@ impl VllmPDRouter {
         candidates = self.live_decode_candidates(input.pool);
         Self::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
         let context = PdRequestContext {
-            worker_pairs: None,
-            prefill_inputs: None,
-            model_id: input.model_id.as_deref(),
-            legacy_policy_input: None,
-            prefill_cache: None,
             decode_cache: decode_cache.as_ref(),
-            headers: None,
-            affinity_key: input.affinity_key.clone(),
-            lora_name: request.get(NAMED_LORA_FIELD).and_then(Value::as_str),
-            cache_salt: input.cache_salt.as_deref(),
-            prefill_pricing: None,
             decode_pricing: decode_prices.as_ref().map(StagePricing::Prepared),
-            route: &input.route,
-            probe: false,
+            ..input.policy_context(request)
         };
         let committed = {
             // Keep the source guards until the deferred Decode commit finishes.
@@ -1609,31 +1645,14 @@ impl VllmPDRouter {
                 "No eligible decode worker at dispatch".to_owned(),
             ));
         };
-        let outcome = if decision.endpoint == input.provisional_endpoint {
-            "same"
-        } else {
-            "changed"
-        };
-        RouterMetrics::record_pd_decode_commit(outcome);
-        if let Some(affinity) = decision.affinity_outcome {
-            RouterMetrics::record_pd_affinity_decision("decode", affinity);
-        }
-        let Some(worker) = candidates.get(decision.worker_index).cloned() else {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Committed decode worker left the pool".to_owned(),
-            ));
-        };
-        attempt.attach_decode_worker(worker.clone());
-        debug!(
-            version = 1,
-            decode = %worker.url(),
-            outcome,
-            provisional = ?input.provisional_endpoint,
-            committed = ?decision.endpoint,
-            "P/D decode committed at dispatch"
-        );
-        Ok(worker)
+        input
+            .attach_committed_worker(attempt, &decision, &candidates)
+            .ok_or_else(|| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Committed decode worker left the pool".to_owned(),
+                )
+            })
     }
 
     /// Cheap opt-in gate: only Program-capable requests are serialized twice.

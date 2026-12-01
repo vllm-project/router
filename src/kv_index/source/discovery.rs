@@ -70,8 +70,6 @@ pub struct ServerInfo {
     pub kv_block_size: Option<u32>,
     #[serde(default)]
     pub effective_attention_block_size: Option<u32>,
-    #[serde(default, alias = "max_batched_tokens")]
-    pub max_num_batched_tokens: Option<u64>,
     /// Whether the worker's Mooncake connector trims compressed-model Prefill.
     #[serde(default)]
     pub mooncake_truncates_compressed: Option<bool>,
