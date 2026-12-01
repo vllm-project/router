@@ -189,6 +189,17 @@ pub struct PdRequestContext<'a> {
     pub prefill_inputs: Option<&'a HashMap<String, PdPrefillInput>>,
     pub model_id: Option<&'a str>,
     pub legacy_policy_input: Option<&'a str>,
+    /// Digest of [`Self::legacy_policy_input`], computed before the admission
+    /// lock when a stage is `least_load`. That policy mixes this with each
+    /// worker URL instead of hashing the request body again while the lock is
+    /// held. Other policies that also carry the text leave this empty.
+    pub least_load_tie: Option<u64>,
+    /// Pin key for the session-affinity module. Separate from kv_aware's affinity key.
+    pub session_key: Option<&'a str>,
+    /// Prefill pin store. `None` leaves prefill on its stage policy.
+    pub prefill_session_affinity: Option<&'a crate::session_affinity::SessionAffinity>,
+    /// Decode pin store. `None` leaves decode on its stage policy.
+    pub decode_session_affinity: Option<&'a crate::session_affinity::SessionAffinity>,
     pub(crate) prefill_cache: Option<&'a crate::policies::PreparedCacheSelection>,
     pub(crate) decode_cache: Option<&'a crate::policies::PreparedCacheSelection>,
     pub headers: Option<&'a RequestHeaders>,
@@ -281,6 +292,25 @@ pub struct PdLoadManager {
 }
 
 impl PdLoadManager {
+    /// Prefill request counts for these workers, copied under the admission lock.
+    ///
+    /// Program prefill calls this before policy selection. Discovery rebuilds
+    /// the worker object every turn, so the object-local counter is not the
+    /// in-flight signal.
+    pub(super) fn prefill_loads(&self, workers: &[Arc<dyn Worker>]) -> Vec<usize> {
+        let loads = self.loads.lock();
+        workers
+            .iter()
+            .map(|worker| {
+                loads
+                    .get(&(Stage::Prefill, PdEndpoint::for_worker(worker.as_ref())))
+                    .copied()
+                    .unwrap_or_default()
+                    .occupancy(Stage::Prefill)
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn snapshot(&self) -> Loads {
