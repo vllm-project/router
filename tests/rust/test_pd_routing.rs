@@ -148,6 +148,9 @@ mod test_pd_routing {
             "usage": {"prompt_tokens": 33, "prompt_tokens_details": {"cached_tokens": 32}},
         });
         let app = Router::new()
+            .route("/d/metrics", get(|| async {
+                "vllm:kv_cache_usage_perc{engine=\"0\",model_name=\"mock-model\"} 0\nvllm:num_requests_running{engine=\"0\",model_name=\"mock-model\"} 0\nvllm:num_requests_waiting{engine=\"0\",model_name=\"mock-model\"} 0\n"
+            }))
             .route("/p/health", get(|| async { "ok" }))
             .route("/d/health", get(|| async { "ok" }))
             .route(
@@ -241,11 +244,20 @@ mod test_pd_routing {
                 discovery_address: discovery_address.clone(),
             },
             policy: vllm_router_rs::config::RoutingPolicy {
-                program: program.then(kv_policy),
+                program: program
+                    .then_some(vllm_router_rs::program_scheduling::ProgramBindingStrategy::KvAware),
                 native_decode: (!program).then(kv_policy),
                 ..PolicyConfig::RoundRobin.into()
             },
-            program_scheduling: program.then(Default::default),
+            program_scheduling: program.then(|| {
+                serde_json::from_value(json!({
+                    "token_capacity_per_dp_rank": 182044,
+                    "enable_batch_gain_admission": false,
+                    "queue_timeout_seconds": 4,
+                    "global_queue": true
+                }))
+                .unwrap()
+            }),
             kv_connector: KvConnector::Nixl,
             worker_startup_timeout_secs: 5,
             ..RouterConfig::default()
@@ -302,7 +314,7 @@ mod test_pd_routing {
         let mut request =
             json!({"model": "mock-model", "prompt": prompt, "max_tokens": 8, "stream": false});
         if program {
-            request["vllm_xargs"] = json!({"program_id": "program-bypass-test"});
+            request["vllm_xargs"] = json!({"agentic_context": {"program_id": "program-bypass-test", "session_id": "program-bypass-test"}});
         }
         let direct = json!({"do_remote_prefill": false, "do_remote_decode": false, "max_local_prefill_tokens": 2047});
 
@@ -330,7 +342,16 @@ mod test_pd_routing {
             })
             .await
             .unwrap();
-            assert_eq!(response.status(), status);
+            if response.status() != status {
+                let actual = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                panic!(
+                    "expected {status}, received {actual}: {body:?}; worker calls: {:?}",
+                    calls.lock().unwrap()
+                );
+            }
             let metrics = recorder.handle().render();
             let request_counter = metrics
                 .lines()

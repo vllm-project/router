@@ -195,6 +195,22 @@ Set `--pd-prefill-bypass-policy` to choose which check allows bypass.
 | `busy_prefill` | The selected Prefill rank reaches its load threshold. | [Set a Prefill load threshold](#configure-prefill-load). It has no default. |
 | `short_suffix_or_busy_prefill` | Either check passes. | `--pd-prefill-bypass-max-ratio` defaults to `0.7`. Also set a [Prefill load threshold](#configure-prefill-load). |
 
+For HTTP Program scheduling, enable the bypass on the Program-bound Decode
+rank. This example keeps native Decode on round robin and selects Prefill by KV
+reuse on each turn.
+
+```bash
+--enable-program-scheduling \
+--policy '{"default":"round_robin","program":"kv_aware","prefill":"kv_aware","native_decode":"round_robin"}' \
+--pd-prefill-bypass --pd-prefill-bypass-policy short_suffix
+```
+
+Program checks the selected Decode rank before it waits for a Prefill permit.
+A typed refusal continues through Prefill with the same Program admission,
+bound Decode rank and remaining queue deadline. Regular turns retain their
+Decode binding. Configure each Decode worker to report its own event sources,
+layout and supported local-prefill guard, including in static URL pools.
+
 ##### Configure Prefill load
 
 Choose one threshold for `busy_prefill` or `short_suffix_or_busy_prefill`.
