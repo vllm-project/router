@@ -121,7 +121,9 @@ mod test_pd_routing {
         use std::time::Duration;
         use tower::ServiceExt;
         use vllm_router_rs::config::KvConnector;
-        use vllm_router_rs::routers::http::vllm_pd_router::PdPrefillBypassConfig;
+        use vllm_router_rs::routers::http::vllm_pd_router::{
+            PdPrefillBypassConfig, PdPrefillBypassPolicy,
+        };
         use vllm_router_rs::server::{build_app, AppContext, AppState};
 
         #[derive(Clone, Copy)]
@@ -275,7 +277,7 @@ mod test_pd_routing {
             .downcast_ref::<vllm_router_rs::routers::http::vllm_pd_router::VllmPDRouter>()
             .unwrap()
             .configure_prefill_bypass(PdPrefillBypassConfig {
-                enabled: true,
+                policy: Some(PdPrefillBypassPolicy::ShortSuffix),
                 ..Default::default()
             })
             .unwrap();

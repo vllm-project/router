@@ -33,10 +33,9 @@ use crate::routers::{header_utils, RouterTrait};
 
 const DEFAULT_LOCAL_PREFILL_LIMIT: usize = 2048;
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum PdPrefillBypassPolicy {
-    #[default]
     #[value(name = "short_suffix")]
     ShortSuffix,
     #[value(name = "busy_prefill")]
@@ -54,30 +53,24 @@ impl PdPrefillBypassPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PdPrefillBypassConfig {
-    /// Enable Prefill bypass with the default thresholds.
-    pub enabled: bool,
-    /// Override the local prefill token limit (default 2048 when enabled). Zero disables bypass.
+    /// Override the positive local prefill token limit (default 2048 when enabled).
     pub max_tokens: Option<usize>,
     /// Maximum fraction of the input left to prefill in the suffix check.
     pub max_ratio: f64,
-    /// Policy used to decide whether to bypass Prefill.
-    pub policy: PdPrefillBypassPolicy,
-    /// Minimum number of other Prefill requests for Prefill to be busy.
-    pub p_busy_requests: Option<usize>,
-    /// Minimum fraction of the Prefill token capacity occupied by other requests.
+    /// Enable bypass with this policy. Unset keeps bypass off.
+    pub policy: Option<PdPrefillBypassPolicy>,
+    /// Prefill is busy when active tokens exceed this fraction of its batch budget.
     pub p_busy_token_ratio: Option<f64>,
-    /// Configured token capacity per Prefill rank.
+    /// Override the per-rank batch token budget reported by the worker.
     pub p_token_capacity: Option<u64>,
 }
 
 impl Default for PdPrefillBypassConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
             max_tokens: None,
             max_ratio: 0.7,
-            policy: PdPrefillBypassPolicy::ShortSuffix,
-            p_busy_requests: None,
+            policy: None,
             p_busy_token_ratio: None,
             p_token_capacity: None,
         }
@@ -105,34 +98,41 @@ pub(crate) struct PrefillBypass {
 
 impl PrefillBypass {
     fn from_config(config: PdPrefillBypassConfig) -> Result<Option<Self>, String> {
-        let enabled = (config.enabled || config.max_tokens.is_some()) && config.token_limit() > 0;
+        let Some(policy) = config.policy else {
+            return Ok(None);
+        };
+        if config.token_limit() == 0 {
+            return Err(
+                "pd-prefill-bypass-max-tokens must be positive when bypass is enabled".into(),
+            );
+        }
         if !(0.0 < config.max_ratio && config.max_ratio <= 1.0) {
             return Err("pd-prefill-bypass-max-ratio must be in (0, 1]".into());
         }
-        match (config.p_busy_token_ratio, config.p_token_capacity) {
-            (Some(ratio), Some(capacity)) => {
-                if !(0.0 < ratio && ratio <= 1.0) {
-                    return Err("pd-prefill-bypass-p-busy-token-ratio must be in (0, 1]".into());
-                }
-                if capacity == 0 {
-                    return Err("pd-prefill-bypass-p-token-capacity must be positive".into());
-                }
-                if config.p_busy_requests.is_some() {
-                    return Err("pd-prefill-bypass-p-busy-requests and pd-prefill-bypass-p-busy-token-ratio are mutually exclusive".into());
-                }
-            }
-            (None, None) => {
-                if enabled && config.policy.uses_prefill_load() && config.p_busy_requests.unwrap_or(0) == 0 {
-                    return Err("the prefill bypass load policy requires pd-prefill-bypass-p-busy-requests or pd-prefill-bypass-p-busy-token-ratio with pd-prefill-bypass-p-token-capacity".into());
-                }
-            }
-            _ => return Err("pd-prefill-bypass-p-busy-token-ratio and pd-prefill-bypass-p-token-capacity must be set together".into()),
+        if policy.uses_prefill_load() && config.p_busy_token_ratio.is_none() {
+            return Err(
+                "the prefill bypass load policy requires pd-prefill-bypass-p-busy-token-ratio"
+                    .into(),
+            );
         }
-        Ok(enabled.then_some(Self { config }))
+        if config
+            .p_busy_token_ratio
+            .is_some_and(|ratio| !ratio.is_finite() || ratio < 0.0)
+        {
+            return Err(
+                "pd-prefill-bypass-p-busy-token-ratio must be finite and non-negative".into(),
+            );
+        }
+        if config.p_token_capacity == Some(0) {
+            return Err("pd-prefill-bypass-p-token-capacity must be positive".into());
+        }
+        Ok(Some(Self { config }))
     }
 
     fn needs_prefill_load(&self) -> bool {
-        self.config.policy.uses_prefill_load()
+        self.config
+            .policy
+            .is_some_and(PdPrefillBypassPolicy::uses_prefill_load)
     }
 
     /// A caller should supply a request with compatible local-prefill semantics
@@ -157,8 +157,7 @@ impl PrefillBypass {
         &self,
         estimate: PrefillEstimate,
         decode_idle: bool,
-        other_prefills: Option<usize>,
-        other_prefill_tokens: Option<u64>,
+        prefill_token_ratio: Option<f64>,
     ) -> bool {
         if !decode_idle || !self.within_limit(estimate) {
             return false;
@@ -167,21 +166,14 @@ impl PrefillBypass {
             < self.config.max_ratio * estimate.prompt_tokens as f64;
         let busy = self
             .config
-            .p_busy_requests
-            .zip(other_prefills)
-            .is_some_and(|(threshold, count)| count >= threshold)
-            || self
-                .config
-                .p_busy_token_ratio
-                .zip(self.config.p_token_capacity)
-                .zip(other_prefill_tokens)
-                .is_some_and(|((threshold, capacity), tokens)| {
-                    tokens as f64 / capacity as f64 >= threshold
-                });
+            .p_busy_token_ratio
+            .zip(prefill_token_ratio)
+            .is_some_and(|(threshold, ratio)| ratio > threshold);
         match self.config.policy {
-            PdPrefillBypassPolicy::ShortSuffix => suffix,
-            PdPrefillBypassPolicy::BusyPrefill => busy,
-            PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill => suffix || busy,
+            Some(PdPrefillBypassPolicy::ShortSuffix) => suffix,
+            Some(PdPrefillBypassPolicy::BusyPrefill) => busy,
+            Some(PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill) => suffix || busy,
+            None => false,
         }
     }
 }
@@ -511,13 +503,23 @@ impl VllmPDRouter {
             .into_iter()
             .find(|worker| self.use_discovery || Arc::ptr_eq(worker, pair.decode))?;
         let prefill_endpoint = PdEndpoint::for_worker(pair.prefill.as_ref());
+        let prefill_load = feature
+            .needs_prefill_load()
+            .then(|| {
+                feature
+                    .config
+                    .p_token_capacity
+                    .or_else(|| state.prefill_token_capacity(pair.prefill.as_ref()))
+                    .map(|capacity| (&prefill_endpoint, capacity))
+            })
+            .flatten();
         let attempt = pair.attempt;
         let allows = |loads: &Loads, reservation| {
             state.local_prefill_revision(worker.as_ref()) == Some(revision)
                 && load_allows(
                     feature,
                     loads,
-                    &prefill_endpoint,
+                    prefill_load,
                     &endpoint,
                     reservation,
                     estimate,
@@ -652,7 +654,7 @@ enum DecodeReservation {
 fn load_allows(
     feature: &PrefillBypass,
     loads: &Loads,
-    prefill: &PdEndpoint,
+    prefill: Option<(&PdEndpoint, u64)>,
     decode: &PdEndpoint,
     reservation: DecodeReservation,
     estimate: PrefillEstimate,
@@ -666,19 +668,18 @@ fn load_allows(
     let own_pending = usize::from(matches!(reservation, DecodeReservation::Held));
     let decode_idle = decode_load.active_decode_requests == 0
         && decode_load.pending_decode_requests == own_pending;
-    let prefill_load = feature
-        .needs_prefill_load()
-        .then(|| loads.get(&(Stage::Prefill, prefill.clone())))
-        .flatten();
-    let other_prefills = prefill_load.and_then(|load| load.prefill_requests.checked_sub(1));
     // A missing charge for this request does not obscure known work from others.
-    let other_prefill_tokens = prefill_load
-        .filter(|load| load.unknown_prefill_requests == usize::from(own_prefill_tokens.is_none()))
-        .and_then(|load| {
-            load.active_prefill_tokens
-                .checked_sub(own_prefill_tokens.unwrap_or(0))
-        });
-    feature.allows(estimate, decode_idle, other_prefills, other_prefill_tokens)
+    let prefill_token_ratio = prefill.and_then(|(endpoint, capacity)| {
+        let load = loads.get(&(Stage::Prefill, endpoint.clone()))?;
+        (load.unknown_prefill_requests == usize::from(own_prefill_tokens.is_none()))
+            .then(|| {
+                load.active_prefill_tokens
+                    .checked_sub(own_prefill_tokens.unwrap_or(0))
+            })
+            .flatten()
+            .map(|tokens| tokens as f64 / capacity as f64)
+    });
+    feature.allows(estimate, decode_idle, prefill_token_ratio)
 }
 
 async fn prepare_estimate(
@@ -823,42 +824,46 @@ mod tests {
     fn opt_in_defaults_require_both_suffix_thresholds() {
         let mut config = PdPrefillBypassConfig::default();
         assert!(PrefillBypass::from_config(config).unwrap().is_none());
-        config.enabled = true;
+        config.max_tokens = Some(4096);
+        assert!(PrefillBypass::from_config(config).unwrap().is_none());
+        config.max_tokens = None;
+        config.policy = Some(PdPrefillBypassPolicy::ShortSuffix);
         let bypass = PrefillBypass::from_config(config).unwrap().unwrap();
         assert_eq!(bypass.transfer_params()[LIMIT_FIELD], 2047);
         let mut estimate = PrefillEstimate {
             prompt_tokens: 10_000,
             remaining_tokens: 2047,
         };
-        assert!(bypass.allows(estimate, true, None, None));
-        assert!(!bypass.allows(estimate, false, None, None));
+        assert!(bypass.allows(estimate, true, None));
+        assert!(!bypass.allows(estimate, false, None));
         estimate.remaining_tokens = 2048;
-        assert!(!bypass.allows(estimate, true, None, None));
+        assert!(!bypass.allows(estimate, true, None));
         estimate.prompt_tokens = 1000;
         estimate.remaining_tokens = 699;
-        assert!(bypass.allows(estimate, true, None, None));
+        assert!(bypass.allows(estimate, true, None));
         estimate.remaining_tokens = 700;
-        assert!(!bypass.allows(estimate, true, None, None));
+        assert!(!bypass.allows(estimate, true, None));
         config.max_tokens = Some(0);
-        assert!(PrefillBypass::from_config(config).unwrap().is_none());
+        assert!(PrefillBypass::from_config(config).is_err());
     }
 
     #[test]
     fn validates_configuration_before_installation() {
         let config = PdPrefillBypassConfig {
+            policy: Some(PdPrefillBypassPolicy::ShortSuffix),
             max_ratio: 0.0,
             ..Default::default()
         };
         assert!(PrefillBypass::from_config(config).is_err());
 
         let config = PdPrefillBypassConfig {
-            policy: PdPrefillBypassPolicy::BusyPrefill,
+            policy: Some(PdPrefillBypassPolicy::BusyPrefill),
             max_tokens: Some(8),
             ..Default::default()
         };
         assert!(PrefillBypass::from_config(config).is_err());
         let configured = PdPrefillBypassConfig {
-            p_busy_requests: Some(1),
+            p_busy_token_ratio: Some(0.8),
             ..config
         };
         assert!(PrefillBypass::from_config(configured).unwrap().is_some());
@@ -867,18 +872,12 @@ mod tests {
     #[test]
     fn validates_token_load_options() {
         let config = PdPrefillBypassConfig {
-            enabled: true,
-            policy: PdPrefillBypassPolicy::BusyPrefill,
+            policy: Some(PdPrefillBypassPolicy::BusyPrefill),
             p_busy_token_ratio: Some(0.8),
-            p_token_capacity: Some(8192),
             ..Default::default()
         };
         assert!(PrefillBypass::from_config(config).unwrap().is_some());
         for invalid in [
-            PdPrefillBypassConfig {
-                p_token_capacity: None,
-                ..config
-            },
             PdPrefillBypassConfig {
                 p_busy_token_ratio: None,
                 ..config
@@ -888,11 +887,11 @@ mod tests {
                 ..config
             },
             PdPrefillBypassConfig {
-                p_busy_token_ratio: Some(1.1),
+                p_busy_token_ratio: Some(-0.1),
                 ..config
             },
             PdPrefillBypassConfig {
-                p_busy_requests: Some(1),
+                p_busy_token_ratio: Some(f64::INFINITY),
                 ..config
             },
         ] {
@@ -903,34 +902,33 @@ mod tests {
     #[test]
     fn policy_respects_ratio_load_and_hard_limit() {
         let mut config = PdPrefillBypassConfig {
+            policy: Some(PdPrefillBypassPolicy::ShortSuffix),
             max_tokens: Some(256),
             max_ratio: 0.25,
-            p_busy_requests: Some(4),
+            p_busy_token_ratio: Some(0.8),
             ..Default::default()
         };
         let mut estimate = PrefillEstimate {
             prompt_tokens: 400,
             remaining_tokens: 99,
         };
-        assert!(PrefillBypass { config }.allows(estimate, true, None, None));
+        assert!(PrefillBypass { config }.allows(estimate, true, None));
         estimate.remaining_tokens = 150;
-        assert!(!PrefillBypass { config }.allows(estimate, true, Some(4), None));
-        config.policy = PdPrefillBypassPolicy::BusyPrefill;
-        assert!(!PrefillBypass { config }.allows(estimate, true, Some(3), None));
-        assert!(PrefillBypass { config }.allows(estimate, true, Some(4), None));
-        assert!(!PrefillBypass { config }.allows(estimate, true, None, None));
-        config.policy = PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill;
-        assert!(PrefillBypass { config }.allows(estimate, true, Some(4), None));
+        assert!(!PrefillBypass { config }.allows(estimate, true, Some(0.9)));
+        config.policy = Some(PdPrefillBypassPolicy::BusyPrefill);
+        assert!(!PrefillBypass { config }.allows(estimate, true, Some(0.8)));
+        assert!(PrefillBypass { config }.allows(estimate, true, Some(0.9)));
+        assert!(!PrefillBypass { config }.allows(estimate, true, None));
+        config.policy = Some(PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill);
+        assert!(PrefillBypass { config }.allows(estimate, true, Some(0.9)));
         estimate.remaining_tokens = 99;
-        assert!(PrefillBypass { config }.allows(estimate, true, None, None));
+        assert!(PrefillBypass { config }.allows(estimate, true, None));
         estimate.remaining_tokens = 255;
-        assert!(PrefillBypass { config }.allows(estimate, true, Some(4), None));
+        assert!(PrefillBypass { config }.allows(estimate, true, Some(0.9)));
         estimate.remaining_tokens = 256;
-        assert!(!PrefillBypass { config }.allows(estimate, true, Some(4), None));
+        assert!(!PrefillBypass { config }.allows(estimate, true, Some(0.9)));
         estimate.remaining_tokens = estimate.prompt_tokens;
-        assert!(!PrefillBypass { config }.allows(estimate, true, Some(4), None));
-        config.max_tokens = Some(0);
-        assert!(PrefillBypass::from_config(config).unwrap().is_none());
+        assert!(!PrefillBypass { config }.allows(estimate, true, Some(0.9)));
     }
 
     #[test]
@@ -1016,7 +1014,7 @@ mod tests {
             })
         };
         let bypass = PrefillBypass::from_config(PdPrefillBypassConfig {
-            enabled: true,
+            policy: Some(PdPrefillBypassPolicy::ShortSuffix),
             ..Default::default()
         })
         .unwrap()
@@ -1036,7 +1034,7 @@ mod tests {
                     load_allows(
                         &bypass,
                         loads,
-                        &endpoint,
+                        None,
                         &endpoint,
                         reservation,
                         estimate,
@@ -1098,8 +1096,7 @@ mod tests {
                 .1
         };
         let bypass = PrefillBypass::from_config(PdPrefillBypassConfig {
-            enabled: true,
-            policy: PdPrefillBypassPolicy::BusyPrefill,
+            policy: Some(PdPrefillBypassPolicy::BusyPrefill),
             p_busy_token_ratio: Some(0.8),
             p_token_capacity: Some(10),
             ..Default::default()
@@ -1112,7 +1109,7 @@ mod tests {
                 allowed = load_allows(
                     &bypass,
                     loads,
-                    &endpoint,
+                    Some((&endpoint, 10)),
                     &endpoint,
                     DecodeReservation::Deferred,
                     PrefillEstimate {
@@ -1131,7 +1128,7 @@ mod tests {
         assert!(!allowed(&attempt));
         short.release();
 
-        let long = admit(Some(8));
+        let long = admit(Some(9));
         assert!(allowed(&attempt));
         let unknown = admit(None);
         assert!(!allowed(&attempt));

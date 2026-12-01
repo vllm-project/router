@@ -405,11 +405,9 @@ impl Router {
         kv_hybrid_layout = None,
         kv_event_topic = vec![],
         pd_pair = vec![],
-        pd_prefill_bypass = false,
         pd_prefill_bypass_max_tokens = None,
         pd_prefill_bypass_max_ratio = 0.7,
-        pd_prefill_bypass_policy = "short_suffix".to_string(),
-        pd_prefill_bypass_p_busy_requests = None,
+        pd_prefill_bypass_policy = None,
         pd_prefill_bypass_p_busy_token_ratio = None,
         pd_prefill_bypass_p_token_capacity = None
     ))]
@@ -493,11 +491,9 @@ impl Router {
         kv_hybrid_layout: Option<std::path::PathBuf>,
         kv_event_topic: Vec<String>,
         pd_pair: Vec<String>,
-        pd_prefill_bypass: bool,
         pd_prefill_bypass_max_tokens: Option<usize>,
         pd_prefill_bypass_max_ratio: f64,
-        pd_prefill_bypass_policy: String,
-        pd_prefill_bypass_p_busy_requests: Option<usize>,
+        pd_prefill_bypass_policy: Option<String>,
         pd_prefill_bypass_p_busy_token_ratio: Option<f64>,
         pd_prefill_bypass_p_token_capacity: Option<u64>,
     ) -> PyResult<Self> {
@@ -527,12 +523,13 @@ impl Router {
             kv_penalty_disk,
             kv_aware_session_affinity_ttl_secs,
             pd_prefill_bypass: routers::http::vllm_pd_router::PdPrefillBypassConfig {
-                enabled: pd_prefill_bypass,
                 max_tokens: pd_prefill_bypass_max_tokens,
                 max_ratio: pd_prefill_bypass_max_ratio,
-                policy: clap::ValueEnum::from_str(&pd_prefill_bypass_policy, false)
+                policy: pd_prefill_bypass_policy
+                    .as_deref()
+                    .map(|policy| clap::ValueEnum::from_str(policy, false))
+                    .transpose()
                     .map_err(pyo3::exceptions::PyValueError::new_err)?,
-                p_busy_requests: pd_prefill_bypass_p_busy_requests,
                 p_busy_token_ratio: pd_prefill_bypass_p_busy_token_ratio,
                 p_token_capacity: pd_prefill_bypass_p_token_capacity,
             },

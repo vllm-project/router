@@ -19,6 +19,37 @@ pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
 
 class TestKvLauncherArgs:
+    @pytest.mark.parametrize("use_prefix", [False, True])
+    def test_prefill_bypass_requires_explicit_policy(self, use_prefix):
+        prefix = "router-" if use_prefix else ""
+        parser = argparse.ArgumentParser()
+        RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+
+        args = RouterArgs.from_cli_args(
+            parser.parse_args([]), use_router_prefix=use_prefix
+        )
+        assert args.pd_prefill_bypass_policy is None
+
+        threshold = parser.parse_args(
+            [f"--{prefix}pd-prefill-bypass-max-tokens", "512"]
+        )
+        args = RouterArgs.from_cli_args(threshold, use_router_prefix=use_prefix)
+        assert args.pd_prefill_bypass_max_tokens == 512
+        assert args.pd_prefill_bypass_policy is None
+
+        policy = parser.parse_args(
+            [
+                f"--{prefix}pd-prefill-bypass-policy",
+                "busy_prefill",
+                f"--{prefix}pd-prefill-bypass-p-busy-token-ratio",
+                "0.8",
+            ]
+        )
+        args = RouterArgs.from_cli_args(policy, use_router_prefix=use_prefix)
+        assert args.pd_prefill_bypass_policy == "busy_prefill"
+        assert args.pd_prefill_bypass_p_busy_token_ratio == 0.8
+        assert args.pd_prefill_bypass_p_token_capacity is None
+
     def test_prefill_bypass_preserves_positional_arguments(self):
         sources = ["http://p:8000=tcp://p:5557"]
         args = RouterArgs(

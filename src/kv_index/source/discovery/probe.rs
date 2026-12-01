@@ -41,6 +41,12 @@ impl WorkerDescriptor {
         self.hybrid.as_ref()
     }
 
+    pub(super) fn prefill_token_capacity(&self) -> Option<u64> {
+        self.server_info
+            .max_num_batched_tokens
+            .filter(|&tokens| tokens > 0)
+    }
+
     pub(super) fn has_nonplain_layout(&self) -> bool {
         self.hybrid
             .as_ref()
@@ -697,6 +703,10 @@ pub(super) async fn query_server_info_json(
         .and_then(serde_json::Value::as_u64)
         .and_then(|size| u32::try_from(size).ok())
         .filter(|size| *size > 0);
+    let max_num_batched_tokens = config
+        .pointer("/scheduler_config/max_num_batched_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&tokens| tokens > 0);
     let mooncake_truncates_compressed = match config
         .pointer("/kv_transfer_config/kv_connector")
         .and_then(serde_json::Value::as_str)
@@ -718,6 +728,7 @@ pub(super) async fn query_server_info_json(
         model_path: model,
         kv_block_size: block_size,
         effective_attention_block_size,
+        max_num_batched_tokens,
         mooncake_truncates_compressed,
         ..Default::default()
     };
@@ -933,6 +944,28 @@ pub(super) fn served_model(models: &serde_json::Value) -> Option<(String, Option
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn server_info_reads_prefill_batch_budget() {
+        let app = axum::Router::new().route(
+            "/server_info",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "vllm_config": {
+                        "scheduler_config": { "max_num_batched_tokens": 8192 }
+                    }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (info, _) = query_server_info_json(&reqwest::Client::new(), &url, None)
+            .await
+            .unwrap();
+        assert_eq!(info.max_num_batched_tokens, Some(8192));
+        server.abort();
+    }
 
     #[tokio::test]
     async fn layout_discovery_retries_transient_http_failure() {

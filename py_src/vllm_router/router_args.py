@@ -109,11 +109,9 @@ class RouterArgs:
     disable_circuit_breaker: bool = False
 
     # Prefill bypass configuration
-    pd_prefill_bypass: bool = False
     pd_prefill_bypass_max_tokens: Optional[int] = None
     pd_prefill_bypass_max_ratio: float = 0.7
-    pd_prefill_bypass_policy: str = "short_suffix"
-    pd_prefill_bypass_p_busy_requests: Optional[int] = None
+    pd_prefill_bypass_policy: Optional[str] = None
     pd_prefill_bypass_p_busy_token_ratio: Optional[float] = None
     pd_prefill_bypass_p_token_capacity: Optional[int] = None
 
@@ -245,16 +243,10 @@ class RouterArgs:
             help="Disk-tier KV transfer credit for kv_aware (0.0-1.0)",
         )
         parser.add_argument(
-            f"--{prefix}pd-prefill-bypass",
-            action="store_true",
-            default=RouterArgs.pd_prefill_bypass,
-            help="Enable Prefill bypass with the default thresholds",
-        )
-        parser.add_argument(
             f"--{prefix}pd-prefill-bypass-max-tokens",
             type=int,
             default=RouterArgs.pd_prefill_bypass_max_tokens,
-            help="Override the local prefill token limit (2048 when enabled). Zero disables bypass.",
+            help="Override the positive local prefill token limit (2048 when enabled)",
         )
         parser.add_argument(
             f"--{prefix}pd-prefill-bypass-max-ratio",
@@ -266,12 +258,7 @@ class RouterArgs:
             f"--{prefix}pd-prefill-bypass-policy",
             choices=("short_suffix", "busy_prefill", "short_suffix_or_busy_prefill"),
             default=RouterArgs.pd_prefill_bypass_policy,
-        )
-        parser.add_argument(
-            f"--{prefix}pd-prefill-bypass-p-busy-requests",
-            type=int,
-            default=RouterArgs.pd_prefill_bypass_p_busy_requests,
-            help="Count of other Prefill requests at which Prefill is busy",
+            help="Enable Prefill bypass with the selected policy",
         )
         parser.add_argument(
             f"--{prefix}pd-prefill-bypass-p-busy-token-ratio",
@@ -283,7 +270,7 @@ class RouterArgs:
             f"--{prefix}pd-prefill-bypass-p-token-capacity",
             type=int,
             default=RouterArgs.pd_prefill_bypass_p_token_capacity,
-            help="Configured token capacity per Prefill rank",
+            help="Override the token capacity of each Prefill rank",
         )
         parser.add_argument(
             f"--{prefix}kv-aware-session-affinity-ttl-secs",

@@ -835,6 +835,9 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
 #[tokio::test]
 async fn grpc_pd_prefill_bypass_uses_verified_decode_kv_and_retries_typed_refusal() {
     use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb::KvEventSource};
+    use vllm_router_rs::routers::http::vllm_pd_router::{
+        PdPrefillBypassConfig, PdPrefillBypassPolicy,
+    };
 
     let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
         finish_kv_transfer_params: Some(prefill_kv()),
@@ -893,12 +896,11 @@ async fn grpc_pd_prefill_bypass_uses_verified_decode_kv_and_retries_typed_refusa
         .await
         .unwrap();
     router
-        .configure_prefill_bypass(
-            vllm_router_rs::routers::http::vllm_pd_router::PdPrefillBypassConfig {
-                max_tokens: Some(8),
-                ..Default::default()
-            },
-        )
+        .configure_prefill_bypass(PdPrefillBypassConfig {
+            policy: Some(PdPrefillBypassPolicy::ShortSuffix),
+            max_tokens: Some(8),
+            ..Default::default()
+        })
         .unwrap();
     let prompt: Vec<u32> = (0..33).collect();
     publisher.restore(&prompt[..32], 16).await;
