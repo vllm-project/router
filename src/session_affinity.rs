@@ -220,10 +220,19 @@ impl SessionAffinity {
                     return Some((idx, AffinityOutcome::RetryBypass));
                 }
                 if let Some(idx) = workers.iter().position(|worker| worker.url() == url) {
-                    let keep = self.mode != Mode::Soft || holds_under_fair_share(workers, &url);
-                    if keep {
+                    if self.mode != Mode::Soft {
                         touch(&mut state, key, self.ttl, now);
                         return Some((idx, AffinityOutcome::StickyHit));
+                    }
+                    // Fair share reads every worker. Do that outside the map
+                    // lock, then touch only if this pin is still the one we saw.
+                    drop(state);
+                    if holds_under_fair_share(workers, &url) {
+                        let mut state = self.state.lock().unwrap();
+                        if live_url(&state, key, workers).as_deref() == Some(url.as_str()) {
+                            touch(&mut state, key, self.ttl, Instant::now());
+                            return Some((idx, AffinityOutcome::StickyHit));
+                        }
                     }
                 }
             }
