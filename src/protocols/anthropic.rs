@@ -178,7 +178,9 @@ pub struct MessagesMetadata {
         deserialize_with = "tri_state",
         skip_serializing_if = "Option::is_none"
     )]
-    pub user_id: TriState<String>,
+    /// Kept as json: the engine accepts any value, so a non string `user_id`
+    /// is forwarded as sent and only a string is used as a routing key.
+    pub user_id: TriState<Value>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
@@ -216,12 +218,57 @@ impl ContentBlock {
     }
 }
 
+impl ContentBlock {
+    /// Text the Program scheduler sizes the prompt from. Unlike the routing
+    /// text it carries what the engine renders for tools: tool inputs, tool
+    /// results and thinking. Images and documents stay markers, as in chat.
+    fn push_program_text(&self, out: &mut Vec<String>) {
+        let field = |name: &str| self.other.get(name).filter(|value| !value.is_null());
+        match self.block_type.as_str() {
+            "text" => self.push_routing_text(out),
+            "tool_use" => {
+                if let Some(input) = field("input") {
+                    out.push(input.to_string());
+                }
+            }
+            "thinking" | "redacted_thinking" => {
+                if let Some(thinking) = field("thinking") {
+                    out.push(thinking.to_string());
+                }
+            }
+            "tool_result" => match field("content") {
+                Some(Value::String(text)) => out.push(text.clone()),
+                Some(Value::Array(blocks)) => {
+                    for block in blocks {
+                        out.push(block.to_string());
+                    }
+                }
+                _ => {}
+            },
+            _ => self.push_routing_text(out),
+        }
+    }
+}
+
+impl MessageContent {
+    fn push_program_text(&self, out: &mut Vec<String>) {
+        match self {
+            MessageContent::Text(text) => out.push(text.clone()),
+            MessageContent::Blocks(blocks) => {
+                for block in blocks {
+                    block.push_program_text(out);
+                }
+            }
+        }
+    }
+}
+
 impl MessagesRequest {
     /// `metadata.user_id`, read from the nested field only.
     pub fn metadata_user_id(&self) -> Option<&str> {
         value(&self.metadata)
             .and_then(|m| value(&m.user_id))
-            .map(String::as_str)
+            .and_then(Value::as_str)
             .map(str::trim)
             .filter(|id| !id.is_empty())
     }
@@ -256,6 +303,33 @@ impl GenerationRequest for MessagesRequest {
         }
         for message in &self.messages {
             message.content.push_routing_text(&mut parts);
+        }
+        parts.join("\n")
+    }
+
+    /// Text the Program scheduler sizes the prompt from. Unlike the routing
+    /// text it carries what the engine renders for tools (schemas, tool
+    /// inputs, tool results, thinking), the way chat's program text does.
+    fn extract_text_for_program_scheduling(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(system) = value(&self.system) {
+            system.push_program_text(&mut parts);
+        }
+        for tool in value(&self.tools).into_iter().flatten() {
+            parts.push(format!(
+                "tool:{}:{}:{}",
+                value(&tool.name).map(String::as_str).unwrap_or_default(),
+                value(&tool.description)
+                    .map(String::as_str)
+                    .unwrap_or_default(),
+                tool.other
+                    .get("input_schema")
+                    .map(Value::to_string)
+                    .unwrap_or_default()
+            ));
+        }
+        for message in &self.messages {
+            message.content.push_program_text(&mut parts);
         }
         parts.join("\n")
     }
@@ -454,6 +528,63 @@ mod tests {
             &json!({"metadata": {"user_id": ""}, "messages": [{"role": "user", "content": "hi"}]}),
         );
         assert_eq!(req.session_affinity_key(), None);
+    }
+
+    #[test]
+    fn non_string_metadata_user_id_is_forwarded_and_not_a_routing_key() {
+        let body = json!({"model": "m", "max_tokens": 1, "metadata": {"user_id": 7},
+            "messages": [{"role": "user", "content": "hi"}]});
+        let req = serde_json::from_value::<MessagesRequest>(body.clone()).unwrap();
+        assert_eq!(req.session_affinity_key(), None);
+        assert_eq!(serde_json::to_value(&req).unwrap(), body);
+    }
+
+    #[test]
+    fn program_text_carries_tool_payloads_the_routing_text_leaves_out() {
+        let req = parse_with_required(&json!({
+            "system": "sys",
+            "tools": [{"name": "search", "description": "web", "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}}],
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "hello"},
+                    {"type": "image", "source": {"type": "base64", "data": "AAAA"}}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "pondering", "signature": "s"},
+                    {"type": "tool_use", "id": "1", "name": "search", "input": {"q": "needle"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "1", "content": "secret payload"},
+                    {"type": "tool_result", "tool_use_id": "1", "content": [{"type": "text", "text": "nested payload"}]}
+                ]}
+            ]
+        }));
+        let routing = req.extract_text_for_routing();
+        let program = req.extract_text_for_program_scheduling();
+        assert!(!routing.contains("secret payload") && !routing.contains("needle"));
+        for needle in [
+            "sys",
+            "hello",
+            "[image]",
+            "pondering",
+            "needle",
+            "secret payload",
+            "nested payload",
+            "input_schema",
+        ] {
+            // input_schema itself is a key of the tool, its content is serialized
+            let expected = if needle == "input_schema" {
+                "\"properties\""
+            } else {
+                needle
+            };
+            assert!(
+                program.contains(expected),
+                "{expected} missing from {program}"
+            );
+        }
+        assert!(!program.contains("AAAA"));
+        assert!(program.len() > routing.len());
     }
 
     #[test]

@@ -8,8 +8,8 @@ Routing behaviour per policy is in [load_balancing](load_balancing/README.md).
   text, and retries, circuit breaker, load tracking, concurrency limit, WASM
   middleware and per route metrics apply.
 - **transparent**: forwarded as JSON; policies see no request text.
-- **unsupported**: no route; 404 unless `--enable-transparent-proxy` is set,
-  which makes it transparent.
+- **unsupported**: not typed; forwarded unchanged by the transparent proxy to
+  a worker that serves the path (404 when none does).
 
 | route | regular router | vLLM P/D router | notes |
 |---|---|---|---|
@@ -38,5 +38,9 @@ rejected with 400.
   `{"type":"error","error":{"type":...,"message":...}}`. Worker errors, and
   errors from the P/D router, are passed through unchanged.
 - Streaming responses are forwarded as SSE.
+- `metadata.user_id` (a string) is the session key when no session header is
+  present: consistent hash and sticky least loaded key on it, through the
+  `x-user-id` header the router adds. KV-aware session affinity does not read
+  it.
 - Not supported yet: `x-api-key` auth, and TTFT and usage metrics for
   streaming responses.
