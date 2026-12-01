@@ -144,9 +144,6 @@ PD stage using an explicit power-of-two policy needs two workers for that stage.
 | `--pd-bypass-d-max-ratio` | `f64` | `0.7` | `float` | `0.7` | **D.** Exclusive limit on the uncached fraction of the prompt, in `(0, 1]`. Applies to the short-suffix check. |
 | `--pd-bypass-p-busy-ratio` | `f64` | unset | `float` | unset | **P.** Optional finite, non-negative threshold for active Prefill tokens divided by the worker-reported batch token budget. |
 
-Pass the `--pd-bypass-*` options to Router. Router reads the batch token budget
-(`max_num_batched_tokens`) from the vLLM Prefill worker.
-
 PD workers can come from static URLs, vLLM ZMQ discovery, or Kubernetes
 discovery. When `--api-key` is set, initial and periodic HTTP health probes
 send the shared bearer token to static and Kubernetes-registered P/D workers.
