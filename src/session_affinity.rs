@@ -168,12 +168,15 @@ impl SessionAffinity {
             return Some((idx, AffinityOutcome::NoSession));
         }
         let Some(key) = key.filter(|key| !key.is_empty()) else {
-            let counts = {
+            {
                 let mut state = self.state.lock().unwrap();
                 evict_expired(&mut state, self.ttl, Instant::now());
-                state.counts.clone()
-            };
-            let idx = first_pick(SessionCounts { counts: &counts })?;
+            }
+            // An unkeyed request never takes a pin, so the pin map stays at
+            // zero on a worker that is busy only with this traffic. Rank it
+            // by the load the caller put on the worker.
+            let loads = worker_loads(workers);
+            let idx = first_pick(SessionCounts { counts: &loads })?;
             return Some((idx, AffinityOutcome::NoSession));
         };
 
@@ -280,6 +283,13 @@ impl SessionAffinity {
             state.binders.remove(key);
         }
     }
+}
+
+fn worker_loads(workers: &[Arc<dyn Worker>]) -> HashMap<String, usize> {
+    workers
+        .iter()
+        .map(|worker| (worker.url().to_string(), worker.load()))
+        .collect()
 }
 
 fn live_url(state: &State, key: &str, workers: &[Arc<dyn Worker>]) -> Option<String> {
@@ -532,6 +542,40 @@ mod tests {
         assert_eq!((idx, outcome), (1, AffinityOutcome::Bind));
         assert_eq!(affinity.finish_session("task-1"), 2);
         assert_eq!(affinity.active_sessions("http://w0:8000"), 0);
+    }
+
+    #[test]
+    fn unkeyed_request_uses_worker_load_not_pin_count() {
+        let affinity = SessionAffinity::hard(7200);
+        let workers = pool(&["http://w0:8000", "http://w1:8000"]);
+        for _ in 0..4 {
+            workers[1].increment_load();
+        }
+        affinity
+            .route(Some("chat"), &workers, &[], |_| Some(0))
+            .unwrap();
+        let (idx, outcome) = affinity
+            .route(None, &workers, &[], |counts| {
+                let loads = vec![
+                    (
+                        0,
+                        counts.get("http://w0:8000"),
+                        "http://w0:8000".to_string(),
+                    ),
+                    (
+                        1,
+                        counts.get("http://w1:8000"),
+                        "http://w1:8000".to_string(),
+                    ),
+                ];
+                assert_eq!(loads[0].1, 0);
+                assert_eq!(loads[1].1, 4);
+                crate::policies::least_by_load(&loads, "plain")
+            })
+            .unwrap();
+        assert_eq!((idx, outcome), (0, AffinityOutcome::NoSession));
+        assert_eq!(affinity.active_sessions("http://w0:8000"), 1);
+        assert_eq!(affinity.active_sessions("http://w1:8000"), 0);
     }
 
     #[test]
