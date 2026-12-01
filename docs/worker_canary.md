@@ -15,14 +15,17 @@ never sends a KV transfer envelope.
 Passive health and canary health are independent gates. A 2xx is insufficient
 to verify standalone support. A complete, normal one-token response verifies
 it. Before then, failures are reported without excluding the worker. A 404,
-405 or 501 before verification marks the capability unsupported for that
-registration. Once verified, consecutive generation failures exclude the
-worker at `--health-failure-threshold`. Recovery needs
+405 or 501 before verification puts the worker on a slower retry cadence,
+with at least eight configured intervals between probe starts. A successful
+one-token probe returns it to the normal cadence. Once verified, consecutive
+generation failures exclude the worker at `--health-failure-threshold`. Recovery needs
 `--health-success-threshold` generation successes and a passing passive health
 gate. A passive 200 alone does not clear generation failure. Removing or
 replacing a worker retires that registration's evidence and in-flight probe.
-A same-URL replacement still waits for existing Router requests at that
-endpoint to drain and for a full idle interval before probing.
+A same-URL replacement or delete followed by re-registration still waits for
+existing Router requests at that endpoint to drain and for a full idle
+interval before probing. Dynamic regular workers registered through IGW
+inherit the Router's configured health thresholds.
 
 The Router only starts checks after its own worker traffic has been idle for
 the interval. New user traffic is never delayed by a canary and invalidates

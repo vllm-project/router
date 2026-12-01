@@ -1,10 +1,11 @@
 //! Optional one-token generation checks. Never dispatch through inference routes.
 
 use std::{
+    collections::HashMap,
     io,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Weak,
     },
     time::Duration,
 };
@@ -26,6 +27,7 @@ use crate::metrics::RouterMetrics;
 
 const CONCURRENCY: usize = 4;
 const RESPONSE_LIMIT_BYTES: usize = 64 * 1024;
+const UNSUPPORTED_REPROBE_FACTOR: u32 = 8;
 
 #[derive(Clone, Debug, Default)]
 #[doc(hidden)]
@@ -86,8 +88,15 @@ impl CanaryState {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
-    fn configure(&self, eligible: bool, previous: Option<&Self>) {
-        let inherited = previous.and_then(|old| old.inner.slot.lock().endpoint.clone());
+    fn configure(
+        &self,
+        eligible: bool,
+        previous: Option<&Self>,
+        retired: Option<Arc<Mutex<EndpointTraffic>>>,
+    ) {
+        let inherited = previous
+            .and_then(|old| old.inner.slot.lock().endpoint.clone())
+            .or(retired);
         let mut slot = self.inner.slot.lock();
         if previous.is_some_and(|old| self.shares_slot(old)) {
             self.retire_probe(&mut slot);
@@ -136,7 +145,7 @@ impl CanaryState {
 
     fn idle_seconds(&self, now: Instant) -> Option<f64> {
         let slot = self.inner.slot.lock();
-        slot.registration.as_ref().filter(|r| !r.unsupported)?;
+        slot.registration.as_ref()?;
         let endpoint = slot.endpoint.as_ref()?.lock();
         Some(if endpoint.users == 0 {
             now.saturating_duration_since(endpoint.idle_since)
@@ -154,11 +163,15 @@ impl CanaryState {
         } = &mut *slot;
         let state = registration.as_mut()?;
         let traffic = endpoint.as_ref()?.lock();
-        if state.unsupported
-            || state.probing
+        let probe_interval = if state.unsupported {
+            interval.saturating_mul(UNSUPPORTED_REPROBE_FACTOR)
+        } else {
+            interval
+        };
+        if state.probing
             || traffic.users != 0
             || now.saturating_duration_since(traffic.idle_since) < interval
-            || now.saturating_duration_since(state.last_probe) < interval
+            || now.saturating_duration_since(state.last_probe) < probe_interval
         {
             return None;
         }
@@ -243,6 +256,7 @@ impl Probe {
         match result {
             ResultKind::Ok => {
                 state.verified = true;
+                state.unsupported = false;
                 state.failures = 0;
                 state.successes = state.successes.saturating_add(1);
                 if state.successes >= health.success_threshold.max(1) {
@@ -250,7 +264,8 @@ impl Probe {
                 }
             }
             ResultKind::Unsupported if !state.verified => {
-                // No successful standalone generation has ever been seen.
+                // Recheck slowly: a model server may not have exposed the
+                // endpoint yet, even if its passive health check succeeds.
                 state.unsupported = true;
             }
             ResultKind::Superseded => {}
@@ -322,13 +337,41 @@ impl ResultKind {
     }
 }
 
-pub(crate) fn enable(worker: &dyn Worker, previous: Option<&dyn Worker>) {
-    // Dedicated P/D roles are not evidence of independent generation support.
-    let eligible = worker.worker_type() == WorkerType::Regular
-        && worker.connection_mode() == ConnectionMode::Http
-        && (worker.dp_rank().is_some() || worker.dp_size().unwrap_or(1) <= 1);
-    if let Some(state) = worker.canary_state() {
-        state.configure(eligible, previous.and_then(Worker::canary_state));
+/// Retain only a weak reference to traffic from removed registrations.
+/// A removed worker is never probed and its credentials and verdicts are
+/// not retained here. The weak entry expires once existing owners release it.
+#[derive(Debug, Default)]
+pub(crate) struct RetiredTraffic(HashMap<String, Weak<Mutex<EndpointTraffic>>>);
+
+impl RetiredTraffic {
+    pub(crate) fn enable(&mut self, worker: &dyn Worker, previous: Option<&dyn Worker>) {
+        // Dedicated P/D roles are not evidence of independent generation support.
+        let eligible = worker.worker_type() == WorkerType::Regular
+            && worker.connection_mode() == ConnectionMode::Http
+            && (worker.dp_rank().is_some() || worker.dp_size().unwrap_or(1) <= 1);
+        if let Some(state) = worker.canary_state() {
+            let retired = self
+                .0
+                .remove(worker.url())
+                .and_then(|entry| entry.upgrade());
+            state.configure(eligible, previous.and_then(Worker::canary_state), retired);
+        }
+    }
+
+    pub(crate) fn retire(&mut self, worker: &dyn Worker) {
+        self.prune();
+        if let Some(state) = worker.canary_state() {
+            let mut slot = state.inner.slot.lock();
+            state.retire_probe(&mut slot);
+            if let Some(endpoint) = &slot.endpoint {
+                self.0
+                    .insert(worker.url().to_owned(), Arc::downgrade(endpoint));
+            }
+        }
+    }
+
+    pub(crate) fn prune(&mut self) {
+        self.0.retain(|_, endpoint| endpoint.strong_count() != 0);
     }
 }
 
@@ -507,6 +550,7 @@ async fn sweep(
     timeout: Duration,
     metric: &metrics::Gauge,
 ) {
+    registry.prune_retired_canary_traffic();
     let workers = registry.get_all_with_ids();
     let now = Instant::now();
     let oldest = workers
@@ -670,6 +714,68 @@ mod tests {
                 call.reply.send(response).unwrap();
             }
         );
+    }
+
+    #[tokio::test]
+    async fn unsupported_unverified_worker_is_rechecked_and_resumes_normal_cadence() {
+        time::timeout(Duration::from_secs(10), async {
+            let mut mock = Mock::start().await;
+            let registry = WorkerRegistry::new();
+            let worker = mock.regular();
+            let id = registry.register(worker.clone());
+            assert!(registry.enable_canary());
+            let client = reqwest::Client::new();
+            probe_and_reply(
+                &registry,
+                &client,
+                &id,
+                &worker,
+                &mut mock,
+                StatusCode::NOT_FOUND.into_response(),
+            )
+            .await;
+            let state = worker.canary_state().unwrap();
+            let last = {
+                let slot = state.inner.slot.lock();
+                let registration = slot.registration.as_ref().unwrap();
+                assert!(registration.unsupported);
+                assert!(!registration.verified);
+                registration.last_probe
+            };
+            assert!(worker.is_healthy());
+            let interval = Duration::from_millis(100);
+            assert!(state.reserve(last + interval, interval).is_none());
+            let retry = last + interval.saturating_mul(UNSUPPORTED_REPROBE_FACTOR);
+            assert!(state
+                .reserve(retry - Duration::from_millis(1), interval)
+                .is_none());
+            time::sleep_until(retry).await;
+            tokio::join!(
+                run_one(
+                    &registry,
+                    &client,
+                    &id,
+                    &worker,
+                    interval,
+                    Duration::from_secs(3)
+                ),
+                async {
+                    let call = mock.calls.recv().await.unwrap();
+                    assert_eq!(call.body["max_tokens"], 1);
+                    call.reply.send(served_one_token()).unwrap();
+                }
+            );
+            let last = {
+                let slot = state.inner.slot.lock();
+                let registration = slot.registration.as_ref().unwrap();
+                assert!(!registration.unsupported);
+                assert!(registration.verified);
+                registration.last_probe
+            };
+            assert!(state.reserve(last + interval, interval).is_some());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1018,7 +1124,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn igw_dynamic_workers_honor_configured_canary_thresholds() {
+        use crate::{
+            config::{types::HealthCheckConfig, PolicyConfig, RouterConfig, RoutingMode},
+            routers::{router_manager::RouterManager, RouterFactory},
+            server::{build_app, AppContext, AppState},
+        };
+
+        time::timeout(Duration::from_secs(15), async {
+            let mut configured = Mock::start().await;
+            let mut dynamic = Mock::start().await;
+            let client = reqwest::Client::new();
+            let context = Arc::new(
+                AppContext::new(
+                    RouterConfig {
+                        mode: RoutingMode::Regular {
+                            worker_urls: vec![configured.url.clone()],
+                        },
+                        policy: PolicyConfig::RoundRobin,
+                        health_check: HealthCheckConfig {
+                            failure_threshold: 5,
+                            success_threshold: 4,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    client.clone(),
+                    32,
+                    None,
+                    vec![],
+                )
+                .unwrap(),
+            );
+            let router = Arc::from(RouterFactory::create_router(&context).await.unwrap());
+            let registry = context.worker_registry.clone();
+            let manager = Arc::new(RouterManager::new(
+                context.router_config.clone(),
+                client.clone(),
+                registry.clone(),
+                context.policy_registry.clone(),
+            ));
+            let app = build_app(
+                Arc::new(AppState {
+                    router,
+                    context,
+                    concurrency_queue_tx: None,
+                    router_manager: Some(manager),
+                }),
+                1024 * 1024,
+                vec![],
+                vec![],
+                false,
+            );
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            assert!(registry.enable_canary());
+            client
+                .post(format!("{base}/workers"))
+                .json(&json!({"url":dynamic.url, "model_id":"dynamic", "worker_type":"regular"}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            let mut results = Vec::new();
+            for mock in [&mut configured, &mut dynamic] {
+                let (id, worker) = registry
+                    .get_all_with_ids()
+                    .into_iter()
+                    .find(|(_, w)| w.url() == mock.url)
+                    .unwrap();
+                let url = format!(
+                    "{base}/workers/{}",
+                    url::form_urlencoded::byte_serialize(mock.url.as_bytes()).collect::<String>()
+                );
+                probe_and_reply(&registry, &client, &id, &worker, mock, served_one_token()).await;
+                let mut observed = Vec::new();
+                for success in [false, false, false, false, false, true, true, true, true] {
+                    let response = if success {
+                        served_one_token()
+                    } else {
+                        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                    };
+                    probe_and_reply(&registry, &client, &id, &worker, mock, response).await;
+                    worker.check_health_async().await.unwrap();
+                    let state: Value = client
+                        .get(&url)
+                        .send()
+                        .await
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap()
+                        .json()
+                        .await
+                        .unwrap();
+                    observed.push(state["is_healthy"].as_bool().unwrap());
+                }
+                results.push(observed);
+            }
+            let expected = vec![true, true, true, true, false, false, false, false, true];
+            assert_eq!(
+                results,
+                vec![expected; 2],
+                "startup and dynamically registered IGW worker should honor configured thresholds"
+            );
+            serving.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn live_router_stream_holds_idle_gate_through_replacement_and_disconnect() {
+        check_live_router_stream_idle_gate(false).await;
+    }
+
+    #[tokio::test]
+    async fn live_router_stream_holds_idle_gate_through_delete_and_readd() {
+        check_live_router_stream_idle_gate(true).await;
+    }
+
+    async fn check_live_router_stream_idle_gate(remove_first: bool) {
         use crate::{
             config::{PolicyConfig, RouterConfig, RoutingMode},
             routers::{router_manager::RouterManager, RouterFactory},
@@ -1109,6 +1336,13 @@ mod tests {
                 "a live untracked-policy stream is busy"
             );
 
+            if remove_first {
+                let worker_path = url::form_urlencoded::byte_serialize(mock.url.as_bytes()).collect::<String>();
+                client.delete(format!("{base}/workers/{worker_path}"))
+                    .send().await.unwrap().error_for_status().unwrap();
+                assert!(registry.get(&id).is_none());
+                assert!(worker.canary_state().unwrap().idle_seconds(Instant::now()).is_none());
+            }
             client
                 .post(format!("{base}/workers"))
                 .json(&json!({"url":mock.url, "model_id":"unknown", "worker_type":"regular"}))
@@ -1117,7 +1351,9 @@ mod tests {
                 .unwrap()
                 .error_for_status()
                 .unwrap();
-            let current = registry.get(&id).expect("registered URL keeps its ID");
+            let (new_id, current) = registry.get_all_with_ids().pop().expect("same URL registered again");
+            assert_eq!(id != new_id, remove_first);
+            let id = new_id;
             assert!(!Arc::ptr_eq(&worker, &current));
             let state = current.canary_state().unwrap();
             let interval = Duration::from_millis(25);
@@ -1133,10 +1369,9 @@ mod tests {
                 Duration::from_secs(1),
             )
             .await;
-            assert!(
-                mock.calls.try_recv().is_err(),
-                "replacement must not probe the still-busy endpoint"
-            );
+            if let Ok(call) = mock.calls.try_recv() {
+                panic!("same backend received a probe while the original user SSE stream was still open: {}", call.body);
+            }
             assert_eq!(state.idle_seconds(Instant::now()), Some(0.));
 
             let disconnect = Instant::now();

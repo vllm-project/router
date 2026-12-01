@@ -2,6 +2,8 @@
 //!
 //! Provides centralized registry for workers with model-based indexing
 
+use super::worker_canary::RetiredTraffic;
+
 use crate::{
     core::{ConnectionMode, Worker, WorkerType},
     metrics::RouterMetrics,
@@ -67,7 +69,7 @@ pub struct WorkerRegistry {
 
     /// Monotonic topology and availability revision for read-side caches.
     revision: Arc<AtomicU64>,
-    canary_enabled: RwLock<bool>,
+    canary: parking_lot::Mutex<Option<RetiredTraffic>>,
 
     /// Serialize ownership transfers, including concurrent first registration
     /// and removal/re-registration of the same URL. Load transitions never take it.
@@ -85,7 +87,7 @@ impl WorkerRegistry {
             registration_order: Arc::new(RwLock::new(Vec::new())),
             url_to_id: Arc::new(DashMap::new()),
             revision: Arc::new(AtomicU64::new(0)),
-            canary_enabled: RwLock::new(false),
+            canary: parking_lot::Mutex::new(None),
             mutation_lock: parking_lot::Mutex::new(()),
         }
     }
@@ -138,18 +140,15 @@ impl WorkerRegistry {
         {
             // Keep publication and the canary lifecycle ordered with canary
             // startup/shutdown, without holding this lock during load handoff.
-            let canary_enabled = self
-                .canary_enabled
-                .read()
-                .expect("canary configuration lock");
+            let mut canary = self.canary.lock();
             let replaced = previous
                 .as_ref()
                 .filter(|old| !Arc::ptr_eq(old, &worker))
                 .map(Arc::as_ref);
-            if *canary_enabled {
+            if let Some(retired) = canary.as_mut() {
                 // Attach traffic accounting before this worker is visible to
                 // new requests. Probe evidence stays registration-scoped.
-                super::worker_canary::enable(worker.as_ref(), replaced);
+                retired.enable(worker.as_ref(), replaced);
             }
             self.publish_worker(&worker_id, &worker, previous.as_deref());
             if let Some(old) = replaced {
@@ -255,7 +254,9 @@ impl WorkerRegistry {
                 model_workers.retain(|old| old.url() != worker.url());
             }
         }
-        if let Some(state) = worker.canary_state() {
+        if let Some(retired) = self.canary.lock().as_mut() {
+            retired.retire(worker.as_ref());
+        } else if let Some(state) = worker.canary_state() {
             state.retire();
         }
         if let Some(load) = worker.load_state() {
@@ -490,26 +491,27 @@ impl WorkerRegistry {
     }
 
     pub(crate) fn enable_canary(&self) -> bool {
-        let mut enabled = self
-            .canary_enabled
-            .write()
-            .expect("canary configuration lock");
-        if *enabled {
+        let mut canary = self.canary.lock();
+        if canary.is_some() {
             return false;
         }
-        *enabled = true;
+        let mut retired = RetiredTraffic::default();
         for entry in self.workers.iter() {
-            super::worker_canary::enable(entry.value().as_ref(), None);
+            retired.enable(entry.value().as_ref(), None);
         }
+        *canary = Some(retired);
         true
     }
 
+    pub(crate) fn prune_retired_canary_traffic(&self) {
+        if let Some(retired) = self.canary.lock().as_mut() {
+            retired.prune();
+        }
+    }
+
     pub(crate) fn disable_canary(&self) {
-        let mut enabled = self
-            .canary_enabled
-            .write()
-            .expect("canary configuration lock");
-        *enabled = false;
+        let mut canary = self.canary.lock();
+        *canary = None;
         for entry in self.workers.iter() {
             let worker = entry.value();
             if let Some(state) = worker.canary_state() {

@@ -5,7 +5,10 @@
 //! - Multi-Router Mode (enable_igw=true): RouterManager coordinates everything
 
 use crate::config::RouterConfig;
-use crate::core::{CircuitBreakerConfig, Worker, WorkerFactory, WorkerRegistry, WorkerType};
+use crate::core::{
+    BasicWorker, CircuitBreakerConfig, HealthConfig, Worker, WorkerFactory, WorkerRegistry,
+    WorkerType,
+};
 use crate::policies::kv_aware_ops;
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest,
@@ -62,7 +65,6 @@ pub struct RouterManager {
     client: reqwest::Client,
 
     /// Configuration
-    #[allow(dead_code)] // May be used in future enhancements
     config: RouterConfig,
 }
 
@@ -259,11 +261,21 @@ impl RouterManager {
                 labels.clone(),
                 CircuitBreakerConfig::default(),
             ),
-            _ => WorkerFactory::create_regular_with_labels(
-                config.url.clone(),
-                labels.clone(),
-                CircuitBreakerConfig::default(),
-            ),
+            _ => {
+                let health = &self.config.health_check;
+                Box::new(
+                    BasicWorker::new(config.url.clone(), WorkerType::Regular)
+                        .with_labels(labels.clone())
+                        .with_circuit_breaker_config(CircuitBreakerConfig::default())
+                        .with_health_config(HealthConfig {
+                            timeout_secs: health.timeout_secs,
+                            check_interval_secs: health.check_interval_secs,
+                            endpoint: health.endpoint.clone(),
+                            failure_threshold: health.failure_threshold,
+                            success_threshold: health.success_threshold,
+                        }),
+                )
+            }
         };
 
         // Register worker
