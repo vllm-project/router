@@ -693,7 +693,10 @@ fn track_response_inner(
         .map_or(PdTrackedBody::MAX_BUFFER, |context| {
             context.response_buffer_limit()
         });
-    let (parts, body) = response.into_parts();
+    let (mut parts, body) = response.into_parts();
+    if success_status {
+        parts.extensions.insert(request_metrics::RequiresBodyEof);
+    }
     Response::from_parts(
         parts,
         Body::from_stream(PdTrackedBody {

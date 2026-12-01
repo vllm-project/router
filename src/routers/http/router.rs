@@ -2,7 +2,7 @@ use super::completion_route::{prepare_completion_route, reject_full_report, Comp
 use super::program_adapter::{
     prepare_stream_usage_body, settle_grpc_response, ProgramCompletion, SseUsageStripper, StreamEnd,
 };
-use super::request_metrics::{self, Phase, ProducerEvidence, Stage};
+use super::request_metrics::{self, Phase, ProducerEvidence, RequiresBodyEof, Stage};
 use crate::backend::health::check_grpc_health_within;
 use crate::backend::preprocess::{
     http_cache_read_fallback, prepare_completion_direct_inputs, prepare_http_kv_inputs,
@@ -2620,13 +2620,13 @@ impl Router {
             } else {
                 None
             };
+            let requires_eof = completion.is_some();
 
             // Preserve headers for streaming response
             let mut response_headers = header_utils::preserve_response_headers(res.headers());
-            if strip_usage {
-                // Filtering the injected usage changes the body length. Let
-                // the HTTP server frame the stream instead of forwarding the
-                // upstream length for a body we no longer send verbatim.
+            if strip_usage || stages_on {
+                // Usage filtering and injected stage diagnostics can change
+                // the body length.
                 response_headers.remove(CONTENT_LENGTH);
             }
             // Ensure we set the correct content-type for SSE
@@ -2755,6 +2755,9 @@ impl Router {
             if let Some(evidence) = evidence {
                 response.extensions_mut().insert(evidence);
             }
+            if requires_eof {
+                response.extensions_mut().insert(RequiresBodyEof);
+            }
             hold_request_load_with_output_frame(response, load, Some(producer), output_frame)
         } else {
             // For requests without load tracking, just stream
@@ -2763,6 +2766,7 @@ impl Router {
             // Ensure we set the correct content-type for SSE
             response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
             if stages_on {
+                response_headers.remove(CONTENT_LENGTH);
                 let header_stages = http_stages_json(http_ttfb_ms, http_ttfb_ms);
                 insert_router_stages(&mut response_headers, &header_stages);
             }

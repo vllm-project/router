@@ -340,6 +340,10 @@ pub(super) fn echo(echo: bool) {
 #[derive(Clone, Default)]
 pub(super) struct ProducerEvidence(Arc<ProducerState>);
 
+/// An inner observer needs the terminal poll to settle a successful turn.
+#[derive(Clone, Copy)]
+pub(super) struct RequiresBodyEof;
+
 #[derive(Default)]
 struct ProducerState {
     failed: AtomicBool,
@@ -503,12 +507,24 @@ pub(crate) async fn measure(request: Request, next: Next) -> Response {
     let observer = (parts.status.is_success() && identity && (sse || json))
         .then(|| Observer::new(route, sse, echo))
         .flatten();
-    // Hyper may stop polling once an explicit Content-Length is written.
-    // A wrapped stream without an exact size hint needs its terminal poll
-    // for usage/handoff settlement and for any inner Program body observer.
-    // Leave exact-size, already-buffered bodies and their headers unchanged.
-    if body.size_hint().exact().is_none() {
-        parts.headers.remove(http::header::CONTENT_LENGTH);
+    let requires_eof = parts.extensions.remove::<RequiresBodyEof>().is_some() || observer.is_some();
+    // Hyper may stop polling at Content-Length. Only observers that need EOF
+    // require reframing lazy bodies. Preserve the upstream length otherwise.
+    let remaining_bytes = if body.size_hint().exact().is_none() {
+        if requires_eof {
+            parts.headers.remove(http::header::CONTENT_LENGTH);
+            None
+        } else {
+            parts
+                .headers
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+        }
+    } else {
+        None
+    };
+    if remaining_bytes == Some(0) {
+        guard.terminal();
     }
     let evidence = parts.extensions.remove::<ProducerEvidence>();
     let sse_batch = parts.extensions.remove::<SseBatch>();
@@ -523,6 +539,7 @@ pub(crate) async fn measure(request: Request, next: Next) -> Response {
             evidence,
             handoff_pending,
             sse_batch,
+            remaining_bytes,
         }),
     )
 }
@@ -568,6 +585,7 @@ struct MeasuredBody {
     evidence: Option<ProducerEvidence>,
     handoff_pending: Option<PendingHandoff>,
     sse_batch: Option<SseBatch>,
+    remaining_bytes: Option<u64>,
 }
 
 impl HttpBody for MeasuredBody {
@@ -581,18 +599,21 @@ impl HttpBody for MeasuredBody {
         let this = self.get_mut();
         let result = Pin::new(&mut this.body).poll_frame(cx);
         if let Poll::Ready(frame) = &result {
-            if let (Some(Ok(frame)), Some(observer)) = (frame, &mut this.observer) {
-                if let Some(bytes) = frame.data_ref() {
+            if let Some(bytes) = frame.as_ref().and_then(|f| f.as_ref().ok()?.data_ref()) {
+                this.remaining_bytes = this
+                    .remaining_bytes
+                    .and_then(|remaining| remaining.checked_sub(bytes.len() as u64));
+                if let Some(observer) = &mut this.observer {
                     observer.observe(
                         bytes,
                         this.started,
                         Instant::now(),
                         this.sse_batch.as_ref().is_some_and(SseBatch::is_coalesced),
                     );
-                }
-                if observer.terminal() {
-                    if let Some(guard) = &this.guard {
-                        guard.terminal();
+                    if observer.terminal() {
+                        if let Some(guard) = &this.guard {
+                            guard.terminal();
+                        }
                     }
                 }
             }
@@ -603,7 +624,10 @@ impl HttpBody for MeasuredBody {
                     guard.terminal();
                 }
             }
-            if frame.as_ref().is_none_or(Result::is_err) || this.body.is_end_stream() {
+            if frame.as_ref().is_none_or(Result::is_err)
+                || this.body.is_end_stream()
+                || this.remaining_bytes == Some(0)
+            {
                 if let Some(Err(error)) = frame {
                     if this.handoff_pending.take().is_some() {
                         Handoff::from_error(error).record();

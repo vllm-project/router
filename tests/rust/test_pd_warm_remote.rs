@@ -15,6 +15,8 @@ use std::sync::{
     Arc, Mutex,
 };
 use tokio::sync::oneshot;
+
+const DELAYED_REJECTION: &[u8] = br#"{"error":{"message":"upstream rejected"}}"#;
 use vllm_router_rs::{
     config::{ConfigValidator, PolicyConfig, RouterConfig, RoutingMode},
     core::Worker,
@@ -108,7 +110,13 @@ async fn generate(
         let pending = s.reject_body.lock().unwrap().take();
         let mut response = if let Some(pending) = pending {
             let body = Body::from_stream(futures_util::stream::once(pending));
-            (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+            let mut response =
+                (status, [(header::CONTENT_TYPE, "application/json")], body).into_response();
+            response.headers_mut().insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&DELAYED_REJECTION.len().to_string()).unwrap(),
+            );
+            response
         } else {
             (
                 status,
@@ -374,12 +382,18 @@ async fn check_delayed_decode_error(
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.version(), reqwest::Version::HTTP_11);
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            DELAYED_REJECTION.len().to_string()
+        );
+        assert!(!response.headers().contains_key(header::TRANSFER_ENCODING));
         let pending = scrape().await;
         assert_eq!(active(&pending), 1., "{task}: error body is still pending");
         assert_eq!(cancelled(&pending), cancellations, "{task}");
 
         if drain {
-            let payload = Bytes::from_static(br#"{"error":{"message":"upstream rejected"}}"#);
+            let payload = Bytes::from_static(DELAYED_REJECTION);
             release.send(payload.clone()).unwrap();
             assert_eq!(response.bytes().await.unwrap(), payload);
         } else {
