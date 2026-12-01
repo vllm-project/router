@@ -420,47 +420,28 @@ impl ConfigValidator {
 
     /// Validate compatibility between different configuration sections
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
-        let sticky_least_loaded = matches!(&config.policy, PolicyConfig::StickyLeastLoaded);
-        let regular_mode = matches!(&config.mode, RoutingMode::Regular { .. });
-        if sticky_least_loaded && (!regular_mode || config.enable_igw) {
+        let uses_sticky = [
+            &config.policy,
+            config.mode.get_prefill_policy(&config.policy),
+            config.mode.get_decode_policy(&config.policy),
+        ]
+        .into_iter()
+        .any(|policy| matches!(policy, PolicyConfig::StickyLeastLoaded));
+        let supports_sticky = matches!(
+            &config.mode,
+            RoutingMode::Regular { .. } | RoutingMode::LMDeployPrefillDecode { .. }
+        );
+        if uses_sticky && (!supports_sticky || config.enable_igw) {
             return Err(ConfigError::IncompatibleConfig {
-                reason: "sticky_least_loaded is only supported in regular (hybrid) mode with IGW disabled"
+                reason: "sticky_least_loaded requires regular or LMDeploy PD mode with IGW disabled"
                     .to_string(),
             });
-        }
-
-        if let RoutingMode::VllmPrefillDecode {
-            prefill_policy,
-            decode_policy,
-            ..
-        }
-        | RoutingMode::LMDeployPrefillDecode {
-            prefill_policy,
-            decode_policy,
-            ..
-        } = &config.mode
-        {
-            if prefill_policy
-                .as_ref()
-                .is_some_and(|policy| matches!(policy, PolicyConfig::StickyLeastLoaded))
-                || decode_policy
-                    .as_ref()
-                    .is_some_and(|policy| matches!(policy, PolicyConfig::StickyLeastLoaded))
-            {
-                return Err(ConfigError::IncompatibleConfig {
-                    reason: "sticky_least_loaded is only supported in regular (hybrid) mode"
-                        .to_string(),
-                });
-            }
         }
 
         // IGW mode is independent - skip other compatibility checks when enabled
         if config.enable_igw {
             return Ok(());
         }
-
-        // All policies are now supported for both router types thanks to the unified trait design
-        // No mode/policy restrictions needed anymore
 
         // Check if service discovery is enabled for worker count validation.
         // This covers both K8s service discovery (config.discovery) and vLLM ZMQ
@@ -648,6 +629,43 @@ mod tests {
         let mut igw = regular;
         igw.enable_igw = true;
         assert!(ConfigValidator::validate(&igw).is_err());
+
+        for (policy, prefill_policy, decode_policy) in [
+            (PolicyConfig::StickyLeastLoaded, None, None),
+            (
+                PolicyConfig::ConsistentHash { virtual_nodes: 160 },
+                Some(PolicyConfig::StickyLeastLoaded),
+                None,
+            ),
+            (
+                PolicyConfig::ConsistentHash { virtual_nodes: 160 },
+                None,
+                Some(PolicyConfig::StickyLeastLoaded),
+            ),
+        ] {
+            let mode = RoutingMode::LMDeployPrefillDecode {
+                prefill_urls: vec!["http://prefill:8000".into()],
+                decode_urls: vec!["http://decode:8000".into()],
+                prefill_policy: prefill_policy.clone(),
+                decode_policy: decode_policy.clone(),
+                migration_protocol: crate::config::LMDeployMigrationProtocol::Rdma,
+                rdma_config: None,
+                dummy_prefill: false,
+            };
+            let mut config = RouterConfig::new(mode, policy);
+            assert!(ConfigValidator::validate(&config).is_ok());
+            config.enable_igw = true;
+            assert!(ConfigValidator::validate(&config).is_err());
+            config.enable_igw = false;
+            config.mode = RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![("http://prefill:8000".into(), Some(9000))],
+                decode_urls: vec!["http://decode:8000".into()],
+                prefill_policy,
+                decode_policy,
+                discovery_address: None,
+            };
+            assert!(ConfigValidator::validate(&config).is_err());
+        }
     }
 
     #[test]

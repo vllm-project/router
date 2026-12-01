@@ -7,10 +7,10 @@
 // - P2P RDMA connection established via /distserve/p2p_initialize + /distserve/p2p_connect
 // - Decode request carries migration_request field (not kv_transfer_params)
 use super::dp_utils;
+use super::load_tracking::{RunningLoadGuard, TrackedBodyStream};
 use super::pd_router::PdRouterBase;
 use super::pd_types::{error_chain, PDRouterError};
 use crate::config::{LMDeployMigrationProtocol, LMDeployRdmaConfig, LMDeployRdmaLinkType};
-use crate::core::Worker;
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::PolicyRegistry;
@@ -24,7 +24,6 @@ use axum::{
 };
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
-use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -750,21 +749,22 @@ impl LMDeployPDRouter {
     async fn process_lmd_two_stage_request(
         &self,
         original_request: Value,
-        prefill_worker: Option<Arc<dyn Worker>>,
-        decode_worker: Arc<dyn Worker>,
+        prefill_load: Option<RunningLoadGuard>,
+        decode_load: RunningLoadGuard,
         path: &str,
         headers: Option<&HeaderMap>,
     ) -> Result<Response, PDRouterError> {
         let start_time = Instant::now();
         let request_id = format!("lmd-{}", Uuid::new_v4());
         let profile_phases = std::env::var("LMDEPLOY_PROFILE_PHASES").as_deref() == Ok("1");
+        let decode_worker = &decode_load.worker;
         let decode_base_url = decode_worker.base_url().to_string();
         let decode_dp_rank = decode_worker.dp_rank();
         let decode_url = decode_worker.endpoint_url(path);
         if decode_dp_rank.is_some()
-            || prefill_worker
+            || prefill_load
                 .as_ref()
-                .is_some_and(|worker| worker.dp_rank().is_some())
+                .is_some_and(|load| load.worker.dp_rank().is_some())
         {
             return Err(PDRouterError::NetworkError {
                 message: "Register each LMDeploy DP process by its actual HTTP port; @rank URLs are unsupported".into(),
@@ -773,24 +773,25 @@ impl LMDeployPDRouter {
 
         debug!(
             "LMD prefill={}, decode={}, path={}, dummy_prefill={}",
-            prefill_worker
+            prefill_load
                 .as_ref()
-                .map(|worker| worker.url())
+                .map(|load| load.worker.url())
                 .unwrap_or("dummy:dummy"),
             decode_worker.url(),
             path,
             self.dummy_prefill
         );
 
-        let (prefill_base_url, migration_request, cache_guard) = if self.dummy_prefill {
+        let (prefill_base_url, migration_request, mut cache_guard) = if self.dummy_prefill {
             let migration_request = self
                 .build_migration_request("dummy:dummy", &json!({}))
                 .map_err(|message| PDRouterError::NetworkError { message })?;
             ("dummy:dummy".to_string(), migration_request, None)
         } else {
-            let prefill_worker = prefill_worker.ok_or_else(|| PDRouterError::NetworkError {
+            let prefill_load = prefill_load.ok_or_else(|| PDRouterError::NetworkError {
                 message: "LMDeploy PD request has no prefill worker".to_string(),
             })?;
+            let prefill_worker = &prefill_load.worker;
             let prefill_base_url = prefill_worker.base_url().to_string();
 
             // Establish the transport before preserving a prefill cache. This avoids
@@ -813,7 +814,6 @@ impl LMDeployPDRouter {
                     elapsed_ms = start_time.elapsed().as_secs_f64() * 1000.0,
                     prefill = %prefill_base_url, decode = %decode_base_url);
             }
-            prefill_worker.increment_load();
             let prefill_start = Instant::now();
 
             // Stage 1: Prefill
@@ -856,7 +856,6 @@ impl LMDeployPDRouter {
                     if error.is_connect() {
                         self.engine_info.remove(&prefill_base_url);
                     }
-                    prefill_worker.decrement_load();
                     RouterMetrics::record_pd_prefill_error(&prefill_base_url);
                     return Err(PDRouterError::NetworkError {
                         message: format!(
@@ -872,7 +871,6 @@ impl LMDeployPDRouter {
             let prefill_bytes = match prefill_response.bytes().await {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    prefill_worker.decrement_load();
                     RouterMetrics::record_pd_prefill_error(&prefill_base_url);
                     return Err(PDRouterError::NetworkError {
                         message: format!(
@@ -883,7 +881,7 @@ impl LMDeployPDRouter {
                     });
                 }
             };
-            prefill_worker.decrement_load();
+            drop(prefill_load);
             if profile_phases {
                 info!(target: "vllm_router_rs::lmdeploy_pd_profile", %request_id, phase = "prefill_http",
                     elapsed_ms = prefill_start.elapsed().as_secs_f64() * 1000.0,
@@ -970,7 +968,6 @@ impl LMDeployPDRouter {
 
         // Stage 2: Decode
         let decode_start = Instant::now();
-        decode_worker.increment_load();
         let decode_request =
             Self::prepare_decode_request(original_request.clone(), migration_request);
 
@@ -1006,7 +1003,6 @@ impl LMDeployPDRouter {
         {
             Ok(resp) => resp,
             Err(e) => {
-                decode_worker.decrement_load();
                 if e.is_connect() {
                     // An HTTP connection failure warrants rediscovery, not tearing
                     // down the ZMQ channel used by unrelated transfers.
@@ -1024,7 +1020,6 @@ impl LMDeployPDRouter {
             }
         };
 
-        decode_worker.decrement_load();
         let status = decode_response.status();
         if profile_phases {
             // Streaming headers can precede the first output token. The backend's
@@ -1047,6 +1042,7 @@ impl LMDeployPDRouter {
 
         if !status.is_success() {
             RouterMetrics::record_pd_decode_error(&decode_base_url);
+            cache_guard.take();
         }
 
         // Determine streaming vs full body (no logprobs merge for lmdeploy v1)
@@ -1063,25 +1059,10 @@ impl LMDeployPDRouter {
             for (name, value) in decode_headers.iter() {
                 response_builder = response_builder.header(name, value);
             }
-            let stream = Box::pin(decode_response.bytes_stream());
-            let body = match (status.is_success(), cache_guard) {
-                (true, Some(guard)) => {
-                    let guarded_stream = futures_util::stream::unfold(
-                        (stream, guard),
-                        |(mut stream, guard)| async move {
-                            match stream.next().await {
-                                Some(item) => Some((item, (stream, guard))),
-                                None => None,
-                            }
-                        },
-                    );
-                    axum::body::Body::from_stream(guarded_stream)
-                }
-                (_, guard) => {
-                    drop(guard);
-                    axum::body::Body::from_stream(stream)
-                }
-            };
+            let body = Body::from_stream(TrackedBodyStream {
+                inner: Box::pin(decode_response.bytes_stream()),
+                guard: Some((decode_load, cache_guard)),
+            });
             response_builder
                 .body(body)
                 .map_err(|e| PDRouterError::NetworkError {
@@ -1148,7 +1129,7 @@ impl LMDeployPDRouter {
         let prefill_policy = self.policy_registry.get_prefill_policy();
         let decode_policy = self.policy_registry.get_decode_policy();
 
-        let prefill_worker = if self.dummy_prefill {
+        let prefill_load = if self.dummy_prefill {
             None
         } else {
             let prefill_idx = match prefill_policy.select_worker_with_headers(
@@ -1166,7 +1147,10 @@ impl LMDeployPDRouter {
                         .into_response();
                 }
             };
-            Some(prefill_workers[prefill_idx].clone())
+            Some(RunningLoadGuard::new(
+                prefill_workers[prefill_idx].clone(),
+                prefill_policy.starts_running_load(),
+            ))
         };
 
         let decode_idx = match decode_policy.select_worker_with_headers(
@@ -1185,20 +1169,24 @@ impl LMDeployPDRouter {
             }
         };
 
-        let decode_worker = decode_workers[decode_idx].clone();
+        // Reserve D before P starts so concurrent arrivals see its future work.
+        let decode_load = RunningLoadGuard::new(
+            decode_workers[decode_idx].clone(),
+            decode_policy.starts_running_load(),
+        );
 
-        if let Some(worker) = prefill_worker.as_ref() {
+        if let Some(load) = prefill_load.as_ref() {
             info!(
                 "LMD routing: prefill={} [policy:{}], decode={} [policy:{}]",
-                worker.url(),
+                load.worker.url(),
                 prefill_policy.name(),
-                decode_worker.url(),
+                decode_load.worker.url(),
                 decode_policy.name()
             );
         } else {
             info!(
                 "LMD routing: dummy prefill, decode={} [policy:{}]",
-                decode_worker.url(),
+                decode_load.worker.url(),
                 decode_policy.name()
             );
         }
@@ -1206,8 +1194,8 @@ impl LMDeployPDRouter {
         match self
             .process_lmd_two_stage_request(
                 request_json,
-                prefill_worker,
-                decode_worker,
+                prefill_load,
+                decode_load,
                 path,
                 headers,
             )
@@ -1527,6 +1515,9 @@ mod tests {
         block_info: std::sync::atomic::AtomicBool,
         info_started: tokio::sync::Notify,
         info_resume: tokio::sync::Notify,
+        block_request: std::sync::atomic::AtomicBool,
+        request_started: tokio::sync::Notify,
+        request_resume: tokio::sync::Notify,
     }
 
     async fn peer_server() -> (String, Arc<PeerState>, tokio::task::JoinHandle<()>) {
@@ -1572,6 +1563,10 @@ mod tests {
                 Json(json!({"status":"SUCCESS"}))
             }))
             .route("/v1/chat/completions", post(|State(s): State<Arc<PeerState>>, Json(body): Json<Value>| async move {
+                if s.block_request.load(SeqCst) {
+                    s.request_started.notify_one();
+                    s.request_resume.notified().await;
+                }
                 if body["pd_prefill"] == true {
                     Json(json!({"prompt_token_ids":[1,2],"pd_handoff":{
                         "version":4,"transfer_id":Uuid::new_v4().to_string(),"session_id":1,
@@ -1582,6 +1577,113 @@ mod tests {
             })).with_state(state.clone());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (url, state, task)
+    }
+
+    #[tokio::test]
+    async fn sticky_pd_reservations_follow_both_phases_and_all_exit_paths() {
+        use crate::{config::RouterConfig, policies::StickyLeastLoadedPolicy, server::AppContext};
+        use axum::body::to_bytes;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let (p, ps, pt) = peer_server().await;
+        let (d, ds, dt) = peer_server().await;
+        let ctx = Arc::new(
+            AppContext::new(
+                RouterConfig::default(),
+                reqwest::Client::new(),
+                10,
+                None,
+                vec![],
+            )
+            .unwrap(),
+        );
+        ctx.policy_registry
+            .set_prefill_policy(Arc::new(StickyLeastLoadedPolicy::new()));
+        ctx.policy_registry
+            .set_decode_policy(Arc::new(StickyLeastLoadedPolicy::new()));
+        let router = Arc::new(
+            LMDeployPDRouter::new(
+                vec![p],
+                vec![d],
+                LMDeployMigrationProtocol::Rdma,
+                None,
+                false,
+                &ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        let pw = ctx.worker_registry.get_prefill_workers()[0].clone();
+        let dw = ctx.worker_registry.get_decode_workers()[0].clone();
+        let request = json!({"messages":[{"role":"user","content":"hi"}], "stream":true,
+                             "session_id":"conversation"});
+
+        // Both pools are reserved while P is running. Cancelling before handoff releases both.
+        ps.block_request.store(true, SeqCst);
+        let task = tokio::spawn({
+            let router = router.clone();
+            let request = request.clone();
+            async move {
+                router
+                    .process_lmd_request(None, request, "/v1/chat/completions", None)
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), ps.request_started.notified())
+            .await
+            .unwrap();
+        assert_eq!((pw.load(), dw.load()), (1, 1));
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!((pw.load(), dw.load()), (0, 0));
+        ps.block_request.store(false, SeqCst);
+        ps.request_resume.notify_one();
+
+        // Successful streams, error bodies, early disconnects, and full JSON responses.
+        for (stream, status, consume) in [
+            (true, 200, true),
+            (true, 200, false),
+            (true, 500, true),
+            (false, 200, true),
+        ] {
+            ds.decode_status.store(status, SeqCst);
+            let mut request = request.clone();
+            request["stream"] = json!(stream);
+            let response = router
+                .process_lmd_request(None, request, "/v1/chat/completions", None)
+                .await;
+            assert_eq!(response.status().as_u16(), status);
+            assert_eq!((pw.load(), dw.load()), (0, usize::from(stream)));
+            if consume {
+                to_bytes(response.into_body(), 1024).await.unwrap();
+            } else {
+                drop(response);
+            }
+            assert_eq!((pw.load(), dw.load()), (0, 0));
+        }
+
+        // A failed D selection must roll back the already-reserved P.
+        dw.set_healthy(false);
+        let response = router
+            .process_lmd_request(None, request, "/v1/chat/completions", None)
+            .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!((pw.load(), dw.load()), (0, 0));
+        for policy in [
+            ctx.policy_registry.get_prefill_policy(),
+            ctx.policy_registry.get_decode_policy(),
+        ] {
+            assert_eq!(
+                policy
+                    .as_any()
+                    .downcast_ref::<StickyLeastLoadedPolicy>()
+                    .unwrap()
+                    .session_count(),
+                1
+            );
+        }
+        pt.abort();
+        dt.abort();
     }
 
     #[tokio::test]
@@ -1696,8 +1798,8 @@ mod tests {
             let response = router
                 .process_lmd_two_stage_request(
                     json!({"messages":[{"role":"user","content":"hi"}],"max_tokens":2}),
-                    Some(pw.clone()),
-                    dw.clone(),
+                    Some(RunningLoadGuard::new(pw.clone(), false)),
+                    RunningLoadGuard::new(dw.clone(), false),
                     "/v1/chat/completions",
                     None,
                 )
@@ -1714,8 +1816,8 @@ mod tests {
         router
             .process_lmd_two_stage_request(
                 json!({"messages":[{"role":"user","content":"hi"}]}),
-                Some(pw),
-                dw,
+                Some(RunningLoadGuard::new(pw, false)),
+                RunningLoadGuard::new(dw, false),
                 "/v1/chat/completions",
                 None,
             )

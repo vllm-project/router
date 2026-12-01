@@ -146,7 +146,6 @@ impl StickyLeastLoadedPolicy {
     }
 
     fn record_selection(&self, worker: &Arc<dyn Worker>) {
-        worker.increment_load();
         RouterMetrics::set_running_requests(worker.url(), worker.load());
         worker.increment_processed();
         RouterMetrics::record_processed_request(worker.url());
@@ -219,6 +218,7 @@ impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
             let selection = Self::select_least_loaded(workers, &healthy_indices, tie_break_key);
             let index = selection.index;
             let worker = workers[index].clone();
+            worker.increment_load();
             drop(state);
             self.record_selection(&worker);
             Self::log_least_loaded_selection(None, "request_text", &selection, &worker);
@@ -240,6 +240,7 @@ impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
             if let Some(index) = assigned {
                 entry.last_access = now;
                 let worker = workers[index].clone();
+                worker.increment_load();
                 drop(state);
                 self.record_selection(&worker);
                 info!(
@@ -273,6 +274,7 @@ impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
             },
         );
         let worker = workers[index].clone();
+        worker.increment_load();
         drop(state);
         self.record_selection(&worker);
         Self::log_least_loaded_selection(Some(session_id), "session_id", &selection, &worker);
@@ -431,6 +433,34 @@ mod tests {
             .select_worker_with_headers(&workers, None, Some(&headers))
             .unwrap();
         assert_eq!(tied, expected);
+    }
+
+    #[test]
+    fn concurrent_placements_reserve_before_the_next_selection() {
+        for explicit_session in [false, true] {
+            let policy = StickyLeastLoadedPolicy::new();
+            let workers = make_workers(&["http://worker1", "http://worker2", "http://worker3"]);
+            std::thread::scope(|scope| {
+                for thread in 0..16 {
+                    let policy = &policy;
+                    let workers = &workers;
+                    scope.spawn(move || {
+                        for request in 0..48 {
+                            let session = format!("{thread}-{request}");
+                            policy
+                                .select_worker_with_session(
+                                    workers,
+                                    Some("same prompt"),
+                                    None,
+                                    explicit_session.then_some(session.as_str()),
+                                )
+                                .unwrap();
+                        }
+                    });
+                }
+            });
+            assert!(workers.iter().all(|worker| worker.load() == 256));
+        }
     }
 
     #[test]

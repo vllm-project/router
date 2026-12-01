@@ -1,3 +1,4 @@
+use super::load_tracking::{RunningLoadGuard, TrackedBodyStream};
 use crate::config::types::RetryConfig;
 use crate::core::{
     is_retryable_status, BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig,
@@ -23,13 +24,9 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use bytes::Bytes;
-use futures_util::{Stream, StreamExt};
 use reqwest::Client;
 use std::collections::HashMap;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
@@ -49,42 +46,6 @@ pub struct Router {
     circuit_breaker_config: CircuitBreakerConfig,
     _worker_loads: Arc<tokio::sync::watch::Receiver<HashMap<String, isize>>>,
     _load_monitor_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
-}
-
-struct RunningLoadGuard {
-    worker: Arc<dyn Worker>,
-}
-
-impl Drop for RunningLoadGuard {
-    fn drop(&mut self) {
-        self.worker.decrement_load();
-        RouterMetrics::set_running_requests(self.worker.url(), self.worker.load());
-    }
-}
-
-struct TrackedBodyStream<S> {
-    inner: S,
-    guard: Option<RunningLoadGuard>,
-}
-
-impl<S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin> Stream for TrackedBodyStream<S> {
-    type Item = S::Item;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.inner.poll_next_unpin(cx) {
-            Poll::Ready(Some(chunk)) => {
-                if chunk.is_err() {
-                    self.guard.take();
-                }
-                Poll::Ready(Some(chunk))
-            }
-            Poll::Ready(None) => {
-                self.guard.take();
-                Poll::Ready(None)
-            }
-            Poll::Pending => Poll::Pending,
-        }
-    }
 }
 
 impl Router {
@@ -629,15 +590,9 @@ impl Router {
                 };
 
                 let load_guard = if policy.starts_running_load() {
-                    Some(RunningLoadGuard {
-                        worker: worker.clone(),
-                    })
+                    Some(RunningLoadGuard::new(worker.clone(), true))
                 } else if policy.name() == "cache_aware" {
-                    worker.increment_load();
-                    RouterMetrics::set_running_requests(worker.url(), worker.load());
-                    Some(RunningLoadGuard {
-                        worker: worker.clone(),
-                    })
+                    Some(RunningLoadGuard::new(worker.clone(), false))
                 } else {
                     None
                 };
@@ -1637,9 +1592,9 @@ impl RouterTrait for Router {
 
         let worker = workers[worker_idx].clone();
         let url = worker.endpoint_url(path);
-        let load_guard = policy.starts_running_load().then(|| RunningLoadGuard {
-            worker: worker.clone(),
-        });
+        let load_guard = policy
+            .starts_running_load()
+            .then(|| RunningLoadGuard::new(worker.clone(), true));
 
         debug!("Transparent proxy: forwarding to {}", url);
 

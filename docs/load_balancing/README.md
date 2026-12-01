@@ -143,7 +143,7 @@ Sticky-session TTL is controlled by `STICKY_LEAST_LOADED_SESSION_EXPIRATION_IN_S
 
 Session IDs use the explicit headers listed for consistent hashing, except `X-Request-ID` and `X-Trace-ID` are excluded because they identify individual HTTP requests rather than conversations. Header values take priority over body values. Supported body fields are `session_params.session_id`, `metadata.user_id` (Anthropic), `user`, `session_id`, and `user_id`.
 
-The policy supports Regular (hybrid LMDeploy) routing and typed inference routes including generation/chat, `/v1/responses`, and the transparent JSON fallback used by `/v1/messages`. It is rejected in PD, OpenAI, and IGW modes.
+The policy supports Regular (hybrid LMDeploy) routing and typed inference routes including generation/chat, `/v1/responses`, and the transparent JSON fallback used by `/v1/messages`. LMDeploy PD is also supported: `--policy sticky_least_loaded` applies to both pools, or use `--prefill-policy` and `--decode-policy` independently. Prefill and decode have separate session maps. Each selection reserves a worker immediately; prefill load ends after its full response is read, while decode load includes prefill, migration, queueing, and the complete response stream. EOF, errors, cancellation, and dropped responses release reservations. This is router in-flight load, not the backend's model batch size. vLLM PD, OpenAI, and IGW modes remain unsupported.
 
 ### Behavior
 
