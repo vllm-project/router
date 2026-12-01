@@ -977,24 +977,36 @@ impl VllmPDRouter {
         Ok(())
     }
 
-    /// Drop a removed prefill's cached Mooncake bootstrap info once no
-    /// registered prefill worker still serves its base URL: rank-pinned
-    /// workers (`base@0`, `base@1`) share one entry, so the entry must
-    /// outlive individual rank removals.
+    /// Drop a removed prefill's cached Mooncake bootstrap info per
+    /// `(base_url, bootstrap_port)` bucket: rank-pinned workers (`base@0`,
+    /// `base@1`) sharing one bootstrap port share one entry, which must
+    /// outlive individual rank removals, while a rank on a different port
+    /// owns a separate bucket no survivor can keep alive.
     fn evict_mooncake_info(&self, worker_url: &str) {
         let (base_url, _) = dp_utils::parse_worker_url(worker_url);
-        if self
+        let survivors: Vec<(String, u16)> = self
             .pd_router
             .worker_registry
             .get_prefill_workers()
             .iter()
-            .any(|worker| worker.base_url() == base_url)
-        {
-            return;
-        }
+            .filter_map(|worker| {
+                let WorkerType::Prefill { bootstrap_port } = worker.worker_type() else {
+                    return None;
+                };
+                Some((
+                    worker.base_url().to_string(),
+                    bootstrap_port.unwrap_or(MOONCAKE_DEFAULT_BOOTSTRAP_PORT),
+                ))
+            })
+            .collect();
         let mut table = self.mooncake_prefill_info.write().unwrap();
-        for (_, per_url) in table.iter_mut() {
-            per_url.remove(&base_url);
+        for (port, per_url) in table.iter_mut() {
+            let still_served = survivors
+                .iter()
+                .any(|(base, survivor_port)| base == &base_url && *survivor_port == *port);
+            if !still_served {
+                per_url.remove(&base_url);
+            }
         }
         table.retain(|_, per_url| !per_url.is_empty());
     }
@@ -4285,21 +4297,28 @@ mod tests {
 
     /// A bootstrap server whose `/query` starts failing once the flag is set,
     /// so a re-add at the same port exercises the failed-query path.
-    async fn spawn_flippable_mooncake_bootstrap() -> (u16, Arc<std::sync::atomic::AtomicBool>) {
+    async fn spawn_flippable_mooncake_bootstrap(
+        engine_id: &str,
+    ) -> (u16, Arc<std::sync::atomic::AtomicBool>) {
         use std::sync::atomic::{AtomicBool, Ordering};
         let failing = Arc::new(AtomicBool::new(false));
         let flag = failing.clone();
+        let engine_id = engine_id.to_string();
         let url = spawn_test_server(axum::Router::new().route(
             "/query",
             axum::routing::get(move || {
                 let flag = flag.clone();
+                let engine_id = engine_id.clone();
                 async move {
                     if flag.load(Ordering::SeqCst) {
-                        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "down")
+                        (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            "down".to_string(),
+                        )
                     } else {
                         (
                             axum::http::StatusCode::OK,
-                            r#"{"0": {"engine_id": "engine-0"}}"#,
+                            format!(r#"{{"0": {{"engine_id": "{engine_id}"}}}}"#),
                         )
                     }
                 }
@@ -4405,7 +4424,7 @@ mod tests {
         // port whose bootstrap query fails inherited the previous worker's
         // engine IDs instead of taking the no-metadata fallback.
         let worker_url = spawn_mock_prefill_worker().await;
-        let (bootstrap_port, failing) = spawn_flippable_mooncake_bootstrap().await;
+        let (bootstrap_port, failing) = spawn_flippable_mooncake_bootstrap("engine-0").await;
 
         let mut router = test_vllm_pd_router().await;
         router.kv_connector = KvConnector::Mooncake;
@@ -4499,6 +4518,64 @@ mod tests {
         router.remove_prefill_server(&rank1).await.unwrap();
         assert!(router
             .build_decode_kv_transfer_params(&survivor, None, Some("xfer-2"), None)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn mooncake_metadata_not_inherited_across_ranks_on_separate_ports() {
+        // Review follow-up: retention was decided per base URL, so a
+        // surviving rank on a different bootstrap port kept the removed
+        // rank's bucket alive; a replacement at that port whose bootstrap
+        // query failed then inherited the dead rank's engine IDs.
+        let worker_url = spawn_mock_prefill_worker_dp2().await;
+        let rank0 = format!("{worker_url}@0");
+        let rank1 = format!("{worker_url}@1");
+        let (port_a, failing_a) = spawn_flippable_mooncake_bootstrap("engine-a").await;
+        let (port_b, _failing_b) = spawn_flippable_mooncake_bootstrap("engine-b").await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+
+        router
+            .add_prefill_server(rank0.clone(), Some(port_a))
+            .await
+            .unwrap();
+        router
+            .add_prefill_server(rank1.clone(), Some(port_b))
+            .await
+            .unwrap();
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(port_a), None)
+            .is_some());
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(port_b), None)
+            .is_some());
+
+        // Removing rank0 must drop its own port bucket even though rank1
+        // still serves the same base URL on another port.
+        router.remove_prefill_server(&rank0).await.unwrap();
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(port_a), None)
+            .is_none());
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(port_b), None)
+            .is_some());
+
+        // A replacement for rank0 at the same port whose bootstrap query
+        // fails still joins (fail-open) but must not inherit engine-a.
+        failing_a.store(true, std::sync::atomic::Ordering::SeqCst);
+        router
+            .add_prefill_server(rank0.clone(), Some(port_a))
+            .await
+            .unwrap();
+        let replacement = BasicWorker::new(
+            worker_url.clone(),
+            WorkerType::Prefill {
+                bootstrap_port: Some(port_a),
+            },
+        );
+        assert!(router
+            .build_decode_kv_transfer_params(&replacement, None, Some("xfer-1"), None)
             .is_none());
     }
 
