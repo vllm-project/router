@@ -246,31 +246,31 @@ class RouterArgs:
             f"--{prefix}pd-prefill-bypass-max-tokens",
             type=int,
             default=RouterArgs.pd_prefill_bypass_max_tokens,
-            help="Override the positive local prefill token limit (2048 when enabled)",
+            help="D-side uncached token limit for all bypass policies (exclusive, default 2048)",
         )
         parser.add_argument(
             f"--{prefix}pd-prefill-bypass-max-ratio",
             type=float,
             default=RouterArgs.pd_prefill_bypass_max_ratio,
-            help="Maximum fraction of the prompt left to prefill in the suffix check",
+            help="D-side uncached prompt fraction limit for short-suffix checks (exclusive)",
         )
         parser.add_argument(
             f"--{prefix}pd-prefill-bypass-policy",
             choices=("short_suffix", "busy_prefill", "short_suffix_or_busy_prefill"),
             default=RouterArgs.pd_prefill_bypass_policy,
-            help="Enable Prefill bypass with the selected policy",
+            help="Router bypass policy. Unset leaves bypass off.",
         )
         parser.add_argument(
             f"--{prefix}pd-prefill-bypass-p-busy-token-ratio",
             type=float,
             default=RouterArgs.pd_prefill_bypass_p_busy_token_ratio,
-            help="Minimum fraction of the Prefill token capacity occupied by other requests",
+            help="P-side busy threshold for active tokens as a fraction of the batch budget",
         )
         parser.add_argument(
             f"--{prefix}pd-prefill-bypass-p-token-capacity",
             type=int,
             default=RouterArgs.pd_prefill_bypass_p_token_capacity,
-            help="Override the token capacity of each Prefill rank",
+            help="P-side batch token budget per rank. Overrides the worker-reported value.",
         )
         parser.add_argument(
             f"--{prefix}kv-aware-session-affinity-ttl-secs",

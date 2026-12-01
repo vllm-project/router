@@ -209,19 +209,19 @@ struct CliArgs {
     /// Omit to disable session affinity while keeping KV-aware routing enabled.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=31_536_000))]
     kv_aware_session_affinity_ttl_secs: Option<u64>,
-    /// Override the positive local prefill token limit (default 2048 when enabled).
+    /// D-side uncached token limit for all bypass policies (exclusive, default 2048).
     #[arg(long)]
     pd_prefill_bypass_max_tokens: Option<usize>,
-    /// Maximum fraction of the input left to prefill in the suffix check.
+    /// D-side uncached prompt fraction limit for short-suffix checks (exclusive).
     #[arg(long, default_value_t = 0.7)]
     pd_prefill_bypass_max_ratio: f64,
-    /// Enable Prefill bypass with this policy. Unset keeps bypass off.
+    /// Router bypass policy. Unset leaves bypass off.
     #[arg(long, value_parser = ["short_suffix", "busy_prefill", "short_suffix_or_busy_prefill"])]
     pd_prefill_bypass_policy: Option<String>,
-    /// Prefill is busy when active tokens exceed this fraction of its batch budget.
+    /// P-side busy threshold for active tokens as a fraction of the batch budget.
     #[arg(long)]
     pd_prefill_bypass_p_busy_token_ratio: Option<f64>,
-    /// Override the per-rank batch token budget reported by the worker.
+    /// P-side batch token budget per rank. Overrides the worker-reported value.
     #[arg(long)]
     pd_prefill_bypass_p_token_capacity: Option<u64>,
     /// Static KV event publishers for regular kv_aware workers.

@@ -176,36 +176,40 @@ For KV-aware Decode, add `--decode-policy kv_aware` and run the event setup on D
 
 #### Prefill bypass
 
-Set `--pd-prefill-bypass-policy short_suffix` to enable bypass with the default
+Pass all `--pd-prefill-bypass-*` flags to Router. Set
+`--pd-prefill-bypass-policy short_suffix` to enable bypass with the default
 thresholds. Omit the policy to leave bypass off. Bypass requires sequential
 NIXL P/D, `--decode-policy kv_aware`, and HTTP or gRPC Decode workers that report
 their own KV event sources and support local prefill. Router uses standard P/D
 for Decode workers configured with `--pd-kv-events`.
 
 Eligible text requests with `n=1` can go directly to an idle Decode worker
-that can reuse the prompt prefix. Every policy requires fewer than 2,048
-uncached tokens by default. Set `--pd-prefill-bypass-max-tokens` to a positive
-value to change the limit.
+that can reuse the prompt prefix.
 
 | Policy | When to bypass |
 | --- | --- |
-| `short_suffix` | Less than 70% of the prompt is uncached by default. Adjust with `--pd-prefill-bypass-max-ratio`. |
-| `busy_prefill` | Prefill load exceeds the configured threshold. |
+| `short_suffix` | The Decode (D) short-suffix check passes. |
+| `busy_prefill` | The selected Prefill (P) rank exceeds the load threshold. |
 | `short_suffix_or_busy_prefill` | Either check passes. |
 
-The Prefill load threshold is unset by default. When it is unset, `busy_prefill`
-uses standard P/D and `short_suffix_or_busy_prefill` uses the short-suffix check.
-For example, set `--pd-prefill-bypass-p-busy-token-ratio 0.8` to mark a Prefill
-rank busy when its active Prefill tokens exceed 80% of its scheduler token budget.
+| Router option | Applies to | Default and effect |
+| --- | --- | --- |
+| `--pd-prefill-bypass-max-tokens` | **D** | Fewer than 2,048 uncached tokens for every policy. |
+| `--pd-prefill-bypass-max-ratio` | **D** | Less than 70% uncached for the short-suffix check. |
+| `--pd-prefill-bypass-p-busy-token-ratio` | **P** | Unset. Marks P busy when active Prefill tokens exceed this fraction of the selected rank's batch token budget. |
+| `--pd-prefill-bypass-p-token-capacity` | **P** | Uses the worker-reported budget. Set a shared per-rank budget to override it. |
+
+With no P load threshold, `busy_prefill` uses standard P/D and
+`short_suffix_or_busy_prefill` uses the short-suffix check. This example marks
+P busy above 80% of its budget.
 
 ```bash
 --pd-prefill-bypass-policy busy_prefill \
 --pd-prefill-bypass-p-busy-token-ratio 0.8
 ```
 
-Router uses the worker-reported token budget when available. Otherwise, set
-`--pd-prefill-bypass-p-token-capacity` to a shared per-rank budget, such as the
-workers' `--max-num-batched-tokens`. The Prefill load check needs a known budget.
+The P load check needs a known budget. `--max-num-batched-tokens` sets this
+budget on the vLLM Prefill worker.
 
 See [Prefill/decode CLI options](../cli_reference.md#prefilldecode-disaggregation).
 
