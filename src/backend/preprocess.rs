@@ -549,10 +549,16 @@ async fn http_input_json(
         status if !status.is_success() => return Err("preparation_rejected"),
         _ => {}
     }
-    response
-        .json()
-        .await
-        .map_err(|_| "invalid_preparation_response")
+    response.json().await.map_err(|err| {
+        // The request timeout covers the whole HTTP cycle, so it can
+        // also fire while the body is streaming: that is budget
+        // exhaustion, same as a timeout before the headers.
+        if err.is_timeout() {
+            "preparation_unavailable"
+        } else {
+            "invalid_preparation_response"
+        }
+    })
 }
 
 /// Per-call budget for pre-dispatch token preparation (/render, then the
@@ -1500,6 +1506,130 @@ mod tests {
         .await;
         assert_eq!(
             results[&hang].as_ref().err(),
+            Some(&"preparation_unavailable")
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "budget cut expected around 1s, took {:?}",
+            started.elapsed()
+        );
+        server.abort();
+    }
+
+    /// The request timeout spans the whole HTTP cycle, so it can fire after
+    /// the headers arrived, while the body is still streaming: that expiry
+    /// must stay `preparation_unavailable`, not become a malformed-response
+    /// verdict.
+    #[tokio::test]
+    async fn delayed_render_body_times_out_as_preparation_unavailable() {
+        use super::http_input_json;
+        use axum::{body::Body, routing::post, Router};
+        use futures_util::{stream, StreamExt};
+        use serde_json::json;
+        use std::time::Duration;
+        let app = Router::new().route(
+            "/v1/chat/completions/render",
+            post(|| async {
+                let head = stream::iter(vec![Ok::<&'static [u8], std::io::Error>(
+                    b"{\"token_ids\":[7,",
+                )]);
+                // Headers plus one chunk go out, the rest never arrives.
+                Body::from_stream(head.chain(stream::pending()))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let body = json!({"messages":[{"role":"user","content":"hi"}]});
+        let started = std::time::Instant::now();
+        let result = http_input_json(
+            &reqwest::Client::new(),
+            &base,
+            "/v1/chat/completions/render",
+            &body,
+            None,
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(result.err(), Some("preparation_unavailable"));
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "budget cut expected around 1s, took {:?}",
+            started.elapsed()
+        );
+        server.abort();
+    }
+
+    /// A complete but unparsable body keeps the `invalid_preparation_response`
+    /// verdict: only an expired budget maps to `preparation_unavailable`.
+    #[tokio::test]
+    async fn unparsable_render_body_is_invalid_preparation_response() {
+        use super::http_input_json;
+        use axum::{routing::post, Router};
+        use serde_json::json;
+        use std::time::Duration;
+        let app = Router::new().route(
+            "/v1/chat/completions/render",
+            post(|| async { "certainly not a render payload" }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let body = json!({"messages":[{"role":"user","content":"hi"}]});
+        let result = http_input_json(
+            &reqwest::Client::new(),
+            &base,
+            "/v1/chat/completions/render",
+            &body,
+            None,
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        )
+        .await;
+        assert_eq!(result.err(), Some("invalid_preparation_response"));
+        server.abort();
+    }
+
+    /// End-to-end over `prepare_http_token_inputs`: a /render that answers
+    /// with headers and then stalls is classified as an unavailable
+    /// preparation, whichever layer (inner request or outer loop) reports
+    /// the shared deadline first.
+    #[tokio::test]
+    async fn delayed_render_body_surfaces_preparation_unavailable_through_prepare_loop() {
+        use super::prepare_http_token_inputs;
+        use axum::{body::Body, routing::post, Router};
+        use futures_util::{stream, StreamExt};
+        use serde_json::json;
+        use std::time::Duration;
+        let app = Router::new().route(
+            "/stall/v1/chat/completions/render",
+            post(|| async {
+                let head = stream::iter(vec![Ok::<&'static [u8], std::io::Error>(
+                    b"{\"token_ids\":[7,",
+                )]);
+                Body::from_stream(head.chain(stream::pending()))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let stall = format!("{base}/stall");
+        let body = json!({"messages":[{"role":"user","content":"hi"}]});
+        let started = std::time::Instant::now();
+        let results = prepare_http_token_inputs(
+            &reqwest::Client::new(),
+            vec![stall.clone()],
+            &body,
+            "/v1/chat/completions",
+            None,
+            None,
+            Duration::from_secs(1),
+            false,
+        )
+        .await;
+        assert_eq!(
+            results[&stall].as_ref().err(),
             Some(&"preparation_unavailable")
         );
         assert!(
