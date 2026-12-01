@@ -32,6 +32,59 @@ def leaves(steps):
 
 
 class SharedGpuPipelineTest(unittest.TestCase):
+    def test_undeclared_job_keeps_original_lane(self):
+        common = {"mirror_hardwares": "mi300_2", "command": "echo job"}
+        presets = uploader.load_presets()
+        off = uploader.expand_steps([common], presets)
+        self.assertEqual(
+            off, uploader.expand_steps([common], presets, rocm_shared=True)
+        )
+        self.assertEqual(off[0]["command"], common["command"])
+        self.assertEqual(off[0]["plugins"], presets["mi300_2"]["plugins"])
+
+    def test_unreleased_count_alias_is_rejected(self):
+        for enabled in (False, True):
+            with self.assertRaisesRegex(SystemExit, "unsupported; use resources"):
+                uploader.expand_steps(
+                    [{"mirror_hardwares": "mi300_2", "shared_gpu_count": 2}],
+                    uploader.load_presets(),
+                    rocm_shared=enabled,
+                )
+
+    def test_invalid_job_resources_rejected_even_when_sharing_disabled(self):
+        for request in (
+            None,
+            {},
+            {"nodes": True, "gpus_per_node": 1},
+            {"nodes": 3, "gpus_per_node": 1},
+            {"gpus_per_node": False},
+            {"nodes": 1, "gpus_per_node": "2"},
+            {"gpus_per_node": 65},
+            {"gpus_per_node": 1, "unknown": 1},
+        ):
+            with self.subTest(request=request), self.assertRaises(SystemExit):
+                uploader.expand_steps(
+                    [{"mirror_hardwares": "mi300_2", "resources": request}],
+                    uploader.load_presets(),
+                )
+
+    def test_pair_declares_nodes_and_count_but_does_not_change_legacy_path(self):
+        step = {
+            "mirror_hardwares": "mi300_rdma",
+            "resources": {"nodes": 2, "gpus_per_node": 2},
+            "command": "echo pair",
+            "shared_gpu_timeout_in_minutes": 12,
+        }
+        off = uploader.expand_steps([step], uploader.load_presets())[0]
+        self.assertEqual(off["agents"]["queue"], "router_rocm_mi300_2")
+        self.assertEqual(off["command"], "echo pair")
+        self.assertNotIn("resources", off)
+        on = uploader.expand_steps([step], uploader.load_presets(), rocm_shared=True)[0]
+        self.assertEqual(on["env"]["AMD_CI_NODES"], "2")
+        self.assertEqual(on["env"]["AMD_CI_GPU_COUNT"], "2")
+        self.assertIn("720 bash", on["command"])
+        self.assertEqual(on["timeout_in_minutes"], 402)
+
     def test_preflight_stops_workload_without_shell_errexit(self):
         bash = os.environ.get("TEST_BASH") or shutil.which("bash")
         if not bash:
@@ -40,7 +93,7 @@ class SharedGpuPipelineTest(unittest.TestCase):
             [
                 {
                     "mirror_hardwares": "mi300_2",
-                    "shared_gpu_count": 1,
+                    "resources": {"gpus_per_node": 1},
                     "command": "echo WORKLOAD_RAN",
                 }
             ],
@@ -90,15 +143,19 @@ class SharedGpuPipelineTest(unittest.TestCase):
             )
             expanded = list(leaves(uploader.expand_steps(doc["steps"], presets)))
             for original in leaves(doc["steps"]):
-                if "shared_gpu_count" not in original:
+                if "resources" not in original:
                     continue
                 actual = next(s for s in expanded if s.get("key") == original["key"])
                 self.assertEqual(actual["command"], original["command"])
-                self.assertEqual(actual["plugins"], presets["mi300_2"]["plugins"])
+                self.assertEqual(
+                    actual.get("plugins"),
+                    presets[original["mirror_hardwares"]].get("plugins"),
+                )
+                self.assertNotIn("resources", actual)
                 self.assertEqual(
                     actual["timeout_in_minutes"], original["timeout_in_minutes"]
                 )
-                self.assertNotIn("shared_gpu_count", actual)
+                self.assertNotIn("resources", actual)
                 self.assertNotIn("shared_gpu_timeout_in_minutes", actual)
                 self.assertNotIn("shared_gpu_queue", actual)
 
@@ -113,7 +170,7 @@ class SharedGpuPipelineTest(unittest.TestCase):
                     step.get("timeout_in_minutes", 60),
                 )
                 for step in leaves(source["steps"])
-                if "shared_gpu_count" in step
+                if "resources" in step
             }
             normal = list(leaves(yaml.safe_load(uploader.render(path))["steps"]))
             shared = list(
@@ -124,6 +181,16 @@ class SharedGpuPipelineTest(unittest.TestCase):
                 if before == after:
                     continue
                 changed.append(after["key"])
+                if after["env"]["AMD_CI_NODES"] == "2":
+                    self.assertEqual(
+                        after["agents"]["queue"], "router_rocm_mi300_shared_pair"
+                    )
+                    self.assertNotIn("plugins", after)
+                    self.assertEqual(after["env"]["AMD_CI_GPU_COUNT"], "1")
+                    self.assertIn(
+                        "two-node admission hook is missing", after["command"]
+                    )
+                    continue
                 self.assertEqual(after["agents"]["queue"], "router_rocm_mi300_shared")
                 plugin = after["plugins"][0]["docker#v5.14.0"]
                 for field in ("devices", "privileged", "ipc", "shm-size"):
@@ -134,7 +201,7 @@ class SharedGpuPipelineTest(unittest.TestCase):
                     f"{execution_minutes[after['key']] * 60} bash", after["command"]
                 )
                 self.assertEqual(after["artifact_paths"], before["artifact_paths"])
-            self.assertEqual(len(changed), 1, changed)
+            self.assertEqual(set(changed), set(execution_minutes))
         self.assertIn("devices", presets["mi300_2"]["plugins"][0]["docker#v5.14.0"])
 
     def test_execution_budget_excludes_exclusive_host_lease_wait(self):
@@ -142,7 +209,7 @@ class SharedGpuPipelineTest(unittest.TestCase):
             doc = yaml.safe_load(
                 (ROOT / ".buildkite" / name).read_text(encoding="utf-8")
             )
-            step = next(s for s in leaves(doc["steps"]) if "shared_gpu_count" in s)
+            step = next(s for s in leaves(doc["steps"]) if "resources" in s)
             # #508 expands the exclusive timeout to include its host lease wait.
             step["timeout_in_minutes"] = 450
             actual = uploader.expand_steps(
@@ -159,7 +226,7 @@ class SharedGpuPipelineTest(unittest.TestCase):
                     [
                         {
                             "mirror_hardwares": "mi300_2",
-                            "shared_gpu_count": 2,
+                            "resources": {"gpus_per_node": 2},
                             "shared_gpu_timeout_in_minutes": minutes,
                             "command": "true",
                         }
@@ -188,7 +255,7 @@ class SharedGpuPipelineTest(unittest.TestCase):
                         [
                             {
                                 "mirror_hardwares": "another_rocm_host",
-                                "shared_gpu_count": count,
+                                "resources": {"gpus_per_node": count},
                                 "env": {"TEST_MODE": "smoke"},
                                 key: command,
                             }
@@ -203,7 +270,7 @@ class SharedGpuPipelineTest(unittest.TestCase):
                         actual["env"],
                         {
                             "AMD_CI_GPU_COUNT": str(count),
-                            "ROCM_CI_HOST_SCOPE": "single",
+                            "AMD_CI_NODES": "1",
                             "TEST_MODE": "smoke",
                         },
                     )
@@ -216,19 +283,17 @@ class SharedGpuPipelineTest(unittest.TestCase):
                     self.assertNotIn("torch", actual["command"])
         self.assertEqual(presets, original)
 
-    def test_shared_admission_rejects_paired_scope(self):
-        preset = copy.deepcopy(uploader.load_presets()["mi300_2"])
-        preset["env"]["ROCM_CI_HOST_SCOPE"] = "pair"
-        with self.assertRaisesRegex(SystemExit, "requires single-host scope"):
+    def test_two_node_sharing_rejects_single_container_executor(self):
+        with self.assertRaisesRegex(SystemExit, "without plugins"):
             uploader.expand_steps(
                 [
                     {
-                        "mirror_hardwares": "paired",
-                        "shared_gpu_count": 1,
+                        "mirror_hardwares": "mi300_2",
+                        "resources": {"nodes": 2, "gpus_per_node": 1},
                         "command": "true",
                     }
                 ],
-                {"paired": preset},
+                uploader.load_presets(),
                 rocm_shared=True,
             )
 
@@ -245,7 +310,12 @@ class SharedGpuPipelineTest(unittest.TestCase):
                 SystemExit
             ):
                 uploader.expand_steps(
-                    [{"mirror_hardwares": preset, "shared_gpu_count": count}],
+                    [
+                        {
+                            "mirror_hardwares": preset,
+                            "resources": {"gpus_per_node": count},
+                        }
+                    ],
                     uploader.load_presets(),
                     rocm_shared=True,
                 )
@@ -253,13 +323,13 @@ class SharedGpuPipelineTest(unittest.TestCase):
     def test_declared_capability_still_requires_supported_container_client(self):
         preset = copy.deepcopy(uploader.load_presets()["l4_2"])
         preset["shared_gpu_queue"] = "not-a-docker-pool"
-        preset["env"] = {"ROCM_CI_HOST_SCOPE": "single"}
+        preset["resource_backend"] = "rocm"
         with self.assertRaisesRegex(SystemExit, "requires the Docker"):
             uploader.expand_steps(
                 [
                     {
                         "mirror_hardwares": "incompatible",
-                        "shared_gpu_count": 1,
+                        "resources": {"gpus_per_node": 1},
                         "command": "true",
                     }
                 ],
@@ -271,7 +341,7 @@ class SharedGpuPipelineTest(unittest.TestCase):
                 [
                     {
                         "mirror_hardwares": "mi300_rdma",
-                        "shared_gpu_count": 1,
+                        "resources": {"gpus_per_node": 1},
                         "shared_gpu_queue": "step-cannot-declare-hardware-capability",
                         "command": "true",
                     }

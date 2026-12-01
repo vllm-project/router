@@ -283,6 +283,8 @@ steps:
       automatic: false
       manual:
         allowed: true
+    resources: {nodes: 1, gpus_per_node: 2}
+    shared_gpu_timeout_in_minutes: 60
     mirror_hardwares: mi300_2
     command: |
       bash -euo pipefail <<'BASH'
@@ -350,7 +352,7 @@ steps:
             allowed: true
             reason: "Retry transient GPU-agent failures after inspecting the logs"
         mirror_hardwares: mi300_2
-        shared_gpu_count: 2
+        resources: {nodes: 1, gpus_per_node: 2}
         shared_gpu_timeout_in_minutes: 60
         command: |
           timeout --kill-after=60s 89m bash -euo pipefail <<'BASH'
@@ -423,6 +425,8 @@ steps:
 
       bash tests/python/e2e/pd_disagg_vllm/run_moriio_rdma_accuracy_test.sh
       BASH
+    resources: {nodes: 2, gpus_per_node: 1}
+    shared_gpu_timeout_in_minutes: 89
     mirror_hardwares: mi300_rdma
     depends_on: "upload-nightly-pipeline"
     artifact_paths:

@@ -1,39 +1,87 @@
-"""Hardware scope must survive pipeline expansion without losing test settings."""
+"""Job resources drive node admission; undeclared jobs preserve two-host exclusion."""
 
 import sys
 from pathlib import Path
-
 import pytest
 import yaml
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / ".buildkite" / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / ".buildkite/scripts"))
 from upload_pipeline import expand_steps, load_presets, render  # noqa: E402
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
 
-@pytest.mark.parametrize("name,scope", [("mi300_2", "single"), ("mi300_rdma", "pair")])
-def test_hardware_scope_preserves_step_env(name, scope):
-    step = {"mirror_hardwares": name, "env": {"MORIIO_READ_MODE": "1"}}
+@pytest.mark.parametrize("nodes", [1, 2])
+def test_job_drives_nodes_and_preserves_env(nodes):
+    step = {
+        "mirror_hardwares": "mi300_2",
+        "resources": {"nodes": nodes, "gpus_per_node": 2},
+        "env": {"TEST_MODE": "smoke"},
+    }
     result = expand_steps([step], load_presets())[0]
-    assert result["env"] == {"MORIIO_READ_MODE": "1", "ROCM_CI_HOST_SCOPE": scope}
-    assert step["env"] == {"MORIIO_READ_MODE": "1"}
+    assert result["env"] == {
+        "TEST_MODE": "smoke",
+        "AMD_CI_NODES": str(nodes),
+        "AMD_CI_GPU_COUNT": "2",
+    }
+    assert "resources" not in result and "resource_backend" not in result
+    assert step["env"] == {"TEST_MODE": "smoke"}
 
 
-def test_conflicting_scope_rejected():
-    with pytest.raises(SystemExit, match="overrides hardware env"):
+@pytest.mark.parametrize("name", ["mi300_2", "mi300_rdma"])
+def test_no_declaration_defaults_to_two_hosts(name):
+    result = expand_steps([{"mirror_hardwares": name}], load_presets())[0]
+    assert result["env"] == {"AMD_CI_NODES": "2"}
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("ROCM_CI_HOST_SCOPE", "single"),
+        ("AMD_CI_NODES", "1"),
+        ("AMD_CI_GPU_COUNT", "2"),
+    ],
+)
+def test_environment_is_not_a_second_resource_interface(key, value):
+    with pytest.raises(SystemExit, match="declare job resources"):
+        expand_steps(
+            [{"mirror_hardwares": "mi300_2", "env": {key: value}}], load_presets()
+        )
+
+
+@pytest.mark.parametrize(
+    "resource_spec",
+    [
+        None,
+        {},
+        {"nodes": True, "gpus_per_node": 1},
+        {"nodes": 3, "gpus_per_node": 1},
+        {"nodes": 1, "gpus_per_node": 0},
+    ],
+)
+def test_invalid_request_is_rejected(resource_spec):
+    with pytest.raises(SystemExit):
+        expand_steps(
+            [{"mirror_hardwares": "mi300_2", "resources": resource_spec}],
+            load_presets(),
+        )
+
+
+def test_caller_cannot_claim_backend_capability():
+    with pytest.raises(SystemExit):
         expand_steps(
             [
                 {
-                    "mirror_hardwares": "mi300_rdma",
-                    "env": {"ROCM_CI_HOST_SCOPE": "single"},
+                    "mirror_hardwares": "l4_2",
+                    "resource_backend": "rocm",
+                    "resources": {"gpus_per_node": 1},
                 }
             ],
             load_presets(),
         )
 
 
-def test_rendered_rocm_steps_use_hardware_scope():
+def test_real_rocm_jobs_declare_resources():
     root = Path(__file__).resolve().parents[3]
 
     def walk(steps):
@@ -44,14 +92,13 @@ def test_rendered_rocm_steps_use_hardware_scope():
 
     for filename in ("test-ready.yml", "test-merge.yml", "test-nightly.yml"):
         source = yaml.safe_load((root / ".buildkite" / filename).read_text())
-        rendered = yaml.safe_load(render(root / ".buildkite" / filename))
-        for original, expanded in zip(
-            walk(source["steps"]), walk(rendered["steps"]), strict=True
-        ):
-            name = original.get("mirror_hardwares")
-            if name in ("mi300_2", "mi300_rdma"):
-                assert expanded["env"]["ROCM_CI_HOST_SCOPE"] == (
-                    "single" if name == "mi300_2" else "pair"
+        expanded = yaml.safe_load(render(root / ".buildkite" / filename))
+        for original, result in zip(walk(source["steps"]), walk(expanded["steps"])):
+            if original.get("mirror_hardwares") in ("mi300_2", "mi300_rdma"):
+                assert result["env"]["AMD_CI_NODES"] == str(
+                    original["resources"]["nodes"]
                 )
-                for key, value in original.get("env", {}).items():
-                    assert expanded["env"][key] == value
+                assert result["env"]["AMD_CI_GPU_COUNT"] == str(
+                    original["resources"]["gpus_per_node"]
+                )
+                assert "resources" not in result

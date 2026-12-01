@@ -32,9 +32,7 @@ BUILDKITE_DIR = Path(__file__).resolve().parent.parent
 HARDWARE_PATH = BUILDKITE_DIR / "ci_mirror_hardwares.yml"
 # ``$$`` survives Buildkite upload interpolation as a single ``$``.
 CUDA_HF_TOKEN_ENV = "VLLM_CI_HF_TOKEN"
-CUDA_HF_TOKEN_EXPORT = (
-    f'if [ -n "$${{{CUDA_HF_TOKEN_ENV}:-}}" ]; then export HF_TOKEN="$${{{CUDA_HF_TOKEN_ENV}}}"; fi'
-)
+CUDA_HF_TOKEN_EXPORT = f'if [ -n "$${{{CUDA_HF_TOKEN_ENV}:-}}" ]; then export HF_TOKEN="$${{{CUDA_HF_TOKEN_ENV}}}"; fi'
 SHARED_GPU_DEVICE_COUNT_CHECK = (
     "import os, sys; from pathlib import Path; "
     'expected = int(os.environ["AMD_CI_GPU_COUNT"]); '
@@ -64,7 +62,9 @@ def load_presets() -> dict[str, dict[str, Any]]:
     doc = yaml.safe_load(HARDWARE_PATH.read_text(encoding="utf-8"))
     presets = doc.get("mirror_hardwares") if isinstance(doc, dict) else None
     if not isinstance(presets, dict) or not presets:
-        raise SystemExit(f"mirror_hardwares must be a non-empty mapping in {HARDWARE_PATH}")
+        raise SystemExit(
+            f"mirror_hardwares must be a non-empty mapping in {HARDWARE_PATH}"
+        )
     return presets
 
 
@@ -114,12 +114,50 @@ def _prepend_hf_token_export(merged: dict[str, Any]) -> None:
         merged[key] = [CUDA_HF_TOKEN_EXPORT, existing]
 
 
+def job_resources(step: dict[str, Any]) -> tuple[int, int] | None:
+    """Read the job's sole resource declaration; absent means the original lane."""
+    if "shared_gpu_count" in step:
+        raise SystemExit("shared_gpu_count is unsupported; use resources")
+    if "resources" not in step:
+        return None
+    request = step.pop("resources")
+    if not isinstance(request, dict) or set(request) - {"nodes", "gpus_per_node"}:
+        raise SystemExit("resources supports nodes and gpus_per_node only")
+    nodes, count = request.get("nodes", 1), request.get("gpus_per_node")
+    if type(nodes) is not int or nodes not in (1, 2):
+        raise SystemExit("resources.nodes must be 1 or 2")
+    if type(count) is not int or not 1 <= count <= 64 or "mirror_hardwares" not in step:
+        raise SystemExit(
+            "GPU count must be a positive integer on a hardware-preset step"
+        )
+    return nodes, count
+
+
+def shared_pair_step(
+    merged: dict[str, Any], count: int, queue: str, minutes: int
+) -> None:
+    """The host hook owns allocation; a raw-host harness consumes the two grants."""
+    if merged.get("plugins"):
+        raise SystemExit(
+            "two-node sharing requires the paired host preset without plugins"
+        )
+    merged["agents"] = {"queue": queue}
+    merged["env"] = {
+        **merged.get("env", {}),
+        "AMD_CI_NODES": "2",
+        "AMD_CI_GPU_COUNT": str(count),
+    }
+    wrap_shared_command(
+        merged,
+        minutes,
+        ': "$${AMD_CI_JOB_LEASE:?two-node admission hook is missing}" &&\n',
+    )
+
+
 def shared_rocm_step(
     merged: dict[str, Any], count: int, queue: str, execution_minutes: int
 ) -> None:
     """Opt-in client of the host's GPU lease hook; never allocate in a PR script."""
-    if merged.get("env", {}).get("ROCM_CI_HOST_SCOPE") != "single":
-        raise SystemExit("shared GPU admission requires single-host scope")
     plugins = merged.get("plugins", [])
     if len(plugins) != 1 or set(plugins[0]) != {"docker#v5.14.0"}:
         raise SystemExit("shared GPU admission requires the Docker v5.14.0 preset")
@@ -127,13 +165,34 @@ def shared_rocm_step(
     for key in ("devices", "privileged", "ipc", "shm-size"):
         plugin.pop(key, None)
     environment = plugin.get("environment", [])
-    if not isinstance(environment, list) or not all(isinstance(e, str) for e in environment):
+    if not isinstance(environment, list) or not all(
+        isinstance(e, str) for e in environment
+    ):
         raise SystemExit("shared Docker environment must be a list of strings")
-    plugin["environment"] = list(dict.fromkeys([
-        *environment, "AMD_CI_GPU_LEASE_ID", "AMD_CI_GPU_COUNT",
-    ]))
+    plugin["environment"] = list(
+        dict.fromkeys(
+            [
+                *environment,
+                "AMD_CI_GPU_LEASE_ID",
+                "AMD_CI_GPU_COUNT",
+            ]
+        )
+    )
     merged["agents"] = {"queue": queue}
-    merged["env"] = {**merged.get("env", {}), "AMD_CI_GPU_COUNT": str(count)}
+    merged["env"] = {
+        **merged.get("env", {}),
+        "AMD_CI_NODES": "1",
+        "AMD_CI_GPU_COUNT": str(count),
+    }
+    wrap_shared_command(
+        merged,
+        execution_minutes,
+        ': "$${AMD_CI_GPU_LEASE_ID:?shared GPU admission hook is missing}" &&\n'
+        f"python3 -c {shlex.quote(SHARED_GPU_DEVICE_COUNT_CHECK)} &&\n",
+    )
+
+
+def wrap_shared_command(merged: dict[str, Any], minutes: int, preflight: str) -> None:
     if "command" in merged and "commands" in merged:
         raise SystemExit("shared GPU step must use command or commands, not both")
     command_key = "commands" if "commands" in merged else "command"
@@ -142,14 +201,12 @@ def shared_rocm_step(
         command = "\n".join(command)
     if not isinstance(command, str) or not command.strip():
         raise SystemExit("shared GPU step requires a non-empty command")
-    # Preserve the original execution budget separately from the six-hour
-    # shared-resource wait. The host supervisor also bounds lease lifetime.
-    merged["timeout_in_minutes"] = execution_minutes + 360 + 30  # lease wait + setup
+    # Keep execution separate from the six-hour lease wait and setup allowance.
+    merged["timeout_in_minutes"] = minutes + 360 + 30
     merged["command"] = (
-        ': "$${AMD_CI_GPU_LEASE_ID:?shared GPU admission hook is missing}" &&\n'
-        f"python3 -c {shlex.quote(SHARED_GPU_DEVICE_COUNT_CHECK)} &&\n"
-        f"timeout --signal=TERM --kill-after=60s {execution_minutes * 60} "
-        f"bash -euo pipefail -c {shlex.quote(command)}"
+        preflight
+        + f"timeout --signal=TERM --kill-after=60s {minutes * 60} "
+        + f"bash -euo pipefail -c {shlex.quote(command)}"
     )
 
 
@@ -165,7 +222,8 @@ def expand_steps(
         nested = step.get("steps")
         if isinstance(nested, list):
             step["steps"] = expand_steps(nested, presets, rocm_shared=rocm_shared)
-        shared_count = step.pop("shared_gpu_count", None)
+        request = job_resources(step)
+        nodes, shared_count = request if request else (1, None)
         execution_minutes = step.pop("shared_gpu_timeout_in_minutes", None)
         if execution_minutes is not None and (
             type(execution_minutes) is not int
@@ -174,15 +232,7 @@ def expand_steps(
         ):
             raise SystemExit(
                 "shared_gpu_timeout_in_minutes must be a positive integer "
-                "on a shared_gpu_count step"
-            )
-        if shared_count is not None and (
-            type(shared_count) is not int
-            or shared_count < 1
-            or "mirror_hardwares" not in step
-        ):
-            raise SystemExit(
-                "shared_gpu_count must be a positive integer on a hardware-preset step"
+                "on a resources step"
             )
         if "mirror_hardwares" not in step:
             expanded.append(step)
@@ -191,7 +241,9 @@ def expand_steps(
         name = step["mirror_hardwares"]
         label = _step_label(step)
         if not isinstance(name, str) or not name.strip():
-            raise SystemExit(f"mirror_hardwares must be a preset name in step {label!r}")
+            raise SystemExit(
+                f"mirror_hardwares must be a preset name in step {label!r}"
+            )
         if "agents" in step or "plugins" in step:
             raise SystemExit(
                 f"step {label!r} sets mirror_hardwares together with agents/plugins; "
@@ -200,9 +252,13 @@ def expand_steps(
         preset = presets.get(name)
         if preset is None:
             known = ", ".join(sorted(presets))
-            raise SystemExit(f"unknown mirror_hardwares {name!r} in step {label!r}; known: {known}")
+            raise SystemExit(
+                f"unknown mirror_hardwares {name!r} in step {label!r}; known: {known}"
+            )
 
-        merged = {key: value for key, value in step.items() if key != "mirror_hardwares"}
+        merged = {
+            key: value for key, value in step.items() if key != "mirror_hardwares"
+        }
         merged.update(copy.deepcopy(preset))
         if "env" in preset:
             step_env = step.get("env", {})
@@ -217,7 +273,33 @@ def expand_steps(
         if shared_count is not None and (
             not isinstance(shared_queue, str) or not shared_queue.strip()
         ):
-            raise SystemExit(f"hardware preset {name!r} does not declare shared_gpu_queue")
+            raise SystemExit(
+                f"hardware preset {name!r} does not declare shared_gpu_queue"
+            )
+        backend = preset.get("resource_backend")
+        merged.pop("resource_backend", None)
+        if "resource_backend" in step:
+            raise SystemExit("resource_backend belongs to the hardware preset")
+        env = merged.get("env", {})
+        if not isinstance(env, dict):
+            raise SystemExit("step env must be a mapping")
+        if any(
+            key in env
+            for key in ("ROCM_CI_HOST_SCOPE", "AMD_CI_NODES", "AMD_CI_GPU_COUNT")
+        ):
+            raise SystemExit(
+                "declare job resources instead of resource environment variables"
+            )
+        if backend == "rocm" and request is None:
+            merged["env"] = {**env, "AMD_CI_NODES": "2"}
+        if request:
+            if backend != "rocm":
+                raise SystemExit("hardware preset does not support job resources")
+            merged["env"] = {
+                **env,
+                "AMD_CI_NODES": str(request[0]),
+                "AMD_CI_GPU_COUNT": str(request[1]),
+            }
         if CUDA_HF_TOKEN_ENV in _preset_env_names(preset):
             _prepend_hf_token_export(merged)
         if "retry" in step:
@@ -229,7 +311,10 @@ def expand_steps(
                 raise SystemExit(
                     "shared GPU execution timeout must be a positive integer"
                 )
-            shared_rocm_step(merged, shared_count, shared_queue, execution_minutes)
+            if nodes == 1:
+                shared_rocm_step(merged, shared_count, shared_queue, execution_minutes)
+            else:
+                shared_pair_step(merged, shared_count, shared_queue, execution_minutes)
         expanded.append(merged)
     return expanded
 
