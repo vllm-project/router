@@ -1,4 +1,4 @@
-//! Native P/D adapter for optional Prefill bypass.
+//! Prefill bypass policy and dispatch for native vLLM P/D.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -8,29 +8,264 @@ use axum::{
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::super::{
+    dp_utils,
     pd_kv_state::PdKvState,
     pd_router::select_decode_stage,
     pd_types::{error_chain, Loads, PdAttempt, PdEndpoint, PdLoadManager, PdRequestContext, Stage},
-};
-use super::prefill_bypass::{
-    grpc_rejected, http_rejected, PdPrefillBypassConfig, PrefillBypass, PrefillEstimate,
-    ERROR_HEADER,
 };
 use super::{
     grpc_decode_outcome, own_grpc_decode, read_response_body, record_grpc_decode_stream_failure,
     response_with_body, DecodeCommitInput, DecodePoolSource, PDRouterError, ResponseBody,
     ServiceType, VllmPDRouter, NAMED_LORA_FIELD, PD_BUFFERED_BODY_LIMIT_BYTES,
 };
-use crate::backend::PreparedRequest;
+use crate::backend::{preprocess::http_cache_read_fallback, PreparedRequest};
 use crate::config::{KvConnector, PolicyConfig, RouterConfig};
 use crate::core::Worker;
 use crate::metrics::RouterMetrics;
+use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::{kv_aware_ops, LoadBalancingPolicy, PromptHashes};
 use crate::routers::{header_utils, RouterTrait};
+
+const DEFAULT_LOCAL_PREFILL_LIMIT: usize = 2048;
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum PdPrefillBypassPolicy {
+    #[default]
+    #[value(name = "short_suffix")]
+    ShortSuffix,
+    #[value(name = "busy_prefill")]
+    BusyPrefill,
+    #[value(name = "short_suffix_or_busy_prefill")]
+    ShortSuffixOrBusyPrefill,
+}
+
+impl PdPrefillBypassPolicy {
+    fn uses_prefill_load(self) -> bool {
+        self != Self::ShortSuffix
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PdPrefillBypassConfig {
+    /// Enable Prefill bypass with the default thresholds.
+    pub enabled: bool,
+    /// Override the local prefill token limit (default 2048 when enabled). Zero disables bypass.
+    pub max_tokens: Option<usize>,
+    /// Maximum fraction of the input left to prefill in the suffix check.
+    pub max_ratio: f64,
+    /// Policy used to decide whether to bypass Prefill.
+    pub policy: PdPrefillBypassPolicy,
+    /// Minimum number of other Prefill requests for Prefill to be busy.
+    pub p_busy_requests: Option<usize>,
+    /// Minimum fraction of the Prefill token capacity occupied by other requests.
+    pub p_busy_token_ratio: Option<f64>,
+    /// Configured token capacity per Prefill rank.
+    pub p_token_capacity: Option<u64>,
+}
+
+impl Default for PdPrefillBypassConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_tokens: None,
+            max_ratio: 0.7,
+            policy: PdPrefillBypassPolicy::ShortSuffix,
+            p_busy_requests: None,
+            p_busy_token_ratio: None,
+            p_token_capacity: None,
+        }
+    }
+}
+
+impl PdPrefillBypassConfig {
+    fn token_limit(self) -> usize {
+        self.max_tokens.unwrap_or(DEFAULT_LOCAL_PREFILL_LIMIT)
+    }
+}
+
+/// Estimated prompt and remaining work, based on verified Decode-local KV.
+#[derive(Clone, Copy)]
+struct PrefillEstimate {
+    prompt_tokens: usize,
+    remaining_tokens: usize,
+}
+
+/// Validated, enabled Prefill bypass policy.
+#[derive(Debug)]
+pub(crate) struct PrefillBypass {
+    config: PdPrefillBypassConfig,
+}
+
+impl PrefillBypass {
+    fn from_config(config: PdPrefillBypassConfig) -> Result<Option<Self>, String> {
+        let enabled = (config.enabled || config.max_tokens.is_some()) && config.token_limit() > 0;
+        if !(0.0 < config.max_ratio && config.max_ratio <= 1.0) {
+            return Err("pd-prefill-bypass-max-ratio must be in (0, 1]".into());
+        }
+        match (config.p_busy_token_ratio, config.p_token_capacity) {
+            (Some(ratio), Some(capacity)) => {
+                if !(0.0 < ratio && ratio <= 1.0) {
+                    return Err("pd-prefill-bypass-p-busy-token-ratio must be in (0, 1]".into());
+                }
+                if capacity == 0 {
+                    return Err("pd-prefill-bypass-p-token-capacity must be positive".into());
+                }
+                if config.p_busy_requests.is_some() {
+                    return Err("pd-prefill-bypass-p-busy-requests and pd-prefill-bypass-p-busy-token-ratio are mutually exclusive".into());
+                }
+            }
+            (None, None) => {
+                if enabled && config.policy.uses_prefill_load() && config.p_busy_requests.unwrap_or(0) == 0 {
+                    return Err("the prefill bypass load policy requires pd-prefill-bypass-p-busy-requests or pd-prefill-bypass-p-busy-token-ratio with pd-prefill-bypass-p-token-capacity".into());
+                }
+            }
+            _ => return Err("pd-prefill-bypass-p-busy-token-ratio and pd-prefill-bypass-p-token-capacity must be set together".into()),
+        }
+        Ok(enabled.then_some(Self { config }))
+    }
+
+    fn needs_prefill_load(&self) -> bool {
+        self.config.policy.uses_prefill_load()
+    }
+
+    /// A caller should supply a request with compatible local-prefill semantics
+    /// before looking up KV.
+    fn eligible_request(path: &str, request: &Value) -> bool {
+        http_cache_read_fallback(request).is_none() && eligible_request(path, request)
+    }
+
+    fn within_limit(&self, estimate: PrefillEstimate) -> bool {
+        estimate.remaining_tokens < estimate.prompt_tokens
+            && estimate.remaining_tokens < self.config.token_limit()
+    }
+
+    fn transfer_params(&self) -> Value {
+        // The worker's maximum is inclusive. The router's threshold is exclusive.
+        local_params(self.config.token_limit() - 1)
+    }
+
+    /// Check the caller's verified local KV and load observed at dispatch.
+    /// Load counts exclude this request's own reservations.
+    fn allows(
+        &self,
+        estimate: PrefillEstimate,
+        decode_idle: bool,
+        other_prefills: Option<usize>,
+        other_prefill_tokens: Option<u64>,
+    ) -> bool {
+        if !decode_idle || !self.within_limit(estimate) {
+            return false;
+        }
+        let suffix = (estimate.remaining_tokens as f64)
+            < self.config.max_ratio * estimate.prompt_tokens as f64;
+        let busy = self
+            .config
+            .p_busy_requests
+            .zip(other_prefills)
+            .is_some_and(|(threshold, count)| count >= threshold)
+            || self
+                .config
+                .p_busy_token_ratio
+                .zip(self.config.p_token_capacity)
+                .zip(other_prefill_tokens)
+                .is_some_and(|((threshold, capacity), tokens)| {
+                    tokens as f64 / capacity as f64 >= threshold
+                });
+        match self.config.policy {
+            PdPrefillBypassPolicy::ShortSuffix => suffix,
+            PdPrefillBypassPolicy::BusyPrefill => busy,
+            PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill => suffix || busy,
+        }
+    }
+}
+
+fn eligible_request(path: &str, request: &Value) -> bool {
+    if ["kv_transfer_params", "ec_transfer_params", "prompt_embeds"]
+        .iter()
+        .any(|key| request.get(key).is_some_and(|value| !value.is_null()))
+        || ["n", "best_of"].iter().any(|key| {
+            request
+                .get(key)
+                .is_some_and(|value| !value.is_null() && value.as_u64() != Some(1))
+        })
+        || ["use_beam_search", "echo"]
+            .iter()
+            .any(|key| request.get(key).and_then(Value::as_bool) == Some(true))
+        || ["logprobs", "top_logprobs"].iter().any(|key| {
+            request
+                .get(key)
+                .is_some_and(|value| !matches!(value, Value::Null | Value::Bool(false)))
+        })
+    {
+        return false;
+    }
+    match path {
+        "/v1/chat/completions" => request
+            .get("messages")
+            .and_then(Value::as_array)
+            .is_some_and(|messages| {
+                !messages.is_empty()
+                    && messages.iter().all(|message| {
+                        ["tool_calls", "function_call"]
+                            .iter()
+                            .all(|key| message.get(key).is_none_or(Value::is_null))
+                            && message.get("content").is_some_and(|content| {
+                                content.is_string()
+                                    || content.as_array().is_some_and(|parts| {
+                                        !parts.is_empty()
+                                            && parts.iter().all(|part| {
+                                                part.get("type").and_then(Value::as_str)
+                                                    == Some("text")
+                                            })
+                                    })
+                            })
+                    })
+            }),
+        "/v1/completions" => request.get("prompt").is_some_and(|prompt| {
+            prompt.is_string()
+                || prompt.as_array().is_some_and(|tokens| {
+                    !tokens.is_empty() && tokens.iter().all(|token| token.as_u64().is_some())
+                })
+        }),
+        _ => false,
+    }
+}
+
+const LIMIT_FIELD: &str = "max_local_prefill_tokens";
+const ERROR_CODE: &str = "local_prefill_limit_exceeded";
+const ERROR_HEADER: &str = "x-vllm-error-code";
+
+fn http_rejected(status: http::StatusCode, headers: &http::HeaderMap) -> bool {
+    status == http::StatusCode::UNPROCESSABLE_ENTITY
+        && headers
+            .get(ERROR_HEADER)
+            .and_then(|value| value.to_str().ok())
+            == Some(ERROR_CODE)
+}
+
+fn local_params(limit: usize) -> Value {
+    serde_json::json!({
+        "do_remote_prefill": false,
+        "do_remote_decode": false,
+        (LIMIT_FIELD): limit,
+    })
+}
+
+fn grpc_rejected(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::FailedPrecondition
+        && status
+            .metadata()
+            .get(ERROR_HEADER)
+            .and_then(|value| value.to_str().ok())
+            == Some(ERROR_CODE)
+}
 
 pub(crate) fn prepare_prefill_bypass(
     config: PdPrefillBypassConfig,
@@ -64,11 +299,11 @@ pub(crate) fn install_prefill_bypass(
         .set_prefill_bypass(feature)
 }
 
-pub(super) struct SelectedPair<'a> {
-    pub(super) prefill: &'a Arc<dyn Worker>,
-    pub(super) decode: &'a Arc<dyn Worker>,
-    pub(super) attempt: &'a PdAttempt,
-    pub(super) commit: Option<&'a DecodeCommitInput>,
+struct SelectedPair<'a> {
+    prefill: &'a Arc<dyn Worker>,
+    decode: &'a Arc<dyn Worker>,
+    attempt: &'a PdAttempt,
+    commit: Option<&'a DecodeCommitInput>,
 }
 
 #[derive(Clone, Copy)]
@@ -165,23 +400,69 @@ impl VllmPDRouter {
         .map(|response| attempt.track_response(response))
     }
 
-    pub(super) async fn try_grpc_prefill_bypass(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn process_native_grpc_pair(
         &self,
+        prepared: PreparedRequest,
+        prefill: Arc<dyn Worker>,
+        decode: Arc<dyn Worker>,
+        path: &str,
+        attempt: &PdAttempt,
+        commit: Option<&DecodeCommitInput>,
         request: &Value,
+        headers: Option<&HeaderMap>,
+        prompts: &Arc<[Vec<u32>]>,
+    ) -> Response {
+        let input = BeforePrefill {
+            request,
+            path,
+            headers,
+            transport: Transport::Grpc {
+                prepared: &prepared,
+                prompts,
+            },
+        };
+        let pair = SelectedPair {
+            prefill: &prefill,
+            decode: &decode,
+            attempt,
+            commit,
+        };
+        if let Some(response) = self.try_prefill_bypass(input, pair).await {
+            return response;
+        }
+        self.process_grpc_two_stage(
+            prepared, prefill, decode, path, attempt, commit, request, headers,
+        )
+        .await
+    }
+
+    /// Use the same HTTP Decode request setup for bypass and split dispatch.
+    pub(super) async fn send_http_decode(
+        &self,
+        url: &str,
+        rank: Option<usize>,
+        request_id: &str,
         path: &str,
         headers: Option<&HeaderMap>,
-        prepared: &PreparedRequest,
-        prompts: &Arc<[Vec<u32>]>,
-        pair: SelectedPair<'_>,
-    ) -> Option<Response> {
-        self.try_prefill_bypass(
-            BeforePrefill {
-                request,
-                path,
-                headers,
-                transport: Transport::Grpc { prepared, prompts },
+        request: &Value,
+    ) -> reqwest::Result<reqwest::Response> {
+        let builder = self
+            .pd_router
+            .client
+            .post(url)
+            .bearer_auth(std::env::var("OPENAI_API_KEY").unwrap_or_default())
+            .header("X-Request-Id", request_id)
+            .json(request);
+        otel_http::send_client_request(
+            dp_utils::add_dp_rank_header(builder, rank),
+            headers,
+            ClientRequestOptions {
+                method: "POST",
+                url,
+                route: Some(path),
+                request_phase: Some("decode"),
             },
-            pair,
         )
         .await
     }
@@ -538,6 +819,162 @@ mod tests {
     use super::*;
     use crate::routers::http::pd_types::{PdSelection, StageDecision};
 
+    #[test]
+    fn opt_in_defaults_require_both_suffix_thresholds() {
+        let mut config = PdPrefillBypassConfig::default();
+        assert!(PrefillBypass::from_config(config).unwrap().is_none());
+        config.enabled = true;
+        let bypass = PrefillBypass::from_config(config).unwrap().unwrap();
+        assert_eq!(bypass.transfer_params()[LIMIT_FIELD], 2047);
+        let mut estimate = PrefillEstimate {
+            prompt_tokens: 10_000,
+            remaining_tokens: 2047,
+        };
+        assert!(bypass.allows(estimate, true, None, None));
+        assert!(!bypass.allows(estimate, false, None, None));
+        estimate.remaining_tokens = 2048;
+        assert!(!bypass.allows(estimate, true, None, None));
+        estimate.prompt_tokens = 1000;
+        estimate.remaining_tokens = 699;
+        assert!(bypass.allows(estimate, true, None, None));
+        estimate.remaining_tokens = 700;
+        assert!(!bypass.allows(estimate, true, None, None));
+        config.max_tokens = Some(0);
+        assert!(PrefillBypass::from_config(config).unwrap().is_none());
+    }
+
+    #[test]
+    fn validates_configuration_before_installation() {
+        let config = PdPrefillBypassConfig {
+            max_ratio: 0.0,
+            ..Default::default()
+        };
+        assert!(PrefillBypass::from_config(config).is_err());
+
+        let config = PdPrefillBypassConfig {
+            policy: PdPrefillBypassPolicy::BusyPrefill,
+            max_tokens: Some(8),
+            ..Default::default()
+        };
+        assert!(PrefillBypass::from_config(config).is_err());
+        let configured = PdPrefillBypassConfig {
+            p_busy_requests: Some(1),
+            ..config
+        };
+        assert!(PrefillBypass::from_config(configured).unwrap().is_some());
+    }
+
+    #[test]
+    fn validates_token_load_options() {
+        let config = PdPrefillBypassConfig {
+            enabled: true,
+            policy: PdPrefillBypassPolicy::BusyPrefill,
+            p_busy_token_ratio: Some(0.8),
+            p_token_capacity: Some(8192),
+            ..Default::default()
+        };
+        assert!(PrefillBypass::from_config(config).unwrap().is_some());
+        for invalid in [
+            PdPrefillBypassConfig {
+                p_token_capacity: None,
+                ..config
+            },
+            PdPrefillBypassConfig {
+                p_busy_token_ratio: None,
+                ..config
+            },
+            PdPrefillBypassConfig {
+                p_token_capacity: Some(0),
+                ..config
+            },
+            PdPrefillBypassConfig {
+                p_busy_token_ratio: Some(1.1),
+                ..config
+            },
+            PdPrefillBypassConfig {
+                p_busy_requests: Some(1),
+                ..config
+            },
+        ] {
+            assert!(PrefillBypass::from_config(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn policy_respects_ratio_load_and_hard_limit() {
+        let mut config = PdPrefillBypassConfig {
+            max_tokens: Some(256),
+            max_ratio: 0.25,
+            p_busy_requests: Some(4),
+            ..Default::default()
+        };
+        let mut estimate = PrefillEstimate {
+            prompt_tokens: 400,
+            remaining_tokens: 99,
+        };
+        assert!(PrefillBypass { config }.allows(estimate, true, None, None));
+        estimate.remaining_tokens = 150;
+        assert!(!PrefillBypass { config }.allows(estimate, true, Some(4), None));
+        config.policy = PdPrefillBypassPolicy::BusyPrefill;
+        assert!(!PrefillBypass { config }.allows(estimate, true, Some(3), None));
+        assert!(PrefillBypass { config }.allows(estimate, true, Some(4), None));
+        assert!(!PrefillBypass { config }.allows(estimate, true, None, None));
+        config.policy = PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill;
+        assert!(PrefillBypass { config }.allows(estimate, true, Some(4), None));
+        estimate.remaining_tokens = 99;
+        assert!(PrefillBypass { config }.allows(estimate, true, None, None));
+        estimate.remaining_tokens = 255;
+        assert!(PrefillBypass { config }.allows(estimate, true, Some(4), None));
+        estimate.remaining_tokens = 256;
+        assert!(!PrefillBypass { config }.allows(estimate, true, Some(4), None));
+        estimate.remaining_tokens = estimate.prompt_tokens;
+        assert!(!PrefillBypass { config }.allows(estimate, true, Some(4), None));
+        config.max_tokens = Some(0);
+        assert!(PrefillBypass::from_config(config).unwrap().is_none());
+    }
+
+    #[test]
+    fn bypass_only_accepts_single_text_requests_without_handoff() {
+        let request = serde_json::json!({"prompt":[1,2,3]});
+        assert!(PrefillBypass::eligible_request("/v1/completions", &request));
+        for request in [
+            serde_json::json!({"prompt":"text","n":2}),
+            serde_json::json!({"prompt":"text","echo":true}),
+            serde_json::json!({"prompt":"text","logprobs":0}),
+            serde_json::json!({"prompt":["a","b"]}),
+            serde_json::json!({"prompt":"text","kv_transfer_params":{}}),
+            serde_json::json!({"prompt":"text","prompt_embeds":[]}),
+        ] {
+            assert!(!PrefillBypass::eligible_request(
+                "/v1/completions",
+                &request
+            ));
+        }
+        assert!(PrefillBypass::eligible_request(
+            "/v1/completions",
+            &serde_json::json!({"prompt":"text","echo":false,"logprobs":null})
+        ));
+        for request in [
+            serde_json::json!({"messages":[{"content":"text"}],"logprobs":true}),
+            serde_json::json!({"messages":[{"content":"text"}],"top_logprobs":1}),
+            serde_json::json!({"messages":[{"role":"assistant","content":"text","tool_calls":[{"id":"call"}]}]}),
+        ] {
+            assert!(!PrefillBypass::eligible_request(
+                "/v1/chat/completions",
+                &request
+            ));
+        }
+        for content in [
+            serde_json::json!([]),
+            serde_json::json!([{"type": "image_url"}]),
+        ] {
+            assert!(!PrefillBypass::eligible_request(
+                "/v1/chat/completions",
+                &serde_json::json!({"messages": [{"content": content}]})
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn split_retry_marker_is_local_to_its_future() {
         let (entered, in_retry) = tokio::sync::oneshot::channel();
@@ -662,7 +1099,7 @@ mod tests {
         };
         let bypass = PrefillBypass::from_config(PdPrefillBypassConfig {
             enabled: true,
-            policy: super::super::PdPrefillBypassPolicy::BusyPrefill,
+            policy: PdPrefillBypassPolicy::BusyPrefill,
             p_busy_token_ratio: Some(0.8),
             p_token_capacity: Some(10),
             ..Default::default()

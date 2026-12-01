@@ -40,12 +40,11 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-mod native_prefill_bypass;
-pub(super) mod prefill_bypass;
+#[path = "prefill_bypass.rs"]
+mod prefill_bypass;
 
-use native_prefill_bypass::SelectedPair;
-pub(crate) use native_prefill_bypass::{install_prefill_bypass, prepare_prefill_bypass};
 use prefill_bypass::PrefillBypass;
+pub(crate) use prefill_bypass::{install_prefill_bypass, prepare_prefill_bypass};
 pub use prefill_bypass::{PdPrefillBypassConfig, PdPrefillBypassPolicy};
 
 type ProgramPrefillCandidate = (String, Arc<dyn Worker>);
@@ -2332,26 +2331,8 @@ impl VllmPDRouter {
                 Some(router_prompts.clone()),
             )
         });
-        if let Some(response) = self
-            .try_grpc_prefill_bypass(
-                &request_json,
-                path,
-                headers,
-                &prepared,
-                &router_prompts,
-                SelectedPair {
-                    prefill: &prefill_worker,
-                    decode: &decode_worker,
-                    attempt: &attempt,
-                    commit: commit.as_ref(),
-                },
-            )
-            .await
-        {
-            return attempt.track_response(response);
-        }
         let response = self
-            .process_grpc_two_stage(
+            .process_native_grpc_pair(
                 prepared,
                 prefill_worker,
                 decode_worker,
@@ -2360,6 +2341,7 @@ impl VllmPDRouter {
                 commit.as_ref(),
                 &request_json,
                 headers,
+                &router_prompts,
             )
             .await;
         attempt.track_response(response)
@@ -2772,35 +2754,6 @@ impl VllmPDRouter {
         )
         .await
         .map_err(|message| PDRouterError::NetworkError { message })
-    }
-
-    async fn send_http_decode(
-        &self,
-        url: &str,
-        rank: Option<usize>,
-        request_id: &str,
-        path: &str,
-        headers: Option<&HeaderMap>,
-        request: &Value,
-    ) -> reqwest::Result<reqwest::Response> {
-        let builder = self
-            .pd_router
-            .client
-            .post(url)
-            .bearer_auth(std::env::var("OPENAI_API_KEY").unwrap_or_default())
-            .header("X-Request-Id", request_id)
-            .json(request);
-        otel_http::send_client_request(
-            dp_utils::add_dp_rank_header(builder, rank),
-            headers,
-            ClientRequestOptions {
-                method: "POST",
-                url,
-                route: Some(path),
-                request_phase: Some("decode"),
-            },
-        )
-        .await
     }
 
     /// P/D dispatch on `grpc://` pools for chat and token-id completions. The connector JSON is the same as on the

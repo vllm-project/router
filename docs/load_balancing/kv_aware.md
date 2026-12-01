@@ -176,34 +176,28 @@ For KV-aware Decode, add `--decode-policy kv_aware` and run the event setup on D
 
 #### Prefill bypass
 
-Sequential NIXL P/D with `kv_aware` Decode can send an eligible text request
-with `n=1` directly to Decode. The selected Decode rank must support local
-prefill, have verified reusable KV on device, and have no other pending or
-active Decode requests in Router. Requests that fail a required check use P→D.
-Prompt echo, logprobs, and tool calls in the message history also use P→D.
+Add `--pd-prefill-bypass` to enable bypass. It is off by default and works with
+sequential NIXL P/D, `--decode-policy kv_aware`, and HTTP or gRPC Decode workers
+that report their own KV event sources and support local prefill. Router uses
+standard P/D for Decode workers configured with `--pd-kv-events`.
 
-##### Enable and choose a policy
+Eligible text requests with `n=1` can go directly to an idle Decode worker
+that can reuse the prompt prefix. Every policy requires fewer than 2,048
+uncached tokens by default. Set `--pd-prefill-bypass-max-tokens` to change the
+limit or set it to `0` to disable bypass.
 
-- `--pd-prefill-bypass` is off by default. Add it to the Router startup command to enable bypass.
-- `--pd-prefill-bypass-max-tokens` sets the exclusive limit for uncached tokens for every policy. The default limit is 2,048 when bypass is enabled. A positive value also enables bypass. `0` disables it.
+Use `--pd-prefill-bypass-policy` to choose when to bypass.
 
-Set `--pd-prefill-bypass-policy` to choose which check allows bypass.
+| Policy | When to bypass |
+| --- | --- |
+| `short_suffix` (default) | Less than 70% of the prompt is uncached. Adjust with `--pd-prefill-bypass-max-ratio`. |
+| `busy_prefill` | Prefill load reaches the configured threshold. |
+| `short_suffix_or_busy_prefill` | Either check passes. |
 
-| Policy | Check | Settings and defaults |
-| --- | --- | --- |
-| `short_suffix` (default) | Decode's uncached fraction is below the limit. | `--pd-prefill-bypass-max-ratio` defaults to `0.7` (70%). |
-| `busy_prefill` | The selected Prefill rank reaches its load threshold. | [Set a Prefill load threshold](#configure-prefill-load). It has no default. |
-| `short_suffix_or_busy_prefill` | Either check passes. | `--pd-prefill-bypass-max-ratio` defaults to `0.7`. Also set a [Prefill load threshold](#configure-prefill-load). |
-
-##### Configure Prefill load
-
-Choose one threshold for `busy_prefill` or `short_suffix_or_busy_prefill`.
-All three load flags are unset by default.
-
-- **Request count.** `--pd-prefill-bypass-p-busy-requests 4` marks the selected Prefill rank busy at four or more other requests.
-- **Token ratio.** Set `--pd-prefill-bypass-p-busy-token-ratio` (in `(0, 1]`) with `--pd-prefill-bypass-p-token-capacity` (a positive per-rank token budget). The rank is busy when estimated active Prefill tokens from other requests divided by capacity reaches the threshold.
-
-For example, append these flags to use the token ratio.
+For a load-based policy, set one threshold. For example,
+`--pd-prefill-bypass-p-busy-requests 4` means four or more other requests on
+the selected Prefill rank. To use the fraction of each rank's token budget
+instead, add these flags to the Router command.
 
 ```bash
 --pd-prefill-bypass \
@@ -212,43 +206,10 @@ For example, append these flags to use the token ratio.
 --pd-prefill-bypass-p-token-capacity 8192
 ```
 
-The example marks the rank busy at **6,554 active Prefill tokens**. Use the
-same per-rank budget for all P workers, such as their `--max-num-batched-tokens`.
-Router uses its token estimates after KV credit at admission. When another
-active request's work is unknown, the token ratio check fails. The combined
-policy can still pass the suffix check.
+This example marks a Prefill rank busy at 80% of its 8,192-token budget. Use the
+same per-rank budget for all Prefill workers.
 
 See [Prefill/decode CLI options](../cli_reference.md#prefilldecode-disaggregation).
-
-##### Fallback and worker contract
-
-The hook runs before Prefill dispatch. On a typed refusal, HTTP re-enters the
-Router's internal `route_transparent` method and gRPC re-enters
-`route_grpc_prepared`, each once with bypass disabled. The retry reruns P/D
-selection and dispatch within the original API request. Ingress middleware
-and its concurrency limiter run once. HTTP may render the prompt again,
-and gRPC reuses the prepared tokens.
-
-Bypass requires worker-reported KV event sources and
-`"nixl_pull_local_prefill": true` in the Decode worker's routing capabilities.
-Decode workers configured with `--pd-kv-events` use P→D even if their layout
-sets that capability. Decode workers specified by URL can bypass when Router
-discovers their event sources and capability from the worker.
-
-Router sends both remote transfer flags as `false` and sets
-`kv_transfer_params.max_local_prefill_tokens` to the configured limit minus
-one. Before generation, the worker must reject when the actual uncached token
-count exceeds this inclusive maximum. A configured limit of 2,048 therefore
-sends 2,047 and rejects 2,048 or more. The worker returns HTTP 422 or gRPC
-`FAILED_PRECONDITION` before opening the `GenerateStream` response, with
-`x-vllm-error-code: local_prefill_limit_exceeded`. Only this refusal triggers
-a fresh P/D attempt. Workers without the capability use the usual P/D path.
-
-The Router counter `vllm_router_pd_prefill_bypass_total` counts direct Decode
-dispatches by result (`accepted`, `refused`, or `failed`).
-`vllm_router_pd_decode_requests_total` counts worker dispatches, including both
-Decode calls on a refusal followed by a split. The completed split contributes
-one to `vllm_router_pd_requests_total`.
 
 ## Layout files
 
