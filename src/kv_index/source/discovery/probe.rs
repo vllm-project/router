@@ -41,12 +41,6 @@ impl WorkerDescriptor {
         self.hybrid.as_ref()
     }
 
-    pub(super) fn prefill_token_capacity(&self) -> Option<u64> {
-        self.server_info
-            .max_num_batched_tokens
-            .filter(|&tokens| tokens > 0)
-    }
-
     pub(super) fn has_nonplain_layout(&self) -> bool {
         self.hybrid
             .as_ref()
@@ -670,6 +664,37 @@ fn validate_worker_metadata(
     let size = discovered_block_size(&info).ok_or_else(|| format!("{path}: no block_size"))?;
     info!("kv_index {worker_url}: worker cache metadata from /{path} (block_size={size})");
     Ok(info)
+}
+
+pub(crate) async fn query_prefill_capacity(
+    client: &reqwest::Client,
+    worker_url: &str,
+    api_key: Option<&str>,
+) -> Option<u64> {
+    if crate::backend::is_grpc_url(worker_url) {
+        let info = get_grpc_server_info(worker_url, CONTROL_TIMEOUT)
+            .await
+            .ok()?;
+        return (info.max_batched_tokens > 0).then_some(info.max_batched_tokens);
+    }
+    tokio::time::timeout(CONTROL_TIMEOUT, async {
+        if let Some(capacity) =
+            query_worker_json::<ServerInfo>(client, worker_url, "get_server_info", true, api_key)
+                .await
+                .ok()
+                .and_then(|info| info.max_num_batched_tokens)
+                .filter(|&tokens| tokens > 0)
+        {
+            return Some(capacity);
+        }
+        query_server_info_json(client, worker_url, api_key)
+            .await
+            .ok()?
+            .0
+            .max_num_batched_tokens
+    })
+    .await
+    .ok()?
 }
 
 /// Engine configuration exposed by `vllm serve` behind `VLLM_SERVER_DEV_MODE=1`.

@@ -8,6 +8,7 @@ mod test_pd_routing {
     use vllm_router_rs::config::{
         CircuitBreakerConfig, ConnectionMode, PolicyConfig, RetryConfig, RouterConfig, RoutingMode,
     };
+    use vllm_router_rs::routers::http::vllm_pd_router::PdPrefillBypassPolicy;
     use vllm_router_rs::routers::RouterFactory;
 
     async fn mock_pd_router(
@@ -94,15 +95,20 @@ mod test_pd_routing {
 
     #[tokio::test]
     async fn http_pd_bypass_only_redispatches_after_tagged_refusal() {
-        verify_http_bypass_refusal(false).await;
+        verify_http_bypass(false, PdPrefillBypassPolicy::ShortSuffix).await;
     }
 
     #[tokio::test]
     async fn http_pd_bypass_refusal_readmits_through_discovery() {
-        verify_http_bypass_refusal(true).await;
+        verify_http_bypass(true, PdPrefillBypassPolicy::ShortSuffix).await;
     }
 
-    async fn verify_http_bypass_refusal(discovery: bool) {
+    #[tokio::test]
+    async fn http_pd_bypass_uses_reported_capacity_with_non_kv_prefill() {
+        verify_http_bypass(false, PdPrefillBypassPolicy::BusyPrefill).await;
+    }
+
+    async fn verify_http_bypass(discovery: bool, policy: PdPrefillBypassPolicy) {
         use crate::kv_fixture::{KvPublisher, TOPIC};
         use axum::{
             body::Body,
@@ -119,11 +125,10 @@ mod test_pd_routing {
         use std::pin::pin;
         use std::sync::{Arc, Mutex};
         use std::time::Duration;
+        use tokio::sync::Notify;
         use tower::ServiceExt;
         use vllm_router_rs::config::KvConnector;
-        use vllm_router_rs::routers::http::vllm_pd_router::{
-            PdPrefillBypassConfig, PdPrefillBypassPolicy,
-        };
+        use vllm_router_rs::routers::http::vllm_pd_router::PdPrefillBypassConfig;
         use vllm_router_rs::server::{build_app, AppContext, AppState};
 
         #[derive(Clone, Copy)]
@@ -135,6 +140,14 @@ mod test_pd_routing {
             Live,
         }
 
+        #[derive(Default)]
+        struct HeldPrefill {
+            entered: Notify,
+            release: Notify,
+        }
+
+        let busy_prefill = policy == PdPrefillBypassPolicy::BusyPrefill;
+        let held_prefill = Arc::new(HeldPrefill::default());
         let publisher = KvPublisher::bind();
         let mut layout = publisher.layout("mock-model", 16);
         layout.nixl_pull_local_prefill = Some(true);
@@ -152,6 +165,16 @@ mod test_pd_routing {
         let app = Router::new()
             .route("/p/health", get(|| async { "ok" }))
             .route("/d/health", get(|| async { "ok" }))
+            .route(
+                "/p/server_info",
+                get(|| async {
+                    Json(json!({"vllm_config": {
+                        "model_config": {"model": "mock-model"},
+                        "cache_config": {"block_size": 16},
+                        "scheduler_config": {"max_num_batched_tokens": 32},
+                    }}))
+                }),
+            )
             .route(
                 "/d/server_info",
                 get(|| async {
@@ -178,8 +201,13 @@ mod test_pd_routing {
                 post({
                     let calls = calls.clone();
                     let handoff = handoff.clone();
-                    move || async move {
+                    let held_prefill = held_prefill.clone();
+                    move |Json(body): Json<Value>| async move {
                         calls.lock().unwrap().push(("P", Value::Null));
+                        if body["user"] == "hold-prefill" {
+                            held_prefill.entered.notify_one();
+                            held_prefill.release.notified().await;
+                        }
                         Json(json!({"kv_transfer_params": handoff}))
                     }
                 }),
@@ -265,7 +293,7 @@ mod test_pd_routing {
         };
         let client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(if busy_prefill { 10 } else { 2 }))
             .build()
             .unwrap();
         // Exercise the API with one ingress slot and no queue.
@@ -277,7 +305,8 @@ mod test_pd_routing {
             .downcast_ref::<vllm_router_rs::routers::http::vllm_pd_router::VllmPDRouter>()
             .unwrap()
             .configure_prefill_bypass(PdPrefillBypassConfig {
-                policy: Some(PdPrefillBypassPolicy::ShortSuffix),
+                policy: Some(policy),
+                p_busy_token_ratio: busy_prefill.then_some(0.8),
                 ..Default::default()
             })
             .unwrap();
@@ -316,6 +345,44 @@ mod test_pd_routing {
         let request =
             json!({"model": "mock-model", "prompt": prompt, "max_tokens": 8, "stream": false});
         let direct = json!({"do_remote_prefill": false, "do_remote_decode": false, "max_local_prefill_tokens": 2047});
+
+        if busy_prefill {
+            // P has no KV events. One in-flight Prefill makes its reported
+            // 32-token capacity more than 80% occupied, with Decode still idle.
+            *decode_reply.lock().unwrap() = DecodeReply::Accepted;
+            let route =
+                |request| router.route_transparent(None, "/v1/completions", &Method::POST, request);
+            let mut held_request = request.clone();
+            held_request["user"] = json!("hold-prefill");
+            let verify_bypass = async {
+                tokio::time::timeout(Duration::from_secs(5), held_prefill.entered.notified())
+                    .await
+                    .expect("the idle P should receive the first request");
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let response = route(request.clone()).await;
+                        assert_eq!(response.status(), StatusCode::OK);
+                        if calls
+                            .lock()
+                            .unwrap()
+                            .last()
+                            .is_some_and(|(worker, params)| *worker == "D" && *params == direct)
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("reported Prefill capacity should enable direct Decode");
+                held_prefill.release.notify_one();
+            };
+            let (held_response, ()) = tokio::join!(route(held_request), verify_bypass);
+            assert_eq!(held_response.status(), StatusCode::OK);
+            assert_eq!(calls.lock().unwrap().last(), Some(&("D", handoff)));
+            server.abort();
+            return;
+        }
 
         let cases = [
             (DecodeReply::Tagged, StatusCode::OK, true),

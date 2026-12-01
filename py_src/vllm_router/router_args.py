@@ -113,7 +113,6 @@ class RouterArgs:
     pd_bypass_d_max_ratio: float = 0.7
     pd_bypass_policy: Optional[str] = None
     pd_bypass_p_busy_ratio: Optional[float] = None
-    pd_bypass_p_capacity: Optional[int] = None
 
     @staticmethod
     def add_cli_args(
@@ -265,12 +264,6 @@ class RouterArgs:
             type=float,
             default=RouterArgs.pd_bypass_p_busy_ratio,
             help="P-side busy threshold for active tokens as a fraction of the batch budget",
-        )
-        parser.add_argument(
-            f"--{prefix}pd-bypass-p-capacity",
-            type=int,
-            default=RouterArgs.pd_bypass_p_capacity,
-            help="P-side batch token budget per rank. Overrides the worker-reported value.",
         )
         parser.add_argument(
             f"--{prefix}kv-aware-session-affinity-ttl-secs",

@@ -221,9 +221,6 @@ struct CliArgs {
     /// P-side busy threshold for active tokens as a fraction of the batch budget.
     #[arg(long)]
     pd_bypass_p_busy_ratio: Option<f64>,
-    /// P-side batch token budget per rank. Overrides the worker-reported value.
-    #[arg(long)]
-    pd_bypass_p_capacity: Option<u64>,
     /// Static KV event publishers for regular kv_aware workers.
     #[arg(long = "kv-event-source", action = ArgAction::Append, value_name = "WORKER_URL=ENDPOINT[,ENDPOINT...]")]
     kv_event_source: Vec<String>,
@@ -750,7 +747,6 @@ impl CliArgs {
             max_ratio: self.pd_bypass_d_max_ratio,
             policy,
             p_busy_token_ratio: self.pd_bypass_p_busy_ratio,
-            p_token_capacity: self.pd_bypass_p_capacity,
         })
     }
 
@@ -1087,14 +1083,14 @@ mod tests {
             "vllm-router",
             "--pd-bypass-d-max-tokens",
             "256",
-            "--pd-bypass-p-capacity",
-            "8192",
+            "--pd-bypass-p-busy-ratio",
+            "0.8",
         ])
         .unwrap()
         .prefill_bypass_config()
         .unwrap();
         assert_eq!(thresholds_only.policy, None);
-        assert_eq!(thresholds_only.p_token_capacity, Some(8192));
+        assert_eq!(thresholds_only.p_busy_token_ratio, Some(0.8));
         let defaults =
             CliArgs::try_parse_from(["vllm-router", "--pd-bypass-policy", "short_suffix"])
                 .unwrap()

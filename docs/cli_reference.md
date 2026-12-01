@@ -142,11 +142,10 @@ PD stage using an explicit power-of-two policy needs two workers for that stage.
 | `--pd-bypass-policy` | `short_suffix, busy_prefill, short_suffix_or_busy_prefill` | unset | `short_suffix, busy_prefill, short_suffix_or_busy_prefill` | unset | **P/D policy.** Select a policy to enable Prefill bypass. Omit it to leave bypass off. |
 | `--pd-bypass-d-max-tokens` | `usize` | `2048` | `integer` | `2048` | **D.** Exclusive uncached token limit for every bypass policy. |
 | `--pd-bypass-d-max-ratio` | `f64` | `0.7` | `float` | `0.7` | **D.** Exclusive limit on the uncached fraction of the prompt, in `(0, 1]`. Applies to the short-suffix check. |
-| `--pd-bypass-p-busy-ratio` | `f64` | unset | `float` | unset | **P.** Optional finite, non-negative threshold for active Prefill tokens divided by the selected rank's batch token budget. |
-| `--pd-bypass-p-capacity` | `u64` | unset | `integer` | unset | **P.** Override the worker-reported batch token budget with a shared positive per-rank value. |
+| `--pd-bypass-p-busy-ratio` | `f64` | unset | `float` | unset | **P.** Optional finite, non-negative threshold for active Prefill tokens divided by the worker-reported batch token budget. |
 
-Pass the `--pd-bypass-*` options to Router. Set the worker's batch token
-budget with `--max-num-batched-tokens` on the vLLM Prefill worker.
+Pass the `--pd-bypass-*` options to Router. Router reads the batch token budget
+(`max_num_batched_tokens`) from the vLLM Prefill worker.
 
 PD workers can come from static URLs, vLLM ZMQ discovery, or Kubernetes
 discovery. When `--api-key` is set, initial and periodic HTTP health probes

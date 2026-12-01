@@ -1,13 +1,16 @@
 //! Prefill bypass policy and dispatch for native vLLM P/D.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::{
     body::Body,
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
 };
+use futures_util::{stream, StreamExt};
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -32,6 +35,7 @@ use crate::policies::{kv_aware_ops, LoadBalancingPolicy, PromptHashes};
 use crate::routers::{header_utils, RouterTrait};
 
 const DEFAULT_LOCAL_PREFILL_LIMIT: usize = 2048;
+const PREFILL_CAPACITY_REFRESH: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -61,8 +65,6 @@ pub struct PdPrefillBypassConfig {
     pub policy: Option<PdPrefillBypassPolicy>,
     /// Prefill is busy when active tokens exceed this fraction of its batch budget.
     pub p_busy_token_ratio: Option<f64>,
-    /// Override the per-rank batch token budget reported by the worker.
-    pub p_token_capacity: Option<u64>,
 }
 
 impl Default for PdPrefillBypassConfig {
@@ -72,7 +74,6 @@ impl Default for PdPrefillBypassConfig {
             max_ratio: 0.7,
             policy: None,
             p_busy_token_ratio: None,
-            p_token_capacity: None,
         }
     }
 }
@@ -94,6 +95,7 @@ struct PrefillEstimate {
 #[derive(Debug)]
 pub(crate) struct PrefillBypass {
     config: PdPrefillBypassConfig,
+    prefill_capacities: Arc<RwLock<HashMap<String, (u64, Instant)>>>,
 }
 
 impl PrefillBypass {
@@ -113,13 +115,13 @@ impl PrefillBypass {
         {
             return Err("pd-bypass-p-busy-ratio must be finite and non-negative".into());
         }
-        if config.p_token_capacity == Some(0) {
-            return Err("pd-bypass-p-capacity must be positive".into());
-        }
         if policy == PdPrefillBypassPolicy::BusyPrefill && config.p_busy_token_ratio.is_none() {
             return Ok(None);
         }
-        Ok(Some(Self { config }))
+        Ok(Some(Self {
+            config,
+            prefill_capacities: Arc::default(),
+        }))
     }
 
     fn needs_prefill_load(&self) -> bool {
@@ -128,6 +130,14 @@ impl PrefillBypass {
                 .config
                 .policy
                 .is_some_and(PdPrefillBypassPolicy::uses_prefill_load)
+    }
+
+    fn prefill_capacity(&self, worker: &dyn Worker) -> Option<u64> {
+        if !self.needs_prefill_load() {
+            return None;
+        }
+        let (capacity, observed_at) = *self.prefill_capacities.read().get(worker.base_url())?;
+        (observed_at.elapsed() <= 2 * PREFILL_CAPACITY_REFRESH).then_some(capacity)
     }
 
     /// A caller should supply a request with compatible local-prefill semantics
@@ -325,9 +335,56 @@ impl VllmPDRouter {
     }
 
     fn set_prefill_bypass(&self, feature: PrefillBypass) -> Result<(), String> {
+        let capacities = feature
+            .needs_prefill_load()
+            .then(|| Arc::downgrade(&feature.prefill_capacities));
         self.prefill_bypass
             .set(feature)
             .map_err(|_| "prefill bypass is already configured".to_string())?;
+        if let (Some(capacities), Some(state)) = (capacities, &self.pd_router.kv_state) {
+            let state = Arc::downgrade(state);
+            let workers = self.pd_router.worker_registry.clone();
+            let discovery = self.use_discovery.then(|| self.service_registry.clone());
+            let connector = self.kv_connector;
+            let dp_size = self.intra_node_data_parallel_size;
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(PREFILL_CAPACITY_REFRESH);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    interval.tick().await;
+                    let (Some(capacities), Some(state)) = (capacities.upgrade(), state.upgrade())
+                    else {
+                        break;
+                    };
+                    // Each worker reports the batch budget for its ranks. Capacity
+                    // discovery is independent of P's routing policy and KV events.
+                    let bases: HashSet<_> = match &discovery {
+                        Some(registry) => Self::expand_discovery_candidates(
+                            registry.get_instance_snapshots(ServiceType::Prefill),
+                            ServiceType::Prefill,
+                            connector,
+                            dp_size,
+                        )
+                        .unwrap_or_default(),
+                        None => workers.get_prefill_workers(),
+                    }
+                    .iter()
+                    .map(|worker| worker.base_url().to_owned())
+                    .collect();
+                    let state = state.as_ref();
+                    let current = stream::iter(bases)
+                        .map(|base| async move {
+                            let capacity = state.query_prefill_capacity(&base).await?;
+                            Some((base, (capacity, Instant::now())))
+                        })
+                        .buffer_unordered(8)
+                        .filter_map(futures_util::future::ready)
+                        .collect()
+                        .await;
+                    *capacities.write() = current;
+                }
+            });
+        }
         if self.use_discovery {
             if let Some(state) = &self.pd_router.kv_state {
                 let registry = self.service_registry.clone();
@@ -499,15 +556,8 @@ impl VllmPDRouter {
             .find(|worker| self.use_discovery || Arc::ptr_eq(worker, pair.decode))?;
         let prefill_endpoint = PdEndpoint::for_worker(pair.prefill.as_ref());
         let prefill_load = feature
-            .needs_prefill_load()
-            .then(|| {
-                feature
-                    .config
-                    .p_token_capacity
-                    .or_else(|| state.prefill_token_capacity(pair.prefill.as_ref()))
-                    .map(|capacity| (&prefill_endpoint, capacity))
-            })
-            .flatten();
+            .prefill_capacity(pair.prefill.as_ref())
+            .map(|capacity| (&prefill_endpoint, capacity));
         let attempt = pair.attempt;
         let allows = |loads: &Loads, reservation| {
             state.local_prefill_revision(worker.as_ref()) == Some(revision)
@@ -886,10 +936,6 @@ mod tests {
         assert!(PrefillBypass::from_config(config).unwrap().is_some());
         for invalid in [
             PdPrefillBypassConfig {
-                p_token_capacity: Some(0),
-                ..config
-            },
-            PdPrefillBypassConfig {
                 p_busy_token_ratio: Some(-0.1),
                 ..config
             },
@@ -904,34 +950,39 @@ mod tests {
 
     #[test]
     fn policy_respects_ratio_load_and_hard_limit() {
+        let allows = |config, estimate, ratio| {
+            PrefillBypass::from_config(config)
+                .unwrap()
+                .unwrap()
+                .allows(estimate, true, ratio)
+        };
         let mut config = PdPrefillBypassConfig {
             policy: Some(PdPrefillBypassPolicy::ShortSuffix),
             max_tokens: Some(256),
             max_ratio: 0.25,
             p_busy_token_ratio: Some(0.8),
-            ..Default::default()
         };
         let mut estimate = PrefillEstimate {
             prompt_tokens: 400,
             remaining_tokens: 99,
         };
-        assert!(PrefillBypass { config }.allows(estimate, true, None));
+        assert!(allows(config, estimate, None));
         estimate.remaining_tokens = 150;
-        assert!(!PrefillBypass { config }.allows(estimate, true, Some(0.9)));
+        assert!(!allows(config, estimate, Some(0.9)));
         config.policy = Some(PdPrefillBypassPolicy::BusyPrefill);
-        assert!(!PrefillBypass { config }.allows(estimate, true, Some(0.8)));
-        assert!(PrefillBypass { config }.allows(estimate, true, Some(0.9)));
-        assert!(!PrefillBypass { config }.allows(estimate, true, None));
+        assert!(!allows(config, estimate, Some(0.8)));
+        assert!(allows(config, estimate, Some(0.9)));
+        assert!(!allows(config, estimate, None));
         config.policy = Some(PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill);
-        assert!(PrefillBypass { config }.allows(estimate, true, Some(0.9)));
+        assert!(allows(config, estimate, Some(0.9)));
         estimate.remaining_tokens = 99;
-        assert!(PrefillBypass { config }.allows(estimate, true, None));
+        assert!(allows(config, estimate, None));
         estimate.remaining_tokens = 255;
-        assert!(PrefillBypass { config }.allows(estimate, true, Some(0.9)));
+        assert!(allows(config, estimate, Some(0.9)));
         estimate.remaining_tokens = 256;
-        assert!(!PrefillBypass { config }.allows(estimate, true, Some(0.9)));
+        assert!(!allows(config, estimate, Some(0.9)));
         estimate.remaining_tokens = estimate.prompt_tokens;
-        assert!(!PrefillBypass { config }.allows(estimate, true, Some(0.9)));
+        assert!(!allows(config, estimate, Some(0.9)));
     }
 
     #[test]
@@ -1101,7 +1152,6 @@ mod tests {
         let bypass = PrefillBypass::from_config(PdPrefillBypassConfig {
             policy: Some(PdPrefillBypassPolicy::BusyPrefill),
             p_busy_token_ratio: Some(0.8),
-            p_token_capacity: Some(10),
             ..Default::default()
         })
         .unwrap()

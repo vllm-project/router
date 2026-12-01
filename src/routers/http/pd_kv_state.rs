@@ -567,11 +567,13 @@ impl PdKvState {
         )
     }
 
-    pub(super) fn prefill_token_capacity(&self, worker: &dyn Worker) -> Option<u64> {
-        self.supervisor.prefill_token_capacity(
-            worker.base_url(),
-            u32::try_from(worker.dp_rank().unwrap_or(0)).ok()?,
+    pub(super) async fn query_prefill_capacity(&self, base: &str) -> Option<u64> {
+        crate::kv_index::discovery::query_prefill_capacity(
+            &self.client,
+            base,
+            self.api_key.as_deref(),
         )
+        .await
     }
 
     /// Marginal Decode context per candidate, priced against the KV index.

@@ -408,8 +408,7 @@ impl Router {
         pd_bypass_d_max_tokens = 2048,
         pd_bypass_d_max_ratio = 0.7,
         pd_bypass_policy = None,
-        pd_bypass_p_busy_ratio = None,
-        pd_bypass_p_capacity = None
+        pd_bypass_p_busy_ratio = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -495,7 +494,6 @@ impl Router {
         pd_bypass_d_max_ratio: f64,
         pd_bypass_policy: Option<String>,
         pd_bypass_p_busy_ratio: Option<f64>,
-        pd_bypass_p_capacity: Option<u64>,
     ) -> PyResult<Self> {
         if wasm_middleware_sha256
             .as_deref()
@@ -531,7 +529,6 @@ impl Router {
                     .transpose()
                     .map_err(pyo3::exceptions::PyValueError::new_err)?,
                 p_busy_token_ratio: pd_bypass_p_busy_ratio,
-                p_token_capacity: pd_bypass_p_capacity,
             },
             pd_kv_events,
             kv_event_source,

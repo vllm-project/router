@@ -39,7 +39,7 @@ use probe::{
     server_model_id,
 };
 pub use probe::{get_grpc_kv_event_sources, GrpcKvEventSourcesResponse};
-pub(crate) use probe::{inferred_lora_name, served_model_labels};
+pub(crate) use probe::{inferred_lora_name, query_prefill_capacity, served_model_labels};
 
 /// The worker-stable core of a cache identity. One indexer per key.
 ///
@@ -383,18 +383,6 @@ impl KvIndexSupervisor {
                 .is_some_and(|layout| layout.nixl_pull_local_prefill == Some(true))
             && info.ranks.contains(&rank))
         .then_some(state.revision)
-    }
-
-    pub(crate) fn prefill_token_capacity(&self, base: &str, rank: u32) -> Option<u64> {
-        let lifecycles = self.lifecycles.lock();
-        let lifecycle = lifecycles.get(base)?;
-        let state = lifecycle.state.lock();
-        if !lifecycle.trusted_at(&state, std::time::Instant::now)
-            || !state.info.as_ref()?.ranks.contains(&rank)
-        {
-            return None;
-        }
-        state.descriptor.as_ref()?.prefill_token_capacity()
     }
 
     /// Resolve a worker's declared sources, folding per-rank declarations
@@ -965,8 +953,6 @@ async fn discover_worker(
             model_id: model_id.as_ref().ok().and_then(Clone::clone),
             instance_id: (!server.instance_id.is_empty()).then_some(server.instance_id),
             kv_block_size: (server.kv_block_size != 0).then_some(server.kv_block_size),
-            max_num_batched_tokens: (server.max_batched_tokens > 0)
-                .then_some(server.max_batched_tokens),
             effective_attention_block_size: server
                 .effective_attention_block_size
                 .and_then(|size| u32::try_from(size).ok()),
