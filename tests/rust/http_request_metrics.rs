@@ -1217,6 +1217,8 @@ async fn pd_background_responses(metrics: &Metrics, connector: KvConnector) {
         ("queued", "failed", 0., 1., 0.),
         ("completed", "completed", 1., 0., 1.),
         ("completed", "failed", 0., 1., 0.),
+        ("cancelled", "completed", 0., 1., 1.),
+        ("cancelled", "failed", 0., 1., 0.),
     ] {
         let before = metrics.scrape().await;
         let background = p_status == "queued" || matches!(d_status, "queued" | "in_progress");
@@ -1236,7 +1238,7 @@ async fn pd_background_responses(metrics: &Metrics, connector: KvConnector) {
         };
         let reply = |id, status| {
             let mut body = json!({
-                "id":id,"object":"response","status":status,"background":background,"output":[],"usage":null
+                "id":id,"object":"response","status":status,"error":null,"background":background,"output":[],"usage":null
             });
             if status == "completed" {
                 body["usage"] = json!({"input_tokens":4,"output_tokens":2});

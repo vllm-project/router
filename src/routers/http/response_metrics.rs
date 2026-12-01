@@ -150,7 +150,7 @@ pub(super) fn usage(value: &Value) -> Option<Usage> {
     (input.is_some() || output.is_some()).then_some((input, output))
 }
 
-fn is_error(value: &Value) -> bool {
+pub(super) fn is_error(value: &Value) -> bool {
     value.get("error").is_some_and(|err| !err.is_null())
         || value.get("object").and_then(Value::as_str) == Some("error")
 }
@@ -164,7 +164,7 @@ fn reached_output_cap(route: &str, response: &Value) -> bool {
             == Some("max_output_tokens")
 }
 
-fn bad_response_status(route: &str, value: &Value) -> bool {
+pub(super) fn bad_response_status(route: &str, value: &Value) -> bool {
     match value.get("status").and_then(Value::as_str) {
         Some("failed" | "cancelled") => true,
         Some("incomplete") => !reached_output_cap(route, value),

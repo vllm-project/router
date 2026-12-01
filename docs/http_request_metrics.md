@@ -66,6 +66,8 @@ provide `ok` evidence. HTTP client rejection is `rejected`, 408/504 or a known
 transport deadline is `timeout`, and other known transport, status or
 protocol errors are `failed`. Cancellation alone is not handoff evidence.
 Non-terminal Responses JSON from either worker is not success evidence.
+A failed or cancelled Responses terminal status from Prefill is failure
+evidence, even when Decode returns a successful response to the client.
 An observed parallel P/D failure still counts if the client disconnects
 before the join completes. If both legs have reported a failure, Prefill
 determines the handoff result. An observed SSE failure still counts if the

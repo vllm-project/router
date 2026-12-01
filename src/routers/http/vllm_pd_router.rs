@@ -257,10 +257,10 @@ fn prefill_pins_commitment(
 const PD_BUFFERED_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_JSON_REWRITE_BYTES: usize = 8 * 1024 * 1024;
 
-fn prefill_acknowledged(value: &Value) -> bool {
+fn prefill_acknowledged(path: &str, value: &Value) -> bool {
     value.is_object()
-        && value.get("error").is_none_or(Value::is_null)
-        && value.get("object").and_then(Value::as_str) != Some("error")
+        && !super::response_metrics::is_error(value)
+        && (path != "/v1/responses" || !super::response_metrics::bad_response_status(path, value))
 }
 
 /// Prefill control metadata must fit in the buffer; Decode may stream the rest.
@@ -2579,6 +2579,11 @@ impl VllmPDRouter {
                 });
             }
         };
+        let handoff_failed = !prefill_acknowledged(path, &prefill_response_json);
+        if handoff_failed {
+            request_metrics::upstream_terminal();
+            Handoff::Failed.observed();
+        }
 
         if self.epd.is_some()
             && !matches!(self.kv_connector, KvConnector::Mooncake)
@@ -2728,7 +2733,9 @@ impl VllmPDRouter {
             Ok(resp) => resp,
             Err(e) => {
                 request_metrics::upstream_terminal();
-                Handoff::from_error(&e).observed();
+                if !handoff_failed {
+                    Handoff::from_error(&e).observed();
+                }
                 attempt.finish_decode();
                 let full_error = error_chain(&e);
                 let duration = start_time.elapsed();
@@ -2743,7 +2750,7 @@ impl VllmPDRouter {
         };
 
         Handoff::pending_after_prefill(
-            has_envelope && decode_response.status().is_success(),
+            has_envelope && !handoff_failed && decode_response.status().is_success(),
             !super::response_metrics::is_pending_response(path, &prefill_response_json),
         );
         self.handle_decode_response(
@@ -2756,7 +2763,7 @@ impl VllmPDRouter {
                 decode_base_url: &decode_base_url,
                 start_time,
                 request: &original_request,
-                handoff_failed: false,
+                handoff_failed,
             },
             &attempt,
         )
@@ -3150,7 +3157,10 @@ impl VllmPDRouter {
                 return Ok(ConcurrentPrefill::HttpError(status, content_type, bytes));
             }
             let response = serde_json::from_slice::<Value>(&bytes).ok();
-            if !response.as_ref().is_some_and(prefill_acknowledged) {
+            if !response
+                .as_ref()
+                .is_some_and(|response| prefill_acknowledged(path, response))
+            {
                 handoff.prefill(Handoff::Failed);
             }
             Ok::<_, PDRouterError>(ConcurrentPrefill::Ack(response))
@@ -3258,7 +3268,7 @@ impl VllmPDRouter {
 
         let prefill_ack = prefill_response_json
             .as_ref()
-            .is_some_and(prefill_acknowledged);
+            .is_some_and(|response| prefill_acknowledged(path, response));
         let prefill_pending = prefill_response_json
             .as_ref()
             .is_some_and(|value| super::response_metrics::is_pending_response(path, value));
