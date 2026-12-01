@@ -368,17 +368,24 @@ Buildkite provides these built-in variables:
 
 ## Docker Hub release credentials
 
-Docker publishing and nightly cleanup use the Buildkite secret
-`ROUTER_DOCKERHUB_TOKEN`, mapped to `RELEASE_DOCKERHUB_TOKEN` only on Docker jobs.
-Agents must support step-level secrets (Buildkite agent 3.106.0 or newer).
+Docker image build jobs on the x86_64 and ARM64 release queues push
+build-specific images to the public ECR repository configured as
+`RELEASE_ECR_REPO` in `release-pipeline.yml`. That repository must exist and
+the build agents' AWS identities must have permission to authenticate and
+push to it.
+
+Docker Hub publishing and nightly cleanup run on `small_cpu_queue_release`
+and use the Buildkite secret `ROUTER_DOCKERHUB_TOKEN`, mapped to
+`RELEASE_DOCKERHUB_TOKEN`. Agents on that queue must support step-level secrets
+(Buildkite agent 3.106.0 or newer).
 Configure an organization access token for `vllm/vllm-router` and use `vllm`
 as the Docker Hub username. Image Push grants image pull/push; Tag Admin
 grants tag listing/deletion for nightly cleanup. Do not grant access to
 other repositories or organization management.
 
 Restrict the secret's access policy to the immutable `router-release` pipeline
-ID, main or an approved version ref, and the CPU and ARM release queues. A job's `secrets` entry
-controls injection; the access policy controls whether other jobs may
+ID, main or an approved version ref, and `small_cpu_queue_release`. A job's
+`secrets` entry controls injection; the access policy controls whether other jobs may
 retrieve the secret. Protect release refs and pipeline settings as well.
 
 The cleanup script uses Docker Hub's `/v2/auth/token` exchange and

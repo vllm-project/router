@@ -6,9 +6,7 @@
 #   publish-release-images.sh release
 #   publish-release-images.sh nightly
 #
-# Expects per-arch images already pushed by the matching build steps:
-#   nightly:  vllm/vllm-router:nightly-{x86_64,aarch64}
-#   release:  vllm/vllm-router:v${RELEASE_VERSION}-{x86_64,aarch64}
+# Copies per-architecture images staged in ECR by the same Buildkite build.
 #
 # Nightly tags:  nightly, nightly-YYYYMMDD-<sha7>
 # Release tags:  latest, v${VERSION} (+ per-arch)
@@ -21,8 +19,6 @@ COMMIT="${BUILDKITE_COMMIT:-}"
 PRIMARY_TAGS=()
 EXTRA_MANIFEST_TAGS=()
 ARCH_TAG_BASE=""
-SRC_X86=""
-SRC_ARM=""
 
 case "${MODE}" in
   release)
@@ -38,8 +34,6 @@ case "${MODE}" in
     fi
     ARCH_TAG_BASE="v${RELEASE_VERSION}"
     PRIMARY_TAGS=("latest" "v${RELEASE_VERSION}")
-    SRC_X86="${DOCKERHUB_REPO}:v${RELEASE_VERSION}-x86_64"
-    SRC_ARM="${DOCKERHUB_REPO}:v${RELEASE_VERSION}-aarch64"
     ;;
   nightly)
     if [ -z "${COMMIT}" ]; then
@@ -49,14 +43,16 @@ case "${MODE}" in
     ARCH_TAG_BASE="nightly"
     PRIMARY_TAGS=("nightly")
     EXTRA_MANIFEST_TAGS=("nightly-$(date +%Y%m%d)-${COMMIT:0:7}")
-    SRC_X86="${DOCKERHUB_REPO}:nightly-x86_64"
-    SRC_ARM="${DOCKERHUB_REPO}:nightly-aarch64"
     ;;
   *)
     echo "Usage: $0 {release|nightly}"
     exit 2
     ;;
 esac
+
+STAGED_IMAGE="${RELEASE_ECR_REPO:?RELEASE_ECR_REPO is required}:${BUILDKITE_BUILD_ID:?BUILDKITE_BUILD_ID is required}"
+SRC_X86="${STAGED_IMAGE}-x86_64"
+SRC_ARM="${STAGED_IMAGE}-aarch64"
 
 echo "========================================"
 echo "Publishing ${MODE} images to ${DOCKERHUB_REPO}"
@@ -68,8 +64,14 @@ if [ ${#EXTRA_MANIFEST_TAGS[@]} -gt 0 ]; then
 fi
 echo "========================================"
 
-docker pull "${SRC_X86}"
-docker pull "${SRC_ARM}"
+docker pull --platform linux/amd64 "${SRC_X86}"
+docker pull --platform linux/arm64 "${SRC_ARM}"
+
+for arch in x86_64 aarch64; do
+  ARCH_IMAGE="${DOCKERHUB_REPO}:${ARCH_TAG_BASE}-${arch}"
+  docker tag "${STAGED_IMAGE}-${arch}" "${ARCH_IMAGE}"
+  docker push "${ARCH_IMAGE}"
+done
 
 publish_manifest() {
   local tag="$1"
