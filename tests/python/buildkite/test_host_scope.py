@@ -93,7 +93,10 @@ def test_real_rocm_jobs_declare_resources():
     for filename in ("test-ready.yml", "test-merge.yml", "test-nightly.yml"):
         source = yaml.safe_load((root / ".buildkite" / filename).read_text())
         expanded = yaml.safe_load(render(root / ".buildkite" / filename))
-        for original, result in zip(walk(source["steps"]), walk(expanded["steps"])):
+        original_steps = list(walk(source["steps"]))
+        expanded_steps = list(walk(expanded["steps"]))
+        assert len(original_steps) == len(expanded_steps)
+        for original, result in zip(original_steps, expanded_steps):
             if original.get("mirror_hardwares") in ("mi300_2", "mi300_rdma"):
                 assert result["env"]["AMD_CI_NODES"] == str(
                     original["resources"]["nodes"]
