@@ -1,10 +1,17 @@
-"""Worker argv and process start/stop for the perf suites.
+"""Start and stop worker and router processes.
 
 ``vllm_rs_serve_cmd``, ``vllm_serve_cmd``, and ``router_cmd`` build argv.
 Keyword arguments become flags, so each suite passes only the flags it needs.
-``launch_worker`` and ``launch_router`` start the processes. Callers decide
-when to start them. ``reserve_port`` and the ``release_*_port_holders``
-helpers keep an OS-assigned port until the process that binds it is started.
+``launch_worker`` and ``launch_router`` start those processes. ``launch_process``
+starts other logged child processes, such as benchmark replay, with the same
+environment inheritance.
+Multi-worker callers launch every process without ``ready_url``, then call
+``wait_workers_ready`` once for the group.
+``launch_vllm_http_worker`` starts a real vLLM HTTP worker for GPU tests.
+``reserve_port`` and the ``release_*_port_holders`` helpers keep an
+OS-assigned port until the process that binds it is started.
+``graceful_stop`` is the only teardown. Importing this module does not import
+vLLM; the worker command builder loads only when a worker is launched.
 """
 
 from __future__ import annotations
@@ -20,10 +27,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +49,11 @@ def _http_ok(url: str) -> bool:
 
 
 def _popen(
-    cmd: list[str], env: dict[str, str] | None, *, prefix: str
+    cmd: list[str],
+    env: dict[str, str] | None,
+    *,
+    prefix: str,
+    start_new_session: bool = False,
 ) -> subprocess.Popen:
     _progress(prefix, "launch: " + " ".join(cmd))
     logger.info("launch: %s", " ".join(cmd))
@@ -55,6 +67,7 @@ def _popen(
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
+        start_new_session=start_new_session,
     )
 
 
@@ -83,39 +96,71 @@ def _pipe(
     return thread
 
 
-def _wait_http(
+def wait_http(
     url: str,
     timeout: float,
     proc: subprocess.Popen,
     label: str,
     *,
     prefix: str,
+    interval: float = 2.0,
 ) -> None:
-    start = time.monotonic()
-    last_log = start
-    while time.monotonic() - start < timeout:
-        if proc.poll() is not None:
-            raise RuntimeError(
-                f"{label} exited early (code={proc.returncode}); see its log above"
-            )
-        if _http_ok(url):
-            _progress(
-                prefix,
-                f"{label} ready at {url} ({time.monotonic() - start:.0f}s)",
-            )
+    """Wait for an HTTP endpoint while its process is running."""
+    wait_workers_ready([(url, proc, label)], timeout, prefix=prefix, interval=interval)
+
+
+def wait_workers_ready(
+    workers: Iterable[tuple[str, subprocess.Popen, str]],
+    timeout: float,
+    *,
+    prefix: str,
+    interval: float = 2.0,
+) -> None:
+    """Wait for already-started ``(health_url, process, label)`` workers together.
+
+    All workers share one deadline. Watch every process for early exit, even
+    while a different worker is still loading. Callers own failure cleanup.
+    """
+    workers = list(workers)
+    pending = list(range(len(workers)))
+    started = time.monotonic()
+    last_log = started
+    while pending and time.monotonic() - started < timeout:
+        for _, proc, label in workers:
+            if proc.poll() is not None:
+                raise RuntimeError(
+                    f"{label} exited early (code={proc.returncode}); see its log above"
+                )
+        waiting = []
+        for index in pending:
+            url, _, label = workers[index]
+            if _http_ok(url):
+                _progress(
+                    prefix,
+                    f"{label} ready at {url} ({time.monotonic() - started:.0f}s)",
+                )
+            else:
+                waiting.append(index)
+        pending = waiting
+        if not pending:
             return
         now = time.monotonic()
         if now - last_log >= 30:
+            names = ", ".join(workers[index][2] for index in pending)
             _progress(
-                prefix, f"waiting for {url} ({now - start:.0f}s / {timeout:.0f}s)…"
+                prefix, f"waiting for {names} ({now - started:.0f}s / {timeout:.0f}s)"
             )
             last_log = now
-        time.sleep(2)
-    raise TimeoutError(f"{label} not ready at {url} within {timeout}s")
+        time.sleep(interval)
+    if pending:
+        names = ", ".join(
+            f"{workers[index][2]} at {workers[index][0]}" for index in pending
+        )
+        raise TimeoutError(f"workers not ready within {timeout}s: {names}")
 
 
 def graceful_stop(
-    proc: subprocess.Popen,
+    proc: subprocess.Popen | None,
     timeout: float = 120.0,
     *,
     process_group: bool = False,
@@ -125,8 +170,10 @@ def graceful_stop(
 
     Replay is started with ``start_new_session=True``. If its leader has
     already exited, the children can still hold ports, so that path still
-    sends ``SIGKILL`` to the group.
+    sends ``SIGKILL`` to the group. ``None`` is a no-op.
     """
+    if proc is None:
+        return
 
     if process_group:
         if proc.poll() is not None:
@@ -159,6 +206,31 @@ def graceful_stop(
         time.sleep(1)
     if proc.poll() is None:
         proc.kill()
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _stop_pid(pid: int, timeout: float) -> None:
+    if not _pid_alive(pid):
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    start = time.monotonic()
+    while _pid_alive(pid) and time.monotonic() - start < timeout:
+        time.sleep(1)
+    if _pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 def _stop_proc(
@@ -283,6 +355,25 @@ def _cli_flags(options: Mapping[str, Any]) -> list[str]:
     return args
 
 
+def stop_any(obj: object, timeout: float = 120.0) -> None:
+    """Stop a ``RunningProc``, a ``Popen``, a pid, or an object with ``.proc``."""
+    try:
+        if isinstance(obj, RunningProc):
+            obj.stop(timeout)
+            return
+        if isinstance(obj, subprocess.Popen):
+            graceful_stop(obj, timeout)
+            return
+        if isinstance(obj, int):
+            _stop_pid(obj, timeout)
+            return
+        proc = getattr(obj, "proc", None)
+        if isinstance(proc, subprocess.Popen):
+            graceful_stop(proc, timeout)
+    except Exception as exc:
+        logger.warning("failed to stop %r: %s", obj, exc)
+
+
 def vllm_rs_serve_cmd(
     binary: str,
     model: str,
@@ -354,7 +445,7 @@ def router_cmd(
     *,
     host: str,
     port: int,
-    worker_urls: str | Sequence[str],
+    worker_urls: str | Sequence[str] | None,
     worker_startup_timeout_secs: int,
     prometheus_host: str | None = None,
     prometheus_port: int | None = None,
@@ -363,20 +454,20 @@ def router_cmd(
     """``vllm-router`` argv.
 
     ``worker_urls`` is one URL or a list of URLs after a single
-    ``--worker-urls``. Other keyword arguments are appended as flags.
+    ``--worker-urls``, or None for PD routing. Other keyword arguments become flags.
     Prometheus flags are omitted when unset.
     """
 
-    urls = [worker_urls] if isinstance(worker_urls, str) else list(worker_urls)
     cmd = [
         binary,
         "--host",
         host,
         "--port",
         str(port),
-        "--worker-urls",
-        *urls,
     ]
+    if worker_urls is not None:
+        urls = [worker_urls] if isinstance(worker_urls, str) else worker_urls
+        cmd.extend(["--worker-urls", *urls])
     if prometheus_host:
         cmd.extend(["--prometheus-host", prometheus_host])
     if prometheus_port is not None:
@@ -408,6 +499,26 @@ def stream_process(
     )
 
 
+def launch_process(
+    cmd: list[str],
+    *,
+    label: str,
+    log_path: Path,
+    env: dict[str, str] | None = None,
+    log_prefix: str = "perf",
+    start_new_session: bool = False,
+) -> RunningProc:
+    """Start a logged process, inheriting the environment and applying overrides."""
+    proc = _popen(cmd, env, prefix=log_prefix, start_new_session=start_new_session)
+    try:
+        return stream_process(
+            proc, label=label, log_path=log_path, log_prefix=log_prefix
+        )
+    except BaseException:
+        graceful_stop(proc, process_group=start_new_session)
+        raise
+
+
 def launch_worker(
     cmd: list[str],
     *,
@@ -429,7 +540,7 @@ def launch_worker(
     thread = _pipe(proc, label, None, threading.Lock(), log_fp)
     try:
         if ready_url:
-            _wait_http(ready_url, timeout, proc, label, prefix=log_prefix)
+            wait_http(ready_url, timeout, proc, label, prefix=log_prefix)
         elif sleep_s > 0:
             time.sleep(sleep_s)
         if proc.poll() is not None:
@@ -471,7 +582,7 @@ def launch_router(
     proc = _popen(cmd, env, prefix=log_prefix)
     thread = _pipe(proc, "vllm-router", lines if keep_log else None, lock, log_fp)
     try:
-        _wait_http(
+        wait_http(
             router_url.rstrip("/") + "/health",
             timeout,
             proc,
@@ -497,3 +608,38 @@ def launch_router(
         lock=lock,
         log_fp=log_fp,
     )
+
+
+def _parse_http_url(base_url: str) -> tuple[str, str]:
+    parsed = urlparse(base_url)
+    return parsed.hostname or "127.0.0.1", (
+        str(parsed.port) if parsed.port is not None else ""
+    )
+
+
+def launch_vllm_http_worker(
+    model: str,
+    base_url: str,
+    *,
+    dp_size: int | None = None,
+    api_key: str | None = None,
+    base_gpu_id: int | None = 0,
+    label: str = "vllm",
+) -> RunningProc:
+    """Start one real vLLM HTTP worker. Callers wait for readiness themselves."""
+    from tools.e2e.vllm_test_compat import (
+        vllm_worker_command,
+        vllm_worker_popen_env,
+    )
+
+    host, port = _parse_http_url(base_url)
+    cmd = vllm_worker_command(
+        model,
+        host,
+        port,
+        dp_size=dp_size,
+        api_key=api_key,
+        base_gpu_id=base_gpu_id,
+    )
+    env = vllm_worker_popen_env(base_gpu_id=base_gpu_id, dp_size=dp_size)
+    return launch_worker(cmd, env=env, label=label, log_prefix="e2e")
