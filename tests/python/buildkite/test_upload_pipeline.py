@@ -121,11 +121,31 @@ def test_changing_the_shared_policy_updates_all_hardware_jobs(
     assert all(step["retry"]["automatic"][0]["limit"] == 3 for step in hardware_jobs)
 
 
-def test_command_list_keeps_step_env_and_runtime_hf_token_export(upload_pipeline):
+def test_h100_command_list_keeps_step_env_without_hf_token_export(upload_pipeline):
     commands = ["pytest rust_grpc", "pytest python_http"]
     env = {"PERF_STACK_TIMEOUT": "1800", "PERF_WORKER_STARTUP_TIMEOUT": "1800"}
     source = {"mirror_hardwares": "h100_2", "command": commands, "env": env}
     expanded = upload_pipeline.expand_steps([source], upload_pipeline.load_presets())[0]
-    assert expanded["command"] == [upload_pipeline.CUDA_HF_TOKEN_EXPORT, *commands]
+    assert expanded["command"] == commands
     assert expanded["env"] == env
     assert source["command"] == commands
+
+
+def test_h100_jobs_use_disposable_storage_without_cluster_credentials(upload_pipeline):
+    step = upload_pipeline.expand_steps(
+        [{"mirror_hardwares": "h100_2", "command": "pytest tests/example"}],
+        upload_pipeline.load_presets(),
+    )[0]
+    pod = step["plugins"][0]["kubernetes"]["podSpec"]
+    assert pod["serviceAccountName"] == "h100-job"
+    assert pod["automountServiceAccountToken"] is False
+    assert pod["hostNetwork"] is False
+    assert pod["nodeSelector"] == {"vllm.ai/ci-pool": "h100-isolated"}
+    assert all("emptyDir" in volume for volume in pod["volumes"])
+    command = pod["containers"][0]
+    assert command["resources"]["limits"]["nvidia.com/gpu"] == 2
+    assert command["securityContext"]["allowPrivilegeEscalation"] is False
+    assert command["securityContext"]["capabilities"]["drop"] == ["ALL"]
+    assert not any(
+        "secretKeyRef" in item.get("valueFrom", {}) for item in command["env"]
+    )

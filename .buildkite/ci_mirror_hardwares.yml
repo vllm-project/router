@@ -12,9 +12,11 @@
 #              public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:router-$BUILDKITE_COMMIT
 #   mi300_2    router_rocm_mi300_2, same-host xGMI via the ROCm Docker device mount.
 #   mi300_rdma router_rocm_mi300_2 coordinator. No Docker plugin; the job SSHes to the decode host.
-#   h100_2     mithril-h100-pool, 2x H100 SXM (node.kubernetes.io/instance-type=gpu-h100-sxm).
+#   h100_2     mithril-h100-pool, 2x H100 SXM (vllm.ai/ci-pool=h100-isolated).
 #              Image is the us-west-2 pull-through cache of the router CI image.
 #              Scheduling sets a GPU limit of 2 and does not request CPU, memory, or shm size.
+#              Fresh per-job HF cache; no HF or Kubernetes API token.
+#              Uses the h100-job service account and enforced cluster admission.
 #
 # Test-specific env (MORIIO_READ_MODE, LM_EVAL_LIMIT, LOG_DIR) stays on the step.
 
@@ -271,8 +273,22 @@ mirror_hardwares:
     plugins:
     - kubernetes:
         podSpec:
+          runtimeClassName: nvidia
+          hostNetwork: false
+          automountServiceAccountToken: false
+          serviceAccountName: h100-job
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          imagePullSecrets:
+            - name: k8s-ecr-login-renew-docker-secret
           containers:
           - image: 936637512419.dkr.ecr.us-west-2.amazonaws.com/vllm-ci-pull-through-cache/q9t5s3a7/vllm-ci-test-repo:router-$BUILDKITE_COMMIT
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: [ALL]
+                add: [IPC_LOCK, SYS_RESOURCE]
             resources:
               limits:
                 nvidia.com/gpu: 2
@@ -287,18 +303,11 @@ mirror_hardwares:
             env:
             - name: HF_HOME
               value: /root/.cache/huggingface
-            - name: VLLM_CI_HF_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: hf-token-secret
-                  key: token
           nodeSelector:
-            node.kubernetes.io/instance-type: gpu-h100-sxm
+            vllm.ai/ci-pool: h100-isolated
           volumes:
           - name: devshm
             emptyDir:
               medium: Memory
           - name: hf-cache
-            hostPath:
-              path: /mnt/hf-cache
-              type: DirectoryOrCreate
+            emptyDir: {}
