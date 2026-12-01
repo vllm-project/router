@@ -220,6 +220,7 @@ vllm-router --policy cache_aware \
 | `balance_rel_threshold` | 1.1 | Relative load ratio threshold for load balancing |
 | `eviction_interval_secs` | 30 | Interval for cache eviction |
 | `max_tree_size` | 33,554,432 (`2^25`) | Character budget per worker per model |
+| `--prefix-preparation-timeout-ms` | 1000 | Shared deadline in milliseconds for HTTP workers to prepare token IDs; a worker that misses it cannot be compared, and the deadline is also a per-request latency floor when a worker is slow |
 
 Trees are trimmed to `max_tree_size` during periodic eviction and may grow beyond it between cycles. This character budget is not a memory limit; actual memory usage also includes tree overhead and scales with the number of workers and models.
 

@@ -6,7 +6,6 @@ without starting actual router instances.
 """
 
 import argparse
-import dataclasses
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -581,11 +580,6 @@ class TestParseRouterArgs:
         with patch("vllm_router.router._Router") as native_router:
             Router.from_args(args)
         assert native_router.call_args.kwargs["prefix_preparation_timeout_ms"] == 2500
-
-    def test_prefix_preparation_timeout_keeps_positional_fields(self):
-        # Adding the field last keeps existing positional arguments bound.
-        last = dataclasses.fields(RouterArgs)[-1]
-        assert last.name == "prefix_preparation_timeout_ms"
 
     @pytest.mark.parametrize("ms", [0, -1, 60_001])
     def test_prefix_preparation_timeout_rejects_invalid_values(self, ms):

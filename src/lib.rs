@@ -397,7 +397,6 @@ impl Router {
         kv_penalty_external = 0.6,
         kv_penalty_disk = 0.3,
         kv_aware_session_affinity_ttl_secs = None,
-        prefix_preparation_timeout_ms = 1000,
         pd_kv_events = vec![],
         kv_event_source = vec![],
         kv_event_replay_source = vec![],
@@ -406,7 +405,8 @@ impl Router {
         kv_event_strict_recovery = false,
         kv_hybrid_layout = None,
         kv_event_topic = vec![],
-        pd_pair = vec![]
+        pd_pair = vec![],
+        prefix_preparation_timeout_ms = 1000
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -479,7 +479,6 @@ impl Router {
         kv_penalty_external: f64,
         kv_penalty_disk: f64,
         kv_aware_session_affinity_ttl_secs: Option<u64>,
-        prefix_preparation_timeout_ms: u64,
         pd_kv_events: Vec<String>,
         kv_event_source: Vec<String>,
         kv_event_replay_source: Vec<String>,
@@ -489,6 +488,7 @@ impl Router {
         kv_hybrid_layout: Option<std::path::PathBuf>,
         kv_event_topic: Vec<String>,
         pd_pair: Vec<String>,
+        prefix_preparation_timeout_ms: u64,
     ) -> PyResult<Self> {
         if wasm_middleware_sha256
             .as_deref()

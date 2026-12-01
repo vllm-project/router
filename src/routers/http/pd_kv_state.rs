@@ -33,7 +33,7 @@ struct TargetRegistration {
 pub(super) struct PdKvState {
     client: reqwest::Client,
     api_key: Option<String>,
-    preparation_budget: Duration,
+    prefix_preparation_timeout: Duration,
     supervisor: KvIndexSupervisor,
     registry: Option<Arc<WorkerRegistry>>,
     prefill_policy: Option<Arc<dyn LoadBalancingPolicy>>,
@@ -61,7 +61,7 @@ impl PdKvState {
     pub(super) async fn start(
         client: reqwest::Client,
         api_key: Option<String>,
-        preparation_budget: Duration,
+        prefix_preparation_timeout: Duration,
         sources: HashMap<String, crate::config::types::PdKvEventSources>,
         connector: KvConnector,
         pairs: HashMap<String, Vec<String>>,
@@ -80,7 +80,7 @@ impl PdKvState {
                 .collect()
         });
         state.api_key = api_key;
-        state.preparation_budget = preparation_budget;
+        state.prefix_preparation_timeout = prefix_preparation_timeout;
         state.allow_hybrid_layouts = allow_hybrid_layouts;
         state.render_images = render_images;
         state.nixl_decode_replay = connector == KvConnector::Nixl;
@@ -125,7 +125,7 @@ impl PdKvState {
         Self {
             client,
             api_key: None,
-            preparation_budget: Duration::from_millis(
+            prefix_preparation_timeout: Duration::from_millis(
                 crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             ),
             supervisor,
@@ -434,7 +434,7 @@ impl PdKvState {
                     route,
                     headers,
                     self.api_key.as_deref(),
-                    self.preparation_budget,
+                    self.prefix_preparation_timeout,
                     self.render_images,
                 )
                 .await
