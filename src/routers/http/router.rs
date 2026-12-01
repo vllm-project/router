@@ -1980,15 +1980,18 @@ impl Router {
 
             let mut loads = HashMap::new();
             for url in &worker_urls {
-                if let Some(load) = Self::get_worker_load_static(&client, url).await {
+                let load = Self::get_worker_load_static(&client, url).await;
+                // Publish each answer as it arrives. A worker that did not
+                // answer loses its entry, so the policy scores it on the
+                // router's own counter, and the next baseline is read during
+                // that worker's own poll rather than after the slowest one.
+                policy.update_worker_load(url, load);
+                if let Some(load) = load {
                     loads.insert(url.clone(), load);
                 }
             }
 
             if !loads.is_empty() {
-                // Update policy with new loads
-                policy.update_loads(&loads);
-
                 // Send to watchers
                 if let Err(e) = tx.send(loads) {
                     error!("Failed to send load update: {}", e);

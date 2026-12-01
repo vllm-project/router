@@ -154,4 +154,169 @@ mod test_pd_routing {
             );
         }
     }
+
+    /// `power_of_two` over HTTP prefills that do not answer `/get_load` (stock
+    /// vLLM serves `/load` with `server_load`, not `/get_load` with `load`):
+    /// the poll must leave no sample, so selection runs on the router's own
+    /// in-flight counter. One prefill holds its request while the next poll
+    /// runs; the eight requests after that must all go to the idle one.
+    #[tokio::test]
+    async fn pd_power_of_two_uses_local_prefill_load_when_the_load_poll_fails() {
+        use axum::{
+            extract::State,
+            http::{Method, StatusCode},
+            routing::get,
+            routing::post,
+            Json, Router,
+        };
+        use serde_json::{json, Value};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct Counts {
+            held: AtomicUsize,
+            idle: AtomicUsize,
+        }
+
+        async fn prefill_idle(State(counts): State<Arc<Counts>>) -> Json<Value> {
+            counts.idle.fetch_add(1, Ordering::SeqCst);
+            Json(json!({
+                "kv_transfer_params": {"remote_engine_id": "P", "do_remote_prefill": true},
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }))
+        }
+
+        async fn prefill_held(State(counts): State<Arc<Counts>>) {
+            counts.held.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await
+        }
+
+        async fn decode() -> Json<Value> {
+            Json(json!({
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }))
+        }
+
+        let counts = Arc::new(Counts::default());
+        let app = Router::new()
+            .route("/held/health", get(|| async { "ok" }))
+            .route("/idle/health", get(|| async { "ok" }))
+            .route("/d/health", get(|| async { "ok" }))
+            .route("/held/v1/chat/completions", post(prefill_held))
+            .route("/idle/v1/chat/completions", post(prefill_idle))
+            .route("/d/v1/chat/completions", post(decode))
+            .with_state(counts.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let config = RouterConfig {
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![
+                    (format!("{base}/held"), None),
+                    (format!("{base}/idle"), None),
+                ],
+                decode_urls: vec![format!("{base}/d")],
+                prefill_policy: Some(PolicyConfig::PowerOfTwo {
+                    load_check_interval_secs: 5,
+                }),
+                decode_policy: None,
+                discovery_address: None,
+            },
+            policy: PolicyConfig::Random,
+            host: "127.0.0.1".to_string(),
+            port: 3001,
+            max_payload_size: 1024 * 1024,
+            request_timeout_secs: 60,
+            worker_startup_timeout_secs: 5,
+            // Poll interval of the P/D load monitor.
+            worker_startup_check_interval_secs: 1,
+            intra_node_data_parallel_size: 1,
+            api_key: None,
+            api_key_validation_urls: vec![],
+            discovery: None,
+            metrics: None,
+            log_dir: None,
+            log_level: None,
+            request_id_headers: None,
+            max_concurrent_requests: 64,
+            queue_size: 0,
+            queue_timeout_secs: 60,
+            cors_allowed_origins: vec![],
+            retry: RetryConfig::default(),
+            circuit_breaker: CircuitBreakerConfig::default(),
+            disable_retries: true,
+            disable_circuit_breaker: true,
+            health_check: vllm_router_rs::config::HealthCheckConfig::default(),
+            program_scheduling: None,
+            enable_igw: false,
+            rate_limit_tokens_per_second: None,
+            connection_mode: ConnectionMode::Http,
+            history_backend: vllm_router_rs::config::HistoryBackend::Memory,
+            enable_profiling: false,
+            profile_timeout_secs: 30,
+            kv_connector: vllm_router_rs::config::KvConnector::Nixl,
+        };
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let context = Arc::new(
+            vllm_router_rs::server::AppContext::new(config, client, 64, None, vec![]).unwrap(),
+        );
+        let router: Arc<dyn vllm_router_rs::routers::RouterTrait> =
+            Arc::from(RouterFactory::create_router(&context).await.unwrap());
+        // Let the load monitor run its first pass (no `/get_load` here).
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let request = json!({"model": "test", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 4});
+        let mut held = None;
+        for _ in 0..32 {
+            let mut pending = Box::pin(router.route_transparent(
+                None,
+                "/v1/chat/completions",
+                &Method::POST,
+                request.clone(),
+            ));
+            tokio::select! {
+                response = &mut pending => assert_eq!(response.status(), StatusCode::OK),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    held = Some(pending);
+                    break;
+                }
+            }
+        }
+        assert!(held.is_some(), "no request reached the held prefill");
+        assert_eq!(counts.held.load(Ordering::SeqCst), 1);
+        let idle_before = counts.idle.load(Ordering::SeqCst);
+
+        // One request sits on the held prefill while the monitor polls again.
+        // A poll that records "0" for a worker that did not answer would hide
+        // that request from the next decisions.
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+
+        // One at a time, as in the gRPC twin: every request that lands on the
+        // idle prefill finishes before the next decision, so the held prefill
+        // (one request in flight) must never be the lighter one.
+        for _ in 0..8 {
+            let response = router
+                .route_transparent(None, "/v1/chat/completions", &Method::POST, request.clone())
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert_eq!(
+            counts.held.load(Ordering::SeqCst),
+            1,
+            "the held prefill was picked again although it already serves a request"
+        );
+        assert_eq!(counts.idle.load(Ordering::SeqCst), idle_before + 8);
+        drop(held);
+        server.abort();
+    }
 }

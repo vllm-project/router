@@ -15,6 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -689,29 +690,29 @@ impl PdRouterBase {
         loop {
             let mut loads = HashMap::new();
 
-            let futures: Vec<_> = worker_urls
-                .iter()
-                .map(|url| {
-                    let client = client.clone();
-                    let url = url.clone();
-                    async move {
-                        let load = get_worker_load(&client, &url).await.unwrap_or(0);
-                        (url, load)
-                    }
-                })
-                .collect();
-
-            let results = futures_util::future::join_all(futures).await;
-
-            for (url, load) in results {
-                loads.insert(url, load);
+            let probes = worker_urls.iter().cloned().map(|url| {
+                let client = client.clone();
+                async move {
+                    let load = get_worker_load(&client, &url).await;
+                    (url, load)
+                }
+            });
+            let mut results =
+                futures_util::stream::iter(probes).buffer_unordered(worker_urls.len());
+            while let Some((url, load)) = results.next().await {
+                // A worker that did not answer has no sample: drop its entry
+                // so the policies score it on the router's own counter instead
+                // of reading a busy worker as idle. Publish each answer as it
+                // arrives so the next baseline is read during that worker's
+                // own poll, not after the slowest one.
+                prefill_policy.update_worker_load(&url, load);
+                decode_policy.update_worker_load(&url, load);
+                if let Some(load) = load {
+                    loads.insert(url, load);
+                }
             }
 
             debug!("Worker loads updated: {:?}", loads);
-
-            // Update both policies with current loads
-            prefill_policy.update_loads(&loads);
-            decode_policy.update_loads(&loads);
 
             // Check if receiver is still active
             if tx.send(loads).is_err() {

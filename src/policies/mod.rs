@@ -117,6 +117,16 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         // Default: no-op for policies that don't use load information
     }
 
+    /// Publish one worker's sample from the latest load poll as soon as it
+    /// arrives: `Some(load)` when the worker answered, `None` when it did not.
+    ///
+    /// Load monitors call this per response instead of publishing a whole
+    /// round at once, so a policy that pairs the sample with its own counter
+    /// (see `power_of_two`) reads that counter during this worker's poll, not
+    /// after the slowest one. A worker without a sample has no entry until it
+    /// answers again. The default ignores samples.
+    fn update_worker_load(&self, _worker_url: &str, _load: Option<isize>) {}
+
     /// Reset any internal state
     ///
     /// This is useful for policies that maintain state (e.g., round-robin counters).
