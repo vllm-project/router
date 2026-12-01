@@ -141,8 +141,8 @@ PD stage using an explicit power-of-two policy needs two workers for that stage.
 | `--pd-pair` | `string (repeatable)` | `[]` | `string (repeatable)` | `[]` | Restrict a mixed P/D pool to transfer-compatible pairs as `PREFILL=DECODE[,DECODE...]`. |
 | `--pd-prefill-bypass-policy` | `short_suffix, busy_prefill, short_suffix_or_busy_prefill` | unset | `short_suffix, busy_prefill, short_suffix_or_busy_prefill` | unset | Select a policy to enable Prefill bypass. Omit it to leave bypass off. |
 | `--pd-prefill-bypass-max-tokens` | `usize` | unset | `integer` | unset | Positive override for the 2,048-token exclusive limit when bypass is enabled. |
-| `--pd-prefill-bypass-max-ratio` | `f64` | `0.7` | `float` | `0.7` | Maximum uncached fraction of the prompt, in `(0, 1]`. |
-| `--pd-prefill-bypass-p-busy-token-ratio` | `f64` | unset | `float` | unset | Finite, non-negative threshold for active Prefill tokens divided by the selected rank's scheduler token budget. Prefill is busy when the ratio exceeds this threshold. |
+| `--pd-prefill-bypass-max-ratio` | `f64` | `0.7` | `float` | `0.7` | Exclusive maximum uncached fraction of the prompt for the short-suffix check, in `(0, 1]`. |
+| `--pd-prefill-bypass-p-busy-token-ratio` | `f64` | unset | `float` | unset | Optional finite, non-negative threshold for active Prefill tokens divided by the selected rank's scheduler token budget. The Prefill load check passes when the ratio exceeds this threshold. |
 | `--pd-prefill-bypass-p-token-capacity` | `u64` | unset | `integer` | unset | Supply a positive per-rank scheduler token budget when worker metadata is unavailable. |
 
 PD workers can come from static URLs, vLLM ZMQ discovery, or Kubernetes

@@ -189,13 +189,14 @@ value to change the limit.
 
 | Policy | When to bypass |
 | --- | --- |
-| `short_suffix` | Less than 70% of the prompt is uncached. Adjust with `--pd-prefill-bypass-max-ratio`. |
+| `short_suffix` | Less than 70% of the prompt is uncached by default. Adjust with `--pd-prefill-bypass-max-ratio`. |
 | `busy_prefill` | Prefill load exceeds the configured threshold. |
 | `short_suffix_or_busy_prefill` | Either check passes. |
 
-For a load-based policy, set `--pd-prefill-bypass-p-busy-token-ratio`.
-This example marks a Prefill rank busy when its active Prefill tokens exceed
-80% of its scheduler token budget.
+The Prefill load threshold is unset by default. When it is unset, `busy_prefill`
+uses standard P/D and `short_suffix_or_busy_prefill` uses the short-suffix check.
+For example, set `--pd-prefill-bypass-p-busy-token-ratio 0.8` to mark a Prefill
+rank busy when its active Prefill tokens exceed 80% of its scheduler token budget.
 
 ```bash
 --pd-prefill-bypass-policy busy_prefill \
