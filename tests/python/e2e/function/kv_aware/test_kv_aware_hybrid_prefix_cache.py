@@ -148,8 +148,28 @@ def _complete(
     return request_id, usage
 
 
-def _worker_counters(session: requests.Session, url: str) -> dict[str, int]:
-    response = session.get(f"{url}/metrics", timeout=10)
+def _worker_counters(
+    session: requests.Session, url: str, *, deadline: float | None = None
+) -> dict[str, int]:
+    # Standalone snapshots retain their ten-second budget. Polls pass their
+    # original deadline so reconnects cannot restart the wait budget.
+    if deadline is None:
+        deadline = time.monotonic() + 10
+    last_error = None
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise requests.Timeout(
+                f"{url}/metrics: timed out reading worker counters; "
+                f"last connection error: {last_error!r}"
+            ) from last_error
+        try:
+            response = session.get(f"{url}/metrics", timeout=min(10, remaining))
+            break
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            # Only retry this idempotent GET, never the completion request.
+            last_error = exc
+            time.sleep(min(0.1, max(0, deadline - time.monotonic())))
     response.raise_for_status()
     counters: dict[str, int] = {}
     for name, sample in _WORKER_COUNTER.findall(response.text):
@@ -159,8 +179,10 @@ def _worker_counters(session: requests.Session, url: str) -> dict[str, int]:
     return counters
 
 
-def _worker_cache_totals(session: requests.Session, url: str) -> tuple[int, int]:
-    counters = _worker_counters(session, url)
+def _worker_cache_totals(
+    session: requests.Session, url: str, *, deadline: float | None = None
+) -> tuple[int, int]:
+    counters = _worker_counters(session, url, deadline=deadline)
 
     totals = []
     for name in ("vllm:prefix_cache_queries", "vllm:prefix_cache_hits"):
@@ -181,7 +203,7 @@ def _wait_worker_cache_hits(
     # Wait for it to account for this request before reading the hit delta.
     deadline = time.monotonic() + kv_aware_request_log_poll_sec()
     while time.monotonic() < deadline:
-        queries, hits = _worker_cache_totals(session, url)
+        queries, hits = _worker_cache_totals(session, url, deadline=deadline)
         query_delta = queries - baseline[0]
         hit_delta = hits - baseline[1]
         assert 0 <= query_delta <= prompt_tokens and hit_delta >= 0, (
@@ -199,7 +221,7 @@ def _wait_for_counter_increases(
 ) -> None:
     deadline = time.monotonic() + kv_aware_request_log_poll_sec()
     while time.monotonic() < deadline:
-        counters = _worker_counters(session, url)
+        counters = _worker_counters(session, url, deadline=deadline)
         if all(counters[name] > value for name, value in baseline.items()):
             return
         time.sleep(0.1)
