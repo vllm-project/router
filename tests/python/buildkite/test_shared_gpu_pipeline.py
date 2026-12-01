@@ -177,7 +177,8 @@ class SharedGpuPipelineTest(unittest.TestCase):
                 leaves(yaml.safe_load(uploader.render(path, rocm_shared=True))["steps"])
             )
             changed = []
-            for before, after in zip(normal, shared, strict=True):
+            self.assertEqual(len(normal), len(shared))
+            for before, after in zip(normal, shared):
                 if before == after:
                     continue
                 changed.append(after["key"])
