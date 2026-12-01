@@ -102,6 +102,10 @@ xGMI steps keep 60 minutes even when their exclusive-lane timeout includes a
 host lease wait. This metadata is stripped before upload. Other callers default
 to their step timeout (or 60 minutes when omitted). Missing admission
 fails the step. Keep the new queue separate from legacy exclusive registrations.
+Infra can be deployed first with sharing disabled; Router and SMG can merge and
+enable independently after their own qualification. No coordinated workflow
+release is required.
+
 Keep this flag off until every installed exclusive holder rejects shared
 quarantine claims. The MI300 SMG preclaim deployment inspected on 2026-11-30 does
 not yet do so; installing the shared queue alone is insufficient. Its existing
