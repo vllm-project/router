@@ -8,6 +8,7 @@
 env:
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
+  RELEASE_ECR_REPO: public.ecr.aws/q9t5s3a7/vllm-router-release-repo
 
 steps:
   # ============================================================================
@@ -172,34 +173,14 @@ steps:
         id: build-nightly-docker-x86
         agents:
           queue: cpu_queue_release
-        commands:
-          - "DOCKER_BUILDKIT=1 docker build --tag vllm/vllm-router:nightly-x86_64 --progress plain -f docker/Dockerfile.router ."
-          - "docker push vllm/vllm-router:nightly-x86_64"
-        secrets:
-          RELEASE_DOCKERHUB_TOKEN: ROUTER_DOCKERHUB_TOKEN
-        plugins:
-          - docker-login#v3.0.0:
-              username: "vllm"
-              password-env: RELEASE_DOCKERHUB_TOKEN
-        env:
-          DOCKER_BUILDKIT: "1"
+        command: bash .buildkite/scripts/build-release-image.sh
 
       - label: ":docker: Build and push Docker image - aarch64"
         depends_on: ~
         id: build-nightly-docker-arm64
         agents:
           queue: arm64_cpu_queue_release
-        commands:
-          - "DOCKER_BUILDKIT=1 docker build --tag vllm/vllm-router:nightly-aarch64 --progress plain -f docker/Dockerfile.router ."
-          - "docker push vllm/vllm-router:nightly-aarch64"
-        secrets:
-          RELEASE_DOCKERHUB_TOKEN: ROUTER_DOCKERHUB_TOKEN
-        plugins:
-          - docker-login#v3.0.0:
-              username: "vllm"
-              password-env: RELEASE_DOCKERHUB_TOKEN
-        env:
-          DOCKER_BUILDKIT: "1"
+        command: bash .buildkite/scripts/build-release-image.sh
 
   - group: ":shipit: Publish nightly multi-arch manifest"
     key: "publish-nightly-docker-images"
@@ -211,7 +192,7 @@ steps:
           - build-nightly-docker-arm64
         id: publish-nightly-dockerhub
         agents:
-          queue: cpu_queue_release
+          queue: small_cpu_queue_release
         commands:
           - "bash .buildkite/scripts/publish-release-images.sh nightly"
           # Clean up old nightly builds (keep only last 14)
@@ -255,54 +236,14 @@ steps:
         depends_on: ~
         agents:
           queue: cpu_queue_release
-        command: |
-          set -euo pipefail
-          RELEASE_VERSION=$$(buildkite-agent meta-data get release-version --default "" | sed 's/^v//')
-          if [ -z "$${RELEASE_VERSION}" ]; then
-            echo "ERROR: release-version metadata not set. Fill the input step first."
-            exit 1
-          fi
-          echo "Building vllm/vllm-router:v$${RELEASE_VERSION}-x86_64"
-          DOCKER_BUILDKIT=1 docker build \
-            --tag "vllm/vllm-router:v$${RELEASE_VERSION}-x86_64" \
-            --progress plain \
-            -f docker/Dockerfile.router .
-          docker push "vllm/vllm-router:v$${RELEASE_VERSION}-x86_64"
-        secrets:
-          RELEASE_DOCKERHUB_TOKEN: ROUTER_DOCKERHUB_TOKEN
-        plugins:
-          - docker-login#v3.0.0:
-              username: "vllm"
-              password-env: RELEASE_DOCKERHUB_TOKEN
-        env:
-          DOCKER_BUILDKIT: "1"
+        command: bash .buildkite/scripts/build-release-image.sh
 
       - label: ":docker: Build and push release image - aarch64"
         key: build-release-docker-arm64
         depends_on: ~
         agents:
           queue: arm64_cpu_queue_release
-        command: |
-          set -euo pipefail
-          RELEASE_VERSION=$$(buildkite-agent meta-data get release-version --default "" | sed 's/^v//')
-          if [ -z "$${RELEASE_VERSION}" ]; then
-            echo "ERROR: release-version metadata not set. Fill the input step first."
-            exit 1
-          fi
-          echo "Building vllm/vllm-router:v$${RELEASE_VERSION}-aarch64"
-          DOCKER_BUILDKIT=1 docker build \
-            --tag "vllm/vllm-router:v$${RELEASE_VERSION}-aarch64" \
-            --progress plain \
-            -f docker/Dockerfile.router .
-          docker push "vllm/vllm-router:v$${RELEASE_VERSION}-aarch64"
-        secrets:
-          RELEASE_DOCKERHUB_TOKEN: ROUTER_DOCKERHUB_TOKEN
-        plugins:
-          - docker-login#v3.0.0:
-              username: "vllm"
-              password-env: RELEASE_DOCKERHUB_TOKEN
-        env:
-          DOCKER_BUILDKIT: "1"
+        command: bash .buildkite/scripts/build-release-image.sh
 
   - block: "Publish release images to DockerHub"
     key: block-publish-release-images
@@ -324,7 +265,7 @@ steps:
           username: "vllm"
           password-env: RELEASE_DOCKERHUB_TOKEN
     agents:
-      queue: cpu_queue_release
+      queue: small_cpu_queue_release
     env:
       DOCKER_BUILDKIT: "1"
       DOCKERHUB_USERNAME: "vllm"
