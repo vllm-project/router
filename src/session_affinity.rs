@@ -13,11 +13,11 @@ enum Mode {
 }
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::core::Worker;
-use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AffinityOutcome {
@@ -45,12 +45,20 @@ struct Pin {
     last_access: Instant,
 }
 
+/// Per-key lock. `aborted` is set by `finish_session` so a pick that is already
+/// running does not store the pin after finish has returned.
+#[derive(Debug)]
+struct Binder {
+    lock: Mutex<()>,
+    aborted: AtomicBool,
+}
+
 #[derive(Debug, Default)]
 struct State {
     pins: HashMap<String, Pin>,
     counts: HashMap<String, usize>,
     /// One lock per key so two first requests for that key cannot both bind.
-    binders: HashMap<String, Arc<Mutex<()>>>,
+    binders: HashMap<String, Arc<Binder>>,
     /// Soonest deadline first. A sticky hit moves one entry; it does not scan pins.
     expiry: BTreeMap<(Instant, String), ()>,
 }
@@ -124,6 +132,17 @@ impl SessionAffinity {
             return 0;
         }
         let mut state = self.state.lock().unwrap();
+        let binder_keys: Vec<String> = state
+            .binders
+            .keys()
+            .filter(|key| key_matches(key, session_id))
+            .cloned()
+            .collect();
+        for key in &binder_keys {
+            if let Some(binder) = state.binders.get(key) {
+                binder.aborted.store(true, Ordering::Release);
+            }
+        }
         let keys: Vec<String> = state
             .pins
             .keys()
@@ -165,26 +184,29 @@ impl SessionAffinity {
             return Some((idx, AffinityOutcome::NoSession));
         }
         let Some(key) = key.filter(|key| !key.is_empty()) else {
-            let counts = {
+            {
                 let mut state = self.state.lock().unwrap();
                 evict_expired(&mut state, self.ttl, Instant::now());
-                state.counts.clone()
-            };
-            let idx = first_pick(SessionCounts { counts: &counts })?;
+            }
+            // An unkeyed request never takes a pin, so the pin map stays at
+            // zero on a worker that is busy only with this traffic. Rank it
+            // by the load the caller put on the worker.
+            let loads = worker_loads(workers);
+            let idx = first_pick(SessionCounts { counts: &loads })?;
             return Some((idx, AffinityOutcome::NoSession));
         };
 
         let binder = {
             let mut state = self.state.lock().unwrap();
             evict_expired(&mut state, self.ttl, Instant::now());
-            Arc::clone(
-                state
-                    .binders
-                    .entry(key.to_string())
-                    .or_insert_with(|| Arc::new(Mutex::new(()))),
-            )
+            Arc::clone(state.binders.entry(key.to_string()).or_insert_with(|| {
+                Arc::new(Binder {
+                    lock: Mutex::new(()),
+                    aborted: AtomicBool::new(false),
+                })
+            }))
         };
-        let _bind = binder.lock().unwrap();
+        let _bind = binder.lock.lock().unwrap();
 
         let now = Instant::now();
         {
@@ -219,6 +241,14 @@ impl SessionAffinity {
             self.drop_unused_binder(key, binder);
             return None;
         };
+        // finish_session only sees pins. It can return while first_pick is
+        // still running, and storing afterwards would recreate the session
+        // for the whole TTL. The request still uses this worker.
+        if binder.aborted.load(Ordering::Acquire) {
+            drop(_bind);
+            self.drop_unused_binder(key, binder);
+            return Some((idx, AffinityOutcome::NoSession));
+        }
         self.store(key, &url, Instant::now());
         Some((
             idx,
@@ -258,7 +288,7 @@ impl SessionAffinity {
 
     /// A failed first pick must not leave a binder that expiry and
     /// `finish_session` can never see, because both discover keys from pins.
-    fn drop_unused_binder(&self, key: &str, binder: Arc<Mutex<()>>) {
+    fn drop_unused_binder(&self, key: &str, binder: Arc<Binder>) {
         drop(binder);
         let mut state = self.state.lock().unwrap();
         if state.pins.contains_key(key) {
@@ -272,6 +302,13 @@ impl SessionAffinity {
             state.binders.remove(key);
         }
     }
+}
+
+fn worker_loads(workers: &[Arc<dyn Worker>]) -> HashMap<String, usize> {
+    workers
+        .iter()
+        .map(|worker| (worker.url().to_string(), worker.load()))
+        .collect()
 }
 
 /// Same fair share as kv_aware decode: `ceil((sum(load) + 1) / n)`.
@@ -631,6 +668,72 @@ mod tests {
         assert_eq!((idx, outcome), (1, AffinityOutcome::Bind));
         assert_eq!(affinity.finish_session("task-1"), 2);
         assert_eq!(affinity.active_sessions("http://w0:8000"), 0);
+    }
+
+    #[test]
+    fn unkeyed_request_uses_worker_load_not_pin_count() {
+        let affinity = SessionAffinity::hard(7200);
+        let workers = pool(&["http://w0:8000", "http://w1:8000"]);
+        for _ in 0..4 {
+            workers[1].increment_load();
+        }
+        affinity
+            .route(Some("chat"), &workers, &[], |_| Some(0))
+            .unwrap();
+        let (idx, outcome) = affinity
+            .route(None, &workers, &[], |counts| {
+                let loads = vec![
+                    (
+                        0,
+                        counts.get("http://w0:8000"),
+                        "http://w0:8000".to_string(),
+                    ),
+                    (
+                        1,
+                        counts.get("http://w1:8000"),
+                        "http://w1:8000".to_string(),
+                    ),
+                ];
+                assert_eq!(loads[0].1, 0);
+                assert_eq!(loads[1].1, 4);
+                crate::policies::least_by_load(&loads, "plain")
+            })
+            .unwrap();
+        assert_eq!((idx, outcome), (0, AffinityOutcome::NoSession));
+        assert_eq!(affinity.active_sessions("http://w0:8000"), 1);
+        assert_eq!(affinity.active_sessions("http://w1:8000"), 0);
+    }
+
+    #[test]
+    fn finish_during_first_pick_does_not_restore_the_pin() {
+        let affinity = Arc::new(SessionAffinity::hard(7200));
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let running = Arc::clone(&affinity);
+        let placed = std::thread::spawn(move || {
+            let workers = pool(&["http://w0:8000"]);
+            running.route(Some("task-1"), &workers, &[], |_| {
+                entered.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Some(0)
+            })
+        });
+        entered_rx.recv().unwrap();
+        assert_eq!(affinity.finish_session("task-1"), 0);
+        release.send(()).unwrap();
+        let (idx, outcome) = placed.join().unwrap().unwrap();
+        assert_eq!((idx, outcome), (0, AffinityOutcome::NoSession));
+        assert_eq!(affinity.active_sessions("http://w0:8000"), 0);
+        {
+            let state = affinity.state.lock().unwrap();
+            assert!(state.pins.is_empty());
+            assert!(state.binders.is_empty());
+        }
+        let workers = pool(&["http://w0:8000", "http://w1:8000"]);
+        let (idx, outcome) = affinity
+            .route(Some("task-1"), &workers, &[], |_| Some(1))
+            .unwrap();
+        assert_eq!((idx, outcome), (1, AffinityOutcome::Bind));
     }
 
     #[test]

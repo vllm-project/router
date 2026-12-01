@@ -190,8 +190,9 @@ pub struct PdRequestContext<'a> {
     pub model_id: Option<&'a str>,
     pub legacy_policy_input: Option<&'a str>,
     /// Digest of [`Self::legacy_policy_input`], computed before the admission
-    /// lock. `least_load` mixes this with each worker URL instead of hashing
-    /// the request body again while the lock is held.
+    /// lock when a stage is `least_load`. That policy mixes this with each
+    /// worker URL instead of hashing the request body again while the lock is
+    /// held. Other policies that also carry the text leave this empty.
     pub least_load_tie: Option<u64>,
     /// Pin key for the session-affinity module. Separate from kv_aware's affinity key.
     pub session_key: Option<&'a str>,
