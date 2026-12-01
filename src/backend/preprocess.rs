@@ -1452,6 +1452,7 @@ mod tests {
                 None,
                 None,
                 budget,
+                false,
             )
         };
 
@@ -1504,6 +1505,7 @@ mod tests {
             None,
             None,
             Duration::from_millis(100),
+            false,
         )
         .await;
         for url in &urls[..8] {
