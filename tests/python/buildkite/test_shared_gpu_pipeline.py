@@ -35,7 +35,6 @@ class SharedGpuPipelineTest(unittest.TestCase):
     def test_exclusive_resources_do_not_require_a_shared_queue(self):
         presets = uploader.load_presets()
         preset = presets["mi300_2"]
-        preset.pop("shared_gpu_queue")
         step = {
             "mirror_hardwares": "mi300_2",
             "resources": {"nodes": 1, "gpus_per_node": 2, "exclusive": True},
@@ -47,8 +46,10 @@ class SharedGpuPipelineTest(unittest.TestCase):
         self.assertEqual(result["command"], step["command"])
         self.assertEqual(result["env"]["AMD_CI_NODES"], "1")
         step["resources"].pop("exclusive")
-        with self.assertRaisesRegex(SystemExit, "does not declare shared_gpu_queue"):
-            uploader.expand_steps([step], presets)
+        shared = uploader.expand_steps([step], presets)[0]
+        self.assertEqual(shared["agents"], result["agents"])
+        self.assertEqual(shared["env"]["AMD_CI_EXCLUSIVE"], "false")
+        self.assertEqual(result["env"]["AMD_CI_EXCLUSIVE"], "true")
 
     def test_undeclared_job_keeps_original_lane(self):
         common = {"mirror_hardwares": "mi300_2", "command": "echo job"}
@@ -204,16 +205,14 @@ class SharedGpuPipelineTest(unittest.TestCase):
                     continue
                 changed.append(after["key"])
                 if after["env"]["AMD_CI_NODES"] == "2":
-                    self.assertEqual(
-                        after["agents"]["queue"], "router_rocm_mi300_shared_pair"
-                    )
+                    self.assertEqual(after["agents"]["queue"], "router_rocm_mi300_2")
                     self.assertNotIn("plugins", after)
                     self.assertEqual(after["env"]["AMD_CI_GPU_COUNT"], "1")
                     self.assertIn(
                         "two-node admission hook is missing", after["command"]
                     )
                     continue
-                self.assertEqual(after["agents"]["queue"], "router_rocm_mi300_shared")
+                self.assertEqual(after["agents"]["queue"], "router_rocm_mi300_2")
                 plugin = after["plugins"][0]["docker#v5.14.0"]
                 for field in ("devices", "privileged", "ipc", "shm-size"):
                     self.assertNotIn(field, plugin)
@@ -260,7 +259,7 @@ class SharedGpuPipelineTest(unittest.TestCase):
 
     def test_resource_request_is_independent_of_test_and_preset_names(self):
         preset = copy.deepcopy(uploader.load_presets()["mi300_2"])
-        preset["shared_gpu_queue"] = "another-rocm-shared-pool"
+        preset["agents"] = {"queue": "another-rocm-pool"}
         preset["plugins"][0]["docker#v5.14.0"]["environment"] = ["CUSTOM_ENV"]
         presets = {"another_rocm_host": preset}
         original = copy.deepcopy(presets)
@@ -281,15 +280,14 @@ class SharedGpuPipelineTest(unittest.TestCase):
                         ],
                         presets,
                     )[0]
-                    self.assertEqual(
-                        actual["agents"]["queue"], "another-rocm-shared-pool"
-                    )
+                    self.assertEqual(actual["agents"]["queue"], "another-rocm-pool")
                     self.assertEqual(
                         actual["env"],
                         {
                             "AMD_CI_GPU_COUNT": str(count),
                             "AMD_CI_NODES": "1",
                             "TEST_MODE": "smoke",
+                            "AMD_CI_EXCLUSIVE": "false",
                         },
                     )
                     self.assertIn(
@@ -338,7 +336,6 @@ class SharedGpuPipelineTest(unittest.TestCase):
 
     def test_declared_capability_still_requires_supported_container_client(self):
         preset = copy.deepcopy(uploader.load_presets()["l4_2"])
-        preset["shared_gpu_queue"] = "not-a-docker-pool"
         preset["resource_backend"] = "rocm"
         with self.assertRaisesRegex(SystemExit, "requires the Docker"):
             uploader.expand_steps(
@@ -357,7 +354,7 @@ class SharedGpuPipelineTest(unittest.TestCase):
                     {
                         "mirror_hardwares": "mi300_rdma",
                         "resources": {"gpus_per_node": 1},
-                        "shared_gpu_queue": "step-cannot-declare-hardware-capability",
+                        "required_nodes": 1,
                         "command": "true",
                     }
                 ],

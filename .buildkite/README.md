@@ -92,11 +92,11 @@ Declared `resources` select sharing by default. Add `exclusive: true` to reserve
 whole hosts while retaining the declared GPU requirement. Without `resources`,
 the legacy two-host exclusive lane is preserved. The RDMA preset requires two
 nodes in either mode; an omitted or single-node declaration fails at upload.
-Single-host shared jobs use
-`router_rocm_mi300_shared` and Docker plugin v5.14.0; paired shared jobs use
-`router_rocm_mi300_shared_pair` and the existing host/SSH RDMA harness. Neither
-shared queue runs the exclusive host-lock hook. Performance/NVIDIA jobs are
-unchanged.
+Both modes use `router_rocm_mi300_2`. The uploader sends `AMD_CI_NODES`,
+`AMD_CI_GPU_COUNT` and `AMD_CI_EXCLUSIVE`; infra chooses the lease implementation.
+Single-host shared jobs use Docker plugin v5.14.0; paired jobs use the existing
+host/SSH RDMA harness. Container settings still follow the requested execution
+mode. Performance/NVIDIA jobs are unchanged.
 
 Enable only after qualifying the operator-installed hooks from
 [vllm-router-ci](https://github.com/andyluo7/vllm-router-ci). Single-host jobs use
@@ -112,7 +112,9 @@ The Buildkite timeout includes a six-hour resource wait plus startup allowance.
 xGMI steps keep 60 minutes even when their exclusive-lane timeout includes a
 host lease wait. This metadata is stripped before upload. Other callers default
 to their step timeout (or 60 minutes when omitted). Missing admission
-fails the step. Keep the new queue separate from legacy exclusive registrations.
+fails the step. Install both unified admission/completion hooks before rollout.
+Concurrent Router jobs also require multiple agent slots with isolated workdirs;
+the current `spawn=1` does not provide intra-Router concurrency.
 Deploy and qualify infra #12 then #11 before merging this client change. Every
 exclusive entry must reject retained shared claims. Router and SMG may then merge
 independently; no additional environment toggle is required.

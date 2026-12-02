@@ -140,15 +140,12 @@ def job_resources(step: dict[str, Any]) -> tuple[int, int, bool] | None:
     return nodes, count, exclusive
 
 
-def shared_pair_step(
-    merged: dict[str, Any], count: int, queue: str, minutes: int
-) -> None:
+def shared_pair_step(merged: dict[str, Any], count: int, minutes: int) -> None:
     """The host hook owns allocation; a raw-host harness consumes the two grants."""
     if merged.get("plugins"):
         raise SystemExit(
             "two-node sharing requires the paired host preset without plugins"
         )
-    merged["agents"] = {"queue": queue}
     merged["env"] = {
         **merged.get("env", {}),
         "AMD_CI_NODES": "2",
@@ -162,7 +159,7 @@ def shared_pair_step(
 
 
 def shared_rocm_step(
-    merged: dict[str, Any], count: int, queue: str, execution_minutes: int
+    merged: dict[str, Any], count: int, execution_minutes: int
 ) -> None:
     """Opt-in client of the host's GPU lease hook; never allocate in a PR script."""
     plugins = merged.get("plugins", [])
@@ -185,7 +182,6 @@ def shared_rocm_step(
             ]
         )
     )
-    merged["agents"] = {"queue": queue}
     merged["env"] = {
         **merged.get("env", {}),
         "AMD_CI_NODES": "1",
@@ -273,16 +269,6 @@ def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> list[A
                 if key in step_env and step_env[key] != value:
                     raise SystemExit(f"step {label!r} overrides hardware env {key!r}")
             merged["env"] = {**step_env, **preset["env"]}
-        shared_queue = preset.get("shared_gpu_queue")
-        merged.pop("shared_gpu_queue", None)
-        if (
-            not exclusive
-            and shared_count is not None
-            and (not isinstance(shared_queue, str) or not shared_queue.strip())
-        ):
-            raise SystemExit(
-                f"hardware preset {name!r} does not declare shared_gpu_queue"
-            )
         required_nodes = merged.pop("required_nodes", None)
         if "required_nodes" in step:
             raise SystemExit("required_nodes belongs to the hardware preset")
@@ -303,7 +289,12 @@ def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> list[A
             raise SystemExit("step env must be a mapping")
         if any(
             key in env
-            for key in ("ROCM_CI_HOST_SCOPE", "AMD_CI_NODES", "AMD_CI_GPU_COUNT")
+            for key in (
+                "ROCM_CI_HOST_SCOPE",
+                "AMD_CI_NODES",
+                "AMD_CI_GPU_COUNT",
+                "AMD_CI_EXCLUSIVE",
+            )
         ):
             raise SystemExit(
                 "declare job resources instead of resource environment variables"
@@ -317,6 +308,7 @@ def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> list[A
                 **env,
                 "AMD_CI_NODES": str(request[0]),
                 "AMD_CI_GPU_COUNT": str(request[1]),
+                "AMD_CI_EXCLUSIVE": str(exclusive).lower(),
             }
         if CUDA_HF_TOKEN_ENV in _preset_env_names(preset):
             _prepend_hf_token_export(merged)
@@ -330,9 +322,9 @@ def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> list[A
                     "shared GPU execution timeout must be a positive integer"
                 )
             if nodes == 1:
-                shared_rocm_step(merged, shared_count, shared_queue, execution_minutes)
+                shared_rocm_step(merged, shared_count, execution_minutes)
             else:
-                shared_pair_step(merged, shared_count, shared_queue, execution_minutes)
+                shared_pair_step(merged, shared_count, execution_minutes)
         expanded.append(merged)
     return expanded
 

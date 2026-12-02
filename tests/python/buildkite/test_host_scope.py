@@ -23,6 +23,7 @@ def test_job_drives_nodes_and_preserves_env(nodes):
         "TEST_MODE": "smoke",
         "AMD_CI_NODES": str(nodes),
         "AMD_CI_GPU_COUNT": "2",
+        "AMD_CI_EXCLUSIVE": "true",
     }
     assert "resources" not in result and "resource_backend" not in result
     assert step["env"] == {"TEST_MODE": "smoke"}
@@ -40,6 +41,7 @@ def test_no_declaration_defaults_to_two_hosts(name):
         ("ROCM_CI_HOST_SCOPE", "single"),
         ("AMD_CI_NODES", "1"),
         ("AMD_CI_GPU_COUNT", "2"),
+        ("AMD_CI_EXCLUSIVE", "false"),
     ],
 )
 def test_environment_is_not_a_second_resource_interface(key, value):

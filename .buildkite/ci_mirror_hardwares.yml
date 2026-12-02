@@ -230,7 +230,6 @@ mirror_hardwares:
               type: DirectoryOrCreate
   mi300_2:
     resource_backend: rocm
-    shared_gpu_queue: router_rocm_mi300_shared
     retry: *hardware_retry
     agents:
       queue: router_rocm_mi300_2
@@ -265,7 +264,6 @@ mirror_hardwares:
   mi300_rdma:
     required_nodes: 2
     resource_backend: rocm
-    shared_gpu_queue: router_rocm_mi300_shared_pair
     retry: *hardware_retry
     agents:
       queue: router_rocm_mi300_2
