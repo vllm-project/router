@@ -5,24 +5,21 @@ use crate::core::Worker;
 use crate::metrics::RouterMetrics;
 use rand::Rng;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use tracing::info;
 
 /// One worker's entry in the last load poll.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 struct CachedLoad {
     /// Load the worker reported (e.g. vLLM `/get_load`).
     reported: isize,
-    /// The router's own in-flight counter for this worker when the entry was
-    /// first consulted, or `BASELINE_UNSET` until then. The report already
-    /// contains every request this router had dispatched by the poll, so the
-    /// counter's change since that point is what the report no longer gets
-    /// right: dispatches it has not seen, completions it still counts.
-    local_at_first_use: AtomicUsize,
+    /// The router's own in-flight counter for this worker when the report
+    /// arrived. The report counts the requests that had reached the worker by
+    /// then, so the counter's change since that moment is what the report no
+    /// longer gets right: dispatches it has not seen, completions it still
+    /// counts.
+    local_at_sample: usize,
 }
-
-const BASELINE_UNSET: usize = usize::MAX;
 
 /// Power-of-two choices policy
 ///
@@ -42,39 +39,32 @@ impl PowerOfTwoPolicy {
     }
 
     /// Reported load corrected by the change in the router's own counter
-    /// since the worker was polled, never below zero.
+    /// since the report arrived, with that counter as the floor.
     ///
     /// Adding the whole counter instead would count everything in flight at
     /// the poll twice, which doubles whatever gap the stale report already
     /// had and keeps steering a burst to the lighter-reported worker. Ignoring
     /// completions keeps a drained worker at its reported load, so a burst
     /// piles onto whichever worker reported less.
+    ///
+    /// The floor keeps work the report cannot have seen: a decoder with ten
+    /// requests booked while their prefills still run truthfully reports zero,
+    /// and those ten are owed to it all the same.
     fn get_worker_load(&self, worker: &dyn Worker) -> isize {
         let local = worker.load();
-
-        let Ok(loads) = self.cached_loads.read() else {
+        let sample = self
+            .cached_loads
+            .read()
+            .ok()
+            .and_then(|loads| loads.get(worker.url()).copied());
+        let Some(sample) = sample else {
             return local as isize;
         };
-        let Some(entry) = loads.get(worker.url()) else {
-            return local as isize;
-        };
-        // The first decision after a poll that involves this worker precedes
-        // any dispatch to it, so the counter at that moment is what the report
-        // already covers. Later decisions only add the growth.
-        let baseline = match entry.local_at_first_use.compare_exchange(
-            BASELINE_UNSET,
-            local,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => local,
-            Err(baseline) => baseline,
-        };
-        // Dispatches the report has not seen raise the score, completions it
-        // still counts lower it. A report that never included some of this
-        // router's requests (they had not reached the worker yet) could drop
-        // below zero once those complete; an empty worker scores zero.
-        (entry.reported + local as isize - baseline as isize).max(0)
+        sample
+            .reported
+            .saturating_add(local as isize)
+            .saturating_sub(sample.local_at_sample as isize)
+            .max(local as isize)
     }
 }
 
@@ -136,47 +126,36 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
         Some(selected_idx)
     }
 
+    fn tracks_request_load(&self) -> bool {
+        // `/get_load` is the steady-state source, but it is a snapshot: the
+        // counter supplies the requests dispatched since the last poll (and
+        // the whole score for workers that never report, such as gRPC
+        // workers), and it only moves when the router tracks load.
+        true
+    }
+
     fn name(&self) -> &'static str {
         "power_of_two"
     }
 
-    fn update_loads(&self, loads: &HashMap<String, isize>) {
-        // Every entry starts with an unset baseline: the new report already
-        // includes the requests dispatched during the previous window.
-        let fresh = loads
-            .iter()
-            .map(|(url, &reported)| {
-                (
-                    url.clone(),
-                    CachedLoad {
-                        reported,
-                        local_at_first_use: AtomicUsize::new(BASELINE_UNSET),
-                    },
-                )
-            })
-            .collect();
-        if let Ok(mut cached) = self.cached_loads.write() {
-            *cached = fresh;
-        }
-    }
-
-    fn update_worker_load(&self, worker_url: &str, load: Option<isize>) {
+    fn update_worker_load(&self, worker: &dyn Worker, load: Option<isize>) {
         if let Ok(mut cached) = self.cached_loads.write() {
             match load {
-                // A fresh entry: its baseline is unset, so the first decision
-                // after this sample fixes it from the counter as of then.
+                // Paired with the counter as the answer arrives, which is the
+                // moment the report refers to; later decisions only add the
+                // change since.
                 Some(reported) => {
                     cached.insert(
-                        worker_url.to_string(),
+                        worker.url().to_string(),
                         CachedLoad {
                             reported,
-                            local_at_first_use: AtomicUsize::new(BASELINE_UNSET),
+                            local_at_sample: worker.load(),
                         },
                     );
                 }
                 // No sample: the local counter scores this worker alone.
                 None => {
-                    cached.remove(worker_url);
+                    cached.remove(worker.url());
                 }
             }
         }
@@ -193,7 +172,8 @@ impl Default for PowerOfTwoPolicy {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::core::{BasicWorker, WorkerType};
@@ -244,13 +224,11 @@ mod tests {
             )),
         ];
 
-        // Update cached loads
-        let mut loads = HashMap::new();
-        loads.insert("http://w1:8000".to_string(), 100);
-        loads.insert("http://w2:8000".to_string(), 10);
-        policy.update_loads(&loads);
+        // Both idle on the router; the workers report their other traffic.
+        policy.update_worker_load(workers[0].as_ref(), Some(100));
+        policy.update_worker_load(workers[1].as_ref(), Some(10));
 
-        // Should prefer worker2 with lower cached load
+        // Should prefer worker2 with lower reported load
         let mut w2_selected = 0;
         for _ in 0..50 {
             if let Some(idx) = policy.select_worker(&workers, None) {
@@ -273,23 +251,18 @@ mod tests {
         let policy = PowerOfTwoPolicy::new();
         let worker1 = BasicWorker::new("http://w1:8000".to_string(), WorkerType::Regular);
         let worker2 = BasicWorker::new("http://w2:8000".to_string(), WorkerType::Regular);
-
-        // Set equal cached_loads
-        let mut loads = HashMap::new();
-        loads.insert("http://w1:8000".to_string(), 50);
-        loads.insert("http://w2:8000".to_string(), 50);
-        policy.update_loads(&loads);
         let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(worker1), Arc::new(worker2)];
 
-        // The poll is consulted before anything new is dispatched (both
-        // baselines are taken at 0), then five requests go to worker1.
-        assert_eq!(policy.get_worker_load(workers[0].as_ref()), 50);
-        assert_eq!(policy.get_worker_load(workers[1].as_ref()), 50);
+        // Both report 50 with nothing of this router's on either, then five
+        // requests go to worker1 before the next decision.
+        policy.update_worker_load(workers[0].as_ref(), Some(50));
+        policy.update_worker_load(workers[1].as_ref(), Some(50));
         for _ in 0..5 {
             workers[0].increment_load();
         }
 
         // worker1 = 50 reported + 5 since the poll = 55, worker2 = 50
+        assert_eq!(policy.get_worker_load(workers[0].as_ref()), 55);
         let mut w2_selected = 0;
         for _ in 0..50 {
             if let Some(idx) = policy.select_worker(&workers, None) {
@@ -303,9 +276,9 @@ mod tests {
         assert_eq!(w2_selected, 50);
     }
 
-    /// The report already contains everything this router had dispatched when
-    /// the worker was polled; the counter's change since then corrects it in
-    /// both directions and never scores below an empty worker.
+    /// The report counts what had reached the worker when it was taken; the
+    /// counter's change since then corrects it in both directions, and the
+    /// counter itself is the floor.
     #[test]
     fn get_worker_load_corrects_the_report_by_the_counter_change_since_the_poll() {
         let policy = PowerOfTwoPolicy::new();
@@ -313,12 +286,8 @@ mod tests {
         for _ in 0..50 {
             worker.increment_load();
         }
-        let mut loads = HashMap::new();
-        loads.insert("http://w1:8000".to_string(), 50);
-        policy.update_loads(&loads);
-
-        // First consultation after the poll: nothing has changed since the
-        // worker reported 50, even though the router's own counter is also 50.
+        // The poll finds fifty in flight, all of them this router's.
+        policy.update_worker_load(&worker, Some(50));
         assert_eq!(policy.get_worker_load(&worker), 50);
 
         // Five requests dispatched since: counted on top of the report.
@@ -329,8 +298,7 @@ mod tests {
 
         // A new poll that already includes those five requests resets the
         // baseline, so they are not added a second time.
-        loads.insert("http://w1:8000".to_string(), 55);
-        policy.update_loads(&loads);
+        policy.update_worker_load(&worker, Some(55));
         assert_eq!(policy.get_worker_load(&worker), 55);
 
         // Ten of them completed: the report still counts them and the counter
@@ -340,19 +308,9 @@ mod tests {
         }
         assert_eq!(policy.get_worker_load(&worker), 45);
 
-        // A report that never saw some of this router's requests (they had not
-        // reached the worker when it was polled) cannot push the score below
-        // zero once those complete.
-        for _ in 0..5 {
-            worker.increment_load();
-        }
-        loads.insert("http://w1:8000".to_string(), 47);
-        policy.update_loads(&loads);
-        assert_eq!(policy.get_worker_load(&worker), 47);
-        for _ in 0..50 {
-            worker.decrement_load();
-        }
-        assert_eq!(policy.get_worker_load(&worker), 0);
+        // A report below the booked count is raised to it, so only a report
+        // that has seen the requests corrects the counter (see
+        // `reservations_the_worker_has_not_seen_stay_in_the_score`).
 
         // Without a cached entry the local counter is the whole score.
         let worker2 = BasicWorker::new("http://w2:8000".to_string(), WorkerType::Regular);
@@ -363,8 +321,9 @@ mod tests {
     }
 
     /// Both workers drain after the poll. Their reports still say 10 and 11,
-    /// but the counters show the completions, so the scores tie and the next
-    /// burst spreads instead of filling the lighter-reported worker.
+    /// but the counters were read when those reports arrived, so the scores
+    /// tie and the next burst spreads instead of filling the lighter-reported
+    /// worker.
     #[test]
     fn drained_workers_tie_so_a_burst_spreads() {
         let policy = PowerOfTwoPolicy::new();
@@ -376,10 +335,8 @@ mod tests {
         for _ in 0..11 {
             worker2.increment_load();
         }
-        let mut loads = HashMap::new();
-        loads.insert("http://w1:8000".to_string(), 10);
-        loads.insert("http://w2:8000".to_string(), 11);
-        policy.update_loads(&loads);
+        policy.update_worker_load(&worker1, Some(10));
+        policy.update_worker_load(&worker2, Some(11));
         let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(worker1), Arc::new(worker2)];
         assert_eq!(policy.get_worker_load(workers[0].as_ref()), 10);
         assert_eq!(policy.get_worker_load(workers[1].as_ref()), 11);
@@ -406,9 +363,80 @@ mod tests {
         assert_eq!(w2_selected, 50);
     }
 
+    /// Everything the report counted finishes before the next decision. The
+    /// counter was read when the report arrived, so those completions come
+    /// off the score: the idle worker wins against one that still serves a
+    /// request, instead of losing to it on a report that no longer holds.
+    #[test]
+    fn completions_before_the_first_decision_after_the_poll_count() {
+        let policy = PowerOfTwoPolicy::new();
+        let drained = BasicWorker::new("http://w1:8000".to_string(), WorkerType::Regular);
+        let busy = BasicWorker::new("http://w2:8000".to_string(), WorkerType::Regular);
+        for _ in 0..10 {
+            drained.increment_load();
+        }
+        busy.increment_load();
+        policy.update_worker_load(&drained, Some(10));
+        policy.update_worker_load(&busy, Some(1));
+        for _ in 0..10 {
+            drained.decrement_load();
+        }
+        assert_eq!(policy.get_worker_load(&drained), 0);
+        assert_eq!(policy.get_worker_load(&busy), 1);
+
+        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(drained), Arc::new(busy)];
+        for _ in 0..50 {
+            assert_eq!(policy.select_worker(&workers, None), Some(0));
+        }
+    }
+
+    /// Decode requests the router books while their prefill still runs have
+    /// not reached the engine: it truthfully reports zero. Those reservations
+    /// are owed to the worker all the same, so the router's own count is the
+    /// floor of the corrected report.
+    #[test]
+    fn reservations_the_worker_has_not_seen_stay_in_the_score() {
+        let policy = PowerOfTwoPolicy::new();
+        let reserved = BasicWorker::new("http://d1:8000".to_string(), WorkerType::Decode);
+        let serving = BasicWorker::new("http://d2:8000".to_string(), WorkerType::Decode);
+        for _ in 0..10 {
+            reserved.increment_load();
+        }
+        serving.increment_load();
+        policy.update_worker_load(&reserved, Some(0));
+        policy.update_worker_load(&serving, Some(1));
+        assert_eq!(policy.get_worker_load(&reserved), 10);
+        assert_eq!(policy.get_worker_load(&serving), 1);
+
+        // Two more booked, seven of the ten finish: five are still owed.
+        for _ in 0..2 {
+            reserved.increment_load();
+        }
+        for _ in 0..7 {
+            reserved.decrement_load();
+        }
+        assert_eq!(policy.get_worker_load(&reserved), 5);
+
+        // The next poll finds the worker serving eight, three of them not
+        // this router's. From here the report leads and the counter corrects
+        // it.
+        policy.update_worker_load(&reserved, Some(8));
+        assert_eq!(policy.get_worker_load(&reserved), 8);
+        reserved.increment_load();
+        assert_eq!(policy.get_worker_load(&reserved), 9);
+        for _ in 0..5 {
+            reserved.decrement_load();
+        }
+        assert_eq!(policy.get_worker_load(&reserved), 4);
+        // The router's last request on it finishes; the report still accounts
+        // for three more.
+        reserved.decrement_load();
+        assert_eq!(policy.get_worker_load(&reserved), 3);
+    }
+
     /// A worker that did not answer the poll has no sample: its entry goes
-    /// away and the router's own counter scores it, instead of a synthetic
-    /// report of zero hiding twenty in-flight requests.
+    /// away and the router's own counter scores it, instead of the previous
+    /// report lingering or a synthetic zero hiding twenty in-flight requests.
     #[test]
     fn a_failed_sample_leaves_the_local_counter_in_charge() {
         let policy = PowerOfTwoPolicy::new();
@@ -417,15 +445,15 @@ mod tests {
         for _ in 0..20 {
             busy.increment_load();
         }
-        let mut loads = HashMap::new();
-        loads.insert("http://w1:8000".to_string(), 0);
-        loads.insert("http://w2:8000".to_string(), 0);
-        policy.update_loads(&loads);
-
-        // The poll got no answer from the busy worker: drop its entry.
-        policy.update_worker_load("http://w1:8000", None);
-        assert_eq!(policy.get_worker_load(&busy), 20);
+        // A poll that finds twenty of this router's requests and five more.
+        policy.update_worker_load(&busy, Some(25));
+        policy.update_worker_load(&idle, Some(0));
+        assert_eq!(policy.get_worker_load(&busy), 25);
         assert_eq!(policy.get_worker_load(&idle), 0);
+
+        // The next poll gets no answer from the busy worker.
+        policy.update_worker_load(&busy, None);
+        assert_eq!(policy.get_worker_load(&busy), 20);
 
         let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(busy), Arc::new(idle)];
         let mut idle_selected = 0;
@@ -438,31 +466,36 @@ mod tests {
         }
         assert_eq!(idle_selected, 50);
 
-        // The next successful sample restores the entry with a fresh baseline.
-        policy.update_worker_load("http://w1:8000", Some(25));
-        assert_eq!(policy.get_worker_load(workers[0].as_ref()), 25);
+        // A later answer restores the entry, paired with the counter as of then.
+        for _ in 0..5 {
+            workers[0].increment_load();
+        }
+        policy.update_worker_load(workers[0].as_ref(), Some(30));
+        assert_eq!(policy.get_worker_load(workers[0].as_ref()), 30);
     }
 
-    /// Samples arrive per worker. Worker1's entry is published and consulted
-    /// before five requests are dispatched to it; worker2's entry arrives only
-    /// afterwards. Worker1's baseline must predate its dispatches, and
-    /// worker2's must not depend on them.
+    /// Samples arrive per worker. Worker1's sample is published while it
+    /// serves three, then five more go to it; worker2's sample arrives only
+    /// afterwards. Worker1's baseline is the three, whatever the scores are
+    /// read and in whichever order.
     #[test]
     fn each_sample_fixes_its_own_baseline_when_it_arrives() {
         let policy = PowerOfTwoPolicy::new();
         let worker1 = BasicWorker::new("http://w1:8000".to_string(), WorkerType::Regular);
+        for _ in 0..3 {
+            worker1.increment_load();
+        }
         let worker2 = BasicWorker::new("http://w2:8000".to_string(), WorkerType::Regular);
         let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(worker1), Arc::new(worker2)];
 
-        policy.update_worker_load("http://w1:8000", Some(7));
-        assert_eq!(policy.get_worker_load(workers[0].as_ref()), 7);
+        policy.update_worker_load(workers[0].as_ref(), Some(10));
         for _ in 0..5 {
             workers[0].increment_load();
         }
-        policy.update_worker_load("http://w2:8000", Some(1));
-        // Worker1 = 7 reported + 5 dispatched since; worker2 = 1.
-        assert_eq!(policy.get_worker_load(workers[0].as_ref()), 12);
+        policy.update_worker_load(workers[1].as_ref(), Some(1));
+        // Worker1 = 10 reported + 8 − 3 since; worker2 = 1.
         assert_eq!(policy.get_worker_load(workers[1].as_ref()), 1);
+        assert_eq!(policy.get_worker_load(workers[0].as_ref()), 15);
 
         let mut w2_selected = 0;
         for _ in 0..50 {
