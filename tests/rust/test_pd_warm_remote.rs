@@ -344,74 +344,38 @@ async fn check_delayed_decode_error(
     api: &str,
     metrics_url: &str,
 ) {
-    let scrape = || async {
-        client
-            .get(metrics_url)
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .text()
-            .await
-            .unwrap()
-    };
-    let sum = |scrape: &str, metric: &str| -> f64 {
-        scrape
-            .lines()
-            .filter_map(|line| {
-                let (key, value) = line.split_once(' ')?;
-                (key.split('{').next() == Some(metric)).then(|| value.parse::<f64>().unwrap())
-            })
-            .sum()
-    };
-    let active = |s: &str| sum(s, "vllm_router_active_requests");
-    let cancelled = |s: &str| sum(s, "vllm_router_requests_cancelled_total");
-    let before = scrape().await;
-    assert_eq!(active(&before), 0.);
-    let cancellations = cancelled(&before);
-
+    let (release, body) = oneshot::channel();
     decode.state.reject_status.store(429, Ordering::SeqCst);
-    for (task, drain) in [("error-drain", true), ("error-drop", false)] {
-        let (release, body) = oneshot::channel();
-        *decode.state.reject_body.lock().unwrap() = Some(body);
-        let response = client
-            .post(api)
-            .json(&completion_body(task, &[1, 2, 3], true, false))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(response.version(), reqwest::Version::HTTP_11);
-        assert_eq!(
-            response.headers()[header::CONTENT_LENGTH],
-            DELAYED_REJECTION.len().to_string()
-        );
-        assert!(!response.headers().contains_key(header::TRANSFER_ENCODING));
-        let pending = scrape().await;
-        assert_eq!(active(&pending), 1., "{task}: error body is still pending");
-        assert_eq!(cancelled(&pending), cancellations, "{task}");
-
-        if drain {
-            let payload = Bytes::from_static(DELAYED_REJECTION);
-            release.send(payload.clone()).unwrap();
-            assert_eq!(response.bytes().await.unwrap(), payload);
-        } else {
-            drop(response);
-        }
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let finished = scrape().await;
-                assert_eq!(cancelled(&finished), cancellations, "{task}");
-                if active(&finished) == 0. {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
+    *decode.state.reject_body.lock().unwrap() = Some(body);
+    let response = client
+        .post(api)
+        .json(&completion_body("error-drain", &[1, 2, 3], true, false))
+        .send()
         .await
-        .expect("error response must release the active request");
-    }
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.version(), reqwest::Version::HTTP_11);
+    assert_eq!(
+        response.headers()[header::CONTENT_LENGTH],
+        DELAYED_REJECTION.len().to_string()
+    );
+    let pending = client
+        .get(metrics_url)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let active: f64 = pending
+        .lines()
+        .filter(|line| line.starts_with("vllm_router_active_requests{"))
+        .map(|line| line.split_once(' ').unwrap().1.parse::<f64>().unwrap())
+        .sum();
+    assert_eq!(active, 1.);
+    let payload = Bytes::from_static(DELAYED_REJECTION);
+    release.send(payload.clone()).unwrap();
+    assert_eq!(response.bytes().await.unwrap(), payload);
 }
 
 fn warm_remote_total(scrape: &str, result: &str) -> f64 {
@@ -590,6 +554,7 @@ fn scrape_warm_remote_outcomes_through_http_router() {
                         .unwrap();
                     assert_counters(&scrape, counters, turn + 1);
                     for prefix in [
+                        "vllm_router_stage_duration_seconds_count{stage=\"route\"} ",
                         "vllm_router_pd_handoff_total{result=\"ok\"} ",
                         "vllm_router_input_tokens_count{route=\"/v1/completions\"} ",
                         "vllm_router_output_tokens_count{route=\"/v1/completions\"} ",
@@ -615,6 +580,32 @@ fn scrape_warm_remote_outcomes_through_http_router() {
                     .map(|r| r.pointer("/kv_transfer_params/remote_request_id").is_some())
                     .collect::<Vec<_>>();
                 assert_eq!(warm_reads, [false, true, false]);
+                // No return_token_ids: the warm runtime declines this
+                // turn after selection and native P/D must reuse the timer.
+                client
+                    .post(&api)
+                    .json(&completion_body("fallback", &[1, 2, 3], false, false))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+                let scrape = client
+                    .get(&metrics_url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert!(
+                    scrape.lines().any(|line| line
+                        == "vllm_router_stage_duration_seconds_count{stage=\"route\"} 4"),
+                    "{scrape}"
+                );
                 check_delayed_decode_error(&d, &client, &api, &metrics_url).await;
                 check_removed_warm_source(&d, &client, &api, &metrics_url).await;
             })

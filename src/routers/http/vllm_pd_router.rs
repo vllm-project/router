@@ -1666,7 +1666,6 @@ impl VllmPDRouter {
         // the same request inputs as the cold path (prompt text or cache routing
         // key, plus headers), so hash and cache-aware policies keep their
         // affinity on the warm path too.
-        drop(routing_stage);
         let mut selected = None;
         if let Some(warm_remote) = &runtime.warm_remote {
             // The warm-remote protocol has no discovery incarnation fence, and
@@ -1678,10 +1677,8 @@ impl VllmPDRouter {
                     .iter()
                     .map(|(_, worker)| worker.clone())
                     .collect::<Vec<_>>();
-                let index = {
-                    let _routing_stage = request_metrics::stage(Stage::Route);
-                    self.select_program_prefill_index(&prefill_workers, &request, path, headers)
-                };
+                let index =
+                    self.select_program_prefill_index(&prefill_workers, &request, path, headers);
                 if let Some(index) = index {
                     // The target and the worker it charges travel together, so
                     // execute() derives both from the same index.
@@ -1705,6 +1702,7 @@ impl VllmPDRouter {
                         index,
                         &self.pd_router.pd_load,
                         decode_worker.clone(),
+                        &mut routing_stage,
                     )
                     .await
                     {
@@ -1733,7 +1731,6 @@ impl VllmPDRouter {
                 }
             }
         }
-        let routing_stage = request_metrics::stage(Stage::Route);
         let Some((prefill_id, prefill_worker)) = selected
             .or_else(|| self.select_program_prefill(&prefill_candidates, &request, path, headers))
         else {
@@ -4078,6 +4075,33 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn prefill_responses_acknowledgment_distinguishes_pending_and_failed() {
+        use super::super::response_metrics::is_pending_response;
+
+        let path = "/v1/responses";
+        for (status, reason, acknowledged, pending) in [
+            ("queued", None, true, true),
+            ("in_progress", None, true, true),
+            ("completed", None, true, false),
+            ("failed", None, false, false),
+            ("cancelled", None, false, false),
+            ("incomplete", Some("max_output_tokens"), true, false),
+            ("incomplete", Some("content_filter"), false, false),
+            ("incomplete", None, false, false),
+        ] {
+            let result = serde_json::json!({
+                "status": status, "incomplete_details": {"reason": reason}, "error": null
+            });
+            assert_eq!(
+                prefill_acknowledged(path, &result),
+                acknowledged,
+                "{result}"
+            );
+            assert_eq!(is_pending_response(path, &result), pending, "{result}");
+        }
+    }
 
     fn mooncake_test_router() -> VllmPDRouter {
         // Only construction needs a runtime; metadata access below must not.

@@ -595,23 +595,72 @@ fn prefill_reply() -> Response {
     Json(prefill_payload()).into_response()
 }
 
-async fn pd(metrics: &Metrics) {
-    let mut prefill = Worker::start().await;
-    let mut decode = Worker::start().await;
-    let router = router(
-        config(RoutingMode::VllmPrefillDecode {
-            prefill_urls: vec![(prefill.server.url.clone(), None)],
-            decode_urls: vec![decode.server.url.clone()],
-            prefill_policy: None,
-            decode_policy: None,
-            discovery_address: None,
-        }),
-        None,
-    )
-    .await;
+struct PdHarness {
+    prefill: Worker,
+    decode: Worker,
+    app: Server,
+}
+
+fn pd_mode(prefill: &Worker, decode: &Worker, bootstrap: Option<u16>) -> RoutingMode {
+    RoutingMode::VllmPrefillDecode {
+        prefill_urls: vec![(prefill.server.url.clone(), bootstrap)],
+        decode_urls: vec![decode.server.url.clone()],
+        prefill_policy: None,
+        decode_policy: None,
+        discovery_address: None,
+    }
+}
+
+impl PdHarness {
+    async fn start(connector: KvConnector) -> Self {
+        let prefill = Worker::start().await;
+        let decode = Worker::start().await;
+        let bootstrap = matches!(connector, KvConnector::Mooncake).then(|| {
+            url::Url::parse(&prefill.server.url)
+                .unwrap()
+                .port()
+                .unwrap()
+        });
+        let mut cfg = config(pd_mode(&prefill, &decode, bootstrap));
+        cfg.kv_connector = connector;
+        let app = router(cfg, None).await;
+        Self {
+            prefill,
+            decode,
+            app,
+        }
+    }
+
+    async fn reply_prefill(&mut self, response: Response) {
+        self.prefill.call().await.respond.send(response).unwrap();
+    }
+}
+
+fn assert_settlement(before: &str, after: &str, path: &str, expected: [f64; 4]) {
+    let route = &[("route", path)];
+    let delta = |metric, labels: &[(&str, &str)]| {
+        sample(after, metric, labels) - sample(before, metric, labels)
+    };
+    assert_eq!(
+        [
+            delta("pd_handoff_total", &[("result", "ok")]),
+            delta("pd_handoff_total", &[("result", "failed")]),
+            delta("input_tokens_count", route),
+            delta("output_tokens_count", route),
+        ],
+        expected
+    );
+}
+
+async fn pd(metrics: &Metrics, harness: &mut PdHarness) {
+    let PdHarness {
+        prefill,
+        decode,
+        app: router,
+    } = harness;
     let request_body = || json!({"model":"test-model","prompt":"hi","stream":false});
 
-    let request = post(&router, COMPLETIONS, request_body());
+    let request = post(router, COMPLETIONS, request_body());
     let p = prefill.call().await;
     assert!(p.request.get("kv_transfer_params").is_some());
     let scrape = metrics.scrape().await;
@@ -655,7 +704,7 @@ async fn pd(metrics: &Metrics) {
     // now receive the same logical request before either replies.
     let mut streaming = request_body();
     streaming["stream"] = json!(true);
-    let request = post(&router, COMPLETIONS, streaming);
+    let request = post(router, COMPLETIONS, streaming);
     let (p, d) = tokio::join!(prefill.call(), decode.call());
     let scrape = metrics.scrape().await;
     assert_eq!(sample(&scrape, "active_requests", &[]), 1.);
@@ -728,13 +777,13 @@ async fn pd(metrics: &Metrics) {
     );
     assert_eq!(sample(&scrape, "stage_requests", &[]), 0.);
 
-    let request = post(&router, COMPLETIONS, request_body());
+    let request = post(router, COMPLETIONS, request_body());
     let (_p, _d) = tokio::join!(prefill.call(), decode.call());
     request.abort();
     let _ = request.await;
     expect_cancel(metrics, "prefill", 1., 4.).await;
 
-    let request = post(&router, COMPLETIONS, request_body());
+    let request = post(router, COMPLETIONS, request_body());
     let (p, _d) = tokio::join!(prefill.call(), decode.call());
     p.respond.send(prefill_reply()).unwrap();
     metrics
@@ -752,7 +801,7 @@ async fn pd(metrics: &Metrics) {
         (StatusCode::GATEWAY_TIMEOUT, "timeout"),
         (StatusCode::INTERNAL_SERVER_ERROR, "failed"),
     ] {
-        let request = post(&router, COMPLETIONS, request_body());
+        let request = post(router, COMPLETIONS, request_body());
         let (p, d) = tokio::join!(prefill.call(), decode.call());
         p.respond.send(prefill_reply()).unwrap();
         d.respond.send(status.into_response()).unwrap();
@@ -768,39 +817,20 @@ async fn pd(metrics: &Metrics) {
     }
 }
 
-async fn parallel_pd_failure_settlement(metrics: &Metrics) {
-    let mut p = Worker::start().await;
-    let mut d = Worker::start().await;
-    let app = router(
-        config(RoutingMode::VllmPrefillDecode {
-            prefill_urls: vec![(p.server.url.clone(), None)],
-            decode_urls: vec![d.server.url.clone()],
-            prefill_policy: None,
-            decode_policy: None,
-            discovery_address: None,
-        }),
-        None,
-    )
-    .await;
+async fn parallel_pd_failure_settlement(metrics: &Metrics, harness: &mut PdHarness) {
+    let PdHarness {
+        prefill: p,
+        decode: d,
+        app,
+    } = harness;
     let request = || {
         post(
-            &app,
+            app,
             COMPLETIONS,
             json!({"model":"test-model","prompt":"hi"}),
         )
     };
     let handoff = |s: &str, result| sample(s, "pd_handoff_total", &[("result", result)]);
-    let seed = request();
-    p.call().await.respond.send(prefill_reply()).unwrap();
-    d.call().await.respond.send(completion_reply()).unwrap();
-    seed.await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
-
     let p_dispatch = [("stage", "prefill_dispatch")];
     let d_dispatch = [("stage", "decode_dispatch")];
     for (status, result) in [
@@ -1065,186 +1095,33 @@ async fn chat_and_responses(metrics: &Metrics) {
     assert_eq!(sample(&scrape, "active_requests", &[]), 0.);
 }
 
-async fn pd_responses_terminal(metrics: &Metrics) {
-    let mut prefill = Worker::start().await;
-    let mut decode = Worker::start().await;
-    let router = router(
-        config(RoutingMode::VllmPrefillDecode {
-            prefill_urls: vec![(prefill.server.url.clone(), None)],
-            decode_urls: vec![decode.server.url.clone()],
-            prefill_policy: None,
-            decode_policy: None,
-            discovery_address: None,
-        }),
-        None,
-    )
-    .await;
-    let route = ("route", RESPONSES);
-    let before = metrics.scrape().await;
-    let handoff = |scrape: &str, result| sample(scrape, "pd_handoff_total", &[("result", result)]);
-    let mut ok = handoff(&before, "ok");
-    let mut failed = handoff(&before, "failed");
-    let mut usage = sample(&before, "input_tokens_count", &[route]);
-    for (event, success, has_usage) in [
-        (r#"{"type":"response.completed"}"#, false, false),
-        (
-            r#"{"type":"response.completed","response":null}"#,
-            false,
-            false,
-        ),
-        (
-            r#"{"type":"response.completed","response":"not an object"}"#,
-            false,
-            false,
-        ),
-        (
-            r#"{"type":"response.completed","response":[]}"#,
-            false,
-            false,
-        ),
-        (
-            r#"{"type":"response.completed","response":{"status":"queued","usage":{"input_tokens":4,"output_tokens":1}}}"#,
-            false,
-            false,
-        ),
-        (
-            r#"{"type":"response.completed","response":{"status":"in_progress","usage":{"input_tokens":4,"output_tokens":1}}}"#,
-            false,
-            false,
-        ),
-        (
-            r#"{"type":"response.completed","response":{"status":"completed"}}"#,
-            true,
-            false,
-        ),
-        (
-            r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":4,"output_tokens":1}}}"#,
-            true,
-            true,
-        ),
+async fn pd_responses_settlement(metrics: &Metrics, harness: &mut PdHarness) {
+    for (status, capped, success) in [
+        ("queued", false, false),
+        ("in_progress", false, false),
+        ("completed", false, true),
+        ("incomplete", true, true),
     ] {
+        let before = metrics.scrape().await;
         let request = post(
-            &router,
+            &harness.app,
             RESPONSES,
-            json!({"model":"test-model","input":"hello","stream":true}),
+            json!({"model":"test-model","input":"hello","stream":true,"max_output_tokens":2}),
         );
-        prefill.call().await.respond.send(prefill_reply()).unwrap();
-        let tx = stream_reply(decode.call().await);
-        // A genuine progress event is allowed before the terminal event.
+        harness.reply_prefill(prefill_reply()).await;
+        let tx = stream_reply(harness.decode.call().await);
+        let mut response = json!({"status":status,"usage":{"input_tokens":4,"output_tokens":2}});
+        if capped {
+            response["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        }
         send(&tx, "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"status\":\"in_progress\"}}\n\n").await;
+        let event = json!({"type":"response.completed","response":response});
         tx.send(Ok(Bytes::from(format!(
             "event: response.completed\ndata: {event}\n\n"
         ))))
         .await
         .unwrap();
         drop(tx);
-        request
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
-        ok += f64::from(u8::from(success));
-        failed += f64::from(u8::from(!success));
-        usage += f64::from(u8::from(has_usage));
-        let scrape = metrics.scrape().await;
-        assert_eq!(handoff(&scrape, "ok"), ok, "{event}");
-        assert_eq!(handoff(&scrape, "failed"), failed, "{event}");
-        assert_eq!(
-            sample(&scrape, "input_tokens_count", &[route]),
-            usage,
-            "{event}"
-        );
-        assert_eq!(
-            sample(&scrape, "output_tokens_count", &[route]),
-            usage,
-            "{event}"
-        );
-        assert_eq!(
-            sample(&scrape, "requests_cancelled_total", &[]),
-            sample(&before, "requests_cancelled_total", &[]),
-            "{event}"
-        );
-    }
-}
-
-async fn pd_responses_output_cap(metrics: &Metrics) {
-    let mut prefill = Worker::start().await;
-    let mut decode = Worker::start().await;
-    let router = router(
-        config(RoutingMode::VllmPrefillDecode {
-            prefill_urls: vec![(prefill.server.url.clone(), None)],
-            decode_urls: vec![decode.server.url.clone()],
-            prefill_policy: None,
-            decode_policy: None,
-            discovery_address: None,
-        }),
-        None,
-    )
-    .await;
-    let capped = json!({
-        "id":"resp-d","object":"response","status":"incomplete",
-        "incomplete_details":{"reason":"max_output_tokens"},
-        "output":[{"id":"msg","type":"message","role":"assistant","status":"incomplete",
-            "content":[{"type":"output_text","text":"two tokens","annotations":[]}]}],
-        "usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6}
-    });
-    let mut filtered = capped.clone();
-    filtered["incomplete_details"]["reason"] = json!("content_filter");
-    let mut without_reason = capped.clone();
-    without_reason["incomplete_details"] = Value::Null;
-    let mut without_usage = capped.clone();
-    without_usage["usage"] = Value::Null;
-    let mut with_error = capped.clone();
-    with_error["error"] = json!({"code":"server_error","message":"generation failed"});
-    // vLLM sends response.completed with the actual status inside response.
-    // Other Responses implementations may emit response.incomplete.
-    for (event, response, trailing_error, success, usage) in [
-        (None, &capped, false, true, true),
-        (None, &with_error, false, false, false),
-        (None, &without_reason, false, false, false),
-        (Some("response.completed"), &capped, false, true, true),
-        (Some("response.incomplete"), &capped, false, true, true),
-        (
-            Some("response.incomplete"),
-            &without_usage,
-            false,
-            true,
-            false,
-        ),
-        (Some("response.incomplete"), &filtered, false, false, false),
-        (Some("response.completed"), &capped, true, false, false),
-    ] {
-        let before = metrics.scrape().await;
-        let request = post(
-            &router,
-            RESPONSES,
-            json!({"model":"test-model","input":"hello","max_output_tokens":2,"stream":event.is_some()}),
-        );
-        let p = prefill.call().await;
-        p.respond.send(prefill_reply()).unwrap();
-        let d = decode.call().await;
-        assert_eq!(d.request["max_output_tokens"], 2);
-        assert!(d.request["kv_transfer_params"].is_object());
-        if let Some(event) = event {
-            let tx = stream_reply(d);
-            send(&tx, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"two tokens\"}\n\n").await;
-            tx.send(Ok(Bytes::from(format!(
-                "event: {event}\ndata: {}\n\n",
-                json!({"type":event,"response":response})
-            ))))
-            .await
-            .unwrap();
-            if trailing_error {
-                send(&tx, "event: error\ndata: {\"type\":\"error\",\"message\":\"generation failed\"}\n\n").await;
-            }
-        } else {
-            d.respond
-                .send(Json(response.clone()).into_response())
-                .unwrap();
-        }
         let body = request
             .await
             .unwrap()
@@ -1253,62 +1130,39 @@ async fn pd_responses_output_cap(metrics: &Metrics) {
             .text()
             .await
             .unwrap();
-        let result: Value = if let Some(event) = event {
-            let header = format!("event: {event}");
-            let terminal = body
-                .lines()
-                .skip_while(|line| *line != header)
-                .nth(1)
-                .and_then(|line| line.strip_prefix("data: "))
-                .expect("the terminal event must reach the client");
-            assert!(!trailing_error || body.contains("event: error"));
-            serde_json::from_str::<Value>(terminal).unwrap()["response"].clone()
-        } else {
-            serde_json::from_str(&body).unwrap()
-        };
-        assert_eq!(result, *response);
+        let terminal: Value = serde_json::from_str(
+            body.lines()
+                .rev()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(terminal["response"], response, "{status}");
         let after = metrics.scrape().await;
-        let delta =
-            |metric, labels| sample(&after, metric, labels) - sample(&before, metric, labels);
+        assert_settlement(
+            &before,
+            &after,
+            RESPONSES,
+            if success {
+                [1., 0., 1., 1.]
+            } else {
+                [0., 1., 0., 0.]
+            },
+        );
         assert_eq!(
-            (
-                delta("pd_handoff_total", &[("result", "ok")]),
-                delta("pd_handoff_total", &[("result", "failed")]),
-                delta("input_tokens_count", &[("route", RESPONSES)]),
-                delta("output_tokens_count", &[("route", RESPONSES)]),
-                delta("requests_cancelled_total", &[]),
-            ),
-            (
-                f64::from(u8::from(success)),
-                f64::from(u8::from(!success)),
-                f64::from(u8::from(usage)),
-                f64::from(u8::from(usage)),
-                0.
-            ),
-            "{event:?}: {response}, trailing error: {trailing_error}"
+            sample(&after, "requests_cancelled_total", &[]),
+            sample(&before, "requests_cancelled_total", &[])
         );
     }
 }
 
 async fn pd_background_responses(metrics: &Metrics, connector: KvConnector) {
-    let mut prefill = Worker::start().await;
-    let mut decode = Worker::start().await;
     let concurrent = matches!(connector, KvConnector::Nixl);
-    let bootstrap_port = (!concurrent).then(|| {
-        url::Url::parse(&prefill.server.url)
-            .unwrap()
-            .port()
-            .unwrap()
-    });
-    let mut cfg = config(RoutingMode::VllmPrefillDecode {
-        prefill_urls: vec![(prefill.server.url.clone(), bootstrap_port)],
-        decode_urls: vec![decode.server.url.clone()],
-        prefill_policy: None,
-        decode_policy: None,
-        discovery_address: None,
-    });
-    cfg.kv_connector = connector;
-    let router = router(cfg, None).await;
+    let PdHarness {
+        mut prefill,
+        mut decode,
+        app: router,
+    } = PdHarness::start(connector).await;
     if concurrent {
         // Learn the NIXL engine's push identity on a foreground request.
         let seed = post(
@@ -1332,16 +1186,11 @@ async fn pd_background_responses(metrics: &Metrics, connector: KvConnector) {
             .unwrap();
     }
 
-    for (p_status, d_status, ok, failed, usage) in [
-        ("queued", "queued", 0., 0., 0.),
-        ("completed", "queued", 0., 0., 0.),
-        ("completed", "in_progress", 0., 0., 0.),
-        ("queued", "completed", 0., 0., 1.),
-        ("queued", "failed", 0., 1., 0.),
-        ("completed", "completed", 1., 0., 1.),
-        ("completed", "failed", 0., 1., 0.),
-        ("cancelled", "completed", 0., 1., 1.),
-        ("cancelled", "failed", 0., 1., 0.),
+    for (p_status, d_status, expected) in [
+        ("queued", "completed", [0., 0., 1., 1.]),
+        ("queued", "failed", [0., 1., 0., 0.]),
+        ("cancelled", "completed", [0., 1., 1., 1.]),
+        ("completed", "queued", [0., 0., 0., 0.]),
     ] {
         let before = metrics.scrape().await;
         let background = p_status == "queued" || matches!(d_status, "queued" | "in_progress");
@@ -1386,220 +1235,93 @@ async fn pd_background_responses(metrics: &Metrics, connector: KvConnector) {
             .unwrap();
         assert_eq!(body["status"], d_status);
         let after = metrics.scrape().await;
-        let delta = |metric, labels: &[(&str, &str)]| {
-            sample(&after, metric, labels) - sample(&before, metric, labels)
-        };
-        assert_eq!(
-            delta("pd_handoff_total", &[("result", "ok")]),
-            ok,
-            "P={p_status}, D={d_status}"
-        );
-        assert_eq!(
-            delta("pd_handoff_total", &[("result", "failed")]),
-            failed,
-            "P={p_status}, D={d_status}"
-        );
-        for metric in ["input_tokens_count", "output_tokens_count"] {
-            assert_eq!(
-                delta(metric, &[("route", RESPONSES)]),
-                usage,
-                "P={p_status}, D={d_status}"
-            );
-        }
+        assert_settlement(&before, &after, RESPONSES, expected);
     }
 }
 
-async fn pd_aborted_choices(metrics: &Metrics) {
-    let mut prefill = Worker::start().await;
-    let mut decode = Worker::start().await;
-    let router = router(
-        config(RoutingMode::VllmPrefillDecode {
-            prefill_urls: vec![(prefill.server.url.clone(), None)],
-            decode_urls: vec![decode.server.url.clone()],
-            prefill_policy: None,
-            decode_policy: None,
-            discovery_address: None,
-        }),
-        None,
-    )
-    .await;
-    for (path, body, normal_finish) in [
+async fn pd_abort_and_empty_response_settlement(metrics: &Metrics, harness: &mut PdHarness) {
+    for (prefill_abort, stream, decode_body, expected) in [
         (
-            COMPLETIONS,
-            json!({"model":"test-model","prompt":"hello","n":2,"stream":true,"stream_options":{"include_usage":true}}),
-            "length",
+            false,
+            true,
+            r#"{"choices":[{"finish_reason":"abort"}]}"#,
+            [0., 1., 0., 0.],
         ),
         (
-            CHAT,
-            json!({"model":"test-model","messages":[{"role":"user","content":"hello"}],"n":2,"stream":true,"stream_options":{"include_usage":true}}),
-            "stop",
+            false,
+            false,
+            r#"{"choices":[{"finish_reason":"abort"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#,
+            [0., 1., 0., 0.],
         ),
+        (
+            true,
+            false,
+            r#"{"choices":[{"text":"ok","finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#,
+            [0., 1., 1., 1.],
+        ),
+        (
+            true,
+            false,
+            r#"{"choices":[{"finish_reason":"abort"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#,
+            [0., 1., 0., 0.],
+        ),
+        (false, false, "", [0., 1., 0., 0.]),
+        (false, false, "{", [0., 1., 0., 0.]),
     ] {
-        let choice = |index: u32, text: &str, finish: Option<&str>| {
-            if path == CHAT {
-                json!({"index":index,"delta":{"content":text},"finish_reason":finish})
-            } else {
-                json!({"index":index,"text":text,"finish_reason":finish})
-            }
-        };
-        let route = [("route", path)];
-        for reason in ["abort", normal_finish] {
-            let before = metrics.scrape().await;
-            let request = post(&router, path, body.clone());
-            prefill.call().await.respond.send(prefill_reply()).unwrap();
-            let call = decode.call().await;
-            assert!(call.request["kv_transfer_params"].is_object());
+        let before = metrics.scrape().await;
+        let request = post(
+            &harness.app,
+            COMPLETIONS,
+            json!({"model":"test-model","prompt":"hello","stream":stream}),
+        );
+        let mut prefill = prefill_payload();
+        if prefill_abort {
+            prefill["choices"] = json!([{"finish_reason":"abort"}]);
+        }
+        harness.reply_prefill(Json(prefill).into_response()).await;
+        let call = harness.decode.call().await;
+        assert!(call.request["kv_transfer_params"].is_object());
+        let body = if stream {
             let tx = stream_reply(call);
-            let mut response = request.await.unwrap().error_for_status().unwrap();
-            let partial = json!({"choices":[choice(1, "partial", None)]});
-            let last = json!({"choices":[
-                choice(0, "", Some(normal_finish)),
-                choice(1, "", Some(reason)),
-            ]});
-            for event in [partial, last] {
-                tx.send(Ok(Bytes::from(format!("data: {event}\n\n"))))
-                    .await
-                    .unwrap();
-                read_until(&mut response, "\n\n").await;
-            }
-            assert_eq!(sample(&metrics.scrape().await, "active_requests", &[]), 1.);
-            send(&tx, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n").await;
-            drop(tx);
-            let tail = response.text().await.unwrap();
-            assert!(tail.contains("\"usage\"") && tail.contains("[DONE]"));
-
-            let after = metrics.scrape().await;
-            let delta = |metric, labels: &[(&str, &str)]| {
-                sample(&after, metric, labels) - sample(&before, metric, labels)
-            };
-            let (ok, failed) = if reason == "abort" {
-                (0., 1.)
-            } else {
-                (1., 0.)
-            };
-            assert_eq!(
-                delta("pd_handoff_total", &[("result", "ok")]),
-                ok,
-                "{path} {reason}"
-            );
-            assert_eq!(
-                delta("pd_handoff_total", &[("result", "failed")]),
-                failed,
-                "{path} {reason}"
-            );
-            for metric in ["input_tokens_count", "output_tokens_count"] {
-                assert_eq!(delta(metric, &route), ok, "{path} {reason}");
-            }
-            assert_eq!(delta("ttft_seconds_count", &route), 1.);
-            assert_eq!(delta("requests_cancelled_total", &[]), 0.);
-            assert_eq!(sample(&after, "active_requests", &[]), 0.);
-        }
-    }
-}
-
-async fn pd_json_aborted_choices(metrics: &Metrics) {
-    let mut prefill = Worker::start().await;
-    let mut decode = Worker::start().await;
-    let router = router(
-        config(RoutingMode::VllmPrefillDecode {
-            prefill_urls: vec![(prefill.server.url.clone(), None)],
-            decode_urls: vec![decode.server.url.clone()],
-            prefill_policy: None,
-            decode_policy: None,
-            discovery_address: None,
-        }),
-        None,
-    )
-    .await;
-    for path in [COMPLETIONS, CHAT] {
-        let normal = if path == COMPLETIONS {
-            "length"
+            let body = format!("data: {decode_body}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":4,\"completion_tokens\":2}}}}\n\ndata: [DONE]\n\n");
+            tx.send(Ok(Bytes::from(body.clone()))).await.unwrap();
+            body
         } else {
-            "stop"
-        };
-        for (prefill_aborted, reason, expected) in [
-            (false, normal, (1., 0., 1., 1.)),
-            (false, "abort", (0., 1., 0., 0.)),
-            (true, normal, (0., 1., 1., 1.)),
-            (true, "abort", (0., 1., 0., 0.)),
-        ] {
-            let before = metrics.scrape().await;
-            let body = if path == COMPLETIONS {
-                json!({"model":"test-model","prompt":"hello","n":2,"stream":false})
-            } else {
-                json!({"model":"test-model","messages":[{"role":"user","content":"hello"}],"n":2,"stream":false})
-            };
-            let request = post(&router, path, body);
-            let choice = |index, finish| {
-                if path == COMPLETIONS {
-                    json!({"index":index,"text":"partial output","finish_reason":finish})
-                } else {
-                    json!({"index":index,"message":{"role":"assistant","content":"partial output"},"finish_reason":finish})
-                }
-            };
-            let mut prefill_body = prefill_payload();
-            if prefill_aborted {
-                prefill_body["choices"] = json!([choice(0, "abort")]);
-            }
-            prefill
-                .call()
-                .await
-                .respond
-                .send(Json(prefill_body).into_response())
-                .unwrap();
-            let call = decode.call().await;
-            assert!(call.request["kv_transfer_params"].is_object());
-            assert_eq!(call.request["stream"], false);
             call.respond
-                .send(
-                    Json(json!({
-                        "object":if path == CHAT {"chat.completion"} else {"text_completion"},
-                        "choices":[choice(0,normal),choice(1,reason)],
-                        "usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}
-                    }))
-                    .into_response(),
-                )
+                .send(([(CONTENT_TYPE, "application/json")], decode_body).into_response())
                 .unwrap();
-            let response = request.await.unwrap().error_for_status().unwrap();
-            let body: Value = response.json().await.unwrap();
-            assert_eq!(body["choices"][1]["finish_reason"], reason);
-            let after = metrics.scrape().await;
-            let delta = |metric, labels: &[(&str, &str)]| {
-                sample(&after, metric, labels) - sample(&before, metric, labels)
-            };
-            let observed = (
-                delta("pd_handoff_total", &[("result", "ok")]),
-                delta("pd_handoff_total", &[("result", "failed")]),
-                delta("input_tokens_count", &[("route", path)]),
-                delta("output_tokens_count", &[("route", path)]),
-            );
-            assert_eq!(
-                observed, expected,
-                "{path}, Prefill aborted: {prefill_aborted}, Decode: {reason}"
-            );
-        }
+            decode_body.to_owned()
+        };
+        let reply = request
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(reply, body);
+        let after = metrics.scrape().await;
+        assert_settlement(&before, &after, COMPLETIONS, expected);
+        assert_eq!(sample(&after, "active_requests", &[]), 0.);
+        assert_eq!(
+            sample(&after, "requests_cancelled_total", &[]),
+            sample(&before, "requests_cancelled_total", &[])
+        );
     }
 }
 
-async fn pd_sse_error_settlement(metrics: &Metrics) {
-    let mut prefill = Worker::start().await;
-    let mut decode = Worker::start().await;
-    let router = router(
-        config(RoutingMode::VllmPrefillDecode {
-            prefill_urls: vec![(prefill.server.url.clone(), None)],
-            decode_urls: vec![decode.server.url.clone()],
-            prefill_policy: None,
-            decode_policy: None,
-            discovery_address: None,
-        }),
-        None,
-    )
-    .await;
+async fn pd_sse_error_settlement(metrics: &Metrics, harness: &mut PdHarness) {
+    let PdHarness {
+        prefill,
+        decode,
+        app: router,
+    } = harness;
     for (upstream_error, read_to_eof) in [(true, false), (true, true), (false, false)] {
         let before = metrics.scrape().await;
         let cancellations = sample(&before, "requests_cancelled_total", &[]);
         let request = post(
-            &router,
+            router,
             COMPLETIONS,
             json!({"model":"test-model","prompt":"hello","stream":true}),
         );
@@ -1652,77 +1374,70 @@ async fn pd_sse_error_settlement(metrics: &Metrics) {
     }
 }
 
-async fn wait_for_program_queue(router: &Server, pd: bool) {
-    let (endpoint, field) = if pd {
-        (
-            "/get_loads",
-            "/program_scheduling/scheduler/ranks/0/router_queued_requests",
-        )
+async fn wait_for_program_rank(router: &Server, pd: bool, ready: impl Fn(&Value) -> bool) {
+    let (endpoint, rank_path) = if pd {
+        ("/get_loads", "/program_scheduling/scheduler/ranks/0")
     } else {
-        ("/scheduling/diagnostics", "/ranks/0/router_queued_requests")
+        ("/scheduling/diagnostics", "/ranks/0")
     };
     let url = format!("{}{endpoint}", router.url);
     let client = reqwest::Client::new();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let state = client
+            let state: Value = client
                 .get(&url)
                 .send()
                 .await
                 .unwrap()
                 .error_for_status()
                 .unwrap()
-                .json::<Value>()
+                .json()
                 .await
                 .unwrap();
-            if state.pointer(field) == Some(&json!(1)) {
+            if state.pointer(rank_path).is_some_and(&ready) {
                 break;
             }
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("Program scheduler must report the waiting request");
+    .expect("Program scheduler did not reach the expected queue state");
+}
+
+async fn wait_for_program_queue(router: &Server, pd: bool) {
+    wait_for_program_rank(router, pd, |rank| rank["router_queued_requests"] == 1).await;
+}
+
+fn program_test_config(mode: RoutingMode, capacity: usize, active: usize) -> RouterConfig {
+    let mut cfg = config(mode);
+    cfg.program_scheduling = Some(serde_json::from_value(json!({
+        "token_capacity_per_dp_rank":capacity, "max_active_programs_per_target":active,
+        "enable_batch_gain_admission":false, "decode_buffer_tokens":8,
+        "metrics_interval_seconds":0.05, "queue_timeout_seconds":20, "force_resume_timeout_seconds":15,
+        "pd":{"explicit_ttl":true,"max_prefill_requests_per_target":1}
+    })).unwrap());
+    cfg
 }
 
 async fn program_queue(metrics: &Metrics) {
-    for (pd, path) in [
-        (true, COMPLETIONS),
-        (false, COMPLETIONS),
-        (false, RESPONSES),
-    ] {
+    for (pd, path) in [(true, COMPLETIONS), (false, RESPONSES)] {
         let mut prefill = if pd {
             Some(Worker::start().await)
         } else {
             None
         };
         let mut decode = Worker::start().await;
-        let mut cfg = config(match &prefill {
-            Some(p) => RoutingMode::VllmPrefillDecode {
-                prefill_urls: vec![(p.server.url.clone(), None)],
-                decode_urls: vec![decode.server.url.clone()],
-                prefill_policy: None,
-                decode_policy: None,
-                discovery_address: None,
-            },
+        let mode = match &prefill {
+            Some(p) => pd_mode(p, &decode, None),
             None => RoutingMode::Regular {
                 worker_urls: vec![decode.server.url.clone()],
             },
-        });
-        cfg.program_scheduling = Some(
-            serde_json::from_value(json!({
-                "token_capacity_per_dp_rank": if pd { 64 } else { 4096 },
-                "max_active_programs_per_target": 1,
-                "enable_batch_gain_admission": false,
-                "decode_buffer_tokens": 8,
-                "metrics_interval_seconds": 0.05,
-                "queue_timeout_seconds": 20,
-                "force_resume_timeout_seconds": 15,
-                "pd": {"explicit_ttl": true}
-            }))
-            .unwrap(),
-        );
-        let router = router(cfg, None).await;
+        };
+        let router = router(
+            program_test_config(mode, if pd { 64 } else { 4096 }, 1),
+            None,
+        )
+        .await;
         let request = |program_id| {
             let mut body = if path == RESPONSES {
                 json!({"model":"test-model","input":"hello","max_output_tokens":8})
@@ -1734,13 +1449,22 @@ async fn program_queue(metrics: &Metrics) {
             }});
             body
         };
+        let route = [("stage", "route")];
+        let initial_route = sample(
+            &metrics.scrape().await,
+            "stage_duration_seconds_count",
+            &route,
+        );
         let first = post(&router, path, request("holding-capacity"));
         if let Some(p) = &mut prefill {
             p.call().await.respond.send(prefill_reply()).unwrap();
         }
         let first_decode = decode.call().await;
         let before = metrics.scrape().await;
-        let route = [("stage", "route")];
+        assert_eq!(
+            sample(&before, "stage_duration_seconds_count", &route),
+            initial_route + 1.
+        );
         let queued = [("stage", "queued")];
         let decoding = [("stage", "decode")];
         let route_count = sample(&before, "stage_duration_seconds_count", &route);
@@ -1832,26 +1556,11 @@ async fn program_queue(metrics: &Metrics) {
 async fn program_prefill_permit_queue(metrics: &Metrics) {
     let mut prefill = Worker::start().await;
     let mut decode = Worker::start().await;
-    let mut cfg = config(RoutingMode::VllmPrefillDecode {
-        prefill_urls: vec![(prefill.server.url.clone(), None)],
-        decode_urls: vec![decode.server.url.clone()],
-        prefill_policy: None,
-        decode_policy: None,
-        discovery_address: None,
-    });
-    cfg.program_scheduling = Some(
-        serde_json::from_value(json!({
-            "token_capacity_per_dp_rank": 4096,
-            "max_active_programs_per_target": 4,
-            "enable_batch_gain_admission": false,
-            "metrics_interval_seconds": 0.05,
-            "queue_timeout_seconds": 20,
-            "force_resume_timeout_seconds": 15,
-            "pd": {"explicit_ttl": true, "max_prefill_requests_per_target": 1}
-        }))
-        .unwrap(),
-    );
-    let router = router(cfg, None).await;
+    let router = router(
+        program_test_config(pd_mode(&prefill, &decode, None), 4096, 4),
+        None,
+    )
+    .await;
     let request = |program_id| {
         json!({
             "model":"test-model","prompt":[1,2,3],"max_tokens":8,
@@ -1864,27 +1573,11 @@ async fn program_prefill_permit_queue(metrics: &Metrics) {
     let before = |stage| sample(&baseline, "requests_cancelled_total", stage);
     let first = post(&router, COMPLETIONS, request("holding-prefill"));
     let first_p = prefill.call().await;
-    let url = format!("{}/get_loads", router.url);
     let wait_for_decode_admission = || async {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let state: Value = reqwest::get(&url)
-                    .await
-                    .unwrap()
-                    .error_for_status()
-                    .unwrap()
-                    .json()
-                    .await
-                    .unwrap();
-                let rank = &state["program_scheduling"]["scheduler"]["ranks"][0];
-                if rank["router_in_flight_requests"] == 2 && rank["router_queued_requests"] == 0 {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+        wait_for_program_rank(&router, true, |rank| {
+            rank["router_in_flight_requests"] == 2 && rank["router_queued_requests"] == 0
         })
-        .await
-        .expect("both requests must already have Decode admission");
+        .await;
         metrics
             .wait(|s| {
                 sample(s, "active_requests", &[]) == 2. && sample(s, "stage_requests", &route) == 0.
@@ -1974,79 +1667,23 @@ async fn program_prefill_permit_queue(metrics: &Metrics) {
     assert_eq!(sample(&after, "stage_requests", &route), 0.);
 }
 
-async fn logprob_itl_respects_hidden_tokens(metrics: &Metrics) {
-    let mut worker = Worker::start().await;
-    let router = router(
-        config(RoutingMode::Regular {
-            worker_urls: vec![worker.server.url.clone()],
-        }),
-        None,
-    )
-    .await;
-    for (path, field) in [(COMPLETIONS, "text"), (CHAT, "content"), (CHAT, "refusal")] {
-        let itl = |scrape: &str| sample(scrape, "itl_seconds_count", &[("route", path)]);
-        let before = itl(&metrics.scrape().await);
-        let body = if path == COMPLETIONS {
-            json!({"model":"test-model","prompt":"hello","stream":true,"logprobs":1})
-        } else {
-            json!({"model":"test-model","messages":[{"role":"user","content":"hello"}],"stream":true,"logprobs":true})
-        };
-        let request = post(&router, path, body);
-        let tx = stream_reply(worker.call().await);
-        let mut response = request.await.unwrap().error_for_status().unwrap();
-        // Read each event before sending the next to rule out coalescing.
-        for (text, tokens, samples) in [
-            ("A", vec!["A"], 0.),
-            ("", vec!["hidden"], 0.),
-            ("B", vec!["B"], 0.),
-            ("", vec![], 0.),
-            ("C", vec!["C"], 1.),
-        ] {
-            let choice = if path == COMPLETIONS {
-                json!({"index":0,"text":text,"logprobs":{"tokens":tokens}})
-            } else {
-                let entries = tokens
-                    .iter()
-                    .map(|token| json!({"token":token,"logprob":-0.1,"top_logprobs":[]}))
-                    .collect::<Vec<_>>();
-                json!({"index":0,"delta":{(field):text},"logprobs":{(field):entries}})
-            };
-            let event = json!({"choices":[choice]});
-            tx.send(Ok(Bytes::from(format!("data: {event}\n\n"))))
-                .await
-                .unwrap();
-            read_until(&mut response, "\n\n").await;
-            assert_eq!(
-                itl(&metrics.scrape().await),
-                before + samples,
-                "{path}: {event}"
-            );
-        }
-        send(&tx, "data: [DONE]\n\n").await;
-        drop(tx);
-        response.bytes().await.unwrap();
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn scrape_http_inference_metrics() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let metrics = Metrics::start();
         ordinary(&metrics).await;
         queue_and_routing_cancellation(&metrics).await;
-        pd(&metrics).await;
+        let mut pd_harness = PdHarness::start(KvConnector::Nixl).await;
+        pd(&metrics, &mut pd_harness).await;
         chat_and_responses(&metrics).await;
-        pd_responses_terminal(&metrics).await;
+        parallel_pd_failure_settlement(&metrics, &mut pd_harness).await;
+        pd_responses_settlement(&metrics, &mut pd_harness).await;
+        pd_abort_and_empty_response_settlement(&metrics, &mut pd_harness).await;
+        pd_sse_error_settlement(&metrics, &mut pd_harness).await;
         pd_background_responses(&metrics, KvConnector::Nixl).await;
         pd_background_responses(&metrics, KvConnector::Mooncake).await;
-        logprob_itl_respects_hidden_tokens(&metrics).await;
-        pd_aborted_choices(&metrics).await;
-        pd_sse_error_settlement(&metrics).await;
         program_queue(&metrics).await;
         program_prefill_permit_queue(&metrics).await;
-        pd_responses_output_cap(&metrics).await;
-        parallel_pd_failure_settlement(&metrics).await;
-        pd_json_aborted_choices(&metrics).await;
         igw_http_responses_with_unrelated_grpc_worker(&metrics).await;
     })
     .await

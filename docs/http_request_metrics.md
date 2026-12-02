@@ -36,10 +36,10 @@ OpenAI-provider proxy or arbitrary transparent paths.
   `response.completed` or `response.incomplete` SSE terminal events.
   An error after usage suppresses it. An engine `finish_reason: "abort"` on
   any Chat or Completion choice is a failure in both JSON and SSE, even
-  if usage and `[DONE]` follow in the stream. Non-terminal Responses JSON
-  (`queued` or `in_progress`) is not final usage. Missing usage is not
-  zero. The metrics do not ask engines for additional usage or change
-  what a caller receives.
+  if usage and `[DONE]` follow in the stream. A Responses object still marked
+  `queued` or `in_progress` never supplies final usage, whether it arrives as
+  JSON or inside an SSE terminal event. Missing usage is not zero. The metrics
+  do not ask engines for additional usage or change what a caller receives.
 
 The SSE observer understands Chat content, reasoning, refusal and tool/function
 **argument** deltas, Completion text, and Responses text, refusal, reasoning and
@@ -55,7 +55,8 @@ unrecognized native formats have no output timing or usage observations.
 `stage_duration_seconds{stage}` observes time until work finishes or is
 abandoned. `preprocess` covers admitted HTTP request preparation.
 `route` covers selection, including routing input RPCs and a deferred decode
-re-selection, but excludes waiting for Program scheduler dispatch.
+re-selection. Program selection is measured once through warm/cold selection,
+excluding waits for Program scheduler dispatch and Prefill permits.
 `prefill_dispatch` runs through the P control response body.
 `decode_dispatch` runs through D response headers (the Program path also
 waits for its existing output gate). Parallel P and D scopes overlap; neither

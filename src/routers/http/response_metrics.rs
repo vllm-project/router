@@ -487,6 +487,208 @@ fn single_token(choice: &Value, route: &str) -> bool {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+
+    const RESPONSES: &str = "/v1/responses";
+    const COMPLETIONS: &str = "/v1/completions";
+    const CHAT: &str = "/v1/chat/completions";
+
+    fn recorder() -> metrics_exporter_prometheus::PrometheusRecorder {
+        metrics_exporter_prometheus::PrometheusBuilder::new()
+            .set_buckets(&[0.01, 1., 10.])
+            .unwrap()
+            .build_recorder()
+    }
+
+    fn feed(observer: &mut Observer, chunks: &[String]) {
+        let now = Instant::now();
+        for (n, chunk) in chunks.iter().enumerate() {
+            observer.observe(
+                &Bytes::copy_from_slice(chunk.as_bytes()),
+                now,
+                now + Duration::from_millis(n as u64 + 1),
+                false,
+            );
+        }
+    }
+
+    fn sse(kind: &str, payload: &Value) -> String {
+        format!("event: {kind}\ndata: {payload}\n\n")
+    }
+
+    fn assert_observation(
+        route: &'static str,
+        stream: bool,
+        chunks: &[String],
+        outcome: Option<bool>,
+        has_usage: bool,
+    ) {
+        let recorder = recorder();
+        let mut observer = Observer::new(route, stream, false).unwrap();
+        metrics::with_local_recorder(&recorder, || {
+            feed(&mut observer, chunks);
+            assert_eq!(observer.finish(route, None), outcome, "{chunks:?}");
+        });
+        let scrape = recorder.handle().render();
+        for metric in ["input_tokens", "output_tokens"] {
+            let key = format!("vllm_router_{metric}_count{{route=\"{route}\"}} 1");
+            assert_eq!(
+                scrape.lines().any(|line| line == key),
+                has_usage,
+                "{chunks:?} {scrape}"
+            );
+        }
+    }
+
+    #[test]
+    fn responses_sse_terminal_shape_and_status() {
+        let kind = "response.completed";
+        let progress = sse(
+            "response.in_progress",
+            &json!({"type":"response.in_progress","response":{"status":"in_progress"}}),
+        );
+        let valid = |status| json!({"status":status,"usage":{"input_tokens":4,"output_tokens":1}});
+        for (response, outcome, usage) in [
+            (None, false, false),
+            (Some(Value::Null), false, false),
+            (Some(json!("not an object")), false, false),
+            (Some(json!([])), false, false),
+            (Some(valid("queued")), false, false),
+            (Some(valid("in_progress")), false, false),
+            (Some(valid("completed")), true, true),
+            (Some(json!({"status":"completed"})), true, false),
+        ] {
+            let mut event = json!({"type":kind});
+            if let Some(response) = response {
+                event["response"] = response;
+            }
+            assert_observation(
+                RESPONSES,
+                true,
+                &[progress.clone(), sse(kind, &event)],
+                Some(outcome),
+                usage,
+            );
+        }
+    }
+
+    #[test]
+    fn responses_output_cap_and_final_usage() {
+        let capped = json!({
+            "status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
+            "usage":{"input_tokens":4,"output_tokens":2}
+        });
+        let mut filtered = capped.clone();
+        filtered["incomplete_details"]["reason"] = json!("content_filter");
+        let mut no_reason = capped.clone();
+        no_reason["incomplete_details"] = Value::Null;
+        let mut error = capped.clone();
+        error["error"] = json!({"code":"server_error"});
+        let mut no_usage = capped.clone();
+        no_usage["usage"] = Value::Null;
+        for (kind, response, trailing_error, outcome, usage) in [
+            (None, &capped, false, true, true),
+            (None, &error, false, false, false),
+            (None, &no_reason, false, false, false),
+            (Some("response.completed"), &capped, false, true, true),
+            (Some("response.incomplete"), &capped, false, true, true),
+            (Some("response.incomplete"), &no_usage, false, true, false),
+            (Some("response.incomplete"), &filtered, false, false, false),
+            (Some("response.completed"), &capped, true, false, false),
+        ] {
+            let mut chunks = match kind {
+                Some(kind) => vec![sse(kind, &json!({"type":kind,"response":response}))],
+                None => vec![response.to_string()],
+            };
+            if trailing_error {
+                chunks.push(sse(
+                    "error",
+                    &json!({"type":"error","error":"late failure"}),
+                ));
+            }
+            assert_observation(RESPONSES, kind.is_some(), &chunks, Some(outcome), usage);
+        }
+        for status in ["queued", "in_progress"] {
+            let response = json!({"status":status,"usage":{"input_tokens":4,"output_tokens":2}});
+            assert_observation(RESPONSES, false, &[response.to_string()], None, false);
+        }
+    }
+
+    #[test]
+    fn abort_on_any_choice_suppresses_usage_in_json_and_sse() {
+        for (route, normal) in [(CHAT, "stop"), (COMPLETIONS, "length")] {
+            for reason in [normal, "abort"] {
+                let choices = json!([{"finish_reason":normal},{"finish_reason":reason}]);
+                let usage = json!({"prompt_tokens":4,"completion_tokens":2});
+                let ok = reason != "abort";
+                assert_observation(
+                    route,
+                    false,
+                    &[json!({"choices":choices,"usage":usage}).to_string()],
+                    Some(ok),
+                    ok,
+                );
+                let chunks = [
+                    format!("data: {}\n\n", json!({"choices":choices})),
+                    format!("data: {}\n\n", json!({"choices":[],"usage":usage})),
+                    "data: [DONE]\n\n".to_owned(),
+                ];
+                assert_observation(route, true, &chunks, Some(ok), ok);
+            }
+        }
+    }
+
+    #[test]
+    fn textless_logprobs_break_itl_adjacency_but_metadata_does_not() {
+        for (route, field) in [(COMPLETIONS, "text"), (CHAT, "content"), (CHAT, "refusal")] {
+            let recorder = recorder();
+            let mut observer = Observer::new(route, true, false).unwrap();
+            let now = Instant::now();
+            let count = format!("vllm_router_itl_seconds_count{{route=\"{route}\"}} 1");
+            metrics::with_local_recorder(&recorder, || {
+                for (n, (text, tokens)) in [
+                    ("A", &["A"][..]),
+                    ("", &["hidden"]),
+                    ("B", &["B"]),
+                    ("", &[]),
+                    ("C", &["C"]),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let choice = if route == COMPLETIONS {
+                        json!({"index":0,"text":text,"logprobs":{"tokens":tokens}})
+                    } else {
+                        let entries = tokens
+                            .iter()
+                            .map(|token| json!({"token":token}))
+                            .collect::<Vec<_>>();
+                        json!({"index":0,"delta":{(field):text},"logprobs":{(field):entries}})
+                    };
+                    let event = Bytes::from(format!("data: {}\n\n", json!({"choices":[choice]})));
+                    observer.observe(
+                        &event,
+                        now,
+                        now + Duration::from_millis(n as u64 + 1),
+                        false,
+                    );
+                    let scrape = recorder.handle().render();
+                    assert_eq!(
+                        scrape.lines().any(|line| line == count),
+                        n == 4,
+                        "{route} {field} frame {n}: {scrape}"
+                    );
+                    if n < 4 {
+                        assert!(
+                            !scrape.contains("vllm_router_itl_seconds_count"),
+                            "{scrape}"
+                        );
+                    }
+                }
+            });
+        }
+    }
 
     fn setup(route: &'static str, echo: bool) -> Sse {
         Sse::new(route, echo)

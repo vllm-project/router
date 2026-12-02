@@ -473,6 +473,11 @@ pub(crate) async fn measure(request: Request, next: Next) -> Response {
         )
     };
     if !enabled || body.is_end_stream() {
+        // Hyper need not poll an empty buffered body. A successful status
+        // without any response bytes cannot complete a pending handoff.
+        if enabled && handoff_pending.is_some() && parts.status == http::StatusCode::OK {
+            Handoff::Failed.record();
+        }
         guard.complete();
         return Response::from_parts(parts, body);
     }
@@ -678,5 +683,78 @@ impl Drop for MeasuredBody {
                 guard.complete();
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use axum::{
+        http::{header, StatusCode},
+        response::IntoResponse,
+        routing::post,
+        Router,
+    };
+    use tokio::sync::oneshot;
+    use tower::ServiceExt;
+
+    #[test]
+    fn fixed_length_lazy_error_counts_active_until_drained_or_dropped() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                for drain in [true, false] {
+                    let (send, recv) = oneshot::channel::<bytes::Bytes>();
+                    let pending = Arc::new(Mutex::new(Some(recv)));
+                    let app = Router::new()
+                        .route(
+                            "/v1/completions",
+                            post(move || async move {
+                                let recv = pending.lock().take().unwrap();
+                                (
+                                    StatusCode::TOO_MANY_REQUESTS,
+                                    [(header::CONTENT_LENGTH, "3")],
+                                    Body::from_stream(futures_util::stream::once(recv)),
+                                )
+                                    .into_response()
+                            }),
+                        )
+                        .layer(axum::middleware::from_fn(measure));
+                    let response = app
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/v1/completions")
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(response.headers()[header::CONTENT_LENGTH], "3");
+                    let active = |count| {
+                        format!("vllm_router_active_requests{{model=\"unresolved\"}} {count}")
+                    };
+                    assert!(handle.render().lines().any(|line| line == active(1)));
+                    if drain {
+                        send.send(bytes::Bytes::from_static(b"err")).unwrap();
+                        assert_eq!(
+                            axum::body::to_bytes(response.into_body(), 3).await.unwrap(),
+                            "err"
+                        );
+                    } else {
+                        drop(response);
+                    }
+                    let scrape = handle.render();
+                    assert!(scrape.lines().any(|line| line == active(0)));
+                    assert!(!scrape.contains("vllm_router_requests_cancelled_total"));
+                }
+            })
+        });
     }
 }

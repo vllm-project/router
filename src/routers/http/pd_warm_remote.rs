@@ -707,13 +707,13 @@ pub(super) async fn execute(
     policy_prefill: usize,
     pd_load: &Arc<super::pd_types::PdLoadManager>,
     decode_worker: Arc<dyn Worker>,
+    routing_stage: &mut Option<request_metrics::StageTimer>,
 ) -> Option<Result<(Response, Option<PdResponseContext>), String>> {
     // Discovery lacks a registration incarnation fence for this protocol.
     if runtime.discovery {
         warm_remote.count("unverified_discovery_fallback");
         return None;
     }
-    let routing_stage = request_metrics::stage(Stage::Route);
     let topology_revision = runtime.worker_registry.revision();
     let prompt = match exact_request(request, path, warm_remote.config.max_prefix_tokens) {
         Some(prompt) => prompt,
@@ -880,7 +880,9 @@ pub(super) async fn execute(
             }
         }
     }
-    drop(routing_stage);
+    // A handled turn is done routing. Early fallbacks leave the same timer
+    // with the caller so the native path does not record a second sample.
+    drop(routing_stage.take());
     let event_revision = warm_remote.revision_for(d);
     let started = Instant::now();
     // Charge the same native P/D accounting the native two-stage path uses so
