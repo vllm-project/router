@@ -55,7 +55,7 @@ class RequestPause:
             if line.startswith('*stopped,reason="breakpoint-hit"'):
                 self.stops.put(line)
 
-    def command(self, command):
+    def command(self, command, *, allow_error=False):
         self.token += 1
         self.process.stdin.write(f"{self.token}{command}\n")
         self.process.stdin.flush()
@@ -64,11 +64,28 @@ class RequestPause:
         except queue.Empty as error:
             raise AssertionError(f"Debugger command timed out: {command}") from error
         assert reply.startswith(f"{self.token}^"), reply
-        assert not reply.startswith(f"{self.token}^error"), reply
+        if not allow_error:
+            assert not reply.startswith(f"{self.token}^error"), reply
         return reply
 
     def arm(self, function, *, ignore=0):
-        reply = self.command(f"-break-insert {json.dumps(function)}")
+        reply = self.command(f"-break-insert {json.dumps(function)}", allow_error=True)
+        if "^error" in reply:
+            assert "not defined" in reply, reply
+            # Some Rust/GDB versions expose only fully instantiated generic
+            # names. Use their debug-info definition location, which places
+            # one breakpoint across every instance at the same function entry.
+            expression = "^" + re.escape(function) + "[<]"
+            symbols = self.command(
+                f"-symbol-info-functions --name {json.dumps(expression)}"
+            )
+            files = set(re.findall(r'\bfilename="([^"]+)"', symbols))
+            lines = set(re.findall(r'\bline="(\d+)"', symbols))
+            assert len(files) == len(lines) == 1, (
+                f"Router must retain an unambiguous definition for {function}: {symbols}"
+            )
+            location = f"{files.pop()}:{lines.pop()}"
+            reply = self.command(f"-break-insert {json.dumps(location)}")
         match = re.search(r'number="(\d+)"', reply)
         assert match is not None and 'addr="<PENDING>"' not in reply, (
             f"Router must retain the {function} function symbol: {reply}"
@@ -103,7 +120,8 @@ class RequestPause:
             raise AssertionError(
                 "Router did not reach the armed timing boundary"
             ) from error
-        assert f'bkptno="{self.breakpoint}"' in stop, stop
+        breakpoint = re.search(r'\bbkptno="(\d+)(?:\.\d+)?"', stop)
+        assert breakpoint is not None and breakpoint.group(1) == self.breakpoint, stop
         stopped = re.search(r'thread-id="(\d+)"', stop).group(1)
         # Attach notifications can stop another thread after the initial continue.
         # Keep only the request at its breakpoint while event subscribers run.

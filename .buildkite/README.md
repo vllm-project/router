@@ -38,9 +38,9 @@ on `release-pipeline.yml` (the `router-release` pipeline) publishes images.
 
 | File | Level | When it is uploaded | What runs |
 | --- | --- | --- | --- |
-| `test-ready.yml` | L1 ready | non-default branch labeled `ready` | Rust and Python unit/integration tests, one NVIDIA P/D completion, and kv_aware e2e on 2× L4 (`ROCM_ONLY != 1` on the GPU jobs) |
+| `test-ready.yml` | L1 ready | non-default branch labeled `ready` | Rust and Python unit/integration tests, CPU mock KV reliability, one NVIDIA P/D completion, and kv_aware e2e on 2× L4 (`ROCM_ONLY != 1` on the GPU jobs) |
 | `test-merge.yml` | L2 merge | default branch (except `NIGHTLY=1`), its merge queue, or any other branch labeled `merge-test` | one-mode xGMI smoke and RDMA `SMOKE_ONLY` |
-| `test-nightly.yml` | L3 nightly | default branch with `NIGHTLY=1`, or any other branch labeled `nightly-test` | Rust and Python unit/integration tests (skipped when the PR also has `ready`), full NVIDIA GSM8K (`ROCM_ONLY != 1`), gRPC prefix-KV perf on 2× H100 (`ROCM_ONLY != 1`), router_policy TraceLab c16 on 4× L4 (`ROCM_ONLY != 1`), L1 prefix-encoding perf on 1× L4 with Qwen3-0.6B (`ROCM_ONLY != 1`, 24 waves), full xGMI matrix, full RDMA, kv_aware e2e on 2× MI300X (scheduled builds only) |
+| `test-nightly.yml` | L3 nightly | default branch with `NIGHTLY=1`, or any other branch labeled `nightly-test` | Rust and Python unit/integration tests plus CPU mock KV reliability (skipped when the PR also has `ready`), full NVIDIA GSM8K (`ROCM_ONLY != 1`), gRPC prefix-KV perf on 2× H100 (`ROCM_ONLY != 1`), router_policy TraceLab c16 on 4× L4 (`ROCM_ONLY != 1`), L1 prefix-encoding perf on 1× L4 with Qwen3-0.6B (`ROCM_ONLY != 1`, 24 waves), full xGMI matrix, full RDMA, kv_aware e2e on 2× MI300X (scheduled builds only) |
 | `release-pipeline.yml` | release | tag / release pipeline | wheels and images only |
 
 A pull request labeled `ready` uploads `test-ready.yml`, including forks,
@@ -65,6 +65,38 @@ shell. A build-level `HF_TOKEN` would override a pod env entry of the same name.
 | `mi300_rdma` | `router_rocm_mi300_2` coordinator, no Docker plugin |
 
 CPU steps keep `medium_cpu_queue_premerge` inline. Their command lives in the Docker plugin, so they do not use a preset. Dependency sets live in `ci_apt_packages.conf`, `requirements/`, and `scripts/install_packages.sh`. `rust` and `nvidia_pd` install apt packages. `router-bin` downloads the release binary and checks it. `lm-eval` installs the ROCm accuracy harness; `rocm-kv-aware` installs the pinned pytest/requests pair without building the router. A sourced `python` call downloads the binary and installs `.[dev]` into `/tmp/venv`. `python-wheel` uses that apt set and venv for `python -m build`.
+
+### Mock KV reliability acceptance
+
+The ready and nightly CPU groups include `KV reliability (CPU)`. The nightly
+group keeps its existing condition, so a PR with both labels runs this job
+only through ready. No extra environment switch or GPU is required.
+
+The job runs `scripts/run_kv_reliability.sh`. Its sourced `python-acc` dependency
+set installs GDB and the Python packages in `requirements/kv-reliability.txt`
+inside the job container. It builds the Router application using the existing
+dev profile, with the function symbols needed by GDB, then installs that
+executable into the activated venv's PATH. It does not install the Python
+Router package or download the production release binary. The Docker plugin adds
+`SYS_PTRACE` for debugger attachment within the container.
+
+All 92 cases in `tests/python/e2e/acc` run in one pytest invocation, including
+the 12 cases marked `requires_gdb`; no marker filter is applied. Rust test
+executables are not part of this command. The job's 60-minute limit includes
+dependency installation, application compilation, and test execution.
+
+JUnit, Router logs, observations, and debugger logs are retained under
+`target/ci-logs/kv-reliability/`. The runner clears the previous attempt before
+setup, propagates installation/build/test failures, and makes any resulting
+artifacts readable by the host agent on exit. Missing GDB, attachment
+permission, or required function symbols fails the job rather than skipping
+cases. The other E2E suites remain excluded from the general CPU Python job.
+
+The debugger helper resolves generic function definitions from GDB's own
+symbol metadata when an unqualified generic name is unavailable. A single
+source-location breakpoint covers its instances; missing or ambiguous
+definitions remain errors. The general CPU tests include 12 CI/debugger
+checks, separate from the 92 acceptance-directory cases.
 
 ### Rust coverage artifacts
 

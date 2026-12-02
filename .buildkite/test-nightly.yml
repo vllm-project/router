@@ -14,7 +14,7 @@ steps:
   - group: ":test_tube: Tests"
     key: "nightly-tests"
     depends_on: "upload-nightly-pipeline"
-    # Skip when L1 is also uploaded. test-ready.yml runs these three jobs.
+    # Skip when L1 is also uploaded. test-ready.yml runs these CPU jobs.
     if: |
       build.branch == pipeline.default_branch ||
       !(build.pull_request.labels includes "ready")
@@ -80,6 +80,28 @@ steps:
                   pytest tests/python/ -v --ignore=tests/python/e2e -m "ready and cpu" --cov=vllm_router --cov-report=xml --cov-report=term
         artifact_paths:
           - "coverage.xml"
+        agents:
+          queue: "medium_cpu_queue_premerge"
+
+      - label: ":python: KV reliability (CPU)"
+        key: "kv-reliability-nightly"
+        timeout_in_minutes: 60
+        plugins:
+          - docker#v5.11.0:
+              image: "$RUST_IMAGE"
+              workdir: /workdir
+              volumes:
+                - ".:/workdir"
+              add-caps:
+                - SYS_PTRACE
+              environment:
+                - "CARGO_INCREMENTAL=0"
+              command:
+                - bash
+                - -c
+                - bash .buildkite/scripts/run_kv_reliability.sh
+        artifact_paths:
+          - "target/ci-logs/kv-reliability/**/*"
         agents:
           queue: "medium_cpu_queue_premerge"
 
