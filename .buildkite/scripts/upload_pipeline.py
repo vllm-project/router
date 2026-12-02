@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import os
 import shlex
 import subprocess
 import sys
@@ -115,15 +114,19 @@ def _prepend_hf_token_export(merged: dict[str, Any]) -> None:
         merged[key] = [CUDA_HF_TOKEN_EXPORT, existing]
 
 
-def job_resources(step: dict[str, Any]) -> tuple[int, int] | None:
+def job_resources(step: dict[str, Any]) -> tuple[int, int, bool] | None:
     """Read the job's sole resource declaration; absent means the original lane."""
     if "shared_gpu_count" in step:
         raise SystemExit("shared_gpu_count is unsupported; use resources")
     if "resources" not in step:
         return None
     request = step.pop("resources")
-    if not isinstance(request, dict) or set(request) - {"nodes", "gpus_per_node"}:
-        raise SystemExit("resources supports nodes and gpus_per_node only")
+    if not isinstance(request, dict) or set(request) - {
+        "nodes",
+        "gpus_per_node",
+        "exclusive",
+    }:
+        raise SystemExit("resources supports nodes, gpus_per_node and exclusive only")
     nodes, count = request.get("nodes", 1), request.get("gpus_per_node")
     if type(nodes) is not int or nodes not in (1, 2):
         raise SystemExit("resources.nodes must be 1 or 2")
@@ -131,7 +134,10 @@ def job_resources(step: dict[str, Any]) -> tuple[int, int] | None:
         raise SystemExit(
             "GPU count must be a positive integer on a hardware-preset step"
         )
-    return nodes, count
+    exclusive = request.get("exclusive", False)
+    if type(exclusive) is not bool:
+        raise SystemExit("resources.exclusive must be a boolean")
+    return nodes, count, exclusive
 
 
 def shared_pair_step(
@@ -211,9 +217,7 @@ def wrap_shared_command(merged: dict[str, Any], minutes: int, preflight: str) ->
     )
 
 
-def expand_steps(
-    steps: list[Any], presets: dict[str, dict[str, Any]], *, rocm_shared: bool = False
-) -> list[Any]:
+def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> list[Any]:
     expanded: list[Any] = []
     for step in steps:
         if not isinstance(step, dict):
@@ -222,9 +226,9 @@ def expand_steps(
         step = dict(step)
         nested = step.get("steps")
         if isinstance(nested, list):
-            step["steps"] = expand_steps(nested, presets, rocm_shared=rocm_shared)
+            step["steps"] = expand_steps(nested, presets)
         request = job_resources(step)
-        nodes, shared_count = request if request else (1, None)
+        nodes, shared_count, exclusive = request if request else (2, None, True)
         execution_minutes = step.pop("shared_gpu_timeout_in_minutes", None)
         if execution_minutes is not None and (
             type(execution_minutes) is not int
@@ -272,12 +276,23 @@ def expand_steps(
         shared_queue = preset.get("shared_gpu_queue")
         merged.pop("shared_gpu_queue", None)
         if (
-            rocm_shared
+            not exclusive
             and shared_count is not None
             and (not isinstance(shared_queue, str) or not shared_queue.strip())
         ):
             raise SystemExit(
                 f"hardware preset {name!r} does not declare shared_gpu_queue"
+            )
+        required_nodes = merged.pop("required_nodes", None)
+        if "required_nodes" in step:
+            raise SystemExit("required_nodes belongs to the hardware preset")
+        if required_nodes is not None and (
+            type(required_nodes) is not int or required_nodes not in (1, 2)
+        ):
+            raise SystemExit("preset required_nodes must be 1 or 2")
+        if request and required_nodes is not None and nodes != required_nodes:
+            raise SystemExit(
+                f"hardware preset {name!r} requires {required_nodes} nodes"
             )
         backend = preset.get("resource_backend")
         merged.pop("resource_backend", None)
@@ -307,7 +322,7 @@ def expand_steps(
             _prepend_hf_token_export(merged)
         if "retry" in step:
             merged["retry"] = step["retry"]
-        if rocm_shared and shared_count is not None:
+        if not exclusive and shared_count is not None:
             if execution_minutes is None:
                 execution_minutes = merged.get("timeout_in_minutes", 60)
             if type(execution_minutes) is not int or execution_minutes < 1:
@@ -322,12 +337,12 @@ def expand_steps(
     return expanded
 
 
-def render(pipeline_path: Path, *, rocm_shared: bool = False) -> str:
+def render(pipeline_path: Path) -> str:
     doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
     if not isinstance(doc, dict) or not isinstance(doc.get("steps"), list):
         raise SystemExit(f"{pipeline_path} has no steps list")
     doc = dict(doc)
-    doc["steps"] = expand_steps(doc["steps"], load_presets(), rocm_shared=rocm_shared)
+    doc["steps"] = expand_steps(doc["steps"], load_presets())
     return yaml.dump(
         doc,
         Dumper=_Dumper,
@@ -347,11 +362,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Pass the expanded YAML to buildkite-agent pipeline upload",
     )
     args = parser.parse_args(argv)
-    if os.environ.get("ROCM_SHARED_GPUS", "0") not in ("0", "1"):
-        parser.error("ROCM_SHARED_GPUS must be 0 or 1")
-    content = render(
-        args.pipeline, rocm_shared=os.environ.get("ROCM_SHARED_GPUS") == "1"
-    )
+    content = render(args.pipeline)
     if not args.upload:
         sys.stdout.write(content)
         return 0

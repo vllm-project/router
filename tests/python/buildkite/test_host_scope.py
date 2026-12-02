@@ -15,7 +15,7 @@ pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 def test_job_drives_nodes_and_preserves_env(nodes):
     step = {
         "mirror_hardwares": "mi300_2",
-        "resources": {"nodes": nodes, "gpus_per_node": 2},
+        "resources": {"nodes": nodes, "gpus_per_node": 2, "exclusive": True},
         "env": {"TEST_MODE": "smoke"},
     }
     result = expand_steps([step], load_presets())[0]
@@ -105,3 +105,17 @@ def test_real_rocm_jobs_declare_resources():
                     original["resources"]["gpus_per_node"]
                 )
                 assert "resources" not in result
+
+
+@pytest.mark.parametrize("exclusive", [False, True])
+@pytest.mark.parametrize("nodes", [None, 1, 2])
+def test_rdma_requires_two_hosts_in_both_modes(exclusive, nodes):
+    resources = {"gpus_per_node": 1, "exclusive": exclusive}
+    if nodes is not None:
+        resources["nodes"] = nodes
+    step = {"mirror_hardwares": "mi300_rdma", "resources": resources, "command": "true"}
+    if nodes == 2:
+        assert expand_steps([step], load_presets())[0]["env"]["AMD_CI_NODES"] == "2"
+    else:
+        with pytest.raises(SystemExit, match="requires 2 nodes"):
+            expand_steps([step], load_presets())

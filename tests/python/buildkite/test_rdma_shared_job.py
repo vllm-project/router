@@ -129,7 +129,6 @@ def test_missing_two_node_admission_stops_before_host_commands(tmp_path):
             }
         ],
         load_presets(),
-        rocm_shared=True,
     )[0]
     result = subprocess.run(
         ["bash", "-c", step["command"].replace("$$", "$")],

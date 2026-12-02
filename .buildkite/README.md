@@ -88,8 +88,11 @@ Only `resources` declares GPU requirements. Invalid counts and incompatible
 presets fail at upload; jobs without `resources` keep the original lane.
 Resource metadata is removed before Buildkite schema validation/upload.
 
-`ROCM_SHARED_GPUS=1` at upload enables the annotated xGMI, KV-aware and RDMA jobs. It is a
-rollout control, not another field for each test. With the default `0`, jobs retain the exclusive queues and commands, with host count taken from resources. Single-host shared jobs use
+Declared `resources` select sharing by default. Add `exclusive: true` to reserve
+whole hosts while retaining the declared GPU requirement. Without `resources`,
+the legacy two-host exclusive lane is preserved. The RDMA preset requires two
+nodes in either mode; an omitted or single-node declaration fails at upload.
+Single-host shared jobs use
 `router_rocm_mi300_shared` and Docker plugin v5.14.0; paired shared jobs use
 `router_rocm_mi300_shared_pair` and the existing host/SSH RDMA harness. Neither
 shared queue runs the exclusive host-lock hook. Performance/NVIDIA jobs are
@@ -110,18 +113,13 @@ xGMI steps keep 60 minutes even when their exclusive-lane timeout includes a
 host lease wait. This metadata is stripped before upload. Other callers default
 to their step timeout (or 60 minutes when omitted). Missing admission
 fails the step. Keep the new queue separate from legacy exclusive registrations.
-Infra can be deployed first with sharing disabled; Router and SMG can merge and
-enable independently after their own qualification. No coordinated workflow
-release is required.
+Deploy and qualify infra #12 then #11 before merging this client change. Every
+exclusive entry must reject retained shared claims. Router and SMG may then merge
+independently; no additional environment toggle is required.
 
-Keep this flag off until every installed exclusive holder rejects shared
-quarantine claims. The MI300 SMG preclaim deployment inspected on 2026-11-30 does
-not yet do so; installing the shared queue alone is insufficient. Its existing
-service, hooks and labels must remain unchanged pending separate qualification.
-
-Disable the flag and drain shared runners to roll back. A live concurrent canary
-and cancellation test are required before enabling; CPU expansion tests alone
-do not qualify runtime isolation.
+For rollback, set `exclusive: true` on affected jobs or revert their resource
+declaration, then drain shared runners. Keep host claim guards installed until
+all shared claims have been resolved.
 
 ### Rust coverage artifacts
 
@@ -397,10 +395,10 @@ emits the node count for the host hook. Jobs without resources retain two-host
 exclusive admission. `single/pair` and direct resource environment overrides
 are not additional configuration interfaces.
 
-The client can merge with sharing disabled before infrastructure is upgraded:
-older hooks ignore the numeric declaration and retain two-host exclusion. Deploy
-the numeric-node hook and matching helpers to obtain single-host admission. Without shared admission, nodes determines how many **whole
-hosts** are locked; gpus_per_node does not imply GPU isolation on that path.
+Deploy and qualify infra #12/#11 before merging the shared client declarations.
+With `exclusive: true`, nodes determines how many **whole hosts** are locked;
+gpus_per_node does not imply GPU isolation on that path. The RDMA preset declares
+`required_nodes: 2` to reject incompatible requests in both admission modes.
 This change does not add lease fairness.
 
 The `router_rocm_mi300_2` hosts are shared. Their `pre-command` hook invokes

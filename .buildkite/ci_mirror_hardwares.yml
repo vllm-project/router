@@ -263,6 +263,7 @@ mirror_hardwares:
         - stack=67108864
         propagate-environment: true
   mi300_rdma:
+    required_nodes: 2
     resource_backend: rocm
     shared_gpu_queue: router_rocm_mi300_shared_pair
     retry: *hardware_retry
