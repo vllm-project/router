@@ -51,16 +51,20 @@ remain enabled.
 
 GPU machine presets are in [`ci_mirror_hardwares.yml`](ci_mirror_hardwares.yml).
 A step names one with `mirror_hardwares`. `scripts/upload_pipeline.py` expands
-that name into `agents` and `plugins` before Buildkite upload. A preset that
-injects `VLLM_CI_HF_TOKEN` also exports that value as `HF_TOKEN` in the job
-shell. A build-level `HF_TOKEN` would override a pod env entry of the same name.
+that name into `agents` and `plugins` before Buildkite upload. H100 and L4
+presets inject `hf-readonly-token/token` as `VLLM_CI_HF_TOKEN`. The uploader
+exports that value as `HF_TOKEN` in the job shell, so a build-level `HF_TOKEN`
+cannot override the pod secret. Those jobs use isolated pools, disposable
+caches, and the restricted `l4-job` / `h100-job` service accounts. The cluster
+admission policy must permit the `VLLM_CI_HF_TOKEN` alias. The token only
+authorizes repositories granted to that account.
 
 | Name | Machine |
 | --- | --- |
-| `l4_2` | EKS `l4-k8s`, same `l4x4` pool, pod requests 2× L4, same CI image |
-| `l4_4` | EKS `l4-k8s`, 4× L4, image `public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:router-$BUILDKITE_COMMIT` (router_policy perf) |
-| `l4_1` | Same L4 pool and image, 1× L4 |
-| `h100_2` | `mithril-h100-pool`, 2× H100 SXM, us-west-2 pull-through cache of the router CI image, GPU limit 2 |
+| `l4_2` | EKS `l4-k8s`, isolated pool `vllm.ai/ci-pool=l4-isolated`, pod requests 2× L4, same CI image |
+| `l4_4` | EKS `l4-k8s`, same isolated L4 pool, 4× L4, image `public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:router-$BUILDKITE_COMMIT` (router_policy perf) |
+| `l4_1` | Same isolated L4 pool and image, 1× L4 |
+| `h100_2` | `mithril-h100-pool`, isolated pool `vllm.ai/ci-pool=h100-isolated`, 2× H100, us-west-2 pull-through cache of the router CI image, GPU limit 2 |
 | `mi300_2` | `router_rocm_mi300_2`, same-host xGMI Docker devices |
 | `mi300_rdma` | `router_rocm_mi300_2` coordinator, no Docker plugin |
 
