@@ -1,0 +1,253 @@
+use std::{collections::HashMap, time::Duration};
+
+use smallvec::SmallVec;
+use url::Url;
+
+use crate::protocols::prometheus_text::samples;
+
+const RUNNING: &str = "vllm:num_requests_running";
+const WAITING: &str = "vllm:num_requests_waiting";
+
+pub(crate) async fn scrape(
+    client: &reqwest::Client,
+    url: &Url,
+    timeout: Duration,
+) -> Option<EngineLoads> {
+    let response = client.get(url.clone()).timeout(timeout).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body = response.bytes().await.ok()?;
+    parse_loads(std::str::from_utf8(&body).ok()?)
+}
+
+pub(crate) struct EngineLoads {
+    ranked: SmallVec<[(usize, usize); 1]>,
+    aggregate: Option<usize>,
+}
+
+impl EngineLoads {
+    pub(crate) fn load_for(&self, rank: Option<usize>) -> Option<usize> {
+        match rank {
+            Some(rank) => {
+                let index = self
+                    .ranked
+                    .binary_search_by_key(&rank, |&(rank, _)| rank)
+                    .ok()?;
+                Some(self.ranked[index].1)
+            }
+            None => self.aggregate,
+        }
+    }
+}
+
+fn parse_loads(text: &str) -> Option<EngineLoads> {
+    // A None key is unranked; a None value marks an invalid or duplicate count.
+    let mut engines = HashMap::new();
+    for sample in samples(text, &[RUNNING, WAITING]) {
+        // An unreadable or ambiguous label set could duplicate any engine.
+        let mut sample = sample?;
+        sample.labels.sort_unstable_by_key(|(key, _)| *key);
+        if sample.labels.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return None;
+        }
+        let slot = usize::from(sample.name == WAITING);
+        let rank = match sample.labels.iter().find(|(key, _)| *key == "engine") {
+            Some((_, value)) => Some(parse_digits(value)?),
+            None => None,
+        };
+        let entry = engines.entry(rank).or_insert(Some([None, None]));
+        if let Some(counts) = entry {
+            if counts[slot].is_some() || sample.timestamp.is_some() {
+                *entry = None;
+            } else if let Some(count) = sample.value.and_then(parse_count) {
+                counts[slot] = Some((sample.labels, count));
+            } else {
+                *entry = None;
+            }
+        }
+    }
+    let mut aggregate = (!engines.is_empty()
+        && (engines.len() == 1 || !engines.contains_key(&None)))
+    .then_some(0usize);
+    let mut ranked = SmallVec::new();
+    for (rank, counts) in engines {
+        let total = counts.and_then(|[running, waiting]| {
+            let (running_labels, running) = running?;
+            let (waiting_labels, waiting) = waiting?;
+            if running_labels != waiting_labels {
+                return None;
+            }
+            running.checked_add(waiting)
+        });
+        aggregate = aggregate
+            .zip(total)
+            .and_then(|(sum, total)| sum.checked_add(total));
+        if let Some(pair) = rank.zip(total) {
+            ranked.push(pair);
+        }
+    }
+    ranked.sort_unstable_by_key(|&(rank, _)| rank);
+    Some(EngineLoads { ranked, aggregate })
+}
+
+fn parse_count(value: &str) -> Option<usize> {
+    let (mantissa, exponent) = match value.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+        None => (value, 0),
+    };
+    let mantissa = mantissa.strip_prefix('+').unwrap_or(mantissa);
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = whole.bytes().chain(fraction.bytes());
+    if (whole.is_empty() && fraction.is_empty()) || !digits.clone().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if digits.clone().all(|b| b == b'0') {
+        return Some(0);
+    }
+
+    // Move the decimal point without rounding or parsing a float.
+    let shift = exponent.checked_sub(i32::try_from(fraction.len()).ok()?)?;
+    let len = whole.len() + fraction.len();
+    let kept = if shift < 0 {
+        len.checked_sub(shift.unsigned_abs() as usize)?
+    } else {
+        len
+    };
+    if !digits.clone().skip(kept).all(|b| b == b'0') {
+        return None;
+    }
+    let count = digits.take(kept).try_fold(0usize, |n, digit| {
+        n.checked_mul(10)?.checked_add(usize::from(digit - b'0'))
+    })?;
+    count.checked_mul(10usize.checked_pow(shift.max(0) as u32)?)
+}
+
+fn parse_digits(value: &str) -> Option<usize> {
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    const COMPLETE: &str = r#"
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="0",model_name="m,} \"v\""} 1
+vllm:num_requests_waiting{model_name="m,} \"v\"",engine="0"} 2.0
+vllm:num_requests_running{engine="1",model_name="m"} 4e0
+vllm:num_requests_waiting{engine="1",model_name="m"} 10e-1
+"#;
+
+    fn load(text: &str, rank: Option<usize>) -> Option<usize> {
+        parse_loads(text)?.load_for(rank)
+    }
+
+    #[test]
+    fn reads_exact_rank_and_aggregates_complete_engines() {
+        assert_eq!(load(COMPLETE, Some(0)), Some(3));
+        assert_eq!(load(COMPLETE, Some(1)), Some(5));
+        assert_eq!(load(COMPLETE, Some(2)), None);
+        assert_eq!(load(COMPLETE, None), Some(8));
+    }
+
+    #[test]
+    fn timestamped_sample_invalidates_its_rank_but_not_other_ranks() {
+        let text = COMPLETE.replace("10e-1", "10e-1 1234567890");
+        assert_eq!(load(&text, Some(0)), Some(3));
+        assert_eq!(load(&text, Some(1)), None);
+        assert_eq!(load(&text, None), None);
+    }
+
+    #[test]
+    fn unlabelled_zero_is_not_rank_zero_or_missing() {
+        let zero = format!("{RUNNING}{{model_name=\"m\"}} 0\n{WAITING}{{model_name=\"m\"}} 0.0");
+        assert_eq!(load(&zero, None), Some(0));
+        assert_eq!(load(&zero, Some(0)), None);
+        assert_eq!(load(&format!("{RUNNING} 0"), None), None);
+        assert_eq!(load("# no samples\n", None), None);
+        assert_eq!(load(&format!("{COMPLETE}{zero}"), None), None);
+    }
+
+    #[test]
+    fn incomplete_ambiguous_and_overflowing_engines_do_not_contribute() {
+        for sample in [
+            format!("{RUNNING}{{engine=\"2\"}} 0"),
+            format!("{RUNNING}{{engine=\"1\"}} 4"),
+            format!("{RUNNING}{{engine=\"2\",model_name=\"a\"}} 4\n{WAITING}{{engine=\"2\",model_name=\"b\"}} 1"),
+            format!("{RUNNING}{{engine=\"2\"}} {}\n{WAITING}{{engine=\"2\"}} 1", usize::MAX),
+            format!("{RUNNING}{{engine=\"2\"}} {}\n{WAITING}{{engine=\"2\"}} 0", usize::MAX),
+        ] {
+            let text = format!("{COMPLETE}{sample}");
+            assert_eq!(load(&text, Some(0)), Some(3), "{sample}");
+            assert_eq!(load(&text, None), None, "{sample}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_counts_and_labels() {
+        let overflow = format!("{}0", usize::MAX);
+        for count in [
+            "-1",
+            "0.5",
+            "11e-1",
+            "1e100",
+            "NaN",
+            "+Inf",
+            "1 trailing",
+            &overflow,
+        ] {
+            let text = format!("{RUNNING}{{engine=\"0\"}} {count}\n{WAITING}{{engine=\"0\"}} 1");
+            assert_eq!(load(&text, Some(0)), None, "{count}");
+        }
+        for labels in [
+            r#"engine="0",engine="1""#,
+            r#"engine="0",model_name="a",model_name="b""#,
+            r#"engine=0"#,
+            r#"engine="invalid""#,
+            r#"engine="0",model_name="bad\q""#,
+        ] {
+            let text = format!("{COMPLETE}{WAITING}{{{labels}}} 0");
+            assert_eq!(load(&text, None), None, "{labels}");
+        }
+    }
+
+    #[tokio::test]
+    async fn scrape_requires_success_and_enforces_timeout() {
+        use axum::{http::StatusCode, routing::get, Router};
+
+        let app = Router::new()
+            .route("/ok", get(|| async { COMPLETE }))
+            .route(
+                "/failed",
+                get(|| async { (StatusCode::SERVICE_UNAVAILABLE, COMPLETE) }),
+            )
+            .route("/stalled", get(std::future::pending::<&'static str>));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let timeout = Duration::from_secs(5);
+
+        let loads = scrape(&client, &endpoint.join("ok").unwrap(), timeout)
+            .await
+            .unwrap();
+        assert_eq!(loads.load_for(None), Some(8));
+        assert!(scrape(&client, &endpoint.join("failed").unwrap(), timeout)
+            .await
+            .is_none());
+        let stalled = endpoint.join("stalled").unwrap();
+        assert!(tokio::time::timeout(
+            timeout,
+            scrape(&client, &stalled, Duration::from_millis(25))
+        )
+        .await
+        .expect("the scrape timeout should end the request")
+        .is_none());
+        server.abort();
+    }
+}

@@ -26,6 +26,13 @@ impl PowerOfTwoPolicy {
     }
 
     fn get_worker_load(&self, worker: &dyn Worker) -> isize {
+        if worker.connection_mode() == crate::core::ConnectionMode::Grpc {
+            let load = worker
+                .load_state()
+                .and_then(|state| state.reported_load(std::time::Instant::now()))
+                .unwrap_or_else(|| worker.load());
+            return isize::try_from(load).unwrap_or(isize::MAX);
+        }
         // First check cached loads (from external monitoring)
         if let Ok(loads) = self.cached_loads.read() {
             if let Some(&load) = loads.get(worker.url()) {
@@ -97,9 +104,7 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
     }
 
     fn tracks_request_load(&self) -> bool {
-        // `/get_load` is the steady-state source. Until that cache is filled
-        // (gRPC workers never expose it), selection falls back to the local
-        // in-flight counter, which only moves when the router tracks load.
+        // When a reported sample is missing, selection uses local in-flight load.
         true
     }
 
@@ -194,6 +199,37 @@ mod tests {
 
         // Worker2 should be selected significantly more often
         assert!(w2_selected > 35); // Should win most of the time
+    }
+
+    #[test]
+    fn grpc_reports_override_local_load_only_until_they_expire() {
+        use std::time::{Duration, Instant};
+
+        let policy = PowerOfTwoPolicy::new();
+        let workers: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|index| {
+                Arc::new(BasicWorker::new(
+                    format!("grpc://worker-{index}:50051"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let epoch = Arc::new(());
+        let topology = Arc::downgrade(&epoch);
+        let expires = Instant::now() + Duration::from_secs(60);
+        let first = workers[0].load_state().unwrap();
+        let second = workers[1].load_state().unwrap();
+        first.set_reported_load(Some((5, expires)), &topology);
+        second.set_reported_load(Some((0, expires)), &topology);
+        assert_eq!(policy.select_worker(&workers, None), Some(1));
+
+        // A reported zero still wins even when the router has admitted requests.
+        workers[1].increment_load();
+        first.set_reported_load(Some((5, Instant::now())), &topology);
+        assert_eq!(policy.get_worker_load(workers[0].as_ref()), 0);
+        assert_eq!(policy.get_worker_load(workers[1].as_ref()), 0);
+        second.set_reported_load(None, &topology);
+        assert_eq!(policy.select_worker(&workers, None), Some(0));
     }
 
     #[test]

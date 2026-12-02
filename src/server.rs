@@ -1262,10 +1262,31 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     let addr = format!("{}:{}", config.host, config.port);
     let listener = bind_listener(&addr).await?;
     info!("Starting server on {}", addr);
-    serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+    let serving = async {
+        serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+    };
+    if let Some(port) = app_context.router_config.grpc_worker_metrics_port {
+        let interval = Duration::from_secs(
+            app_context
+                .router_config
+                .worker_startup_check_interval_secs
+                .max(1),
+        );
+        let sampling = crate::routers::load_monitor::run_grpc_load_monitor(
+            port,
+            interval,
+            &app_context.worker_registry,
+            &app_context.policy_registry,
+        )?;
+        tokio::select! {
+            result = serving => result?,
+            never = sampling => match never {},
+        }
+    } else {
+        serving.await?;
+    }
 
     Ok(())
 }

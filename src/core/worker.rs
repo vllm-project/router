@@ -5,7 +5,7 @@ use futures;
 use serde_json;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 
 // Shared HTTP client for worker operations (health checks, server info, etc.)
 static WORKER_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
@@ -310,16 +310,25 @@ pub struct WorkerMetadata {
 #[doc(hidden)]
 pub struct WorkerLoad {
     counter: AtomicUsize,
+    // Remote samples belong to this registration, not the shared URL gauge.
+    reported_load: parking_lot::RwLock<Option<ReportedLoad>>,
     key: metrics::Key,
     // Serialize local transitions with attaching this instance to a URL gauge.
     // None in the shared total means the URL was removed from the registry.
     gauge: parking_lot::Mutex<Arc<parking_lot::Mutex<Option<usize>>>>,
 }
 
+struct ReportedLoad {
+    count: usize,
+    expires_at: std::time::Instant,
+    topology: Weak<()>,
+}
+
 impl WorkerLoad {
     fn new(url: &str) -> Self {
         Self {
             counter: AtomicUsize::new(0),
+            reported_load: parking_lot::RwLock::new(None),
             key: RouterMetrics::worker_load_key(url),
             gauge: parking_lot::Mutex::new(Arc::new(parking_lot::Mutex::new(Some(0)))),
         }
@@ -327,6 +336,26 @@ impl WorkerLoad {
 
     fn current(&self) -> usize {
         self.counter.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_reported_load(
+        &self,
+        sample: Option<(usize, std::time::Instant)>,
+        topology: &Weak<()>,
+    ) {
+        *self.reported_load.write() = sample.map(|(count, expires_at)| ReportedLoad {
+            count,
+            expires_at,
+            topology: topology.clone(),
+        });
+    }
+
+    pub(crate) fn reported_load(&self, now: std::time::Instant) -> Option<usize> {
+        self.reported_load
+            .read()
+            .as_ref()
+            .filter(|load| now < load.expires_at && load.topology.strong_count() != 0)
+            .map(|load| load.count)
     }
 
     fn update(&self, change: impl FnOnce(usize) -> Option<usize>) {
