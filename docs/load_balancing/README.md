@@ -5,6 +5,14 @@ The vLLM Router supports multiple load balancing policies for distributing reque
 Worker URLs may be `http(s)://` or `grpc://`. Examples below use HTTP;
 the policy is the same for `grpc://host:port`.
 
+The `worker` label on `vllm_router_worker_load` is a process-local numeric slot.
+Use `GET /list_workers` on the same Router to find the current slot for a URL.
+For example, `"worker_load_slots":{"http://worker-a:8000":0}` corresponds to
+`vllm_router_worker_load{worker="0"}`. The response also includes the existing
+`urls` list. Removing a worker resets its gauge to zero and frees the slot for
+reuse. Dashboards that filter this gauge by URL need to use the slot label;
+a slot can represent different workers over time.
+
 ## Available Policies
 
 | Policy | Best For | Session Affinity | Load Aware |

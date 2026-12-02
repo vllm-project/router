@@ -306,25 +306,48 @@ pub struct WorkerMetadata {
     pub health_config: HealthConfig,
 }
 
-/// Per-instance load, with a gauge shared by registered generations of a URL.
-#[doc(hidden)]
-pub struct WorkerLoad {
-    counter: AtomicUsize,
+/// One registration's metric slot. Replacing a worker at the same URL keeps
+/// this gauge alive; removing the URL fences all its outstanding writers.
+#[derive(Debug)]
+pub(super) struct WorkerLoadGauge {
+    pub(super) slot: usize,
     key: metrics::Key,
-    // Serialize local transitions with attaching this instance to a URL gauge.
-    // None in the shared total means the URL was removed from the registry.
-    gauge: parking_lot::Mutex<Arc<parking_lot::Mutex<Option<usize>>>>,
+    total: parking_lot::Mutex<Option<usize>>,
 }
 
-impl WorkerLoad {
-    fn new(url: &str) -> Self {
+impl WorkerLoadGauge {
+    pub(super) fn new(slot: usize) -> Self {
         Self {
-            counter: AtomicUsize::new(0),
-            key: RouterMetrics::worker_load_key(url),
-            gauge: parking_lot::Mutex::new(Arc::new(parking_lot::Mutex::new(Some(0)))),
+            slot,
+            key: RouterMetrics::worker_load_key(slot),
+            total: parking_lot::Mutex::new(Some(0)),
         }
     }
 
+    fn update(&self, previous: usize, current: usize) {
+        let mut total = self.total.lock();
+        if let Some(total) = total.as_mut() {
+            *total = *total - previous + current;
+            RouterMetrics::set_worker_load_by_key(&self.key, *total);
+        }
+    }
+
+    pub(super) fn retire(&self) {
+        let mut total = self.total.lock();
+        *total = None;
+        RouterMetrics::set_worker_load_by_key(&self.key, 0);
+    }
+}
+
+/// Per-instance load. The registry attaches a gauge when the worker is installed.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct WorkerLoad {
+    counter: AtomicUsize,
+    gauge: parking_lot::Mutex<Option<Arc<WorkerLoadGauge>>>,
+}
+
+impl WorkerLoad {
     fn current(&self) -> usize {
         self.counter.load(Ordering::Relaxed)
     }
@@ -334,47 +357,17 @@ impl WorkerLoad {
         let previous = self.current();
         if let Some(load) = change(previous) {
             self.counter.store(load, Ordering::Relaxed);
-            if let Some(total) = gauge.lock().as_mut() {
-                *total = *total - previous + load;
-                RouterMetrics::set_worker_load_by_key(&self.key, *total);
+            if let Some(gauge) = gauge.as_ref() {
+                gauge.update(previous, load);
             }
         }
     }
 
-    pub(super) fn register(&self, previous: Option<&Self>) {
-        let previous_gauge = previous
-            .filter(|previous| !std::ptr::eq(*previous, self))
-            .map(|previous| previous.gauge.lock().clone());
-        let mut gauge = self.gauge.lock();
-        if let Some(previous_gauge) = previous_gauge {
-            if !Arc::ptr_eq(&gauge, &previous_gauge) {
-                let mut shared = previous_gauge.lock();
-                let total = shared
-                    .as_mut()
-                    .expect("registered worker has an active gauge");
-                *total += self.current();
-                RouterMetrics::set_worker_load_by_key(&self.key, *total);
-                drop(shared);
-                *gauge = previous_gauge;
-                return;
-            }
-        }
-        let shared = gauge.lock();
-        if let Some(total) = *shared {
-            RouterMetrics::set_worker_load_by_key(&self.key, total);
-        } else {
-            drop(shared);
-            let load = self.current();
-            *gauge = Arc::new(parking_lot::Mutex::new(Some(load)));
-            RouterMetrics::set_worker_load_by_key(&self.key, load);
-        }
-    }
-
-    pub(super) fn retire(&self) {
-        let gauge = self.gauge.lock();
-        let mut total = gauge.lock();
-        if total.take().is_some() {
-            RouterMetrics::set_worker_load_by_key(&self.key, 0);
+    pub(super) fn register(&self, gauge: &Arc<WorkerLoadGauge>) {
+        let mut attached = self.gauge.lock();
+        if !attached.as_ref().is_some_and(|old| Arc::ptr_eq(old, gauge)) {
+            gauge.update(0, self.current());
+            *attached = Some(gauge.clone());
         }
     }
 }
@@ -427,7 +420,7 @@ impl BasicWorker {
             metadata,
             dp_size: None,
             api_key: None,
-            load: Arc::new(WorkerLoad::new(&url)),
+            load: Arc::default(),
             processed_counter: Arc::new(AtomicUsize::new(0)),
             healthy: Arc::new(AtomicBool::new(true)),
             consecutive_failures: Arc::new(AtomicUsize::new(0)),
@@ -1200,22 +1193,25 @@ mod tests {
             "decrement at zero must not publish"
         );
         worker.increment_load();
+        assert!(rendered_load(&handle).is_none());
+        let registry = super::super::WorkerRegistry::new();
+        registry.register(worker.clone());
         worker.increment_load();
         assert_eq!(
             rendered_load(&handle).as_deref(),
-            Some("vllm_router_worker_load{worker=\"http://gauge-worker:8000\"} 2")
+            Some("vllm_router_worker_load{worker=\"0\"} 2")
         );
 
         worker.decrement_load();
         assert_eq!(
             rendered_load(&handle).as_deref(),
-            Some("vllm_router_worker_load{worker=\"http://gauge-worker:8000\"} 1")
+            Some("vllm_router_worker_load{worker=\"0\"} 1")
         );
 
         worker.decrement_load();
         assert_eq!(
             rendered_load(&handle).as_deref(),
-            Some("vllm_router_worker_load{worker=\"http://gauge-worker:8000\"} 0")
+            Some("vllm_router_worker_load{worker=\"0\"} 0")
         );
 
         // A saturating decrement at zero releases nothing and must keep the
@@ -1223,7 +1219,7 @@ mod tests {
         worker.decrement_load();
         assert_eq!(
             rendered_load(&handle).as_deref(),
-            Some("vllm_router_worker_load{worker=\"http://gauge-worker:8000\"} 0")
+            Some("vllm_router_worker_load{worker=\"0\"} 0")
         );
         assert_eq!(worker.load(), 0);
         worker.increment_load();
@@ -1231,7 +1227,7 @@ mod tests {
         assert_eq!(worker.load(), 0);
         assert_eq!(
             rendered_load(&handle).as_deref(),
-            Some("vllm_router_worker_load{worker=\"http://gauge-worker:8000\"} 0")
+            Some("vllm_router_worker_load{worker=\"0\"} 0")
         );
     }
 
@@ -1249,6 +1245,8 @@ mod tests {
         });
         let recorder = Recorder(gauge.clone());
         let worker = BasicWorker::new("http://concurrent-gauge:8000".into(), WorkerType::Regular);
+        let registry = super::super::WorkerRegistry::new();
+        registry.register(Arc::new(worker.clone()));
         let worker_clone = worker.clone();
         std::thread::scope(|scope| {
             let first =

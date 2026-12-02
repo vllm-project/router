@@ -2,11 +2,13 @@
 //!
 //! Provides centralized registry for workers with model-based indexing
 
+use super::worker::WorkerLoadGauge;
 use crate::{
     core::{ConnectionMode, Worker, WorkerType},
     metrics::RouterMetrics,
 };
 use dashmap::DashMap;
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, RwLock,
@@ -43,6 +45,28 @@ impl Default for WorkerId {
 /// Type alias for the model index to reduce complexity
 type ModelIndex = Arc<DashMap<String, Arc<RwLock<Vec<Arc<dyn Worker>>>>>>;
 
+#[derive(Debug, Default)]
+struct WorkerLoadSlots {
+    by_url: HashMap<String, Arc<WorkerLoadGauge>>,
+    free: Vec<usize>,
+}
+
+impl WorkerLoadSlots {
+    fn register(&mut self, url: &str) -> &Arc<WorkerLoadGauge> {
+        let next = self.by_url.len();
+        self.by_url
+            .entry(url.to_owned())
+            .or_insert_with(|| Arc::new(WorkerLoadGauge::new(self.free.pop().unwrap_or(next))))
+    }
+
+    fn remove(&mut self, url: &str) {
+        if let Some(gauge) = self.by_url.remove(url) {
+            gauge.retire();
+            self.free.push(gauge.slot);
+        }
+    }
+}
+
 /// Worker registry with model-based indexing
 #[derive(Debug)]
 pub struct WorkerRegistry {
@@ -70,7 +94,7 @@ pub struct WorkerRegistry {
 
     /// Serialize ownership transfers, including concurrent first registration
     /// and removal/re-registration of the same URL. Load transitions never take it.
-    mutation_lock: parking_lot::Mutex<()>,
+    mutation_lock: parking_lot::Mutex<WorkerLoadSlots>,
 }
 
 impl WorkerRegistry {
@@ -84,13 +108,13 @@ impl WorkerRegistry {
             registration_order: Arc::new(RwLock::new(Vec::new())),
             url_to_id: Arc::new(DashMap::new()),
             revision: Arc::new(AtomicU64::new(0)),
-            mutation_lock: parking_lot::Mutex::new(()),
+            mutation_lock: parking_lot::Mutex::default(),
         }
     }
 
     /// Register a new worker
     pub fn register(&self, worker: Arc<dyn Worker>) -> WorkerId {
-        let _mutation = self.mutation_lock.lock();
+        let mut slots = self.mutation_lock.lock();
         let (worker_id, is_new) = if let Some(existing_id) = self.url_to_id.get(worker.url()) {
             // Worker with this URL already exists, update it
             (existing_id.clone(), false)
@@ -113,11 +137,10 @@ impl WorkerRegistry {
         // Keep publishing in-flight load on this URL through the handoff.
         // Initial publication can wait for earlier writes; leave all routing
         // entries visible until that completes.
-        let previous_load = previous.as_deref().and_then(Worker::load_state);
         if let Some(load) = worker.load_state() {
-            load.register(previous_load);
-        } else if let Some(load) = previous_load {
-            load.retire();
+            load.register(slots.register(worker.url()));
+        } else {
+            slots.remove(worker.url());
         }
 
         if let Some(previous) = &previous {
@@ -216,12 +239,15 @@ impl WorkerRegistry {
 
     /// Remove a worker by ID
     pub fn remove(&self, worker_id: &WorkerId) -> Option<Arc<dyn Worker>> {
-        let _mutation = self.mutation_lock.lock();
-        self.remove_locked(worker_id)
+        self.remove_locked(worker_id, &mut self.mutation_lock.lock())
     }
 
     /// Caller must hold mutation_lock throughout the topology change.
-    fn remove_locked(&self, worker_id: &WorkerId) -> Option<Arc<dyn Worker>> {
+    fn remove_locked(
+        &self,
+        worker_id: &WorkerId,
+        slots: &mut WorkerLoadSlots,
+    ) -> Option<Arc<dyn Worker>> {
         let worker = self.get(worker_id)?;
         {
             let entry = self.model_index.get(worker.model_id());
@@ -233,9 +259,7 @@ impl WorkerRegistry {
                 model_workers.retain(|old| old.url() != worker.url());
             }
         }
-        if let Some(load) = worker.load_state() {
-            load.retire();
-        }
+        slots.remove(worker.url());
         self.url_to_id.remove(worker.url());
         self.remove_type_index(worker_id, &worker.worker_type());
         self.remove_connection_index(worker_id, &worker.connection_mode());
@@ -250,12 +274,27 @@ impl WorkerRegistry {
 
     /// Remove a worker by URL
     pub fn remove_by_url(&self, url: &str) -> Option<Arc<dyn Worker>> {
-        let _mutation = self.mutation_lock.lock();
+        let mut slots = self.mutation_lock.lock();
         if let Some((_, worker_id)) = self.url_to_id.remove(url) {
-            self.remove_locked(&worker_id)
+            self.remove_locked(&worker_id, &mut slots)
         } else {
             None
         }
+    }
+
+    /// Snapshot the backend's advertised URLs and active metric slots at the
+    /// same registration revision. Some backends advertise unindexed URLs.
+    pub(crate) fn list_with_load_slots(
+        &self,
+        list_urls: impl FnOnce() -> Vec<String>,
+    ) -> (Vec<String>, HashMap<String, usize>) {
+        let slots = self.mutation_lock.lock();
+        let urls = list_urls();
+        let mapping = urls
+            .iter()
+            .filter_map(|url| slots.by_url.get(url).map(|gauge| (url.clone(), gauge.slot)))
+            .collect();
+        (urls, mapping)
     }
 
     /// Get a worker by ID
@@ -605,10 +644,45 @@ mod tests {
             .map(str::to_owned);
         assert_eq!(
             sample,
-            Some(format!(
-                "vllm_router_worker_load{{worker=\"http://lifecycle:8000\"}} {load}"
-            ))
+            Some(format!("vllm_router_worker_load{{worker=\"0\"}} {load}"))
         );
+    }
+
+    #[test]
+    fn worker_load_series_stay_bounded_when_registered_urls_change() {
+        const ACTIVE: usize = 8;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let registry = WorkerRegistry::new();
+        let register = |n| {
+            registry.register(Arc::new(BasicWorker::new(
+                format!("http://worker-{n}:8000"),
+                WorkerType::Regular,
+            )))
+        };
+        let mut current: Vec<_> = (0..ACTIVE).map(register).collect();
+        let series = || {
+            handle
+                .render()
+                .lines()
+                .filter(|line| line.starts_with("vllm_router_worker_load{"))
+                .count()
+        };
+        let initial = series();
+        assert_eq!(initial, ACTIVE);
+        for i in 0..8 * ACTIVE {
+            let slot = &mut current[i % ACTIVE];
+            registry.remove(slot).unwrap();
+            *slot = register(ACTIVE + i);
+        }
+        let (urls, slots) = registry.list_with_load_slots(|| registry.get_all_urls());
+        assert_eq!(urls.len(), ACTIVE);
+        assert_eq!(slots.len(), ACTIVE);
+        for (slot, id) in current.iter().enumerate() {
+            assert_eq!(slots.get(registry.get(id).unwrap().url()), Some(&slot));
+        }
+        assert_eq!(series(), initial, "replacing workers grew the load series");
     }
 
     #[test]
@@ -759,7 +833,7 @@ mod tests {
         assert!(handle
             .render()
             .lines()
-            .any(|line| line == "vllm_router_worker_load{worker=\"http://lifecycle:8000@0\"} 2"));
+            .any(|line| line == "vllm_router_worker_load{worker=\"0\"} 2"));
     }
 
     #[test]
