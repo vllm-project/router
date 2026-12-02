@@ -223,6 +223,37 @@ mod consistent_hash_policy_tests {
     }
 
     #[test]
+    fn test_failover_follows_ring_regardless_of_worker_order() {
+        let mut workers = create_test_workers();
+        let headers = create_headers(&[("x-session-id", "session-6")]);
+        let selected_url = |policy: &ConsistentHashPolicy, pool: &[Arc<dyn Worker>]| {
+            let index = policy
+                .select_worker_with_headers(pool, None, Some(&headers))
+                .unwrap();
+            pool[index].url().to_owned()
+        };
+
+        let policy = ConsistentHashPolicy::new();
+        let owner = selected_url(&policy, &workers);
+        let survivors: Vec<_> = workers
+            .iter()
+            .filter(|w| w.url() != owner)
+            .cloned()
+            .collect();
+        // Removing the owner's virtual nodes exposes the next worker on the ring.
+        let successor = selected_url(&ConsistentHashPolicy::new(), &survivors);
+        workers
+            .iter()
+            .find(|w| w.url() == owner)
+            .unwrap()
+            .set_healthy(false);
+
+        assert_eq!(selected_url(&policy, &workers), successor);
+        workers.reverse();
+        assert_eq!(selected_url(&policy, &workers), successor);
+    }
+
+    #[test]
     fn test_unhealthy_workers_fallback() {
         let policy = ConsistentHashPolicy::new();
 

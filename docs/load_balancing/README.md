@@ -114,7 +114,7 @@ curl -X POST http://router:8000/v1/chat/completions \
 ### Behavior
 
 - **Consistency**: Same session ID always routes to the same worker
-- **Unhealthy fallback**: If the target worker is unhealthy, falls back to the first healthy worker
+- **Unhealthy fallback**: If the target worker is unhealthy or its circuit breaker blocks requests, the router walks clockwise around the ring to the next eligible worker
 - **Virtual nodes**: Uses 160 virtual nodes per worker for even distribution
 - **DP-aware routing**: Supports data-parallel worker URLs (e.g., `http://worker:8000@0`)
 
