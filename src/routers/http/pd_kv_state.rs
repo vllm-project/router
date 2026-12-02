@@ -567,13 +567,8 @@ impl PdKvState {
         )
     }
 
-    pub(super) async fn query_prefill_capacity(&self, base: &str) -> Option<u64> {
-        crate::kv_index::discovery::query_prefill_capacity(
-            &self.client,
-            base,
-            self.api_key.as_deref(),
-        )
-        .await
+    pub(super) fn worker_probe(&self, url: &str) -> reqwest::RequestBuilder {
+        crate::core::worker::worker_get(&self.client, url, self.api_key.as_deref())
     }
 
     /// Marginal Decode context per candidate, priced against the KV index.

@@ -26,9 +26,13 @@ use super::{
     response_with_body, DecodeCommitInput, DecodePoolSource, PDRouterError, ResponseBody,
     ServiceType, VllmPDRouter, PD_BUFFERED_BODY_LIMIT_BYTES,
 };
-use crate::backend::{preprocess::http_cache_read_fallback, PreparedRequest};
+use crate::backend::{
+    control::get_grpc_server_info, is_grpc_url, preprocess::http_cache_read_fallback,
+    PreparedRequest,
+};
 use crate::config::{KvConnector, PolicyConfig, RouterConfig};
 use crate::core::Worker;
+use crate::kv_index::discovery::CONTROL_TIMEOUT;
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::{kv_aware_ops, LoadBalancingPolicy, PromptHashes};
@@ -401,7 +405,8 @@ impl VllmPDRouter {
                     let state = state.as_ref();
                     let mut probes = stream::iter(bases)
                         .map(|base| async move {
-                            let capacity = state.query_prefill_capacity(&base).await;
+                            let capacity =
+                                query_prefill_capacity(&base, |url| state.worker_probe(url)).await;
                             (base, capacity)
                         })
                         .buffer_unordered(8);
@@ -745,6 +750,55 @@ impl VllmPDRouter {
     }
 }
 
+async fn query_prefill_capacity(
+    base: &str,
+    get: impl Fn(&str) -> reqwest::RequestBuilder,
+) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct PrefillCapacity {
+        #[serde(alias = "max_batched_tokens")]
+        max_num_batched_tokens: Option<u64>,
+    }
+
+    if is_grpc_url(base) {
+        let info = get_grpc_server_info(base, CONTROL_TIMEOUT).await.ok()?;
+        return (info.max_batched_tokens > 0).then_some(info.max_batched_tokens);
+    }
+
+    let base = base.trim_end_matches('/');
+    let probe = |path| {
+        let request = get(&format!("{base}/{path}"));
+        async move {
+            let response = request.send().await.ok()?;
+            response
+                .status()
+                .is_success()
+                .then_some(response)?
+                .text()
+                .await
+                .ok()
+        }
+    };
+    tokio::time::timeout(CONTROL_TIMEOUT, async {
+        if let Some(capacity) = probe("get_server_info")
+            .await
+            .and_then(|body| serde_json::from_str::<PrefillCapacity>(&body).ok())
+            .and_then(|info| info.max_num_batched_tokens)
+            .filter(|&tokens| tokens > 0)
+        {
+            return Some(capacity);
+        }
+        let body = probe("server_info?config_format=json").await?;
+        serde_json::from_str::<Value>(&body)
+            .ok()?
+            .pointer("/vllm_config/scheduler_config/max_num_batched_tokens")
+            .and_then(Value::as_u64)
+            .filter(|&tokens| tokens > 0)
+    })
+    .await
+    .ok()?
+}
+
 fn record_bypass(result: &'static str) {
     metrics::counter!("vllm_router_pd_prefill_bypass_total", "result" => result).increment(1);
 }
@@ -888,6 +942,37 @@ async fn local_http_response(
 mod tests {
     use super::*;
     use crate::routers::http::pd_types::{PdLoadManager, PdSelection, StageDecision};
+
+    #[tokio::test]
+    async fn server_info_reads_prefill_batch_budget() {
+        use axum::{routing::get, Json, Router};
+
+        let app = Router::new()
+            .route(
+                "/primary/get_server_info",
+                get(|| async { Json(serde_json::json!({ "max_batched_tokens": 4096 })) }),
+            )
+            .route(
+                "/{worker}/server_info",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "vllm_config": {
+                            "scheduler_config": { "max_num_batched_tokens": 8192 }
+                        }
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        for (worker, budget) in [("primary", 4096), ("fallback", 8192)] {
+            let capacity =
+                query_prefill_capacity(&format!("{base}/{worker}"), |url| client.get(url)).await;
+            assert_eq!(capacity, Some(budget), "{worker}");
+        }
+        server.abort();
+    }
 
     #[test]
     fn opt_in_defaults_require_both_suffix_thresholds() {

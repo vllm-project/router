@@ -666,71 +666,20 @@ fn validate_worker_metadata(
     Ok(info)
 }
 
-pub(crate) async fn query_prefill_capacity(
-    client: &reqwest::Client,
-    worker_url: &str,
-    api_key: Option<&str>,
-) -> Option<u64> {
-    #[derive(serde::Deserialize)]
-    struct PrefillCapacity {
-        #[serde(alias = "max_batched_tokens")]
-        max_num_batched_tokens: Option<u64>,
-    }
-
-    if crate::backend::is_grpc_url(worker_url) {
-        let info = get_grpc_server_info(worker_url, CONTROL_TIMEOUT)
-            .await
-            .ok()?;
-        return (info.max_batched_tokens > 0).then_some(info.max_batched_tokens);
-    }
-    tokio::time::timeout(CONTROL_TIMEOUT, async {
-        if let Some(capacity) = query_worker_json::<PrefillCapacity>(
-            client,
-            worker_url,
-            "get_server_info",
-            true,
-            api_key,
-        )
-        .await
-        .ok()
-        .and_then(|info| info.max_num_batched_tokens)
-        .filter(|&tokens| tokens > 0)
-        {
-            return Some(capacity);
-        }
-        query_native_server_info(client, worker_url, api_key)
-            .await
-            .ok()?
-            .pointer("/vllm_config/scheduler_config/max_num_batched_tokens")
-            .and_then(serde_json::Value::as_u64)
-            .filter(|&tokens| tokens > 0)
-    })
-    .await
-    .ok()?
-}
-
 /// Engine configuration exposed by `vllm serve` behind `VLLM_SERVER_DEV_MODE=1`.
-async fn query_native_server_info(
+pub(super) async fn query_server_info_json(
     client: &reqwest::Client,
     worker_url: &str,
     api_key: Option<&str>,
-) -> Result<serde_json::Value, String> {
-    query_worker_json(
+) -> Result<(ServerInfo, Option<StartupHashReport>), String> {
+    let body: serde_json::Value = query_worker_json(
         client,
         worker_url,
         "server_info?config_format=json",
         true,
         api_key,
     )
-    .await
-}
-
-pub(super) async fn query_server_info_json(
-    client: &reqwest::Client,
-    worker_url: &str,
-    api_key: Option<&str>,
-) -> Result<(ServerInfo, Option<StartupHashReport>), String> {
-    let body = query_native_server_info(client, worker_url, api_key).await?;
+    .await?;
     let config = body
         .get("vllm_config")
         .ok_or("server_info: missing vllm_config")?;
@@ -984,36 +933,6 @@ pub(super) fn served_model(models: &serde_json::Value) -> Option<(String, Option
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn server_info_reads_prefill_batch_budget() {
-        use axum::{routing::get, Json, Router};
-
-        let app = Router::new()
-            .route(
-                "/primary/get_server_info",
-                get(|| async { Json(serde_json::json!({ "max_batched_tokens": 4096 })) }),
-            )
-            .route(
-                "/{worker}/server_info",
-                get(|| async {
-                    Json(serde_json::json!({
-                        "vllm_config": {
-                            "scheduler_config": { "max_num_batched_tokens": 8192 }
-                        }
-                    }))
-                }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = reqwest::Client::new();
-        for (worker, budget) in [("primary", 4096), ("fallback", 8192)] {
-            let capacity = query_prefill_capacity(&client, &format!("{base}/{worker}"), None).await;
-            assert_eq!(capacity, Some(budget), "{worker}");
-        }
-        server.abort();
-    }
 
     #[tokio::test]
     async fn layout_discovery_retries_transient_http_failure() {

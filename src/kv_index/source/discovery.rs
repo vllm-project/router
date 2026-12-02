@@ -39,7 +39,7 @@ use probe::{
     server_model_id,
 };
 pub use probe::{get_grpc_kv_event_sources, GrpcKvEventSourcesResponse};
-pub(crate) use probe::{inferred_lora_name, query_prefill_capacity, served_model_labels};
+pub(crate) use probe::{inferred_lora_name, served_model_labels};
 
 /// The worker-stable core of a cache identity. One indexer per key.
 ///
