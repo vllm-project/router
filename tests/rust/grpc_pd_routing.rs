@@ -933,7 +933,7 @@ async fn grpc_pd_prefill_bypass_uses_verified_decode_kv_and_retries_typed_refusa
         "x-vllm-error-code",
         "local_prefill_limit_exceeded".parse().unwrap(),
     );
-    *decode.state.local_prefill_rejection.lock().unwrap() = Some(refusal);
+    *decode.state.next_generate_error.lock().unwrap() = Some(refusal);
     assert!(router
         .route_chat(None, &request, None)
         .await
@@ -947,7 +947,7 @@ async fn grpc_pd_prefill_bypass_uses_verified_decode_kv_and_retries_typed_refusa
         decode.captured()[3].request_id
     );
 
-    *decode.state.local_prefill_rejection.lock().unwrap() =
+    *decode.state.next_generate_error.lock().unwrap() =
         Some(tonic::Status::deadline_exceeded("worker outcome unknown"));
     assert!(!router
         .route_chat(None, &request, None)
