@@ -1103,6 +1103,16 @@ async fn pd_responses_terminal(metrics: &Metrics) {
             false,
         ),
         (
+            r#"{"type":"response.completed","response":{"status":"queued","usage":{"input_tokens":4,"output_tokens":1}}}"#,
+            false,
+            false,
+        ),
+        (
+            r#"{"type":"response.completed","response":{"status":"in_progress","usage":{"input_tokens":4,"output_tokens":1}}}"#,
+            false,
+            false,
+        ),
+        (
             r#"{"type":"response.completed","response":{"status":"completed"}}"#,
             true,
             false,
@@ -1120,6 +1130,8 @@ async fn pd_responses_terminal(metrics: &Metrics) {
         );
         prefill.call().await.respond.send(prefill_reply()).unwrap();
         let tx = stream_reply(decode.call().await);
+        // A genuine progress event is allowed before the terminal event.
+        send(&tx, "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"status\":\"in_progress\"}}\n\n").await;
         tx.send(Ok(Bytes::from(format!(
             "event: response.completed\ndata: {event}\n\n"
         ))))

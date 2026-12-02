@@ -67,6 +67,8 @@ provide `ok` evidence. HTTP client rejection is `rejected`, 408/504 or a known
 transport deadline is `timeout`, and other known transport, status or
 protocol errors are `failed`. Cancellation alone is not handoff evidence.
 Non-terminal Responses JSON from either worker is not success evidence.
+A `response.completed` event whose inner Responses status is `queued` or
+`in_progress` is a protocol failure, not final usage.
 A failed or cancelled Responses terminal status from Prefill is failure
 evidence, even when Decode returns a successful response to the client.
 An observed parallel P/D failure still counts if the client disconnects

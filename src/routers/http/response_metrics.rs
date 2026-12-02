@@ -343,7 +343,15 @@ impl Sse {
                     self.failed = true;
                     return Output::None;
                 };
-                self.failed = bad_response_status(self.route, response) || is_error(response);
+                // A pending snapshot is valid on its own, but contradicts a
+                // terminal SSE event and cannot provide final usage.
+                if is_pending_response(self.route, response)
+                    || bad_response_status(self.route, response)
+                    || is_error(response)
+                {
+                    self.failed = true;
+                    return Output::None;
+                }
                 self.terminal = true;
                 self.usage = response.get("usage").and_then(usage);
             } else if matches!(
