@@ -23,6 +23,7 @@ use axum::{
     extract::Request,
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
+    Json,
 };
 use dashmap::DashMap;
 use std::sync::Arc;
@@ -641,9 +642,6 @@ impl RouterTrait for RouterManager {
     }
 
     /// Get available models - query from worker registry
-    // NOTE: serde_json::json!() sorts keys alphabetically,
-    // resulting in a different field order from the OpenAI API Spec.
-    // TODO: Preserve declaration order.
     async fn get_models(&self, _req: Request<Body>) -> Response {
         let models = self.worker_registry.get_models();
 
@@ -664,7 +662,7 @@ impl RouterTrait for RouterManager {
             "data": data,
         });
 
-        (StatusCode::OK, body.to_string()).into_response()
+        (StatusCode::OK, Json(body)).into_response()
     }
 
     /// Get model information
