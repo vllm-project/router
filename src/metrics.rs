@@ -121,6 +121,7 @@ pub fn init_metrics() {
         "KV event ingestion warnings by bounded kind"
     );
     describe_gauge!("vllm_router_kv_source_last_event_age_seconds", "Seconds since the last live KV frame, or since subscription if none has arrived; NaN for inactive slots");
+    describe_gauge!("vllm_router_kv_source_state", "Sampled recovery state of an indexed worker/rank subscription; 1 for its current state, 0 for inactive states and retired slots");
     describe_counter!(
         "vllm_router_kv_source_recovery_events_total",
         "KV event source recovery events by mode and reason"

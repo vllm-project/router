@@ -332,6 +332,9 @@ impl SourceBinding {
             }
         }
         // A later rejection invalidates the whole batch, including earlier writes.
+        if accepted[EventKind::Cleared as usize] > 0 {
+            state.observed_only = false;
+        }
         for (kind, n) in EventKind::ALL.into_iter().zip(accepted) {
             if n > 0 {
                 RouterMetrics::record_kv_events(kind.label(), "ok", n);

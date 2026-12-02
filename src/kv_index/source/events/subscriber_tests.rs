@@ -477,18 +477,35 @@ async fn full_attention_live_store_remove_and_clear_update_credit() {
 #[tokio::test]
 async fn exhausted_replay_recovers_on_the_configured_live_boundary() {
     for strict in [false, true] {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let metrics = recorder.handle();
+        let state_is = |expected: Option<&str>| {
+            let scrape = metrics.render();
+            let rows: Vec<_> = scrape
+                .lines()
+                .filter(|row| row.starts_with("vllm_router_kv_source_state{"))
+                .collect();
+            rows.len() == 4
+                && rows.iter().all(|row| {
+                    let active = expected.is_some_and(|s| row.contains(&format!("state=\"{s}\"")));
+                    row.ends_with(if active { " 1" } else { " 0" })
+                })
+        };
         let tcp = TcpReplay::new();
         let index = Arc::new(full_binding(target("recovery-mode"), BLOCK_SIZE));
-        let _handle = tcp.start_with_recovery(index.clone(), None, strict);
+        let handle = tcp.start_with_recovery(index.clone(), None, strict);
         let store = store_prompt();
         let live_store = batch_payload(&[KVEvent::BlockStored(store.clone())]);
         tcp.subscribed().await;
+        wait_until(|| state_is(Some("cold"))).await;
         for _ in 0..MAX_REPLAY_FAILURES {
             let request = tcp.request(0).await;
             tcp.history(&request, &[(10, &live_store)]);
         }
         tcp.subscribed().await;
         assert_eq!(credit(&index), 0);
+        wait_until(|| state_is(Some("fallback"))).await;
         tcp.live(11, &live_store);
 
         if strict {
@@ -516,7 +533,86 @@ async fn exhausted_replay_recovers_on_the_configured_live_boundary() {
         );
         wait_until(|| next_seq(&index) == Some(seq as u64 + 1)).await;
         assert_eq!(credit(&index), 0);
+        // Sample after the final live event. Waiting a gauge tick between frames
+        // would also start an idle replay RPC that this fixture isn't serving.
+        wait_until(|| state_is(Some(if strict { "exact" } else { "degraded" }))).await;
+        handle.shutdown();
+        wait_until(|| state_is(None)).await;
     }
+}
+
+#[test]
+fn incremental_replay_keeps_the_origin_of_visible_worker_history() {
+    use crate::kv_index::source::test_support::event_batch;
+    let index = Arc::new(full_binding(target("replay-origin"), BLOCK_SIZE));
+    let stream = EventStream::new(index.clone());
+    let lease = stream.begin_replay().unwrap();
+    let store = event_batch(vec![KVEvent::BlockStored(store_prompt())]);
+
+    stream.apply_next_batch(lease, 0, Some(&store)).unwrap();
+    assert_eq!(stream.metric_state(lease), Some("cold"));
+    stream.finish_replay(lease, 1).unwrap();
+    assert_eq!(stream.metric_state(lease), Some("exact"));
+    stream
+        .suspend_for_replay(lease, Reason::SequenceGap)
+        .unwrap();
+    assert_eq!(stream.metric_state(lease), Some("degraded"));
+    stream.apply_next_batch(lease, 1, Some(&store)).unwrap();
+    stream.finish_replay(lease, 2).unwrap();
+    assert_eq!(stream.metric_state(lease), Some("exact"));
+
+    stream
+        .restart_replay(lease, false, Reason::RetryExhausted)
+        .unwrap();
+    stream
+        .reset_and_try_publish_from_live_batch(lease, 9, &store)
+        .unwrap();
+    assert_eq!(credit(&index), 4);
+    stream
+        .suspend_for_replay(lease, Reason::IdleCatchup)
+        .unwrap();
+    stream.apply_next_batch(lease, 10, Some(&store)).unwrap();
+    stream.finish_replay(lease, 11).unwrap();
+    assert_eq!(stream.metric_state(lease), Some("degraded"));
+    let clear = event_batch(vec![KVEvent::AllBlocksCleared(Default::default())]);
+    stream.apply_next_batch(lease, 11, Some(&clear)).unwrap();
+    assert_eq!(stream.metric_state(lease), Some("exact"));
+
+    let next = stream.begin_replay().unwrap();
+    assert_eq!(stream.metric_state(lease), None);
+    assert_eq!(stream.metric_state(next), Some("cold"));
+    stream.retire(next).unwrap();
+    assert_eq!(stream.metric_state(next), None);
+}
+
+#[test]
+fn source_state_waits_for_root_proof_and_reports_hash_rejection() {
+    use crate::kv_index::source::test_support::event_batch;
+    let index = full_binding(target("hash-proof"), BLOCK_SIZE).require_root_proof();
+    let stream = EventStream::new(Arc::new(index));
+    let lease = stream.begin_replay().unwrap();
+    stream
+        .apply_next_batch(lease, 0, Some(&event_batch(vec![])))
+        .unwrap();
+    stream.finish_replay(lease, 1).unwrap();
+    assert_eq!(stream.metric_state(lease), Some("cold"));
+    let mut bad = store_prompt();
+    bad.block_hashes[0] = crate::kv_index::wire::ExternalBlockHash::Int(42);
+    assert!(stream
+        .apply_next_batch(
+            lease,
+            1,
+            Some(&event_batch(vec![KVEvent::BlockStored(bad)]))
+        )
+        .is_err());
+    assert_eq!(stream.metric_state(lease), Some("fallback"));
+    stream
+        .restart_replay(lease, false, Reason::ValidationFailed)
+        .unwrap();
+    let store = event_batch(vec![KVEvent::BlockStored(store_prompt())]);
+    stream.apply_next_batch(lease, 0, Some(&store)).unwrap();
+    stream.finish_replay(lease, 1).unwrap();
+    assert_eq!(stream.metric_state(lease), Some("exact"));
 }
 
 #[tokio::test]

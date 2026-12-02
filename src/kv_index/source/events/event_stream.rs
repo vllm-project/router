@@ -70,6 +70,8 @@ impl EventStream {
                 self.index.with_stream_batch(|state, tx| {
                     let lease = StreamLease(state.begin_lease());
                     self.index.reset_stream(state, tx, Some(0), false);
+                    state.observed_only = false;
+                    state.recovery_reason = Reason::Registered;
                     lease
                 })
             })
@@ -87,6 +89,8 @@ impl EventStream {
                 crate::kv_index::record_signal_loss();
             }
             self.index.reset_stream(state, tx, Some(0), false);
+            state.observed_only = false;
+            state.recovery_reason = reason;
             self.record_recovery(reason);
             Ok(())
         })
@@ -99,6 +103,7 @@ impl EventStream {
     ) -> Result<(), StreamError> {
         self.with_state(lease, |state, tx| {
             if state.phase == Phase::Replaying {
+                state.recovery_reason = reason;
                 return Ok(());
             }
             if state.phase != Phase::Live {
@@ -107,6 +112,7 @@ impl EventStream {
             tx.suspend_source(&self.index.target.instance_id, self.index.target.dp_rank);
             state.hide();
             state.phase = Phase::Replaying;
+            state.recovery_reason = reason;
             self.record_recovery(reason);
             Ok(())
         })
@@ -178,6 +184,7 @@ impl EventStream {
             self.index
                 .publish_stream(state, tx, seq + 1)
                 .map_err(StreamError::Index)?;
+            state.observed_only = !cleared;
             if state.visible() {
                 self.record_recovery(if cleared {
                     Reason::ClearBarrier
@@ -359,6 +366,25 @@ impl EventStream {
                 .index
                 .index
                 .stream_lease_is_active(&self.index.owner, lease.0)
+    }
+
+    /// Sample the current lease without creating an index entry for a retired source.
+    pub(super) fn metric_state(&self, lease: StreamLease) -> Option<&'static str> {
+        let index = &self.index;
+        index
+            .with_active_binding(|| {
+                index
+                    .index
+                    .with_source_snapshot(&index.target, |snapshot| {
+                        let state = snapshot.stream(&index.owner)?;
+                        if state.lease_id != lease.0 || state.phase == Phase::Retired {
+                            return None;
+                        }
+                        Some(state.recovery_label())
+                    })
+                    .flatten()
+            })
+            .flatten()
     }
 }
 
