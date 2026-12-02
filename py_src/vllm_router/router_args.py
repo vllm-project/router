@@ -183,6 +183,7 @@ class RouterArgs:
                 "power_of_two",
                 "consistent_hash",
                 "sticky_least_loaded",
+                "least_load",
             ],
             help="Load balancing policy to use. In PD mode, prefill and decode inherit this policy unless overridden",
         )
@@ -198,6 +199,7 @@ class RouterArgs:
                 "power_of_two",
                 "consistent_hash",
                 "sticky_least_loaded",
+                "least_load",
             ],
             help="Specific policy for prefill nodes in PD mode. If not specified, uses the main policy",
         )
@@ -213,6 +215,7 @@ class RouterArgs:
                 "power_of_two",
                 "consistent_hash",
                 "sticky_least_loaded",
+                "least_load",
             ],
             help="Specific policy for decode nodes in PD mode. Defaults to --policy",
         )
