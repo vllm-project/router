@@ -1360,7 +1360,6 @@ impl VllmPDRouter {
             prefill_inputs: prefill_inputs.as_ref(),
             model_id,
             legacy_policy_input: text.as_deref(),
-            least_load_tie: None,
             prefill_cache: prefill_cache.as_ref(),
             decode_cache: decode_cache.as_deref(),
             headers: policy_headers.as_ref(),
@@ -1552,7 +1551,6 @@ impl VllmPDRouter {
             prefill_inputs: None,
             model_id: input.model_id.as_deref(),
             legacy_policy_input: None,
-            least_load_tie: None,
             prefill_cache: None,
             decode_cache: decode_cache.as_ref(),
             headers: None,
@@ -4038,7 +4036,6 @@ mod tests {
             .policy_registry
             .set_prefill_policy(Arc::new(crate::policies::LeastLoadPolicy::new()));
         let request = json!({"model": "m", "prompt": "hello"});
-        let text = serde_json::to_string(&request).unwrap();
         let fresh = |url: &str| -> Arc<dyn Worker> {
             Arc::new(BasicWorker::new(
                 url.to_string(),
@@ -4047,10 +4044,8 @@ mod tests {
                 },
             ))
         };
-        let first = vec![fresh("http://p0:8000"), fresh("http://p1:8000")];
-        let tie = crate::policies::LeastLoadPolicy::new()
-            .select_worker(&first, Some(&text))
-            .unwrap();
+        let first = [fresh("http://p0:8000"), fresh("http://p1:8000")];
+        let busy = 0;
         let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(
             "http://d0:8000".to_string(),
             WorkerType::Decode,
@@ -4060,14 +4055,14 @@ mod tests {
         let _in_flight = router
             .pd_router
             .pd_load
-            .admit_bound(fresh(first[tie].url()), decode);
-        let second = vec![fresh("http://p0:8000"), fresh("http://p1:8000")];
+            .admit_bound(fresh(first[busy].url()), decode);
+        let second = [fresh("http://p0:8000"), fresh("http://p1:8000")];
         assert_eq!(second[0].load(), 0);
         assert_eq!(second[1].load(), 0);
         let picked = router
             .select_program_prefill_index(&second, &request, "/v1/completions", None)
             .unwrap();
-        assert_ne!(picked, tie);
+        assert_ne!(picked, busy);
     }
 
     fn mooncake_test_router() -> VllmPDRouter {
