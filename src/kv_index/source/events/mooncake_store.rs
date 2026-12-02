@@ -1,9 +1,6 @@
 //! Project Mooncake Master object events into the existing hash-page index.
 
 mod placement;
-mod registry;
-
-pub(in crate::kv_index::source) use registry::MooncakeRegistry;
 
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -464,6 +461,14 @@ mod tests {
     use crate::kv_index::{RequestHashCache, RoutableTarget, SourceBinding};
     use std::sync::atomic::AtomicBool;
 
+    impl SourceBinding {
+        pub(in crate::kv_index) fn with_pool_access(mut self, source: Arc<PoolSource>) -> Self {
+            assert!(self.accepts_pool(&source.access));
+            self.pool_access.push(source);
+            self
+        }
+    }
+
     fn access(chunk_tokens: u32) -> PoolAccess {
         PoolAccess {
             data_master: "pool:50051".into(),
@@ -603,7 +608,7 @@ mod tests {
             cache.placement = Some(Vec::new());
             let mut hits = Vec::new();
             let pool = binding.pool_matches(&PROMPT, 32, None, cache);
-            SourceBinding::append_pool_matches(&mut hits, pool, grant.clone(), cache);
+            binding.append_pool_matches(&mut hits, pool, grant.clone(), cache);
             hits
         };
 

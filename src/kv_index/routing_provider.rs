@@ -124,7 +124,6 @@ impl PlacementMatch {
     ) -> Vec<TierMatch> {
         if let Some(placement) = &mut cache.placement {
             placement.push(PlacementEvidence::new(
-                binding.target.clone(),
                 self.snapshot,
                 binding.control.clone(),
                 binding.binding.clone(),
@@ -136,11 +135,11 @@ impl PlacementMatch {
 
 /// Trust evidence for a hit, carried to the routing commit boundary.
 pub(crate) struct PlacementEvidence {
-    pub(crate) target: RoutableTarget,
     snapshot: PlacementSnapshot,
     control: Arc<StreamControl>,
     lease: Option<SourceLease>,
-    worker_layout: Option<WorkerLayoutGrant>,
+    /// Only a shared source prices a rank other than its index owner.
+    pool_grant: Option<(RoutableTarget, WorkerLayoutGrant)>,
 }
 
 /// The worker's authorization to restore Store pages using its observed layout.
@@ -168,39 +167,55 @@ pub(crate) enum PlacementPinError {
 
 impl PlacementEvidence {
     pub(in crate::kv_index) fn new(
-        target: RoutableTarget,
         snapshot: PlacementSnapshot,
         control: Arc<StreamControl>,
         lease: Option<SourceLease>,
     ) -> Self {
         Self {
-            target,
             snapshot,
             control,
             lease,
-            worker_layout: None,
+            pool_grant: None,
         }
     }
 
-    pub(in crate::kv_index) fn with_worker_layout(mut self, grant: WorkerLayoutGrant) -> Self {
-        self.worker_layout = Some(grant);
+    pub(in crate::kv_index) fn with_pool_grant(
+        mut self,
+        target: RoutableTarget,
+        grant: WorkerLayoutGrant,
+    ) -> Self {
+        self.pool_grant = Some((target, grant));
         self
     }
 
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn set_pool_target_for_test(&mut self, target: RoutableTarget) {
+        self.pool_grant = Some((
+            target,
+            WorkerLayoutGrant {
+                active: Arc::new(AtomicBool::new(true)),
+                expires_at: None,
+            },
+        ));
+    }
+
     pub(crate) fn target(&self) -> &RoutableTarget {
-        &self.target
+        self.pool_grant
+            .as_ref()
+            .map_or_else(|| self.snapshot.version.target(), |(target, _)| target)
     }
 
     pub(crate) fn is_pool(&self) -> bool {
-        self.snapshot.version.target() != &self.target
+        self.pool_grant.is_some()
     }
 
     pub(crate) fn is_revoked(&self) -> bool {
         !self.snapshot.is_current(&self.control, self.lease.as_ref())
             || self
-                .worker_layout
+                .pool_grant
                 .as_ref()
-                .is_some_and(|grant| !grant.is_current())
+                .is_some_and(|(_, grant)| !grant.is_current())
     }
 
     /// Try the source guards without waiting under the policy's selection lock.

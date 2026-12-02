@@ -52,6 +52,7 @@ impl SourceBinding {
     }
 
     pub(in crate::kv_index) fn append_pool_matches(
+        &self,
         local: &mut Vec<TierMatch>,
         (hits, proofs): (Vec<TierMatch>, Vec<PlacementEvidence>),
         worker_layout: WorkerLayoutGrant,
@@ -61,11 +62,9 @@ impl SourceBinding {
             cache.local_only = Some(local.clone());
             local.extend(hits);
             if let Some(evidence) = &mut cache.placement {
-                evidence.extend(
-                    proofs
-                        .into_iter()
-                        .map(|proof| proof.with_worker_layout(worker_layout.clone())),
-                );
+                evidence.extend(proofs.into_iter().map(|proof| {
+                    proof.with_pool_grant(self.target.clone(), worker_layout.clone())
+                }));
             }
         }
     }
@@ -238,7 +237,6 @@ impl SourceBinding {
             }
             if !pool_hits.is_empty() {
                 proofs.push(PlacementEvidence::new(
-                    self.target.clone(),
                     snapshot,
                     source.control.clone(),
                     self.binding.clone(),

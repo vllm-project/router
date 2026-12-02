@@ -175,13 +175,6 @@ impl SourceBinding {
         }
     }
 
-    pub(crate) fn with_pool_access(mut self, source: Arc<PoolSource>) -> Self {
-        if self.accepts_pool(&source.access) {
-            self.pool_access.push(source);
-        }
-        self
-    }
-
     /// Bind an admitted layout to its supervisor's cache domain before replay.
     pub(crate) fn with_shared_index(mut self, index: Arc<KvBlockIndexer>) -> Self {
         debug_assert!(self

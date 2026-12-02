@@ -1,6 +1,4 @@
-//! KV event ingestion for vLLM workers and Mooncake Store.
-//!
-//! The `wire`, `decode`, and `apply` modules handle the vLLM worker protocol.
+//! Event decoding, admission, and subscriber transport.
 
 pub(crate) const MAX_KV_EVENT_BYTES: usize = 64 * 1024 * 1024;
 

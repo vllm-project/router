@@ -12,7 +12,6 @@ use serde::Deserialize;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use super::events::mooncake_store::MooncakeRegistry;
 use crate::config::{KvConnector, StaticKvEventSources};
 use crate::kv_index::storage::KvBlockIndexer;
 use crate::kv_index::subscriber::EventSource;
@@ -21,6 +20,7 @@ use crate::kv_index::{CacheCapabilities, GroupCapability, RankCapability};
 use crate::kv_index::{IngestionSignal, SourceId};
 
 mod lifecycle;
+mod mooncake;
 mod observer;
 mod probe;
 mod reconcile;
@@ -29,6 +29,7 @@ mod registration;
 pub(crate) use lifecycle::CONTROL_TIMEOUT;
 use lifecycle::{LayoutWorkerProvider, WorkerLifecycle};
 use metrics_meta::EngineCacheConfigs;
+use mooncake::MooncakeRegistry;
 use observer::WorkerObservation;
 use reconcile::{static_hybrid_sources_match, StaticHybridMatch};
 
@@ -228,7 +229,7 @@ struct LiveSource {
 }
 
 #[derive(Default)]
-pub(super) struct InstalledWorkers {
+struct InstalledWorkers {
     indexers: DashMap<CacheKey, Arc<KvBlockIndexer>>,
     identity_refs: Mutex<HashMap<CacheKey, usize>>,
     workers: Mutex<HashMap<String, WorkerSubs>>,

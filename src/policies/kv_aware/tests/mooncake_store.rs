@@ -1,0 +1,145 @@
+#![cfg(all(test, feature = "cpu", feature = "ready"))]
+
+use super::*;
+
+#[test]
+fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
+    struct StoreMatches {
+        local: SourceBinding,
+        pool: SourceBinding,
+        target: RoutableTarget,
+    }
+
+    impl TieredMatchProvider for StoreMatches {
+        fn target_scoped(&self) -> bool {
+            true
+        }
+
+        fn matches_with_cache<'a>(
+            &self,
+            tokens: &'a [u32],
+            block_size: u32,
+            lora: Option<&str>,
+            rank: u32,
+            cache: &mut RequestHashCache<'a>,
+        ) -> Vec<TierMatch> {
+            let mut hits = self
+                .local
+                .matches_with_cache(tokens, block_size, lora, rank, cache);
+            if !cache.allow_pool {
+                return hits;
+            }
+            let start = cache.placement.as_ref().unwrap().len();
+            let mut pool = self
+                .pool
+                .matches_with_cache(tokens, block_size, lora, rank, cache);
+            if !pool.is_empty() {
+                for proof in &mut cache.placement.as_mut().unwrap()[start..] {
+                    proof.set_pool_target_for_test(self.target.clone());
+                }
+                for hit in &mut pool {
+                    hit.target = self.target.clone();
+                    hit.tier = StorageTier::External;
+                }
+                cache.local_only = Some(hits.clone());
+                hits.extend(pool);
+            }
+            hits
+        }
+    }
+
+    let policy = KvAwarePolicy::default();
+    let workers = registered_worker_pair(&policy);
+    let target_a = target("a", 0);
+    let source = Arc::new(StoreMatches {
+        local: full_binding(target_a.clone(), 16),
+        pool: full_binding(target("", 0), 16),
+        target: target_a.clone(),
+    });
+    policy.register_target_with_cache_identity(
+        workers[0].url(),
+        target_a.clone(),
+        CacheKey {
+            model: Arc::from("model"),
+            block_size: 16,
+        },
+        source.clone(),
+    );
+    let prompt = vec![7; 33];
+    source.local.begin_empty(0);
+    warm_full(&source.local, 0, &prompt[..16]);
+    source.pool.begin_empty(0);
+    warm_full(&source.pool, 0, &prompt[..32]);
+
+    let batch = [prompt.clone(), prompt];
+    let worker = &workers[0];
+    let token_inputs = [(worker.base_url().to_owned(), Arc::from(batch.clone()))]
+        .into_iter()
+        .collect();
+    let input = QualifiedKvInput {
+        tokens: KvRequestTokens::PerWorker(&token_inputs),
+        eligibility: None,
+    };
+    let mut plan = policy
+        .prepare_selection(&workers, input, None, None, true)
+        .unwrap();
+    let workers = std::slice::from_ref(worker);
+    let stage_inputs = [(worker.as_ref(), batch.as_slice(), true)];
+    let mut hashes = PromptHashes::default();
+    let prefill = policy
+        .prepare_prefill_prices(&stage_inputs, &mut hashes)
+        .unwrap();
+    let decode = policy
+        .prepare_decode_prices(&stage_inputs, &mut hashes, false)
+        .unwrap();
+    assert_eq!(plan.prefill_tokens[0], Some(16));
+    assert_eq!(prefill.validate(workers).tokens()[worker.url()], 16);
+    {
+        let priced = decode.validate(workers);
+        assert_eq!(priced.tokens()[worker.url()], 34);
+        assert_eq!(priced.decode_pool_credits().unwrap()[worker.url()], 18);
+    }
+    let decode_workers = decode_pool(&["http://ordinary", "http://store"]);
+    let context = decode_workers
+        .iter()
+        .map(|worker| (worker.url().to_owned(), 34))
+        .collect();
+    let pool_credits = [(decode_workers[1].url().to_owned(), 18)].into();
+    let pick = || {
+        policy
+            .select_decode_with_pool(
+                &decode_workers,
+                None,
+                None,
+                None,
+                Some(&context),
+                Some(&pool_credits),
+            )
+            .map(|decision| decision.index)
+    };
+    assert_eq!(pick(), Some(1));
+    decode_workers[1].increment_load();
+    assert_eq!(pick(), Some(0));
+
+    source.pool.begin_empty(1);
+    plan.discard_revoked_credit();
+    assert_eq!(plan.prefill_tokens[0], Some(34));
+    assert!(pin_credit(
+        plan.placement
+            .iter()
+            .filter(|proof| proof.target() == &target_a)
+    )
+    .is_some());
+    assert_eq!(prefill.validate(workers).tokens()[worker.url()], 34);
+    let priced = decode.validate(workers);
+    assert_eq!(priced.tokens()[worker.url()], 34);
+    assert!(priced.decode_pool_credits().is_none());
+    drop(priced);
+
+    source.local.begin_empty(1);
+    warm_full(&source.pool, 1, &batch[0][..32]);
+    let pool_only = policy
+        .prepare_prefill_prices(&stage_inputs, &mut hashes)
+        .unwrap();
+    assert_eq!(pool_only.validate(workers).tokens()[worker.url()], 28);
+}

@@ -2465,109 +2465,6 @@ impl KvAwarePolicy {
         Some(tied[cursor % tied.len()])
     }
 
-    fn select_decode_candidate(
-        &self,
-        workers: &[Arc<dyn Worker>],
-        session: Option<&AffinityKey>,
-        lora_name: Option<&str>,
-        cache_salt: Option<&str>,
-        new_context: Option<&HashMap<String, u64>>,
-        pool_credits: Option<&HashMap<String, u64>>,
-    ) -> Option<StagePick> {
-        if workers.is_empty() {
-            return None;
-        }
-        // A partial table would compare candidates in different units: a missing
-        // entry read as zero makes the recovered worker look free. Enforce the
-        // documented contract here instead of trusting every caller to filter.
-        let new_context = new_context.filter(|context| {
-            workers
-                .iter()
-                .all(|worker| context.contains_key(worker.url()))
-        });
-        // Occupancy is the caller's sample; the marginal context is ours. A
-        // candidate that reuses its prefix adds only the remainder, so the two
-        // are added in tokens rather than compared as separate rankings.
-        let mut loads = Vec::with_capacity(workers.len());
-        let mut additional_tokens = Vec::with_capacity(workers.len());
-        for worker in workers {
-            let occupancy = worker.load();
-            let additional = new_context
-                .and_then(|context| context.get(worker.url()).copied())
-                .unwrap_or(0);
-            additional_tokens.push(additional);
-            loads.push(occupancy.saturating_add(usize::try_from(additional).unwrap_or(usize::MAX)));
-        }
-        let pick = || {
-            self.pick_decode_tied(&loads, &additional_tokens, |index| {
-                new_context
-                    .and(pool_credits)
-                    .and_then(|credits| credits.get(workers[index].url()).copied())
-                    .unwrap_or_default()
-            })
-        };
-        let Some(session) = session.filter(|_| self.session_affinity_enabled()) else {
-            let index = pick()?;
-            return Some(StagePick {
-                index,
-                outcome: "no_session",
-                binding: None,
-            });
-        };
-        // Bindings validate against live registrations: an unregistered
-        // target has no generation, so a stale binding could survive a
-        // restart. Register missing candidates up front (P workers also
-        // register through the KV refresh loop; D workers only ever get
-        // their load-only registration here).
-        for worker in workers {
-            if !self.targets.contains_key(worker.url()) {
-                self.register_target(worker.url(), self.target_for_worker(worker.as_ref()));
-            }
-        }
-        let digest = session.staged_digest("decode", lora_name, cache_salt);
-        // Use the same projected request counts as P/D admission. Including
-        // the incoming request allows one idle session to retain locality,
-        // while simultaneous requests cannot pin an overloaded endpoint.
-        // u128 keeps the sum and incoming +1 safe at usize::MAX loads.
-        let fair_share = (loads.iter().map(|&load| load as u128).sum::<u128>() + 1)
-            .div_ceil(workers.len() as u128);
-        let mut rebind = false;
-        if let Some(record) = self.affinity.acquire(&digest) {
-            if let Some(index) = self.binding_position(&record, workers) {
-                if (loads[index] as u128) < fair_share {
-                    return Some(StagePick {
-                        index,
-                        outcome: "sticky_hit",
-                        binding: Some(record),
-                    });
-                }
-                rebind = true;
-            }
-            // Release this lookup's ref; existing attempts still own their
-            // original record even when bind replaces the table entry.
-            record.release_ref();
-        }
-        // A minimum-load worker always fits the rounded-up share.
-        let index = pick()?;
-        let binding = self.targets.get(workers[index].url()).and_then(|entry| {
-            self.affinity
-                .bind(digest, entry.target.clone(), entry.generation)
-        });
-        Some(StagePick {
-            index,
-            outcome: if binding.is_some() {
-                if rebind {
-                    "rebind"
-                } else {
-                    "bind"
-                }
-            } else {
-                "capacity_bypass"
-            },
-            binding,
-        })
-    }
-
     fn decision_for_position(
         &self,
         plan: &SelectionPlan,
@@ -2761,7 +2658,7 @@ impl KvAwareOps for KvAwarePolicy {
         cache_salt: Option<&str>,
         new_context: Option<&HashMap<String, u64>>,
     ) -> Option<StagePick> {
-        self.select_decode_candidate(workers, session, lora_name, cache_salt, new_context, None)
+        self.select_decode_with_pool(workers, session, lora_name, cache_salt, new_context, None)
     }
 
     fn select_decode_with_pool(
@@ -2773,14 +2670,98 @@ impl KvAwareOps for KvAwarePolicy {
         new_context: Option<&HashMap<String, u64>>,
         pool_credits: Option<&HashMap<String, u64>>,
     ) -> Option<StagePick> {
-        self.select_decode_candidate(
-            workers,
-            session,
-            lora_name,
-            cache_salt,
-            new_context,
-            pool_credits,
-        )
+        if workers.is_empty() {
+            return None;
+        }
+        // A partial table would compare candidates in different units: a missing
+        // entry read as zero makes the recovered worker look free. Enforce the
+        // documented contract here instead of trusting every caller to filter.
+        let new_context = new_context.filter(|context| {
+            workers
+                .iter()
+                .all(|worker| context.contains_key(worker.url()))
+        });
+        // Occupancy is the caller's sample; the marginal context is ours. A
+        // candidate that reuses its prefix adds only the remainder, so the two
+        // are added in tokens rather than compared as separate rankings.
+        let mut loads = Vec::with_capacity(workers.len());
+        let mut additional_tokens = Vec::with_capacity(workers.len());
+        for worker in workers {
+            let occupancy = worker.load();
+            let additional = new_context
+                .and_then(|context| context.get(worker.url()).copied())
+                .unwrap_or(0);
+            additional_tokens.push(additional);
+            loads.push(occupancy.saturating_add(usize::try_from(additional).unwrap_or(usize::MAX)));
+        }
+        let pick = || {
+            self.pick_decode_tied(&loads, &additional_tokens, |index| {
+                new_context
+                    .and(pool_credits)
+                    .and_then(|credits| credits.get(workers[index].url()).copied())
+                    .unwrap_or_default()
+            })
+        };
+        let Some(session) = session.filter(|_| self.session_affinity_enabled()) else {
+            let index = pick()?;
+            return Some(StagePick {
+                index,
+                outcome: "no_session",
+                binding: None,
+            });
+        };
+        // Bindings validate against live registrations: an unregistered
+        // target has no generation, so a stale binding could survive a
+        // restart. Register missing candidates up front (P workers also
+        // register through the KV refresh loop; D workers only ever get
+        // their load-only registration here).
+        for worker in workers {
+            if !self.targets.contains_key(worker.url()) {
+                self.register_target(worker.url(), self.target_for_worker(worker.as_ref()));
+            }
+        }
+        let digest = session.staged_digest("decode", lora_name, cache_salt);
+        // Use the same projected request counts as P/D admission. Including
+        // the incoming request allows one idle session to retain locality,
+        // while simultaneous requests cannot pin an overloaded endpoint.
+        // u128 keeps the sum and incoming +1 safe at usize::MAX loads.
+        let fair_share = (loads.iter().map(|&load| load as u128).sum::<u128>() + 1)
+            .div_ceil(workers.len() as u128);
+        let mut rebind = false;
+        if let Some(record) = self.affinity.acquire(&digest) {
+            if let Some(index) = self.binding_position(&record, workers) {
+                if (loads[index] as u128) < fair_share {
+                    return Some(StagePick {
+                        index,
+                        outcome: "sticky_hit",
+                        binding: Some(record),
+                    });
+                }
+                rebind = true;
+            }
+            // Release this lookup's ref; existing attempts still own their
+            // original record even when bind replaces the table entry.
+            record.release_ref();
+        }
+        // A minimum-load worker always fits the rounded-up share.
+        let index = pick()?;
+        let binding = self.targets.get(workers[index].url()).and_then(|entry| {
+            self.affinity
+                .bind(digest, entry.target.clone(), entry.generation)
+        });
+        Some(StagePick {
+            index,
+            outcome: if binding.is_some() {
+                if rebind {
+                    "rebind"
+                } else {
+                    "bind"
+                }
+            } else {
+                "capacity_bypass"
+            },
+            binding,
+        })
     }
 
     fn register_worker(
@@ -2837,6 +2818,8 @@ impl KvAwareOps for KvAwarePolicy {
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    mod mooncake_store;
+
     use super::*;
 
     use crate::request_identity::{resolve_affinity_identity, IdentityFields};
@@ -5136,148 +5119,6 @@ mod tests {
             release_receipt(&workers, &receipt);
             assert_eq!(manager.sample(&target), LoadSample::default());
         }
-    }
-
-    #[test]
-    fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
-        struct StoreMatches {
-            local: SourceBinding,
-            pool: SourceBinding,
-            target: RoutableTarget,
-        }
-
-        impl TieredMatchProvider for StoreMatches {
-            fn target_scoped(&self) -> bool {
-                true
-            }
-
-            fn matches_with_cache<'a>(
-                &self,
-                tokens: &'a [u32],
-                block_size: u32,
-                lora: Option<&str>,
-                rank: u32,
-                cache: &mut RequestHashCache<'a>,
-            ) -> Vec<TierMatch> {
-                let mut hits = self
-                    .local
-                    .matches_with_cache(tokens, block_size, lora, rank, cache);
-                if !cache.allow_pool {
-                    return hits;
-                }
-                let start = cache.placement.as_ref().unwrap().len();
-                let mut pool = self
-                    .pool
-                    .matches_with_cache(tokens, block_size, lora, rank, cache);
-                if !pool.is_empty() {
-                    for proof in &mut cache.placement.as_mut().unwrap()[start..] {
-                        proof.target = self.target.clone();
-                    }
-                    for hit in &mut pool {
-                        hit.target = self.target.clone();
-                        hit.tier = StorageTier::External;
-                    }
-                    cache.local_only = Some(hits.clone());
-                    hits.extend(pool);
-                }
-                hits
-            }
-        }
-
-        let policy = KvAwarePolicy::default();
-        let workers = registered_worker_pair(&policy);
-        let target_a = target("a", 0);
-        let source = Arc::new(StoreMatches {
-            local: full_binding(target_a.clone(), 16),
-            pool: full_binding(target("", 0), 16),
-            target: target_a.clone(),
-        });
-        policy.register_target_with_cache_identity(
-            workers[0].url(),
-            target_a.clone(),
-            CacheKey {
-                model: Arc::from("model"),
-                block_size: 16,
-            },
-            source.clone(),
-        );
-        let prompt = vec![7; 33];
-        source.local.begin_empty(0);
-        warm_full(&source.local, 0, &prompt[..16]);
-        source.pool.begin_empty(0);
-        warm_full(&source.pool, 0, &prompt[..32]);
-
-        let batch = [prompt.clone(), prompt];
-        let worker = &workers[0];
-        let token_inputs = [(worker.base_url().to_owned(), Arc::from(batch.clone()))]
-            .into_iter()
-            .collect();
-        let input = QualifiedKvInput {
-            tokens: KvRequestTokens::PerWorker(&token_inputs),
-            eligibility: None,
-        };
-        let mut plan = policy
-            .prepare_selection(&workers, input, None, None, true)
-            .unwrap();
-        let workers = std::slice::from_ref(worker);
-        let stage_inputs = [(worker.as_ref(), batch.as_slice(), true)];
-        let mut hashes = PromptHashes::default();
-        let prefill = policy
-            .prepare_prefill_prices(&stage_inputs, &mut hashes)
-            .unwrap();
-        let decode = policy
-            .prepare_decode_prices(&stage_inputs, &mut hashes, false)
-            .unwrap();
-        assert_eq!(plan.prefill_tokens[0], Some(16));
-        assert_eq!(prefill.validate(workers).tokens()[worker.url()], 16);
-        {
-            let priced = decode.validate(workers);
-            assert_eq!(priced.tokens()[worker.url()], 34);
-            assert_eq!(priced.decode_pool_credits().unwrap()[worker.url()], 18);
-        }
-        let decode_workers = decode_pool(&["http://ordinary", "http://store"]);
-        let context = decode_workers
-            .iter()
-            .map(|worker| (worker.url().to_owned(), 34))
-            .collect();
-        let pool_credits = [(decode_workers[1].url().to_owned(), 18)].into();
-        let pick = || {
-            policy
-                .select_decode_with_pool(
-                    &decode_workers,
-                    None,
-                    None,
-                    None,
-                    Some(&context),
-                    Some(&pool_credits),
-                )
-                .map(|decision| decision.index)
-        };
-        assert_eq!(pick(), Some(1));
-        decode_workers[1].increment_load();
-        assert_eq!(pick(), Some(0));
-
-        source.pool.begin_empty(1);
-        plan.discard_revoked_credit();
-        assert_eq!(plan.prefill_tokens[0], Some(34));
-        assert!(pin_credit(
-            plan.placement
-                .iter()
-                .filter(|proof| proof.target() == &target_a)
-        )
-        .is_some());
-        assert_eq!(prefill.validate(workers).tokens()[worker.url()], 34);
-        let priced = decode.validate(workers);
-        assert_eq!(priced.tokens()[worker.url()], 34);
-        assert!(priced.decode_pool_credits().is_none());
-        drop(priced);
-
-        source.local.begin_empty(1);
-        warm_full(&source.pool, 1, &batch[0][..32]);
-        let pool_only = policy
-            .prepare_prefill_prices(&stage_inputs, &mut hashes)
-            .unwrap();
-        assert_eq!(pool_only.validate(workers).tokens()[worker.url()], 28);
     }
 
     #[test]

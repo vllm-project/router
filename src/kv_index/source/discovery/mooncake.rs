@@ -6,19 +6,19 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use tracing::{info, warn};
 
-use super::MooncakeKvEventAdapter;
+use super::{split_worker_rank, CacheKey, InstalledWorkers};
 use crate::config::StaticKvEventSources;
-use crate::kv_index::source::discovery::{split_worker_rank, CacheKey, InstalledWorkers};
+use crate::kv_index::source::events::mooncake_store::MooncakeKvEventAdapter;
 use crate::kv_index::{KvBlockIndexer, MooncakePoolConfig, SourceBinding};
 
 #[derive(Default)]
-pub(in crate::kv_index::source) struct MooncakeRegistry {
+pub(super) struct MooncakeRegistry {
     adapters: Mutex<HashMap<String, Arc<MooncakeKvEventAdapter>>>,
     pins: Mutex<HashSet<CacheKey>>,
 }
 
 impl MooncakeRegistry {
-    pub(in crate::kv_index::source) fn attach(
+    pub(super) fn attach(
         &self,
         sources: &HashMap<String, StaticKvEventSources>,
         worker_url: &str,
@@ -59,7 +59,7 @@ impl MooncakeRegistry {
                 )
             });
             match shared {
-                Ok(source) => binding = binding.with_pool_access(source),
+                Ok(source) => binding.pool_access.push(source),
                 Err(error) => warn!(
                     worker_url,
                     rank, error, "Mooncake pool registration rejected"
@@ -71,7 +71,7 @@ impl MooncakeRegistry {
 
     /// Only operator-supplied layouts may grant Store access: never trust a
     /// worker-reported layout for this binding.
-    pub(in crate::kv_index::source) fn operator_pools(
+    pub(super) fn operator_pools(
         sources: &HashMap<String, StaticKvEventSources>,
         worker_url: &str,
         rank: u32,
@@ -102,7 +102,7 @@ impl MooncakeRegistry {
     }
 
     /// Store sources can remain live after the last worker using an identity.
-    pub(in crate::kv_index::source) fn pin(
+    pub(super) fn pin(
         &self,
         key: &CacheKey,
         index: &Arc<KvBlockIndexer>,
@@ -114,7 +114,7 @@ impl MooncakeRegistry {
         }
     }
 
-    pub(in crate::kv_index::source) fn clear(&self, installed: &InstalledWorkers) {
+    pub(super) fn clear(&self, installed: &InstalledWorkers) {
         self.adapters.lock().clear();
         for key in self.pins.lock().drain() {
             installed.release_identity(&key);
