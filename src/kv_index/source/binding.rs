@@ -204,6 +204,25 @@ impl SourceBinding {
             })
     }
 
+    /// Interior restore needs hash-sized attention chunks and whole checkpoints.
+    pub(in crate::kv_index) fn supports_partial_store_restore(&self, access: &PoolAccess) -> bool {
+        self.groups
+            .iter()
+            .any(|group| group.kind == GroupRule::Checkpoint)
+            && access.groups.iter().all(|layout| {
+                self.groups.iter().any(|group| {
+                    group.group_idx == layout.group_idx
+                        && match group.kind {
+                            GroupRule::FullAttention => {
+                                layout.chunk_tokens as usize == self.keys.block_size()
+                            }
+                            GroupRule::Checkpoint => layout.chunk_tokens == group.block_size,
+                            _ => false,
+                        }
+                })
+            })
+    }
+
     /// Bind an admitted layout to its supervisor's cache domain before replay.
     pub(crate) fn with_shared_index(mut self, index: Arc<KvBlockIndexer>) -> Self {
         debug_assert!(self

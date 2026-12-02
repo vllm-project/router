@@ -127,9 +127,7 @@ impl KvSourceOptions<'_> {
                 .chain(pd.values_mut().filter_map(|s| s.hybrid.as_mut()))
             {
                 for pool in &mut layout.mooncake_pools {
-                    if pool.endpoint.is_none() {
-                        pool.endpoint = Some(endpoint.to_owned());
-                    }
+                    pool.endpoint = Some(endpoint.to_owned());
                 }
             }
         }

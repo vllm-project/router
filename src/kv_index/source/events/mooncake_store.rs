@@ -55,11 +55,10 @@ pub(crate) struct MooncakeKvEventAdapter {
 }
 
 impl MooncakeKvEventAdapter {
-    pub(crate) fn start(endpoint: &str) -> Result<Arc<Self>, String> {
+    pub(crate) fn start(endpoint: &str, context: Arc<zmq::Context>) -> Result<Arc<Self>, String> {
         if !endpoint.starts_with("tcp://") {
             return Err("Mooncake event endpoint must be a tcp:// address".into());
         }
-        let context = zmq::Context::new();
         let first = ConnectionMonitor::fresh_sub(&context, endpoint, "", None)
             .map_err(|error| error.to_string())?;
         let adapter = Arc::new(Self {
@@ -147,7 +146,7 @@ impl MooncakeKvEventAdapter {
 
     async fn subscribe(
         adapter: Weak<Self>,
-        context: zmq::Context,
+        context: Arc<zmq::Context>,
         endpoint: String,
         first: (ReadableSocket, ConnectionMonitor),
     ) {
@@ -167,6 +166,7 @@ impl MooncakeKvEventAdapter {
                     }
                 },
             };
+            // The wire cursor covers every batch on this connection, across all tenants.
             let mut expected = None;
             loop {
                 if adapter.strong_count() == 0 {
@@ -303,6 +303,8 @@ impl MooncakeKvEventAdapter {
                         }
                     }
                     if projection.live {
+                        // For this owner, record the last applied batch's successor
+                        // with its page update. Other scopes can advance the wire cursor.
                         state.next_seq = Some(seq + 1);
                         if withdrawn {
                             state.bump_generation();
@@ -352,13 +354,21 @@ impl PoolSource {
             return Ok(false);
         };
         let hash = decode_hash(suffix).ok_or(())?;
-        let medium = match event.medium.as_deref() {
-            Some("cpu") => RAM,
-            Some("disk") => DISK,
-            _ => return Err(()),
+        let stored = matches!(event.event_type, EventType::Stored);
+        let (stored, medium) = match event.medium.as_deref() {
+            Some("cpu") => (stored, RAM),
+            Some("disk") => (stored, DISK),
+            // The key is known. Withdraw all media for this object only.
+            medium => {
+                tracing::debug!(
+                    ?medium,
+                    group = group.group_idx,
+                    "withdrawing Mooncake object with unknown medium"
+                );
+                (false, RAM | DISK)
+            }
         };
         let id = (group.group_idx, hash);
-        let stored = matches!(event.event_type, EventType::Stored);
         if !projection.chunks.contains_key(&id) {
             if !stored {
                 return Ok(false);
@@ -445,7 +455,9 @@ fn decode_hash(hex: &str) -> Option<SequenceHash> {
 mod tests {
     use super::*;
     use crate::kv_index::layout::{CacheGroup, GroupRule, PoolGroup};
-    use crate::kv_index::{RequestHashCache, RoutableTarget, SourceBinding, TieredMatchProvider};
+    use crate::kv_index::routing_provider::WorkerLayoutGrant;
+    use crate::kv_index::{RequestHashCache, RoutableTarget, SourceBinding};
+    use std::sync::atomic::AtomicBool;
 
     fn access(chunk_tokens: u32) -> PoolAccess {
         PoolAccess {
@@ -500,10 +512,17 @@ mod tests {
         .with_pool_access(source.clone());
         const PROMPT: [u32; 33] = [7; 33];
         let keys = binding.keys.generate_block_keys(&PROMPT);
+        let grant = WorkerLayoutGrant {
+            active: Arc::new(AtomicBool::new(true)),
+            expires_at: None,
+        };
         let query = |cache: &mut RequestHashCache<'_>| {
             cache.allow_pool = true;
             cache.placement = Some(Vec::new());
-            binding.matches_with_cache(&PROMPT, 32, None, 0, cache)
+            let mut hits = Vec::new();
+            let pool = binding.pool_matches(&PROMPT, 32, None, cache);
+            SourceBinding::append_pool_matches(&mut hits, pool, grant.clone(), cache);
+            hits
         };
 
         // A publisher may start mid-stream. No event may supply credit
@@ -527,6 +546,7 @@ mod tests {
             .iter()
             .any(|hit| hit.tier == StorageTier::External && hit.segments == [(0, 1)]));
         let proofs = cache.placement.take().unwrap();
+        assert_eq!(proofs.len(), 1);
         assert!(proofs.iter().all(|proof| !proof.is_revoked()));
         assert!(proofs
             .iter()
@@ -541,16 +561,27 @@ mod tests {
             ],
         );
         assert!(proofs.iter().all(|proof| proof.is_revoked()));
-        let hits = query(&mut RequestHashCache::default());
+        let mut cache = RequestHashCache::default();
+        let hits = query(&mut cache);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].tier, StorageTier::Disk);
+
+        // Unknown media revoke this object. Restoring it alone recovers the hit.
+        let proofs = cache.placement.take().unwrap();
+        adapter.apply(6, vec![event(EventType::Removed, "b", keys[1], "other")]);
+        assert!(proofs.iter().all(|proof| proof.is_revoked()));
+        assert!(query(&mut RequestHashCache::default()).is_empty());
+        adapter.apply(7, vec![event(EventType::Stored, "b", keys[1], "cpu")]);
+        let hits = query(&mut RequestHashCache::default());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].tier, StorageTier::External);
 
         // A tail that merely touches the local prefix cannot establish a
         // Store prefix. Keep only the second physical block in the pool.
         const LONG_PROMPT: [u32; 65] = [7; 65];
         let long_keys = binding.keys.generate_block_keys(&LONG_PROMPT);
         adapter.apply(
-            6,
+            8,
             vec![
                 event(EventType::Removed, "a", keys[0], "cpu"),
                 event(EventType::Stored, "a", long_keys[2], "cpu"),
@@ -562,7 +593,8 @@ mod tests {
         let mut cache = RequestHashCache::default();
         cache.allow_pool = true;
         assert!(binding
-            .matches_with_cache(&LONG_PROMPT, 32, None, 0, &mut cache)
+            .pool_matches(&LONG_PROMPT, 32, None, &mut cache)
+            .0
             .is_empty());
 
         adapter.invalidate();
@@ -614,7 +646,7 @@ mod tests {
         let query = || {
             let mut cache = RequestHashCache::default();
             cache.allow_pool = true;
-            binding.matches_with_cache(&PROMPT, 16, None, 0, &mut cache)
+            binding.pool_matches(&PROMPT, 16, None, &mut cache).0
         };
         adapter.apply(1, vec![event(Cleared, "", [0; 32], "")]);
         adapter.apply(
@@ -697,7 +729,7 @@ mod tests {
         let assert_boundary = |binding: &SourceBinding, tokens: u32| {
             let mut cache = RequestHashCache::default();
             cache.allow_pool = true;
-            let hits = binding.matches_with_cache(&PROMPT, 16, None, 0, &mut cache);
+            let (hits, _) = binding.pool_matches(&PROMPT, 16, None, &mut cache);
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].tier, StorageTier::External);
             assert_eq!(hits[0].segments, [(0, tokens / 16)]);

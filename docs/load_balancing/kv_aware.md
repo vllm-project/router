@@ -211,7 +211,7 @@ For a manual layout, add only the fields the deployment needs.
 
 ### Mooncake Store events
 
-To opt in to shared Store credit, pass `--mooncake-store-events tcp://STORE_EVENT_HOST:5557` and add `mooncake_pools` beside `ranks` in that worker's operator-supplied layout. This is an explicit grant that the worker can read the specified pool; neither a connector name nor a worker report proves that access. `data_master` identifies the Store's data Master, not its ZMQ event endpoint. `backend_id` and `tenant_id` must match the Store's events. Example for a verified single-rank, single-group deployment:
+To opt in to shared Store credit, pass `--mooncake-store-events tcp://STORE_EVENT_HOST:5557` and add `mooncake_pools` beside `ranks` in that worker's operator-supplied layout. This declaration grants the worker Store credit. The worker's connector connects to the data Master. Router uses `data_master` to check that layouts agree on the Master for each `backend_id` and `tenant_id` pair. Router subscribes to the ZMQ endpoint from `--mooncake-store-events` and matches the event's backend and tenant. Example for a verified single-rank, single-group deployment:
 
 ```json
 {
@@ -237,7 +237,7 @@ To opt in to shared Store credit, pass `--mooncake-store-events tcp://STORE_EVEN
 
 These prefixes are examples only. Declare the exact Store key prefix for **every** object the engine needs for each group, including all required TP/PP/PCP/DCP shards, and the actual chunk size. The group list must match the verified worker layout. Each chunk size must be a multiple of the hash block size and divide its group's block size; unsupported or incomplete declarations give no shared credit. A `namespace` field names a declared LoRA adapter; omit it for the base model. Different namespaces need separate bindings and their own exact key prefixes.
 
-For hybrid layouts with full-attention and checkpoint groups, set the rank's `partial_hash_hits: true` when the worker's Store connector is verified to restore prefixes inside a physical cache block. On vLLM 0.34, verify the effective connector lookup alignment after setting `--prefix-match-unit` to the hash block size. Router can credit an interior boundary when the attention chunks are hash-sized and continuous through that boundary, and every checkpoint group has its complete state object at the same hash. Declare the checkpoint chunk size as the group's block size.
+`partial_hash_hits` declares that a rank can reuse a prefix inside a physical cache block. For a rank with Store access, set it only after verifying the worker's native event contract and the Store connector's lookup alignment. On vLLM 0.34, verify the effective connector alignment after setting `--prefix-match-unit` to the hash block size. Router credits an interior boundary for full-attention and checkpoint groups when attention chunks are hash-sized and continuous through that boundary, and every checkpoint group has its complete state object at the same hash. Declare the checkpoint chunk size as the group's block size. Other group layouts use whole-block Store coverage.
 
 By default, a chunk's required objects must all be on the same medium to receive credit. Set `"allow_mixed_media": true` within `access` only when the connector is verified to restore a chunk whose objects are split across Store memory and disk. Such a chunk is priced at the disk tier.
 

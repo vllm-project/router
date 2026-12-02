@@ -251,14 +251,9 @@ impl crate::policies::TieredMatchProvider for SourceBinding {
         dp_rank: u32,
         cache: &mut RequestHashCache<'a>,
     ) -> Vec<TierMatch> {
-        let mut local = self
-            .lookup_placement(tokens, block_size, lora_name, dp_rank, cache)
-            .map_or_else(Vec::new, |hit| hit.publish(self, cache));
-        if dp_rank == self.target.dp_rank {
-            let pool = self.pool_matches(tokens, block_size, lora_name, cache);
-            Self::append_pool_matches(&mut local, pool, None, cache);
-        }
-        local
+        // Pool scoring requires the layout grant held by LayoutWorkerProvider.
+        self.lookup_placement(tokens, block_size, lora_name, dp_rank, cache)
+            .map_or_else(Vec::new, |hit| hit.publish(self, cache))
     }
 }
 
@@ -266,7 +261,7 @@ impl SourceBinding {
     pub(in crate::kv_index) fn append_pool_matches(
         local: &mut Vec<TierMatch>,
         (hits, proofs): (Vec<TierMatch>, Vec<PlacementEvidence>),
-        worker_layout: Option<WorkerLayoutGrant>,
+        worker_layout: WorkerLayoutGrant,
         cache: &mut RequestHashCache<'_>,
     ) {
         if !hits.is_empty() {
@@ -274,7 +269,7 @@ impl SourceBinding {
             local.extend(hits);
             if let Some(evidence) = &mut cache.placement {
                 evidence.extend(proofs.into_iter().map(|mut proof| {
-                    proof.worker_layout = worker_layout.clone();
+                    proof.worker_layout = Some(worker_layout.clone());
                     proof
                 }));
             }
@@ -343,23 +338,8 @@ impl SourceBinding {
             else {
                 continue;
             };
-            // A verified rank can use Store's hash-aligned hybrid prefix only
-            // when attention chunks and complete checkpoint objects prove it.
-            let fine_grained = self.partial_hash_hits
-                && self
-                    .groups
-                    .iter()
-                    .any(|group| group.kind == GroupRule::Checkpoint)
-                && source.access.groups.iter().all(|layout| {
-                    self.groups.iter().any(|group| {
-                        group.group_idx == layout.group_idx
-                            && match group.kind {
-                                GroupRule::FullAttention => layout.chunk_tokens as usize == unit,
-                                GroupRule::Checkpoint => layout.chunk_tokens == group.block_size,
-                                _ => false,
-                            }
-                    })
-                });
+            let fine_grained =
+                self.partial_hash_hits && self.supports_partial_store_restore(&source.access);
             let mut pool_hits = Vec::new();
             // Compare a RAM-only restore with a disk-assisted restore. A pool
             // page in RAM can satisfy a chunk in either plan.

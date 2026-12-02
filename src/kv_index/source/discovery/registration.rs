@@ -384,6 +384,14 @@ impl KvIndexSupervisor {
                     );
                     continue;
                 }
+                if index.partial_hash_hits && !index.supports_partial_store_restore(&pool.access) {
+                    info!(
+                        worker_url,
+                        rank,
+                        backend = %pool.access.backend_id,
+                        "Mooncake pool layout uses whole-block Store restore boundaries"
+                    );
+                }
                 let shared = self.mooncake_adapter(endpoint).and_then(|adapter| {
                     adapter.register(
                         pool.access,

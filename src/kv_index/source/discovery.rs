@@ -394,7 +394,7 @@ impl KvIndexSupervisor {
         if let Some(adapter) = adapters.get(endpoint) {
             return Ok(adapter.clone());
         }
-        let adapter = MooncakeKvEventAdapter::start(endpoint)?;
+        let adapter = MooncakeKvEventAdapter::start(endpoint, self.ctx.clone())?;
         adapters.insert(endpoint.to_owned(), adapter.clone());
         Ok(adapter)
     }

@@ -247,11 +247,11 @@ async fn mooncake_pool_proof_expires_with_the_worker_layout() {
     };
     use crate::policies::TieredMatchProvider;
 
-    let context = zmq::Context::new();
+    let context = Arc::new(zmq::Context::new());
     let publisher = context.socket(zmq::PUB).unwrap();
     publisher.bind("tcp://127.0.0.1:*").unwrap();
     let endpoint = publisher.get_last_endpoint().unwrap().unwrap();
-    let adapter = MooncakeKvEventAdapter::start(&endpoint).unwrap();
+    let adapter = MooncakeKvEventAdapter::start(&endpoint, context.clone()).unwrap();
     let lifecycle = Arc::new(WorkerLifecycle::new(
         Arc::new(AtomicBool::new(true)),
         true,
@@ -325,6 +325,11 @@ async fn mooncake_pool_proof_expires_with_the_worker_layout() {
     };
     let original = current_proofs();
     assert!(PlacementEvidence::try_pin_all(original.iter()).is_ok());
+    let mut direct_cache = cache();
+    assert!(rank
+        .matches_with_cache(&tokens, 16, None, 0, &mut direct_cache)
+        .is_empty());
+    assert!(direct_cache.placement.unwrap().is_empty());
     assert_eq!(rank.control.generation(), 0);
     let pool_generation = pool.control.generation();
 
@@ -341,7 +346,7 @@ async fn mooncake_pool_proof_expires_with_the_worker_layout() {
             || Some(rank.pool_matches(&tokens, 16, None, &mut old_cache)),
         )
         .unwrap();
-    SourceBinding::append_pool_matches(&mut Vec::new(), hits, grant, &mut old_cache);
+    SourceBinding::append_pool_matches(&mut Vec::new(), hits, grant.unwrap(), &mut old_cache);
     assert!(lifecycle.state.lock().trusted);
     assert!(matches!(
         PlacementEvidence::try_pin_all(old_cache.placement.as_ref().unwrap().iter()),

@@ -471,7 +471,7 @@ impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
                     Some((local, pool))
                 },
             );
-            let Some(((local, pool), grant)) = result else {
+            let Some(((local, pool), Some(grant))) = result else {
                 return Vec::new();
             };
             let mut hits = local.map_or_else(Vec::new, |hit| hit.publish(index, cache));
