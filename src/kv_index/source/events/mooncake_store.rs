@@ -1,41 +1,23 @@
 //! Project Mooncake Master object events into the existing hash-page index.
 
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use super::request_hash::SequenceHash;
-use super::source::events::transport::ConnectionMonitor;
-use super::storage::source_transaction::StreamControl;
-use super::{next_owner_incarnation, KvBlockIndexer, ResidencyOwner, StorageTier};
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct PoolAccess {
-    pub data_master: String,
-    pub backend_id: String,
-    pub tenant_id: String,
-    #[serde(default)]
-    pub allow_mixed_media: bool,
-    pub groups: Vec<PoolGroup>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct PoolGroup {
-    pub group_idx: u32,
-    pub chunk_tokens: u32,
-    /// The full key prefix through the delimiter before the SHA-256 hash.
-    pub object_prefixes: Vec<String>,
-}
+use super::transport::{ConnectionMonitor, ReadableSocket};
+use crate::kv_index::layout::PoolAccess;
+use crate::kv_index::request_hash::SequenceHash;
+use crate::kv_index::storage::source_transaction::StreamControl;
+use crate::kv_index::storage::IndexBatch;
+use crate::kv_index::{next_owner_incarnation, KvBlockIndexer, ResidencyOwner, StorageTier};
 
 pub(crate) struct PoolSource {
-    pub(super) owner: ResidencyOwner,
-    pub(super) control: Arc<StreamControl>,
-    pub(super) namespace: Option<String>,
-    pub(super) access: PoolAccess,
+    pub(in crate::kv_index) owner: ResidencyOwner,
+    pub(in crate::kv_index) control: Arc<StreamControl>,
+    pub(in crate::kv_index) namespace: Option<String>,
+    pub(in crate::kv_index) access: PoolAccess,
     index: Arc<KvBlockIndexer>,
     max_entries: usize,
 }
@@ -167,10 +149,7 @@ impl MooncakeKvEventAdapter {
         adapter: Weak<Self>,
         context: zmq::Context,
         endpoint: String,
-        first: (
-            super::source::events::transport::ReadableSocket,
-            ConnectionMonitor,
-        ),
+        first: (ReadableSocket, ConnectionMonitor),
     ) {
         let mut sockets = Some(first);
         loop {
@@ -221,7 +200,7 @@ impl MooncakeKvEventAdapter {
 
     fn drain_live(
         adapter: &Weak<Self>,
-        socket: &super::source::events::transport::ReadableSocket,
+        socket: &ReadableSocket,
         expected: &mut Option<u64>,
     ) -> bool {
         let Some(adapter) = adapter.upgrade() else {
@@ -357,7 +336,7 @@ impl PoolSource {
     fn apply_object(
         &self,
         projection: &mut Projection,
-        batch: &mut super::storage::IndexBatch<'_>,
+        batch: &mut IndexBatch<'_>,
         event: &StoreEvent,
     ) -> Result<bool, ()> {
         let key = event.object_key.as_deref().ok_or(())?;
@@ -462,9 +441,10 @@ fn decode_hash(hex: &str) -> Option<SequenceHash> {
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::kv_index::layout::{CacheGroup, GroupRule};
+    use crate::kv_index::layout::{CacheGroup, GroupRule, PoolGroup};
     use crate::kv_index::{RequestHashCache, RoutableTarget, SourceBinding, TieredMatchProvider};
 
     fn access(chunk_tokens: u32) -> PoolAccess {

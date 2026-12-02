@@ -1,4 +1,4 @@
-//! Worker discovery and event ingestion.
+//! Worker discovery, source binding, and event ingestion.
 
 pub(crate) mod binding;
 pub mod discovery;

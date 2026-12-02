@@ -39,12 +39,13 @@ impl SourceLease {
     }
 }
 
+use super::events::mooncake_store::PoolSource;
 use crate::config::KvConnector;
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 use crate::kv_index::layout::valid_groups;
 use crate::kv_index::layout::{
     align_down, common_block_alignment, AlignedTailDrop, CacheGroup, DenseLookup, GroupRule,
-    TailDrop,
+    PoolAccess, TailDrop,
 };
 use crate::kv_index::request_hash::BlockKeyGenerator;
 use crate::kv_index::storage::source_transaction::{StreamControl, StreamPhase, StreamState};
@@ -84,7 +85,7 @@ pub struct SourceBinding {
     /// state live here; cache residency lives only in this shared index.
     pub(in crate::kv_index) index: Arc<KvBlockIndexer>,
     pub(in crate::kv_index) owner: ResidencyOwner,
-    pub(in crate::kv_index) pool_access: Vec<Arc<crate::kv_index::mooncake::PoolSource>>,
+    pub(in crate::kv_index) pool_access: Vec<Arc<PoolSource>>,
     pub(in crate::kv_index) control: Arc<StreamControl>,
     pub(in crate::kv_index) binding: Option<crate::kv_index::source::binding::SourceLease>,
 }
@@ -174,10 +175,7 @@ impl SourceBinding {
         }
     }
 
-    pub(crate) fn with_pool_access(
-        mut self,
-        source: Arc<crate::kv_index::mooncake::PoolSource>,
-    ) -> Self {
+    pub(crate) fn with_pool_access(mut self, source: Arc<PoolSource>) -> Self {
         if self.accepts_pool(&source.access) {
             self.pool_access.push(source);
         }
@@ -185,7 +183,7 @@ impl SourceBinding {
     }
 
     /// A Store chunk must align to this rank's verified hash and group layout.
-    pub(crate) fn accepts_pool(&self, access: &crate::kv_index::mooncake::PoolAccess) -> bool {
+    pub(crate) fn accepts_pool(&self, access: &PoolAccess) -> bool {
         let unit = self.keys.block_size();
         unit != 0
             && self.groups.len() == access.groups.len()

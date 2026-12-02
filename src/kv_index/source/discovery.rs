@@ -12,6 +12,7 @@ use serde::Deserialize;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use super::events::mooncake_store::MooncakeKvEventAdapter;
 use crate::config::{KvConnector, StaticKvEventSources};
 use crate::kv_index::storage::KvBlockIndexer;
 use crate::kv_index::subscriber::EventSource;
@@ -247,8 +248,7 @@ pub struct KvIndexSupervisor {
     /// still use the optional HTTP metrics probe for hash admission.
     static_pd_sources: HashMap<String, crate::config::types::PdKvEventSources>,
     /// Operator-configured Store publishers, shared across compatible workers.
-    mooncake_adapters:
-        Mutex<HashMap<String, Arc<crate::kv_index::mooncake::MooncakeKvEventAdapter>>>,
+    mooncake_adapters: Mutex<HashMap<String, Arc<MooncakeKvEventAdapter>>>,
     /// Keep an identity index alive while Store subscriptions outlive workers.
     mooncake_pins: Mutex<HashSet<CacheKey>>,
     /// Shared across every subscriber — one I/O thread pool, not one per task.
@@ -389,15 +389,12 @@ impl KvIndexSupervisor {
             .unwrap_or_default()
     }
 
-    fn mooncake_adapter(
-        &self,
-        endpoint: &str,
-    ) -> Result<Arc<crate::kv_index::mooncake::MooncakeKvEventAdapter>, String> {
+    fn mooncake_adapter(&self, endpoint: &str) -> Result<Arc<MooncakeKvEventAdapter>, String> {
         let mut adapters = self.mooncake_adapters.lock();
         if let Some(adapter) = adapters.get(endpoint) {
             return Ok(adapter.clone());
         }
-        let adapter = crate::kv_index::mooncake::MooncakeKvEventAdapter::start(endpoint)?;
+        let adapter = MooncakeKvEventAdapter::start(endpoint)?;
         adapters.insert(endpoint.to_owned(), adapter.clone());
         Ok(adapter)
     }
