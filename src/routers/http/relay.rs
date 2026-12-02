@@ -28,6 +28,15 @@ pub(super) const RELAY_LOOKAHEAD_BYTES: usize = 1024 * 1024;
 
 pub(super) type RelayItem = Result<Bytes, String>;
 
+/// What the task got when it asked for the engine's next chunk.
+pub(super) enum EngineRead<T> {
+    Chunk(T),
+    /// The engine's stream ended.
+    End,
+    /// The client's body is gone; the task stops without reading further.
+    ClientGone,
+}
+
 struct Shared {
     /// Bytes sent and not yet taken by the body.
     queued: AtomicUsize,
@@ -95,6 +104,29 @@ impl RelaySender {
                 return;
             }
             notified.await;
+        }
+    }
+
+    /// Wait for room under `limit`, then read the engine's next chunk. A client
+    /// that goes away ends this at once, while the task waits for room or for
+    /// the engine, so the task drops the engine's stream (closing its
+    /// connection) as a direct proxy would, instead of after one more chunk.
+    pub(super) async fn read_next<S>(&self, stream: &mut S, limit: usize) -> EngineRead<S::Item>
+    where
+        S: futures_util::Stream + Unpin,
+    {
+        use futures_util::StreamExt;
+
+        tokio::select! {
+            biased;
+            _ = self.tx.closed() => EngineRead::ClientGone,
+            item = async {
+                self.wait_for_room(limit).await;
+                stream.next().await
+            } => match item {
+                Some(item) => EngineRead::Chunk(item),
+                None => EngineRead::End,
+            },
         }
     }
 }
@@ -218,6 +250,54 @@ mod tests {
         assert!(!waiter.is_finished());
         drop(body);
         assert!(!waiter.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_body_ends_a_read_waiting_on_the_engine() {
+        let (tx, body) = relay();
+        // The engine sends nothing (a long prefill): the task waits on it.
+        let reader = tokio::spawn(async move {
+            let mut engine = futures_util::stream::pending::<RelayItem>();
+            tx.read_next(&mut engine, RELAY_QUEUE_BYTES).await
+        });
+        settle().await;
+        assert!(!reader.is_finished());
+        drop(body);
+        let read = tokio::time::timeout(Duration::from_secs(1), reader)
+            .await
+            .expect("the read ends when the client goes away")
+            .unwrap();
+        assert!(matches!(read, EngineRead::ClientGone));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_body_ends_a_read_waiting_for_room() {
+        let (tx, body) = relay();
+        assert!(tx.send(Ok(Bytes::from(vec![b'x'; RELAY_QUEUE_BYTES]))));
+        let reader = tokio::spawn(async move {
+            let mut engine =
+                futures_util::stream::iter([RelayItem::Ok(Bytes::from_static(b"next"))]);
+            tx.read_next(&mut engine, RELAY_QUEUE_BYTES).await
+        });
+        settle().await;
+        assert!(!reader.is_finished());
+        drop(body);
+        // The chunk the engine had ready is not read for a client that left.
+        assert!(matches!(reader.await.unwrap(), EngineRead::ClientGone));
+    }
+
+    #[tokio::test]
+    async fn read_next_passes_chunks_and_the_end_through() {
+        let (tx, _body) = relay();
+        let mut engine = futures_util::stream::iter([RelayItem::Ok(Bytes::from_static(b"a"))]);
+        assert!(matches!(
+            tx.read_next(&mut engine, RELAY_QUEUE_BYTES).await,
+            EngineRead::Chunk(Ok(bytes)) if bytes == "a"
+        ));
+        assert!(matches!(
+            tx.read_next(&mut engine, RELAY_QUEUE_BYTES).await,
+            EngineRead::End
+        ));
     }
 
     #[test]

@@ -68,7 +68,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use super::relay::{relay, RELAY_LOOKAHEAD_BYTES, RELAY_QUEUE_BYTES};
+use super::relay::{relay, EngineRead, RELAY_LOOKAHEAD_BYTES, RELAY_QUEUE_BYTES};
 use tracing::{debug, error, info, warn};
 
 pub(super) fn prepare_error_status(error: &PrepareError) -> StatusCode {
@@ -2789,9 +2789,16 @@ impl Router {
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
                 loop {
-                    tx.wait_for_room(relay_limit(peer_output.is_some())).await;
-                    let Some(chunk) = stream.next().await else {
-                        break;
+                    let chunk = match tx
+                        .read_next(&mut stream, relay_limit(peer_output.is_some()))
+                        .await
+                    {
+                        EngineRead::Chunk(chunk) => chunk,
+                        EngineRead::End => break,
+                        EngineRead::ClientGone => {
+                            stream_succeeded = false;
+                            break;
+                        }
                     };
                     match chunk {
                         Ok(bytes) => {
@@ -2915,9 +2922,13 @@ impl Router {
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
                 loop {
-                    tx.wait_for_room(relay_limit(false)).await;
-                    let Some(chunk) = stream.next().await else {
-                        break;
+                    let chunk = match tx.read_next(&mut stream, relay_limit(false)).await {
+                        EngineRead::Chunk(chunk) => chunk,
+                        EngineRead::End => break,
+                        EngineRead::ClientGone => {
+                            stream_succeeded = false;
+                            break;
+                        }
                     };
                     match chunk {
                         Ok(bytes) => {
@@ -4197,9 +4208,16 @@ impl RouterTrait for Router {
                         let mut stream = stream;
                         let mut stream_ok = true;
                         loop {
-                            tx.wait_for_room(relay_limit(peer_output.is_some())).await;
-                            let Some(chunk) = stream.next().await else {
-                                break;
+                            let chunk = match tx
+                                .read_next(&mut stream, relay_limit(peer_output.is_some()))
+                                .await
+                            {
+                                EngineRead::Chunk(chunk) => chunk,
+                                EngineRead::End => break,
+                                EngineRead::ClientGone => {
+                                    stream_ok = false;
+                                    break;
+                                }
                             };
                             match chunk {
                                 Ok(bytes) => {
