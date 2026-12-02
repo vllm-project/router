@@ -2918,7 +2918,9 @@ mod tests {
         assert_eq!(router.worker_registry.get_prefill_workers().len(), 4);
 
         // Remove by bare URL prefix
-        let result = router.remove_dp_expanded_workers(bare_url, Stage::Prefill).await;
+        let result = router
+            .remove_dp_expanded_workers(bare_url, Stage::Prefill)
+            .await;
         assert!(result.is_ok());
         assert_eq!(router.worker_registry.get_prefill_workers().len(), 0);
     }

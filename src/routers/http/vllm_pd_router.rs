@@ -2697,10 +2697,8 @@ impl VllmPDRouter {
         // target can be chosen against live state without delaying dispatch:
         // the decode request body is built from this same response.
         if let Some(commit) = commit {
-            let pinned = self.prefill_pinned_to_provisional(
-                &prefill_worker,
-                Some(&prefill_response_json),
-            );
+            let pinned =
+                self.prefill_pinned_to_provisional(&prefill_worker, Some(&prefill_response_json));
             // Score the refresh against the client body, not the encoder
             // output; without EPD the two are the same value.
             let request = commit_scoring_body(client_request.as_ref(), &original_request);
@@ -2882,8 +2880,7 @@ impl VllmPDRouter {
         };
 
         if commit.is_none() && matches!(self.kv_connector, KvConnector::Nixl) {
-            if let Some(identity) = self.get_nixl_push_identity_for_worker(&prefill_worker)
-            {
+            if let Some(identity) = self.get_nixl_push_identity_for_worker(&prefill_worker) {
                 let decode_params = Self::build_nixl_push_decode_params(&identity, &request_id);
                 return self
                     .process_grpc_concurrent(
@@ -2943,10 +2940,8 @@ impl VllmPDRouter {
         // with, exactly as on the HTTP path.
         let decode_worker = match commit {
             Some(input) => {
-                let pinned = self.prefill_pinned_to_provisional(
-                    &prefill_worker,
-                    Some(&prefill_response_json),
-                );
+                let pinned = self
+                    .prefill_pinned_to_provisional(&prefill_worker, Some(&prefill_response_json));
                 match self
                     .select_and_commit_decode(attempt, input, request, headers, pinned)
                     .await
