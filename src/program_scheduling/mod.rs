@@ -4,6 +4,7 @@
 //! request routing, worker selection, or request forwarding.
 
 mod binding;
+mod codex_workflow;
 mod contracts;
 mod diagnostics;
 mod domain;

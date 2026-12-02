@@ -4,7 +4,12 @@ use super::prediction_profile::{OutputLengthKey, OutputPrediction};
 use super::ProgramIdentity;
 
 pub(crate) fn keys_for_request(identity: &ProgramIdentity) -> Vec<OutputLengthKey> {
-    let profile_role = identity.spawn_reason().or_else(|| identity.agent_role());
+    // Codex uses request_kind/subagent_kind; AgentInfer uses spawn_reason/agent_role.
+    let profile_role = identity
+        .request_kind()
+        .or_else(|| identity.subagent_kind())
+        .or_else(|| identity.spawn_reason())
+        .or_else(|| identity.agent_role());
     let exact = OutputLengthKey {
         workflow_profile_id: identity.workflow_profile_id().map(str::to_string),
         profile_version: identity.profile_version().map(str::to_string),
