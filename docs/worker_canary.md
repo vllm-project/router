@@ -27,10 +27,11 @@ existing Router requests at that endpoint to drain and for a full idle
 interval before probing. Dynamic regular workers registered through IGW
 inherit the Router's configured health thresholds.
 
-The Router only starts checks after its own worker traffic has been idle for
-the interval. New user traffic is never delayed by a canary and invalidates
-an overlapping probe's verdict. Requests sent directly to an engine or through
-a different Router are not visible. P/D, EPD, gRPC, external OpenAI providers,
+The Router waits one configured interval after a sweep finishes before
+starting the next one. Worker traffic must also have been idle for at least
+the configured interval. A canary never delays new user traffic, and new user
+traffic invalidates an overlapping probe's verdict. Requests sent directly to
+an engine or through a different Router are not visible. P/D, EPD, gRPC, external OpenAI providers,
 and unpinned multi-rank workers are excluded, including IGW registrations
 with `--intra-node-data-parallel-size` greater than one.
 

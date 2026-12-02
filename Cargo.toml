@@ -70,7 +70,6 @@ foldhash = "0.2"
 hashbrown = "0.16"
 url = "2.5.4"
 tokio-stream = { version = "0.1", features = ["sync"] }
-tokio-util = { version = "0.7", features = ["rt"] }
 anyhow = "1.0"
 dotenvy = "0.15"
 tokenizers = { version = "0.22.2" }

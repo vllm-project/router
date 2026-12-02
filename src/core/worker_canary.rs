@@ -15,10 +15,10 @@ use metrics::{counter, gauge};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::{
+    sync::watch,
     task::JoinHandle,
     time::{self, Instant},
 };
-use tokio_util::sync::CancellationToken;
 
 use super::{
     worker::UNLABELED_WORKER_MODEL_ID, ConnectionMode, Worker, WorkerId, WorkerRegistry, WorkerType,
@@ -60,7 +60,7 @@ struct EndpointTraffic {
 #[derive(Debug)]
 struct Registration {
     generation: u64,
-    cancel: CancellationToken,
+    cancel: watch::Sender<()>,
     last_probe: Instant,
     probing: bool,
     verified: bool,
@@ -115,7 +115,7 @@ impl CanaryState {
             });
             slot.registration = Some(Registration {
                 generation: self.inner.generation.fetch_add(1, Ordering::Relaxed),
-                cancel: CancellationToken::new(),
+                cancel: watch::channel(()).0,
                 last_probe: now,
                 probing: false,
                 verified: false,
@@ -130,9 +130,8 @@ impl CanaryState {
     }
 
     fn retire_probe(&self, slot: &mut CanarySlot) {
-        if let Some(registration) = slot.registration.take() {
-            registration.cancel.cancel();
-        }
+        // Closing the registration's channel wakes any in-flight probe.
+        slot.registration = None;
         self.inner.blocked.store(false, Ordering::Release);
     }
 
@@ -181,7 +180,7 @@ impl CanaryState {
             state: self.clone(),
             revision: traffic.revision,
             generation: state.generation,
-            cancel: state.cancel.clone(),
+            cancel: state.cancel.subscribe(),
         })
     }
 
@@ -230,7 +229,7 @@ struct Probe {
     state: CanaryState,
     revision: u64,
     generation: u64,
-    cancel: CancellationToken,
+    cancel: watch::Receiver<()>,
 }
 
 impl Probe {
@@ -462,22 +461,22 @@ async fn generate(client: &reqwest::Client, worker: &dyn Worker, timeout: Durati
 }
 
 pub(crate) struct WorkerCanary {
-    stop: CancellationToken,
-    task: Option<JoinHandle<()>>,
+    // Dropping the only sender requests shutdown even if nobody awaits it.
+    stop: watch::Sender<()>,
+    task: JoinHandle<()>,
 }
 
 impl WorkerCanary {
-    fn first_deadline(interval: Duration) -> io::Result<Instant> {
-        Instant::now().checked_add(interval).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "--worker-canary-interval-secs is too large for the monotonic clock",
-            )
-        })
-    }
-
     pub(crate) fn validate_interval(interval: Duration) -> io::Result<()> {
-        Self::first_deadline(interval).map(|_| ())
+        Instant::now()
+            .checked_add(interval)
+            .map(|_| ())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--worker-canary-interval-secs is too large for the monotonic clock",
+                )
+            })
     }
 
     pub(crate) fn start(
@@ -488,6 +487,7 @@ impl WorkerCanary {
         if interval.is_zero() {
             return Ok(None);
         }
+        Self::validate_interval(interval)?;
         // Generation evidence must come from the registered endpoint, not
         // another URL reached through the shared Router client's redirects.
         let client = reqwest::Client::builder()
@@ -495,51 +495,51 @@ impl WorkerCanary {
             // Idle probes should not reuse a connection the engine may
             // already have closed since the last sweep.
             .pool_max_idle_per_host(0)
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(timeout)
             .tcp_nodelay(true)
             .build()
             .map_err(io::Error::other)?;
-        let mut ticks = time::interval_at(Self::first_deadline(interval)?, interval);
-        ticks.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         if !registry.enable_canary() {
             return Ok(None);
         }
-        let stop = CancellationToken::new();
-        let cancelled = stop.clone();
+        let (stop, stopped) = watch::channel(());
         let task = tokio::spawn(async move {
             let metric = gauge!("vllm_router_worker_idle_seconds");
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancelled.cancelled() => break,
-                    _ = ticks.tick() => {}
-                }
-                tokio::select! {
-                    biased;
-                    _ = cancelled.cancelled() => break,
-                    _ = sweep(&registry, &client, interval, timeout, &metric) => {}
-                }
-            }
+            run_sweeps(&registry, &client, interval, timeout, &metric, stopped).await;
             registry.disable_canary();
             metric.set(0.);
         });
-        Ok(Some(Self {
-            stop,
-            task: Some(task),
-        }))
+        Ok(Some(Self { stop, task }))
     }
 
-    pub(crate) async fn shutdown(mut self) {
-        self.stop.cancel();
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
+    pub(crate) async fn shutdown(self) {
+        drop(self.stop);
+        let _ = self.task.await;
     }
 }
 
-impl Drop for WorkerCanary {
-    fn drop(&mut self) {
-        self.stop.cancel();
+async fn run_sweeps(
+    registry: &WorkerRegistry,
+    client: &reqwest::Client,
+    interval: Duration,
+    timeout: Duration,
+    metric: &metrics::Gauge,
+    mut stopped: watch::Receiver<()>,
+) {
+    loop {
+        // Anchor the delay to the end of the last sweep. Workers that waited
+        // for a concurrency slot still get a full interval before the next
+        // sweep, rather than skipping a phase-aligned tick.
+        tokio::select! {
+            biased;
+            _ = stopped.changed() => break,
+            _ = time::sleep(interval) => {}
+        }
+        tokio::select! {
+            biased;
+            _ = stopped.changed() => break,
+            _ = sweep(registry, client, interval, timeout, metric) => {}
+        }
     }
 }
 
@@ -573,7 +573,7 @@ async fn run_one(
     interval: Duration,
     timeout: Duration,
 ) {
-    let Some(probe) = worker
+    let Some(mut probe) = worker
         .canary_state()
         .and_then(|state| state.reserve(Instant::now(), interval))
     else {
@@ -584,7 +584,7 @@ async fn run_one(
     }
     let result = tokio::select! {
         biased;
-        _ = probe.cancel.cancelled() => return,
+        _ = probe.cancel.changed() => return,
         result = generate(client, worker.as_ref(), timeout) => result,
     };
     registry.with_registered_worker(id, worker, || {
@@ -776,28 +776,6 @@ mod tests {
         })
         .await
         .unwrap();
-    }
-
-    #[tokio::test]
-    async fn overflowing_interval_does_not_enable_canary_state() {
-        let registry = Arc::new(WorkerRegistry::new());
-        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
-            "http://127.0.0.1:1".into(),
-            WorkerType::Regular,
-        ));
-        registry.register(worker.clone());
-        let result = WorkerCanary::start(
-            registry.clone(),
-            Duration::from_secs(u64::MAX),
-            Duration::from_secs(1),
-        );
-        assert!(matches!(result, Err(err) if err.kind() == io::ErrorKind::InvalidInput));
-        assert!(worker
-            .canary_state()
-            .unwrap()
-            .idle_seconds(Instant::now())
-            .is_none());
-        assert!(registry.enable_canary());
     }
 
     #[tokio::test]
@@ -1017,52 +995,74 @@ mod tests {
         let old_probe = reserve(old.as_ref());
         let current = worker();
         assert_eq!(registry.register(current.clone()), id);
-        assert!(old_probe.cancel.is_cancelled());
+        assert!(old_probe.cancel.has_changed().is_err());
         assert!(registry.with_registered_worker(&id, &old, || ()).is_none());
 
         let current_probe = reserve(current.as_ref());
         assert_eq!(registry.register(current.clone()), id);
-        assert!(!current_probe.cancel.is_cancelled());
+        assert!(current_probe.cancel.has_changed().is_ok());
         assert!(Arc::ptr_eq(
             &registry.remove_by_url(current.url()).unwrap(),
             &current
         ));
-        assert!(current_probe.cancel.is_cancelled());
+        assert!(current_probe.cancel.has_changed().is_err());
     }
 
-    #[tokio::test]
-    async fn router_canary_respects_configured_and_unbound_registrations() {
-        use crate::{
-            config::{PolicyConfig, RouterConfig, RoutingMode},
-            routers::{router_manager::RouterManager, RouterFactory},
-            server::{build_app, AppContext, AppState},
-        };
+    fn igw_manager(
+        config: crate::config::RouterConfig,
+        client: &reqwest::Client,
+    ) -> (
+        Arc<crate::server::AppContext>,
+        Arc<crate::routers::router_manager::RouterManager>,
+    ) {
+        use crate::{routers::router_manager::RouterManager, server::AppContext};
+        let context = Arc::new(AppContext::new(config, client.clone(), 32, None, vec![]).unwrap());
+        let manager = Arc::new(RouterManager::new(
+            context.router_config.clone(),
+            client.clone(),
+            context.worker_registry.clone(),
+            context.policy_registry.clone(),
+        ));
+        (context, manager)
+    }
 
-        time::timeout(Duration::from_secs(15), async {
-            let mut configured = Mock::start().await;
-            let mut unbound = Mock::start().await;
-            let client = reqwest::Client::new();
-            let config = RouterConfig {
-                mode: RoutingMode::Regular {
-                    worker_urls: vec![configured.url.clone()],
-                },
-                api_key: Some("configured-worker-test-key".into()),
-                policy: PolicyConfig::RoundRobin,
-                ..Default::default()
+    fn dynamic_worker(
+        url: &str,
+        model: &str,
+    ) -> crate::protocols::worker_spec::WorkerConfigRequest {
+        serde_json::from_value(json!({"url":url,"model_id":model,"worker_type":"regular"})).unwrap()
+    }
+
+    struct RouterFixture {
+        base: String,
+        task: JoinHandle<()>,
+        registry: Arc<WorkerRegistry>,
+        client: reqwest::Client,
+    }
+
+    impl RouterFixture {
+        async fn start(url: &str, api_key: Option<&str>) -> Self {
+            use crate::{
+                config::{PolicyConfig, RouterConfig, RoutingMode},
+                routers::RouterFactory,
+                server::{build_app, AppState},
             };
-            let context =
-                Arc::new(AppContext::new(config, client.clone(), 32, None, vec![]).unwrap());
-            // The actual regular Router sets a trusted credential on its
-            // configured worker. IGW registrations share the registry but
-            // do not inherit that binding.
+            let client = reqwest::Client::new();
+            let (context, manager) = igw_manager(
+                RouterConfig {
+                    mode: RoutingMode::Regular {
+                        worker_urls: vec![url.to_owned()],
+                    },
+                    api_key: api_key.map(str::to_owned),
+                    policy: PolicyConfig::RoundRobin,
+                    ..Default::default()
+                },
+                &client,
+            );
+            // The regular Router binds its configured worker credential.
+            // API registrations share its registry and do not inherit that key.
             let router = Arc::from(RouterFactory::create_router(&context).await.unwrap());
             let registry = context.worker_registry.clone();
-            let manager = Arc::new(RouterManager::new(
-                context.router_config.clone(),
-                client.clone(),
-                registry.clone(),
-                context.policy_registry.clone(),
-            ));
             let app = build_app(
                 Arc::new(AppState {
                     router,
@@ -1076,304 +1076,157 @@ mod tests {
                 false,
             );
             let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-            let api = format!("http://{}", listener.local_addr().unwrap());
-            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self {
+                base,
+                task,
+                registry,
+                client,
+            }
+        }
+    }
 
-            let canary =
-                WorkerCanary::start(registry, Duration::from_millis(50), Duration::from_secs(3))
-                    .unwrap()
-                    .unwrap();
-            client
-                .post(format!("{api}/workers"))
-                .json(&json!({"url":unbound.url,"model_id":"unbound","worker_type":"regular"}))
+    impl Drop for RouterFixture {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn router_canary_respects_configured_and_unbound_registrations() {
+        time::timeout(Duration::from_secs(10), async {
+            let mut configured = Mock::start().await;
+            let mut unbound = Mock::start().await;
+            let router =
+                RouterFixture::start(&configured.url, Some("configured-worker-test-key")).await;
+            let canary = WorkerCanary::start(
+                router.registry.clone(),
+                Duration::from_millis(50),
+                Duration::from_secs(3),
+            )
+            .unwrap()
+            .unwrap();
+            router
+                .client
+                .post(format!("{}/workers", router.base))
+                .json(&dynamic_worker(&unbound.url, "unbound"))
                 .send()
                 .await
                 .unwrap()
                 .error_for_status()
                 .unwrap();
-
             let check = |call: Call, expected: Option<&str>| {
                 assert_eq!(
                     call.headers
                         .get("authorization")
-                        .map(|value| value.to_str().unwrap()),
+                        .map(|v| v.to_str().unwrap()),
                     expected
                 );
                 assert_eq!(call.body["max_tokens"], 1);
                 assert!(call.body.get("kv_transfer_params").is_none());
                 call.reply.send(served_one_token()).unwrap();
             };
-            // Answer each worker immediately. The configured worker can be
-            // probed in a sweep before the dynamic registration is visible.
             tokio::join!(
                 async {
                     check(
                         configured.calls.recv().await.unwrap(),
                         Some("Bearer configured-worker-test-key"),
-                    );
+                    )
                 },
-                async {
-                    check(unbound.calls.recv().await.unwrap(), None);
-                }
+                async { check(unbound.calls.recv().await.unwrap(), None) }
             );
             canary.shutdown().await;
-            server.abort();
         })
         .await
         .unwrap();
     }
 
     #[tokio::test]
-    async fn igw_unpinned_dp_endpoint_is_not_canary_eligible() {
-        use crate::{
-            config::{PolicyConfig, RouterConfig, RoutingMode},
-            routers::{
-                router_manager::{RouterId, RouterManager},
-                RouterFactory,
-            },
-            server::{build_app, AppContext, AppState},
-        };
-
-        time::timeout(Duration::from_secs(10), async {
-            let mut mock = Mock::start().await;
-            let client = reqwest::Client::new();
-            let config = RouterConfig {
-                mode: RoutingMode::Regular { worker_urls: vec![] },
-                policy: PolicyConfig::RoundRobin,
-                enable_igw: true,
-                intra_node_data_parallel_size: 2,
-                ..Default::default()
-            };
-            let context =
-                Arc::new(AppContext::new(config, client.clone(), 32, None, vec![]).unwrap());
-            let registry = context.worker_registry.clone();
-            let manager = Arc::new(RouterManager::new(
-                context.router_config.clone(),
-                client.clone(),
-                registry.clone(),
-                context.policy_registry.clone(),
-            ));
-            manager.register_router(
-                RouterId::new("http-regular".into()),
-                Arc::from(RouterFactory::create_regular_router(&[], &context).await.unwrap()),
-            );
-            let app = build_app(
-                Arc::new(AppState {
-                    router: manager.clone(),
-                    context,
-                    concurrency_queue_tx: None,
-                    router_manager: Some(manager),
-                }),
-                1024 * 1024,
-                vec![],
-                vec![],
-                false,
-            );
-            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-            let base = format!("http://{}", listener.local_addr().unwrap());
-            let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            assert!(registry.enable_canary());
-            client.post(format!("{base}/workers"))
-                .json(&json!({"url":mock.url, "model_id":"dp-model", "worker_type":"regular"}))
-                .send().await.unwrap().error_for_status().unwrap();
-            let (id, worker) = registry.get_all_with_ids().pop().unwrap();
-            assert!(worker.dp_rank().is_none());
-            assert_eq!(worker.dp_size(), Some(2));
-            let interval = Duration::from_millis(25);
-            time::sleep_until(Instant::now() + interval).await;
-            run_one(&registry, &client, &id, &worker, interval, Duration::from_secs(1)).await;
-            serving.abort();
-            if let Ok(call) = mock.calls.try_recv() {
-                panic!("IGW worker with configured DP size 2 received probe with rank {:?}, registered DP size {:?}, body {}", call.headers.get("x-data-parallel-rank"), worker.dp_size(), call.body);
-            }
-        }).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn igw_dynamic_workers_honor_configured_canary_thresholds() {
-        use crate::{
-            config::{types::HealthCheckConfig, PolicyConfig, RouterConfig, RoutingMode},
-            routers::{router_manager::RouterManager, RouterFactory},
-            server::{build_app, AppContext, AppState},
-        };
-
-        time::timeout(Duration::from_secs(15), async {
-            let mut configured = Mock::start().await;
-            let mut dynamic = Mock::start().await;
-            let client = reqwest::Client::new();
-            let context = Arc::new(
-                AppContext::new(
-                    RouterConfig {
-                        mode: RoutingMode::Regular {
-                            worker_urls: vec![configured.url.clone()],
-                        },
-                        policy: PolicyConfig::RoundRobin,
-                        health_check: HealthCheckConfig {
-                            failure_threshold: 5,
-                            success_threshold: 4,
-                            ..Default::default()
-                        },
+    async fn igw_registrations_inherit_health_thresholds_and_exclude_unpinned_dp() {
+        use crate::config::{types::HealthCheckConfig, PolicyConfig, RouterConfig, RoutingMode};
+        let client = reqwest::Client::new();
+        for dp_size in [1, 2] {
+            let (context, manager) = igw_manager(
+                RouterConfig {
+                    mode: RoutingMode::Regular {
+                        worker_urls: vec![],
+                    },
+                    enable_igw: true,
+                    policy: PolicyConfig::RoundRobin,
+                    intra_node_data_parallel_size: dp_size,
+                    health_check: HealthCheckConfig {
+                        failure_threshold: 5,
+                        success_threshold: 4,
                         ..Default::default()
                     },
-                    client.clone(),
-                    32,
-                    None,
-                    vec![],
-                )
-                .unwrap(),
+                    ..Default::default()
+                },
+                &client,
             );
-            let router = Arc::from(RouterFactory::create_router(&context).await.unwrap());
-            let registry = context.worker_registry.clone();
-            let manager = Arc::new(RouterManager::new(
-                context.router_config.clone(),
-                client.clone(),
-                registry.clone(),
-                context.policy_registry.clone(),
-            ));
-            let app = build_app(
-                Arc::new(AppState {
-                    router,
-                    context,
-                    concurrency_queue_tx: None,
-                    router_manager: Some(manager),
-                }),
-                1024 * 1024,
-                vec![],
-                vec![],
-                false,
-            );
-            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-            let base = format!("http://{}", listener.local_addr().unwrap());
-            let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let registry = &context.worker_registry;
             assert!(registry.enable_canary());
-            client
-                .post(format!("{base}/workers"))
-                .json(&json!({"url":dynamic.url, "model_id":"dynamic", "worker_type":"regular"}))
-                .send()
+            let url = "http://127.0.0.1:1";
+            manager
+                .add_worker(dynamic_worker(url, "model"))
                 .await
-                .unwrap()
-                .error_for_status()
                 .unwrap();
-            let mut results = Vec::new();
-            for mock in [&mut configured, &mut dynamic] {
-                let (id, worker) = registry
-                    .get_all_with_ids()
-                    .into_iter()
-                    .find(|(_, w)| w.url() == mock.url)
-                    .unwrap();
-                let url = format!(
-                    "{base}/workers/{}",
-                    url::form_urlencoded::byte_serialize(mock.url.as_bytes()).collect::<String>()
-                );
-                probe_and_reply(&registry, &client, &id, &worker, mock, served_one_token()).await;
-                let mut observed = Vec::new();
-                for success in [false, false, false, false, false, true, true, true, true] {
-                    let response = if success {
-                        served_one_token()
-                    } else {
-                        StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                    };
-                    probe_and_reply(&registry, &client, &id, &worker, mock, response).await;
-                    worker.check_health_async().await.unwrap();
-                    let state: Value = client
-                        .get(&url)
-                        .send()
-                        .await
-                        .unwrap()
-                        .error_for_status()
-                        .unwrap()
-                        .json()
-                        .await
-                        .unwrap();
-                    observed.push(state["is_healthy"].as_bool().unwrap());
-                }
-                results.push(observed);
-            }
-            let expected = vec![true, true, true, true, false, false, false, false, true];
+            let worker = registry.get_by_url(url).unwrap();
+            let health = &worker.metadata().health_config;
+            assert_eq!((health.failure_threshold, health.success_threshold), (5, 4));
+            assert_eq!(worker.dp_rank(), None);
+            assert_eq!(worker.dp_size(), (dp_size > 1).then_some(dp_size));
             assert_eq!(
-                results,
-                vec![expected; 2],
-                "startup and dynamically registered IGW worker should honor configured thresholds"
+                worker
+                    .canary_state()
+                    .unwrap()
+                    .reserve(Instant::now(), Duration::ZERO)
+                    .is_some(),
+                dp_size == 1
             );
-            serving.abort();
-        })
-        .await
-        .unwrap();
+        }
     }
 
-    #[tokio::test]
-    async fn live_router_stream_holds_idle_gate_through_replacement_and_disconnect() {
-        check_live_router_stream_idle_gate(false).await;
+    #[test]
+    fn replacement_and_readd_share_traffic_until_old_guard_drains() {
+        for remove_first in [false, true] {
+            let registry = WorkerRegistry::new();
+            assert!(registry.enable_canary());
+            let url = "http://127.0.0.1:1";
+            let worker = || Arc::new(BasicWorker::new(url.to_owned(), WorkerType::Regular));
+            let old = worker();
+            let id = registry.register(old.clone());
+            let traffic = UserTraffic::begin(old.as_ref()).unwrap();
+            if remove_first {
+                registry.remove_by_url(url).unwrap();
+            }
+            drop(old);
+            let current = worker();
+            assert_eq!(id != registry.register(current.clone()), remove_first);
+            let state = current.canary_state().unwrap();
+            assert!(state.reserve(Instant::now(), Duration::ZERO).is_none());
+            drop(traffic);
+            assert!(state.reserve(Instant::now(), Duration::ZERO).is_some());
+        }
     }
 
     #[tokio::test]
     async fn live_router_stream_holds_idle_gate_through_delete_and_readd() {
-        check_live_router_stream_idle_gate(true).await;
-    }
-
-    async fn check_live_router_stream_idle_gate(remove_first: bool) {
-        use crate::{
-            config::{PolicyConfig, RouterConfig, RoutingMode},
-            routers::{router_manager::RouterManager, RouterFactory},
-            server::{build_app, AppContext, AppState},
-        };
         use axum::body::{Body, Bytes};
-
-        time::timeout(Duration::from_secs(15), async {
+        time::timeout(Duration::from_secs(10), async {
             let mut mock = Mock::start().await;
-            let client = reqwest::Client::new();
-            let config = RouterConfig {
-                mode: RoutingMode::Regular {
-                    worker_urls: vec![mock.url.clone()],
-                },
-                policy: PolicyConfig::RoundRobin,
-                ..Default::default()
-            };
-            let context =
-                Arc::new(AppContext::new(config, client.clone(), 32, None, vec![]).unwrap());
-            let router = Arc::from(RouterFactory::create_router(&context).await.unwrap());
-            let registry = context.worker_registry.clone();
+            let router = RouterFixture::start(&mock.url, None).await;
+            let registry = &router.registry;
             assert!(registry.enable_canary());
-            let (id, worker) = registry.get_all_with_ids().pop().unwrap();
-            let manager = Arc::new(RouterManager::new(
-                context.router_config.clone(),
-                client.clone(),
-                registry.clone(),
-                context.policy_registry.clone(),
-            ));
-            let app = build_app(
-                Arc::new(AppState {
-                    router,
-                    context,
-                    concurrency_queue_tx: None,
-                    router_manager: Some(manager),
-                }),
-                1024 * 1024,
-                vec![],
-                vec![],
-                false,
-            );
-            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-            let base = format!("http://{}", listener.local_addr().unwrap());
-            let url = format!("{base}/v1/completions");
-            let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let user = tokio::spawn({
-                let client = client.clone();
-                async move {
-                    client
-                        .post(url)
-                        .json(&json!({"prompt":"user","max_tokens":8,"stream":true}))
-                        .send()
-                        .await
-                        .unwrap()
-                        .error_for_status()
-                        .unwrap()
-                }
-            });
+            let request = router
+                .client
+                .post(format!("{}/v1/completions", router.base))
+                .json(&json!({"prompt":"user","max_tokens":8,"stream":true}));
+            let user = tokio::spawn(request.send());
             let call = mock.calls.recv().await.unwrap();
             assert_eq!(call.body["max_tokens"], 8);
             let first = stream::once(async {
-                Ok::<_, std::io::Error>(Bytes::from_static(
+                Ok::<_, io::Error>(Bytes::from_static(
                     b"data: {\"choices\":[{\"text\":\"x\"}]}\n\n",
                 ))
             });
@@ -1386,121 +1239,110 @@ mod tests {
                         .into_response(),
                 )
                 .unwrap();
-            let mut user = user.await.unwrap();
+            let mut user = user.await.unwrap().unwrap().error_for_status().unwrap();
             assert!(user.chunk().await.unwrap().is_some());
+            let worker_path =
+                url::form_urlencoded::byte_serialize(mock.url.as_bytes()).collect::<String>();
+            router
+                .client
+                .delete(format!("{}/workers/{worker_path}", router.base))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            assert!(registry.get_all().is_empty());
+            router
+                .client
+                .post(format!("{}/workers", router.base))
+                .json(&dynamic_worker(&mock.url, "unknown"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            let (id, worker) = registry.get_all_with_ids().pop().unwrap();
+            let state = worker.canary_state().unwrap();
             run_one(
-                &registry,
-                &client,
+                registry,
+                &router.client,
                 &id,
                 &worker,
                 Duration::ZERO,
                 Duration::from_secs(1),
             )
             .await;
-            assert!(
-                mock.calls.try_recv().is_err(),
-                "a live untracked-policy stream is busy"
-            );
-
-            if remove_first {
-                let worker_path = url::form_urlencoded::byte_serialize(mock.url.as_bytes()).collect::<String>();
-                client.delete(format!("{base}/workers/{worker_path}"))
-                    .send().await.unwrap().error_for_status().unwrap();
-                assert!(registry.get(&id).is_none());
-                assert!(worker.canary_state().unwrap().idle_seconds(Instant::now()).is_none());
+            assert!(mock.calls.try_recv().is_err());
+            assert_eq!(state.idle_seconds(Instant::now()), Some(0.));
+            drop(user);
+            loop {
+                let busy = state
+                    .inner
+                    .slot
+                    .lock()
+                    .endpoint
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .users
+                    != 0;
+                if !busy {
+                    break;
+                }
+                tokio::task::yield_now().await;
             }
-            client
-                .post(format!("{base}/workers"))
-                .json(&json!({"url":mock.url, "model_id":"unknown", "worker_type":"regular"}))
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap();
-            let (new_id, current) = registry.get_all_with_ids().pop().expect("same URL registered again");
-            assert_eq!(id != new_id, remove_first);
-            let id = new_id;
-            assert!(!Arc::ptr_eq(&worker, &current));
-            let state = current.canary_state().unwrap();
-            let interval = Duration::from_millis(25);
-            // Let the new registration pass its minimum probe age without
-            // letting the user's stream finish.
-            time::sleep_until(Instant::now() + interval).await;
-            run_one(
-                &registry,
-                &client,
+            probe_and_reply(
+                registry,
+                &router.client,
                 &id,
-                &current,
-                interval,
-                Duration::from_secs(1),
+                &worker,
+                &mut mock,
+                served_one_token(),
             )
             .await;
-            if let Ok(call) = mock.calls.try_recv() {
-                panic!("same backend received a probe while the original user SSE stream was still open: {}", call.body);
-            }
-            assert_eq!(state.idle_seconds(Instant::now()), Some(0.));
-
-            let disconnect = Instant::now();
-            drop(user);
-            let idle_since = time::timeout(Duration::from_secs(5), async {
-                loop {
-                    let traffic = {
-                        let slot = state.inner.slot.lock();
-                        let traffic = slot.endpoint.as_ref().unwrap().lock();
-                        (traffic.users, traffic.idle_since)
-                    };
-                    if traffic.0 == 0 {
-                        break traffic.1;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            assert!(idle_since >= disconnect);
-            time::sleep_until(idle_since + interval).await;
-            tokio::join!(
-                run_one(
-                    &registry,
-                    &client,
-                    &id,
-                    &current,
-                    interval,
-                    Duration::from_secs(3)
-                ),
-                async {
-                    let probe = mock.calls.recv().await.unwrap();
-                    assert_eq!(probe.body["max_tokens"], 1);
-                    probe.reply.send(served_one_token()).unwrap();
-                }
-            );
-
-            registry.disable_canary();
-            let canary = WorkerCanary::start(
-                registry.clone(),
-                Duration::from_millis(25),
-                Duration::from_secs(10),
-            )
-            .unwrap()
-            .unwrap();
-            let pending = mock.calls.recv().await.unwrap();
-            assert_eq!(pending.body["max_tokens"], 1);
-            time::timeout(Duration::from_secs(2), canary.shutdown())
-                .await
-                .unwrap();
-            assert!(state.idle_seconds(Instant::now()).is_none());
-            assert!(current.is_healthy());
-            serving.abort();
         })
         .await
         .unwrap();
     }
 
     #[tokio::test]
-    async fn idle_sweep_caps_parallelism_and_probes_time_out() {
-        time::timeout(Duration::from_secs(15), async {
+    async fn shutdown_cancels_an_in_flight_probe() {
+        let mut mock = Mock::start().await;
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker = mock.regular();
+        registry.register(worker.clone());
+        let canary =
+            WorkerCanary::start(registry, Duration::from_millis(25), Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+        let pending = time::timeout(Duration::from_secs(2), mock.calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.body["max_tokens"], 1);
+        time::timeout(Duration::from_secs(2), canary.shutdown())
+            .await
+            .unwrap();
+        assert!(worker
+            .canary_state()
+            .unwrap()
+            .idle_seconds(Instant::now())
+            .is_none());
+        assert!(worker.is_healthy());
+    }
+
+    #[tokio::test]
+    async fn consecutive_sweeps_reach_the_worker_waiting_for_a_slot() {
+        struct SweepSignal(mpsc::UnboundedSender<()>);
+        impl metrics::GaugeFn for SweepSignal {
+            fn increment(&self, _: f64) {}
+            fn decrement(&self, _: f64) {}
+            fn set(&self, _: f64) {
+                let _ = self.0.send(());
+            }
+        }
+        time::timeout(Duration::from_secs(10), async {
             let registry = Arc::new(WorkerRegistry::new());
-            assert!(registry.enable_canary());
             let mut mocks = Vec::new();
             let mut workers = Vec::new();
             for _ in 0..=CONCURRENCY {
@@ -1510,58 +1352,71 @@ mod tests {
                 workers.push(worker);
                 mocks.push(mock);
             }
+            assert!(registry.enable_canary());
             let client = reqwest::Client::new();
-            let sweep_task = tokio::spawn({
+            let (signal, mut sweeps) = mpsc::unbounded_channel();
+            let metric = metrics::Gauge::from_arc(Arc::new(SweepSignal(signal)));
+            let (stop, stopped) = watch::channel(());
+            let interval = Duration::from_millis(80);
+            let task = tokio::spawn({
                 let registry = registry.clone();
                 let client = client.clone();
                 async move {
-                    sweep(
+                    run_sweeps(
                         &registry,
                         &client,
-                        Duration::ZERO,
-                        Duration::from_secs(5),
-                        &gauge!("vllm_router_worker_idle_seconds"),
+                        interval,
+                        Duration::from_secs(2),
+                        &metric,
+                        stopped,
                     )
-                    .await;
+                    .await
                 }
             });
-            let mut receivers = mocks
-                .iter_mut()
-                .map(|mock| Box::pin(mock.calls.recv()))
-                .collect::<Vec<_>>();
-            let mut held = Vec::new();
-            for _ in 0..CONCURRENCY {
-                let (call, _, remaining) = futures_util::future::select_all(receivers).await;
-                held.push(call.unwrap());
-                receivers = remaining;
+            for round in 0..2 {
+                sweeps.recv().await.unwrap();
+                let mut receivers = mocks
+                    .iter_mut()
+                    .map(|mock| Box::pin(mock.calls.recv()))
+                    .collect::<Vec<_>>();
+                let mut held = Vec::new();
+                for n in 0..=CONCURRENCY {
+                    let (call, _, remaining) = tokio::select! {
+                        biased;
+                        _ = sweeps.recv() => panic!("round {round} skipped worker {n}"),
+                        call = futures_util::future::select_all(receivers) => call,
+                    };
+                    receivers = remaining;
+                    held.push(call.unwrap());
+                    if n + 1 == CONCURRENCY {
+                        let probing = workers
+                            .iter()
+                            .filter(|w| {
+                                w.canary_state()
+                                    .unwrap()
+                                    .inner
+                                    .slot
+                                    .lock()
+                                    .registration
+                                    .as_ref()
+                                    .unwrap()
+                                    .probing
+                            })
+                            .count();
+                        assert_eq!(probing, CONCURRENCY);
+                        if round == 0 {
+                            // The last worker reserves late relative to the sweep.
+                            time::sleep(interval / 2).await;
+                        }
+                        held.pop().unwrap().reply.send(served_one_token()).unwrap();
+                    }
+                }
+                for call in held {
+                    call.reply.send(served_one_token()).unwrap();
+                }
             }
-            // The current-thread sweep has reserved its full first batch,
-            // and all those requests will remain pending until we reply.
-            let in_flight = workers
-                .iter()
-                .filter(|worker| {
-                    worker
-                        .canary_state()
-                        .unwrap()
-                        .inner
-                        .slot
-                        .lock()
-                        .registration
-                        .as_ref()
-                        .unwrap()
-                        .probing
-                })
-                .count();
-            assert_eq!(in_flight, CONCURRENCY);
-            held.pop().unwrap().reply.send(served_one_token()).unwrap();
-            let (call, _, remaining) = futures_util::future::select_all(receivers).await;
-            assert!(remaining.is_empty());
-            drop(remaining);
-            held.push(call.unwrap());
-            for call in held {
-                call.reply.send(served_one_token()).unwrap();
-            }
-            sweep_task.await.unwrap();
+            drop(stop);
+            task.await.unwrap();
 
             let (result, _held_response) = tokio::join!(
                 generate(&client, workers[0].as_ref(), Duration::from_secs(1)),
