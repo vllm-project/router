@@ -1024,6 +1024,8 @@ impl std::fmt::Debug for RouterManager {
 mod tests {
     use super::*;
     use crate::config::PolicyConfig;
+    use crate::core::BasicWorker;
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
@@ -1087,5 +1089,62 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    fn manager_with_models(models: &[&str]) -> RouterManager {
+        let registry = Arc::new(WorkerRegistry::new());
+        for model in models {
+            registry.register(Arc::new(
+                BasicWorker::new(format!("http://{model}:8000"), WorkerType::Regular)
+                    .with_labels(HashMap::from([("model_id".to_string(), model.to_string())])),
+            ));
+        }
+        RouterManager::new(
+            RouterConfig::default(),
+            reqwest::Client::new(),
+            registry,
+            Arc::new(crate::policies::PolicyRegistry::new(
+                PolicyConfig::RoundRobin,
+            )),
+        )
+    }
+
+    async fn get_models_json(manager: &RouterManager) -> serde_json::Value {
+        let response = manager.get_models(Request::new(Body::empty())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn get_models_returns_openai_model_list() {
+        let manager = manager_with_models(&["model-a", "model-b"]);
+        let mut body = get_models_json(&manager).await;
+        body["data"]
+            .as_array_mut()
+            .unwrap()
+            .sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "object": "list",
+                "data": [
+                    {"id": "model-a", "object": "model", "created": 0, "owned_by": "vllm"},
+                    {"id": "model-b", "object": "model", "created": 0, "owned_by": "vllm"},
+                ],
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn get_models_returns_empty_list_without_workers() {
+        let manager = manager_with_models(&[]);
+        assert_eq!(
+            get_models_json(&manager).await,
+            serde_json::json!({"object": "list", "data": []})
+        );
     }
 }
