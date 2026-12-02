@@ -281,14 +281,6 @@ pub struct PdLoadManager {
 }
 
 impl PdLoadManager {
-    pub(super) fn decode_load(&self, endpoint: &PdEndpoint) -> PdLoadSample {
-        self.loads
-            .lock()
-            .get(&(Stage::Decode, endpoint.clone()))
-            .copied()
-            .unwrap_or_default()
-    }
-
     /// Prefill request counts for these workers, copied under the admission lock.
     ///
     /// Program prefill calls this before policy selection. Discovery rebuilds
@@ -736,16 +728,21 @@ impl PdAttempt {
         self.0.state.lock().decode_endpoint.clone()
     }
 
-    /// Inspect both stage loads while the selected Decode admission is still pending.
-    pub(super) fn check_reserved_decode(
+    /// Inspect both stage loads with the expected pending Decode, or before a deferred commit.
+    pub(super) fn check_decode_reservation(
         &self,
-        decode: &PdEndpoint,
+        reserved: Option<&PdEndpoint>,
         check: impl FnOnce(&Loads) -> bool,
     ) -> bool {
         let state = self.0.state.lock();
+        let expected = if reserved.is_some() {
+            DecodeState::Pending
+        } else {
+            DecodeState::Unbound
+        };
         state.prefill
-            && state.decode == DecodeState::Pending
-            && state.decode_endpoint.as_ref() == Some(decode)
+            && state.decode == expected
+            && state.decode_endpoint.as_ref() == reserved
             && check(&self.0.loads.lock())
     }
 

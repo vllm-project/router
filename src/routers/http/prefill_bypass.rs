@@ -19,7 +19,7 @@ use super::super::{
     dp_utils,
     pd_kv_state::PdKvState,
     pd_router::select_decode_stage,
-    pd_types::{error_chain, Loads, PdAttempt, PdEndpoint, PdLoadSample, Stage},
+    pd_types::{error_chain, Loads, PdAttempt, PdEndpoint, Stage},
 };
 use super::{
     grpc_decode_outcome, own_grpc_decode, read_response_body, record_grpc_decode_stream_failure,
@@ -313,13 +313,6 @@ pub(crate) fn install_prefill_bypass(
         .set_prefill_bypass(feature)
 }
 
-struct SelectedPair<'a> {
-    prefill: &'a Arc<dyn Worker>,
-    decode: &'a Arc<dyn Worker>,
-    attempt: &'a PdAttempt,
-    commit: Option<&'a DecodeCommitInput>,
-}
-
 #[derive(Clone, Copy)]
 enum Transport<'a> {
     Http,
@@ -335,6 +328,10 @@ struct BeforePrefill<'a> {
     path: &'a str,
     headers: Option<&'a HeaderMap>,
     transport: Transport<'a>,
+    prefill: &'a dyn Worker,
+    decode: &'a Arc<dyn Worker>,
+    attempt: &'a PdAttempt,
+    commit: Option<&'a DecodeCommitInput>,
 }
 
 tokio::task_local! {
@@ -355,47 +352,44 @@ impl VllmPDRouter {
         self.prefill_bypass
             .set(feature)
             .map_err(|_| "prefill bypass is already configured".to_string())?;
-        if let (Some(feature), Some(state)) = (
-            self.prefill_bypass
-                .get()
-                .filter(|feature| feature.needs_prefill_load()),
-            &self.pd_router.kv_state,
-        ) {
-            let capacities = Arc::downgrade(&feature.prefill_capacities);
-            let state = Arc::downgrade(state);
-            let workers = Arc::downgrade(&self.pd_router.worker_registry);
-            let discovery = self
-                .use_discovery
-                .then(|| Arc::downgrade(&self.service_registry));
+        let Some(state) = &self.pd_router.kv_state else {
+            return Ok(());
+        };
+        let discover = self.use_discovery.then(|| {
+            let registry = self.service_registry.clone();
             let connector = self.kv_connector;
             let dp_size = self.intra_node_data_parallel_size;
+            move |role: ServiceType| {
+                Self::expand_discovery_candidates(
+                    registry.get_instance_snapshots(role.clone()),
+                    role,
+                    connector,
+                    dp_size,
+                )
+                .unwrap_or_default()
+            }
+        });
+        if let Some(discover) = discover.clone() {
+            state.track_discovered_decodes(move || discover(ServiceType::Decode));
+        }
+        if let Some(feature) = self
+            .prefill_bypass
+            .get()
+            .filter(|feature| feature.needs_prefill_load())
+        {
+            let capacities = feature.prefill_capacities.clone();
+            let state = state.clone();
+            let registry = self.pd_router.worker_registry.clone();
             let refresh = async move {
                 let mut interval = tokio::time::interval(PREFILL_CAPACITY_REFRESH);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     interval.tick().await;
-                    let (Some(capacities), Some(state)) = (capacities.upgrade(), state.upgrade())
-                    else {
-                        break;
-                    };
                     // Each worker reports the batch budget for its ranks. Capacity
                     // discovery is independent of P's routing policy and KV events.
-                    let workers = match &discovery {
-                        Some(registry) => registry.upgrade().map(|registry| {
-                            Self::expand_discovery_candidates(
-                                registry.get_instance_snapshots(ServiceType::Prefill),
-                                ServiceType::Prefill,
-                                connector,
-                                dp_size,
-                            )
-                            .unwrap_or_default()
-                        }),
-                        None => workers
-                            .upgrade()
-                            .map(|workers| workers.get_prefill_workers()),
-                    };
-                    let Some(workers) = workers else {
-                        break;
+                    let workers = match &discover {
+                        Some(discover) => discover(ServiceType::Prefill),
+                        None => registry.get_prefill_workers(),
                     };
                     let bases: HashSet<_> = workers
                         .into_iter()
@@ -434,22 +428,6 @@ impl VllmPDRouter {
                 .capacity_refresh
                 .get_or_init(|| tokio::spawn(refresh).abort_handle());
         }
-        if self.use_discovery {
-            if let Some(state) = &self.pd_router.kv_state {
-                let registry = self.service_registry.clone();
-                let connector = self.kv_connector;
-                let dp_size = self.intra_node_data_parallel_size;
-                state.track_discovered_decodes(move || {
-                    Self::expand_discovery_candidates(
-                        registry.get_instance_snapshots(ServiceType::Decode),
-                        ServiceType::Decode,
-                        connector,
-                        dp_size,
-                    )
-                    .unwrap_or_default()
-                });
-            }
-        }
         Ok(())
     }
 
@@ -469,28 +447,28 @@ impl VllmPDRouter {
             path,
             headers,
             transport: Transport::Http,
-        };
-        let pair = SelectedPair {
-            prefill: &prefill,
+            prefill: prefill.as_ref(),
             decode: &decode,
             attempt: &attempt,
             commit,
         };
-        if let Some(response) = self.try_prefill_bypass(input, pair).await {
-            return Ok(response);
-        }
-        self.process_vllm_two_stage_request(
-            request,
-            prefill,
-            decode,
-            path,
-            headers,
-            attempt.clone(),
-            None,
-            commit,
-        )
-        .await
-        .map(|response| attempt.track_response(response))
+        let response = match self.try_prefill_bypass(input).await {
+            Some(response) => response,
+            None => {
+                self.process_vllm_two_stage_request(
+                    request,
+                    prefill,
+                    decode,
+                    path,
+                    headers,
+                    attempt.clone(),
+                    None,
+                    commit,
+                )
+                .await?
+            }
+        };
+        Ok(attempt.track_response(response))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -514,14 +492,12 @@ impl VllmPDRouter {
                 prepared: &prepared,
                 prompts,
             },
-        };
-        let pair = SelectedPair {
-            prefill: &prefill,
+            prefill: prefill.as_ref(),
             decode: &decode,
             attempt,
             commit,
         };
-        if let Some(response) = self.try_prefill_bypass(input, pair).await {
+        if let Some(response) = self.try_prefill_bypass(input).await {
             return response;
         }
         self.process_grpc_two_stage(
@@ -560,11 +536,7 @@ impl VllmPDRouter {
         .await
     }
 
-    async fn try_prefill_bypass(
-        &self,
-        input: BeforePrefill<'_>,
-        pair: SelectedPair<'_>,
-    ) -> Option<Response> {
+    async fn try_prefill_bypass(&self, input: BeforePrefill<'_>) -> Option<Response> {
         let feature = self.prefill_bypass.get()?;
         let state = self.pd_router.kv_state.as_deref()?;
         let BeforePrefill {
@@ -572,37 +544,43 @@ impl VllmPDRouter {
             path,
             headers,
             transport,
+            prefill,
+            decode,
+            attempt,
+            commit,
         } = input;
         if SPLIT_RETRY.try_with(|_| ()).is_ok()
             || self.kv_connector != KvConnector::Nixl
             || self.epd.is_some()
             || !eligible_request(path, request)
             || self
-                .get_nixl_push_identity(pair.prefill.base_url(), pair.prefill.dp_rank())
+                .get_nixl_push_identity(prefill.base_url(), prefill.dp_rank())
                 .is_some()
         {
             return None;
         }
 
         if feature.config.policy == Some(PdPrefillBypassPolicy::BusyPrefill)
-            && feature.prefill_capacity(pair.prefill.as_ref()).is_none()
+            && feature.prefill_capacity(prefill).is_none()
         {
             return None;
         }
-        let endpoint = PdEndpoint::for_worker(pair.decode.as_ref());
-        let reservation = if pair.commit.is_some() {
+        let endpoint = PdEndpoint::for_worker(decode.as_ref());
+        let reservation = if commit.is_some() {
             DecodeReservation::Deferred
         } else {
             DecodeReservation::Held
         };
+        let reserved = reservation.endpoint(&endpoint);
         // Skip worker preparation when Decode is busy. The commit rechecks under the load lock.
-        if !reservation.is_idle(self.pd_router.pd_load.decode_load(&endpoint)) {
+        if !attempt
+            .check_decode_reservation(reserved, |loads| reservation.is_idle(loads, &endpoint))
+        {
             return None;
         }
 
         let policy = self.policy_registry.get_decode_policy();
-        let (estimate, revision) =
-            prepare_estimate(state, pair.decode.as_ref(), policy.as_ref(), input).await?;
+        let (estimate, revision) = prepare_estimate(state, policy.as_ref(), input).await?;
         if !feature.within_limit(estimate) {
             return None;
         }
@@ -617,12 +595,11 @@ impl VllmPDRouter {
         Self::retain_commit_candidates(&mut candidates, model, Some(&endpoint));
         let worker = candidates
             .into_iter()
-            .find(|worker| self.use_discovery || Arc::ptr_eq(worker, pair.decode))?;
-        let prefill_endpoint = PdEndpoint::for_worker(pair.prefill.as_ref());
+            .find(|worker| self.use_discovery || Arc::ptr_eq(worker, decode))?;
+        let prefill_endpoint = PdEndpoint::for_worker(prefill);
         let prefill_load = feature
-            .prefill_capacity(pair.prefill.as_ref())
+            .prefill_capacity(prefill)
             .map(|capacity| (&prefill_endpoint, capacity));
-        let attempt = pair.attempt;
         let allows = |loads: &Loads| {
             state.local_prefill_revision(worker.as_ref()) == Some(revision)
                 && load_allows(
@@ -635,7 +612,7 @@ impl VllmPDRouter {
                     attempt.prefill_token_charge(),
                 )
         };
-        if let Some(commit) = pair.commit {
+        if let Some(commit) = commit {
             // Only the rank whose local KV was checked can take this commitment.
             let candidates = std::slice::from_ref(&worker);
             let context = commit.policy_context(request);
@@ -646,7 +623,7 @@ impl VllmPDRouter {
                 select_decode_stage(loads, candidates, policy.as_ref(), &context)
             })?;
             commit.attach_committed_worker(attempt, &decision, candidates)?;
-        } else if !attempt.check_reserved_decode(&endpoint, allows) {
+        } else if !attempt.check_decode_reservation(reserved, allows) {
             return None;
         }
 
@@ -810,7 +787,15 @@ enum DecodeReservation {
 }
 
 impl DecodeReservation {
-    fn is_idle(self, load: PdLoadSample) -> bool {
+    fn endpoint(self, endpoint: &PdEndpoint) -> Option<&PdEndpoint> {
+        matches!(self, Self::Held).then_some(endpoint)
+    }
+
+    fn is_idle(self, loads: &Loads, endpoint: &PdEndpoint) -> bool {
+        let load = loads
+            .get(&(Stage::Decode, endpoint.clone()))
+            .copied()
+            .unwrap_or_default();
         // A held reservation is this request's own pending slot.
         let own_pending = usize::from(matches!(self, Self::Held));
         load.active_decode_requests == 0 && load.pending_decode_requests == own_pending
@@ -826,11 +811,7 @@ fn load_allows(
     estimate: PrefillEstimate,
     own_prefill_tokens: Option<u64>,
 ) -> bool {
-    let decode_load = loads
-        .get(&(Stage::Decode, decode.clone()))
-        .copied()
-        .unwrap_or_default();
-    let decode_idle = reservation.is_idle(decode_load);
+    let decode_idle = reservation.is_idle(loads, decode);
     // A missing charge for this request does not obscure known work from others.
     let prefill_token_ratio = prefill.and_then(|(endpoint, capacity)| {
         let load = loads.get(&(Stage::Prefill, endpoint.clone()))?;
@@ -847,7 +828,6 @@ fn load_allows(
 
 async fn prepare_estimate(
     state: &PdKvState,
-    worker: &dyn Worker,
     policy: &dyn LoadBalancingPolicy,
     input: BeforePrefill<'_>,
 ) -> Option<(PrefillEstimate, u64)> {
@@ -856,7 +836,10 @@ async fn prepare_estimate(
         path,
         headers,
         transport,
+        decode,
+        ..
     } = input;
+    let worker = decode.as_ref();
     let prompts = match transport {
         Transport::Http => None,
         Transport::Grpc { prompts, .. } => Some(prompts),
@@ -918,7 +901,7 @@ async fn local_http_response(
     }
     .await;
     match result {
-        Ok(response) => response.map(|response| attempt.clone().track_response(response)),
+        Ok(response) => response,
         Err(error) => {
             attempt.finish_decode();
             let status = if error.is_timeout() {
@@ -1002,16 +985,6 @@ mod tests {
     }
 
     #[test]
-    fn validates_configuration_before_installation() {
-        let config = PdPrefillBypassConfig {
-            policy: Some(PdPrefillBypassPolicy::ShortSuffix),
-            max_ratio: 0.0,
-            ..Default::default()
-        };
-        assert!(PrefillBypass::from_config(config).is_err());
-    }
-
-    #[test]
     fn load_aware_policies_require_a_busy_threshold() {
         for policy in [
             PdPrefillBypassPolicy::BusyPrefill,
@@ -1028,7 +1001,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_token_load_options() {
+    fn validates_ratios_before_installation() {
         let config = PdPrefillBypassConfig {
             policy: Some(PdPrefillBypassPolicy::BusyPrefill),
             p_busy_token_ratio: Some(0.8),
@@ -1036,6 +1009,10 @@ mod tests {
         };
         assert!(PrefillBypass::from_config(config).unwrap().is_some());
         for invalid in [
+            PdPrefillBypassConfig {
+                max_ratio: 0.0,
+                ..config
+            },
             PdPrefillBypassConfig {
                 p_busy_token_ratio: Some(-0.1),
                 ..config
@@ -1161,27 +1138,41 @@ mod tests {
         assert!(SPLIT_RETRY.try_with(|_| ()).is_err());
     }
 
+    fn admit(
+        ledger: &PdLoadManager,
+        endpoint: &PdEndpoint,
+        prefill_tokens: Option<u64>,
+        reserve_decode: bool,
+    ) -> PdAttempt {
+        let decision = StageDecision {
+            endpoint: endpoint.clone(),
+            new_prefill_tokens: prefill_tokens,
+            worker_index: 0,
+            fallback_reason: None,
+            credited_prefix_tokens: None,
+            score: None,
+            affinity_outcome: None,
+            affinity: None,
+        };
+        ledger
+            .admit_with(
+                |_| {
+                    Some(PdSelection {
+                        prefill: decision.clone(),
+                        decode: decision,
+                    })
+                },
+                reserve_decode,
+            )
+            .unwrap()
+            .1
+    }
+
     #[test]
     fn bypass_rejects_other_pending_and_active_decode_requests() {
         let endpoint = PdEndpoint {
             http_url: "http://worker".into(),
             dp_rank: None,
-        };
-        let decision = StageDecision {
-            fallback_reason: None,
-            credited_prefix_tokens: None,
-            worker_index: 0,
-            endpoint: endpoint.clone(),
-            score: None,
-            new_prefill_tokens: Some(8),
-            affinity_outcome: None,
-            affinity: None,
-        };
-        let select = || {
-            Some(PdSelection {
-                prefill: decision.clone(),
-                decode: decision.clone(),
-            })
         };
         let bypass = PrefillBypass::from_config(PdPrefillBypassConfig {
             policy: Some(PdPrefillBypassPolicy::ShortSuffix),
@@ -1196,9 +1187,12 @@ mod tests {
 
         for reservation in [DecodeReservation::Deferred, DecodeReservation::Held] {
             let ledger = PdLoadManager::default();
-            let (_, attempt) = ledger
-                .admit_with(|_| select(), matches!(reservation, DecodeReservation::Held))
-                .unwrap();
+            let attempt = admit(
+                &ledger,
+                &endpoint,
+                Some(8),
+                matches!(reservation, DecodeReservation::Held),
+            );
             let allowed = || {
                 let check = |loads: &Loads| {
                     load_allows(
@@ -1221,13 +1215,19 @@ mod tests {
                         });
                         allowed
                     }
-                    DecodeReservation::Held => attempt.check_reserved_decode(&endpoint, check),
+                    DecodeReservation::Held => {
+                        attempt.check_decode_reservation(Some(&endpoint), check)
+                    }
                 }
             };
-            let idle = || reservation.is_idle(ledger.decode_load(&endpoint));
+            let idle = || {
+                attempt.check_decode_reservation(reservation.endpoint(&endpoint), |loads| {
+                    reservation.is_idle(loads, &endpoint)
+                })
+            };
             assert!(idle());
             assert!(allowed());
-            let (_, other) = ledger.admit(|_| select()).unwrap();
+            let other = admit(&ledger, &endpoint, Some(8), true);
             assert!(!idle());
             assert!(!allowed(), "another pending Decode must block bypass");
             other.begin_decode();
@@ -1246,30 +1246,6 @@ mod tests {
             dp_rank: None,
         };
         let ledger = PdLoadManager::default();
-        let admit = |new_prefill_tokens| {
-            let decision = StageDecision {
-                endpoint: endpoint.clone(),
-                new_prefill_tokens,
-                worker_index: 0,
-                fallback_reason: None,
-                credited_prefix_tokens: None,
-                score: None,
-                affinity_outcome: None,
-                affinity: None,
-            };
-            ledger
-                .admit_with(
-                    |_| {
-                        Some(PdSelection {
-                            prefill: decision.clone(),
-                            decode: decision,
-                        })
-                    },
-                    false,
-                )
-                .unwrap()
-                .1
-        };
         let bypass = PrefillBypass::from_config(PdPrefillBypassConfig {
             policy: Some(PdPrefillBypassPolicy::BusyPrefill),
             p_busy_token_ratio: Some(0.8),
@@ -1278,33 +1254,28 @@ mod tests {
         .unwrap()
         .unwrap();
         let allowed = |attempt: &PdAttempt| {
-            let mut allowed = false;
-            ledger.commit_decode(attempt, |loads| {
-                allowed = load_allows(
-                    &bypass,
-                    loads,
-                    Some((&endpoint, 10)),
-                    &endpoint,
-                    DecodeReservation::Deferred,
-                    PrefillEstimate {
-                        prompt_tokens: 10,
-                        remaining_tokens: 8,
-                    },
-                    attempt.prefill_token_charge(),
-                );
-                None
-            });
-            allowed
+            load_allows(
+                &bypass,
+                &ledger.snapshot(),
+                Some((&endpoint, 10)),
+                &endpoint,
+                DecodeReservation::Deferred,
+                PrefillEstimate {
+                    prompt_tokens: 10,
+                    remaining_tokens: 8,
+                },
+                attempt.prefill_token_charge(),
+            )
         };
 
-        let attempt = admit(Some(9));
-        let short = admit(Some(2));
+        let attempt = admit(&ledger, &endpoint, Some(9), false);
+        let short = admit(&ledger, &endpoint, Some(2), false);
         assert!(!allowed(&attempt));
         short.release();
 
-        let long = admit(Some(9));
+        let long = admit(&ledger, &endpoint, Some(9), false);
         assert!(allowed(&attempt));
-        let unknown = admit(None);
+        let unknown = admit(&ledger, &endpoint, None, false);
         assert!(!allowed(&attempt));
 
         attempt.release();
