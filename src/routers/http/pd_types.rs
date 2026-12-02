@@ -281,6 +281,14 @@ pub struct PdLoadManager {
 }
 
 impl PdLoadManager {
+    pub(super) fn decode_load(&self, endpoint: &PdEndpoint) -> PdLoadSample {
+        self.loads
+            .lock()
+            .get(&(Stage::Decode, endpoint.clone()))
+            .copied()
+            .unwrap_or_default()
+    }
+
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn snapshot(&self) -> Loads {

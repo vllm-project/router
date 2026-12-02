@@ -19,7 +19,7 @@ use super::super::{
     dp_utils,
     pd_kv_state::PdKvState,
     pd_router::select_decode_stage,
-    pd_types::{error_chain, Loads, PdAttempt, PdEndpoint, Stage},
+    pd_types::{error_chain, Loads, PdAttempt, PdEndpoint, PdLoadSample, Stage},
 };
 use super::{
     grpc_decode_outcome, own_grpc_decode, read_response_body, record_grpc_decode_stream_failure,
@@ -603,6 +603,17 @@ impl VllmPDRouter {
         {
             return None;
         }
+        let endpoint = PdEndpoint::for_worker(pair.decode.as_ref());
+        let reservation = if pair.commit.is_some() {
+            DecodeReservation::Deferred
+        } else {
+            DecodeReservation::Held
+        };
+        // Skip worker preparation when Decode is busy. The commit rechecks under the load lock.
+        if !reservation.is_idle(self.pd_router.pd_load.decode_load(&endpoint)) {
+            return None;
+        }
+
         let policy = self.policy_registry.get_decode_policy();
         let (estimate, revision) =
             prepare_estimate(state, pair.decode.as_ref(), policy.as_ref(), input).await?;
@@ -616,7 +627,6 @@ impl VllmPDRouter {
             DecodePoolSource::Registry
         };
         let model = request.get("model").and_then(Value::as_str);
-        let endpoint = PdEndpoint::for_worker(pair.decode.as_ref());
         let mut candidates = self.live_decode_candidates(pool);
         Self::retain_commit_candidates(&mut candidates, model, Some(&endpoint));
         let worker = candidates
@@ -627,7 +637,7 @@ impl VllmPDRouter {
             .prefill_capacity(pair.prefill.as_ref())
             .map(|capacity| (&prefill_endpoint, capacity));
         let attempt = pair.attempt;
-        let allows = |loads: &Loads, reservation| {
+        let allows = |loads: &Loads| {
             state.local_prefill_revision(worker.as_ref()) == Some(revision)
                 && load_allows(
                     feature,
@@ -644,15 +654,13 @@ impl VllmPDRouter {
             let candidates = std::slice::from_ref(&worker);
             let context = commit.policy_context(request);
             let decision = self.pd_router.pd_load.commit_decode(attempt, |loads| {
-                if !allows(loads, DecodeReservation::Deferred) {
+                if !allows(loads) {
                     return None;
                 }
                 select_decode_stage(loads, candidates, policy.as_ref(), &context)
             })?;
             commit.attach_committed_worker(attempt, &decision, candidates)?;
-        } else if !attempt
-            .check_reserved_decode(&endpoint, |loads| allows(loads, DecodeReservation::Held))
-        {
+        } else if !attempt.check_reserved_decode(&endpoint, allows) {
             return None;
         }
 
@@ -766,6 +774,14 @@ enum DecodeReservation {
     Held,
 }
 
+impl DecodeReservation {
+    fn is_idle(self, load: PdLoadSample) -> bool {
+        // A held reservation is this request's own pending slot.
+        let own_pending = usize::from(matches!(self, Self::Held));
+        load.active_decode_requests == 0 && load.pending_decode_requests == own_pending
+    }
+}
+
 fn load_allows(
     feature: &PrefillBypass,
     loads: &Loads,
@@ -779,10 +795,7 @@ fn load_allows(
         .get(&(Stage::Decode, decode.clone()))
         .copied()
         .unwrap_or_default();
-    // A held reservation is this request's own pending slot.
-    let own_pending = usize::from(matches!(reservation, DecodeReservation::Held));
-    let decode_idle = decode_load.active_decode_requests == 0
-        && decode_load.pending_decode_requests == own_pending;
+    let decode_idle = reservation.is_idle(decode_load);
     // A missing charge for this request does not obscure known work from others.
     let prefill_token_ratio = prefill.and_then(|(endpoint, capacity)| {
         let load = loads.get(&(Stage::Prefill, endpoint.clone()))?;
@@ -1161,12 +1174,17 @@ mod tests {
                     DecodeReservation::Held => attempt.check_reserved_decode(&endpoint, check),
                 }
             };
+            let idle = || reservation.is_idle(ledger.decode_load(&endpoint));
+            assert!(idle());
             assert!(allowed());
             let (_, other) = ledger.admit(|_| select()).unwrap();
+            assert!(!idle());
             assert!(!allowed(), "another pending Decode must block bypass");
             other.begin_decode();
+            assert!(!idle());
             assert!(!allowed(), "another active Decode must block bypass");
             other.release();
+            assert!(idle());
             assert!(allowed());
         }
     }
