@@ -3,6 +3,7 @@ use crate::config::validation::ConfigValidator;
 pub use crate::kv_index::config::{PdKvEventSources, StaticKvEventSources};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU16;
 
 use crate::program_scheduling::{
     CapacityRepairPolicy, DecodeThroughputModel, PrefillCostModel, ProgramBindingStrategy,
@@ -17,6 +18,9 @@ pub struct RouterConfig {
     pub epd: Option<EpdConfig>,
     /// Routing mode configuration
     pub mode: RoutingMode,
+    /// Shared HTTP metrics port on registered gRPC worker hosts. None disables scraping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc_worker_metrics_port: Option<NonZeroU16>,
     /// Statically configured KV event sources, keyed by prefill base URL.
     /// Workers listed here skip HTTP control-plane discovery and probing.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -1392,6 +1396,7 @@ impl Default for RouterConfig {
             mode: RoutingMode::Regular {
                 worker_urls: vec![],
             },
+            grpc_worker_metrics_port: None,
             pd_kv_event_sources: HashMap::new(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
@@ -2288,6 +2293,7 @@ mod tests {
                 decode_policy: None,
                 discovery_address: None,
             },
+            grpc_worker_metrics_port: None,
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
@@ -2356,6 +2362,7 @@ mod tests {
                     "http://worker3:8000".to_string(),
                 ],
             },
+            grpc_worker_metrics_port: None,
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
@@ -2425,6 +2432,7 @@ mod tests {
             mode: RoutingMode::Regular {
                 worker_urls: vec!["http://worker1".to_string()],
             },
+            grpc_worker_metrics_port: None,
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,

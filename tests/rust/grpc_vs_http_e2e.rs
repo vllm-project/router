@@ -35,6 +35,7 @@ fn test_config(worker_urls: Vec<String>) -> RouterConfig {
     RouterConfig {
         epd: None,
         mode: RoutingMode::Regular { worker_urls },
+        grpc_worker_metrics_port: None,
         pd_kv_event_sources: Default::default(),
         pd_worker_pairs: Default::default(),
         kv_event_strict_recovery: false,
