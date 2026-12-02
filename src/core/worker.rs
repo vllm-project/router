@@ -1,5 +1,4 @@
 use super::{CircuitBreaker, CircuitBreakerConfig, WorkerError, WorkerResult};
-use crate::grpc::VllmSchedulerClient;
 use crate::metrics::RouterMetrics;
 use async_trait::async_trait;
 use futures;
@@ -7,7 +6,6 @@ use serde_json;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
-use tokio::sync::Mutex;
 
 // Shared HTTP client for worker operations (health checks, server info, etc.)
 static WORKER_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
@@ -16,6 +14,22 @@ static WORKER_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .build()
         .expect("Failed to create worker HTTP client")
 });
+
+pub(crate) const UNLABELED_WORKER_MODEL_ID: &str = "unknown";
+
+/// GET request to a worker, with the router's API key as a bearer token when
+/// one is configured.
+pub(crate) fn worker_get(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let request = client.get(url);
+    match api_key {
+        Some(key) => request.bearer_auth(key),
+        None => request,
+    }
+}
 
 /// Core worker abstraction that represents a backend service
 #[async_trait]
@@ -26,7 +40,7 @@ pub trait Worker: Send + Sync + fmt::Debug {
     /// Get the worker's type (Regular, Prefill, or Decode)
     fn worker_type(&self) -> WorkerType;
 
-    /// Get the worker's connection mode (HTTP or gRPC)
+    /// Get the worker's connection mode
     fn connection_mode(&self) -> ConnectionMode;
 
     /// Check if the worker is currently healthy
@@ -60,10 +74,17 @@ pub trait Worker: Send + Sync + fmt::Debug {
     /// Decrement the load counter
     fn decrement_load(&self);
 
-    /// Reset the load counter to 0 (for sync/recovery)
+    /// Reset the load counter to 0 for explicit recovery after active requests drain.
+    /// Health checks must not call this: active guards still own their reservations.
     fn reset_load(&self) {
         // Default implementation - does nothing
         // Workers that track load should override this
+    }
+
+    /// Load state used by the registry to keep the URL gauge across replacements.
+    #[doc(hidden)]
+    fn load_state(&self) -> Option<&WorkerLoad> {
+        None
     }
 
     /// Get the number of processed requests
@@ -164,7 +185,7 @@ pub trait Worker: Send + Sync + fmt::Debug {
     // - async fn discover_metadata(&mut self) -> Result<(), Error>
     //   Query /get_server_info and populate metadata labels with model_id, priority, cost, etc.
     // - async fn validate_configuration(&self) -> Result<(), Error>
-    //   Ensure worker has required configuration for its mode (e.g., tokenizer for gRPC)
+    //   Ensure worker has required configuration for its mode
     // - Make worker creation async to allow metadata discovery during initialization
     //
     // This way service discovery just calls router.add_worker() and the worker
@@ -176,7 +197,7 @@ pub trait Worker: Send + Sync + fmt::Debug {
             .labels
             .get("model_id")
             .map(|s| s.as_str())
-            .unwrap_or("unknown")
+            .unwrap_or(UNLABELED_WORKER_MODEL_ID)
     }
 
     /// Get the priority of this worker (higher value = higher priority)
@@ -196,22 +217,6 @@ pub trait Worker: Send + Sync + fmt::Debug {
             .and_then(|s| s.parse().ok())
             .unwrap_or(1.0)
     }
-
-    /// Get the tokenizer path for this worker (gRPC mode only)
-    fn tokenizer_path(&self) -> Option<&str> {
-        self.metadata()
-            .labels
-            .get("tokenizer_path")
-            .map(|s| s.as_str())
-    }
-
-    /// Get the chat template for this worker (gRPC mode only)
-    fn chat_template(&self) -> Option<&str> {
-        self.metadata()
-            .labels
-            .get("chat_template")
-            .map(|s| s.as_str())
-    }
 }
 
 /// Connection mode for worker communication
@@ -219,21 +224,15 @@ pub trait Worker: Send + Sync + fmt::Debug {
 pub enum ConnectionMode {
     /// HTTP/REST connection
     Http,
-    /// gRPC connection
-    Grpc {
-        /// Optional port for gRPC endpoint (if different from URL)
-        port: Option<u16>,
-    },
+    /// vLLM rust Inference gRPC (`grpc://host:port`)
+    Grpc,
 }
 
 impl fmt::Display for ConnectionMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ConnectionMode::Http => write!(f, "HTTP"),
-            ConnectionMode::Grpc { port } => match port {
-                Some(p) => write!(f, "gRPC(port:{})", p),
-                None => write!(f, "gRPC"),
-            },
+            ConnectionMode::Grpc => write!(f, "gRPC"),
         }
     }
 }
@@ -307,34 +306,108 @@ pub struct WorkerMetadata {
     pub health_config: HealthConfig,
 }
 
+/// Per-instance load, with a gauge shared by registered generations of a URL.
+#[doc(hidden)]
+pub struct WorkerLoad {
+    counter: AtomicUsize,
+    key: metrics::Key,
+    // Serialize local transitions with attaching this instance to a URL gauge.
+    // None in the shared total means the URL was removed from the registry.
+    gauge: parking_lot::Mutex<Arc<parking_lot::Mutex<Option<usize>>>>,
+}
+
+impl WorkerLoad {
+    fn new(url: &str) -> Self {
+        Self {
+            counter: AtomicUsize::new(0),
+            key: RouterMetrics::worker_load_key(url),
+            gauge: parking_lot::Mutex::new(Arc::new(parking_lot::Mutex::new(Some(0)))),
+        }
+    }
+
+    fn current(&self) -> usize {
+        self.counter.load(Ordering::Relaxed)
+    }
+
+    fn update(&self, change: impl FnOnce(usize) -> Option<usize>) {
+        let gauge = self.gauge.lock();
+        let previous = self.current();
+        if let Some(load) = change(previous) {
+            self.counter.store(load, Ordering::Relaxed);
+            if let Some(total) = gauge.lock().as_mut() {
+                *total = *total - previous + load;
+                RouterMetrics::set_worker_load_by_key(&self.key, *total);
+            }
+        }
+    }
+
+    pub(super) fn register(&self, previous: Option<&Self>) {
+        let previous_gauge = previous
+            .filter(|previous| !std::ptr::eq(*previous, self))
+            .map(|previous| previous.gauge.lock().clone());
+        let mut gauge = self.gauge.lock();
+        if let Some(previous_gauge) = previous_gauge {
+            if !Arc::ptr_eq(&gauge, &previous_gauge) {
+                let mut shared = previous_gauge.lock();
+                let total = shared
+                    .as_mut()
+                    .expect("registered worker has an active gauge");
+                *total += self.current();
+                RouterMetrics::set_worker_load_by_key(&self.key, *total);
+                drop(shared);
+                *gauge = previous_gauge;
+                return;
+            }
+        }
+        let shared = gauge.lock();
+        if let Some(total) = *shared {
+            RouterMetrics::set_worker_load_by_key(&self.key, total);
+        } else {
+            drop(shared);
+            let load = self.current();
+            *gauge = Arc::new(parking_lot::Mutex::new(Some(load)));
+            RouterMetrics::set_worker_load_by_key(&self.key, load);
+        }
+    }
+
+    pub(super) fn retire(&self) {
+        let gauge = self.gauge.lock();
+        let mut total = gauge.lock();
+        if total.take().is_some() {
+            RouterMetrics::set_worker_load_by_key(&self.key, 0);
+        }
+    }
+}
+
 /// Basic worker implementation
 #[derive(Clone)]
 pub struct BasicWorker {
     metadata: WorkerMetadata,
-    load_counter: Arc<AtomicUsize>,
+    dp_size: Option<usize>,
+    api_key: Option<Arc<str>>,
+    load: Arc<WorkerLoad>,
     processed_counter: Arc<AtomicUsize>,
     healthy: Arc<AtomicBool>,
     consecutive_failures: Arc<AtomicUsize>,
     consecutive_successes: Arc<AtomicUsize>,
     circuit_breaker: CircuitBreaker,
-    /// Optional gRPC client for gRPC workers
-    grpc_client: Option<Arc<Mutex<VllmSchedulerClient>>>,
 }
 
 impl fmt::Debug for BasicWorker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BasicWorker")
             .field("metadata", &self.metadata)
+            .field("dp_size", &self.dp_size)
             .field("healthy", &self.healthy.load(Ordering::Relaxed))
             .field("circuit_breaker", &self.circuit_breaker)
-            .field("has_grpc_client", &self.grpc_client.is_some())
             .finish()
     }
 }
 
 impl BasicWorker {
     pub fn new(url: String, worker_type: WorkerType) -> Self {
-        Self::with_connection_mode(url, worker_type, ConnectionMode::Http)
+        let connection_mode = crate::backend::connection_mode_from_url(&url);
+        Self::with_connection_mode(url, worker_type, connection_mode)
     }
 
     pub fn with_connection_mode(
@@ -352,13 +425,14 @@ impl BasicWorker {
 
         Self {
             metadata,
-            load_counter: Arc::new(AtomicUsize::new(0)),
+            dp_size: None,
+            api_key: None,
+            load: Arc::new(WorkerLoad::new(&url)),
             processed_counter: Arc::new(AtomicUsize::new(0)),
             healthy: Arc::new(AtomicBool::new(true)),
             consecutive_failures: Arc::new(AtomicUsize::new(0)),
             consecutive_successes: Arc::new(AtomicUsize::new(0)),
             circuit_breaker: CircuitBreaker::new(),
-            grpc_client: None,
         }
     }
 
@@ -367,19 +441,25 @@ impl BasicWorker {
         self
     }
 
+    /// Attach a known DP group size when this worker represents a single-rank endpoint.
+    pub fn with_dp_size(mut self, dp_size: usize) -> Self {
+        self.dp_size = Some(dp_size.max(1));
+        self
+    }
+
     pub fn with_health_config(mut self, config: HealthConfig) -> Self {
         self.metadata.health_config = config;
         self
     }
 
-    pub fn with_circuit_breaker_config(mut self, config: CircuitBreakerConfig) -> Self {
-        self.circuit_breaker = CircuitBreaker::with_config(config);
+    /// Set the API key sent as a bearer token on this worker's HTTP health checks.
+    pub fn with_worker_api_key(mut self, api_key: Option<Arc<str>>) -> Self {
+        self.api_key = api_key;
         self
     }
 
-    /// Set the gRPC client for gRPC workers
-    pub fn with_grpc_client(mut self, client: VllmSchedulerClient) -> Self {
-        self.grpc_client = Some(Arc::new(Mutex::new(client)));
+    pub fn with_circuit_breaker_config(mut self, config: CircuitBreakerConfig) -> Self {
+        self.circuit_breaker = CircuitBreaker::with_config(config);
         self
     }
 
@@ -431,7 +511,7 @@ impl Worker for BasicWorker {
     async fn check_health_async(&self) -> WorkerResult<()> {
         use std::time::Duration;
 
-        let health_result = match &self.metadata.connection_mode {
+        let health_result: Result<(), String> = match &self.metadata.connection_mode {
             ConnectionMode::Http => {
                 // Perform HTTP health check
                 let url = self.normalised_url()?;
@@ -439,91 +519,78 @@ impl Worker for BasicWorker {
                 let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
 
                 // Use the shared client with a custom timeout for this request
-                match WORKER_CLIENT.get(&health_url).timeout(timeout).send().await {
-                    Ok(response) => response.status().is_success(),
-                    Err(_) => false,
+                match worker_get(&WORKER_CLIENT, &health_url, self.api_key.as_deref())
+                    .timeout(timeout)
+                    .send()
+                    .await
+                {
+                    Ok(response) if response.status().is_success() => Ok(()),
+                    Ok(response) => Err(format!("HTTP health status {}", response.status())),
+                    Err(error) => Err(error.to_string()),
                 }
             }
-            ConnectionMode::Grpc { .. } => {
-                // Perform gRPC health check
-                if let Some(grpc_client) = &self.grpc_client {
-                    let mut client = grpc_client.lock().await;
-                    match client.health_check().await {
-                        Ok(response) => {
-                            tracing::debug!(
-                                "gRPC health check succeeded for {}: healthy={}",
-                                self.metadata.url,
-                                response.healthy
-                            );
-                            response.healthy
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "gRPC health check RPC failed for {}: {:?}",
-                                self.metadata.url,
-                                e
-                            );
-                            false
-                        }
-                    }
-                } else {
-                    tracing::error!("No gRPC client available for worker {}", self.metadata.url);
-                    false
-                }
+            ConnectionMode::Grpc => {
+                let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
+                crate::backend::check_grpc_health(self.url(), timeout).await
             }
         };
 
-        if health_result {
-            // Health check succeeded
-            self.consecutive_failures.store(0, Ordering::Release);
-            let successes = self.consecutive_successes.fetch_add(1, Ordering::AcqRel) + 1;
-
-            // Mark healthy if we've reached the success threshold
-            if !self.is_healthy()
-                && successes >= self.metadata.health_config.success_threshold as usize
-            {
-                self.set_healthy(true);
-                self.consecutive_successes.store(0, Ordering::Release);
-            }
-            Ok(())
-        } else {
-            // Health check failed
-            self.consecutive_successes.store(0, Ordering::Release);
-            let failures = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
-
-            // Mark unhealthy if we've reached the failure threshold
-            if self.is_healthy()
-                && failures >= self.metadata.health_config.failure_threshold as usize
-            {
-                self.set_healthy(false);
+        match health_result {
+            Ok(()) => {
+                // Health check succeeded
                 self.consecutive_failures.store(0, Ordering::Release);
-            }
+                let successes = self.consecutive_successes.fetch_add(1, Ordering::AcqRel) + 1;
 
-            Err(WorkerError::HealthCheckFailed {
-                url: self.metadata.url.clone(),
-                reason: format!("Health check failed (consecutive failures: {})", failures),
-            })
+                // Mark healthy if we've reached the success threshold
+                if !self.is_healthy()
+                    && successes >= self.metadata.health_config.success_threshold as usize
+                {
+                    self.set_healthy(true);
+                    self.consecutive_successes.store(0, Ordering::Release);
+                }
+                Ok(())
+            }
+            Err(reason) => {
+                // Health check failed
+                self.consecutive_successes.store(0, Ordering::Release);
+                let failures = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
+
+                // Mark unhealthy if we've reached the failure threshold
+                if self.is_healthy()
+                    && failures >= self.metadata.health_config.failure_threshold as usize
+                {
+                    // Logged once per transition; a rejected key shows as 401.
+                    tracing::warn!("Worker {} marked unhealthy: {}", self.metadata.url, reason);
+                    self.set_healthy(false);
+                    self.consecutive_failures.store(0, Ordering::Release);
+                }
+
+                Err(WorkerError::HealthCheckFailed {
+                    url: self.metadata.url.clone(),
+                    reason: format!("{} (consecutive failures: {})", reason, failures),
+                })
+            }
         }
     }
 
     fn load(&self) -> usize {
-        self.load_counter.load(Ordering::Relaxed)
+        self.load.current()
     }
 
     fn increment_load(&self) {
-        self.load_counter.fetch_add(1, Ordering::Relaxed);
+        self.load.update(|load| Some(load + 1));
     }
 
     fn decrement_load(&self) {
-        self.load_counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_sub(1)
-            })
-            .ok();
+        self.load.update(|load| load.checked_sub(1));
     }
 
     fn reset_load(&self) {
-        self.load_counter.store(0, Ordering::Relaxed);
+        self.load.update(|_| Some(0));
+    }
+
+    fn load_state(&self) -> Option<&WorkerLoad> {
+        Some(&self.load)
     }
 
     fn processed_requests(&self) -> usize {
@@ -540,6 +607,10 @@ impl Worker for BasicWorker {
 
     fn circuit_breaker(&self) -> &CircuitBreaker {
         &self.circuit_breaker
+    }
+
+    fn dp_size(&self) -> Option<usize> {
+        self.dp_size
     }
 }
 
@@ -580,6 +651,19 @@ impl DPAwareWorker {
     /// Configure health check settings for this worker
     pub fn with_health_config(mut self, config: HealthConfig) -> Self {
         self.base_worker = self.base_worker.with_health_config(config);
+        self
+    }
+
+    /// Set the API key sent as a bearer token on this worker's HTTP health checks.
+    pub fn with_worker_api_key(mut self, api_key: Option<Arc<str>>) -> Self {
+        self.base_worker = self.base_worker.with_worker_api_key(api_key);
+        self
+    }
+
+    /// Copy the served-model labels of the base URL onto every DP rank: the
+    /// ranks share one engine, so they serve the same names.
+    pub fn with_labels(mut self, labels: std::collections::HashMap<String, String>) -> Self {
+        self.base_worker.metadata.labels.extend(labels);
         self
     }
 }
@@ -625,6 +709,10 @@ impl Worker for DPAwareWorker {
 
     fn reset_load(&self) {
         self.base_worker.reset_load();
+    }
+
+    fn load_state(&self) -> Option<&WorkerLoad> {
+        self.base_worker.load_state()
     }
 
     fn processed_requests(&self) -> usize {
@@ -752,28 +840,6 @@ impl WorkerFactory {
             decode_urls.into_iter().map(Self::create_decode).collect();
 
         (regular_workers, prefill_workers, decode_workers)
-    }
-
-    /// Create a gRPC worker
-    pub fn create_grpc(url: String, worker_type: WorkerType, port: Option<u16>) -> Box<dyn Worker> {
-        Box::new(BasicWorker::with_connection_mode(
-            url,
-            worker_type,
-            ConnectionMode::Grpc { port },
-        ))
-    }
-
-    /// Create a gRPC worker with custom circuit breaker configuration
-    pub fn create_grpc_with_config(
-        url: String,
-        worker_type: WorkerType,
-        port: Option<u16>,
-        circuit_breaker_config: CircuitBreakerConfig,
-    ) -> Box<dyn Worker> {
-        Box::new(
-            BasicWorker::with_connection_mode(url, worker_type, ConnectionMode::Grpc { port })
-                .with_circuit_breaker_config(circuit_breaker_config),
-        )
     }
 
     /// Create a regular worker with custom labels (for multi-router support)
@@ -970,10 +1036,6 @@ pub fn start_health_checker(
         let mut interval =
             tokio::time::interval(tokio::time::Duration::from_secs(check_interval_secs));
 
-        // Counter for periodic load reset (every 10 health check cycles)
-        let mut check_count = 0u64;
-        const LOAD_RESET_INTERVAL: u64 = 10;
-
         loop {
             interval.tick().await;
 
@@ -983,8 +1045,6 @@ pub fn start_health_checker(
                 break;
             }
 
-            check_count += 1;
-
             // Check health of all workers
             let workers_to_check = match workers.read() {
                 Ok(guard) => guard.clone(),
@@ -993,22 +1053,6 @@ pub fn start_health_checker(
                     continue;
                 }
             };
-
-            // Periodically reset load counters to prevent drift
-            // Only do this when we believe all workers should be idle
-            if check_count.is_multiple_of(LOAD_RESET_INTERVAL) {
-                let max_load = workers_to_check.iter().map(|w| w.load()).max().unwrap_or(0);
-                // Only reset if load appears to be very low (likely drift)
-                if max_load <= 2 {
-                    tracing::debug!(
-                        "Resetting load counters to prevent drift (max_load: {})",
-                        max_load
-                    );
-                    for worker in &workers_to_check {
-                        worker.reset_load();
-                    }
-                }
-            }
 
             // Perform health checks concurrently
             let health_checks = workers_to_check.iter().map(|worker| {
@@ -1042,11 +1086,385 @@ pub fn start_health_checker(
     HealthChecker { handle, shutdown }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use std::thread;
     use std::time::Duration;
+
+    struct BlockingGauge {
+        value: AtomicUsize,
+        blocked_once: AtomicBool,
+        first_entered: std::sync::mpsc::SyncSender<()>,
+        second_entered: std::sync::mpsc::SyncSender<()>,
+        release_first: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl metrics::GaugeFn for BlockingGauge {
+        fn increment(&self, _: f64) {
+            unreachable!()
+        }
+        fn decrement(&self, _: f64) {
+            unreachable!()
+        }
+        fn set(&self, value: f64) {
+            if value == 1.0 && !self.blocked_once.swap(true, Ordering::SeqCst) {
+                self.first_entered.send(()).unwrap();
+                self.release_first
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            } else if value == 2.0 {
+                self.second_entered.send(()).unwrap();
+            }
+            self.value.store(value as usize, Ordering::SeqCst);
+        }
+    }
+    struct Recorder(Arc<BlockingGauge>);
+    impl metrics::Recorder for Recorder {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            metrics::Counter::noop()
+        }
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+        fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            if key.name() == "vllm_router_worker_load" {
+                metrics::Gauge::from_arc(self.0.clone())
+            } else {
+                metrics::Gauge::noop()
+            }
+        }
+    }
+
+    /// The load gauge is the only externally visible signal for load-accounting
+    /// drift; it must follow every transition of the counter.
+    #[test]
+    fn worker_load_gauge_tracks_every_transition() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://gauge-worker:8000".to_string(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let rendered_load = |handle: &metrics_exporter_prometheus::PrometheusHandle| {
+            handle
+                .render()
+                .lines()
+                .find(|line| line.starts_with("vllm_router_worker_load{"))
+                .map(str::to_string)
+        };
+
+        assert!(
+            rendered_load(&handle).is_none(),
+            "an untouched worker must not publish a load sample"
+        );
+
+        worker.decrement_load();
+        assert!(
+            rendered_load(&handle).is_none(),
+            "decrement at zero must not publish"
+        );
+        worker.increment_load();
+        worker.increment_load();
+        assert_eq!(
+            rendered_load(&handle).as_deref(),
+            Some("vllm_router_worker_load{worker=\"http://gauge-worker:8000\"} 2")
+        );
+
+        worker.decrement_load();
+        assert_eq!(
+            rendered_load(&handle).as_deref(),
+            Some("vllm_router_worker_load{worker=\"http://gauge-worker:8000\"} 1")
+        );
+
+        worker.decrement_load();
+        assert_eq!(
+            rendered_load(&handle).as_deref(),
+            Some("vllm_router_worker_load{worker=\"http://gauge-worker:8000\"} 0")
+        );
+
+        // A saturating decrement at zero releases nothing and must keep the
+        // published load at zero rather than going negative.
+        worker.decrement_load();
+        assert_eq!(
+            rendered_load(&handle).as_deref(),
+            Some("vllm_router_worker_load{worker=\"http://gauge-worker:8000\"} 0")
+        );
+        assert_eq!(worker.load(), 0);
+        worker.increment_load();
+        worker.reset_load();
+        assert_eq!(worker.load(), 0);
+        assert_eq!(
+            rendered_load(&handle).as_deref(),
+            Some("vllm_router_worker_load{worker=\"http://gauge-worker:8000\"} 0")
+        );
+    }
+
+    #[test]
+    fn worker_load_gauge_stays_current_when_clones_publish_concurrently() {
+        let (first_tx, first_rx) = std::sync::mpsc::sync_channel(1);
+        let (second_tx, second_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let gauge = Arc::new(BlockingGauge {
+            value: AtomicUsize::new(0),
+            blocked_once: AtomicBool::new(false),
+            first_entered: first_tx,
+            second_entered: second_tx,
+            release_first: std::sync::Mutex::new(release_rx),
+        });
+        let recorder = Recorder(gauge.clone());
+        let worker = BasicWorker::new("http://concurrent-gauge:8000".into(), WorkerType::Regular);
+        let worker_clone = worker.clone();
+        std::thread::scope(|scope| {
+            let first =
+                scope.spawn(|| metrics::with_local_recorder(&recorder, || worker.increment_load()));
+            first_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let second = scope.spawn(|| {
+                metrics::with_local_recorder(&recorder, || worker_clone.increment_load())
+            });
+            // Without publication ordering the second sample overtakes the blocked
+            // first one. With ordering, it waits until the first is released.
+            let _ = second_rx.recv_timeout(Duration::from_millis(100));
+            release_tx.send(()).unwrap();
+            first.join().unwrap();
+            second.join().unwrap();
+        });
+        assert_eq!(worker.load(), 2);
+        assert_eq!(gauge.value.load(Ordering::SeqCst), worker.load());
+    }
+
+    #[test]
+    fn worker_replacement_waits_for_in_progress_load_publication() {
+        let (first_tx, first_rx) = std::sync::mpsc::sync_channel(1);
+        let (second_tx, _) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let gauge = Arc::new(BlockingGauge {
+            value: AtomicUsize::new(0),
+            blocked_once: AtomicBool::new(false),
+            first_entered: first_tx,
+            second_entered: second_tx,
+            release_first: std::sync::Mutex::new(release_rx),
+        });
+        let recorder = Recorder(gauge.clone());
+        let registry = super::super::WorkerRegistry::new();
+        let old = Arc::new(BasicWorker::new(
+            "http://replacement-gauge:8000".into(),
+            WorkerType::Regular,
+        ));
+        registry.register(old.clone());
+        // The next release publishes 1 and blocks inside the recorder.
+        old.increment_load();
+        old.increment_load();
+        let current = Arc::new(BasicWorker::new(old.url().into(), WorkerType::Regular));
+        let (registered_tx, registered_rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::scope(|scope| {
+            let release =
+                scope.spawn(|| metrics::with_local_recorder(&recorder, || old.decrement_load()));
+            first_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let replace = scope.spawn(|| {
+                metrics::with_local_recorder(&recorder, || {
+                    registry.register(current.clone());
+                    registered_tx.send(()).unwrap();
+                })
+            });
+            let completed_while_old_write_blocked =
+                registered_rx.recv_timeout(Duration::from_millis(100));
+            release_tx.send(()).unwrap();
+            release.join().unwrap();
+            replace.join().unwrap();
+            assert!(completed_while_old_write_blocked.is_err());
+        });
+        assert_eq!(old.load(), 1);
+        assert_eq!(current.load(), 0);
+        assert_eq!(gauge.value.load(Ordering::SeqCst), 1);
+        // A later old release subtracts only its own reservation.
+        metrics::with_local_recorder(&recorder, || old.decrement_load());
+        assert_eq!(old.load(), 0);
+        assert_eq!(gauge.value.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn same_worker_metadata_replacement_keeps_indexes_visible() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (unused_tx, _) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let recorder = Recorder(Arc::new(BlockingGauge {
+            value: AtomicUsize::new(0),
+            blocked_once: AtomicBool::new(false),
+            first_entered: entered_tx,
+            second_entered: unused_tx,
+            release_first: std::sync::Mutex::new(release_rx),
+        }));
+        let registry = super::super::WorkerRegistry::new();
+        let decode_worker = |url: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorker::new(url.into(), WorkerType::Decode).with_labels(
+                    std::collections::HashMap::from([("model_id".into(), "model-a".into())]),
+                ),
+            )
+        };
+        let old = decode_worker("http://replacement:8000");
+        let current = decode_worker(old.url());
+        let id = registry.register(old.clone());
+        registry.register(Arc::new(
+            BasicWorker::with_connection_mode(
+                "grpc://other:8000".into(),
+                WorkerType::Regular,
+                ConnectionMode::Grpc,
+            )
+            .with_labels(std::collections::HashMap::from([(
+                "model_id".into(),
+                "model-b".into(),
+            )])),
+        ));
+        current.increment_load();
+
+        std::thread::scope(|scope| {
+            let replace = scope.spawn(|| {
+                metrics::with_local_recorder(&recorder, || registry.register(current.clone()))
+            });
+            // Inspect the routing pools while initial load publication is blocked.
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let has_model = registry.has_model("model-a");
+            let model_workers = registry.get_by_model_fast("model-a");
+            let decode_workers = registry.get_decode_workers();
+            let http_workers = registry.get_by_connection(&ConnectionMode::Http);
+            release_tx.send(()).unwrap();
+            assert_eq!(replace.join().unwrap(), id);
+            assert!(has_model, "routing must not fall back to the global pool");
+            assert_eq!(model_workers.len(), 1);
+            assert!(Arc::ptr_eq(&model_workers[0], &old));
+            assert_eq!(
+                decode_workers.len(),
+                1,
+                "readiness must see a Decode worker"
+            );
+            assert!(Arc::ptr_eq(&decode_workers[0], &old));
+            assert_eq!(http_workers.len(), 1, "the HTTP pool must stay visible");
+            assert!(Arc::ptr_eq(&http_workers[0], &old));
+        });
+
+        for indexed in [
+            registry.get_by_model_fast("model-a"),
+            registry.get_decode_workers(),
+            registry.get_by_connection(&ConnectionMode::Http),
+        ] {
+            assert_eq!(indexed.len(), 1);
+            assert!(Arc::ptr_eq(&indexed[0], &current));
+        }
+    }
+
+    #[test]
+    fn model_change_keeps_old_worker_routable_and_counts_admission_during_replacement() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (second_tx, _second_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let gauge = Arc::new(BlockingGauge {
+            value: AtomicUsize::new(0),
+            blocked_once: AtomicBool::new(false),
+            first_entered: entered_tx,
+            second_entered: second_tx,
+            release_first: std::sync::Mutex::new(release_rx),
+        });
+        let recorder = Recorder(gauge.clone());
+        let registry = super::super::WorkerRegistry::new();
+        let worker = |url: &str, model: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorker::new(url.into(), WorkerType::Decode).with_labels(
+                    std::collections::HashMap::from([("model_id".into(), model.into())]),
+                ),
+            )
+        };
+        let old = worker("http://model-handoff:8000", "a");
+        let replacement = worker(old.url(), "b");
+        let id = registry.register(old.clone());
+        registry.register(worker("http://other:8000", "unrelated"));
+        replacement.increment_load();
+
+        std::thread::scope(|scope| {
+            let replace = scope.spawn(|| {
+                metrics::with_local_recorder(&recorder, || registry.register(replacement.clone()))
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let has_old_model = registry.has_model("a");
+            let explicit = registry.get_by_model_fast("a");
+            let indexed_by_model = registry.get_by_model("a");
+            let active = registry.get(&id).unwrap();
+            let has_new_model = registry.has_model("b");
+            // Admit on the worker selected during the pause. A publication
+            // can wait on the recorder, but the reservation must survive cutover.
+            let selected = explicit.first().unwrap_or(&active).clone();
+            let recorder = &recorder;
+            let admit = scope.spawn(move || {
+                metrics::with_local_recorder(recorder, || selected.increment_load());
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while old.load() == 0 && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let admitted_before_cutover = old.load();
+            release_tx.send(()).unwrap();
+            assert_eq!(replace.join().unwrap(), id);
+            admit.join().unwrap();
+            assert!(
+                has_old_model,
+                "model A must not fall back to the global pool"
+            );
+            assert!(!has_new_model, "model B must not route before cutover");
+            assert!(Arc::ptr_eq(&active, &old));
+            for workers in [explicit, indexed_by_model] {
+                assert_eq!(workers.len(), 1);
+                assert!(Arc::ptr_eq(&workers[0], &old));
+            }
+            assert_eq!(admitted_before_cutover, 1);
+        });
+        assert!(!registry.has_model("a"));
+        let workers = registry.get_by_model_fast("b");
+        assert_eq!(workers.len(), 1);
+        assert!(Arc::ptr_eq(&workers[0], &replacement));
+        assert_eq!(old.load(), 1);
+        assert_eq!(replacement.load(), 1);
+        assert_eq!(gauge.value.load(Ordering::SeqCst), 2);
+        metrics::with_local_recorder(&recorder, || old.decrement_load());
+        assert_eq!(gauge.value.load(Ordering::SeqCst), 1);
+        metrics::with_local_recorder(&recorder, || replacement.decrement_load());
+        assert_eq!(gauge.value.load(Ordering::SeqCst), 0);
+    }
 
     // Test WorkerType
     #[test]
@@ -1166,6 +1584,19 @@ mod tests {
         assert_eq!(worker.metadata().health_config.timeout_secs, 15);
         assert_eq!(worker.metadata().health_config.check_interval_secs, 45);
         assert_eq!(worker.metadata().health_config.endpoint, "/custom-health");
+    }
+
+    #[test]
+    fn test_worker_api_key_is_redacted_from_debug_output() {
+        let api_key = "worker-secret";
+        let worker = BasicWorker::new("http://test:8080".to_string(), WorkerType::Regular)
+            .with_worker_api_key(Some(Arc::from(api_key)));
+        let dp_worker =
+            DPAwareWorker::new("http://test:8080".to_string(), 0, 2, WorkerType::Regular)
+                .with_worker_api_key(Some(Arc::from(api_key)));
+
+        assert!(!format!("{:?}", worker).contains(api_key));
+        assert!(!format!("{:?}", dp_worker).contains(api_key));
     }
 
     // Test Worker trait implementation
@@ -1532,8 +1963,7 @@ mod tests {
         let worker_clone = Arc::clone(&worker);
 
         // Use AssertUnwindSafe wrapper for the test
-        // This is safe because we're only testing the load counter behavior,
-        // not the grpc_client which is None for HTTP workers
+        // This is safe because we're only testing the load counter behavior.
         use std::panic::AssertUnwindSafe;
 
         // This will panic, but the guard should still clean up
@@ -2044,5 +2474,26 @@ mod tests {
             }
         );
         assert_eq!(workers[5].worker_type(), WorkerType::Decode);
+    }
+
+    #[test]
+    fn dp_aware_workers_keep_their_served_model_labels() {
+        // Every rank of a DP endpoint answers for the same engine, so the
+        // served-model labels probed from the base URL must survive onto each
+        // rank. Without them model_id stays "unknown" and an adapter name in
+        // `model` is mistaken for the base model.
+        let mut labels = std::collections::HashMap::new();
+        labels.insert("model_id".to_string(), "Qwen3.5-4B".to_string());
+        labels.insert("served_model_aliases".to_string(), "qwen".to_string());
+        let worker = DPAwareWorker::new("http://host:8000".to_string(), 1, 2, WorkerType::Regular)
+            .with_labels(std::collections::HashMap::from([(
+                "pool".into(),
+                "test".into(),
+            )]))
+            .with_labels(labels);
+        assert_eq!(worker.metadata().labels["pool"], "test");
+
+        assert_eq!(worker.model_id(), "Qwen3.5-4B");
+        assert_eq!(worker.metadata().labels["served_model_aliases"], "qwen");
     }
 }

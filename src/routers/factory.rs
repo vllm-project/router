@@ -1,13 +1,10 @@
 //! Factory for creating router instances
 
 use super::{
-    http::{
-        openai_router::OpenAIRouter, pd_router::PDRouter, router::Router,
-        vllm_pd_router::VllmPDRouter,
-    },
+    http::{openai_router::OpenAIRouter, router::Router, vllm_pd_router::VllmPDRouter},
     RouterTrait,
 };
-use crate::config::{ConnectionMode, PolicyConfig, RoutingMode};
+use crate::config::{PolicyConfig, RoutingMode};
 use crate::policies::PolicyFactory;
 use crate::server::AppContext;
 use std::sync::Arc;
@@ -18,93 +15,32 @@ pub struct RouterFactory;
 impl RouterFactory {
     /// Create a router instance from application context
     pub async fn create_router(ctx: &Arc<AppContext>) -> Result<Box<dyn RouterTrait>, String> {
-        // Check connection mode and route to appropriate implementation
-        match ctx.router_config.connection_mode {
-            ConnectionMode::Grpc => {
-                // Route to gRPC implementation based on routing mode
-                match &ctx.router_config.mode {
-                    RoutingMode::Regular { worker_urls } => {
-                        Self::create_grpc_router(worker_urls, &ctx.router_config.policy, ctx).await
-                    }
-                    RoutingMode::PrefillDecode {
-                        prefill_urls,
-                        decode_urls,
-                        prefill_policy,
-                        decode_policy,
-                    } => {
-                        Self::create_grpc_pd_router(
-                            prefill_urls,
-                            decode_urls,
-                            prefill_policy.as_ref(),
-                            decode_policy.as_ref(),
-                            &ctx.router_config.policy,
-                            ctx,
-                        )
-                        .await
-                    }
-                    RoutingMode::VllmPrefillDecode {
-                        prefill_urls: _,
-                        decode_urls: _,
-                        prefill_policy: _,
-                        decode_policy: _,
-                        discovery_address: _,
-                    } => Err("vLLM PD mode requires HTTP connection_mode".to_string()),
-                    RoutingMode::OpenAI { .. } => {
-                        Err("OpenAI mode requires HTTP connection_mode".to_string())
-                    }
-                }
+        match &ctx.router_config.mode {
+            RoutingMode::Regular { worker_urls } => {
+                Self::create_regular_router(worker_urls, ctx).await
             }
-            ConnectionMode::Http => {
-                // Route to HTTP implementation based on routing mode
-                match &ctx.router_config.mode {
-                    RoutingMode::Regular { worker_urls } => {
-                        Self::create_regular_router(worker_urls, ctx).await
-                    }
-                    RoutingMode::PrefillDecode {
-                        prefill_urls,
-                        decode_urls,
-                        prefill_policy,
-                        decode_policy,
-                    } => {
-                        tracing::info!(
-                            "Creating regular PDRouter with prefill_urls: {:?}, decode_urls: {:?}",
-                            prefill_urls,
-                            decode_urls
-                        );
-                        Self::create_pd_router(
-                            prefill_urls,
-                            decode_urls,
-                            prefill_policy.as_ref(),
-                            decode_policy.as_ref(),
-                            &ctx.router_config.policy,
-                            ctx,
-                        )
-                        .await
-                    }
-                    RoutingMode::VllmPrefillDecode {
-                        prefill_urls,
-                        decode_urls,
-                        prefill_policy,
-                        decode_policy,
-                        discovery_address,
-                    } => {
-                        tracing::info!("Creating VllmPDRouter with prefill_urls: {:?}, decode_urls: {:?}, discovery: {:?}",
-                                      prefill_urls, decode_urls, discovery_address);
-                        Self::create_vllm_pd_router(
-                            prefill_urls,
-                            decode_urls,
-                            discovery_address.clone(),
-                            prefill_policy.as_ref(),
-                            decode_policy.as_ref(),
-                            &ctx.router_config.policy,
-                            ctx,
-                        )
-                        .await
-                    }
-                    RoutingMode::OpenAI { worker_urls, .. } => {
-                        Self::create_openai_router(worker_urls.clone(), ctx).await
-                    }
-                }
+            RoutingMode::VllmPrefillDecode {
+                prefill_urls,
+                decode_urls,
+                prefill_policy,
+                decode_policy,
+                discovery_address,
+            } => {
+                tracing::info!("Creating VllmPDRouter with prefill_urls: {:?}, decode_urls: {:?}, discovery: {:?}",
+                              prefill_urls, decode_urls, discovery_address);
+                Self::create_vllm_pd_router(
+                    prefill_urls,
+                    decode_urls,
+                    discovery_address.clone(),
+                    prefill_policy.as_ref(),
+                    decode_policy.as_ref(),
+                    &ctx.router_config.policy,
+                    ctx,
+                )
+                .await
+            }
+            RoutingMode::OpenAI { worker_urls, .. } => {
+                Self::create_openai_router(worker_urls.clone(), ctx).await
             }
         }
     }
@@ -120,31 +56,6 @@ impl RouterFactory {
         Ok(Box::new(router))
     }
 
-    /// Create a PD router with injected policy
-    pub async fn create_pd_router(
-        prefill_urls: &[(String, Option<u16>)],
-        decode_urls: &[String],
-        prefill_policy_config: Option<&PolicyConfig>,
-        decode_policy_config: Option<&PolicyConfig>,
-        main_policy_config: &PolicyConfig,
-        ctx: &Arc<AppContext>,
-    ) -> Result<Box<dyn RouterTrait>, String> {
-        // Initialize policies in PolicyRegistry - use specific policies if provided, otherwise fall back to main policy
-        let prefill_policy =
-            PolicyFactory::create_from_config(prefill_policy_config.unwrap_or(main_policy_config));
-        let decode_policy =
-            PolicyFactory::create_from_config(decode_policy_config.unwrap_or(main_policy_config));
-
-        // Set the prefill and decode policies in the registry
-        ctx.policy_registry.set_prefill_policy(prefill_policy);
-        ctx.policy_registry.set_decode_policy(decode_policy);
-
-        // Create PD router with context (policies are in PolicyRegistry)
-        let router = PDRouter::new(prefill_urls.to_vec(), decode_urls.to_vec(), ctx).await?;
-
-        Ok(Box::new(router))
-    }
-
     /// Create a vLLM PD router with service discovery and/or static URLs
     pub async fn create_vllm_pd_router(
         prefill_urls: &[(String, Option<u16>)],
@@ -155,11 +66,18 @@ impl RouterFactory {
         main_policy_config: &PolicyConfig,
         ctx: &Arc<AppContext>,
     ) -> Result<Box<dyn RouterTrait>, String> {
-        // Initialize policies in PolicyRegistry - use specific policies if provided, otherwise fall back to main policy
-        let prefill_policy =
-            PolicyFactory::create_from_config(prefill_policy_config.unwrap_or(main_policy_config));
-        let decode_policy =
-            PolicyFactory::create_from_config(decode_policy_config.unwrap_or(main_policy_config));
+        // Both stages inherit the main policy unless they have a stage override.
+        // Build both policies against the registry-owned affinity table so the
+        // router-level kv_aware session-affinity TTL applies to the PD path too.
+        let kv_affinity_table = ctx.policy_registry.kv_affinity_table();
+        let prefill_policy = PolicyFactory::create_from_config(
+            prefill_policy_config.unwrap_or(main_policy_config),
+            Some(&kv_affinity_table),
+        );
+        let decode_policy = PolicyFactory::create_from_config(
+            decode_policy_config.unwrap_or(main_policy_config),
+            Some(&kv_affinity_table),
+        );
 
         // Set the prefill and decode policies in the registry
         ctx.policy_registry.set_prefill_policy(prefill_policy);
@@ -192,53 +110,6 @@ impl RouterFactory {
         Ok(Box::new(router))
     }
 
-    /// Create a gRPC router with injected policy
-    pub async fn create_grpc_router(
-        worker_urls: &[String],
-        policy_config: &PolicyConfig,
-        ctx: &Arc<AppContext>,
-    ) -> Result<Box<dyn RouterTrait>, String> {
-        use super::grpc::router::GrpcRouter;
-
-        // Create policy
-        let policy = PolicyFactory::create_from_config(policy_config);
-
-        // Create gRPC router with context
-        let router = GrpcRouter::new(worker_urls.to_vec(), policy, ctx).await?;
-
-        Ok(Box::new(router))
-    }
-
-    /// Create a gRPC PD router with tokenizer and worker configuration
-    pub async fn create_grpc_pd_router(
-        prefill_urls: &[(String, Option<u16>)],
-        decode_urls: &[String],
-        prefill_policy_config: Option<&PolicyConfig>,
-        decode_policy_config: Option<&PolicyConfig>,
-        main_policy_config: &PolicyConfig,
-        ctx: &Arc<AppContext>,
-    ) -> Result<Box<dyn RouterTrait>, String> {
-        use super::grpc::pd_router::GrpcPDRouter;
-
-        // Create policies - use specific policies if provided, otherwise fall back to main policy
-        let prefill_policy =
-            PolicyFactory::create_from_config(prefill_policy_config.unwrap_or(main_policy_config));
-        let decode_policy =
-            PolicyFactory::create_from_config(decode_policy_config.unwrap_or(main_policy_config));
-
-        // Create gRPC PD router with context
-        let router = GrpcPDRouter::new(
-            prefill_urls.to_vec(),
-            decode_urls.to_vec(),
-            prefill_policy,
-            decode_policy,
-            ctx,
-        )
-        .await?;
-
-        Ok(Box::new(router))
-    }
-
     /// Create an OpenAI router
     async fn create_openai_router(
         worker_urls: Vec<String>,
@@ -254,5 +125,65 @@ impl RouterFactory {
             OpenAIRouter::new(base_url, Some(ctx.router_config.circuit_breaker.clone())).await?;
 
         Ok(Box::new(router))
+    }
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::config::{PolicyConfig, RouterConfig, RoutingMode};
+    use crate::policies::kv_aware_ops;
+
+    /// The PD path builds its prefill/decode policies through PolicyFactory,
+    /// bypassing the registry default policy. If the factory-built policies
+    /// are not wired to the registry's TTL'd affinity table, the CLI
+    /// `--kv-aware-session-affinity-ttl-secs` flag silently no-ops.
+    #[tokio::test]
+    async fn pd_router_policies_inherit_registry_affinity_ttl() {
+        let config = RouterConfig {
+            policy: PolicyConfig::KvAware {
+                router_temperature: 0.0,
+                kv_penalty_host: 0.8,
+                kv_penalty_external: 0.6,
+                kv_penalty_disk: 0.3,
+                static_kv_event_sources: Default::default(),
+            },
+            kv_aware_session_affinity_ttl_secs: Some(1800),
+            // Worker lists stay empty on purpose: the prefill/decode policies
+            // are wired before worker startup, and an empty set keeps this test
+            // off the network (a populated set would block on the 600s health
+            // wait).
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            ..RouterConfig::default()
+        };
+
+        let ctx = Arc::new(
+            AppContext::new(config, reqwest::Client::new(), 8, None, vec![])
+                .expect("test app context"),
+        );
+        RouterFactory::create_router(&ctx)
+            .await
+            .expect("PD policies inherit the main policy and registry TTL");
+
+        for name in ["prefill", "decode"] {
+            let policy = match name {
+                "prefill" => ctx.policy_registry.get_prefill_policy(),
+                _ => ctx.policy_registry.get_decode_policy(),
+            };
+            assert_eq!(policy.name(), "kv_aware", "{name} policy");
+            assert!(
+                kv_aware_ops(policy.as_ref())
+                    .expect("kv_aware policy")
+                    .session_affinity_enabled(),
+                "{name} policy must inherit the registry affinity TTL"
+            );
+        }
     }
 }

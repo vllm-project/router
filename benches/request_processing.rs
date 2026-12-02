@@ -2,33 +2,10 @@ use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criteri
 use serde_json::{from_str, to_string, to_value, to_vec};
 use std::time::Instant;
 
-use vllm_router_rs::core::{BasicWorker, Worker, WorkerType};
 use vllm_router_rs::protocols::spec::{
     ChatCompletionRequest, ChatMessage, CompletionRequest, GenerateParameters, GenerateRequest,
     PromptInput, SamplingParams, UserMessageContent,
 };
-use vllm_router_rs::routers::http::pd_types::{
-    generate_room_id, get_hostname, RequestWithBootstrap,
-};
-
-fn create_test_worker() -> BasicWorker {
-    BasicWorker::new(
-        "http://test-server:8000".to_string(),
-        WorkerType::Prefill {
-            bootstrap_port: Some(5678),
-        },
-    )
-}
-
-// Helper function to get bootstrap info from worker
-fn get_bootstrap_info(worker: &BasicWorker) -> (String, Option<u16>) {
-    let hostname = get_hostname(worker.url());
-    let bootstrap_port = match worker.worker_type() {
-        WorkerType::Prefill { bootstrap_port } => bootstrap_port,
-        _ => None,
-    };
-    (hostname, bootstrap_port)
-}
 
 /// Create a default GenerateRequest for benchmarks with minimal fields set
 fn default_generate_request() -> GenerateRequest {
@@ -84,7 +61,7 @@ fn default_chat_completion_request() -> ChatCompletionRequest {
         stop_token_ids: None,
         no_stop_trim: false,
         ignore_eos: false,
-        add_generation_prompt: true,
+        add_generation_prompt: Some(true),
         continue_final_message: false,
         skip_special_tokens: true,
         // VLLM Extensions
@@ -98,6 +75,7 @@ fn default_chat_completion_request() -> ChatCompletionRequest {
         reasoning_effort: None,
         include_reasoning: true,
         structured_outputs: None,
+        other: serde_json::Map::new(),
     }
 }
 
@@ -173,7 +151,7 @@ fn create_sample_chat_completion_request() -> ChatCompletionRequest {
         messages: vec![
             ChatMessage::System {
                 role: "system".to_string(),
-                content: "You are a helpful assistant".to_string(),
+                content: UserMessageContent::Text("You are a helpful assistant".to_string()),
                 name: None,
             },
             ChatMessage::User {
@@ -214,7 +192,9 @@ fn create_sample_completion_request() -> CompletionRequest {
 fn create_large_chat_completion_request() -> ChatCompletionRequest {
     let mut messages = vec![ChatMessage::System {
         role: "system".to_string(),
-        content: "You are a helpful assistant with extensive knowledge.".to_string(),
+        content: UserMessageContent::Text(
+            "You are a helpful assistant with extensive knowledge.".to_string(),
+        ),
         name: None,
     }];
 
@@ -227,7 +207,7 @@ fn create_large_chat_completion_request() -> ChatCompletionRequest {
         });
         messages.push(ChatMessage::Assistant {
             role: "assistant".to_string(),
-            content: Some(format!("Answer {}: This is a detailed response about topic {} that covers multiple aspects and provides comprehensive analysis of the interconnected systems you mentioned.", i, i)),
+            content: Some(UserMessageContent::Text(format!("Answer {}: This is a detailed response about topic {} that covers multiple aspects and provides comprehensive analysis of the interconnected systems you mentioned.", i, i))),
             name: None,
             tool_calls: None,
             function_call: None,
@@ -250,6 +230,22 @@ fn create_large_chat_completion_request() -> ChatCompletionRequest {
         seed: Some(42),
         parallel_tool_calls: Some(true),
         ..default_chat_completion_request()
+    }
+}
+
+/// A `/v1/completions` request with a ~1 MiB CJK text prompt.
+///
+/// `PromptInput` is an untagged enum; before #310 the sequence variants were
+/// tried before `String`, so this request paid for formatting the whole prompt
+/// into discarded errors on every parse.
+fn create_large_completion_request() -> CompletionRequest {
+    let bytes = 1usize << 20;
+    let prompt = "汉".repeat(bytes / "汉".len());
+    CompletionRequest {
+        model: Some("benchmark-model".to_string()),
+        prompt: PromptInput::String(prompt),
+        max_tokens: Some(16),
+        ..default_completion_request()
     }
 }
 
@@ -308,6 +304,7 @@ fn bench_json_deserialization(c: &mut Criterion) {
     let chat_json = to_string(&create_sample_chat_completion_request()).unwrap();
     let completion_json = to_string(&create_sample_completion_request()).unwrap();
     let large_chat_json = to_string(&create_large_chat_completion_request()).unwrap();
+    let large_completion_json = to_string(&create_large_completion_request()).unwrap();
 
     group.bench_function("generate_request", |b| {
         b.iter(|| {
@@ -337,69 +334,10 @@ fn bench_json_deserialization(c: &mut Criterion) {
         });
     });
 
-    group.finish();
-}
-
-// Benchmark bootstrap injection (replaces request adaptation)
-fn bench_bootstrap_injection(c: &mut Criterion) {
-    let mut group = c.benchmark_group("bootstrap_injection");
-
-    let generate_req = create_sample_generate_request();
-    let chat_req = create_sample_chat_completion_request();
-    let completion_req = create_sample_completion_request();
-    let large_chat_req = create_large_chat_completion_request();
-    let worker = create_test_worker();
-    let (hostname, bootstrap_port) = get_bootstrap_info(&worker);
-
-    group.bench_function("generate_bootstrap_injection", |b| {
+    group.bench_function("large_completion_request", |b| {
         b.iter(|| {
-            let request_with_bootstrap = RequestWithBootstrap {
-                original: &generate_req,
-                bootstrap_host: hostname.clone(),
-                bootstrap_port,
-                bootstrap_room: generate_room_id(),
-            };
-            let json = to_value(black_box(&request_with_bootstrap)).unwrap();
-            black_box(json);
-        });
-    });
-
-    group.bench_function("chat_completion_bootstrap_injection", |b| {
-        b.iter(|| {
-            let request_with_bootstrap = RequestWithBootstrap {
-                original: &chat_req,
-                bootstrap_host: hostname.clone(),
-                bootstrap_port,
-                bootstrap_room: generate_room_id(),
-            };
-            let json = to_value(black_box(&request_with_bootstrap)).unwrap();
-            black_box(json);
-        });
-    });
-
-    group.bench_function("completion_bootstrap_injection", |b| {
-        b.iter(|| {
-            let request_with_bootstrap = RequestWithBootstrap {
-                original: &completion_req,
-                bootstrap_host: hostname.clone(),
-                bootstrap_port,
-                bootstrap_room: generate_room_id(),
-            };
-            let json = to_value(black_box(&request_with_bootstrap)).unwrap();
-            black_box(json);
-        });
-    });
-
-    group.bench_function("large_chat_completion_bootstrap_injection", |b| {
-        b.iter(|| {
-            let request_with_bootstrap = RequestWithBootstrap {
-                original: &large_chat_req,
-                bootstrap_host: hostname.clone(),
-                bootstrap_port,
-                bootstrap_room: generate_room_id(),
-            };
-            let json = to_value(black_box(&request_with_bootstrap)).unwrap();
-            black_box(json);
+            let req: CompletionRequest = from_str(black_box(&large_completion_json)).unwrap();
+            black_box(req);
         });
     });
 
@@ -479,9 +417,6 @@ fn bench_throughput_by_size(c: &mut Criterion) {
         ..default_generate_request()
     };
 
-    let worker = create_test_worker();
-    let (hostname, bootstrap_port) = get_bootstrap_info(&worker);
-
     for (name, req) in [
         ("small", &small_generate),
         ("medium", &medium_generate),
@@ -489,7 +424,6 @@ fn bench_throughput_by_size(c: &mut Criterion) {
     ] {
         let json = to_string(req).unwrap();
         let size_bytes = json.len();
-        let hostname_clone = hostname.clone();
 
         group.throughput(Throughput::Bytes(size_bytes as u64));
         group.bench_with_input(BenchmarkId::new("serialize", name), &req, |b, req| {
@@ -509,89 +443,42 @@ fn bench_throughput_by_size(c: &mut Criterion) {
                 });
             },
         );
-
-        group.bench_with_input(
-            BenchmarkId::new("bootstrap_inject", name),
-            &req,
-            move |b, req| {
-                let hostname = hostname_clone.clone();
-                b.iter(|| {
-                    let request_with_bootstrap = RequestWithBootstrap {
-                        original: req,
-                        bootstrap_host: hostname.clone(),
-                        bootstrap_port,
-                        bootstrap_room: generate_room_id(),
-                    };
-                    let json = to_value(&request_with_bootstrap).unwrap();
-                    black_box(json);
-                });
-            },
-        );
     }
 
     group.finish();
 }
 
-// Benchmark full round-trip: deserialize -> inject bootstrap -> serialize
+// Benchmark full round-trip: deserialize -> route JSON -> serialize
 fn bench_full_round_trip(c: &mut Criterion) {
     let mut group = c.benchmark_group("full_round_trip");
 
     let generate_json = to_string(&create_sample_generate_request()).unwrap();
     let chat_json = to_string(&create_sample_chat_completion_request()).unwrap();
     let completion_json = to_string(&create_sample_completion_request()).unwrap();
-    let worker = create_test_worker();
-    let (hostname, bootstrap_port) = get_bootstrap_info(&worker);
-
-    group.bench_function("generate_openai_to_pd_pipeline", |b| {
-        b.iter(|| {
-            // Deserialize OpenAI request
-            let req: GenerateRequest = from_str(black_box(&generate_json)).unwrap();
-            // Create wrapper with bootstrap fields
-            let request_with_bootstrap = RequestWithBootstrap {
-                original: &req,
-                bootstrap_host: hostname.clone(),
-                bootstrap_port,
-                bootstrap_room: generate_room_id(),
-            };
-            // Serialize final request
-            let pd_json = to_string(&request_with_bootstrap).unwrap();
-            black_box(pd_json);
-        });
-    });
-
-    group.bench_function("chat_completion_openai_to_pd_pipeline", |b| {
-        b.iter(|| {
-            let req: ChatCompletionRequest = from_str(black_box(&chat_json)).unwrap();
-            let request_with_bootstrap = RequestWithBootstrap {
-                original: &req,
-                bootstrap_host: hostname.clone(),
-                bootstrap_port,
-                bootstrap_room: generate_room_id(),
-            };
-            let pd_json = to_string(&request_with_bootstrap).unwrap();
-            black_box(pd_json);
-        });
-    });
-
-    group.bench_function("completion_openai_to_pd_pipeline", |b| {
-        b.iter(|| {
-            let req: CompletionRequest = from_str(black_box(&completion_json)).unwrap();
-            let request_with_bootstrap = RequestWithBootstrap {
-                original: &req,
-                bootstrap_host: hostname.clone(),
-                bootstrap_port,
-                bootstrap_room: generate_room_id(),
-            };
-            let pd_json = to_string(&request_with_bootstrap).unwrap();
-            black_box(pd_json);
-        });
-    });
 
     group.bench_function("generate_direct_json_pipeline", |b| {
         b.iter(|| {
             // Deserialize OpenAI request
             let req: GenerateRequest = from_str(black_box(&generate_json)).unwrap();
-            // Convert to JSON for direct routing (no bootstrap injection)
+            // Convert to JSON for direct routing
+            let routing_json = to_value(&req).unwrap();
+            let json_string = to_string(&routing_json).unwrap();
+            black_box(json_string);
+        });
+    });
+
+    group.bench_function("chat_completion_direct_json_pipeline", |b| {
+        b.iter(|| {
+            let req: ChatCompletionRequest = from_str(black_box(&chat_json)).unwrap();
+            let routing_json = to_value(&req).unwrap();
+            let json_string = to_string(&routing_json).unwrap();
+            black_box(json_string);
+        });
+    });
+
+    group.bench_function("completion_direct_json_pipeline", |b| {
+        b.iter(|| {
+            let req: CompletionRequest = from_str(black_box(&completion_json)).unwrap();
             let routing_json = to_value(&req).unwrap();
             let json_string = to_string(&routing_json).unwrap();
             black_box(json_string);
@@ -609,7 +496,6 @@ fn benchmark_summary(c: &mut Criterion) {
 
     // Quick performance overview
     let generate_req = create_sample_generate_request();
-    let worker = create_test_worker();
 
     println!("\nQuick Performance Overview:");
 
@@ -633,34 +519,13 @@ fn benchmark_summary(c: &mut Criterion) {
         deserialize_time
     );
 
-    // Measure bootstrap injection (replaces adaptation)
-    let (hostname, bootstrap_port) = get_bootstrap_info(&worker);
-    let start = Instant::now();
-    for _ in 0..1000 {
-        let request_with_bootstrap = RequestWithBootstrap {
-            original: &generate_req,
-            bootstrap_host: hostname.clone(),
-            bootstrap_port,
-            bootstrap_room: generate_room_id(),
-        };
-        let _ = black_box(to_value(&request_with_bootstrap).unwrap());
-    }
-    let inject_time = start.elapsed().as_nanos() / 1000;
-    println!("  * Bootstrap Injection (avg): {:>6} ns/req", inject_time);
-
     // Calculate ratios
-    let total_pipeline = serialize_time + deserialize_time + inject_time;
+    let total_pipeline = serialize_time + deserialize_time;
     println!("  * Total Pipeline (avg):    {:>8} ns/req", total_pipeline);
 
     println!("\nPerformance Insights:");
     if deserialize_time > serialize_time * 2 {
-        println!("  • Deserialization is significantly faster than serialization");
-    }
-    if inject_time < serialize_time / 10 {
-        println!(
-            "  • Bootstrap injection overhead is negligible ({:.1}% of serialization)",
-            (inject_time as f64 / serialize_time as f64) * 100.0
-        );
+        println!("  • Serialization is significantly faster than deserialization");
     }
     if total_pipeline < 100_000 {
         println!("  • Total pipeline latency is excellent (< 100μs)");
@@ -689,7 +554,6 @@ criterion_group!(
     benchmark_summary,
     bench_json_serialization,
     bench_json_deserialization,
-    bench_bootstrap_injection,
     bench_direct_json_routing,
     bench_throughput_by_size,
     bench_full_round_trip
