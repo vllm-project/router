@@ -353,12 +353,30 @@ impl EngineFrontend {
         engine_request_id: String,
         kv_transfer_params: Option<serde_json::Value>,
     ) -> Response {
+        self.dispatch_decode_observed(
+            worker_url,
+            prepared,
+            engine_request_id,
+            kv_transfer_params,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn dispatch_decode_observed(
+        &self,
+        worker_url: &str,
+        prepared: PreparedRequest,
+        engine_request_id: String,
+        kv_transfer_params: Option<serde_json::Value>,
+        observer: Option<Arc<super::EngineOutcomeObserver>>,
+    ) -> Response {
         let handoff = KvHandoff {
             engine_request_id: Some(engine_request_id),
             kv_transfer_params,
         };
         self.grpc
-            .dispatch_prepared(worker_url, prepared, None, handoff, None)
+            .dispatch_prepared(worker_url, prepared, None, handoff, observer)
             .await
     }
 }

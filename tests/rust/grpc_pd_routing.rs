@@ -838,6 +838,300 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
     }
 }
 
+async fn program_kv_worker(is_prefill: bool) -> (MockVllmRsServer, KvPublisher) {
+    use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb::KvEventSource};
+    let publisher = KvPublisher::bind();
+    let mut layout = publisher.layout("mock-model", 16);
+    layout.nixl_pull_local_prefill = Some(true);
+    let sources = KvEventSourcesResponse {
+        sources: vec![KvEventSource {
+            transport: "zmq".into(),
+            endpoint: publisher.endpoint.clone(),
+            replay_endpoint: publisher.replay_endpoint.clone(),
+            topic: kv_fixture::TOPIC.into(),
+            data_parallel_rank: Some(0),
+            encoding: "msgpack".into(),
+            schema_version: 1,
+            ..Default::default()
+        }],
+        kv_routing_capabilities: Some(serde_json::to_vec(&layout).unwrap()),
+    };
+    let worker = MockVllmRsServer::spawn_with_control(
+        MockVllmRs {
+            kv_block_size: 16,
+            finish_kv_transfer_params: is_prefill.then(prefill_kv),
+            ..Default::default()
+        },
+        Some(sources),
+    )
+    .await;
+    (worker, publisher)
+}
+
+async fn program_kv_metrics<'a>(
+    workers: impl Iterator<Item = &'a MockVllmRsServer>,
+    full_target: Option<usize>,
+) -> (HashMap<String, String>, tokio::task::JoinHandle<()>) {
+    // Inference uses gRPC; Program admission reads physical capacity over HTTP.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics_base = format!("http://{}", listener.local_addr().unwrap());
+    let mut app = axum::Router::new();
+    let mut metrics_urls = HashMap::new();
+    for (i, worker) in workers.enumerate() {
+        metrics_urls.insert(worker.grpc_url.clone(), format!("{metrics_base}/{i}"));
+        let used = usize::from(full_target == Some(i));
+        let gauges = format!(
+            concat!(
+                "vllm:kv_cache_usage_perc{{engine=\"0\"}} {}\n",
+                "vllm:num_requests_running{{engine=\"0\"}} 0\n",
+                "vllm:num_requests_waiting{{engine=\"0\"}} 0\n"
+            ),
+            used
+        );
+        app = app.route(
+            &format!("/{i}/metrics"),
+            axum::routing::get(move || async move { gauges }),
+        );
+    }
+    let metrics_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (metrics_urls, metrics_task)
+}
+
+fn program_kv_decisions(stage: &str, outcome: &str) -> u64 {
+    metrics()
+        .render()
+        .lines()
+        .filter(|line| {
+            line.starts_with("vllm_router_prefix_routing_decisions_total{")
+                && line.contains(&format!("stage=\"{stage}\""))
+                && line.contains(&format!("outcome=\"{outcome}\""))
+        })
+        .filter_map(|line| line.split_ascii_whitespace().last()?.parse::<u64>().ok())
+        .sum()
+}
+
+async fn check_bound_program_bypass(
+    pd: &VllmPDRouter,
+    ids: &[u32],
+    targets: &[MockVllmRsServer],
+    prefill: &MockVllmRsServer,
+    address: std::net::SocketAddr,
+    context: &Value,
+) {
+    pd.configure_prefill_bypass(
+        vllm_router_rs::routers::http::vllm_pd_router::PdPrefillBypassConfig {
+            max_tokens: Some(8),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    pd.pin_test_token_ids(ids.to_vec());
+    let body = json!({"model":"mock-model", "messages":[{"role":"user","content":"again"}],
+                          "vllm_xargs":context, "max_tokens":8});
+    let client = reqwest::Client::new();
+    let url = format!("http://{address}/v1/chat/completions");
+    for refuse in [false, true] {
+        if refuse {
+            let mut status = tonic::Status::failed_precondition("local prefix evicted");
+            status.metadata_mut().insert(
+                "x-vllm-error-code",
+                "local_prefill_limit_exceeded".parse().unwrap(),
+            );
+            *targets[0].state.local_prefill_rejection.lock().unwrap() = Some(status);
+        }
+        let response = client.post(&url).json(&body).send().await.unwrap();
+        assert!(response.status().is_success());
+        response.bytes().await.unwrap();
+        assert_eq!(prefill.captured().len(), 1 + usize::from(refuse));
+        assert_eq!(targets[0].captured().len(), if refuse { 5 } else { 3 });
+        assert!(targets[1].captured().is_empty());
+    }
+}
+
+/// Give the two targets disjoint prefixes. The second turn deliberately matches
+/// the opposite target: only a retained Program binding can keep its Decode.
+async fn verify_grpc_program_kv_binding(split: bool, first: usize, full_target: Option<usize>) {
+    use vllm_router_rs::routers::{http::router::Router, RouterFactory};
+
+    let prefixes: [Vec<u32>; 2] = [(0..65).collect(), (100..165).collect()];
+    let mut targets = Vec::new();
+    let mut prefills = Vec::new();
+    let mut publishers = Vec::new();
+    for index in 0..if split { 4 } else { 2 } {
+        let is_prefill = index >= 2;
+        let (worker, publisher) = program_kv_worker(is_prefill).await;
+        if is_prefill {
+            prefills.push(worker);
+        } else {
+            targets.push(worker);
+        }
+        publishers.push(publisher);
+    }
+    let (metrics_urls, metrics_task) =
+        program_kv_metrics(targets.iter().chain(&prefills), full_target).await;
+    let urls = targets.iter().map(|w| w.grpc_url.clone()).collect();
+    let mode = if split {
+        RoutingMode::VllmPrefillDecode {
+            prefill_urls: prefills
+                .iter()
+                .map(|w| (w.grpc_url.clone(), None))
+                .collect(),
+            decode_urls: urls,
+            discovery_address: None,
+        }
+    } else {
+        RoutingMode::Regular { worker_urls: urls }
+    };
+    let kv = PolicyConfig::KvAware {
+        router_temperature: 0.0,
+        kv_penalty_host: 0.8,
+        kv_penalty_external: 0.6,
+        kv_penalty_disk: 0.3,
+        static_kv_event_sources: Default::default(),
+    };
+    let mut policy = vllm_router_rs::config::RoutingPolicy::from(PolicyConfig::RoundRobin);
+    policy.program = Some(vllm_router_rs::program_scheduling::ProgramBindingStrategy::KvAware);
+    if split {
+        policy.prefill = Some(kv);
+    }
+    let config = RouterConfig {
+        mode,
+        policy,
+        intra_node_data_parallel_size: 1,
+        worker_startup_timeout_secs: 5,
+        program_scheduling: Some(
+            serde_json::from_value(json!({
+                "token_capacity_per_dp_rank": 32768,
+                "queue_timeout_seconds": 2,
+                "force_resume_timeout_seconds": 1,
+                "enable_batch_gain_admission": false,
+                "metrics_interval_seconds": 0.05,
+                "metrics_base_urls": metrics_urls
+            }))
+            .unwrap(),
+        ),
+        ..RouterConfig::default()
+    };
+    vllm_router_rs::config::ConfigValidator::validate(&config).unwrap();
+    let ctx = create_test_context(config.clone());
+    let router: std::sync::Arc<dyn RouterTrait> =
+        RouterFactory::create_router(&ctx).await.unwrap().into();
+    let app = common::test_app::create_test_app_with_context(router.clone(), ctx, &config);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    for (i, publisher) in publishers.iter().enumerate() {
+        publisher.restore(&prefixes[i % 2][..64], 16).await;
+    }
+    let context = json!({"agentic_context": {"session_id":"session", "program_id":"nested-agent", "expected_resume":true}});
+    let bound = if full_target == Some(first) {
+        1 - first
+    } else {
+        first
+    };
+    let stage = if split {
+        "program_decode"
+    } else {
+        "session_binding"
+    };
+    let outcome = if full_target.is_some() {
+        "single_candidate"
+    } else {
+        "prefix_cost"
+    };
+    let before = program_kv_decisions(stage, outcome);
+    for (turn, prefix_index) in [first, 1 - first].into_iter().enumerate() {
+        let ids = &prefixes[prefix_index];
+        if let Some(pd) = router.as_any().downcast_ref::<VllmPDRouter>() {
+            pd.pin_test_token_ids(ids.clone());
+        } else {
+            router
+                .as_any()
+                .downcast_ref::<Router>()
+                .unwrap()
+                .pin_test_token_ids(ids.clone());
+        }
+        // Exercise both public request shapes as first arrivals across runs.
+        let (path, mut body) = if prefix_index == 0 {
+            (
+                "/v1/chat/completions",
+                json!({"messages":[{"role":"user","content":"hello"}]}),
+            )
+        } else {
+            ("/v1/completions", json!({"prompt": ids}))
+        };
+        body["model"] = json!("mock-model");
+        body["stream"] = json!(turn == 1);
+        body["max_tokens"] = json!(8);
+        body["vllm_xargs"] = context.clone();
+        let response = client
+            .post(format!("http://{address}{path}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.bytes().await.unwrap();
+        assert!(
+            status.is_success(),
+            "split={split} turn={turn}: {status} {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        if turn == 0 {
+            assert!(
+                program_kv_decisions(stage, outcome) > before,
+                "missing {stage} {outcome} decision"
+            );
+        }
+        assert_eq!(
+            targets[bound].captured().len(),
+            turn + 1,
+            "split={split} first={first} turn={turn}"
+        );
+        assert!(targets[1 - bound].captured().is_empty());
+        assert_eq!(&targets[bound].captured()[turn].token_ids, ids);
+        if split {
+            assert_eq!(prefills[prefix_index].captured().len(), 1);
+            assert_eq!(&prefills[prefix_index].captured()[0].token_ids, ids);
+            assert!(targets[bound].captured()[turn].kv_transfer_params.is_some());
+        }
+    }
+    if split && first == 0 && full_target.is_none() {
+        let pd = router.as_any().downcast_ref::<VllmPDRouter>().unwrap();
+        check_bound_program_bypass(
+            pd,
+            &prefixes[first],
+            &targets,
+            &prefills[first],
+            address,
+            &context,
+        )
+        .await;
+    }
+    server.abort();
+    metrics_task.abort();
+}
+
+#[tokio::test]
+async fn grpc_colocated_program_kv_first_turn_and_bound_continuation() {
+    for first in [0, 1] {
+        verify_grpc_program_kv_binding(false, first, None).await;
+    }
+}
+
+#[tokio::test]
+async fn grpc_split_program_kv_first_turn_and_bound_continuation() {
+    for first in [0, 1] {
+        verify_grpc_program_kv_binding(true, first, None).await;
+    }
+}
+
+#[tokio::test]
+async fn grpc_split_program_skips_full_decode_even_with_a_warm_prefix() {
+    verify_grpc_program_kv_binding(true, 0, Some(0)).await;
+}
+
 #[tokio::test]
 async fn grpc_pd_prefill_bypass_uses_verified_decode_kv_and_retries_typed_refusal() {
     use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb::KvEventSource};

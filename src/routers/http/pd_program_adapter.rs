@@ -77,7 +77,8 @@ impl PdProgramRuntime {
         let provider = VllmMetricsObservationProvider::new(
             ctx.client.clone(),
             ctx.router_config.api_key.clone(),
-        );
+        )
+        .with_metrics_base_urls(scheduler.metrics_base_urls());
         let mut default_headers = HeaderMap::new();
         if let Some(key) = &ctx.router_config.api_key {
             if let Ok(value) = format!("Bearer {key}").parse() {
@@ -145,6 +146,7 @@ impl PdProgramRuntime {
         let pressure_workers = workers.clone();
         let pressure_services = services.clone();
         let pressure_client = ctx.client.clone();
+        let pressure_metrics = provider.clone();
         let pressure_scheduler = scheduler.clone();
         let pressure_interval =
             Duration::from_secs_f64(config.pd.prefill_kv_window_seconds.max(1.0));
@@ -160,7 +162,10 @@ impl PdProgramRuntime {
                         for url in
                             prefill_base_urls(&pressure_workers, &pressure_services, discovery)
                         {
-                            let endpoint = format!("{}/metrics", url.trim_end_matches('/'));
+                            let Ok(base) = pressure_metrics.metrics_base_url(&url) else {
+                                continue;
+                            };
+                            let endpoint = format!("{base}/metrics");
                             let text = match pressure_client
                                 .get(endpoint)
                                 .timeout(Duration::from_secs(2))
@@ -260,6 +265,7 @@ impl PdProgramRuntime {
         path: &str,
         targets: &[ProgramTarget],
         scorer: Option<&dyn crate::program_scheduling::SessionRankScorer>,
+        prepared_tokens: Option<usize>,
     ) -> Result<Option<ProgramCompletion>, ScheduleError> {
         let pool = model_pool(headers, request);
         let Some(mut identity) = ProgramIdentity::resolve(
@@ -274,7 +280,8 @@ impl PdProgramRuntime {
         };
         // The whole request includes templates, tools and multimodal envelopes.
         // HTTP token estimation is advisory; engine physical limits remain authoritative.
-        let (tokens, calibration) = if let Some(tokens) = explicit_completion_tokens(request, path)
+        let (tokens, calibration) = if let Some(tokens) =
+            prepared_tokens.or_else(|| explicit_completion_tokens(request, path))
         {
             // A flat token-ID prompt is already tokenized. Counting its JSON
             // digits over-reserves admission and can strand first-turn waiters.
@@ -917,7 +924,7 @@ mod tests {
             };
 
             observe(&targets, None);
-            let first = runtime.acquire(None, &request, "/v1/completions", &targets, None);
+            let first = runtime.acquire(None, &request, "/v1/completions", &targets, None, None);
             tokio::pin!(first);
             assert!(futures::poll!(&mut first).is_pending());
             observe(&targets, Some(&targets[2]));
@@ -927,7 +934,7 @@ mod tests {
 
             // A different D is free, but an ordinary continuation waits for its bound D.
             observe(&targets, Some(&targets[0]));
-            let next = runtime.acquire(None, &request, "/v1/completions", &targets, None);
+            let next = runtime.acquire(None, &request, "/v1/completions", &targets, None, None);
             tokio::pin!(next);
             assert!(futures::poll!(&mut next).is_pending());
             observe(&targets, Some(&targets[2]));
@@ -938,7 +945,7 @@ mod tests {
             // Remove the bound D while idle. Only the next turn knows what must fit.
             let remaining = &targets[..2];
             observe(remaining, None);
-            let rebound = runtime.acquire(None, &request, "/v1/completions", remaining, None);
+            let rebound = runtime.acquire(None, &request, "/v1/completions", remaining, None, None);
             tokio::pin!(rebound);
             assert!(futures::poll!(&mut rebound).is_pending());
             observe(remaining, Some(&targets[1]));

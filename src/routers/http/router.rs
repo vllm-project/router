@@ -305,6 +305,7 @@ pub(super) fn session_render_body(
 }
 
 struct SessionKvRequest<'a> {
+    grpc_tokens: Option<&'a [u32]>,
     router: &'a Router,
     cache: &'a Mutex<crate::policies::WorkerTokenInputs>,
     body: &'a serde_json::Value,
@@ -335,24 +336,31 @@ impl crate::program_scheduling::SessionRankScorer for SessionKvRequest<'_> {
         )
         .ok_or(ScheduleError::NoTargets)?;
         let model = self.body.get("model").and_then(|s| s.as_str());
-        let lora = self
-            .body
-            .get("lora_name")
-            .and_then(|s| s.as_str())
-            .or_else(|| inferred_lora_name(&workers, model?));
+        let declared_lora = self.body.get("lora_name").and_then(|s| s.as_str());
+        let lora = if self.grpc_tokens.is_some() {
+            declared_lora
+        } else {
+            declared_lora.or_else(|| inferred_lora_name(&workers, model?))
+        };
         let salt = self.body.get("cache_salt").and_then(|s| s.as_str());
-        let inputs = prepare_http_kv_inputs(
-            &self.router.client,
-            &workers,
-            self.headers,
-            &session_render_body(self.body, true),
-            "/v1/chat/completions",
-            self.router.api_key.as_deref(),
-            Duration::from_secs(1),
-            true,
-        )
-        .await;
-        self.cache.lock().merge(inputs.clone());
+        let http_inputs;
+        let tokens = if let Some(ids) = self.grpc_tokens {
+            KvRequestTokens::Shared(Some(ids))
+        } else {
+            http_inputs = prepare_http_kv_inputs(
+                &self.router.client,
+                &workers,
+                self.headers,
+                &session_render_body(self.body, true),
+                "/v1/chat/completions",
+                self.router.api_key.as_deref(),
+                Duration::from_secs(1),
+                true,
+            )
+            .await;
+            self.cache.lock().merge(http_inputs.clone());
+            KvRequestTokens::PerWorker(&http_inputs)
+        };
         let mask = self.router.kv_placement_eligibility(
             &workers,
             model,
@@ -360,7 +368,7 @@ impl crate::program_scheduling::SessionRankScorer for SessionKvRequest<'_> {
             http_cache_read_fallback(self.body).is_some(),
         );
         let input = QualifiedKvInput {
-            tokens: KvRequestTokens::PerWorker(&inputs),
+            tokens,
             eligibility: mask.as_deref(),
         };
         Ok(kv
@@ -436,6 +444,7 @@ struct ProgramTokenEvidence {
 }
 
 struct ProgramArrival<'a> {
+    grpc_tokens: Option<&'a [u32]>,
     session_chat: bool,
     kv_inputs: Mutex<crate::policies::WorkerTokenInputs>,
     identity: ProgramIdentityLookup<'a>,
@@ -1258,18 +1267,25 @@ impl Router {
             return Ok(None);
         };
         let model_pool = self.resolved_program_model_pool(model_id);
+        let grpc_kv_binding = arrival.grpc_tokens.is_some()
+            && scheduler.uses_kv_binding()
+            && !scheduler.binding_only();
         let identity = match arrival.identity {
             ProgramIdentityLookup::ResolveOnAdmission => self.resolved_program_identity(
-                arrival.session_chat,
+                arrival.session_chat || grpc_kv_binding,
                 headers,
                 typed_req,
                 &model_pool,
             )?,
             ProgramIdentityLookup::Resolved(identity) => identity.cloned(),
         };
-        let Some(identity) = identity else {
+        let Some(mut identity) = identity else {
             return Ok(None);
         };
+        // A gRPC Program owns a binding even when nested under a different session.
+        if grpc_kv_binding {
+            identity.session_admission = true;
+        }
         let input_text = typed_req.extract_text_for_program_scheduling();
         let body = (identity.session_admission && scheduler.uses_kv_binding())
             .then(|| serde_json::to_value(typed_req).ok())
@@ -1278,6 +1294,7 @@ impl Router {
             body.as_ref().map(|body| SessionKvRequest {
                 router: self,
                 cache: &arrival.kv_inputs,
+                grpc_tokens: arrival.grpc_tokens,
                 body,
                 headers,
                 model_id,
@@ -1338,6 +1355,7 @@ impl Router {
                 .map(|body| SessionKvRequest {
                     router: self,
                     cache: kv_inputs,
+                    grpc_tokens: None,
                     body,
                     headers,
                     model_id,
@@ -2103,6 +2121,10 @@ impl Router {
         let arrival = ProgramArrival {
             kv_inputs: Mutex::default(),
             session_chat: is_http && route == "/v1/chat/completions",
+            grpc_tokens: prepared
+                .as_ref()
+                .filter(|_| !is_http)
+                .map(|p| p.tokenized.token_ids.as_ref()),
             identity,
             tokens: ProgramTokenEvidence {
                 prepared: prepared_facts,
@@ -2311,7 +2333,7 @@ impl Router {
                             } else { Default::default() };
                             KvRequestTokens::PerWorker(&fixed_inputs)
                         };
-                        let lora_name = declared_lora.or_else(|| inferred_lora_name(&workers, typed_req.get_model()?));
+                        let lora_name = if prepared_for_kv { declared_lora } else { declared_lora.or_else(|| inferred_lora_name(&workers, typed_req.get_model()?)) };
                         let eligibility = self.kv_placement_eligibility(std::slice::from_ref(&worker), typed_req.get_model(), lora_name, cache_read_fallback.is_some());
                         let input = QualifiedKvInput { tokens: request_tokens, eligibility: eligibility.as_deref() };
                         let Some(receipt) = kv.account_fixed_target(&worker, input, lora_name, cache_salt) else { return Self::program_target_unavailable_response(route); };

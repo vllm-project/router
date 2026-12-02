@@ -709,11 +709,9 @@ impl ConfigValidator {
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
         if let Some(program) = &config.program_scheduling {
             let pd_mode = matches!(config.mode, RoutingMode::VllmPrefillDecode { .. });
-            if (!matches!(config.mode, RoutingMode::Regular { .. }) && !pd_mode)
-                || (pd_mode && config.connection_mode != ConnectionMode::Http)
-            {
+            if !matches!(config.mode, RoutingMode::Regular { .. }) && !pd_mode {
                 return Err(ConfigError::IncompatibleConfig {
-                    reason: "Program scheduling requires regular HTTP mode or vLLM PD HTTP mode"
+                    reason: "Program scheduling requires a regular or vLLM PD worker pool"
                         .to_string(),
                 });
             }
@@ -740,14 +738,16 @@ impl ConfigValidator {
                 ..
             } = &config.mode
             {
-                if prefill_urls
-                    .iter()
-                    .map(|(url, _)| url.as_str())
-                    .chain(decode_urls.iter().map(String::as_str))
-                    .any(crate::backend::is_grpc_url)
+                if program.pd.warm_remote_enabled()
+                    && prefill_urls
+                        .iter()
+                        .map(|(url, _)| url.as_str())
+                        .chain(decode_urls.iter().map(String::as_str))
+                        .any(crate::backend::is_grpc_url)
                 {
                     return Err(ConfigError::IncompatibleConfig {
-                        reason: "Program scheduling dispatches over HTTP and cannot run on grpc:// P/D workers".to_string(),
+                        reason: "warm remote KV reuse and automatic TTL require HTTP P/D workers"
+                            .to_string(),
                     });
                 }
             }
@@ -1602,7 +1602,7 @@ mod tests {
     }
 
     #[test]
-    fn test_grpc_pd_workers_reject_program_scheduling() {
+    fn test_grpc_pd_program_scheduling_allows_local_kv_only() {
         let program: ProgramSchedulingConfig = serde_json::from_value(serde_json::json!({
             "token_capacity_per_dp_rank": 100000,
             "enable_batch_gain_admission": false,
@@ -1618,9 +1618,13 @@ mod tests {
             ..RouterConfig::default()
         };
         assert!(ConfigValidator::validate(&config("http://p:8000", "http://d:8000")).is_ok());
-        let err =
-            ConfigValidator::validate(&config("grpc://p:50051", "grpc://d:50052")).unwrap_err();
-        assert!(err.to_string().contains("grpc://"), "{err}");
+        let mut grpc = config("grpc://p:50051", "grpc://d:50052");
+        ConfigValidator::validate(&grpc).unwrap();
+        grpc.program_scheduling.as_mut().unwrap().pd.warm_remote = true;
+        assert!(ConfigValidator::validate(&grpc)
+            .unwrap_err()
+            .to_string()
+            .contains("require HTTP"));
     }
 
     fn pd_config_with_static_kv_sources() -> RouterConfig {

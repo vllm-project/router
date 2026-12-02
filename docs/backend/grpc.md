@@ -290,6 +290,39 @@ not report them.
 
 See [KV-aware P/D routing](../load_balancing/kv_aware.md#pd-routing) for layout setup.
 
+## Program scheduling with KV-aware first placement
+
+With full Program scheduling enabled, the first turn of an identified Program uses
+the token IDs prepared for gRPC inference to score workers that pass admission.
+Successful placement binds the Program to that worker. On a split pool the binding
+is to a Decode rank, and the configured Prefill policy selects P for each split turn.
+A continuation waits for capacity on its bound rank. A new binding can be selected
+if that rank leaves the pool. Missing KV evidence falls back to load among eligible
+ranks. Requests without a Program identity follow the native policy.
+
+For a colocated pool, enable Program scheduling and choose KV-aware Program placement.
+
+```bash
+--enable-program-scheduling --policy '{"default":"round_robin","program":"kv_aware"}'
+```
+
+For static gRPC P/D pools, set `program` for the Decode binding and `prefill` for
+per-turn Prefill selection. Supply the measured token capacity per rank and map
+each worker's gRPC base URL to its HTTP metrics base URL. Router appends
+`/metrics`. Decode admission requires a fresh capacity sample. This example uses
+a measured capacity of 32768 tokens per rank.
+
+```bash
+--enable-program-scheduling \
+--policy '{"default":"round_robin","program":"kv_aware","prefill":"kv_aware"}' \
+--program-scheduling-config-json '{"token_capacity_per_dp_rank":32768,"enable_batch_gain_admission":false,"metrics_base_urls":{"grpc://p:50051":"http://p:8000","grpc://d:50052":"http://d:8000"}}'
+```
+
+Configure KV event sources on the workers to be scored. Chat and single-prompt
+completions use the same Program binding, including explicit Program IDs nested
+under a session. Static P/D completions accept a single token-ID prompt.
+The warm-remote, local-append and automatic-TTL executor requires HTTP P/D.
+
 ## Backend Modules
 
 | File | Role |

@@ -61,7 +61,26 @@ struct ProgramPrefillSelection {
     input: Option<PdPrefillInput>,
 }
 
+#[derive(Clone, Copy)]
+enum Transport<'a> {
+    Http,
+    Grpc {
+        prepared: &'a crate::backend::PreparedRequest,
+        prompts: &'a Arc<[Vec<u32>]>,
+    },
+}
+
+impl<'a> Transport<'a> {
+    fn prompts(self) -> Option<&'a Arc<[Vec<u32>]>> {
+        match self {
+            Self::Http => None,
+            Self::Grpc { prompts, .. } => Some(prompts),
+        }
+    }
+}
+
 struct ProgramDecodeKvRequest<'a> {
+    transport: Transport<'a>,
     router: &'a VllmPDRouter,
     body: &'a Value,
     path: &'a str,
@@ -98,7 +117,7 @@ impl crate::program_scheduling::SessionRankScorer for ProgramDecodeKvRequest<'_>
                     &super::router::session_render_body(self.body, true),
                     self.path,
                     self.headers,
-                    None,
+                    self.transport.prompts(),
                 )
                 .await?;
             let tokens = prepared.validate(&workers).tokens().clone();
@@ -1713,6 +1732,7 @@ impl VllmPDRouter {
         mut request: Value,
         path: &str,
         headers: Option<&HeaderMap>,
+        transport: Transport<'_>,
     ) -> Option<Response> {
         let runtime = self.program_runtime.as_ref()?;
         let streaming = request
@@ -1745,6 +1765,7 @@ impl VllmPDRouter {
             .scheduler
             .uses_kv_binding()
             .then_some(ProgramDecodeKvRequest {
+                transport,
                 router: self,
                 body: &request,
                 path,
@@ -1759,6 +1780,7 @@ impl VllmPDRouter {
                 scorer
                     .as_ref()
                     .map(|s| s as &dyn crate::program_scheduling::SessionRankScorer),
+                transport.prompts().map(|p| p[0].len()),
             )
             .await
         {
@@ -1792,6 +1814,7 @@ impl VllmPDRouter {
                 &decode_worker,
                 &policy,
                 warm,
+                transport.prompts(),
                 &request,
                 path,
                 headers,
@@ -1880,14 +1903,20 @@ impl VllmPDRouter {
                     headers,
                     &prefill_worker,
                     &decode_worker,
-                    completion.dispatch().is_continuation(),
+                    &completion,
+                    transport,
                     reserve_pair,
                 )
                 .await
             {
-                return Some(pd_program_adapter::track_response(
-                    response, completion, streaming,
-                ));
+                return Some(match transport {
+                    Transport::Grpc { .. } => super::program_adapter::settle_grpc_response(
+                        response, streaming, completion,
+                    ),
+                    Transport::Http => {
+                        pd_program_adapter::track_response(response, completion, streaming)
+                    }
+                });
             }
         }
         let permit = match runtime
@@ -1911,6 +1940,26 @@ impl VllmPDRouter {
         // occupancy explicitly; otherwise they would be invisible to native
         // admission and to `/metrics`.
         let attempt = reserve_pair();
+        if let Transport::Grpc { prepared, .. } = transport {
+            let response = self
+                .process_grpc_two_stage(
+                    prepared.clone(),
+                    prefill_worker,
+                    decode_worker,
+                    path,
+                    &attempt,
+                    None,
+                    &request,
+                    headers,
+                    Some((&completion, permit)),
+                )
+                .await;
+            return Some(super::program_adapter::settle_grpc_response(
+                attempt.track_response(response),
+                streaming,
+                completion,
+            ));
+        }
         let result = self
             .process_vllm_two_stage_request(
                 request,
@@ -1989,6 +2038,7 @@ impl VllmPDRouter {
         decode_worker: &Arc<dyn Worker>,
         policy: &Arc<dyn LoadBalancingPolicy>,
         warm: Option<&Arc<PdWarmRemoteRuntime>>,
+        router_prompts: Option<&Arc<[Vec<u32>]>>,
         request: &Value,
         path: &str,
         headers: Option<&HeaderMap>,
@@ -2023,7 +2073,7 @@ impl VllmPDRouter {
                     request,
                     path,
                     headers,
-                    None,
+                    router_prompts,
                     true,
                 )
                 .await
@@ -2439,6 +2489,25 @@ impl VllmPDRouter {
             decode: decode_workers,
         } = workers;
         let router_prompts: Arc<[Vec<u32>]> = Arc::from([prepared.tokenized.token_ids.to_vec()]);
+        if request_json
+            .as_object()
+            .is_some_and(|fields| self.program_turn_enabled(headers, fields))
+        {
+            if let Some(response) = self
+                .process_program_request(
+                    request_json.clone(),
+                    path,
+                    headers,
+                    Transport::Grpc {
+                        prepared: &prepared,
+                        prompts: &router_prompts,
+                    },
+                )
+                .await
+            {
+                return response;
+            }
+        }
         let Some(Admission {
             selection,
             attempt,
@@ -2510,6 +2579,7 @@ impl VllmPDRouter {
                 commit.as_ref(),
                 &request_json,
                 headers,
+                None,
             )
             .await;
         attempt.track_response(response)
@@ -2970,6 +3040,7 @@ impl VllmPDRouter {
         commit: Option<&DecodeCommitInput>,
         request: &Value,
         headers: Option<&HeaderMap>,
+        program: Option<(&ProgramCompletion, OwnedSemaphorePermit)>,
     ) -> Response {
         let start_time = Instant::now();
         let prefill_base_url = prefill_worker.base_url().to_string();
@@ -3008,11 +3079,15 @@ impl VllmPDRouter {
                         decode_params,
                         start_time,
                         attempt,
+                        program,
                     )
                     .await;
             }
         }
 
+        let (observer, permit) = program
+            .map(|(p, permit)| (p.engine_observer(), permit))
+            .unzip();
         let prefill_result = self
             .grpc_frontend
             .prefill(
@@ -3022,6 +3097,7 @@ impl VllmPDRouter {
                 &prefill_params,
             )
             .await;
+        drop(permit);
         attempt.finish_prefill();
         let prefill_kv = match prefill_result {
             Ok(kv) => kv,
@@ -3087,7 +3163,13 @@ impl VllmPDRouter {
         attempt.begin_decode();
         let response = self
             .grpc_frontend
-            .dispatch_decode(decode_worker.url(), prepared, request_id, decode_params)
+            .dispatch_decode_observed(
+                decode_worker.url(),
+                prepared,
+                request_id,
+                decode_params,
+                observer,
+            )
             .await;
         let decode_outcome = grpc_decode_outcome(&response);
         let response = own_grpc_decode(response, attempt);
@@ -3119,6 +3201,7 @@ impl VllmPDRouter {
         decode_params: Value,
         start_time: Instant,
         attempt: &PdAttempt,
+        program: Option<(&ProgramCompletion, OwnedSemaphorePermit)>,
     ) -> Response {
         let prefill_base_url = prefill_worker.base_url().to_string();
         let decode_base_url = decode_worker.base_url().to_string();
@@ -3135,22 +3218,27 @@ impl VllmPDRouter {
         };
 
         attempt.begin_decode();
-        let prefill = self.grpc_frontend.prefill(
-            prefill_worker.url(),
-            &prepared,
-            request_id.clone(),
-            &prefill_params,
-        );
+        let (observer, permit) = program
+            .map(|(p, permit)| (p.engine_observer(), permit))
+            .unzip();
+        let prefill_id = request_id.clone();
+        let prefill = async {
+            let _permit = permit;
+            self.grpc_frontend
+                .prefill(prefill_worker.url(), &prepared, prefill_id, &prefill_params)
+                .await
+        };
         // Dropping a held response, e.g. when P fails after D's stream opened,
         // aborts D's stream.
         let decode = async {
             let response = self
                 .grpc_frontend
-                .dispatch_decode(
+                .dispatch_decode_observed(
                     decode_worker.url(),
                     prepared.clone(),
                     request_id,
                     Some(decode_params),
+                    observer,
                 )
                 .await;
             let decode_failed = response
@@ -3833,7 +3921,7 @@ impl RouterTrait for VllmPDRouter {
                 }
             };
             if let Some(response) = self
-                .process_program_request(request, "/v1/chat/completions", headers)
+                .process_program_request(request, "/v1/chat/completions", headers, Transport::Http)
                 .await
             {
                 return response;
@@ -3864,6 +3952,14 @@ impl RouterTrait for VllmPDRouter {
         ) {
             return response;
         }
+        if !self.use_discovery && self.uses_grpc_pools() {
+            return match serde_json::to_value(body) {
+                Ok(request) => self.route_grpc_completion(headers, body, request).await,
+                Err(error) => {
+                    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+                }
+            };
+        }
         if self.program_turn_enabled(headers, &body.other) {
             let request = match serde_json::to_value(body) {
                 Ok(request) => request,
@@ -3872,17 +3968,13 @@ impl RouterTrait for VllmPDRouter {
                 }
             };
             if let Some(response) = self
-                .process_program_request(request, "/v1/completions", headers)
+                .process_program_request(request, "/v1/completions", headers, Transport::Http)
                 .await
             {
                 return response;
             }
         }
         match serde_json::to_value(body) {
-            Ok(request_json) if !self.use_discovery && self.uses_grpc_pools() => {
-                self.route_grpc_completion(headers, body, request_json)
-                    .await
-            }
             Ok(body) => {
                 self.route_transparent(headers, "/v1/completions", &Method::POST, body)
                     .await

@@ -82,7 +82,7 @@ impl VllmMetricsObservationProvider {
     }
 
     /// Resolve the HTTP metrics address for one target base URL.
-    fn metrics_base_url(&self, base_url: &str) -> Result<String, String> {
+    pub(crate) fn metrics_base_url(&self, base_url: &str) -> Result<String, String> {
         if let Some(mapped) = self.metrics_base_urls.get(base_url) {
             return if mapped.starts_with("http://") || mapped.starts_with("https://") {
                 Ok(mapped.trim_end_matches('/').to_string())

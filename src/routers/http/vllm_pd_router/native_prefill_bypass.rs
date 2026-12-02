@@ -25,7 +25,7 @@ use super::prefill_bypass::{
 use super::{
     grpc_decode_outcome, own_grpc_decode, read_response_body, record_grpc_decode_stream_failure,
     response_with_body, DecodeCommitInput, DecodePoolSource, PDRouterError, ResponseBody,
-    ServiceType, VllmPDRouter, NAMED_LORA_FIELD, PD_BUFFERED_BODY_LIMIT_BYTES,
+    ServiceType, Transport, VllmPDRouter, NAMED_LORA_FIELD, PD_BUFFERED_BODY_LIMIT_BYTES,
 };
 use crate::backend::PreparedRequest;
 use crate::config::{KvConnector, PolicyConfig, RouterConfig};
@@ -73,15 +73,6 @@ pub(super) struct SelectedPair<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum Transport<'a> {
-    Http,
-    Grpc {
-        prepared: &'a PreparedRequest,
-        prompts: &'a Arc<[Vec<u32>]>,
-    },
-}
-
-#[derive(Clone, Copy)]
 struct BeforePrefill<'a> {
     request: &'a Value,
     path: &'a str,
@@ -97,6 +88,14 @@ enum BypassResult {
 tokio::task_local! {
     // The split retry reuses native admission with bypass disabled only for that future.
     static SPLIT_RETRY: ();
+}
+
+fn program_turn(program: Option<&super::ProgramCompletion>) -> &'static str {
+    match program {
+        None => "native",
+        Some(p) if p.dispatch().is_continuation() => "continuation",
+        Some(_) => "first",
+    }
 }
 
 impl VllmPDRouter {
@@ -156,7 +155,7 @@ impl VllmPDRouter {
         };
         let policy = self.policy_registry.get_decode_policy();
         match self
-            .try_prefill_bypass(input, pair, policy.as_ref(), "native")
+            .try_prefill_bypass(input, pair, policy.as_ref(), None)
             .await
         {
             Some(BypassResult::Done(response)) => return Ok(response),
@@ -196,7 +195,7 @@ impl VllmPDRouter {
                 },
                 pair,
                 policy.as_ref(),
-                "native",
+                None,
             )
             .await?
         {
@@ -234,15 +233,12 @@ impl VllmPDRouter {
         headers: Option<&HeaderMap>,
         prefill: &Arc<dyn Worker>,
         decode: &Arc<dyn Worker>,
-        continuation: bool,
+        completion: &super::ProgramCompletion,
+        transport: Transport<'_>,
         prefill_work: impl FnOnce() -> PdAttempt,
     ) -> Option<Response> {
         let feature = self.prefill_bypass.get()?;
-        let turn = if continuation {
-            "continuation"
-        } else {
-            "first"
-        };
+        let turn = program_turn(Some(completion));
         // These gates precede our own D reservation. Do not acquire one just to measure load.
         let early_skip = |reason| {
             feature.record_short_suffix(turn, reason, || {
@@ -270,7 +266,7 @@ impl VllmPDRouter {
                     request,
                     path,
                     headers,
-                    transport: Transport::Http,
+                    transport,
                 },
                 SelectedPair {
                     prefill,
@@ -279,7 +275,7 @@ impl VllmPDRouter {
                     commit: None,
                 },
                 policy,
-                turn,
+                Some(completion),
             )
             .await;
         match result {
@@ -293,9 +289,10 @@ impl VllmPDRouter {
         input: BeforePrefill<'_>,
         pair: SelectedPair<'_>,
         policy: &dyn LoadBalancingPolicy,
-        turn: &'static str,
+        program: Option<&super::ProgramCompletion>,
     ) -> Option<BypassResult> {
         let feature = self.prefill_bypass.get()?;
+        let turn = program_turn(program);
         if SPLIT_RETRY.try_with(|_| ()).is_ok() {
             return None; // Already counted the original decision.
         }
@@ -444,11 +441,12 @@ impl VllmPDRouter {
             Transport::Grpc { prepared, .. } => {
                 let response = self
                     .grpc_frontend
-                    .dispatch_decode(
+                    .dispatch_decode_observed(
                         worker.url(),
                         prepared.clone(),
                         Uuid::new_v4().to_string(),
                         Some(params),
+                        program.map(|p| p.engine_observer()),
                     )
                     .await;
                 dispatch_duration = start.elapsed();
@@ -569,10 +567,7 @@ async fn prepare_estimate(
         headers,
         transport,
     } = input;
-    let prompts = match transport {
-        Transport::Http => None,
-        Transport::Grpc { prompts, .. } => Some(prompts),
-    };
+    let prompts = transport.prompts();
     let worker_revision = state
         .local_prefill_revision(worker)
         .ok_or("source_unavailable")?;
