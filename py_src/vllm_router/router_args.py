@@ -36,6 +36,9 @@ class RouterArgs:
     kv_event_block_size: int = 16
     kv_event_model: Optional[str] = None
     kv_event_strict_recovery: bool = False
+    kv_hybrid_layout: Optional[str] = None
+    kv_event_topic: List[str] = dataclasses.field(default_factory=list)
+    pd_pair: List[str] = dataclasses.field(default_factory=list)
     worker_startup_timeout_secs: int = 600
     worker_startup_check_interval: int = 30
     cache_threshold: float = 0.3
@@ -63,7 +66,7 @@ class RouterArgs:
     bootstrap_port_annotation: str = "vllm.ai/bootstrap-port"
     # ZMQ service discovery address for vLLM PD mode
     vllm_discovery_address: Optional[str] = None
-    # KV connector for PD disaggregation (nixl pull-based or mooncake push-based)
+    # KV connector for PD disaggregation.
     kv_connector: str = "nixl"
     pd_decode_commit_wait_ms: int = 0
     pd_held_kv_mode: str = "unknown"
@@ -176,6 +179,7 @@ class RouterArgs:
                 "power_of_two",
                 "consistent_hash",
                 "sticky_least_loaded",
+                "least_load",
             ],
             help="Load balancing policy to use. In PD mode, prefill and decode inherit this policy unless overridden",
         )
@@ -191,6 +195,7 @@ class RouterArgs:
                 "power_of_two",
                 "consistent_hash",
                 "sticky_least_loaded",
+                "least_load",
             ],
             help="Specific policy for prefill nodes in PD mode. If not specified, uses the main policy",
         )
@@ -206,6 +211,7 @@ class RouterArgs:
                 "power_of_two",
                 "consistent_hash",
                 "sticky_least_loaded",
+                "least_load",
             ],
             help="Specific policy for decode nodes in PD mode. Defaults to --policy",
         )
@@ -268,6 +274,25 @@ class RouterArgs:
             type=str,
             default=None,
             help="Shared model identity for workers with static event sources",
+        )
+        parser.add_argument(
+            f"--{prefix}kv-hybrid-layout",
+            type=str,
+            help="KV cache layout JSON keyed by worker URL.",
+        )
+        parser.add_argument(
+            f"--{prefix}kv-event-topic",
+            action="append",
+            default=[],
+            metavar="WORKER_URL=TOPIC[,TOPIC...]",
+            help="Topics for static KV event publishers in DP-rank order.",
+        )
+        parser.add_argument(
+            f"--{prefix}pd-pair",
+            action="append",
+            default=[],
+            metavar="PREFILL=DECODE[,DECODE...]",
+            help="Explicit pairs for a mixed P/D pool.",
         )
         # PD-specific arguments
         parser.add_argument(
@@ -461,10 +486,11 @@ class RouterArgs:
             f"--{prefix}kv-connector",
             type=str,
             default=RouterArgs.kv_connector,
-            choices=["nixl", "mooncake", "moriio"],
+            choices=["nixl", "mooncake", "mooncake-v2", "moriio"],
             help="KV connector type for PD disaggregation. 'nixl' (default) uses NIXL's "
             "pull-based KV transfer; 'mooncake' uses Mooncake's push-based protocol "
             "(queries each prefill node's bootstrap server for engine_id per DP rank); "
+            "'mooncake-v2' uses vLLM-Ascend MooncakeConnectorV2 in pull mode. "
             "'moriio' uses the MoRI-IO connector (either READ or WRITE modes).",
         )
         parser.add_argument(
