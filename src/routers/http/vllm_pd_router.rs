@@ -84,6 +84,15 @@ struct MooncakePrefillInfo {
     fallback_warning: Arc<Once>,
 }
 
+/// Bootstrap data for a dynamically added prefill, ready to install into
+/// the metadata table while holding its write lock.
+struct MooncakeRegistration {
+    bootstrap_port: u16,
+    base_url: String,
+    bootstrap_addr: String,
+    dp_engine_ids: HashMap<usize, String>,
+}
+
 /// Request-scoped facts threaded into decode-response handling: the route,
 /// stage endpoints, timing, and the response shape the client asked for.
 struct DecodeResponseContext<'a> {
@@ -1219,13 +1228,15 @@ impl PdRuntime {
         }
     }
 
-    /// Query a dynamically added prefill's Mooncake bootstrap server and cache
-    /// its engine IDs, mirroring the static `--prefill` initialization path.
-    async fn register_mooncake_prefill(
+    /// Query a dynamically added prefill's Mooncake bootstrap server,
+    /// mirroring the static `--prefill` initialization path. Lock-free: the
+    /// retried query is slow and must not run under the metadata table's
+    /// write lock.
+    async fn query_mooncake_registration(
         &self,
         url: &str,
         bootstrap_port: Option<u16>,
-    ) -> Result<(), String> {
+    ) -> Result<MooncakeRegistration, String> {
         let bootstrap_port = bootstrap_port.unwrap_or(MOONCAKE_DEFAULT_BOOTSTRAP_PORT);
         let (base_url, bootstrap_addr) =
             VllmPDRouter::mooncake_prefill_target(url, bootstrap_port)?;
@@ -1236,25 +1247,37 @@ impl PdRuntime {
             Some(MOONCAKE_RUNTIME_BOOTSTRAP_TIMEOUT),
         )
         .await?;
-        self.mooncake_prefill_info
-            .write()
-            .unwrap()
-            .entry(bootstrap_port)
-            .or_default()
-            .insert(
-                base_url.clone(),
-                MooncakePrefillInfo {
-                    bootstrap_addr,
-                    dp_engine_ids,
-                    fallback_warning: Arc::new(Once::new()),
-                },
-            );
+        Ok(MooncakeRegistration {
+            bootstrap_port,
+            base_url,
+            bootstrap_addr,
+            dp_engine_ids,
+        })
+    }
+
+    /// Install a queried registration into the metadata table. The caller
+    /// must hold the table's write lock, which is the registration
+    /// lifecycle guard shared with `evict_mooncake_info`.
+    fn install_mooncake_prefill(table: &mut MooncakePrefillTable, reg: MooncakeRegistration) {
+        let MooncakeRegistration {
+            bootstrap_port,
+            base_url,
+            bootstrap_addr,
+            dp_engine_ids,
+        } = reg;
+        table.entry(bootstrap_port).or_default().insert(
+            base_url.clone(),
+            MooncakePrefillInfo {
+                bootstrap_addr,
+                dp_engine_ids,
+                fallback_warning: Arc::new(Once::new()),
+            },
+        );
         info!(
             prefill = %base_url,
             bootstrap_port,
             "Registered Mooncake bootstrap info for dynamically added prefill"
         );
-        Ok(())
     }
 
     /// Drop a removed prefill's cached Mooncake bootstrap info per
@@ -1262,8 +1285,14 @@ impl PdRuntime {
     /// `base@1`) sharing one bootstrap port share one entry, which must
     /// outlive individual rank removals, while a rank on a different port
     /// owns a separate bucket no survivor can keep alive.
+    ///
+    /// The table's write lock is taken before the survivor snapshot: it is
+    /// the registration lifecycle guard shared with `add_prefill_server`,
+    /// so the snapshot and the removals observe one registry-plus-metadata
+    /// state and cannot race a concurrent replacement's install + publish.
     fn evict_mooncake_info(&self, worker_url: &str) {
         let (base_url, _) = dp_utils::parse_worker_url(worker_url);
+        let mut table = self.mooncake_prefill_info.write().unwrap();
         let survivors: Vec<(String, u16)> = self
             .pd_router
             .worker_registry
@@ -1279,7 +1308,6 @@ impl PdRuntime {
                 ))
             })
             .collect();
-        let mut table = self.mooncake_prefill_info.write().unwrap();
         for (port, per_url) in table.iter_mut() {
             let still_served = survivors
                 .iter()
@@ -2182,18 +2210,34 @@ impl VllmPDRouter {
         // health remains the membership gate: a failed query keeps the
         // worker with a loud error.
         if matches!(self.runtime.kv_connector, KvConnector::Mooncake) {
-            if let Err(e) = self
+            // Query without holding the table lock: the retried bootstrap
+            // query is slow and must not block metadata readers.
+            let registration = match self
                 .runtime
-                .register_mooncake_prefill(&url, bootstrap_port)
+                .query_mooncake_registration(&url, bootstrap_port)
                 .await
             {
-                error!(
-                    prefill = %url,
-                    "Mooncake bootstrap registration failed for dynamically added prefill; \
-                     decode requests will proceed without kv_transfer_params: {}",
-                    e
-                );
+                Ok(registration) => Some(registration),
+                Err(e) => {
+                    error!(
+                        prefill = %url,
+                        "Mooncake bootstrap registration failed for dynamically added prefill; \
+                         decode requests will proceed without kv_transfer_params: {}",
+                        e
+                    );
+                    None
+                }
+            };
+            // The table's write lock is the registration lifecycle guard
+            // shared with `evict_mooncake_info`: install + publish and
+            // snapshot + evict are mutually exclusive, so a concurrent
+            // replacement cannot have its fresh metadata removed by a
+            // stale survivor snapshot.
+            let mut table = self.runtime.mooncake_prefill_info.write().unwrap();
+            if let Some(registration) = registration {
+                PdRuntime::install_mooncake_prefill(&mut table, registration);
             }
+            return Ok(self.runtime.pd_router.publish_server(prepared));
         }
         Ok(self.runtime.pd_router.publish_server(prepared))
     }
@@ -3256,6 +3300,34 @@ mod tests {
         (port, failing)
     }
 
+    /// A bootstrap server whose `/query` parks while the gate is shut, so a
+    /// replacement add can be held between its health checks and its
+    /// metadata install.
+    async fn spawn_gated_mooncake_bootstrap() -> (u16, tokio::sync::watch::Sender<bool>) {
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
+        let url = spawn_test_server(axum::Router::new().route(
+            "/query",
+            axum::routing::get(move || {
+                let mut gate = gate_rx.clone();
+                async move {
+                    while !*gate.borrow() {
+                        if gate.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        r#"{"0": {"engine_id": "engine-0"}, "1": {"engine_id": "engine-1"}}"#
+                            .to_string(),
+                    )
+                }
+            }),
+        ))
+        .await;
+        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        (port, gate_tx)
+    }
+
     #[tokio::test]
     async fn mooncake_bootstrap_registered_for_runtime_added_prefill() {
         let worker_url = spawn_mock_prefill_worker().await;
@@ -3522,6 +3594,75 @@ mod tests {
             .runtime
             .build_decode_kv_transfer_params(&replacement, None, Some("xfer-1"), None)
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn mooncake_replacement_registration_survives_concurrent_removal() {
+        // Review follow-up: eviction snapshotted survivors before taking the
+        // metadata table lock, so a concurrent replacement could install
+        // fresh bootstrap metadata and then have it removed by the stale
+        // snapshot. Install + publish and snapshot + evict are now mutually
+        // exclusive under the table's write lock. This test pins the
+        // interleaving that can be controlled end to end: the replacement's
+        // bootstrap query is still in flight when the old rank is removed,
+        // and the replacement must still publish with its own metadata.
+        let worker_url = spawn_mock_prefill_worker_dp2().await;
+        let rank0 = format!("{worker_url}@0");
+        let rank1 = format!("{worker_url}@1");
+        let (bootstrap_port, gate) = spawn_gated_mooncake_bootstrap().await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.runtime.kv_connector = KvConnector::Mooncake;
+        let router = Arc::new(router);
+
+        router
+            .add_prefill_server(rank0.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        assert!(router
+            .runtime
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
+            .is_some());
+
+        // Hold the replacement's bootstrap query while the old rank is
+        // removed and its metadata bucket is evicted.
+        gate.send(false).unwrap();
+        let add_router = router.clone();
+        let add_url = rank1.clone();
+        let replacement = tokio::spawn(async move {
+            add_router
+                .add_prefill_server(add_url, Some(bootstrap_port))
+                .await
+                .unwrap()
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        router.remove_prefill_server(&rank0).await.unwrap();
+        // Rank1 is not published yet, so eviction drops rank0's bucket.
+        assert!(router
+            .runtime
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
+            .is_none());
+
+        // Releasing the query lets the replacement install fresh metadata
+        // and publish; it must end up serving its own registration.
+        gate.send(true).unwrap();
+        replacement.await.unwrap();
+        assert!(router
+            .runtime
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
+            .is_some());
+        let worker = BasicWorker::new(
+            worker_url.clone(),
+            WorkerType::Prefill {
+                bootstrap_port: Some(bootstrap_port),
+            },
+        );
+        assert!(router
+            .runtime
+            .build_decode_kv_transfer_params(&worker, None, Some("xfer-1"), None)
+            .is_some());
     }
 
     #[tokio::test]
