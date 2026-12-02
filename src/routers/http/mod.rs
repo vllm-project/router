@@ -14,6 +14,7 @@ pub mod pd_types;
 mod pd_warm_remote;
 mod peer_fetch;
 mod program_adapter;
+mod relay;
 pub mod router;
 mod sse;
 mod usage_merge;

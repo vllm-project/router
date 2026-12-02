@@ -12,7 +12,7 @@ use crate::backend::token_count::{
     client_token_ids_fingerprint, exact_prompt_tokens_from_json, prepared_chat_fingerprint,
 };
 use crate::backend::{
-    stream_output::{output_frame_tracking, OutputFrameConsumer, OutputFrameProducer},
+    stream_output::{output_frame_tracking, FrameSink, OutputFrameConsumer, OutputFrameProducer},
     PrepareError,
 };
 use crate::config::types::RetryConfig;
@@ -67,13 +67,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio_stream::wrappers::UnboundedReceiverStream;
+
+use super::relay::{relay, RELAY_LOOKAHEAD_BYTES, RELAY_QUEUE_BYTES};
 use tracing::{debug, error, info, warn};
 
 pub(super) fn prepare_error_status(error: &PrepareError) -> StatusCode {
     match error {
         PrepareError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         PrepareError::Invalid(_) => StatusCode::BAD_REQUEST,
+    }
+}
+
+/// How much the relay may hold before the task stops reading the engine: the
+/// queue bound, or, while a peer-fetch slot waits for the first output, the
+/// lookahead cap, so a stalled client cannot keep the slot held.
+fn relay_limit(awaiting_peer_output: bool) -> usize {
+    if awaiting_peer_output {
+        RELAY_LOOKAHEAD_BYTES
+    } else {
+        RELAY_QUEUE_BYTES
     }
 }
 
@@ -97,7 +109,7 @@ fn http_stages_json(http_ttfb_ms: f64, first_sse_ms: f64) -> serde_json::Value {
 }
 
 fn emit_http_first_sse<E>(
-    tx: &tokio::sync::mpsc::UnboundedSender<Result<bytes::Bytes, E>>,
+    tx: &impl FrameSink<bytes::Bytes, E>,
     stages: &serde_json::Value,
     output_frame: Option<&mut OutputFrameProducer>,
 ) -> bool {
@@ -105,7 +117,7 @@ fn emit_http_first_sse<E>(
     info!(%stages, "http proxy stages");
     match output_frame {
         Some(output_frame) => output_frame.send(tx, comment, false),
-        None => tx.send(Ok(comment)).is_ok(),
+        None => tx.push(Ok(comment)),
     }
 }
 
@@ -2760,7 +2772,7 @@ impl Router {
             }
 
             let stream = res.bytes_stream();
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, rx) = relay();
             let (mut producer_output_frame, output_frame) = if completion_echo.is_some() {
                 let (producer, consumer) = output_frame_tracking();
                 (Some(producer), Some(consumer))
@@ -2776,7 +2788,11 @@ impl Router {
                 let mut usage_stripper = strip_usage.then(SseUsageStripper::default);
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
-                while let Some(chunk) = stream.next().await {
+                loop {
+                    tx.wait_for_room(relay_limit(peer_output.is_some())).await;
+                    let Some(chunk) = stream.next().await else {
+                        break;
+                    };
                     match chunk {
                         Ok(bytes) => {
                             if peer_output
@@ -2841,7 +2857,7 @@ impl Router {
                             };
                             let sent = match producer_output_frame.as_mut() {
                                 Some(output_frame) => output_frame.send(&tx, outgoing, has_output),
-                                None => tx.send(Ok(outgoing)).is_ok(),
+                                None => tx.send(Ok(outgoing)),
                             };
                             if !sent {
                                 stream_succeeded = false;
@@ -2868,8 +2884,7 @@ impl Router {
                 }
             });
 
-            let stream = UnboundedReceiverStream::new(rx);
-            let body = Body::from_stream(stream);
+            let body = Body::from_stream(rx);
 
             let mut response = Response::new(body);
             *response.status_mut() = status;
@@ -2887,7 +2902,7 @@ impl Router {
             }
 
             let stream = res.bytes_stream();
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, rx) = relay();
             let completion = if status.is_success() {
                 program_completion
             } else {
@@ -2899,7 +2914,11 @@ impl Router {
                 let mut stream = stream;
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
-                while let Some(chunk) = stream.next().await {
+                loop {
+                    tx.wait_for_room(relay_limit(false)).await;
+                    let Some(chunk) = stream.next().await else {
+                        break;
+                    };
                     match chunk {
                         Ok(bytes) => {
                             if first_sse {
@@ -2913,7 +2932,7 @@ impl Router {
                             if let Some(completion) = &completion {
                                 completion.observe_sse_chunk(&bytes);
                             }
-                            if tx.send(Ok(bytes)).is_err() {
+                            if !tx.send(Ok(bytes)) {
                                 stream_succeeded = false;
                                 break;
                             }
@@ -2930,8 +2949,7 @@ impl Router {
                 }
             });
 
-            let stream = UnboundedReceiverStream::new(rx);
-            let body = Body::from_stream(stream);
+            let body = Body::from_stream(rx);
 
             let mut response = Response::new(body);
             *response.status_mut() = status;
@@ -4171,14 +4189,18 @@ impl RouterTrait for Router {
                     }
                 } else {
                     let stream = response.bytes_stream();
-                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    let (tx, rx) = relay();
                     let completion = status.is_success().then_some(program_completion).flatten();
                     let stream_end = StreamEnd::for_http_route(path);
                     let producer_load = load.clone();
                     tokio::spawn(async move {
                         let mut stream = stream;
                         let mut stream_ok = true;
-                        while let Some(chunk) = stream.next().await {
+                        loop {
+                            tx.wait_for_room(relay_limit(peer_output.is_some())).await;
+                            let Some(chunk) = stream.next().await else {
+                                break;
+                            };
                             match chunk {
                                 Ok(bytes) => {
                                     if peer_output
@@ -4193,7 +4215,7 @@ impl RouterTrait for Router {
                                     if let Some(completion) = &completion {
                                         completion.observe_sse_chunk(&bytes);
                                     }
-                                    if tx.send(Ok(bytes)).is_err() {
+                                    if !tx.send(Ok(bytes)) {
                                         stream_ok = false;
                                         break;
                                     }
@@ -4210,7 +4232,7 @@ impl RouterTrait for Router {
                         }
                     });
                     response_builder
-                        .body(Body::from_stream(UnboundedReceiverStream::new(rx)))
+                        .body(Body::from_stream(rx))
                         .unwrap_or_else(|error| {
                             (
                                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -4264,6 +4286,7 @@ mod tests {
     use crate::backend::outcome::EngineUsage;
     use crate::routers::http::program_adapter::MAX_SSE_LINE_BYTES;
     use std::collections::HashMap;
+    use tokio_stream::wrappers::UnboundedReceiverStream;
 
     #[test]
     fn load_guard_frees_the_peer_fetch_slot_on_release_early_release_and_drop() {
