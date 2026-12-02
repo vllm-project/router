@@ -1170,7 +1170,7 @@ impl VllmPDRouter {
         )?;
         if let Some(model) = model_id {
             let workers = self.pd_router.worker_registry.get_by_model(model);
-            let urls: HashSet<_> = workers
+            let eligible: HashSet<_> = workers
                 .iter()
                 .filter(|worker| {
                     worker.is_available()
@@ -1181,9 +1181,9 @@ impl VllmPDRouter {
                                 | (ServiceType::Decode, WorkerType::Decode)
                         )
                 })
-                .map(|worker| worker.base_url())
+                .map(|worker| (worker.base_url(), worker.dp_rank()))
                 .collect();
-            candidates.retain(|worker| urls.contains(worker.base_url()));
+            candidates.retain(|worker| eligible.contains(&(worker.base_url(), worker.dp_rank())));
         }
         Ok(candidates)
     }
@@ -4786,6 +4786,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn model_scoped_discovery_only_admits_eligible_dp_ranks() {
+        let router = test_vllm_pd_router().await;
+        let url = "http://decode:8000";
+        router.service_registry.register_test_instance(
+            url.into(),
+            String::new(),
+            ServiceType::Decode,
+            1,
+            Some(2),
+        );
+        for rank in [0, 1] {
+            let worker = DPAwareWorker::new(url.into(), rank, 2, WorkerType::Decode)
+                .with_labels(HashMap::from([("model_id".into(), "model-a".into())]));
+            worker.set_healthy(rank == 1);
+            router.pd_router.worker_registry.register(Arc::new(worker));
+        }
+        let workers = router
+            .discovered_pool(ServiceType::Decode, Some("model-a"))
+            .unwrap();
+        let ranks: Vec<_> = workers.iter().map(|worker| worker.dp_rank()).collect();
+        assert_eq!(ranks, [Some(1)]);
     }
 
     #[tokio::test]
