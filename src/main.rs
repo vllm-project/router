@@ -220,7 +220,7 @@ struct CliArgs {
     #[arg(long, value_enum)]
     pd_bypass_policy: Option<PdPrefillBypassPolicy>,
     /// P-side busy threshold for active tokens as a fraction of the batch budget.
-    /// Required for busy_prefill. Without it, the combined policy checks only the D suffix.
+    /// Required for busy_prefill and short_suffix_or_busy_prefill.
     #[arg(long)]
     pd_bypass_p_busy_ratio: Option<f64>,
     /// Static KV event publishers for regular kv_aware workers.

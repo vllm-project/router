@@ -518,6 +518,8 @@ struct AttemptInner {
 
     /// Guards every stage transition and the decode fields below, so a commit
     /// and a release cannot interleave halfway through.
+    // Acquire state before loads when an operation needs both. Admission holds
+    // only loads and runs selection before constructing the attempt.
     state: Mutex<AttemptState>,
 }
 

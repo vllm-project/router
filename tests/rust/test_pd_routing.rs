@@ -5,11 +5,16 @@ mod kv_fixture;
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 mod test_pd_routing {
+    use axum::http::{Method, StatusCode};
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use vllm_router_rs::config::{
         CircuitBreakerConfig, ConnectionMode, PolicyConfig, RetryConfig, RouterConfig, RoutingMode,
     };
+    use vllm_router_rs::core::WorkerRegistry;
     use vllm_router_rs::routers::http::vllm_pd_router::PdPrefillBypassPolicy;
-    use vllm_router_rs::routers::RouterFactory;
+    use vllm_router_rs::routers::{RouterFactory, RouterTrait};
 
     async fn mock_pd_router(
         decode: axum::routing::MethodRouter,
@@ -93,58 +98,58 @@ mod test_pd_routing {
         (router, server)
     }
 
-    #[tokio::test]
-    async fn http_pd_bypass_only_redispatches_after_tagged_refusal() {
-        verify_http_bypass(false, PdPrefillBypassPolicy::ShortSuffix).await;
+    #[derive(Clone, Copy)]
+    enum DecodeReply {
+        Tagged,
+        Untagged,
+        NoResponse,
+        Accepted,
+        Live,
     }
 
-    #[tokio::test]
-    async fn http_pd_bypass_refusal_readmits_through_discovery() {
-        verify_http_bypass(true, PdPrefillBypassPolicy::ShortSuffix).await;
+    #[derive(Default)]
+    struct HeldPrefill {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
     }
 
-    #[tokio::test]
-    async fn http_pd_bypass_uses_reported_capacity_with_non_kv_prefill() {
-        verify_http_bypass(false, PdPrefillBypassPolicy::BusyPrefill).await;
+    struct HttpBypassFixture {
+        app: axum::Router,
+        router: Arc<dyn RouterTrait>,
+        workers: Arc<WorkerRegistry>,
+        base: String,
+        request: Value,
+        calls: Arc<Mutex<Vec<(&'static str, Value)>>>,
+        decode_reply: Arc<Mutex<DecodeReply>>,
+        held_prefill: Arc<HeldPrefill>,
+        direct: Value,
+        direct_body: Value,
+        handoff: Value,
+        server: tokio::task::JoinHandle<()>,
+        _publisher: crate::kv_fixture::KvPublisher,
+        _registration_socket: Option<zmq::Socket>,
     }
 
-    async fn verify_http_bypass(discovery: bool, policy: PdPrefillBypassPolicy) {
+    impl Drop for HttpBypassFixture {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    async fn mock_http_bypass(discovery: bool, policy: PdPrefillBypassPolicy) -> HttpBypassFixture {
         use crate::kv_fixture::{KvPublisher, TOPIC};
         use axum::{
             body::Body,
-            http::{header, Method, Request, StatusCode},
+            http::header,
             response::{IntoResponse, Response},
             routing::{get, post},
             Json, Router,
         };
         use futures_util::{stream, StreamExt};
-        use metrics_exporter_prometheus::PrometheusBuilder;
-        use serde_json::{json, Value};
         use std::convert::Infallible;
-        use std::future::{poll_fn, Future};
-        use std::pin::pin;
-        use std::sync::{Arc, Mutex};
-        use std::time::Duration;
-        use tokio::sync::Notify;
-        use tower::ServiceExt;
         use vllm_router_rs::config::KvConnector;
         use vllm_router_rs::routers::http::vllm_pd_router::PdPrefillBypassConfig;
         use vllm_router_rs::server::{build_app, AppContext, AppState};
-
-        #[derive(Clone, Copy)]
-        enum DecodeReply {
-            Tagged,
-            Untagged,
-            NoResponse,
-            Accepted,
-            Live,
-        }
-
-        #[derive(Default)]
-        struct HeldPrefill {
-            entered: Notify,
-            release: Notify,
-        }
 
         let busy_prefill = policy == PdPrefillBypassPolicy::BusyPrefill;
         let held_prefill = Arc::new(HeldPrefill::default());
@@ -346,44 +351,105 @@ mod test_pd_routing {
             json!({"model": "mock-model", "prompt": prompt, "max_tokens": 8, "stream": false});
         let direct = json!({"do_remote_prefill": false, "do_remote_decode": false, "max_local_prefill_tokens": 2047});
 
-        if busy_prefill {
-            // P has no KV events. One in-flight Prefill makes its reported
-            // 32-token capacity more than 80% occupied, with Decode still idle.
-            *decode_reply.lock().unwrap() = DecodeReply::Accepted;
-            let route =
-                |request| router.route_transparent(None, "/v1/completions", &Method::POST, request);
-            let mut held_request = request.clone();
-            held_request["user"] = json!("hold-prefill");
-            let verify_bypass = async {
-                tokio::time::timeout(Duration::from_secs(5), held_prefill.entered.notified())
-                    .await
-                    .expect("the idle P should receive the first request");
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    loop {
-                        let response = route(request.clone()).await;
-                        assert_eq!(response.status(), StatusCode::OK);
-                        if calls
-                            .lock()
-                            .unwrap()
-                            .last()
-                            .is_some_and(|(worker, params)| *worker == "D" && *params == direct)
-                        {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                })
-                .await
-                .expect("reported Prefill capacity should enable direct Decode");
-                held_prefill.release.notify_one();
-            };
-            let (held_response, ()) = tokio::join!(route(held_request), verify_bypass);
-            assert_eq!(held_response.status(), StatusCode::OK);
-            assert_eq!(calls.lock().unwrap().last(), Some(&("D", handoff)));
-            server.abort();
-            return;
+        HttpBypassFixture {
+            app,
+            router,
+            workers,
+            base,
+            request,
+            calls,
+            decode_reply,
+            held_prefill,
+            direct,
+            direct_body,
+            handoff,
+            server,
+            _publisher: publisher,
+            _registration_socket,
         }
+    }
 
+    #[tokio::test]
+    async fn http_pd_bypass_uses_reported_capacity_with_non_kv_prefill() {
+        let fixture = mock_http_bypass(false, PdPrefillBypassPolicy::BusyPrefill).await;
+        let HttpBypassFixture {
+            router,
+            request,
+            calls,
+            decode_reply,
+            held_prefill,
+            direct,
+            handoff,
+            ..
+        } = &fixture;
+        // P has no KV events. One in-flight Prefill makes its reported
+        // 32-token capacity more than 80% occupied, with Decode still idle.
+        *decode_reply.lock().unwrap() = DecodeReply::Accepted;
+        let route =
+            |request| router.route_transparent(None, "/v1/completions", &Method::POST, request);
+        let mut held_request = request.clone();
+        held_request["user"] = json!("hold-prefill");
+        let verify_bypass = async {
+            tokio::time::timeout(Duration::from_secs(5), held_prefill.entered.notified())
+                .await
+                .expect("the idle P should receive the first request");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let response = route(request.clone()).await;
+                    assert_eq!(response.status(), StatusCode::OK);
+                    if calls
+                        .lock()
+                        .unwrap()
+                        .last()
+                        .is_some_and(|(worker, params)| *worker == "D" && params == direct)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("reported Prefill capacity should enable direct Decode");
+            held_prefill.release.notify_one();
+        };
+        let (held_response, ()) = tokio::join!(route(held_request), verify_bypass);
+        assert_eq!(held_response.status(), StatusCode::OK);
+        assert_eq!(calls.lock().unwrap().last(), Some(&("D", handoff.clone())));
+    }
+
+    #[tokio::test]
+    async fn http_pd_bypass_only_redispatches_after_tagged_refusal() {
+        verify_http_bypass_refusal(false).await;
+    }
+
+    #[tokio::test]
+    async fn http_pd_bypass_refusal_readmits_through_discovery() {
+        verify_http_bypass_refusal(true).await;
+    }
+
+    async fn verify_http_bypass_refusal(discovery: bool) {
+        use axum::{
+            body::Body,
+            http::{header, Request},
+        };
+        use metrics_exporter_prometheus::PrometheusBuilder;
+        use std::future::{poll_fn, Future};
+        use std::pin::pin;
+        use tower::ServiceExt;
+
+        let fixture = mock_http_bypass(discovery, PdPrefillBypassPolicy::ShortSuffix).await;
+        let HttpBypassFixture {
+            app,
+            workers,
+            base,
+            request,
+            calls,
+            decode_reply,
+            direct,
+            direct_body,
+            handoff,
+            ..
+        } = &fixture;
         let cases = [
             (DecodeReply::Tagged, StatusCode::OK, true),
             (
@@ -432,7 +498,10 @@ mod test_pd_routing {
                 let body = axum::body::to_bytes(response.into_body(), 4096)
                     .await
                     .unwrap();
-                assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), direct_body);
+                assert_eq!(
+                    &serde_json::from_slice::<Value>(&body).unwrap(),
+                    direct_body
+                );
             }
             let mut expected = vec![("D", direct.clone())];
             if splits {
@@ -440,49 +509,62 @@ mod test_pd_routing {
             }
             assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected);
         }
-        if !discovery {
-            let route =
-                |request| router.route_transparent(None, "/v1/completions", &Method::POST, request);
-            let decode = workers.get_by_url(&format!("{base}/d")).unwrap();
-            for streaming in [true, false] {
-                *decode_reply.lock().unwrap() = DecodeReply::Live;
-                let mut live_request = request.clone();
-                live_request["stream"] = json!(streaming);
-                let live = route(live_request).await;
-                assert_eq!(live.status(), StatusCode::OK);
-                assert_eq!(decode.load(), 1, "the live body still holds Decode");
+    }
 
-                *decode_reply.lock().unwrap() = DecodeReply::Accepted;
-                let split = route(request.clone()).await;
-                assert_eq!(split.status(), StatusCode::OK);
-                assert_eq!(
-                    std::mem::take(&mut *calls.lock().unwrap()),
-                    [
-                        ("D", direct.clone()),
-                        ("P", Value::Null),
-                        ("D", handoff.clone())
-                    ]
-                );
-                assert_eq!(decode.load(), 1);
-                if streaming {
-                    assert_eq!(
-                        axum::body::to_bytes(live.into_body(), 4096).await.unwrap(),
-                        b"data: [DONE]\n\n".as_slice()
-                    );
-                } else {
-                    drop(live);
-                }
-                assert_eq!(decode.load(), 0, "ending the body releases Decode");
+    #[tokio::test]
+    async fn http_pd_bypass_live_bodies_hold_decode_until_completion_or_drop() {
+        let fixture = mock_http_bypass(false, PdPrefillBypassPolicy::ShortSuffix).await;
+        let HttpBypassFixture {
+            router,
+            workers,
+            base,
+            request,
+            calls,
+            decode_reply,
+            direct,
+            handoff,
+            ..
+        } = &fixture;
+        let route =
+            |request| router.route_transparent(None, "/v1/completions", &Method::POST, request);
+        let decode = workers.get_by_url(&format!("{base}/d")).unwrap();
+        for streaming in [true, false] {
+            *decode_reply.lock().unwrap() = DecodeReply::Live;
+            let mut live_request = request.clone();
+            live_request["stream"] = json!(streaming);
+            let live = route(live_request).await;
+            assert_eq!(live.status(), StatusCode::OK);
+            assert_eq!(decode.load(), 1, "the live body still holds Decode");
 
-                let local = route(request.clone()).await;
-                assert_eq!(local.status(), StatusCode::OK);
+            *decode_reply.lock().unwrap() = DecodeReply::Accepted;
+            let split = route(request.clone()).await;
+            assert_eq!(split.status(), StatusCode::OK);
+            assert_eq!(
+                std::mem::take(&mut *calls.lock().unwrap()),
+                [
+                    ("D", direct.clone()),
+                    ("P", Value::Null),
+                    ("D", handoff.clone())
+                ]
+            );
+            assert_eq!(decode.load(), 1);
+            if streaming {
                 assert_eq!(
-                    std::mem::take(&mut *calls.lock().unwrap()),
-                    [("D", direct.clone())]
+                    axum::body::to_bytes(live.into_body(), 4096).await.unwrap(),
+                    b"data: [DONE]\n\n".as_slice()
                 );
+            } else {
+                drop(live);
             }
+            assert_eq!(decode.load(), 0, "ending the body releases Decode");
+
+            let local = route(request.clone()).await;
+            assert_eq!(local.status(), StatusCode::OK);
+            assert_eq!(
+                std::mem::take(&mut *calls.lock().unwrap()),
+                [("D", direct.clone())]
+            );
         }
-        server.abort();
     }
 
     #[tokio::test]

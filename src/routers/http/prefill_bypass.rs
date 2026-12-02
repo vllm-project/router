@@ -121,8 +121,11 @@ impl PrefillBypass {
         {
             return Err("pd-bypass-p-busy-ratio must be finite and non-negative".into());
         }
-        if policy == PdPrefillBypassPolicy::BusyPrefill && config.p_busy_token_ratio.is_none() {
-            return Err("busy_prefill requires --pd-bypass-p-busy-ratio".into());
+        if policy.uses_prefill_load() && config.p_busy_token_ratio.is_none() {
+            return Err(
+                "busy_prefill and short_suffix_or_busy_prefill require --pd-bypass-p-busy-ratio"
+                    .into(),
+            );
         }
         Ok(Some(Self {
             config,
@@ -132,11 +135,9 @@ impl PrefillBypass {
     }
 
     fn needs_prefill_load(&self) -> bool {
-        self.config.p_busy_token_ratio.is_some()
-            && self
-                .config
-                .policy
-                .is_some_and(PdPrefillBypassPolicy::uses_prefill_load)
+        self.config
+            .policy
+            .is_some_and(PdPrefillBypassPolicy::uses_prefill_load)
     }
 
     fn prefill_capacity(&self, worker: &dyn Worker) -> Option<u64> {
@@ -347,17 +348,9 @@ impl VllmPDRouter {
     }
 
     fn set_prefill_bypass(&self, feature: PrefillBypass) -> Result<(), String> {
-        let missing_combined_ratio = feature.config.policy
-            == Some(PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill)
-            && feature.config.p_busy_token_ratio.is_none();
         self.prefill_bypass
             .set(feature)
             .map_err(|_| "prefill bypass is already configured".to_string())?;
-        if missing_combined_ratio {
-            tracing::warn!(
-                "short_suffix_or_busy_prefill checks only the Decode suffix without --pd-bypass-p-busy-ratio"
-            );
-        }
         if let (Some(feature), Some(state)) = (
             self.prefill_bypass
                 .get()
@@ -934,29 +927,19 @@ mod tests {
     }
 
     #[test]
-    fn omitted_load_threshold_leaves_only_the_suffix_check() {
-        let config = PdPrefillBypassConfig {
-            policy: Some(PdPrefillBypassPolicy::BusyPrefill),
-            ..Default::default()
-        };
-        assert!(PrefillBypass::from_config(config)
-            .unwrap_err()
-            .contains("--pd-bypass-p-busy-ratio"));
-
-        let combined = PrefillBypass::from_config(PdPrefillBypassConfig {
-            policy: Some(PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill),
-            ..config
-        })
-        .unwrap()
-        .unwrap();
-        assert!(!combined.needs_prefill_load());
-        let mut estimate = PrefillEstimate {
-            prompt_tokens: 1000,
-            remaining_tokens: 699,
-        };
-        assert!(combined.allows(estimate, true, None));
-        estimate.remaining_tokens = 700;
-        assert!(!combined.allows(estimate, true, Some(1.0)));
+    fn load_aware_policies_require_a_busy_threshold() {
+        for policy in [
+            PdPrefillBypassPolicy::BusyPrefill,
+            PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill,
+        ] {
+            let config = PdPrefillBypassConfig {
+                policy: Some(policy),
+                ..Default::default()
+            };
+            assert!(PrefillBypass::from_config(config)
+                .unwrap_err()
+                .contains("--pd-bypass-p-busy-ratio"));
+        }
     }
 
     #[test]

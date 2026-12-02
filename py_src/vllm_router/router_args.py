@@ -263,7 +263,8 @@ class RouterArgs:
             f"--{prefix}pd-bypass-p-busy-ratio",
             type=float,
             default=RouterArgs.pd_bypass_p_busy_ratio,
-            help="P-side busy threshold for active tokens as a fraction of the batch budget",
+            help="P-side active token threshold as a fraction of the batch budget. "
+            "Required for busy_prefill and short_suffix_or_busy_prefill.",
         )
         parser.add_argument(
             f"--{prefix}kv-aware-session-affinity-ttl-secs",

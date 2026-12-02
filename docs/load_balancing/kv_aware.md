@@ -185,7 +185,7 @@ and enforce the local prefill token limit. Eligible text requests with `n=1` can
 | `--pd-bypass-policy` | Off | `short_suffix` needs a short D suffix. `busy_prefill` needs a busy P. `short_suffix_or_busy_prefill` accepts either. |
 | `--pd-bypass-d-max-tokens` | `2048` | D's uncached token count must be below this limit for every policy. |
 | `--pd-bypass-d-max-ratio` | `0.7` | Short-suffix checks require D's uncached fraction to be below this limit. |
-| `--pd-bypass-p-busy-ratio` | Unset | P is busy above this fraction of its reported batch token budget. Required for `busy_prefill`. The combined policy checks only the D suffix when omitted. |
+| `--pd-bypass-p-busy-ratio` | Unset | P is busy above this fraction of its reported batch token budget. Required for `busy_prefill` and `short_suffix_or_busy_prefill`. |
 
 ## Layout files
 
