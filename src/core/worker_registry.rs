@@ -282,6 +282,13 @@ impl WorkerRegistry {
             .unwrap_or_default()
     }
 
+    /// Check for a live registration without building a worker snapshot.
+    pub(crate) fn has_connection(&self, connection_mode: &ConnectionMode) -> bool {
+        self.connection_workers
+            .get(connection_mode)
+            .is_some_and(|ids| ids.iter().any(|id| self.workers.contains_key(id)))
+    }
+
     /// Get all workers
     pub fn get_all(&self) -> Vec<Arc<dyn Worker>> {
         self.workers

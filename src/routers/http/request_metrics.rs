@@ -405,18 +405,19 @@ pub(crate) fn enabled(app: &AppState, request: &Request) -> bool {
     if config.epd.is_some() {
         return false;
     }
-    let grpc = crate::backend::is_grpc_url;
-    // A discovery-only gRPC pool has no startup URLs. Detect it here as
-    // well, before entering the HTTP admission queue.
-    if config.mode.worker_count() == 0
-        && !app
-            .context
-            .worker_registry
-            .get_by_connection(&crate::core::ConnectionMode::Grpc)
-            .is_empty()
-    {
-        return false;
+    if config.mode.worker_count() == 0 {
+        use crate::core::ConnectionMode;
+        let registry = &app.context.worker_registry;
+        // Skip an entirely gRPC pool before admission. A dynamic mixed
+        // registry (for example IGW) still serves HTTP requests. The dispatch
+        // paths already disable observation when the chosen transport is gRPC.
+        if registry.has_connection(&ConnectionMode::Grpc)
+            && !registry.has_connection(&ConnectionMode::Http)
+        {
+            return false;
+        }
     }
+    let grpc = crate::backend::is_grpc_url;
     match &config.mode {
         RoutingMode::Regular { worker_urls } => !worker_urls.iter().any(|url| grpc(url)),
         RoutingMode::VllmPrefillDecode {

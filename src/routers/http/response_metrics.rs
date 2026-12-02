@@ -114,7 +114,10 @@ impl Observer {
                 let Some(value) = serde_json::from_slice::<Value>(&bytes)
                     .ok()
                     .filter(|value| {
-                        value.is_object() && !is_error(value) && !bad_response_status(route, value)
+                        value.is_object()
+                            && !is_error(value)
+                            && !bad_response_status(route, value)
+                            && !has_aborted_choice(route, choices(value))
                     })
                 else {
                     return Some(false);
@@ -153,6 +156,19 @@ pub(super) fn usage(value: &Value) -> Option<Usage> {
 pub(super) fn is_error(value: &Value) -> bool {
     value.get("error").is_some_and(|err| !err.is_null())
         || value.get("object").and_then(Value::as_str) == Some("error")
+}
+
+pub(super) fn choices(value: &Value) -> Option<&[Value]> {
+    value.get("choices")?.as_array().map(Vec::as_slice)
+}
+
+pub(super) fn has_aborted_choice(route: &str, choices: Option<&[Value]>) -> bool {
+    matches!(route, "/v1/completions" | "/v1/chat/completions")
+        && choices.is_some_and(|choices| {
+            choices
+                .iter()
+                .any(|choice| choice.get("finish_reason").and_then(Value::as_str) == Some("abort"))
+        })
 }
 
 fn reached_output_cap(route: &str, response: &Value) -> bool {
@@ -307,17 +323,11 @@ impl Sse {
             .unwrap_or_default();
         let incomplete_event = incomplete_header || event_type == "response.incomplete";
         let response = value.get("response");
-        let choices = value.get("choices").and_then(Value::as_array);
+        let choices = choices(&value);
         // An engine abort can still be followed by usage and a clean EOF.
-        let aborted = self.route != "/v1/responses"
-            && choices.is_some_and(|choices| {
-                choices.iter().any(|choice| {
-                    choice.get("finish_reason").and_then(Value::as_str) == Some("abort")
-                })
-            });
         if is_error(&value)
             || failed(event_type)
-            || aborted
+            || has_aborted_choice(self.route, choices)
             || (incomplete_event
                 && !response.is_some_and(|r| reached_output_cap(self.route, r) && !is_error(r)))
         {

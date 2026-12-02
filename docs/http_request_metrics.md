@@ -35,10 +35,11 @@ OpenAI-provider proxy or arbitrary transparent paths.
   when its reason is `max_output_tokens`. This applies to JSON and to
   `response.completed` or `response.incomplete` SSE terminal events.
   An error after usage suppresses it. An engine `finish_reason: "abort"` on
-  any Chat or Completion choice is a failure even if usage and `[DONE]`
-  follow. Non-terminal Responses JSON (`queued` or `in_progress`) is not
-  final usage. Missing usage is not zero. The metrics do not ask engines
-  for additional usage or change what a caller receives.
+  any Chat or Completion choice is a failure in both JSON and SSE, even
+  if usage and `[DONE]` follow in the stream. Non-terminal Responses JSON
+  (`queued` or `in_progress`) is not final usage. Missing usage is not
+  zero. The metrics do not ask engines for additional usage or change
+  what a caller receives.
 
 The SSE observer understands Chat content, reasoning, refusal and tool/function
 **argument** deltas, Completion text, and Responses text, refusal, reasoning and

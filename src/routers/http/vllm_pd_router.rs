@@ -258,9 +258,11 @@ const PD_BUFFERED_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_JSON_REWRITE_BYTES: usize = 8 * 1024 * 1024;
 
 fn prefill_acknowledged(path: &str, value: &Value) -> bool {
+    use super::response_metrics as metrics;
     value.is_object()
-        && !super::response_metrics::is_error(value)
-        && (path != "/v1/responses" || !super::response_metrics::bad_response_status(path, value))
+        && !metrics::is_error(value)
+        && !metrics::has_aborted_choice(path, metrics::choices(value))
+        && (path != "/v1/responses" || !metrics::bad_response_status(path, value))
 }
 
 /// Prefill control metadata must fit in the buffer; Decode may stream the rest.

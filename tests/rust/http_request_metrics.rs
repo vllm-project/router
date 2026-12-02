@@ -253,6 +253,114 @@ impl Metrics {
     }
 }
 
+async fn igw_http_responses_with_unrelated_grpc_worker(metrics: &Metrics) {
+    use vllm_router_rs::routers::router_manager::{RouterId, RouterManager};
+
+    let mut http = Worker::start().await;
+    let cfg = RouterConfig {
+        enable_igw: true,
+        ..config(RoutingMode::Regular {
+            worker_urls: vec![],
+        })
+    };
+    let client = reqwest::Client::new();
+    let context = Arc::new(
+        AppContext::new(
+            cfg.clone(),
+            client.clone(),
+            cfg.max_concurrent_requests,
+            Some(1),
+            vec![],
+        )
+        .unwrap(),
+    );
+    let manager = Arc::new(RouterManager::new(
+        cfg,
+        client.clone(),
+        context.worker_registry.clone(),
+        context.policy_registry.clone(),
+    ));
+    manager.register_router(
+        RouterId::new("http-regular".into()),
+        Arc::from(
+            RouterFactory::create_regular_router(&[], &context)
+                .await
+                .unwrap(),
+        ),
+    );
+    let app = Server::start(build_app(
+        Arc::new(AppState {
+            router: manager.clone(),
+            context: context.clone(),
+            concurrency_queue_tx: None,
+            router_manager: Some(manager),
+        }),
+        1024 * 1024,
+        vec![],
+        vec![],
+        false,
+    ))
+    .await;
+    let add = |url: String, model| {
+        client
+            .post(format!("{}/workers", app.url))
+            .json(&json!({"url":url,"model_id":model,"worker_type":"regular"}))
+            .send()
+    };
+    add(http.server.url.clone(), "test-model")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let body = json!({"object":"response","status":"completed","usage":{"input_tokens":4,"output_tokens":2}});
+    let usage = |scrape: &str| sample(scrape, "input_tokens_count", &[("route", RESPONSES)]);
+    for grpc in [false, true] {
+        if grpc {
+            add("grpc://127.0.0.1:1".into(), "other-model")
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            assert_eq!(
+                context
+                    .worker_registry
+                    .get_by_connection(&vllm_router_rs::core::ConnectionMode::Grpc)
+                    .len(),
+                1
+            );
+        }
+        let before = metrics.scrape().await;
+        let pending = post(
+            &app,
+            RESPONSES,
+            json!({"model":"test-model","input":"hello"}),
+        );
+        let call = http.call().await;
+        assert_eq!(call.request["model"], "test-model");
+        let in_flight = sample(
+            &metrics.scrape().await,
+            "active_requests",
+            &[("model", "test-model")],
+        );
+        call.respond
+            .send(Json(body.clone()).into_response())
+            .unwrap();
+        let forwarded: Value = pending
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(forwarded, body);
+        assert_eq!(in_flight, 1., "unrelated gRPC worker registered: {grpc}");
+        let after = metrics.scrape().await;
+        assert_eq!(usage(&after) - usage(&before), 1.);
+        assert_eq!(sample(&after, "active_requests", &[]), 0.);
+    }
+}
+
 async fn ordinary(metrics: &Metrics) {
     let mut worker = Worker::start().await;
     let router = router(
@@ -473,15 +581,18 @@ fn completion_reply() -> Response {
         .into_response()
 }
 
-fn prefill_reply() -> Response {
-    Json(json!({
+fn prefill_payload() -> Value {
+    json!({
         "choices":[{"text":"p"}],
         "kv_transfer_params":{
             "transfer_mode":"push","do_remote_prefill":true,
             "remote_engine_id":"mock-P","remote_host":"127.0.0.1","remote_port":1234,"tp_size":1
         }
-    }))
-    .into_response()
+    })
+}
+
+fn prefill_reply() -> Response {
+    Json(prefill_payload()).into_response()
 }
 
 async fn pd(metrics: &Metrics) {
@@ -1374,6 +1485,90 @@ async fn pd_aborted_choices(metrics: &Metrics) {
     }
 }
 
+async fn pd_json_aborted_choices(metrics: &Metrics) {
+    let mut prefill = Worker::start().await;
+    let mut decode = Worker::start().await;
+    let router = router(
+        config(RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![(prefill.server.url.clone(), None)],
+            decode_urls: vec![decode.server.url.clone()],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: None,
+        }),
+        None,
+    )
+    .await;
+    for path in [COMPLETIONS, CHAT] {
+        let normal = if path == COMPLETIONS {
+            "length"
+        } else {
+            "stop"
+        };
+        for (prefill_aborted, reason, expected) in [
+            (false, normal, (1., 0., 1., 1.)),
+            (false, "abort", (0., 1., 0., 0.)),
+            (true, normal, (0., 1., 1., 1.)),
+            (true, "abort", (0., 1., 0., 0.)),
+        ] {
+            let before = metrics.scrape().await;
+            let body = if path == COMPLETIONS {
+                json!({"model":"test-model","prompt":"hello","n":2,"stream":false})
+            } else {
+                json!({"model":"test-model","messages":[{"role":"user","content":"hello"}],"n":2,"stream":false})
+            };
+            let request = post(&router, path, body);
+            let choice = |index, finish| {
+                if path == COMPLETIONS {
+                    json!({"index":index,"text":"partial output","finish_reason":finish})
+                } else {
+                    json!({"index":index,"message":{"role":"assistant","content":"partial output"},"finish_reason":finish})
+                }
+            };
+            let mut prefill_body = prefill_payload();
+            if prefill_aborted {
+                prefill_body["choices"] = json!([choice(0, "abort")]);
+            }
+            prefill
+                .call()
+                .await
+                .respond
+                .send(Json(prefill_body).into_response())
+                .unwrap();
+            let call = decode.call().await;
+            assert!(call.request["kv_transfer_params"].is_object());
+            assert_eq!(call.request["stream"], false);
+            call.respond
+                .send(
+                    Json(json!({
+                        "object":if path == CHAT {"chat.completion"} else {"text_completion"},
+                        "choices":[choice(0,normal),choice(1,reason)],
+                        "usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}
+                    }))
+                    .into_response(),
+                )
+                .unwrap();
+            let response = request.await.unwrap().error_for_status().unwrap();
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["choices"][1]["finish_reason"], reason);
+            let after = metrics.scrape().await;
+            let delta = |metric, labels: &[(&str, &str)]| {
+                sample(&after, metric, labels) - sample(&before, metric, labels)
+            };
+            let observed = (
+                delta("pd_handoff_total", &[("result", "ok")]),
+                delta("pd_handoff_total", &[("result", "failed")]),
+                delta("input_tokens_count", &[("route", path)]),
+                delta("output_tokens_count", &[("route", path)]),
+            );
+            assert_eq!(
+                observed, expected,
+                "{path}, Prefill aborted: {prefill_aborted}, Decode: {reason}"
+            );
+        }
+    }
+}
+
 async fn pd_sse_error_settlement(metrics: &Metrics) {
     let mut prefill = Worker::start().await;
     let mut decode = Worker::start().await;
@@ -1839,6 +2034,8 @@ async fn scrape_http_inference_metrics() {
         program_prefill_permit_queue(&metrics).await;
         pd_responses_output_cap(&metrics).await;
         parallel_pd_failure_settlement(&metrics).await;
+        pd_json_aborted_choices(&metrics).await;
+        igw_http_responses_with_unrelated_grpc_worker(&metrics).await;
     })
     .await
     .unwrap();
