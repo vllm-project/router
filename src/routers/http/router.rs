@@ -2,7 +2,7 @@ use super::completion_route::{prepare_completion_route, reject_full_report, Comp
 use super::program_adapter::{
     prepare_stream_usage_body, settle_grpc_response, ProgramCompletion, SseUsageStripper, StreamEnd,
 };
-use crate::backend::health::check_grpc_health_within;
+use crate::backend::health::{check_grpc_health_within, health_diagnostic_target};
 use crate::backend::preprocess::{
     http_cache_read_fallback, prepare_completion_direct_inputs, prepare_http_kv_inputs,
 };
@@ -1339,9 +1339,13 @@ impl Router {
 
         loop {
             if budget.remaining().is_zero() {
+                let hosts: Vec<_> = unique_hosts_vec
+                    .iter()
+                    .map(|url| health_diagnostic_target(url))
+                    .collect();
                 let message = format!(
                     "Timeout {}s waiting for hosts {:?} to become healthy (last health check: {:?}). Check the probe target and worker availability. To wait longer, increase --router-worker-startup-timeout-secs (vllm_router.launch_server) or --worker-startup-timeout-secs (vllm_worker.router)",
-                    worker_startup_timeout_secs, unique_hosts_vec, unhealthy_hosts
+                    worker_startup_timeout_secs, hosts, unhealthy_hosts
                 );
                 error!("{}", message);
                 return Err(message);
@@ -1363,7 +1367,7 @@ impl Router {
                     if crate::backend::is_grpc_url(&url_clone) {
                         match check_grpc_health_within(&url_clone, probe_timeout).await {
                             Ok(()) => None,
-                            Err(e) => Some((url_clone, e)),
+                            Err(e) => Some((health_diagnostic_target(&url_clone), e)),
                         }
                     } else {
                         let response = worker_get(&client_clone, &health_url, api_key.as_deref())
@@ -1375,9 +1379,7 @@ impl Router {
                             Ok(res) => format!("status: {}", res.status()),
                             Err(_) => "not ready".to_string(),
                         };
-                        // Query and fragment data are unnecessary for identifying the path.
-                        let target = health_url.split(['?', '#']).next().unwrap_or(&health_url);
-                        Some((target.to_owned(), reason))
+                        Some((health_diagnostic_target(&health_url), reason))
                     }
                 });
 
@@ -7925,21 +7927,34 @@ mod tests {
 
     #[tokio::test]
     async fn test_wait_for_healthy_workers_reports_failed_probe_endpoint() {
-        let (url, server) = start_healthy_mock_server("/worker/readyz").await;
+        // Basic auth for the mock credentials "test-user:test-pass".
+        let (url, server) = start_health_auth_mock(
+            "/worker/missing",
+            Some("Basic dGVzdC11c2VyOnRlc3QtcGFzcw==".to_owned()),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
         let worker = format!("{url}/worker");
+        let credentialed_worker = worker.replacen("http://", "http://test-user:test-pass@", 1);
         let error = Router::wait_for_healthy_workers(
-            std::slice::from_ref(&worker),
+            &[credentialed_worker],
             1,
             1,
-            "/missing?probe=1",
+            "/missing?probe=1#probe-fragment",
             None,
         )
         .await
         .unwrap_err();
+        for private in ["test-user", "test-pass", "probe=1", "probe-fragment"] {
+            assert!(
+                !error.contains(private),
+                "startup timeout includes a private URL component"
+            );
+        }
         assert!(error.contains("Timeout"), "{error}");
         assert!(error.contains("404 Not Found"), "{error}");
+        assert!(error.contains(&format!("hosts [\"{worker}\"]")), "{error}");
         assert!(error.contains(&format!("{worker}/missing")), "{error}");
-        assert!(!error.contains("probe=1"), "{error}");
         server.abort();
     }
 
@@ -8662,18 +8677,30 @@ mod tests {
     async fn start_auth_mock_server(
         api_key: Option<&str>,
     ) -> (String, tokio::task::JoinHandle<()>) {
+        start_health_auth_mock(
+            "/health",
+            api_key.map(|key| format!("Bearer {key}")),
+            StatusCode::OK,
+        )
+        .await
+    }
+
+    async fn start_health_auth_mock(
+        path: &str,
+        expected: Option<String>,
+        accepted_status: StatusCode,
+    ) -> (String, tokio::task::JoinHandle<()>) {
         use axum::{http::header::AUTHORIZATION, routing::get, Router as AxumRouter};
         use tokio::net::TcpListener;
 
-        let expected = api_key.map(|key| format!("Bearer {key}"));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = AxumRouter::new().route(
-            "/health",
+            path,
             get(move |headers: HeaderMap| async move {
                 let sent = headers.get(AUTHORIZATION).map(|value| value.as_bytes());
                 if sent == expected.as_deref().map(str::as_bytes) {
-                    StatusCode::OK
+                    accepted_status
                 } else {
                     StatusCode::UNAUTHORIZED
                 }
