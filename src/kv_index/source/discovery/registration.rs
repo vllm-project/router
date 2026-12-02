@@ -6,13 +6,13 @@ use std::sync::Arc;
 
 use tracing::{debug, info, warn};
 
-use super::lifecycle::{LayoutWorkerProvider, WorkerLifecycle};
+use super::lifecycle::{HashFence, LayoutWorkerProvider, WorkerLifecycle};
 use super::metrics_meta::reported_prefix_hash;
 use super::probe::{layout_model, server_instance_id, worker_descriptor};
 use super::{
     discovered_block_size, event_source_label, event_sources_for_worker, metadata_source_label,
     CacheKey, KvIndexSupervisor, LiveSource, ServerInfo, SourcesProbe, WorkerDiscovery,
-    WorkerKvInfo, WorkerSubs,
+    WorkerKvInfo, WorkerSubs, NATIVE_HASH_ALGORITHM,
 };
 use crate::config::KvConnector;
 use crate::kv_index::{EventStream, SourceId};
@@ -54,6 +54,7 @@ impl KvIndexSupervisor {
             descriptor.connector = connector;
             descriptor
         });
+        let report = discovery.native_startup.as_ref();
         let assumed_plain_full = discovery.assumed_plain_full;
         let grpc = crate::backend::is_grpc_url(worker_url);
         let full_attention_http =
@@ -144,12 +145,34 @@ impl KvIndexSupervisor {
                 worker_url,
                 "no verified sha256_cbor cache contract; skipping KV subscription"
             );
-            return Ok(WorkerKvInfo {
+            let info = WorkerKvInfo {
                 instance_id,
                 block_size: Some(block_size),
-                ranks: vec![],
-                cache_key: None,
-            });
+                ..Default::default()
+            };
+            if grpc && observed.is_none() {
+                if let (Some(previous), Some(report)) = (expected_lifecycle, report) {
+                    let workers = self.installed.workers.lock();
+                    if !workers.contains_key(worker_url)
+                        && self.lifecycle_is_current(worker_url, &previous)
+                    {
+                        let lifecycle = Arc::new(WorkerLifecycle::new(
+                            Arc::new(AtomicBool::new(false)),
+                            false,
+                            descriptor,
+                        ));
+                        lifecycle.state.lock().hash_fence =
+                            HashFence::from_mismatch(Some(report), NATIVE_HASH_ALGORITHM, None);
+                        self.publish_registration(
+                            worker_url,
+                            lifecycle,
+                            &info,
+                            discovery.base_models,
+                        );
+                    }
+                }
+            }
+            return Ok(info);
         };
         // Policy intervals use this unit to translate hits back into tokens.
         // A hybrid hash boundary can lie inside the physical attention page.
@@ -179,19 +202,26 @@ impl KvIndexSupervisor {
         let nixl_truncates_replay = server_info
             .vllm_version
             .is_none_or(|version| version >= (0, 32));
+        let native_hash = expected_lifecycle
+            .as_ref()
+            .and_then(|old| old.state.lock().readmission_hash(report));
         let mut bindings = HashMap::new();
         let reported_ranks = event_sources.len();
         let mut incompatible_ranks = 0;
+        let mut incompatible_hash = None;
         event_sources.retain(|source| {
             let rank = source.dp_rank;
             let reported = discovery
                 .engine_cache_configs
                 .as_ref()
                 .and_then(|configs| reported_prefix_hash(configs, worker_url, rank));
-            if let Some((expected, reported)) = capability
-                .rank_capability(rank)
-                .and_then(|contract| contract.reported_hash_mismatch(reported))
-            {
+            let mismatch = capability.rank_capability(rank).and_then(|contract| {
+                // Either report can veto admission, even when the other matches.
+                contract
+                    .reported_hash_mismatch(reported)
+                    .or_else(|| contract.reported_hash_mismatch(native_hash))
+            });
+            if let Some((expected, reported)) = mismatch {
                 warn!(
                     worker_url,
                     rank,
@@ -200,6 +230,7 @@ impl KvIndexSupervisor {
                     "KV credit disabled for incompatible worker prefix hash algorithm"
                 );
                 incompatible_ranks += 1;
+                incompatible_hash = Some(expected);
                 return false;
             }
             match capability
@@ -255,12 +286,9 @@ impl KvIndexSupervisor {
             (None, None) => true,
             _ => false,
         };
-        let lifecycle_unchanged = expected_lifecycle.as_ref().is_none_or(|observed| {
-            self.lifecycles
-                .lock()
-                .get(worker_url)
-                .is_some_and(|current| Arc::ptr_eq(observed, current))
-        });
+        let lifecycle_unchanged = expected_lifecycle
+            .as_ref()
+            .is_none_or(|observed| self.lifecycle_is_current(worker_url, observed));
         if !unchanged || !lifecycle_unchanged {
             return Err("KV worker was registered while discovery was pending".into());
         }
@@ -311,6 +339,10 @@ impl KvIndexSupervisor {
             self.installed.retire_worker(previous);
         }
         if load_only {
+            if let Some(hash) = incompatible_hash {
+                lifecycle.state.lock().hash_fence =
+                    HashFence::from_mismatch(report, hash, expected_lifecycle.as_deref());
+            }
             let info = WorkerKvInfo {
                 instance_id,
                 block_size: Some(block_size),

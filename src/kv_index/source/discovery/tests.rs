@@ -98,7 +98,7 @@ fn changed_layout_rebinds_without_waiting_for_the_descriptor_interval() {
     assert!(!lifecycle.refresh_due());
 }
 
-use super::lifecycle::SourceAction;
+use super::lifecycle::{HashFence, SourceAction};
 use super::probe::worker_descriptor;
 use super::reconcile::{bound_source_moved, probe_keeps_trust, probe_renews_trust, BoundSource};
 use super::*;
@@ -498,6 +498,106 @@ fn native_layout_rejection_identifies_the_rank_and_reason() {
 }
 
 #[tokio::test]
+async fn initially_hash_rejected_grpc_worker_readmits_with_a_new_instance() {
+    let url = "grpc://127.0.0.1:0";
+    let topic = "fixed";
+    let (endpoint, replay, _publisher, _replayer) = layout_endpoints();
+    let sources = HashMap::from([(
+        "0".into(),
+        KvEventSourceEntry {
+            endpoint,
+            replay_endpoint: Some(replay),
+            publisher: Some("zmq".into()),
+            topic: topic.into(),
+            ..Default::default()
+        },
+    )]);
+    let discovery = |id: &str, hash: &str| {
+        let mut layout = plain_full_layout("model", topic, 16);
+        layout.ranks[0].hash_algorithm = hash.into();
+        let info = ServerInfo {
+            instance_id: Some(id.into()),
+            model_id: Some("model".into()),
+            kv_block_size: Some(16),
+            ..Default::default()
+        };
+        let mut worker = native_worker_discovery(
+            url,
+            Ok(info),
+            Ok(sources.clone()),
+            Ok(Some("model".into())),
+            Ok(Some(layout)),
+        );
+        worker.native_startup = Some(StartupHashReport {
+            instance_id: id.into(),
+            hash: Some(hash.into()),
+        });
+        worker
+    };
+
+    let (supervisor, _) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
+    let wrong = discovery("old", "sha256");
+    let role = supervisor.rank_role(url, None);
+    assert!(wrong.hybrid.is_none());
+    let lifecycle = supervisor.lifecycle_for_worker(url);
+    let rejected = supervisor
+        .install_observed_worker(url, wrong, None, Some(lifecycle), None, role)
+        .unwrap();
+    assert!(rejected.cache_key.is_none() && rejected.ranks.is_empty());
+    let fenced = supervisor.lifecycle_for_worker(url);
+    assert_eq!(
+        fenced.state.lock().hash_fence,
+        HashFence::Instance("old".into())
+    );
+
+    for (id, hash, action) in [
+        ("old", "sha256_cbor", SourceAction::Keep),
+        ("new", "sha256", SourceAction::Keep),
+        ("new", "sha256_cbor", SourceAction::Rebuild),
+    ] {
+        let mut worker = discovery(id, hash);
+        worker.native_startup = supervisor.probe_startup_hash(url, &mut worker, true).await;
+        let mut probe = super::probe::RegistrationProbe {
+            descriptor: worker_descriptor(&worker).unwrap(),
+            worker,
+        };
+        assert_eq!(fenced.observe_descriptor(Some(&mut probe)), action);
+        if action == SourceAction::Rebuild {
+            let admitted = supervisor
+                .install_observed_worker(url, probe.worker, None, Some(fenced.clone()), None, role)
+                .unwrap();
+            assert_eq!(admitted.instance_id, "new");
+            assert_eq!(admitted.ranks, [0]);
+        }
+    }
+
+    supervisor.on_worker_removed(url);
+    // A layout read that cannot be confirmed must not block the observed ID.
+    let mut wrong = discovery("new", "sha256");
+    wrong.native_startup = supervisor.probe_startup_hash(url, &mut wrong, false).await;
+    let report = wrong.native_startup.as_ref().unwrap();
+    assert_eq!(report.instance_id, "new");
+    assert!(report.hash.is_none());
+    let lifecycle = supervisor.lifecycle_for_worker(url);
+    let rejected = supervisor
+        .install_observed_worker(url, wrong, None, Some(lifecycle), None, role)
+        .unwrap();
+    assert!(rejected.ranks.is_empty());
+    let mut worker = discovery("new", "sha256_cbor");
+    worker.native_startup = supervisor.probe_startup_hash(url, &mut worker, true).await;
+    let mut probe = super::probe::RegistrationProbe {
+        descriptor: worker_descriptor(&worker).unwrap(),
+        worker,
+    };
+    let fenced = supervisor.lifecycle_for_worker(url);
+    assert_eq!(fenced.state.lock().hash_fence, HashFence::Unattributed);
+    assert_eq!(
+        fenced.observe_descriptor(Some(&mut probe)),
+        SourceAction::Rebuild
+    );
+}
+
+#[tokio::test]
 async fn http_full_attention_uses_the_worker_hash_contract_when_verified() {
     use axum::{http::StatusCode, routing::get, Json, Router};
     use serde_json::json;
@@ -857,6 +957,7 @@ async fn hybrid_discovery_binds_only_ranks_for_the_worker_model() {
         hybrid: Some(capability),
         assumed_plain_full: false,
         engine_cache_configs: None,
+        native_startup: None,
     };
     let (supervisor, _signals) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
     let worker_url = "http://127.0.0.1:8080";
@@ -1168,6 +1269,7 @@ fn declared_full_worker(
         hybrid: Some(layout),
         assumed_plain_full: false,
         engine_cache_configs: None,
+        native_startup: None,
     }
 }
 
@@ -2055,6 +2157,14 @@ struct HashAdmissionWorker {
 
 impl HashAdmissionWorker {
     async fn start(ranks: usize, metrics: &str) -> Self {
+        Self::with_native_routes(ranks, Arc::new(Mutex::new(metrics.to_owned())), None).await
+    }
+
+    async fn with_native_routes(
+        ranks: usize,
+        metrics: Arc<Mutex<String>>,
+        native_routes: Option<axum::Router>,
+    ) -> Self {
         use serde_json::json;
 
         let sockets: Vec<_> = (0..ranks).map(|_| layout_endpoints()).collect();
@@ -2073,20 +2183,22 @@ impl HashAdmissionWorker {
                 })
                 .collect(),
         )));
-        let metrics = Arc::new(Mutex::new(metrics.to_owned()));
         let (app, requests) = metrics_and_models_router({
             let metrics = metrics.clone();
             move || metrics.lock().clone()
         });
-        let (url, server) = source_boundary_worker_with_routes(
-            app,
-            json!({
-                "model_id": "mock-model", "instance_id": "boot", "kv_block_size": 16,
-                "served_model_aliases": ["control-alias"]
-            }),
-            sources.clone(),
-        )
-        .await;
+        let (app, server_info) = match native_routes {
+            Some(routes) => (app.merge(routes), serde_json::Value::Null),
+            None => (
+                app,
+                json!({
+                    "model_id": "mock-model", "instance_id": "boot", "kv_block_size": 16,
+                    "served_model_aliases": ["control-alias"]
+                }),
+            ),
+        };
+        let (url, server) =
+            source_boundary_worker_with_routes(app, server_info, sources.clone()).await;
         let (supervisor, _signals) =
             KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
         Self {
@@ -2162,7 +2274,7 @@ async fn pinned_static_admission_and_fencing_use_the_single_local_engine_report(
 
     let incompatible = METRICS_ONLY.replace("sha256_cbor", "sha256");
     let (reports, _) = metrics_meta::parse_cache_config_info(&incompatible);
-    supervisor.fence_failed_registration(&url, &provider.lifecycle, &reports);
+    supervisor.fence_failed_registration(&url, &provider.lifecycle, &reports, None);
     assert!(!hit());
     assert_eq!(provider.visible_rank_count(), 0);
     let registration = &supervisor.worker_registrations()[&url];
@@ -2348,7 +2460,7 @@ async fn failed_reregistration_revokes_only_the_incompatible_rank() {
     let replacement = supervisor.on_worker_added(url).await.unwrap();
     assert_eq!(replacement.ranks.len(), 2);
     let (reports, _) = metrics_meta::parse_cache_config_info(&incompatible);
-    supervisor.fence_failed_registration(url, &previous, &reports);
+    supervisor.fence_failed_registration(url, &previous, &reports, None);
     assert!(supervisor.workers_have_cache_bindings([(url, 0), (url, 1)].into_iter()));
 }
 
@@ -2379,6 +2491,161 @@ async fn explicit_reregistration_restores_load_only_binding() {
 
     assert_eq!(supervisor.on_worker_added(url).await.unwrap().ranks, [0]);
     assert_eq!(*supervisor.first_block_size.lock(), Some(16));
+}
+
+#[tokio::test]
+async fn fenced_workers_readmit_only_after_a_reported_vllm_restart() {
+    use axum::{routing::get, Json, Router};
+    use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
+
+    let compatible = Some("sha256_cbor");
+    let incompatible = METRICS_ONLY.replace("sha256_cbor", "sha256");
+    let invalid = "tcp://127.0.0.1:invalid";
+    for (static_source, layout_only, restart_during_probe, initial_hash) in [
+        (false, false, false, compatible),
+        (true, false, false, Some("sha256")),
+        (true, true, false, Some("sha256")),
+        (true, false, true, Some("sha256")),
+        (true, false, false, None),
+    ] {
+        let initial_metrics = if static_source {
+            incompatible.as_str()
+        } else {
+            METRICS_ONLY
+        };
+        let boot = Arc::new(Mutex::new(("initial", initial_hash)));
+        let native_requests = Arc::new(AtomicUsize::new(0));
+        let metrics = Arc::new(Mutex::new(initial_metrics.to_owned()));
+        let routes = Router::new().route(
+            "/server_info",
+            get({
+                let boot = boot.clone();
+                let metrics = metrics.clone();
+                let native_requests = native_requests.clone();
+                move || {
+                    native_requests.fetch_add(1, Ordering::Relaxed);
+                    let mut boot = boot.lock();
+                    if restart_during_probe && boot.0 == "initial" {
+                        // Static discovery has already scraped the old boot.
+                        *boot = ("replacement", compatible);
+                        *metrics.lock() = METRICS_ONLY.to_owned();
+                    }
+                    let (id, hash) = *boot;
+                    std::future::ready(Json(json!({"vllm_config": {
+                        "instance_id": id,
+                        "model_config": {"model": "mock-model"},
+                        "cache_config": {"block_size": 16, "prefix_caching_hash_algo": hash},
+                        "parallel_config": {"data_parallel_size": 1}
+                    }})))
+                }
+            }),
+        );
+        let mut worker = HashAdmissionWorker::with_native_routes(1, metrics, Some(routes)).await;
+        if static_source {
+            let (endpoint, replay, _, _) = &worker.sockets[0];
+            let config = StaticKvEventSources {
+                endpoints: if layout_only {
+                    Vec::new()
+                } else {
+                    vec![endpoint.clone()]
+                },
+                replay_endpoints: (!layout_only).then(|| vec![replay.clone()]),
+                topic: "kv/admission/0".into(),
+                block_size: 16,
+                model: "mock-model".into(),
+                hybrid: Some(plain_full_layout("mock-model", "kv/admission/0", 16)),
+            };
+            worker.supervisor = worker
+                .supervisor
+                .with_static_sources(HashMap::from([(worker.url.clone(), config)]));
+        }
+
+        let (supervisor, url) = (&worker.supervisor, &worker.url);
+        let initial = supervisor.on_worker_added(url).await.unwrap();
+        assert_eq!(initial.ranks.is_empty(), static_source);
+        let old = supervisor.lifecycle_for_worker(url);
+        let refresh = || async {
+            old.state.lock().checked = None;
+            supervisor.refresh_discovered_workers().await
+        };
+
+        if restart_during_probe || initial_hash.is_none() {
+            assert!(initial.cache_key.is_none());
+            assert_eq!(old.state.lock().hash_fence, HashFence::Unattributed);
+            if restart_during_probe {
+                assert_eq!(*boot.lock(), ("replacement", compatible));
+            } else {
+                *worker.metrics.lock() = METRICS_ONLY.to_owned();
+                assert!(refresh().await.is_empty());
+                *boot.lock() = ("initial", compatible);
+            }
+        } else {
+            assert_eq!(
+                old.state.lock().hash_fence,
+                if static_source {
+                    HashFence::Instance("initial".into())
+                } else {
+                    HashFence::None
+                },
+            );
+
+            let sources = worker.sources.lock().clone();
+            if !static_source {
+                *boot.lock() = ("later", compatible);
+                assert!(
+                    refresh().await.is_empty(),
+                    "healthy workers use transport recovery"
+                );
+
+                *boot.lock() = ("later", Some("sha256"));
+                *worker.metrics.lock() = incompatible.clone();
+                worker.sources.lock()["0"]["replay_endpoint"] = invalid.into();
+                let revision = old.state.lock().revision;
+                assert!(supervisor.on_worker_added(url).await.is_err());
+                assert!(supervisor.match_provider_for_worker(url).is_none());
+                let registration = &supervisor.worker_registrations()[url];
+                assert!(registration.revision > revision);
+                assert!(registration.info.as_ref().unwrap().cache_key.is_none());
+                *worker.sources.lock() = sources.clone();
+            }
+
+            let fenced_instance = if static_source { "initial" } else { "later" };
+            *worker.metrics.lock() = METRICS_ONLY.to_owned();
+            for (id, hash) in [(fenced_instance, compatible), ("replacement", None)] {
+                *boot.lock() = (id, hash);
+                assert!(
+                    refresh().await.is_empty(),
+                    "unexpected readmission for {id} with {hash:?}"
+                );
+            }
+
+            *boot.lock() = ("replacement", compatible);
+            *worker.sources.lock() = json!([]);
+            assert!(
+                refresh().await.is_empty(),
+                "the source report must be usable"
+            );
+            *worker.sources.lock() = sources.clone();
+            if !static_source {
+                worker.sources.lock()["0"]["replay_endpoint"] = invalid.into();
+                assert!(refresh().await[url].provider.is_none());
+                *worker.sources.lock() = sources;
+            }
+            assert!(Arc::ptr_eq(&old, &supervisor.lifecycle_for_worker(url)));
+        }
+
+        let before = native_requests.load(Ordering::Relaxed);
+        let registrations = refresh().await;
+        assert_eq!(native_requests.load(Ordering::Relaxed) - before, 1);
+        let registration = registrations
+            .get(url)
+            .expect("restarted instance is eligible");
+        let admitted = registration.info.as_ref().unwrap();
+        assert_eq!(admitted.instance_id, initial.instance_id);
+        assert_eq!(admitted.ranks, [0]);
+        assert!(registration.provider.is_some());
+    }
 }
 
 #[tokio::test]
@@ -2531,8 +2798,8 @@ async fn worker_without_metadata_names_every_source() {
 #[test]
 fn descriptor_refresh_covers_identity_changes_and_failure_threshold() {
     use super::lifecycle::MAX_PROBE_FAILURES;
-    let descriptor = |id: &str| {
-        worker_descriptor(&WorkerDiscovery {
+    let probe = |id: &str| {
+        let worker = WorkerDiscovery {
             server_info: Ok(ServerInfo {
                 instance_id: Some(id.into()),
                 ..Default::default()
@@ -2543,29 +2810,34 @@ fn descriptor_refresh_covers_identity_changes_and_failure_threshold() {
             hybrid: None,
             assumed_plain_full: false,
             engine_cache_configs: None,
-        })
-        .unwrap()
+            native_startup: None,
+        };
+        super::probe::RegistrationProbe {
+            descriptor: worker_descriptor(&worker).unwrap(),
+            worker,
+        }
     };
-    let initial = descriptor("initial");
-    let changed = descriptor("replacement");
-    for (installed, signature, expected) in [
-        (true, Some(&initial), SourceAction::Keep),
-        (true, Some(&changed), SourceAction::Rebuild),
-        (false, Some(&initial), SourceAction::Rebuild),
+    for (installed, id, expected) in [
+        (true, Some("initial"), SourceAction::Keep),
+        (true, Some("replacement"), SourceAction::Rebuild),
+        (false, Some("initial"), SourceAction::Rebuild),
         (false, None, SourceAction::Keep),
     ] {
         let lifecycle = WorkerLifecycle::new(
             Arc::new(AtomicBool::new(true)),
             false,
-            Some(descriptor("initial")),
+            Some(probe("initial").descriptor),
         );
         lifecycle.state.lock().info = installed.then(WorkerKvInfo::default);
-        assert_eq!(lifecycle.observe_descriptor(signature), expected);
+        assert_eq!(
+            lifecycle.observe_descriptor(id.map(probe).as_mut()),
+            expected
+        );
     }
     let lifecycle = WorkerLifecycle::new(
         Arc::new(AtomicBool::new(true)),
         false,
-        Some(descriptor("initial")),
+        Some(probe("initial").descriptor),
     );
     lifecycle.state.lock().info = Some(WorkerKvInfo::default());
     for failures in 1..MAX_PROBE_FAILURES {
@@ -2578,12 +2850,12 @@ fn descriptor_refresh_covers_identity_changes_and_failure_threshold() {
     let lifecycle = WorkerLifecycle::new(
         Arc::new(AtomicBool::new(true)),
         true,
-        Some(descriptor("initial")),
+        Some(probe("initial").descriptor),
     );
     lifecycle.state.lock().info = Some(WorkerKvInfo::default());
     lifecycle.state.lock().trusted = false;
     assert_eq!(
-        lifecycle.observe_descriptor(Some(&initial)),
+        lifecycle.observe_descriptor(Some(&mut probe("initial"))),
         SourceAction::Rebuild
     );
 }
