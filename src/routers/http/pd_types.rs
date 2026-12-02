@@ -189,11 +189,6 @@ pub struct PdRequestContext<'a> {
     pub prefill_inputs: Option<&'a HashMap<String, PdPrefillInput>>,
     pub model_id: Option<&'a str>,
     pub legacy_policy_input: Option<&'a str>,
-    /// Digest of [`Self::legacy_policy_input`], computed before the admission
-    /// lock when a stage is `least_load`. That policy mixes this with each
-    /// worker URL instead of hashing the request body again while the lock is
-    /// held. Other policies that also carry the text leave this empty.
-    pub least_load_tie: Option<u64>,
     pub(crate) prefill_cache: Option<&'a crate::policies::PreparedCacheSelection>,
     pub(crate) decode_cache: Option<&'a crate::policies::PreparedCacheSelection>,
     pub headers: Option<&'a RequestHeaders>,
