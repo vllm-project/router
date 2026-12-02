@@ -396,17 +396,31 @@ def test_14_worker_replacement_rejects_old_cache_evidence(acc_case):
     case.check_b(updates=True)
     case.register_worker(0, add=False)
     case.workers[0].stop()
+    after_log = len(case.lines())
     case.a.new_epoch()
     case.workers[0].start()
     case.clear_worker(0)
     case.register_worker(0)
     assert case.a.subscribed.wait(15)
     case.a.reply(old_request, [old_store])
+    before_store = case.a.last_sequence()
     case.assert_a_credit(False, tokens=target, actual_cached=0)
     stored = wait_for(
-        lambda: max(case.a.events_after(0), default=0), "new worker worker Store"
+        lambda: next(
+            (
+                seq
+                for seq, body in case.a.events_after(before_store).items()
+                if any(
+                    event["type"] == "BlockStored"
+                    and event["token_ids"][:32] == target[:32]
+                    for event in batch_events(body)
+                )
+            ),
+            None,
+        ),
+        "replacement worker Store for the cold request",
     )
-    case.wait_sequence(0, stored)
+    case.wait_sequence(0, stored, after=after_log)
     case.assert_a_credit(True, tokens=target, actual_cached=32)
     case.check_b(updates=True)
 

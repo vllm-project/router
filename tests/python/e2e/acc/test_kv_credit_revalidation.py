@@ -10,7 +10,7 @@ from tests.python.e2e.acc.request_pause import RequestPause
 from tests.python.e2e.acc.runtime import ResponseGate, Scenario, wait_for
 
 
-pytestmark = [pytest.mark.ready, pytest.mark.cpu]
+pytestmark = [pytest.mark.cpu]
 
 POLICY = "vllm_router_rs::policies::kv_aware::"
 
@@ -47,6 +47,7 @@ def pd_credit_case(tmp_path):
 
 @pytest.mark.parametrize("stage", ["prefill", "decode"])
 @pytest.mark.parametrize("fault", ["clear", "gap"])
+@pytest.mark.requires_gdb
 def test_pd_reprices_revoked_candidate_and_releases_ledger(
     pd_credit_case, stage, fault
 ):
@@ -98,6 +99,7 @@ def test_pd_reprices_revoked_candidate_and_releases_ledger(
 
 
 @pytest.mark.parametrize("fault", ["clear", "gap"])
+@pytest.mark.requires_gdb
 def test_revocation_between_lookup_and_reservation(credit_case, fault):
     case = credit_case
     prompt = case.a_prompts[0]
@@ -137,6 +139,7 @@ def test_revocation_between_lookup_and_reservation(credit_case, fault):
     case.assert_a_credit(True, tokens=prompt, actual_cached=32)
 
 
+@pytest.mark.requires_gdb
 def test_healthy_peer_wins_after_selected_cache_clears(credit_case):
     case = credit_case
     prompt = case.a_prompts[0]
@@ -160,6 +163,7 @@ def test_healthy_peer_wins_after_selected_cache_clears(credit_case):
     assert_worker_idle(case)
 
 
+@pytest.mark.requires_gdb
 def test_batch_reprices_every_cleared_prompt(credit_case):
     case = credit_case
     prompts = case.a_prompts[:2]
@@ -184,6 +188,7 @@ def test_batch_reprices_every_cleared_prompt(credit_case):
     assert_worker_idle(case)
 
 
+@pytest.mark.ready
 def test_batch_keeps_each_prompts_own_cache_credit(credit_case):
     case = credit_case
     prompts = [case.a_prompts[0], case.new_prompt()]
@@ -199,6 +204,7 @@ def test_batch_keeps_each_prompts_own_cache_credit(credit_case):
 @pytest.mark.parametrize(
     "revocations", [1, 3], ids=["retry_current_proof", "bounded_fallback"]
 )
+@pytest.mark.requires_gdb
 def test_commit_retries_use_current_evidence(credit_case, revocations):
     case = credit_case
     prompt = case.a_prompts[0]
@@ -232,6 +238,7 @@ def test_commit_retries_use_current_evidence(credit_case, revocations):
     assert_worker_idle(case)
 
 
+@pytest.mark.requires_gdb
 def test_disconnect_between_credit_pin_and_commit(credit_case):
     case = credit_case
     prompt = case.a_prompts[0]

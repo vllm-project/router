@@ -9,6 +9,7 @@ import random
 import re
 import threading
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -30,16 +31,25 @@ BLOCK_SIZE = 16
 MOCK_CACHE_BLOCKS = 1024
 PROMPT_TOKENS = 33
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
+_WAIT_DEADLINE = ContextVar("acc_wait_deadline", default=None)
 
 
 def wait_for(predicate, description, timeout=15):
+    """Return the first truthy observation within the enclosing wait's deadline."""
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        value = predicate()
-        if value is not None and value is not False:
-            return value
-        time.sleep(0.01)
-    raise AssertionError(f"Timed out waiting for {description}")
+    enclosing = _WAIT_DEADLINE.get()
+    if enclosing is not None:
+        deadline = min(deadline, enclosing)
+    token = _WAIT_DEADLINE.set(deadline)
+    try:
+        while time.monotonic() < deadline:
+            value = predicate()
+            if value:
+                return value
+            time.sleep(min(0.01, max(0, deadline - time.monotonic())))
+        raise AssertionError(f"Timed out waiting for {description}")
+    finally:
+        _WAIT_DEADLINE.reset(token)
 
 
 class Worker:
@@ -705,15 +715,38 @@ class Scenario:
         self.wait_sequence(index, barrier, channel="live")
 
     def metric(self, name, **labels):
-        response = requests.get(self.metrics_url, timeout=10)
-        response.raise_for_status()
-        return sum(
-            sample.value
-            for family in text_string_to_metric_families(response.text)
-            for sample in family.samples
-            if sample.name == name
-            and all(sample.labels.get(key) == value for key, value in labels.items())
-        )
+        deadline = _WAIT_DEADLINE.get()
+        if deadline is None:
+            deadline = time.monotonic() + 10
+        last_error = None
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                response = requests.get(self.metrics_url, timeout=min(10, remaining))
+                response.raise_for_status()
+            except (
+                requests.ConnectionError,
+                requests.Timeout,
+                requests.exceptions.ChunkedEncodingError,
+            ) as error:
+                last_error = error
+            except requests.HTTPError as error:
+                if not 500 <= error.response.status_code < 600:
+                    raise
+                last_error = error
+            else:
+                return sum(
+                    sample.value
+                    for family in text_string_to_metric_families(response.text)
+                    for sample in family.samples
+                    if sample.name == name
+                    and all(
+                        sample.labels.get(key) == value for key, value in labels.items()
+                    )
+                )
+            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+        raise AssertionError(
+            f"Timed out querying Router metric {name} {labels}"
+        ) from last_error
 
     def recovery_count(self, reason):
         return self.metric(
@@ -723,14 +756,18 @@ class Scenario:
         )
 
     def wait_recovery(self, reason, before):
+        last = None
+
+        def advanced():
+            nonlocal last
+            last = self.recovery_count(reason)
+            return last > before
+
         try:
-            wait_for(
-                lambda: self.recovery_count(reason) > before,
-                f"recovery reason {reason}",
-            )
+            wait_for(advanced, f"recovery reason {reason}")
         except AssertionError as error:
             raise AssertionError(
-                f"Recovery {reason}: before={before}, after={self.recovery_count(reason)}"
+                f"Recovery {reason}: before={before}, last={last}"
             ) from error
 
     def replay_count(self, outcome):

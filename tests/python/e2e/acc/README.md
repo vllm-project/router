@@ -1,6 +1,6 @@
 # Issue #6 的 mock 可靠性验收
 
-三个 PR 的验收用例都在本目录的 Python 文件中，由 pytest 收集和断言。共 78 条 Router 验收用例，另有 5 条事件代理自检，合计 83 条 Python 用例。验收用例启动真实 Router，后端 mock worker 提供 HTTP 接口、独立前缀缓存和正常格式的 ZMQ KV 事件。所有用例都使用 CPU。
+三个 PR 的验收用例都在本目录的 Python 文件中，由 pytest 收集和断言。共 78 条 Router 验收用例，另有 5 条事件代理自检和 9 条等待、指标查询助手自检，合计 92 条 Python 用例。验收用例启动真实 Router，后端 mock worker 提供 HTTP 接口、独立前缀缓存和正常格式的 ZMQ KV 事件。所有用例都使用 CPU，其中 11 条还需要 GDB。
 
 常规例子用 33 个输入 token，其中 32 个已预热。mock worker 可以报告它实际从自己的测试缓存复用了 32 个。Router 信任缓存记录时预留 1 个新 Prefill token，暂停信任后预留 33 个。算法测试注入的是 worker 的上报值，四组共用确定性的模拟缓存。
 
@@ -22,7 +22,7 @@
 - **11 长回放的早期重叠**。早期有同一序号的两条数据，后面再补 5000 批。早期证据仍可用于判断相同或冲突。
 - **12 缓冲区被撑满**。已看到冲突，再塞入大量重复帧逼满缓冲区。仍记住已知冲突，后面的 Clear 也不能盖掉它。
 - **13 补到一半断线**。A 的实时连接断了，旧补回连接还在发数据。旧回复不能恢复折扣，新连接数据齐全后才恢复。
-- **14 A 换成新实例**。A 换了发布者，旧实例的回复这时才到。新实例的首次模拟命中是 0，预热后是 32。旧实例的缓存不会被记到新实例。
+- **14 A 换成新实例**。A 换了发布者，旧实例的回复这时才到。新实例的首次模拟命中是 0，等待它针对本次请求写入的新缓存被 Router 接收后，再检查命中 32。旧实例的缓存不会被记到新实例，Clear 或旧日志也不能代替新写入。
 - **15 反复出故障**。连续四轮丢事件和补回。A 每轮都恢复缓存折扣，B 持续接单，Router 始终运行。
 - **16 自然选路**。A 有一段 B 没有的长前缀。断档时照常发请求，让 Router 自己选。断档期间按完整输入预留，恢复后重新考虑 A 的缓存。记录落点、模拟命中和首个 mock 响应片段的时间。
 
@@ -87,7 +87,7 @@ B 始终用正确算法并保持接单。A 以独立的 mock worker 地址接入
 
 ## #513 查完缓存后，提交前刚好失效
 
-以下场景由 test_kv_credit_revalidation.py 实现，共 11 条 Python 用例。pytest 发送推理请求，并用 GDB 的 non-stop 模式暂停真实 Router 的请求线程。其他线程继续接收 KV 事件，因此可以在已经查到命中、尚未提交预留的准确位置注入故障。
+以下场景由 test_kv_credit_revalidation.py 实现，共 11 条 Python 用例，其中 10 条需要 GDB。pytest 发送推理请求，并用 GDB 的 non-stop 模式暂停真实 Router 的请求线程。其他线程继续接收 KV 事件，因此可以在已经查到命中、尚未提交预留的准确位置注入故障。批量请求各自保留折扣的对照用例不需要暂停进程。
 
 - **Regular 查询后清空**。A 刚查到 32 个缓存 token，就收到 Clear。原请求仍可交给 A，Router 预留 33，mock 实际命中 0。新缓存建立后恢复预留 1。
 - **Regular 查询后断档**。A 已查到命中，随后发现缺了一批事件。原请求在 A 实际命中 32，Router 预留 33。B 保持正常，A 补齐事件后恢复预留 1。
@@ -111,9 +111,21 @@ P/D 的 Clear 和断档分别参数化，两项场景共展开为四条用例。
 
 ## 在 Linux 调试机运行
 
-测试环境需要可执行的 Router，以及 pytest、requests、pyzmq、msgpack、cbor2、prometheus-client、fastapi 和 uvicorn。#513 的精确时序用例还需要 GDB、允许附加本次启动进程的调试权限，以及保留对应函数符号的 Router。缺少这些依赖时，用例明确失败。
+测试环境需要可执行的 Router，以及 pytest、requests、pyzmq、msgpack、cbor2、prometheus-client、fastapi 和 uvicorn。#513 的 11 条精确时序用例还需要 GDB、允许附加本次启动进程的调试权限，以及保留对应函数符号的 Router。它们单独标记为 `requires_gdb`，不带 `ready` 标记；主动选择它们运行但缺少依赖时，用例明确失败，不会跳过。同一文件中不需要暂停进程的批量请求对照用例仍带 `ready` 标记。
 
-从仓库根目录运行以下命令，会收集本目录全部 83 条 Python 用例。
+从仓库根目录运行普通 CPU 组，共 81 条，不需要 GDB：
+
+```bash
+pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -m "ready and cpu" -v
+```
+
+在具备调试条件的机器上，单独运行 11 条 GDB 用例：
+
+```bash
+pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -m requires_gdb -v
+```
+
+具备全部依赖时，以下命令运行本目录全部 92 条 Python 用例：
 
 ```bash
 pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v
@@ -121,12 +133,16 @@ pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v
 
 Router 路径沿用仓库的查找规则，可从 PATH、target/release 或 target/debug 中查找，也可以由环境变量 ROUTER_BIN 指定。pytest 直接执行本目录编写的 Python 场景，并将断言结果纳入 pytest 报告。
 
-每个 Python 场景保存 Router 日志和 observations.json。#513 额外保存 request-pause.log，记录故障注入时暂停和继续请求的位置。反复故障场景另存 recovery-rss.json，自然选路场景另存 fault-period-performance.json。
+每个 Router 验收场景保存 Router 日志和 observations.json。#513 精确时序用例额外保存 request-pause.log，记录故障注入时暂停和继续请求的位置。反复故障场景另存 recovery-rss.json，自然选路场景另存 fault-period-performance.json。
 
 `test_kv_events_proxy.py` 的 5 条用例只检查事件代理的帧转发、续补游标、断连、暂停时机和旧发布者身份，不计入 Router 验收覆盖。新增算法布局、坏消息和观察模式都经过真实 Router 的接口与事件订阅链路，不执行 Rust 单元测试。
+
+`test_runtime_helpers.py` 的 9 条用例检查等待条件、断连/超时/响应中断/503 后的指标重试、原有截止时间和永久错误处理，也不计入 Router 验收覆盖。测试程序读取 Router 指标时，短暂不可用就在原等待截止时间内重试；持续不可用则失败并保留错误原因，不会用 0 冒充“负载已经释放”。
 
 ### 本轮验证记录
 
 2026-12-01 在 Linux CPU 调试环境验证当前分支。按每个场景最新的实际运行结果汇总，83 条均通过、无跳过。验证采用顺序全量加修正后的复测：最后一轮普通用例分组运行 71/71 通过；故障同步修正涉及的 6 项以及 Regular 断档单项另行复测通过，其余 GDB 场景有顺序全量的通过记录。
 
 顺序全量观测耗时为 795.66 秒，包含修正前两处测试同步问题的失败等待；该数字可用于初步评估 CI 时间，不能当作修正后单次 83/83 绿跑的耗时。原始全量、复测 JUnit 和逐场景结果来源均保留，未改写历史失败记录。
+
+2026-12-02 在 10012 调试机复测本轮评审修改：9 条助手自检通过（0.57 秒），7 条受影响的 Router 验收用例通过（36.75 秒），11 条 GDB 用例通过（294.36 秒），合计 27 条通过、无跳过。旧版 `04df571` 的等待和指标查询助手已通过两条回归分别复现“0 提前结束等待”和“短暂断连直接失败”。pytest 收集核对为普通组 81 条、GDB 组 11 条，两组无交叉且覆盖全部 92 条；本轮没有全量重跑这 92 条。

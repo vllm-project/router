@@ -1,0 +1,111 @@
+"""Regression checks for acceptance-test waits and Router metrics polling."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import requests
+
+from tests.python.e2e.acc import runtime
+
+
+pytestmark = [pytest.mark.ready, pytest.mark.cpu]
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+
+    def advance(seconds):
+        clock.now += seconds
+
+    clock.monotonic = lambda: clock.now
+    clock.sleep = advance
+    monkeypatch.setattr(runtime, "time", clock)
+    return clock
+
+
+@pytest.fixture
+def metric_case(tmp_path):
+    case = runtime.Scenario(tmp_path)
+    case.metrics_url = "http://127.0.0.1:1/metrics"
+    return case
+
+
+def metric_response(value=0, *, status=200):
+    response = requests.Response()
+    response.status_code = status
+    response.url = "http://127.0.0.1:1/metrics"
+    response._content = f'acc_load{{worker="A"}} {value}\n'.encode()
+    return response
+
+
+def test_wait_for_does_not_accept_empty_observations(clock):
+    observations = iter((None, False, 0, [], {}, "", 7))
+    assert runtime.wait_for(lambda: next(observations), "new Store") == 7
+
+
+def test_wait_for_does_not_retry_failed_assertions(clock):
+    def too_many_replays():
+        raise AssertionError("Unexpected fourth replay attempt")
+
+    with pytest.raises(AssertionError, match="fourth replay"):
+        runtime.wait_for(too_many_replays, "exactly three attempts")
+    assert clock.now == 0
+
+
+@pytest.mark.parametrize("failure", ["connection", "timeout", "chunked", "503"])
+def test_metrics_retry_without_falsely_reporting_idle(
+    metric_case, clock, monkeypatch, failure
+):
+    first = {
+        "connection": requests.ConnectionError("connection reset"),
+        "timeout": requests.Timeout("temporary scrape timeout"),
+        "chunked": requests.exceptions.ChunkedEncodingError("response interrupted"),
+        "503": metric_response(status=503),
+    }[failure]
+    get = Mock(side_effect=[first, metric_response(2), metric_response(0)])
+    monkeypatch.setattr(runtime.requests, "get", get)
+
+    assert runtime.wait_for(
+        lambda: metric_case.metric("acc_load", worker="A") == 0,
+        "confirmed idle worker",
+        timeout=1,
+    )
+    assert get.call_count == 3, "Only a successful zero-valued scrape proves idle"
+
+
+@pytest.mark.parametrize("wait_timeout", [None, 0.12], ids=["direct", "enclosing_wait"])
+def test_metrics_fail_within_the_original_deadline(
+    metric_case, clock, monkeypatch, wait_timeout
+):
+    def disconnected(*args, timeout):
+        clock.sleep(min(1, timeout))
+        raise requests.ConnectionError("metrics still unavailable")
+
+    monkeypatch.setattr(runtime.requests, "get", disconnected)
+    with pytest.raises(
+        AssertionError, match="Timed out querying Router metric"
+    ) as error:
+        if wait_timeout is None:
+            metric_case.metric("acc_load")
+        else:
+            runtime.wait_for(
+                lambda: metric_case.metric("acc_load") == 0,
+                "idle worker",
+                timeout=wait_timeout,
+            )
+    assert clock.now == pytest.approx(10 if wait_timeout is None else wait_timeout)
+    assert isinstance(error.value.__cause__, requests.ConnectionError)
+    # A failed wait must not leak its deadline into the next independent scrape.
+    monkeypatch.setattr(runtime.requests, "get", Mock(return_value=metric_response(3)))
+    assert metric_case.metric("acc_load") == 3
+
+
+def test_metrics_do_not_retry_permanent_http_errors(metric_case, clock, monkeypatch):
+    get = Mock(return_value=metric_response(status=404))
+    monkeypatch.setattr(runtime.requests, "get", get)
+    with pytest.raises(requests.HTTPError):
+        metric_case.metric("acc_load")
+    assert get.call_count == 1
+    assert clock.now == 0
