@@ -362,7 +362,8 @@ impl RouterManager {
                     );
                 }
             }
-            self.policy_registry.on_worker_removed(worker.model_id());
+            self.policy_registry
+                .on_worker_removed(worker.model_id(), url);
             info!(
                 "Removed worker with URL {} for model {}",
                 url,

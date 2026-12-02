@@ -196,6 +196,16 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
         }
     }
 
+    /// The worker is gone and will not be polled again, so nothing would
+    /// clear its entry: without this, worker churn would grow the map, and a
+    /// replacement under the same URL would inherit the departed worker's
+    /// report.
+    fn on_worker_removed(&self, worker_url: &str) {
+        if let Ok(mut cached) = self.cached_loads.write() {
+            cached.remove(worker_url);
+        }
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -746,5 +756,27 @@ mod tests {
 
         // With single worker, should always select it
         assert_eq!(policy.select_worker(&workers, None), Some(0));
+    }
+
+    /// A worker that left the router is forgotten: its report must not be
+    /// left for a replacement registered under the same URL, and the entry
+    /// must not outlive the worker it was taken from.
+    #[test]
+    fn a_removed_worker_is_forgotten() {
+        let policy = PowerOfTwoPolicy::new();
+        let departed = BasicWorker::new("http://w1:8000".to_string(), WorkerType::Regular);
+        let peer = BasicWorker::new("http://w2:8000".to_string(), WorkerType::Regular);
+        policy.update_worker_load(&departed, Some(100));
+        policy.update_worker_load(&peer, Some(5));
+        let replacement = BasicWorker::new("http://w1:8000".to_string(), WorkerType::Regular);
+        // Until the router says the worker is gone, the entry is the URL's.
+        assert_eq!(policy.get_worker_load(&replacement), 100);
+
+        policy.on_worker_removed("http://w1:8000");
+        assert_eq!(policy.get_worker_load(&replacement), 0);
+        assert_eq!(policy.get_worker_load(&peer), 5);
+        // A worker without an entry changes nothing.
+        policy.on_worker_removed("http://w3:8000");
+        assert_eq!(policy.get_worker_load(&peer), 5);
     }
 }

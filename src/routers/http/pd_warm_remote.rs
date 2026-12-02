@@ -859,6 +859,8 @@ pub(super) async fn execute(
                 warm_remote.count("expired_before_read");
             }
             RouterMetrics::record_pd_prefill_request(p_metric);
+            // From here the Prefill worker may count the request.
+            attempt.begin_prefill();
             let mut value = prefill(
                 client,
                 p,

@@ -152,6 +152,16 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         // Default: no-op for policies that don't track sessions
     }
 
+    /// A worker left the router.
+    ///
+    /// A policy that keeps state per worker URL (see `power_of_two`) drops
+    /// what it holds for the worker, so nothing it learned about that worker
+    /// outlives it: a replacement registered under the same URL starts on
+    /// what the router knows about it alone. Stateless policies ignore this.
+    fn on_worker_removed(&self, _worker_url: &str) {
+        // Default: no-op for policies without per-worker state
+    }
+
     /// Get policy name for metrics and debugging
     fn name(&self) -> &'static str;
 

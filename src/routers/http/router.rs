@@ -3020,7 +3020,8 @@ impl Router {
                         removed_workers.push(removed);
 
                         // Notify PolicyRegistry about the removed worker
-                        self.policy_registry.on_worker_removed(&model_id);
+                        self.policy_registry
+                            .on_worker_removed(&model_id, &removed_url);
                     } else {
                         warn!("Worker {} not found, skipping removal", w.url());
                     }
@@ -3061,7 +3062,8 @@ impl Router {
                 info!("Removed worker: {}", worker_url);
 
                 // Notify PolicyRegistry about the removed worker
-                self.policy_registry.on_worker_removed(&model_id);
+                self.policy_registry
+                    .on_worker_removed(&model_id, worker_url);
 
                 RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
                 self.remove_kv_workers(std::slice::from_ref(&removed));
@@ -3161,6 +3163,18 @@ impl Router {
                     continue;
                 }
                 let load = Self::get_worker_load_static(&client, url).await;
+                // The answer describes the registration that was probed. A
+                // worker replaced or removed while the probe was in flight is
+                // a different registration from the one at its URL now;
+                // published, the answer would hand the departed worker's
+                // report to whatever is registered there.
+                if !worker_registry
+                    .get_by_url(url)
+                    .is_some_and(|current| Arc::ptr_eq(&current, &worker))
+                {
+                    debug!("Worker {url} was replaced or removed while its load was probed; answer dropped");
+                    continue;
+                }
                 // Publish each answer as it arrives, with the worker as the
                 // policy scores it, so the policy pairs the report with the
                 // router's own count at that moment. A worker that did not
@@ -9603,5 +9617,163 @@ mod tests {
         .await
         .expect("the load monitor outlived the router, holding its worker registry");
         server.abort();
+    }
+
+    /// A worker is removed while the policy holds its last report. The worker
+    /// is polled no more, so nothing else would clear the entry: it must go
+    /// with the worker, and a replacement registered under the same URL is
+    /// scored on what the router knows about it alone.
+    #[tokio::test]
+    async fn a_removed_worker_leaves_no_report_to_its_replacement() {
+        use crate::config::{PolicyConfig, RouterConfig};
+        use axum::{routing::get, Json};
+        async fn load_mock(reported: isize) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let app = axum::Router::new()
+                .route("/health", get(|| async { StatusCode::OK }))
+                .route(
+                    "/get_load",
+                    get(move || async move { Json(serde_json::json!({"load": reported})) }),
+                );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            (base, server)
+        }
+        let (a_base, a_server) = load_mock(100).await;
+        let (b_base, b_server) = load_mock(5).await;
+        // The monitor polls once at once, then parks.
+        let config = RouterConfig {
+            policy: PolicyConfig::PowerOfTwo {
+                load_check_interval_secs: 60,
+            },
+            worker_startup_timeout_secs: 30,
+            worker_startup_check_interval_secs: 3600,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
+        );
+        let router = Router::new(vec![a_base.clone(), b_base.clone()], &ctx)
+            .await
+            .unwrap();
+        let mut rounds = router._worker_loads.as_ref().clone();
+        tokio::time::timeout(Duration::from_secs(5), rounds.changed())
+            .await
+            .expect("round 1")
+            .expect("sender alive");
+        let policy = ctx.policy_registry.get_default_policy();
+        assert_eq!(policy.name(), "power_of_two");
+
+        // The worker leaves; a replacement takes its URL.
+        router.remove_worker(&a_base);
+        let replacement = Arc::new(crate::core::BasicWorker::new(
+            a_base.clone(),
+            crate::core::WorkerType::Regular,
+        )) as Arc<dyn Worker>;
+        let b = ctx.worker_registry.get_by_url(&b_base).unwrap();
+        let workers: Vec<Arc<dyn Worker>> = vec![replacement, b];
+        let mut picked_replacement = 0;
+        for _ in 0..50 {
+            if policy.select_worker(&workers, None) == Some(0) {
+                picked_replacement += 1;
+            }
+        }
+        a_server.abort();
+        b_server.abort();
+        assert_eq!(
+            picked_replacement, 50,
+            "the replacement inherited the removed worker's report (picked {picked_replacement}/50 against a peer reporting 5)"
+        );
+    }
+
+    /// A probe answer that arrives after the probed registration was replaced
+    /// describes the departed worker. Published, it would be left at the URL
+    /// for the replacement to inherit.
+    #[tokio::test]
+    async fn a_late_answer_for_a_replaced_registration_is_not_published() {
+        use crate::config::{PolicyConfig, RouterConfig};
+        use axum::{routing::get, Json};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_base = format!("http://{}", listener.local_addr().unwrap());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let app = axum::Router::new()
+            .route("/health", get(|| async { StatusCode::OK }))
+            .route(
+                "/get_load",
+                get({
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    move || {
+                        let entered = Arc::clone(&entered);
+                        let release = Arc::clone(&release);
+                        async move {
+                            entered.notify_one();
+                            release.notified().await;
+                            Json(serde_json::json!({"load": 100}))
+                        }
+                    }
+                }),
+            );
+        let a_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b_base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .route("/health", get(|| async { StatusCode::OK }))
+            .route(
+                "/get_load",
+                get(|| async { Json(serde_json::json!({"load": 5})) }),
+            );
+        let b_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = RouterConfig {
+            policy: PolicyConfig::PowerOfTwo {
+                load_check_interval_secs: 60,
+            },
+            worker_startup_timeout_secs: 30,
+            worker_startup_check_interval_secs: 3600,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
+        );
+        let router = Router::new(vec![a_base.clone(), b_base.clone()], &ctx)
+            .await
+            .unwrap();
+        let mut rounds = router._worker_loads.as_ref().clone();
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the probe never reached the worker");
+        // The probed registration leaves and a replacement takes the URL
+        // while the answer is still on its way.
+        router.remove_worker(&a_base);
+        let replacement = Arc::new(crate::core::BasicWorker::new(
+            a_base.clone(),
+            crate::core::WorkerType::Regular,
+        )) as Arc<dyn Worker>;
+        ctx.worker_registry.register(replacement.clone());
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), rounds.changed())
+            .await
+            .expect("round 1")
+            .expect("sender alive");
+        let loads = rounds.borrow().clone();
+        let policy = ctx.policy_registry.get_default_policy();
+        let b = ctx.worker_registry.get_by_url(&b_base).unwrap();
+        let workers: Vec<Arc<dyn Worker>> = vec![replacement, b];
+        let mut picked_replacement = 0;
+        for _ in 0..50 {
+            if policy.select_worker(&workers, None) == Some(0) {
+                picked_replacement += 1;
+            }
+        }
+        a_server.abort();
+        b_server.abort();
+        // The departed worker's answer is not even reported to the watchers.
+        assert_eq!(loads.len(), 1, "{loads:?}");
+        assert_eq!(loads.get(&b_base), Some(&5));
+        assert_eq!(
+            picked_replacement, 50,
+            "the replacement was scored on the departed registration's answer (picked {picked_replacement}/50 against a peer reporting 5)"
+        );
     }
 }
