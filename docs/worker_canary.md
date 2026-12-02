@@ -31,7 +31,8 @@ The Router only starts checks after its own worker traffic has been idle for
 the interval. New user traffic is never delayed by a canary and invalidates
 an overlapping probe's verdict. Requests sent directly to an engine or through
 a different Router are not visible. P/D, EPD, gRPC, external OpenAI providers,
-and unpinned multi-rank workers are excluded.
+and unpinned multi-rank workers are excluded, including IGW registrations
+with `--intra-node-data-parallel-size` greater than one.
 
 - `vllm_router_worker_canary_total{result}` counts `ok`, `failed`, `timeout`,
   `unsupported` and `superseded` attempts.

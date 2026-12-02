@@ -1124,6 +1124,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn igw_unpinned_dp_endpoint_is_not_canary_eligible() {
+        use crate::{
+            config::{PolicyConfig, RouterConfig, RoutingMode},
+            routers::{
+                router_manager::{RouterId, RouterManager},
+                RouterFactory,
+            },
+            server::{build_app, AppContext, AppState},
+        };
+
+        time::timeout(Duration::from_secs(10), async {
+            let mut mock = Mock::start().await;
+            let client = reqwest::Client::new();
+            let config = RouterConfig {
+                mode: RoutingMode::Regular { worker_urls: vec![] },
+                policy: PolicyConfig::RoundRobin,
+                enable_igw: true,
+                intra_node_data_parallel_size: 2,
+                ..Default::default()
+            };
+            let context =
+                Arc::new(AppContext::new(config, client.clone(), 32, None, vec![]).unwrap());
+            let registry = context.worker_registry.clone();
+            let manager = Arc::new(RouterManager::new(
+                context.router_config.clone(),
+                client.clone(),
+                registry.clone(),
+                context.policy_registry.clone(),
+            ));
+            manager.register_router(
+                RouterId::new("http-regular".into()),
+                Arc::from(RouterFactory::create_regular_router(&[], &context).await.unwrap()),
+            );
+            let app = build_app(
+                Arc::new(AppState {
+                    router: manager.clone(),
+                    context,
+                    concurrency_queue_tx: None,
+                    router_manager: Some(manager),
+                }),
+                1024 * 1024,
+                vec![],
+                vec![],
+                false,
+            );
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            assert!(registry.enable_canary());
+            client.post(format!("{base}/workers"))
+                .json(&json!({"url":mock.url, "model_id":"dp-model", "worker_type":"regular"}))
+                .send().await.unwrap().error_for_status().unwrap();
+            let (id, worker) = registry.get_all_with_ids().pop().unwrap();
+            assert!(worker.dp_rank().is_none());
+            assert_eq!(worker.dp_size(), Some(2));
+            let interval = Duration::from_millis(25);
+            time::sleep_until(Instant::now() + interval).await;
+            run_one(&registry, &client, &id, &worker, interval, Duration::from_secs(1)).await;
+            serving.abort();
+            if let Ok(call) = mock.calls.try_recv() {
+                panic!("IGW worker with configured DP size 2 received probe with rank {:?}, registered DP size {:?}, body {}", call.headers.get("x-data-parallel-rank"), worker.dp_size(), call.body);
+            }
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn igw_dynamic_workers_honor_configured_canary_thresholds() {
         use crate::{
             config::{types::HealthCheckConfig, PolicyConfig, RouterConfig, RoutingMode},

@@ -263,18 +263,24 @@ impl RouterManager {
             ),
             _ => {
                 let health = &self.config.health_check;
-                Box::new(
-                    BasicWorker::new(config.url.clone(), WorkerType::Regular)
-                        .with_labels(labels.clone())
-                        .with_circuit_breaker_config(CircuitBreakerConfig::default())
-                        .with_health_config(HealthConfig {
-                            timeout_secs: health.timeout_secs,
-                            check_interval_secs: health.check_interval_secs,
-                            endpoint: health.endpoint.clone(),
-                            failure_threshold: health.failure_threshold,
-                            success_threshold: health.success_threshold,
-                        }),
-                )
+                let worker = BasicWorker::new(config.url.clone(), WorkerType::Regular)
+                    .with_labels(labels.clone())
+                    .with_circuit_breaker_config(CircuitBreakerConfig::default())
+                    .with_health_config(HealthConfig {
+                        timeout_secs: health.timeout_secs,
+                        check_interval_secs: health.check_interval_secs,
+                        endpoint: health.endpoint.clone(),
+                        failure_threshold: health.failure_threshold,
+                        success_threshold: health.success_threshold,
+                    });
+                let dp_size = self.config.intra_node_data_parallel_size;
+                // IGW does not create rank-pinned instances here. Keep the
+                // configured size so an unpinned group cannot be probed.
+                Box::new(if dp_size > 1 {
+                    worker.with_dp_size(dp_size)
+                } else {
+                    worker
+                })
             }
         };
 
