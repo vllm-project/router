@@ -142,6 +142,18 @@ impl PdLoadSample {
         }
     }
 
+    /// Of the occupancy, the requests booked on the stage that have not been
+    /// dispatched to the worker yet: Decode requests still in their prefill.
+    /// Nothing in the worker's own load report can have counted them, so a
+    /// policy pairing that report with this count leaves them out of the
+    /// pairing.
+    pub(super) fn pending(self, stage: Stage) -> usize {
+        match stage {
+            Stage::Prefill => 0,
+            Stage::Decode => self.pending_decode_requests,
+        }
+    }
+
     /// The unit Decode ranks by, when it can be known.
     ///
     /// `None` as soon as one admitted request on this endpoint has an unknown
@@ -287,14 +299,15 @@ impl PdLoadManager {
         self.loads.lock().clone()
     }
 
-    /// This router's request count booked on one endpoint: what the stage
+    /// This router's request counts booked on one endpoint: what the stage
     /// policies see as the worker's load between polls. The load monitor
-    /// pairs a report with this count as the report arrives.
-    pub(super) fn occupancy(&self, stage: Stage, endpoint: &PdEndpoint) -> usize {
+    /// pairs a report with them as the report arrives.
+    pub(super) fn booked(&self, stage: Stage, endpoint: &PdEndpoint) -> PdLoadSample {
         self.loads
             .lock()
             .get(&(stage, endpoint.clone()))
-            .map_or(0, |load| load.occupancy(stage))
+            .copied()
+            .unwrap_or_default()
     }
 
     /// The router supplies selection; this manager owns only admission and

@@ -257,12 +257,21 @@ fn select_stage(
             let inner = workers[index].clone();
             let endpoint = endpoints[index].clone();
             let load = loads.get(&(stage, endpoint)).copied().unwrap_or_default();
-            let load = if decode_tokens_known {
-                load.decode_tokens().unwrap_or(0) as usize
+            // `load` and `pending` share a unit: tokens when every candidate
+            // can be ranked by them, requests otherwise.
+            let (load, pending) = if decode_tokens_known {
+                (
+                    load.decode_tokens().unwrap_or(0) as usize,
+                    load.pending_decode_tokens as usize,
+                )
             } else {
-                load.occupancy(stage)
+                (load.occupancy(stage), load.pending(stage))
             };
-            Arc::new(PolicyWorker { inner, load }) as Arc<dyn Worker>
+            Arc::new(PolicyWorker {
+                inner,
+                load,
+                pending,
+            }) as Arc<dyn Worker>
         })
         .collect();
     let unknown_backlog = stage == Stage::Prefill
@@ -507,6 +516,8 @@ fn select_stage(
 struct PolicyWorker {
     inner: Arc<dyn Worker>,
     load: usize,
+    /// Of `load`, what has not been dispatched to the worker yet.
+    pending: usize,
 }
 
 #[async_trait]
@@ -531,6 +542,9 @@ impl Worker for PolicyWorker {
     }
     fn load(&self) -> usize {
         self.load
+    }
+    fn pending_dispatch(&self) -> usize {
+        self.pending
     }
     fn increment_load(&self) {
         self.inner.increment_load();
@@ -1341,9 +1355,6 @@ impl PdRouterBase {
             )?;
         }
 
-        // Workers from the registry for load monitoring
-        let all_workers = ctx.worker_registry.get_all();
-
         // Initialize cache-aware policies with workers from registry
         // Note: We need to get workers by type and convert to Box<dyn Worker> for CacheAwarePolicy
         // This is a temporary workaround until CacheAwarePolicy is updated to work with Arc<dyn Worker>
@@ -1360,26 +1371,16 @@ impl PdRouterBase {
 
         let load_monitor_handle =
             if prefill_policy.name() == "power_of_two" || decode_policy.name() == "power_of_two" {
-                // grpc:// workers serve no HTTP /get_load, and a worker's
-                // `/get_load` is one number for the whole engine: an entry per
-                // DP rank would read every other rank's load as its own. Both
-                // stay on the router's own counter.
-                let monitor_workers: Vec<Arc<dyn Worker>> = all_workers
-                    .iter()
-                    .filter(|worker| stage_of(worker.as_ref()).is_some())
-                    .filter(|worker| !crate::backend::is_grpc_url(worker.url()))
-                    .filter(|worker| worker.dp_rank().is_none())
-                    .cloned()
-                    .collect();
                 let monitor_interval = ctx.router_config.worker_startup_check_interval_secs;
                 let monitor_client = ctx.client.clone();
                 let prefill_policy_clone = Arc::clone(&prefill_policy);
                 let decode_policy_clone = Arc::clone(&decode_policy);
                 let monitor_loads = Arc::clone(&pd_load);
+                let monitor_registry = Arc::clone(&ctx.worker_registry);
 
                 Some(Arc::new(tokio::spawn(async move {
                     Self::monitor_worker_loads_with_client(
-                        monitor_workers,
+                        monitor_registry,
                         tx,
                         monitor_interval,
                         monitor_client,
@@ -1443,7 +1444,7 @@ impl PdRouterBase {
 
     // Background task to monitor worker loads with shared client
     async fn monitor_worker_loads_with_client(
-        workers: Vec<Arc<dyn Worker>>,
+        worker_registry: Arc<WorkerRegistry>,
         tx: tokio::sync::watch::Sender<HashMap<String, isize>>,
         interval_secs: u64,
         client: Client,
@@ -1451,9 +1452,14 @@ impl PdRouterBase {
         decode_policy: Arc<dyn LoadBalancingPolicy>,
         pd_load: Arc<PdLoadManager>,
     ) {
-        loop {
+        // The receiver going away ends the monitor, whatever the probes did.
+        while !tx.is_closed() {
+            // Each round reads the registry as it is now, the pool the
+            // policies select from: a worker added since the last round is
+            // probed, a removed one is not, and a URL that came back in the
+            // other stage reports to that stage's policy.
             let loads = poll_worker_loads(
-                &workers,
+                &probe_workers(&worker_registry),
                 &client,
                 prefill_policy.as_ref(),
                 decode_policy.as_ref(),
@@ -1472,6 +1478,21 @@ impl PdRouterBase {
             tokio::time::sleep(Duration::from_secs(interval_secs)).await;
         }
     }
+}
+
+/// The workers whose `/get_load` the load monitor reads: those a stage policy
+/// scores, over HTTP, without a DP-rank split. `grpc://` workers serve no HTTP
+/// `/get_load`, and a worker's `/get_load` is one number for the whole engine:
+/// an entry per DP rank would read every other rank's load as its own. Both
+/// stay on the router's own counter.
+fn probe_workers(worker_registry: &WorkerRegistry) -> Vec<Arc<dyn Worker>> {
+    worker_registry
+        .get_all()
+        .into_iter()
+        .filter(|worker| stage_of(worker.as_ref()).is_some())
+        .filter(|worker| !crate::backend::is_grpc_url(worker.url()))
+        .filter(|worker| worker.dp_rank().is_none())
+        .collect()
 }
 
 /// The stage a worker's load report belongs to: `None` for workers no stage
@@ -1526,7 +1547,7 @@ async fn poll_worker_loads(
 }
 
 /// Hand one probe answer to the policy scoring `stage`, with the worker as
-/// that policy sees it between polls: the registry worker carrying the count
+/// that policy sees it between polls: the registry worker carrying the counts
 /// booked on it for the stage, as of now.
 fn publish_load_sample(
     policy: &dyn LoadBalancingPolicy,
@@ -1536,10 +1557,11 @@ fn publish_load_sample(
     reported: Option<isize>,
 ) {
     let endpoint = PdEndpoint::for_worker(worker.as_ref());
-    let load = pd_load.occupancy(stage, &endpoint);
+    let booked = pd_load.booked(stage, &endpoint);
     let sample = PolicyWorker {
         inner: Arc::clone(worker),
-        load,
+        load: booked.occupancy(stage),
+        pending: booked.pending(stage),
     };
     policy.update_worker_load(&sample, reported);
 }
@@ -4123,44 +4145,52 @@ mod admission_tests {
             .unwrap()
     }
 
-    /// A decoder's engine reports zero while requests booked on it are still
-    /// in their prefill: truthful, since none has reached the engine yet. The
-    /// poll must not erase those reservations.
+    /// A decoder's engine reports zero while a request booked on it is still
+    /// in its prefill: truthful, since none has reached the engine yet. The
+    /// poll must not erase that reservation, neither while it is pending (it
+    /// is not paired with the report) nor once dispatched and not counted yet
+    /// (the booked count is the floor).
     #[test]
     fn a_zero_report_keeps_the_reservations_the_engine_has_not_seen() {
-        let mut avoided = 0;
-        for _ in 0..16 {
-            let manager = Arc::new(PdLoadManager::default());
-            let p = pool("p", 1);
-            let decode = |url: &str| {
-                Arc::new(BasicWorker::new(url.to_string(), WorkerType::Decode)) as Arc<dyn Worker>
-            };
-            let d = vec![decode("http://d0"), decode("http://d1")];
-            let decode_policy = crate::policies::PowerOfTwoPolicy::new();
-            let prefill_policy = RoundRobinPolicy::new();
-            let (first, _first_attempt) =
-                admit_with_policies(&manager, &p, &d, &prefill_policy, &decode_policy);
-            for w in &d {
-                publish_load_sample(&decode_policy, w, Stage::Decode, &manager, Some(0));
+        for dispatched in [false, true] {
+            let mut avoided = 0;
+            for _ in 0..16 {
+                let manager = Arc::new(PdLoadManager::default());
+                let p = pool("p", 1);
+                let decode = |url: &str| {
+                    Arc::new(BasicWorker::new(url.to_string(), WorkerType::Decode))
+                        as Arc<dyn Worker>
+                };
+                let d = vec![decode("http://d0"), decode("http://d1")];
+                let decode_policy = crate::policies::PowerOfTwoPolicy::new();
+                let prefill_policy = RoundRobinPolicy::new();
+                let (first, first_attempt) =
+                    admit_with_policies(&manager, &p, &d, &prefill_policy, &decode_policy);
+                if dispatched {
+                    first_attempt.begin_decode();
+                }
+                for w in &d {
+                    publish_load_sample(&decode_policy, w, Stage::Decode, &manager, Some(0));
+                }
+                let (second, _second_attempt) =
+                    admit_with_policies(&manager, &p, &d, &prefill_policy, &decode_policy);
+                if second.decode.endpoint.http_url != first.decode.endpoint.http_url {
+                    avoided += 1;
+                }
             }
-            let (second, _second_attempt) =
-                admit_with_policies(&manager, &p, &d, &prefill_policy, &decode_policy);
-            if second.decode.endpoint.http_url != first.decode.endpoint.http_url {
-                avoided += 1;
-            }
+            assert_eq!(
+                avoided,
+                16,
+                "dispatched = {dispatched}: the second request piled onto the decoder holding the reservation {} times",
+                16 - avoided
+            );
         }
-        assert_eq!(
-            avoided,
-            16,
-            "the second request piled onto the decoder holding the reservation {} times",
-            16 - avoided
-        );
     }
 
     /// Once a report exceeds what the router booked on the worker, the report
     /// leads: the booked count is the floor of the score, not the score. The
     /// count paired with the report is the one booked for the worker's own
-    /// stage.
+    /// stage, and only its dispatched part.
     #[test]
     fn a_report_above_the_booked_count_leads() {
         for stage in [Stage::Prefill, Stage::Decode] {
@@ -4171,7 +4201,7 @@ mod admission_tests {
                 let d = pool("d", 2);
                 let power_of_two = crate::policies::PowerOfTwoPolicy::new();
                 let round_robin = RoundRobinPolicy::new();
-                let (first, _first_attempt) = match stage {
+                let (first, first_attempt) = match stage {
                     Stage::Prefill => {
                         admit_with_policies(&manager, &p, &d, &power_of_two, &round_robin)
                     }
@@ -4179,6 +4209,11 @@ mod admission_tests {
                         admit_with_policies(&manager, &p, &d, &round_robin, &power_of_two)
                     }
                 };
+                if stage == Stage::Decode {
+                    // The request reaches the decoder before the poll, so the
+                    // engine's report may count it.
+                    first_attempt.begin_decode();
+                }
                 let (workers, taken) = match stage {
                     Stage::Prefill => (&p, &first.prefill.endpoint.http_url),
                     Stage::Decode => (&d, &first.decode.endpoint.http_url),
@@ -4201,7 +4236,7 @@ mod admission_tests {
                         admit_with_policies(&manager, &p, &d, &round_robin, &power_of_two)
                     }
                 };
-                // 4 reported + 1 booked − 1 booked = 4 < 5
+                // 4 reported + 1 dispatched − 1 dispatched at the poll = 4 < 5
                 let picked = match stage {
                     Stage::Prefill => &second.prefill.endpoint.http_url,
                     Stage::Decode => &second.decode.endpoint.http_url,
@@ -4237,7 +4272,7 @@ mod admission_tests {
 
         let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
         let monitor = tokio::spawn(PdRouterBase::monitor_worker_loads_with_client(
-            vec![],
+            Arc::new(WorkerRegistry::new()),
             tx,
             1,
             Client::new(),
@@ -4254,6 +4289,113 @@ mod admission_tests {
             .await
             .expect("the monitor never noticed the dropped receiver")
             .unwrap();
+    }
+
+    /// A worker that left one stage and came back in the other is probed for
+    /// the stage it is in now, and its report reaches that stage's policy.
+    #[tokio::test]
+    async fn a_reregistered_worker_reports_to_its_current_stage() {
+        use axum::{routing::get, Json};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/get_load",
+            get(|| async { Json(serde_json::json!({"load": 4})) }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let as_prefill = Arc::new(BasicWorker::new(
+            base.clone(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        )) as Arc<dyn Worker>;
+        registry.register(as_prefill);
+        let other = Arc::new(BasicWorker::new(
+            "http://d9".to_string(),
+            WorkerType::Decode,
+        )) as Arc<dyn Worker>;
+        registry.register(other.clone());
+        // `other` holds three of this router's requests; the re-registered
+        // worker holds one.
+        for _ in 0..3 {
+            other.increment_load();
+        }
+        let decode_policy = Arc::new(crate::policies::PowerOfTwoPolicy::new());
+        let prefill_policy = Arc::new(crate::policies::PowerOfTwoPolicy::new());
+        let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
+        let monitor = tokio::spawn(PdRouterBase::monitor_worker_loads_with_client(
+            Arc::clone(&registry),
+            tx,
+            1,
+            Client::new(),
+            prefill_policy,
+            decode_policy.clone(),
+            Arc::new(PdLoadManager::default()),
+        ));
+        let round = tokio::time::timeout(Duration::from_secs(5), rx.changed());
+        round.await.expect("round 1").expect("sender alive");
+        // The URL leaves the prefill pool and comes back as a decoder.
+        registry.remove_by_url(&base);
+        let as_decode =
+            Arc::new(BasicWorker::new(base.clone(), WorkerType::Decode)) as Arc<dyn Worker>;
+        as_decode.increment_load();
+        registry.register(as_decode.clone());
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .expect("round 2")
+            .expect("sender alive");
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(5), monitor)
+            .await
+            .expect("the monitor never noticed the dropped receiver")
+            .unwrap();
+        server.abort();
+
+        // 4 reported + 1 dispatched − 1 at the poll = 4 > the other's 3.
+        let workers: Vec<Arc<dyn Worker>> = vec![as_decode, other];
+        for _ in 0..50 {
+            assert_eq!(decode_policy.select_worker(&workers, None), Some(1));
+        }
+    }
+
+    /// A decoder's engine reports six requests of other traffic while five of
+    /// this router's are booked on it, still in prefill. The five cancel before
+    /// they are dispatched: the engine never saw them, so its six are owed as
+    /// before, and the decoder holding four wins.
+    #[test]
+    fn cancelled_reservations_do_not_subtract_traffic_the_engine_is_serving() {
+        let mut picked_serving = 0;
+        for _ in 0..16 {
+            let manager = Arc::new(PdLoadManager::default());
+            let p = pool("p", 1);
+            let decode = |url: &str| {
+                Arc::new(BasicWorker::new(url.to_string(), WorkerType::Decode)) as Arc<dyn Worker>
+            };
+            let d = vec![decode("http://d0"), decode("http://d1")];
+            let decode_policy = crate::policies::PowerOfTwoPolicy::new();
+            let held: Vec<_> = (0..5)
+                .map(|_| manager.admit_bound(p[0].clone(), d[0].clone()))
+                .collect();
+            let kept: Vec<_> = (0..4)
+                .map(|_| manager.admit_bound(p[0].clone(), d[1].clone()))
+                .collect();
+            publish_load_sample(&decode_policy, &d[0], Stage::Decode, &manager, Some(6));
+            publish_load_sample(&decode_policy, &d[1], Stage::Decode, &manager, Some(0));
+            drop(held);
+            let prefill_policy = RoundRobinPolicy::new();
+            let (next, _next) =
+                admit_with_policies(&manager, &p, &d, &prefill_policy, &decode_policy);
+            if next.decode.endpoint.http_url == "http://d0" {
+                picked_serving += 1;
+            }
+            drop(kept);
+        }
+        assert_eq!(
+            picked_serving, 0,
+            "the decoder still serving six won against one holding four {picked_serving} times"
+        );
     }
     /// Workers no stage policy scores (encoders) have no stage, so the load
     /// monitor leaves them alone.

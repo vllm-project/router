@@ -209,6 +209,8 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// Update worker load information
     ///
     /// This is called periodically with current load information for load-aware policies.
+    /// A whole snapshot at once, by URL; [`Self::update_worker_load`] hands
+    /// over one worker's sample together with the worker.
     fn update_loads(&self, _loads: &std::collections::HashMap<String, isize>) {
         // Default: no-op for policies that don't use load information
     }
@@ -219,10 +221,11 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     ///
     /// Load monitors call this per response with the worker as the policy
     /// scores it between polls, so a policy that pairs the sample with the
-    /// router's own counter (see `power_of_two`) reads that counter through
-    /// [`Worker::load`] when the report is taken: not at the next selection,
-    /// and not after the slowest response of the round. A worker without a
-    /// sample has no entry until it answers again. The default ignores samples.
+    /// router's own count (see `power_of_two`) reads that count through
+    /// [`Worker::load`] and [`Worker::pending_dispatch`] when the report is
+    /// taken: not at the next selection, and not after the slowest response of
+    /// the round. A worker without a sample has no entry until it answers
+    /// again. The default ignores samples.
     fn update_worker_load(&self, _worker: &dyn Worker, _load: Option<isize>) {}
 
     /// Reset any internal state

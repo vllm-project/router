@@ -10,15 +10,23 @@ use tracing::info;
 
 /// One worker's entry in the last load poll.
 #[derive(Debug, Clone, Copy)]
-struct CachedLoad {
-    /// Load the worker reported (e.g. vLLM `/get_load`).
-    reported: isize,
-    /// The router's own in-flight counter for this worker when the report
-    /// arrived. The report counts the requests that had reached the worker by
-    /// then, so the counter's change since that moment is what the report no
-    /// longer gets right: dispatches it has not seen, completions it still
-    /// counts.
-    local_at_sample: usize,
+enum CachedLoad {
+    /// A sample paired with the router's own count as it arrived, through
+    /// [`LoadBalancingPolicy::update_worker_load`].
+    Corrected {
+        /// Load the worker reported (e.g. vLLM `/get_load`).
+        reported: isize,
+        /// What the router had dispatched to this worker when the report
+        /// arrived: the requests the report may have counted, so their going
+        /// away is what the report no longer gets right. Requests booked but
+        /// not yet dispatched are left out: the worker has not seen them, so
+        /// a cancelled one must not come off the report.
+        dispatched_at_sample: usize,
+    },
+    /// A snapshot from [`LoadBalancingPolicy::update_loads`], which names no
+    /// worker to pair the reports with: the report is the score, as it was
+    /// before this policy started correcting reports.
+    Reported(isize),
 }
 
 /// Power-of-two choices policy
@@ -38,33 +46,45 @@ impl PowerOfTwoPolicy {
         }
     }
 
-    /// Reported load corrected by the change in the router's own counter
-    /// since the report arrived, with that counter as the floor.
+    /// What the router had dispatched to the worker when the report arrived.
+    fn dispatched_at_sample(worker: &dyn Worker) -> usize {
+        let booked = worker.load();
+        booked - worker.pending_dispatch().min(booked)
+    }
+
+    /// Reported load corrected by the change in the router's count since the
+    /// report arrived, with everything booked as the floor.
     ///
-    /// Adding the whole counter instead would count everything in flight at
-    /// the poll twice, which doubles whatever gap the stale report already
-    /// had and keeps steering a burst to the lighter-reported worker. Ignoring
+    /// Adding the whole count instead would count everything in flight at the
+    /// poll twice, which doubles whatever gap the stale report already had and
+    /// keeps steering a burst to the lighter-reported worker. Ignoring
     /// completions keeps a drained worker at its reported load, so a burst
     /// piles onto whichever worker reported less.
     ///
-    /// The floor keeps work the report cannot have seen: a decoder with ten
-    /// requests booked while their prefills still run truthfully reports zero,
-    /// and those ten are owed to it all the same.
+    /// The report is paired with what had been dispatched when it arrived, not
+    /// with everything booked: a request still in its prefill had not reached
+    /// the worker, so nothing it does later, arriving or being cancelled,
+    /// changes what the report says about the traffic it did count. It is owed
+    /// all the same, and so is a dispatched request the engine has not counted
+    /// yet: the floor is everything booked.
     fn get_worker_load(&self, worker: &dyn Worker) -> isize {
-        let local = worker.load();
+        let booked = worker.load() as isize;
         let sample = self
             .cached_loads
             .read()
             .ok()
             .and_then(|loads| loads.get(worker.url()).copied());
-        let Some(sample) = sample else {
-            return local as isize;
-        };
-        sample
-            .reported
-            .saturating_add(local as isize)
-            .saturating_sub(sample.local_at_sample as isize)
-            .max(local as isize)
+        match sample {
+            None => booked,
+            Some(CachedLoad::Reported(reported)) => reported,
+            Some(CachedLoad::Corrected {
+                reported,
+                dispatched_at_sample,
+            }) => reported
+                .saturating_add(booked)
+                .saturating_sub(dispatched_at_sample as isize)
+                .max(booked),
+        }
     }
 }
 
@@ -138,22 +158,37 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
         "power_of_two"
     }
 
+    /// A snapshot has no worker to pair its reports with, so each report is
+    /// the score on its own, as before; the router's monitor, which has the
+    /// worker, goes through [`Self::update_worker_load`] instead. As before,
+    /// the snapshot replaces every earlier entry: a worker it leaves out is
+    /// scored on the router's own count.
+    fn update_loads(&self, loads: &HashMap<String, isize>) {
+        if let Ok(mut cached) = self.cached_loads.write() {
+            *cached = loads
+                .iter()
+                .map(|(url, &reported)| (url.clone(), CachedLoad::Reported(reported)))
+                .collect();
+        }
+    }
+
     fn update_worker_load(&self, worker: &dyn Worker, load: Option<isize>) {
         if let Ok(mut cached) = self.cached_loads.write() {
             match load {
-                // Paired with the counter as the answer arrives, which is the
-                // moment the report refers to; later decisions only add the
-                // change since.
+                // Paired with the dispatched count as the answer arrives, which
+                // is the moment the report refers to; later decisions only add
+                // the change since.
                 Some(reported) => {
+                    let dispatched_at_sample = Self::dispatched_at_sample(worker);
                     cached.insert(
                         worker.url().to_string(),
-                        CachedLoad {
+                        CachedLoad::Corrected {
                             reported,
-                            local_at_sample: worker.load(),
+                            dispatched_at_sample,
                         },
                     );
                 }
-                // No sample: the local counter scores this worker alone.
+                // No sample: the router's own count scores this worker alone.
                 None => {
                     cached.remove(worker.url());
                 }
@@ -390,10 +425,9 @@ mod tests {
         }
     }
 
-    /// Decode requests the router books while their prefill still runs have
-    /// not reached the engine: it truthfully reports zero. Those reservations
-    /// are owed to the worker all the same, so the router's own count is the
-    /// floor of the corrected report.
+    /// A report can lag the router: ten requests are dispatched, the engine
+    /// reports none yet. They are owed to the worker all the same, so the
+    /// router's own count is the floor of the corrected report.
     #[test]
     fn reservations_the_worker_has_not_seen_stay_in_the_score() {
         let policy = PowerOfTwoPolicy::new();
@@ -506,6 +540,200 @@ mod tests {
             }
         }
         assert_eq!(w2_selected, 50);
+    }
+
+    /// A worker with requests booked on it that are still to be dispatched,
+    /// as a P/D decoder has while its requests are in their prefill.
+    #[derive(Debug)]
+    struct BookedWorker {
+        inner: BasicWorker,
+        pending_dispatch: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Worker for BookedWorker {
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn worker_type(&self) -> WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> crate::core::ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn is_healthy(&self) -> bool {
+            self.inner.is_healthy()
+        }
+        fn set_healthy(&self, healthy: bool) {
+            self.inner.set_healthy(healthy);
+        }
+        async fn check_health_async(&self) -> crate::core::WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn pending_dispatch(&self) -> usize {
+            self.pending_dispatch
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &crate::core::worker::WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn circuit_breaker(&self) -> &crate::core::CircuitBreaker {
+            self.inner.circuit_breaker()
+        }
+    }
+
+    impl BookedWorker {
+        fn new(url: &str) -> Self {
+            Self {
+                inner: BasicWorker::new(url.to_string(), WorkerType::Decode),
+                pending_dispatch: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        /// Book a request that has not been dispatched yet.
+        fn book(&self) {
+            self.inner.increment_load();
+            self.pending_dispatch
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        /// Dispatch one of the booked requests: the worker sees it from now on.
+        fn dispatch(&self) {
+            self.pending_dispatch
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        /// Cancel one of the booked requests before it is dispatched: the
+        /// worker never sees it.
+        fn cancel(&self) {
+            self.inner.decrement_load();
+            self.dispatch();
+        }
+
+        /// Finish a dispatched request.
+        fn finish(&self) {
+            self.inner.decrement_load();
+        }
+    }
+
+    /// A decoder's engine reports six requests of other traffic while five of
+    /// this router's are booked on it, still in prefill. The five cancel before
+    /// they are dispatched: the engine never saw them, so its six are owed as
+    /// before. Only what had been dispatched when the report arrived is paired
+    /// with the report; what is still to come is added on top.
+    #[test]
+    fn cancelled_reservations_do_not_subtract_traffic_the_engine_is_serving() {
+        let policy = PowerOfTwoPolicy::new();
+        let external = BookedWorker::new("http://d1:8000");
+        let local = BookedWorker::new("http://d2:8000");
+        for _ in 0..5 {
+            external.book();
+        }
+        for _ in 0..4 {
+            local.book();
+        }
+        policy.update_worker_load(&external, Some(6));
+        policy.update_worker_load(&local, Some(0));
+        // Six on the engine, five more on their way; the other owes four.
+        assert_eq!(policy.get_worker_load(&external), 11);
+        assert_eq!(policy.get_worker_load(&local), 4);
+
+        // The five cancel before leaving prefill: the six are still there.
+        for _ in 0..5 {
+            external.cancel();
+        }
+        assert_eq!(policy.get_worker_load(&external), 6);
+        // The decoder serving six loses against the one holding four.
+        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(external), Arc::new(local)];
+        for _ in 0..50 {
+            assert_eq!(policy.select_worker(&workers, None), Some(1));
+        }
+    }
+
+    /// Had the five been dispatched instead, the engine would be serving
+    /// eleven: dispatching moves a request from "to come" to "paired with the
+    /// report" without changing the score.
+    #[test]
+    fn dispatching_a_reservation_keeps_the_score() {
+        let policy = PowerOfTwoPolicy::new();
+        let worker = BookedWorker::new("http://d1:8000");
+        for _ in 0..5 {
+            worker.book();
+        }
+        policy.update_worker_load(&worker, Some(6));
+        assert_eq!(policy.get_worker_load(&worker), 11);
+        for _ in 0..5 {
+            worker.dispatch();
+        }
+        assert_eq!(policy.get_worker_load(&worker), 11);
+        // Two of them finish: the engine lets go of them too.
+        for _ in 0..2 {
+            worker.finish();
+        }
+        assert_eq!(policy.get_worker_load(&worker), 9);
+        // The next poll finds nine, all dispatched: paired anew.
+        policy.update_worker_load(&worker, Some(9));
+        assert_eq!(policy.get_worker_load(&worker), 9);
+        for _ in 0..3 {
+            worker.finish();
+        }
+        assert_eq!(policy.get_worker_load(&worker), 6);
+    }
+
+    /// The batch method keeps the behavior it had before this policy started
+    /// correcting reports: a report is the score on its own, a worker the
+    /// snapshot leaves out is scored on the router's count, and a snapshot
+    /// replaces whatever earlier calls left, per-worker samples included.
+    #[test]
+    fn update_loads_keeps_the_report_as_the_score() {
+        let policy = PowerOfTwoPolicy::new();
+        let reported_heavy = BasicWorker::new("http://w1:8000".to_string(), WorkerType::Regular);
+        let reported_idle = BasicWorker::new("http://w2:8000".to_string(), WorkerType::Regular);
+        let absent = BasicWorker::new("http://w3:8000".to_string(), WorkerType::Regular);
+        for _ in 0..7 {
+            absent.increment_load();
+        }
+        policy.update_loads(&HashMap::from([
+            ("http://w1:8000".to_string(), 100),
+            ("http://w2:8000".to_string(), 0),
+        ]));
+        assert_eq!(policy.get_worker_load(&reported_heavy), 100);
+        assert_eq!(policy.get_worker_load(&reported_idle), 0);
+        assert_eq!(policy.get_worker_load(&absent), 7);
+        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(reported_heavy), Arc::new(reported_idle)];
+        for _ in 0..50 {
+            assert_eq!(policy.select_worker(&workers, None), Some(1));
+        }
+
+        // A per-worker sample takes over its worker's entry ...
+        policy.update_worker_load(workers[0].as_ref(), Some(1));
+        assert_eq!(policy.get_worker_load(workers[0].as_ref()), 1);
+        assert_eq!(policy.get_worker_load(workers[1].as_ref()), 0);
+        // ... until the next snapshot, which replaces every entry.
+        policy.update_loads(&HashMap::from([
+            ("http://w1:8000".to_string(), 0),
+            ("http://w2:8000".to_string(), 100),
+        ]));
+        assert_eq!(policy.get_worker_load(workers[0].as_ref()), 0);
+        assert_eq!(policy.get_worker_load(workers[1].as_ref()), 100);
+        for _ in 0..50 {
+            assert_eq!(policy.select_worker(&workers, None), Some(0));
+        }
     }
 
     #[test]

@@ -387,6 +387,11 @@ impl Drop for Router {
         if let Some(task) = &self.kv_reconcile_handle {
             task.abort();
         }
+        // The load monitor holds the worker registry; without this it keeps
+        // polling the workers after the router is gone.
+        if let Some(task) = &self._load_monitor_handle {
+            task.abort();
+        }
     }
 }
 
@@ -3138,29 +3143,39 @@ impl Router {
     ) {
         let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
 
-        loop {
+        // The receiver going away ends the monitor, whatever the probes did.
+        while !tx.is_closed() {
             interval.tick().await;
 
             let mut loads = HashMap::new();
             for url in &worker_urls {
+                let Some(worker) = worker_registry.get_by_url(url) else {
+                    continue;
+                };
+                // A DP rank's `/get_load` is its engine's number for every
+                // rank: paired with the rank's own count, a rank that drained
+                // would score zero against its idle siblings' stale engine
+                // load. Ranks stay on the router's own count, as in the P/D
+                // router.
+                if worker.dp_rank().is_some() {
+                    continue;
+                }
                 let load = Self::get_worker_load_static(&client, url).await;
                 // Publish each answer as it arrives, with the worker as the
                 // policy scores it, so the policy pairs the report with the
-                // router's own counter at that moment. A worker that did not
-                // answer loses its entry and is scored on that counter alone.
-                if let Some(worker) = worker_registry.get_by_url(url) {
-                    policy.update_worker_load(worker.as_ref(), load);
-                }
+                // router's own count at that moment. A worker that did not
+                // answer loses its entry and is scored on that count alone.
+                policy.update_worker_load(worker.as_ref(), load);
                 if let Some(load) = load {
                     loads.insert(url.clone(), load);
                 }
             }
 
-            if !loads.is_empty() {
-                // Send to watchers
-                if let Err(e) = tx.send(loads) {
-                    error!("Failed to send load update: {}", e);
-                }
+            // Send to watchers, empty round included: that is how a round in
+            // which nothing answered still finds a dropped receiver.
+            if tx.send(loads).is_err() {
+                info!("Load monitor receiver dropped, shutting down monitor task");
+                break;
             }
         }
     }
@@ -9444,5 +9459,149 @@ mod tests {
             .unwrap_err();
 
         silent_server.abort();
+    }
+
+    /// Both DP ranks of one engine read the same `/get_load`: the engine's
+    /// number, for every rank. Paired with each rank's own count, a rank that
+    /// drained since the poll scores zero while its idle sibling keeps the
+    /// stale engine load, and the next burst goes to the drained rank alone.
+    /// Ranks are not given the report; they are ranked by the router's count.
+    #[tokio::test]
+    async fn dp_ranks_stay_on_the_routers_count() {
+        use crate::policies::PowerOfTwoPolicy;
+        use axum::{routing::get, Json};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/get_load",
+            get(|| async { Json(serde_json::json!({"load": 10})) }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let registry = Arc::new(WorkerRegistry::new());
+        let rank = |r: usize| {
+            Arc::new(DPAwareWorker::new(base.clone(), r, 2, WorkerType::Regular)) as Arc<dyn Worker>
+        };
+        let ranks = vec![rank(0), rank(1)];
+        for w in &ranks {
+            registry.register(w.clone());
+        }
+        // Rank 0 serves ten of this router's requests when the poll finds
+        // them; all ten finish before the next decision.
+        for _ in 0..10 {
+            ranks[0].increment_load();
+        }
+        let policy = Arc::new(PowerOfTwoPolicy::new());
+        let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
+        let urls = ranks.iter().map(|w| w.url().to_string()).collect();
+        let monitor = tokio::spawn(Router::monitor_worker_loads(
+            urls,
+            tx,
+            3600,
+            policy.clone(),
+            Client::new(),
+            registry,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .expect("round 1")
+            .expect("sender alive");
+        monitor.abort();
+        server.abort();
+        for _ in 0..10 {
+            ranks[0].decrement_load();
+        }
+        // Both idle: a tie, spread over the two ranks.
+        let mut rank1_picked = 0;
+        for _ in 0..50 {
+            if policy.select_worker(&ranks, None) == Some(1) {
+                rank1_picked += 1;
+            }
+        }
+        assert!(
+            (5..=45).contains(&rank1_picked),
+            "both ranks are idle, yet rank 1 was picked {rank1_picked}/50 times"
+        );
+    }
+
+    /// The monitor ends with its receiver, also in a round in which nothing
+    /// answered: then there is no sample to send, and before, no exit either.
+    #[tokio::test]
+    async fn the_load_monitor_stops_with_its_receiver_however_the_probes_went() {
+        use crate::policies::PowerOfTwoPolicy;
+        // A port that refuses connections.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let policy = Arc::new(PowerOfTwoPolicy::new());
+        let (tx, rx) = tokio::sync::watch::channel(HashMap::new());
+        let monitor = tokio::spawn(Router::monitor_worker_loads(
+            vec![url],
+            tx,
+            1,
+            policy,
+            Client::new(),
+            Arc::new(WorkerRegistry::new()),
+        ));
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(5), monitor)
+            .await
+            .expect("the monitor outlived its receiver")
+            .unwrap();
+    }
+
+    /// The monitor holds the worker registry. Dropping the router stops it at
+    /// once, so the registry and its workers do not outlive the router and
+    /// the workers are not polled for a router that is gone.
+    #[tokio::test]
+    async fn dropping_the_router_stops_its_load_monitor() {
+        use crate::config::{PolicyConfig, RouterConfig};
+        use axum::{routing::get, Json};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .route("/health", get(|| async { StatusCode::OK }))
+            .route(
+                "/get_load",
+                get(|| async { Json(serde_json::json!({"load": 0})) }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        // The monitor polls every five seconds: left to notice the dropped
+        // receiver by itself, it would hold the registry that long.
+        let config = RouterConfig {
+            policy: PolicyConfig::PowerOfTwo {
+                load_check_interval_secs: 60,
+            },
+            worker_startup_timeout_secs: 30,
+            worker_startup_check_interval_secs: 5,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
+        );
+        let registry = Arc::downgrade(&ctx.worker_registry);
+        let router = Router::new(vec![url], &ctx).await.unwrap();
+        let monitor = Arc::clone(router._load_monitor_handle.as_ref().unwrap());
+        // Let the monitor complete a round first, so that it is parked in its
+        // interval, registry in hand, when the router goes.
+        let mut rounds = router._worker_loads.as_ref().clone();
+        tokio::time::timeout(Duration::from_secs(5), rounds.changed())
+            .await
+            .expect("the monitor never completed a round")
+            .expect("sender alive");
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!monitor.is_finished());
+        drop(rounds);
+        drop(router);
+        drop(ctx);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !monitor.is_finished() || registry.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the load monitor outlived the router, holding its worker registry");
+        server.abort();
     }
 }
