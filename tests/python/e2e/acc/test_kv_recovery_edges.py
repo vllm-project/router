@@ -9,12 +9,14 @@ import pytest
 import requests
 
 from tests.python.e2e.acc.kv_events import empty_batch
+from tests.python.e2e.acc.request_pause import RequestPause
 from tests.python.e2e.acc.runtime import ResponseGate, Scenario, wait_for
 
 
-pytestmark = [pytest.mark.ready, pytest.mark.cpu]
+pytestmark = [pytest.mark.cpu]
 
 
+@pytest.mark.ready
 def test_idle_catchup_discovers_a_store_without_a_live_gap(acc_case):
     case = acc_case
     case.pause_a()
@@ -34,6 +36,7 @@ def test_idle_catchup_discovers_a_store_without_a_live_gap(acc_case):
     case.check_b()
 
 
+@pytest.mark.ready
 def test_idle_timer_alone_keeps_verified_credit(acc_case):
     case = acc_case
     case.pause_a()
@@ -49,6 +52,7 @@ def test_idle_timer_alone_keeps_verified_credit(acc_case):
 
 
 @pytest.mark.parametrize("affected", [(1,), (0, 1)], ids=["fault_on_b", "both_sources"])
+@pytest.mark.ready
 def test_faults_are_scoped_to_each_source(acc_case, affected):
     case = acc_case
     case.stop_b_monitor()
@@ -87,18 +91,43 @@ def test_faults_are_scoped_to_each_source(acc_case, affected):
     assert case.router.proc.poll() is None
 
 
+@pytest.mark.requires_gdb
 def test_live_clear_is_applied_once_during_replay(acc_case):
     case = acc_case
-    _, _, request = case.gap()
-    clear = case.clear_worker(0)
-    fresh = case.new_prompt()
-    stored = case.prime(0, fresh, applied=False)
-    barrier = case.recovery_count("clear_barrier")
-    # The very same Clear is in both channels while replay is pending.
-    case.a.emit(clear, copies=2)
-    history = case.a.snapshot()
-    case.a.reply(request, [(seq, history[seq]) for seq in range(clear, stored + 1)])
-    case.wait_sequence(0, stored)
+    case.stop_b_monitor()
+    with RequestPause(
+        case.router.proc.pid, case.directory / "handoff-pause.log"
+    ) as pause:
+        _, _, request = case.gap()
+        clear = case.clear_worker(0)
+        fresh = case.new_prompt()
+        case.prime(0, fresh, applied=False)
+        barrier = case.recovery_count("clear_barrier")
+        after_log = len(case.lines())
+        # B's producer is quiet. The third push is an empty live marker, so
+        # reaching it proves A's two preceding Clears entered Router's buffer.
+        pause.arm(
+            "vllm_router_rs::kv_index::source::events::live_event_buffer::"
+            "LiveEventBuffer::push",
+            ignore=2,
+        )
+        try:
+            case.a.emit(clear, copies=2)
+            marker = case.a.append_empty()[0]
+            pause.wait()
+            history = case.a.snapshot()
+            case.a.reply(
+                request,
+                [(seq, history[seq]) for seq in range(clear, marker + 1)],
+                eof=False,
+            )
+            case.observations.append(
+                {"clear_queued_before_eof": clear, "copies": 2, "live_marker": marker}
+            )
+        finally:
+            pause.resume()
+        case.a.reply(request, [], eof=True)
+        case.wait_sequence(0, marker, after=after_log, channel="replay")
     case.a.resume()
     case.assert_a_credit(True, tokens=fresh, actual_cached=32)
     assert case.recovery_count("clear_barrier") == barrier + 1
@@ -106,6 +135,7 @@ def test_live_clear_is_applied_once_during_replay(acc_case):
 
 
 @pytest.mark.parametrize("acc_case", [True], indirect=True, ids=["strict"])
+@pytest.mark.ready
 def test_two_live_copies_conflict_even_if_replay_matches_one(acc_case):
     case = acc_case
     missing, trigger, request = case.gap(count=1)
@@ -157,6 +187,7 @@ def test_two_live_copies_conflict_even_if_replay_matches_one(acc_case):
     assert missing[0] < trigger
 
 
+@pytest.mark.ready
 def test_observer_without_replay_continues_after_loss(tmp_path):
     case = Scenario(tmp_path)
     try:
@@ -214,6 +245,7 @@ def test_observer_without_replay_continues_after_loss(tmp_path):
         case.close()
 
 
+@pytest.mark.ready
 def test_missing_token_information_falls_back_to_active_load(acc_case):
     case = acc_case
     case.stop_b_monitor()
@@ -234,6 +266,7 @@ def test_missing_token_information_falls_back_to_active_load(acc_case):
 
 
 @pytest.mark.parametrize("reason", ["decode_unbound", "decode_unpriced"])
+@pytest.mark.ready
 def test_decode_without_complete_prices_uses_load_fallback(tmp_path, reason):
     case = Scenario(tmp_path)
     try:

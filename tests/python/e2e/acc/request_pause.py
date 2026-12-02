@@ -1,4 +1,4 @@
-"""Pause one Router request thread while KV subscriber threads keep running."""
+"""Pause one Router thread at a timing boundary while its peers keep running."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ class RequestPause:
     def __init__(self, process_id: int, log_path: Path):
         executable = shutil.which("gdb")
         if executable is None:
-            raise AssertionError("#513 request timing scenarios require gdb on PATH")
+            raise AssertionError("Router timing scenarios require gdb on PATH")
         self.log = log_path.open("w", encoding="utf-8")
         self.replies = queue.Queue()
         self.stops = queue.Queue()
@@ -101,7 +101,7 @@ class RequestPause:
             stop = self.stops.get(timeout=15)
         except queue.Empty as error:
             raise AssertionError(
-                "Request did not reach the armed scheduling boundary"
+                "Router did not reach the armed timing boundary"
             ) from error
         assert f'bkptno="{self.breakpoint}"' in stop, stop
         stopped = re.search(r'thread-id="(\d+)"', stop).group(1)
