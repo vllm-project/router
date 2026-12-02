@@ -12,7 +12,7 @@ use serde::Deserialize;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use super::events::mooncake_store::MooncakeKvEventAdapter;
+use super::events::mooncake_store::MooncakeRegistry;
 use crate::config::{KvConnector, StaticKvEventSources};
 use crate::kv_index::storage::KvBlockIndexer;
 use crate::kv_index::subscriber::EventSource;
@@ -228,7 +228,7 @@ struct LiveSource {
 }
 
 #[derive(Default)]
-struct InstalledWorkers {
+pub(super) struct InstalledWorkers {
     indexers: DashMap<CacheKey, Arc<KvBlockIndexer>>,
     identity_refs: Mutex<HashMap<CacheKey, usize>>,
     workers: Mutex<HashMap<String, WorkerSubs>>,
@@ -248,9 +248,7 @@ pub struct KvIndexSupervisor {
     /// still use the optional HTTP metrics probe for hash admission.
     static_pd_sources: HashMap<String, crate::config::types::PdKvEventSources>,
     /// Operator-configured Store publishers, shared across compatible workers.
-    mooncake_adapters: Mutex<HashMap<String, Arc<MooncakeKvEventAdapter>>>,
-    /// Keep an identity index alive while Store subscriptions outlive workers.
-    mooncake_pins: Mutex<HashSet<CacheKey>>,
+    mooncake: MooncakeRegistry,
     /// Shared across every subscriber — one I/O thread pool, not one per task.
     ctx: Arc<zmq::Context>,
     installed: Arc<InstalledWorkers>,
@@ -291,8 +289,7 @@ impl KvIndexSupervisor {
             strict_recovery: false,
             static_sources: HashMap::new(),
             static_pd_sources: HashMap::new(),
-            mooncake_adapters: Mutex::new(HashMap::new()),
-            mooncake_pins: Mutex::new(HashSet::new()),
+            mooncake: MooncakeRegistry::default(),
             ctx: Arc::new(zmq::Context::new()),
             installed: Arc::new(InstalledWorkers::default()),
             signal_tx,
@@ -369,42 +366,6 @@ impl KvIndexSupervisor {
         }
         self.static_sources = static_sources;
         self
-    }
-
-    /// Only operator-supplied layouts may grant Store access: never trust a
-    /// worker-reported layout for this binding.
-    fn operator_pools(
-        &self,
-        worker_url: &str,
-        rank: u32,
-    ) -> Vec<crate::kv_index::layout::MooncakePoolConfig> {
-        let (base, _) = split_worker_rank(worker_url);
-        let ranked = format!("{base}@{rank}");
-        self.static_sources
-            .get(&ranked)
-            .or_else(|| self.static_sources.get(worker_url))
-            .or_else(|| self.static_sources.get(base))
-            .and_then(|source| source.hybrid.as_ref())
-            .map(|layout| layout.mooncake_pools.clone())
-            .unwrap_or_default()
-    }
-
-    fn mooncake_adapter(&self, endpoint: &str) -> Result<Arc<MooncakeKvEventAdapter>, String> {
-        let mut adapters = self.mooncake_adapters.lock();
-        if let Some(adapter) = adapters.get(endpoint) {
-            return Ok(adapter.clone());
-        }
-        let adapter = MooncakeKvEventAdapter::start(endpoint, self.ctx.clone())?;
-        adapters.insert(endpoint.to_owned(), adapter.clone());
-        Ok(adapter)
-    }
-
-    /// Store sources can remain live after the last worker using an identity.
-    fn pin_mooncake_identity(&self, key: &CacheKey, index: &Arc<KvBlockIndexer>) {
-        if self.mooncake_pins.lock().insert(key.clone()) {
-            let pinned = self.installed.acquire_identity(key);
-            debug_assert!(Arc::ptr_eq(&pinned, index));
-        }
     }
 
     /// Resolve a worker's declared sources, folding per-rank declarations

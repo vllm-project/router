@@ -667,10 +667,7 @@ impl KvIndexSupervisor {
         for (_url, subs) in workers.drain() {
             self.installed.retire_worker(subs);
         }
-        self.mooncake_adapters.lock().clear();
-        for key in self.mooncake_pins.lock().drain() {
-            self.installed.release_identity(&key);
-        }
+        self.mooncake.clear(&self.installed);
         self.lifecycles.lock().clear();
         drop(workers);
         info!("kv_index supervisor shut down");
@@ -704,7 +701,10 @@ impl InstalledWorkers {
     }
 
     /// Ref-count an identity; on first acquisition create its indexer.
-    pub(super) fn acquire_identity(&self, key: &CacheKey) -> Arc<KvBlockIndexer> {
+    pub(in crate::kv_index::source) fn acquire_identity(
+        &self,
+        key: &CacheKey,
+    ) -> Arc<KvBlockIndexer> {
         let mut refs = self.identity_refs.lock();
         let count = refs.entry(key.clone()).or_insert(0);
         if *count == 0 {
@@ -716,7 +716,7 @@ impl InstalledWorkers {
     }
 
     /// Decrement an identity's ref-count; on last release drop its indexer.
-    pub(super) fn release_identity(&self, key: &CacheKey) {
+    pub(in crate::kv_index::source) fn release_identity(&self, key: &CacheKey) {
         let mut refs = self.identity_refs.lock();
         if let Some(c) = refs.get_mut(key) {
             *c = c.saturating_sub(1);

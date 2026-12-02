@@ -363,51 +363,14 @@ impl KvIndexSupervisor {
         for ev in event_sources {
             let rank = ev.dp_rank;
             let lease = crate::kv_index::source::binding::SourceLease::new(active.clone());
-            let mut index = bindings
+            let index = bindings
                 .remove(&rank)
                 .expect("admitted rank has a source binding")
                 .with_shared_index(indexer.clone())
                 .with_source_binding(lease.clone());
-            for pool in self.operator_pools(worker_url, rank) {
-                let Some(endpoint) = pool.endpoint.as_deref() else {
-                    continue;
-                };
-                // Validate against the same rank layout used for lookups.
-                let groups_match = index.accepts_pool(&pool.access);
-                let namespace_matches = pool.namespace.as_deref().is_none_or(|name| {
-                    !name.is_empty() && index.adapters.iter().any(|(adapter, _)| adapter == name)
-                });
-                if !groups_match || !namespace_matches {
-                    warn!(
-                        worker_url,
-                        rank, "Mooncake pool does not match the verified cache layout"
-                    );
-                    continue;
-                }
-                if index.partial_hash_hits && !index.supports_partial_store_restore(&pool.access) {
-                    info!(
-                        worker_url,
-                        rank,
-                        backend = %pool.access.backend_id,
-                        "Mooncake pool layout uses whole-block Store restore boundaries"
-                    );
-                }
-                let shared = self.mooncake_adapter(endpoint).and_then(|adapter| {
-                    adapter.register(
-                        pool.access,
-                        indexer.clone(),
-                        pool.namespace,
-                        index.max_entries,
-                    )
-                });
-                match shared {
-                    Ok(source) => index = index.with_pool_access(source),
-                    Err(error) => warn!(
-                        worker_url,
-                        rank, error, "Mooncake pool registration rejected"
-                    ),
-                }
-            }
+            let index = self
+                .mooncake
+                .attach(&self.static_sources, worker_url, index, &self.ctx);
             let index = Arc::new(index);
             let stream = Arc::new(
                 EventStream::new(index.clone()).with_strict_recovery(self.strict_recovery),
@@ -425,7 +388,7 @@ impl KvIndexSupervisor {
                 }
             };
             if !index.pool_access.is_empty() {
-                self.pin_mooncake_identity(&key, &indexer);
+                self.mooncake.pin(&key, &indexer, &self.installed);
             }
             live_sources.push(LiveSource {
                 publisher: ev.pub_endpoint.clone(),

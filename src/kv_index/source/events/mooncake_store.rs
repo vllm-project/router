@@ -1,5 +1,10 @@
 //! Project Mooncake Master object events into the existing hash-page index.
 
+mod placement;
+mod registry;
+
+pub(in crate::kv_index::source) use registry::MooncakeRegistry;
+
 use parking_lot::Mutex;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -482,6 +487,83 @@ mod tests {
             object_key: Some(format!("{prefix}@{hex}")),
             medium: Some(medium.into()),
         }
+    }
+
+    #[tokio::test]
+    async fn subscriber_drains_live_store_events() {
+        let ctx = Arc::new(zmq::Context::new());
+        let publisher = ctx.socket(zmq::XPUB).unwrap();
+        publisher.set_linger(0).unwrap();
+        publisher.bind("tcp://127.0.0.1:*").unwrap();
+        let endpoint = publisher.get_last_endpoint().unwrap().unwrap();
+        let adapter = MooncakeKvEventAdapter::start(&endpoint, ctx.clone()).unwrap();
+        let index = Arc::new(KvBlockIndexer::new());
+        let mut layout = access(16);
+        layout.groups[0].object_prefixes.truncate(1);
+        let pool = adapter.register(layout, index.clone(), None, 32).unwrap();
+        let binding = crate::kv_index::source::test_support::full_binding(
+            RoutableTarget {
+                instance_id: "worker".into(),
+                dp_rank: 0,
+            },
+            16,
+        )
+        .with_shared_index(index)
+        .with_pool_access(pool);
+        const PROMPT: [u32; 17] = [7; 17];
+        let hash = binding.keys.generate_block_keys(&PROMPT)[0];
+        let key = format!(
+            "a@{}",
+            hash.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        let event = |event_type, object_key| {
+            serde_json::json!({
+                "event_type": event_type, "backend_id": "test", "tenant_id": "tenant",
+                "object_key": object_key, "medium": "cpu",
+            })
+        };
+        let send = |seq: u64, events: Vec<serde_json::Value>| {
+            let payload = rmp_serde::to_vec_named(&(0.0, events, None::<u32>)).unwrap();
+            publisher
+                .send_multipart([&b""[..], &seq.to_be_bytes(), &payload], 0)
+                .unwrap();
+        };
+        let timeout = Duration::from_secs(3);
+        tokio::time::timeout(timeout, async {
+            loop {
+                match publisher.recv_bytes(zmq::DONTWAIT) {
+                    Ok(message) => {
+                        assert_eq!(message, [1]);
+                        break;
+                    }
+                    Err(zmq::Error::EAGAIN) => tokio::time::sleep(Duration::from_millis(5)).await,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        })
+        .await
+        .expect("subscriber did not subscribe");
+
+        let wait_for_hit = async |expected| {
+            tokio::time::timeout(timeout, async {
+                loop {
+                    let mut cache = RequestHashCache::default();
+                    cache.allow_pool = true;
+                    let (hits, _) = binding.pool_matches(&PROMPT, 16, None, &mut cache);
+                    let has_hit = !hits.is_empty();
+                    if has_hit == expected {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("Store events did not update prefix coverage");
+        };
+        send(1, vec![event("cleared", None), event("stored", Some(&key))]);
+        wait_for_hit(true).await;
+        send(2, vec![event("removed", Some(&key))]);
+        wait_for_hit(false).await;
     }
 
     #[test]

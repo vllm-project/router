@@ -45,7 +45,7 @@ use crate::config::KvConnector;
 use crate::kv_index::layout::valid_groups;
 use crate::kv_index::layout::{
     align_down, common_block_alignment, AlignedTailDrop, CacheGroup, DenseLookup, GroupRule,
-    PoolAccess, TailDrop,
+    TailDrop,
 };
 use crate::kv_index::request_hash::BlockKeyGenerator;
 use crate::kv_index::storage::source_transaction::{StreamControl, StreamPhase, StreamState};
@@ -180,47 +180,6 @@ impl SourceBinding {
             self.pool_access.push(source);
         }
         self
-    }
-
-    /// A Store chunk must align to this rank's verified hash and group layout.
-    pub(crate) fn accepts_pool(&self, access: &PoolAccess) -> bool {
-        let unit = self.keys.block_size();
-        unit != 0
-            && self.groups.len() == access.groups.len()
-            && self.groups.iter().all(|group| {
-                access
-                    .groups
-                    .iter()
-                    .filter(|layout| {
-                        let chunk = layout.chunk_tokens as usize;
-                        group.group_idx == layout.group_idx
-                            && chunk != 0
-                            && chunk.is_multiple_of(unit)
-                            && group.block_size != 0
-                            && (group.block_size as usize).is_multiple_of(chunk)
-                    })
-                    .count()
-                    == 1
-            })
-    }
-
-    /// Interior restore needs hash-sized attention chunks and whole checkpoints.
-    pub(in crate::kv_index) fn supports_partial_store_restore(&self, access: &PoolAccess) -> bool {
-        self.groups
-            .iter()
-            .any(|group| group.kind == GroupRule::Checkpoint)
-            && access.groups.iter().all(|layout| {
-                self.groups.iter().any(|group| {
-                    group.group_idx == layout.group_idx
-                        && match group.kind {
-                            GroupRule::FullAttention => {
-                                layout.chunk_tokens as usize == self.keys.block_size()
-                            }
-                            GroupRule::Checkpoint => layout.chunk_tokens == group.block_size,
-                            _ => false,
-                        }
-                })
-            })
     }
 
     /// Bind an admitted layout to its supervisor's cache domain before replay.

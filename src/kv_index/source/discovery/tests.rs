@@ -110,9 +110,10 @@ use std::time::Instant;
 #[test]
 fn mooncake_pool_access_comes_only_from_the_matching_operator_layout() {
     let (supervisor, _) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
-    assert!(supervisor
-        .operator_pools("http://unconfigured:8000", 0)
-        .is_empty());
+    let pools = |supervisor: &KvIndexSupervisor, url: &str, rank| {
+        MooncakeRegistry::operator_pools(&supervisor.static_sources, url, rank)
+    };
+    assert!(pools(&supervisor, "http://unconfigured:8000", 0).is_empty());
     let mut layout = plain_full_layout("model", "", 16);
     layout
         .mooncake_pools
@@ -144,11 +145,9 @@ fn mooncake_pool_access_comes_only_from_the_matching_operator_layout() {
         },
     );
     let supervisor = supervisor.with_static_sources(sources);
-    assert_eq!(supervisor.operator_pools("http://worker:8000", 1).len(), 1);
-    assert!(supervisor
-        .operator_pools("http://worker:8000", 0)
-        .is_empty());
-    assert!(supervisor.operator_pools("http://other:8000", 1).is_empty());
+    assert_eq!(pools(&supervisor, "http://worker:8000", 1).len(), 1);
+    assert!(pools(&supervisor, "http://worker:8000", 0).is_empty());
+    assert!(pools(&supervisor, "http://other:8000", 1).is_empty());
 }
 
 #[test]
@@ -197,8 +196,8 @@ fn mooncake_pool_index_survives_the_last_worker_and_is_released_on_shutdown() {
         block_size: 16,
     };
     let index = supervisor.installed.acquire_identity(&key);
-    supervisor.pin_mooncake_identity(&key, &index);
-    supervisor.pin_mooncake_identity(&key, &index);
+    supervisor.mooncake.pin(&key, &index, &supervisor.installed);
+    supervisor.mooncake.pin(&key, &index, &supervisor.installed);
     // Removing the only worker must leave the Store's index domain available.
     supervisor.installed.release_identity(&key);
     let later_worker_index = supervisor.installed.acquire_identity(&key);
