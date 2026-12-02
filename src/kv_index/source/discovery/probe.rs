@@ -987,21 +987,31 @@ mod tests {
 
     #[tokio::test]
     async fn server_info_reads_prefill_batch_budget() {
-        let app = axum::Router::new().route(
-            "/server_info",
-            axum::routing::get(|| async {
-                axum::Json(serde_json::json!({
-                    "vllm_config": {
-                        "scheduler_config": { "max_num_batched_tokens": 8192 }
-                    }
-                }))
-            }),
-        );
+        use axum::{routing::get, Json, Router};
+
+        let app = Router::new()
+            .route(
+                "/primary/get_server_info",
+                get(|| async { Json(serde_json::json!({ "max_batched_tokens": 4096 })) }),
+            )
+            .route(
+                "/{worker}/server_info",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "vllm_config": {
+                            "scheduler_config": { "max_num_batched_tokens": 8192 }
+                        }
+                    }))
+                }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let capacity = query_prefill_capacity(&reqwest::Client::new(), &url, None).await;
-        assert_eq!(capacity, Some(8192));
+        let client = reqwest::Client::new();
+        for (worker, budget) in [("primary", 4096), ("fallback", 8192)] {
+            let capacity = query_prefill_capacity(&client, &format!("{base}/{worker}"), None).await;
+            assert_eq!(capacity, Some(budget), "{worker}");
+        }
         server.abort();
     }
 

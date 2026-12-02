@@ -47,7 +47,7 @@ class TestKvLauncherArgs:
         assert args.pd_bypass_policy == "busy_prefill"
         assert args.pd_bypass_p_busy_ratio == 0.8
 
-    def test_pd_options_accept_legacy_positional_arguments(self):
+    def test_prefill_bypass_options_preserve_legacy_pd_argument_positions(self):
         sources = ["http://p:8000=tcp://p:5557"]
         args = RouterArgs(
             [], "127.0.0.1", 30000, False, True, [], [], sources, "kv_aware"

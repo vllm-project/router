@@ -34,7 +34,6 @@ use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::{kv_aware_ops, LoadBalancingPolicy, PromptHashes};
 use crate::routers::{header_utils, RouterTrait};
 
-const DEFAULT_LOCAL_PREFILL_LIMIT: usize = 2048;
 const PREFILL_CAPACITY_REFRESH: Duration = Duration::from_secs(5);
 const PREFILL_CAPACITY_MAX_AGE: Duration =
     PREFILL_CAPACITY_REFRESH.saturating_add(Duration::from_secs(1));
@@ -59,8 +58,8 @@ impl PdPrefillBypassPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PdPrefillBypassConfig {
-    /// Override the positive local prefill token limit (default 2048 when enabled).
-    pub max_tokens: Option<usize>,
+    /// Exclusive upper limit on Decode-local prefill tokens. Defaults to 2048.
+    pub max_tokens: usize,
     /// Maximum fraction of the input left to prefill in the suffix check.
     pub max_ratio: f64,
     /// Enable bypass with this policy. Unset keeps bypass off.
@@ -72,17 +71,11 @@ pub struct PdPrefillBypassConfig {
 impl Default for PdPrefillBypassConfig {
     fn default() -> Self {
         Self {
-            max_tokens: None,
+            max_tokens: 2048,
             max_ratio: 0.7,
             policy: None,
             p_busy_token_ratio: None,
         }
-    }
-}
-
-impl PdPrefillBypassConfig {
-    fn token_limit(self) -> usize {
-        self.max_tokens.unwrap_or(DEFAULT_LOCAL_PREFILL_LIMIT)
     }
 }
 
@@ -116,7 +109,7 @@ impl PrefillBypass {
         let Some(policy) = config.policy else {
             return Ok(None);
         };
-        if config.token_limit() == 0 {
+        if config.max_tokens == 0 {
             return Err("pd-bypass-d-max-tokens must be positive when bypass is enabled".into());
         }
         if !(0.0 < config.max_ratio && config.max_ratio <= 1.0) {
@@ -159,21 +152,15 @@ impl PrefillBypass {
         (observed_at.elapsed() <= PREFILL_CAPACITY_MAX_AGE).then_some(capacity)
     }
 
-    /// A caller should supply a request with compatible local-prefill semantics
-    /// before looking up KV.
-    fn eligible_request(path: &str, request: &Value) -> bool {
-        http_cache_read_fallback(request).is_none() && eligible_request(path, request)
-    }
-
     fn within_limit(&self, estimate: PrefillEstimate) -> bool {
         estimate.remaining_tokens < estimate.prompt_tokens
-            && estimate.remaining_tokens < self.config.token_limit()
+            && estimate.remaining_tokens < self.config.max_tokens
     }
 
     fn transfer_params(&self) -> Value {
         // Convert the exclusive threshold to the worker's inclusive maximum.
         // A threshold of one only permits a full cache hit.
-        local_params(self.config.token_limit() - 1)
+        local_params(self.config.max_tokens - 1)
     }
 
     /// Check the caller's verified local KV and load observed at dispatch.
@@ -204,9 +191,10 @@ impl PrefillBypass {
 }
 
 fn eligible_request(path: &str, request: &Value) -> bool {
-    if ["kv_transfer_params", "ec_transfer_params", "prompt_embeds"]
-        .iter()
-        .any(|key| request.get(key).is_some_and(|value| !value.is_null()))
+    if http_cache_read_fallback(request).is_some()
+        || ["kv_transfer_params", "ec_transfer_params", "prompt_embeds"]
+            .iter()
+            .any(|key| request.get(key).is_some_and(|value| !value.is_null()))
         // Leave noncanonical sampling counts to the normal worker path.
         || ["n", "best_of"].iter().any(|key| {
             request
@@ -590,7 +578,7 @@ impl VllmPDRouter {
         if SPLIT_RETRY.try_with(|_| ()).is_ok()
             || self.kv_connector != KvConnector::Nixl
             || self.epd.is_some()
-            || !PrefillBypass::eligible_request(path, request)
+            || !eligible_request(path, request)
             || self
                 .get_nixl_push_identity(pair.prefill.base_url(), pair.prefill.dp_rank())
                 .is_some()
@@ -912,9 +900,9 @@ mod tests {
     fn opt_in_defaults_require_both_suffix_thresholds() {
         let mut config = PdPrefillBypassConfig::default();
         assert!(PrefillBypass::from_config(config).unwrap().is_none());
-        config.max_tokens = Some(4096);
+        config.max_tokens = 4096;
         assert!(PrefillBypass::from_config(config).unwrap().is_none());
-        config.max_tokens = None;
+        config = PdPrefillBypassConfig::default();
         config.policy = Some(PdPrefillBypassPolicy::ShortSuffix);
         let bypass = PrefillBypass::from_config(config).unwrap().unwrap();
         assert_eq!(bypass.transfer_params()[LIMIT_FIELD], 2047);
@@ -931,7 +919,7 @@ mod tests {
         assert!(bypass.allows(estimate, true, None));
         estimate.remaining_tokens = 700;
         assert!(!bypass.allows(estimate, true, None));
-        config.max_tokens = Some(0);
+        config.max_tokens = 0;
         assert!(PrefillBypass::from_config(config).is_err());
     }
 
@@ -1003,7 +991,7 @@ mod tests {
         };
         let mut config = PdPrefillBypassConfig {
             policy: Some(PdPrefillBypassPolicy::ShortSuffix),
-            max_tokens: Some(256),
+            max_tokens: 256,
             max_ratio: 0.25,
             p_busy_token_ratio: Some(0.8),
         };
@@ -1034,7 +1022,7 @@ mod tests {
     fn token_limit_one_allows_only_a_full_cache_hit() {
         let bypass = PrefillBypass::from_config(PdPrefillBypassConfig {
             policy: Some(PdPrefillBypassPolicy::ShortSuffix),
-            max_tokens: Some(1),
+            max_tokens: 1,
             ..Default::default()
         })
         .unwrap()
@@ -1052,7 +1040,7 @@ mod tests {
     #[test]
     fn bypass_only_accepts_single_text_requests_without_handoff() {
         let request = serde_json::json!({"prompt":[1,2,3]});
-        assert!(PrefillBypass::eligible_request("/v1/completions", &request));
+        assert!(eligible_request("/v1/completions", &request));
         for request in [
             serde_json::json!({"prompt":"text","n":2}),
             serde_json::json!({"prompt":"text","n":1.0}),
@@ -1063,12 +1051,9 @@ mod tests {
             serde_json::json!({"prompt":"text","kv_transfer_params":{}}),
             serde_json::json!({"prompt":"text","prompt_embeds":[]}),
         ] {
-            assert!(!PrefillBypass::eligible_request(
-                "/v1/completions",
-                &request
-            ));
+            assert!(!eligible_request("/v1/completions", &request));
         }
-        assert!(PrefillBypass::eligible_request(
+        assert!(eligible_request(
             "/v1/completions",
             &serde_json::json!({"prompt":"text","echo":false,"logprobs":null})
         ));
@@ -1077,16 +1062,13 @@ mod tests {
             serde_json::json!({"messages":[{"content":"text"}],"top_logprobs":1}),
             serde_json::json!({"messages":[{"role":"assistant","content":"text","tool_calls":[{"id":"call"}]}]}),
         ] {
-            assert!(!PrefillBypass::eligible_request(
-                "/v1/chat/completions",
-                &request
-            ));
+            assert!(!eligible_request("/v1/chat/completions", &request));
         }
         for content in [
             serde_json::json!([]),
             serde_json::json!([{"type": "image_url"}]),
         ] {
-            assert!(!PrefillBypass::eligible_request(
+            assert!(!eligible_request(
                 "/v1/chat/completions",
                 &serde_json::json!({"messages": [{"content": content}]})
             ));

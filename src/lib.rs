@@ -521,7 +521,9 @@ impl Router {
             kv_penalty_disk,
             kv_aware_session_affinity_ttl_secs,
             pd_prefill_bypass: routers::http::vllm_pd_router::PdPrefillBypassConfig {
-                max_tokens: pd_bypass_d_max_tokens,
+                max_tokens: pd_bypass_d_max_tokens.unwrap_or_else(|| {
+                    routers::http::vllm_pd_router::PdPrefillBypassConfig::default().max_tokens
+                }),
                 max_ratio: pd_bypass_d_max_ratio,
                 policy: pd_bypass_policy
                     .as_deref()

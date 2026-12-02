@@ -409,6 +409,10 @@ mod test_pd_routing {
             .await
             .unwrap();
             assert_eq!(response.status(), status);
+            if !status.is_success() {
+                let decode = workers.get_by_url(&format!("{base}/d")).unwrap();
+                assert_eq!(decode.load(), 0, "a failed dispatch releases Decode");
+            }
             let metrics = recorder.handle().render();
             let request_counter = metrics
                 .lines()

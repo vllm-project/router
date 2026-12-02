@@ -8,6 +8,7 @@ use vllm_router_rs::config::{
     ProgramSchedulingConfig, RetryConfig, RouterConfig, RoutingMode, TraceConfig,
 };
 use vllm_router_rs::metrics::PrometheusConfig;
+use vllm_router_rs::routers::http::vllm_pd_router::{PdPrefillBypassConfig, PdPrefillBypassPolicy};
 use vllm_router_rs::server::{self, ServerConfig};
 use vllm_router_rs::service_discovery::ServiceDiscoveryConfig;
 
@@ -216,9 +217,10 @@ struct CliArgs {
     #[arg(long, default_value_t = 0.7)]
     pd_bypass_d_max_ratio: f64,
     /// Router bypass policy. Unset leaves bypass off.
-    #[arg(long, value_parser = ["short_suffix", "busy_prefill", "short_suffix_or_busy_prefill"])]
-    pd_bypass_policy: Option<String>,
+    #[arg(long, value_enum)]
+    pd_bypass_policy: Option<PdPrefillBypassPolicy>,
     /// P-side busy threshold for active tokens as a fraction of the batch budget.
+    /// Required for busy_prefill. Without it, the combined policy checks only the D suffix.
     #[arg(long)]
     pd_bypass_p_busy_ratio: Option<f64>,
     /// Static KV event publishers for regular kv_aware workers.
@@ -726,32 +728,17 @@ impl CliArgs {
         })
     }
 
-    fn prefill_bypass_config(
-        &self,
-    ) -> ConfigResult<vllm_router_rs::routers::http::vllm_pd_router::PdPrefillBypassConfig> {
-        use vllm_router_rs::routers::http::vllm_pd_router::PdPrefillBypassConfig;
-
-        let policy = self
-            .pd_bypass_policy
-            .as_deref()
-            .map(|value| {
-                ValueEnum::from_str(value, false).map_err(|reason| ConfigError::InvalidValue {
-                    field: "pd-bypass-policy".to_string(),
-                    value: value.to_owned(),
-                    reason,
-                })
-            })
-            .transpose()?;
-        Ok(PdPrefillBypassConfig {
-            max_tokens: Some(self.pd_bypass_d_max_tokens),
+    fn prefill_bypass_config(&self) -> PdPrefillBypassConfig {
+        PdPrefillBypassConfig {
+            max_tokens: self.pd_bypass_d_max_tokens,
             max_ratio: self.pd_bypass_d_max_ratio,
-            policy,
+            policy: self.pd_bypass_policy,
             p_busy_token_ratio: self.pd_bypass_p_busy_ratio,
-        })
+        }
     }
 
     /// Create ServerConfig from CLI args and RouterConfig
-    fn to_server_config(&self, router_config: RouterConfig) -> ConfigResult<ServerConfig> {
+    fn to_server_config(&self, router_config: RouterConfig) -> ServerConfig {
         // Create service discovery config if enabled
         let service_discovery_config = if self.service_discovery {
             Some(ServiceDiscoveryConfig {
@@ -776,8 +763,8 @@ impl CliArgs {
             host: self.prometheus_host.clone(),
         });
 
-        Ok(ServerConfig {
-            pd_prefill_bypass: self.prefill_bypass_config()?,
+        ServerConfig {
+            pd_prefill_bypass: self.prefill_bypass_config(),
             host: self.host.clone(),
             port: self.port,
             router_config,
@@ -809,7 +796,7 @@ impl CliArgs {
             } else {
                 None
             },
-        })
+        }
     }
 }
 
@@ -882,7 +869,7 @@ Provide --worker-urls or PD flags as usual.",
         "DEBUG: CLI host: {}, port: {}",
         cli_args.host, cli_args.port
     );
-    let server_config = cli_args.to_server_config(router_config)?;
+    let server_config = cli_args.to_server_config(router_config);
     println!(
         "DEBUG: ServerConfig created successfully - host: {}, port: {}",
         server_config.host, server_config.port
@@ -1054,8 +1041,6 @@ mod tests {
 
     #[test]
     fn parses_prefill_bypass_alongside_worker_policy() {
-        use vllm_router_rs::routers::http::vllm_pd_router::PdPrefillBypassPolicy;
-
         let args = CliArgs::try_parse_from([
             "vllm-router",
             "--policy",
@@ -1071,8 +1056,8 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(args.policy, "kv_aware");
-        let bypass = args.prefill_bypass_config().unwrap();
-        assert_eq!(bypass.max_tokens, Some(256));
+        let bypass = args.prefill_bypass_config();
+        assert_eq!(bypass.max_tokens, 256);
         assert_eq!(bypass.max_ratio, 0.25);
         assert_eq!(
             bypass.policy,
@@ -1087,17 +1072,15 @@ mod tests {
             "0.8",
         ])
         .unwrap()
-        .prefill_bypass_config()
-        .unwrap();
+        .prefill_bypass_config();
         assert_eq!(thresholds_only.policy, None);
         assert_eq!(thresholds_only.p_busy_token_ratio, Some(0.8));
         let defaults =
             CliArgs::try_parse_from(["vllm-router", "--pd-bypass-policy", "short_suffix"])
                 .unwrap()
-                .prefill_bypass_config()
-                .unwrap();
+                .prefill_bypass_config();
         assert_eq!(defaults.policy, Some(PdPrefillBypassPolicy::ShortSuffix));
-        assert_eq!(defaults.max_tokens, Some(2048));
+        assert_eq!(defaults.max_tokens, 2048);
         assert_eq!(defaults.max_ratio, 0.7);
     }
 
