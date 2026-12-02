@@ -4044,7 +4044,7 @@ mod tests {
                 },
             ))
         };
-        let first = vec![fresh("http://p0:8000"), fresh("http://p1:8000")];
+        let first = [fresh("http://p0:8000"), fresh("http://p1:8000")];
         let busy = 0;
         let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(
             "http://d0:8000".to_string(),
@@ -4056,7 +4056,7 @@ mod tests {
             .pd_router
             .pd_load
             .admit_bound(fresh(first[busy].url()), decode);
-        let second = vec![fresh("http://p0:8000"), fresh("http://p1:8000")];
+        let second = [fresh("http://p0:8000"), fresh("http://p1:8000")];
         assert_eq!(second[0].load(), 0);
         assert_eq!(second[1].load(), 0);
         let picked = router
