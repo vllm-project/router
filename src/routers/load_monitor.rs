@@ -304,7 +304,7 @@ mod tests {
             WorkerType::Regular,
         ));
         registry.register(first.clone());
-        let other_listener = tokio::net::TcpListener::bind(("127.0.0.2", port.get()))
+        let other_listener = tokio::net::TcpListener::bind(("::1", port.get()))
             .await
             .unwrap();
         let other_app = Router::new().route(
@@ -314,7 +314,7 @@ mod tests {
         let other_server =
             tokio::spawn(async move { axum::serve(other_listener, other_app).await.unwrap() });
         let other = Arc::new(BasicWorker::new(
-            format!("grpc://127.0.0.2:{}", grpc_ports.next().unwrap()),
+            format!("grpc://[::1]:{}", grpc_ports.next().unwrap()),
             WorkerType::Regular,
         ));
         registry.register(other.clone());
