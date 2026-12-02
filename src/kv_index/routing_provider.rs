@@ -1,6 +1,6 @@
 //! Adapt index lookups to the routing policy.
 
-use crate::kv_index::layout::align_down;
+use crate::kv_index::layout::{align_down, GroupRule};
 use crate::kv_index::request_hash::{BlockKeyGenerator, ImagePrefix, SequenceHash};
 use crate::kv_index::source::binding::{PlacementSnapshot, SourceLease};
 use crate::kv_index::storage::source_transaction::StreamControl;
@@ -252,8 +252,7 @@ impl SourceBinding {
         }
     }
 
-    /// Project Store chunk endpoints to the cache-group block endpoints that
-    /// the existing restore rules consume. Check every chunk within each block.
+    /// Project Store objects to verified restore endpoints for each cache group.
     pub(in crate::kv_index) fn pool_matches<'a>(
         &self,
         tokens: &'a [u32],
@@ -315,6 +314,23 @@ impl SourceBinding {
             else {
                 continue;
             };
+            // A verified rank can use Store's hash-aligned hybrid prefix only
+            // when attention chunks and complete checkpoint objects prove it.
+            let fine_grained = self.partial_hash_hits
+                && self
+                    .groups
+                    .iter()
+                    .any(|group| group.kind == GroupRule::Checkpoint)
+                && source.access.groups.iter().all(|layout| {
+                    self.groups.iter().any(|group| {
+                        group.group_idx == layout.group_idx
+                            && match group.kind {
+                                GroupRule::FullAttention => layout.chunk_tokens as usize == unit,
+                                GroupRule::Checkpoint => layout.chunk_tokens == group.block_size,
+                                _ => false,
+                            }
+                    })
+                });
             let mut pool_hits = Vec::new();
             // Compare a RAM-only restore with a disk-assisted restore. A pool
             // page in RAM can satisfy a chunk in either plan.
@@ -333,20 +349,37 @@ impl SourceBinding {
                         let chunk = layout.chunk_tokens as usize / unit;
                         let stride = group.block_size as usize / unit;
                         let mut tail = vec![TierBits::default(); keys.len()];
-                        for end in (stride..=keys.len()).step_by(stride) {
-                            let covers =
-                                (end - stride + chunk..=end).step_by(chunk).all(|offset| {
-                                    chunks.get(offset - 1).is_some_and(|bits| {
-                                        bits.contains(tier)
-                                            || (tier == StorageTier::Disk
-                                                && source.access.allow_mixed_media
-                                                && bits.contains(StorageTier::External))
-                                    })
-                                });
-                            if covers {
-                                // Existing restore rules evaluate shape and
-                                // alignment independent of the external price.
-                                tail[end - 1].add(StorageTier::HostPinned);
+                        let readable = |offset: usize| {
+                            chunks.get(offset - 1).is_some_and(|bits| {
+                                bits.contains(tier)
+                                    || (tier == StorageTier::Disk
+                                        && source.access.allow_mixed_media
+                                        && bits.contains(StorageTier::External))
+                            })
+                        };
+                        // The restore rules consume the shape of this tier's
+                        // coverage. The selected Store tier is priced separately.
+                        if fine_grained && group.kind == GroupRule::Checkpoint {
+                            // A checkpoint proves its exact hash boundary only.
+                            for offset in (1..=keys.len()).filter(|&offset| readable(offset)) {
+                                tail[offset - 1].add(StorageTier::HostPinned);
+                            }
+                        } else {
+                            let limit = if fine_grained {
+                                keys.len()
+                            } else {
+                                keys.len() / stride * stride
+                            };
+                            for start in (0..limit).step_by(stride) {
+                                let block_end = start + stride;
+                                for offset in (start + chunk..=block_end.min(limit))
+                                    .step_by(chunk)
+                                    .take_while(|&offset| readable(offset))
+                                {
+                                    if fine_grained || offset == block_end {
+                                        tail[offset - 1].add(StorageTier::HostPinned);
+                                    }
+                                }
                             }
                         }
                         PageTiers {

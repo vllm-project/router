@@ -638,4 +638,81 @@ mod tests {
         adapter.apply(4, vec![event(Removed, "state", hashes[1], "cpu")]);
         assert!(query().is_empty());
     }
+
+    #[test]
+    fn fine_grained_store_restore_requires_contiguous_attention_and_exact_checkpoints() {
+        use EventType::{Cleared, Removed, Stored};
+
+        let adapter = Arc::new(MooncakeKvEventAdapter {
+            sources: Mutex::default(),
+        });
+        let index = Arc::new(KvBlockIndexer::new());
+        let mut layout = access(16);
+        let mut groups = vec![CacheGroup {
+            group_idx: 0,
+            block_size: 64,
+            kind: GroupRule::FullAttention,
+        }];
+        for (group_idx, prefix) in [(1, "state-a"), (2, "state-b")] {
+            layout.groups.push(PoolGroup {
+                group_idx,
+                chunk_tokens: 64,
+                object_prefixes: vec![format!("{prefix}@")],
+            });
+            groups.push(CacheGroup {
+                group_idx,
+                block_size: 64,
+                kind: GroupRule::Checkpoint,
+            });
+        }
+        let source = adapter.register(layout, index.clone(), None, 32).unwrap();
+        let mut binding = SourceBinding::new(
+            RoutableTarget {
+                instance_id: "hybrid".into(),
+                dp_rank: 0,
+            },
+            groups,
+            16,
+            0,
+            32,
+        )
+        .unwrap()
+        .with_shared_index(index)
+        .with_pool_access(source);
+
+        const PROMPT: [u32; 113] = [9; 113];
+        let hashes = binding.keys.generate_block_keys(&PROMPT);
+        let mut stored = Vec::new();
+        for &hash in &hashes {
+            stored.push(event(Stored, "a", hash, "cpu"));
+            stored.push(event(Stored, "b", hash, "cpu"));
+        }
+        for prefix in ["state-a", "state-b"] {
+            stored.push(event(Stored, prefix, hashes[3], "cpu")); // h64
+            stored.push(event(Stored, prefix, hashes[6], "cpu")); // h112
+        }
+        adapter.apply(1, vec![event(Cleared, "", [0; 32], "")]);
+        adapter.apply(2, stored);
+
+        let assert_boundary = |binding: &SourceBinding, tokens: u32| {
+            let mut cache = RequestHashCache::default();
+            cache.allow_pool = true;
+            let hits = binding.matches_with_cache(&PROMPT, 16, None, 0, &mut cache);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].tier, StorageTier::External);
+            assert_eq!(hits[0].segments, [(0, tokens / 16)]);
+        };
+        assert_boundary(&binding, 64);
+        binding.partial_hash_hits = true;
+        assert_boundary(&binding, 112);
+
+        // h112 still exists, but it can't prove the missing h96 shard.
+        adapter.apply(3, vec![event(Removed, "b", hashes[5], "cpu")]);
+        assert_boundary(&binding, 64);
+        adapter.apply(4, vec![event(Stored, "b", hashes[5], "cpu")]);
+        assert_boundary(&binding, 112);
+
+        adapter.apply(5, vec![event(Removed, "state-b", hashes[6], "cpu")]);
+        assert_boundary(&binding, 64);
+    }
 }
