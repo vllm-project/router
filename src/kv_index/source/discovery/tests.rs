@@ -225,14 +225,144 @@ fn mooncake_pool_can_use_a_trusted_rank_with_a_cold_local_stream() {
         None
     );
     assert_eq!(
-        lifecycle.read_rank_inner(&rank, None, Instant::now, true, || Some(42)),
+        lifecycle
+            .read_rank_inner(&rank, None, Instant::now, true, || Some(42))
+            .map(|(hit, _)| hit),
         Some(42)
     );
     lifecycle.state.lock().trusted = false;
-    assert_eq!(
-        lifecycle.read_rank_inner(&rank, None, Instant::now, true, || Some(42)),
-        None
+    assert!(lifecycle
+        .read_rank_inner(&rank, None, Instant::now, true, || Some(42))
+        .is_none());
+}
+
+#[tokio::test]
+async fn mooncake_pool_proof_expires_with_the_worker_layout() {
+    use crate::kv_index::source::binding::SourceLease;
+    use crate::kv_index::source::events::mooncake_store::MooncakeKvEventAdapter;
+    use crate::kv_index::source::test_support::full_binding;
+    use crate::kv_index::{
+        PlacementEvidence, PlacementPinError, PoolAccess, PoolGroup, RequestHashCache,
+        SourceBinding, StorageTier,
+    };
+    use crate::policies::TieredMatchProvider;
+
+    let context = zmq::Context::new();
+    let publisher = context.socket(zmq::PUB).unwrap();
+    publisher.bind("tcp://127.0.0.1:*").unwrap();
+    let endpoint = publisher.get_last_endpoint().unwrap().unwrap();
+    let adapter = MooncakeKvEventAdapter::start(&endpoint).unwrap();
+    let lifecycle = Arc::new(WorkerLifecycle::new(
+        Arc::new(AtomicBool::new(true)),
+        true,
+        None,
+    ));
+    let rank = full_binding(
+        crate::kv_index::RoutableTarget {
+            instance_id: "worker".into(),
+            dp_rank: 0,
+        },
+        16,
+    )
+    .with_source_binding(SourceLease::new(lifecycle.active.clone()));
+    let access = PoolAccess {
+        data_master: "pool:50051".into(),
+        backend_id: "pool".into(),
+        tenant_id: "default".into(),
+        allow_mixed_media: false,
+        groups: vec![PoolGroup {
+            group_idx: 0,
+            chunk_tokens: 16,
+            object_prefixes: vec!["model@".into()],
+        }],
+    };
+    let pool = adapter
+        .register(access, rank.index.clone(), None, 32)
+        .unwrap();
+    let tokens = [42; 17];
+    let keys = rank.keys.generate_block_keys(&tokens[..16]);
+    rank.index.with_stream_batch(
+        &pool.owner.target(),
+        &pool.owner,
+        &pool.control,
+        |stream, batch| {
+            stream.reset(Some(1), true);
+            batch
+                .store_hash_pages(
+                    &pool.owner,
+                    0,
+                    StorageTier::External,
+                    None,
+                    &keys,
+                    false,
+                    32,
+                )
+                .unwrap();
+        },
     );
+    let provider = LayoutWorkerProvider {
+        indexes: [(0, Arc::new(rank.with_pool_access(pool.clone())))]
+            .into_iter()
+            .collect(),
+        lifecycle: lifecycle.clone(),
+    };
+    let rank = &provider.indexes[&0];
+    let cache = || {
+        let mut cache = RequestHashCache::for_single_target();
+        cache.allow_pool = true;
+        cache.placement = Some(Vec::new());
+        cache
+    };
+    let current_proofs = || {
+        let mut cache = cache();
+        let hits = provider.matches_with_cache(&tokens, 16, None, 0, &mut cache);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].tier, StorageTier::External);
+        let proofs = cache.placement.unwrap();
+        assert_eq!(proofs.len(), 1);
+        assert!(proofs[0].is_pool());
+        proofs
+    };
+    let original = current_proofs();
+    assert!(PlacementEvidence::try_pin_all(original.iter()).is_ok());
+    assert_eq!(rank.control.generation(), 0);
+    let pool_generation = pool.control.generation();
+
+    // A delayed commit must reject the original deadline even before the monitor ticks.
+    let past = Instant::now() - Duration::from_secs(6);
+    lifecycle.state.lock().verified_at = past;
+    let mut old_cache = cache();
+    let (hits, grant) = lifecycle
+        .read_rank_inner(
+            rank,
+            None,
+            || past,
+            true,
+            || Some(rank.pool_matches(&tokens, 16, None, &mut old_cache)),
+        )
+        .unwrap();
+    SourceBinding::append_pool_matches(&mut Vec::new(), hits, grant, &mut old_cache);
+    assert!(lifecycle.state.lock().trusted);
+    assert!(matches!(
+        PlacementEvidence::try_pin_all(old_cache.placement.as_ref().unwrap().iter()),
+        Err(PlacementPinError::Revoked)
+    ));
+
+    assert!(lifecycle.expire_if_needed());
+    assert!(lifecycle.active.load(Ordering::Acquire));
+    assert!(matches!(
+        PlacementEvidence::try_pin_all(original.iter()),
+        Err(PlacementPinError::Revoked)
+    ));
+    assert_eq!(
+        lifecycle.observe_layout(&StaticHybridMatch::Matches),
+        SourceAction::Recover
+    );
+    assert!(lifecycle.finish_layout_recovery(true));
+    assert!(original[0].is_revoked());
+    assert_eq!(rank.control.generation(), 0);
+    assert_eq!(pool.control.generation(), pool_generation);
+    assert!(PlacementEvidence::try_pin_all(current_proofs().iter()).is_ok());
 }
 
 #[tokio::test]

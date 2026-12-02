@@ -172,17 +172,17 @@ impl MooncakeKvEventAdapter {
                 if adapter.strong_count() == 0 {
                     return;
                 }
-                let result = tokio::select! {
+                let ready = tokio::select! {
                     biased;
-                    ready = monitor.wait() => {
-                        ready.ok().and_then(|_| monitor.drain().ok()).is_some_and(|(lost, _)| !lost)
-                    }
-                    ready = socket.wait() => {
-                        ready.is_ok() && Self::drain_live(&adapter, &socket, &mut expected)
-                    }
-                    _ = tokio::time::sleep(POLL) => adapter.strong_count() != 0,
+                    ready = monitor.wait() => ready,
+                    ready = socket.wait() => ready,
+                    _ = tokio::time::sleep(POLL) => continue,
                 };
-                if !result {
+                // Data can wake before a polling monitor checks for disconnects.
+                if ready.is_err()
+                    || !matches!(monitor.drain(), Ok((false, _)))
+                    || !Self::drain_live(&adapter, &socket, &mut expected)
+                {
                     break;
                 }
                 // Bound the work per wakeup and let another subscriber or request run.
