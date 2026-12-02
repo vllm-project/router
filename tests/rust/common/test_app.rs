@@ -5,7 +5,10 @@ use vllm_router_rs::{
     config::RouterConfig,
     otel_trace,
     routers::{RouterFactory, RouterTrait},
-    server::{build_app_with_wasm_middleware_and_generate_paths, AppContext, AppState},
+    server::{
+        build_app_with_wasm_middleware_and_generate_paths, validate_extra_generate_paths,
+        AppContext, AppState,
+    },
     wasm_middleware::WasmMiddlewareRuntime,
 };
 
@@ -169,6 +172,6 @@ fn build_test_app(
         true, // enable_transparent_proxy
         enable_request_tracing,
         wasm_runtime,
-        extra_generate_paths,
+        validate_extra_generate_paths(extra_generate_paths).unwrap(),
     )
 }

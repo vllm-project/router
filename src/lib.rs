@@ -587,6 +587,13 @@ impl Router {
         })
     }
 
+    #[staticmethod]
+    fn _validate_extra_generate_paths(paths: Vec<String>) -> PyResult<()> {
+        server::validate_extra_generate_paths(&paths)
+            .map(|_| ())
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+    }
+
     fn start(&self) -> PyResult<()> {
         // Convert to RouterConfig and validate
         let router_config = self.to_router_config().map_err(|e| {

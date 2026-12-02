@@ -5,49 +5,6 @@ from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-_RESERVED_GENERATE_PATHS = {
-    "/generate",
-    "/inference/v1/generate",
-    "/v1/chat/completions",
-    "/v1/completions",
-    "/rerank",
-    "/v1/rerank",
-    "/v1/responses",
-    "/v1/embeddings",
-    "/liveness",
-    "/readiness",
-    "/health",
-    "/health_generate",
-    "/v1/models",
-    "/get_model_info",
-    "/get_server_info",
-    "/add_worker",
-    "/remove_worker",
-    "/list_workers",
-    "/flush_cache",
-    "/get_loads",
-    "/scheduling/diagnostics",
-    "/finish_session",
-    "/workers",
-}
-
-_MAX_HTTP_PATH_AND_QUERY_BYTES = 65534
-_INVALID_HTTP_PATH_ASCII_BYTES = frozenset((0x3C, 0x3E, 0x60))
-
-
-def _is_valid_http_path_and_query(path: str) -> bool:
-    try:
-        encoded = path.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    if not encoded or len(encoded) > _MAX_HTTP_PATH_AND_QUERY_BYTES:
-        return False
-    return all(
-        byte >= 0x80
-        or (0x21 <= byte <= 0x7E and byte not in _INVALID_HTTP_PATH_ASCII_BYTES)
-        for byte in encoded
-    )
-
 
 @dataclasses.dataclass
 class RouterArgs:
@@ -733,19 +690,10 @@ class RouterArgs:
         return cls(**args_dict)
 
     def _validate_router_args(self):
-        if len(set(self.extra_generate_paths)) != len(self.extra_generate_paths):
-            raise ValueError("extra_generate_paths must not contain duplicates")
-        for path in self.extra_generate_paths:
-            if (
-                len(path) < 2
-                or not path.startswith("/")
-                or any(character in path for character in "?#{}*")
-                or any(segment.startswith(":") for segment in path.split("/"))
-                or not _is_valid_http_path_and_query(path)
-                or path in _RESERVED_GENERATE_PATHS
-                or path.startswith(("/v1/responses/", "/workers/"))
-            ):
-                raise ValueError(f"invalid or conflicting extra generate path: {path}")
+        if self.extra_generate_paths:
+            from vllm_router_rs import Router
+
+            Router._validate_extra_generate_paths(self.extra_generate_paths)
 
         if self.kv_aware_session_affinity_ttl_secs is not None and not (
             1 <= self.kv_aware_session_affinity_ttl_secs <= 31_536_000

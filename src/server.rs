@@ -835,7 +835,14 @@ pub struct ServerConfig {
     pub trace_config: Option<TraceConfig>,
 }
 
-fn validate_extra_generate_paths(paths: &[String]) -> std::io::Result<()> {
+/// Additional generate paths checked by [`validate_extra_generate_paths`].
+#[derive(Debug, Default)]
+pub struct ValidatedGeneratePaths<'a>(&'a [String]);
+
+/// Reject duplicate, reserved, or invalid routes and paths that reqwest rewrites.
+pub fn validate_extra_generate_paths(
+    paths: &[String],
+) -> std::io::Result<ValidatedGeneratePaths<'_>> {
     const RESERVED_PATHS: &[&str] = &[
         "/generate",
         "/inference/v1/generate",
@@ -868,7 +875,10 @@ fn validate_extra_generate_paths(paths: &[String]) -> std::io::Result<()> {
             || !path.starts_with('/')
             || path.contains(['?', '#', '{', '}', '*'])
             || path.split('/').any(|segment| segment.starts_with(':'))
-            || path.parse::<http::uri::PathAndQuery>().is_err();
+            || path.parse::<http::uri::PathAndQuery>().is_err()
+            // The router appends the path to the worker URL before reqwest parses it.
+            || !reqwest::Url::parse(&format!("http://worker.invalid{path}"))
+                .is_ok_and(|url| url.path() == path);
         let conflicts_with_builtin = RESERVED_PATHS.contains(&path.as_str())
             || path.starts_with("/v1/responses/")
             || path.starts_with("/workers/");
@@ -879,7 +889,7 @@ fn validate_extra_generate_paths(paths: &[String]) -> std::io::Result<()> {
             ));
         }
     }
-    Ok(())
+    Ok(ValidatedGeneratePaths(paths))
 }
 
 /// Build the Axum application with all routes and middleware using the
@@ -940,7 +950,7 @@ pub fn build_app_with_wasm_middleware(
         enable_transparent_proxy,
         enable_request_tracing,
         wasm_runtime,
-        &[],
+        ValidatedGeneratePaths::default(),
     )
 }
 
@@ -954,7 +964,7 @@ pub fn build_app_with_wasm_middleware_and_generate_paths(
     enable_transparent_proxy: bool,
     enable_request_tracing: bool,
     wasm_runtime: Option<Arc<crate::wasm_middleware::WasmMiddlewareRuntime>>,
-    extra_generate_paths: &[String],
+    extra_generate_paths: ValidatedGeneratePaths<'_>,
 ) -> Router {
     // Layer order on the request path (outer → inner):
     //   concurrency_limit → optional WASM OnRequest → handler
@@ -985,7 +995,7 @@ pub fn build_app_with_wasm_middleware_and_generate_paths(
             get(v1_responses_list_input_items),
         );
 
-    for path in extra_generate_paths {
+    for path in extra_generate_paths.0 {
         protected_routes = protected_routes.route(path, post(extra_inference_generate));
     }
 
@@ -1064,7 +1074,7 @@ pub fn build_app_with_wasm_middleware_and_generate_paths(
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     println!("DEBUG: Server startup function called");
 
-    validate_extra_generate_paths(&config.extra_generate_paths)?;
+    let extra_generate_paths = validate_extra_generate_paths(&config.extra_generate_paths)?;
 
     // Only initialize logging if not already done (for Python bindings support)
     static LOGGING_INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -1355,7 +1365,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         enable_transparent_proxy,
         crate::otel_trace::is_otel_enabled(),
         wasm_runtime,
-        &config.extra_generate_paths,
+        extra_generate_paths,
     );
 
     let addr = format!("{}:{}", config.host, config.port);
@@ -1461,6 +1471,23 @@ mod tests {
             "/custom/v1/generate".to_string(),
         ])
         .is_err());
+    }
+
+    #[test]
+    fn rejects_generate_paths_normalized_by_the_worker_client() {
+        for path in [
+            "/custom/./generate",
+            "/custom/../generate",
+            "/custom/%2e%2E/generate",
+            "/custom/.%2e/generate",
+            r"/custom\generate",
+        ] {
+            assert!(
+                validate_extra_generate_paths(&[path.to_owned()]).is_err(),
+                "{path}"
+            );
+        }
+        assert!(validate_extra_generate_paths(&["/custom%2ev1/generate".into()]).is_ok());
     }
 
     #[test]

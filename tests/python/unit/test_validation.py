@@ -418,6 +418,9 @@ class TestLaunchValidation:
         [
             ["custom/v1/generate"],
             ["/custom v1/generate"],
+            ["/custom/../generate"],
+            ["/custom/%2e%2E/generate"],
+            [r"/custom\generate"],
             ["/custom/{path}"],
             ["/:generate"],
             ["/custom/:generate"],
