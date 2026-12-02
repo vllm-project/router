@@ -82,9 +82,24 @@ impl ImageFeatures {
 
     /// Every feature intersecting `[start, end)`, in positional order, as the
     /// `("mm", identifier, relative_offset)` keys vLLM hashes for this block.
+    ///
+    /// Validation makes both window predicates monotonic over the vector:
+    /// offsets are strictly increasing, and `next.offset >= previous.end`
+    /// with `length != 0` makes ends strictly increasing too. So
+    /// `feature.end <= start` holds up to the first feature that reaches into
+    /// the window and fails from there on, and `feature.offset < end` holds
+    /// until the first feature that starts at or after the window.
+    /// `partition_point` therefore skips the already-ended features in
+    /// O(log n), `take_while` stops after the intersecting run, and `key`
+    /// keeps exactly the k features vLLM hashes — O(log n + k) per block
+    /// instead of scanning every image for every block.
     pub(crate) fn keys(&self, start: usize, end: usize) -> SmallVec<[(&str, i64); 4]> {
-        self.features
+        let first = self
+            .features
+            .partition_point(|feature| feature.end <= start);
+        self.features[first..]
             .iter()
+            .take_while(|feature| feature.offset < end)
             .filter_map(|feature| feature.key(start, end))
             .collect()
     }
@@ -207,6 +222,25 @@ impl BlockKeyGenerator {
         path: &str,
     ) -> Vec<SequenceHash> {
         self.keys_after_with_extra(self.none_hash, token_ids, Some((name, path)), None)
+    }
+
+    /// The same chain for one LoRA adapter over a multimodal prompt. vLLM
+    /// hashes each such block with `[["lora", name, path], ...image keys]` —
+    /// the adapter key first, then every image key in positional order — so
+    /// this reproduces the combined chain instead of either single-extra-key
+    /// chain. Like the image-only chain, a lookahead contract stays
+    /// uncredited and returns an empty chain.
+    pub(crate) fn generate_block_keys_for_adapter_and_images(
+        &self,
+        token_ids: &[u32],
+        name: &str,
+        path: &str,
+        images: &ImageFeatures,
+    ) -> Vec<SequenceHash> {
+        if self.lookahead_tokens != 0 {
+            return Vec::new();
+        }
+        self.keys_after_with_extra(self.none_hash, token_ids, Some((name, path)), Some(images))
     }
 
     fn keys_after_with_extra(
@@ -683,6 +717,217 @@ mod tests {
             valid.keys(0, 8).to_vec(),
             vec![(hash.as_str(), 2), (other.as_str(), 4)]
         );
+    }
+
+    #[test]
+    fn image_keys_bounded_scan_matches_full_scan() {
+        // The replaced implementation, kept verbatim as the reference: the
+        // old full scan of every feature for every window.
+        fn reference(images: &ImageFeatures, start: usize, end: usize) -> Vec<(&str, i64)> {
+            images
+                .features
+                .iter()
+                .filter_map(|feature| feature.key(start, end))
+                .collect()
+        }
+        fn check(images: &ImageFeatures, windows: &[(usize, usize)]) {
+            for &(start, end) in windows {
+                assert_eq!(
+                    images.keys(start, end).to_vec(),
+                    reference(images, start, end),
+                    "window [{start}, {end}) over {} features",
+                    images.len()
+                );
+            }
+        }
+
+        let hash = |index: usize| format!("{index:064x}");
+        let feature = |hash: &str, offset: usize, length: usize, tokens: usize| {
+            ImageFeature::new(hash, offset, length, tokens).unwrap()
+        };
+
+        // One image: every ordered window inside the prompt, plus windows at
+        // and past the text, covers the prefix before the image, the text
+        // suffix after it, and exact block boundaries.
+        let single_hash = hash(1);
+        let single = ImageFeatures::new(vec![feature(&single_hash, 60, 8, 128)]).unwrap();
+        let windows: Vec<(usize, usize)> = (0..=128)
+            .flat_map(|start| (start..=128).map(move |end| (start, end)))
+            .collect();
+        check(&single, &windows);
+        check(&single, &[(128, 128), (128, 129), (129, 192), (192, 200)]);
+
+        // Gaps, adjacency, exact block boundaries, two images sharing one
+        // block, and an image spanning a boundary, each named and then swept
+        // over every window.
+        let hashes: [String; 6] = std::array::from_fn(|index| hash(index + 2));
+        let mixed = ImageFeatures::new(vec![
+            feature(&hashes[0], 4, 5, 64),
+            feature(&hashes[1], 10, 3, 64), // adjacent to the first, same block
+            feature(&hashes[2], 16, 4, 64), // starts exactly on the block boundary
+            feature(&hashes[3], 30, 6, 64), // spans the block-32 boundary
+            feature(&hashes[4], 48, 2, 64), // gap before it
+            feature(&hashes[5], 60, 4, 64), // ends exactly with the prompt
+        ])
+        .unwrap();
+        assert!(mixed.keys(0, 4).is_empty()); // before the first image
+        assert!(mixed.keys(50, 60).is_empty()); // text suffix after the last image
+        assert_eq!(
+            mixed.keys(0, 16).to_vec(),
+            vec![(hashes[0].as_str(), 4), (hashes[1].as_str(), 10)]
+        );
+        assert_eq!(
+            mixed.keys(16, 32).to_vec(),
+            vec![(hashes[2].as_str(), 0), (hashes[3].as_str(), 14)]
+        );
+        assert_eq!(mixed.keys(32, 48).to_vec(), vec![(hashes[3].as_str(), -2)]);
+        assert_eq!(
+            mixed.keys(48, 64).to_vec(),
+            vec![(hashes[4].as_str(), 0), (hashes[5].as_str(), 12)]
+        );
+        let windows: Vec<(usize, usize)> = (0..=64)
+            .flat_map(|start| (start..=64).map(move |end| (start, end)))
+            .collect();
+        check(&mixed, &windows);
+        check(&mixed, &[(64, 64), (64, 80), (65, 96)]);
+
+        // A larger set so the binary search skips a real prefix and the
+        // intersecting run stays short next to n: block-aligned windows plus
+        // sliding windows of varied spans from every offset.
+        let mut positions: Vec<(usize, usize)> = Vec::new();
+        let mut offset = 0;
+        for index in 0..300 {
+            offset += (index % 7) + 1;
+            let length = (index % 5) + 1;
+            positions.push((offset, length));
+            offset += length;
+        }
+        let large_tokens = offset;
+        let large = ImageFeatures::new(
+            positions
+                .iter()
+                .enumerate()
+                .map(|(index, &(offset, length))| {
+                    feature(&hash(index), offset, length, large_tokens)
+                })
+                .collect(),
+        )
+        .unwrap();
+        let mut windows: Vec<(usize, usize)> = (0..=large_tokens / 16 + 2)
+            .map(|block| (block * 16, block * 16 + 16))
+            .collect();
+        for span in [1usize, 2, 3, 7, 16, 33, 64] {
+            windows.extend((0..=large_tokens).map(|start| (start, start + span)));
+        }
+        check(&large, &windows);
+    }
+
+    #[test]
+    fn adapter_and_images_chain_matches_the_manual_hash_block_chain() {
+        let generator = BlockKeyGenerator::new(16, 42);
+        let tokens: Vec<u32> = (0..64).collect();
+        let first_hash = "a".repeat(64);
+        let second_hash = "b".repeat(64);
+        let images = ImageFeatures::new(vec![
+            ImageFeature::new(&first_hash, 5, 6, tokens.len()).unwrap(),
+            ImageFeature::new(&second_hash, 30, 9, tokens.len()).unwrap(),
+        ])
+        .unwrap();
+
+        // The manual chain hashes every complete block with the LoRA key
+        // first and then the image keys in positional order, parenting each
+        // block on the previous hash — exactly vLLM's combined extra keys.
+        // The old literal full scan keeps the image keys independent of the
+        // optimized `keys` under test above.
+        let mut parent = generator.root_hash();
+        let mut manual = Vec::new();
+        let mut encoded = Vec::new();
+        for (index, block) in tokens.chunks_exact(16).enumerate() {
+            let end = (index + 1) * 16;
+            let start = end - 16;
+            let image_keys: Vec<(&str, i64)> = images
+                .features
+                .iter()
+                .filter_map(|feature| feature.key(start, end))
+                .collect();
+            parent = hash_block(
+                &mut encoded,
+                &parent,
+                block,
+                Some(("lora-a", "/models/lora-a")),
+                &image_keys,
+                &[],
+            );
+            manual.push(parent);
+        }
+
+        let combined = generator.generate_block_keys_for_adapter_and_images(
+            &tokens,
+            "lora-a",
+            "/models/lora-a",
+            &images,
+        );
+        assert_eq!(combined, manual);
+        // Neither single-extra-key chain may stand in for the combined one.
+        assert_ne!(
+            combined,
+            generator.generate_block_keys_for_adapter(&tokens, "lora-a", "/models/lora-a")
+        );
+        assert_ne!(
+            combined,
+            generator.generate_block_keys_for_images(&tokens, &images)
+        );
+    }
+
+    #[test]
+    fn combined_chain_matches_the_engine_cbor_order_golden() {
+        // Independent canonical-CBOR vector for the combined LoRA+mm layout.
+        // The layout is cross-validated against every engine golden already
+        // pinned in this module (plain seed-0 chain, LoRA-only chain,
+        // single-image chain in both identifier namespaces); the key order
+        // follows the pinned vLLM owner (kv_cache_utils.py sha256
+        // ffac9849...), whose generate_block_hash_extra_keys concatenates
+        // lora_extra_keys + mm_extra_keys. Same geometry as the manual-chain
+        // test above, so a swapped adapter/image order fails here even though
+        // that test shares hash_block with production.
+        let generator = BlockKeyGenerator::new(16, 42);
+        let tokens: Vec<u32> = (0..64).collect();
+        let first_hash = "a".repeat(64);
+        let second_hash = "b".repeat(64);
+        let images = ImageFeatures::new(vec![
+            ImageFeature::new(&first_hash, 5, 6, tokens.len()).unwrap(),
+            ImageFeature::new(&second_hash, 30, 9, tokens.len()).unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(
+            generator.generate_block_keys_for_adapter_and_images(
+                &tokens,
+                "lora-a",
+                "/models/lora-a",
+                &images,
+            ),
+            [
+                from_hex("67c49c358cc4d85bd01a7b6ae89078411070a5dfb02f4f31941b83915500cb0e"),
+                from_hex("161765afe7c8f1856287bbc588da48da4d339e6138324527f1f82d455f7321ac"),
+                from_hex("dac33f5b0c91f3c6e41b6aac20c30028829beefe03d6bf5bb474195b46e29069"),
+                from_hex("d5a68b7ab4bbb2ed0132b14e3394eabf8bb6e519bdbf5ac6f5748bf3b361a26e"),
+            ]
+        );
+    }
+
+    #[test]
+    fn adapter_and_images_chain_refuses_lookahead() {
+        let hash = "c".repeat(64);
+        let images = ImageFeatures::single(&hash, 0, 2, 5).unwrap();
+        let lookahead = BlockKeyGenerator::new(4, 0).with_lookahead(1);
+        assert!(lookahead
+            .generate_block_keys_for_adapter_and_images(
+                &[1, 2, 3, 4, 5],
+                "lora-a",
+                "/lora",
+                &images
+            )
+            .is_empty());
     }
 
     #[test]

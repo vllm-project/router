@@ -424,7 +424,9 @@ impl<'a> RequestHashCache<'a> {
         });
         let index = index.unwrap_or_else(|| {
             let hashes = match (adapter, images) {
-                (Some(_), Some(_)) => Vec::new(),
+                (Some((name, path)), Some(images)) => {
+                    generator.generate_block_keys_for_adapter_and_images(tokens, name, path, images)
+                }
                 (Some((name, path)), None) => {
                     generator.generate_block_keys_for_adapter(tokens, name, path)
                 }
@@ -729,5 +731,116 @@ mod tests {
         let sibling = generator.generate_block_keys(&changed);
         assert_eq!(original[..2], sibling[..2]);
         assert_ne!(original[2..], sibling[2..]);
+    }
+
+    #[test]
+    fn prepared_pages_builds_the_combined_adapter_and_image_chain() {
+        let tokens: Vec<u32> = (0..64).collect();
+        let hash = "a".repeat(64);
+        let other = "b".repeat(64);
+        let images = ImageFeatures::new(vec![
+            crate::kv_index::request_hash::ImageFeature::new(&hash, 5, 6, tokens.len()).unwrap(),
+            crate::kv_index::request_hash::ImageFeature::new(&other, 30, 9, tokens.len()).unwrap(),
+        ])
+        .unwrap();
+        let generator = BlockKeyGenerator::new(16, 42);
+        let domain = Arc::new(KvBlockIndexer::new());
+        let mut cache = RequestHashCache::default();
+        cache.register_images(&tokens, &images);
+
+        let combined = cache
+            .prepared_pages(
+                &tokens,
+                &generator,
+                Some(("lora-a", "/models/lora-a")),
+                &domain,
+            )
+            .0
+            .to_vec();
+        assert!(!combined.is_empty());
+        assert_eq!(
+            combined,
+            generator.generate_block_keys_for_adapter_and_images(
+                &tokens,
+                "lora-a",
+                "/models/lora-a",
+                &images
+            )
+        );
+        // Neither the empty chain, the adapter-only chain, nor the image-only
+        // chain may stand in for the combined one.
+        assert_ne!(
+            combined,
+            generator.generate_block_keys_for_adapter(&tokens, "lora-a", "/models/lora-a")
+        );
+        assert_ne!(
+            combined,
+            generator.generate_block_keys_for_images(&tokens, &images)
+        );
+    }
+
+    #[test]
+    fn adapter_and_image_requests_match_the_combined_chain() {
+        use crate::kv_index::source::test_support::{
+            event_batch, full_binding_with_adapter, full_store, TEST_IMAGE_HASH,
+        };
+        use crate::kv_index::wire::{ExternalBlockHash, KVEvent};
+        use crate::kv_index::RoutableTarget;
+
+        // The events publish the two complete blocks; the request carries one
+        // extra trailing token so the reusable-prompt cap covers both.
+        let store_tokens: Vec<u32> = (0..128).collect();
+        let tokens: Vec<u32> = (0..129).collect();
+        let images = ImageFeatures::single(TEST_IMAGE_HASH, 60, 8, tokens.len()).unwrap();
+        // The same contract the binding hashes events with.
+        let generator = BlockKeyGenerator::new(64, 0);
+        let combined = generator.generate_block_keys_for_adapter_and_images(
+            &store_tokens,
+            "lora-a",
+            "/models/lora-a",
+            &images,
+        );
+
+        let binding = full_binding_with_adapter(
+            RoutableTarget {
+                instance_id: "adapter-image-worker".into(),
+                dp_rank: 0,
+            },
+            64,
+            "lora-a",
+            "/models/lora-a",
+        );
+        binding.begin_empty(0);
+        let mut store = full_store(&store_tokens, 64, Some(("lora-a", "/models/lora-a")));
+        store.block_hashes = combined
+            .iter()
+            .map(|hash| ExternalBlockHash::Bytes(hash.to_vec()))
+            .collect();
+        store.extra_keys = Some(
+            [(TEST_IMAGE_HASH, 60i64), (TEST_IMAGE_HASH, -4)]
+                .map(|(hash, offset)| {
+                    rmpv::Value::Array(vec![rmpv::Value::Array(vec![hash.into(), offset.into()])])
+                })
+                .into(),
+        );
+        binding
+            .apply_batch(0, &event_batch(vec![KVEvent::BlockStored(store)]))
+            .unwrap();
+
+        let mut cache = RequestHashCache::default();
+        cache.register_images(&tokens, &images);
+        let hits = binding.matches_with_cache(&tokens, 64, Some("lora-a"), 0, &mut cache);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].segments, [(0, 2)]);
+
+        // The stored chain is combined: neither the image-only request nor
+        // the adapter-only request may spend those pages.
+        assert!(binding
+            .matches_with_cache(&tokens, 64, None, 0, &mut cache)
+            .is_empty());
+        let mut adapter_only = RequestHashCache::default();
+        assert!(binding
+            .matches_with_cache(&tokens, 64, Some("lora-a"), 0, &mut adapter_only)
+            .is_empty());
     }
 }
