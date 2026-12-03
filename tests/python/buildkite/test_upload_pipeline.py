@@ -133,7 +133,7 @@ def test_command_list_keeps_step_env_and_runtime_hf_token_export(upload_pipeline
 
 @pytest.mark.parametrize(
     ("name", "cards"),
-    [("l4_1", 1), ("l4_2", 2), ("l4_4", 4), ("h100_2", 2)],
+    [("l4_1", 1), ("l4_2", 2), ("l4_4", 4), ("h100_1", 1), ("h100_2", 2)],
 )
 def test_isolated_cuda_jobs_use_scoped_hf_token(name, cards, upload_pipeline):
     chip = name.split("_", 1)[0]

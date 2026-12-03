@@ -6,7 +6,8 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Deque, Dict, List, Optional
+from pathlib import Path
+from typing import Deque, Dict, List, Optional, TextIO
 from urllib.parse import urlparse
 
 import requests
@@ -25,22 +26,29 @@ class _RouterExited(Exception):
     """The router process exited before /health returned 200."""
 
 
-def _tee(stream, tail: Deque[str]) -> None:
+def _tee(stream, tail: Deque[str], log_file: Optional[TextIO] = None) -> None:
     # sys.__stderr__ is fd 2, where the router wrote before its output was piped.
     mirror = sys.__stderr__
     # Close the pipe at EOF: nothing else reads or closes proc.stdout.
-    with stream:
-        for line in stream:
-            tail.append(line)
-            if mirror is None:
-                continue
-            # Best effort: this is the only reader, so a closed stderr must not
-            # stop draining the pipe or hide a bind failure from tail.
-            try:
-                mirror.write(line)
-                mirror.flush()
-            except (OSError, ValueError):
-                mirror = None
+    try:
+        with stream:
+            for line in stream:
+                tail.append(line)
+                if log_file is not None:
+                    log_file.write(line)
+                    log_file.flush()
+                if mirror is None:
+                    continue
+                # Best effort: this is the only reader, so a closed stderr must not
+                # stop draining the pipe or hide a bind failure from tail.
+                try:
+                    mirror.write(line)
+                    mirror.flush()
+                except (OSError, ValueError):
+                    mirror = None
+    finally:
+        if log_file is not None:
+            log_file.close()
 
 
 def _owns_listener(pid: int, port: int) -> Optional[bool]:
@@ -117,6 +125,7 @@ class RouterManager:
         env: Optional[Dict[str, str]] = None,
         *,
         timeout: float = 30.0,
+        log_path: Optional[Path] = None,
     ) -> ProcHandle:
         worker_urls = worker_urls or []
         pick_port = not port
@@ -186,6 +195,7 @@ class RouterManager:
                 "balance_abs_threshold": "--balance-abs-threshold",
                 "balance_rel_threshold": "--balance-rel-threshold",
                 "router_temperature": "--router-temperature",
+                "log_level": "--log-level",
                 "kv_penalty_host": "--kv-penalty-host",
                 "kv_penalty_external": "--kv-penalty-external",
                 "kv_penalty_disk": "--kv-penalty-disk",
@@ -239,18 +249,28 @@ class RouterManager:
         attempts = 3
         for attempt in range(1, attempts + 1):
             release_all_port_holders(holders)
-            proc = subprocess.Popen(
-                cmd,
-                env={**os.environ, **(env or {})},
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-                bufsize=1,
+            log_file = (
+                log_path.open("w" if attempt == 1 else "a", encoding="utf-8")
+                if log_path
+                else None
             )
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    env={**os.environ, **(env or {})},
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    errors="replace",
+                    bufsize=1,
+                )
+            except BaseException:
+                if log_file is not None:
+                    log_file.close()
+                raise
             tail: Deque[str] = deque(maxlen=50)
             reader = threading.Thread(
-                target=_tee, args=(proc.stdout, tail), daemon=True
+                target=_tee, args=(proc.stdout, tail, log_file), daemon=True
             )
             reader.start()
             self._children.append(proc)
