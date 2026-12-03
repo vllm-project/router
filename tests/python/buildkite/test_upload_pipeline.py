@@ -1,4 +1,4 @@
-"""CPU checks for hardware retry expansion in the test pipeline uploader."""
+"""CPU checks for test pipeline filtering and hardware preset expansion."""
 
 import copy
 import importlib.util
@@ -40,7 +40,18 @@ def _leaf_steps(steps):
     [
         (["tests/python/e2e/perf/grpc/test_grpc_perf.py"], False),
         (["tests/python/e2e/function/kv_aware_backup/test_example.py"], False),
+        (["tests/python/unit/test_kv_aware_metrics.py"], False),
+        (["tests/rust/grpc_pd_routing.rs"], False),
+        (["src/otel_trace.rs"], False),
         (["src/kv_index/mod.rs"], True),
+        (["src/policies/kv_aware.rs"], True),
+        (["src/routers/router_manager.rs"], True),
+        (["src/config/types.rs"], True),
+        (["src/core/worker.rs"], True),
+        (["src/backend/grpc.rs"], True),
+        (["src/main.rs"], True),
+        (["src/lib.rs"], True),
+        (["src/server.rs"], True),
         (["tests/python/e2e/function/kv_aware/cases/example.json"], True),
         (["tests/python/helpers/mark.py"], True),
         (["docker/Dockerfile.ci"], True),
@@ -86,6 +97,46 @@ def test_ready_upload_filters_only_h100(
         any(step.get("key") == "kv-aware-hybrid-smoke" for step in steps) is expect_h100
     )
     assert all("source_file_dependencies" not in step for step in _leaf_steps(steps))
+
+
+@pytest.mark.parametrize("dependencies", [None, [], [""], ["  "], "src/", [123]])
+def test_render_rejects_invalid_source_file_dependencies(
+    dependencies, tmp_path, upload_pipeline
+):
+    pipeline = tmp_path / "pipeline.yml"
+    pipeline.write_text(
+        yaml.safe_dump(
+            {
+                "steps": [
+                    {
+                        "key": "bad-dependencies",
+                        "command": "true",
+                        "source_file_dependencies": dependencies,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        SystemExit, match="source_file_dependencies must be a non-empty list of paths"
+    ):
+        upload_pipeline.render(pipeline)
+
+
+def test_filter_flag_logs_when_build_is_not_a_pr(monkeypatch, capsys, upload_pipeline):
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "false")
+    monkeypatch.setattr(
+        upload_pipeline,
+        "resolve_changed_files",
+        lambda env: pytest.fail("non-PR builds should not resolve a PR diff"),
+    )
+    path = ROOT / ".buildkite/test-ready.yml"
+
+    assert upload_pipeline.main(["--filter-pr-changes", str(path)]) == 0
+    captured = capsys.readouterr()
+    assert "Skipping PR path filtering for a non-PR build." in captured.err
+    assert yaml.safe_load(captured.out) == yaml.safe_load(upload_pipeline.render(path))
 
 
 @pytest.mark.parametrize(

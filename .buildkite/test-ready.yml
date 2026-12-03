@@ -116,8 +116,17 @@ steps:
     key: "kv-aware-hybrid-smoke"
     if: build.env("ROCM_ONLY") != "1"
     timeout_in_minutes: 60
+    # Standalone Rust integration and Python unit tests run in the ready CPU jobs.
     source_file_dependencies:
       - src/kv_index/
+      - src/policies/
+      - src/routers/
+      - src/config/
+      - src/core/
+      - src/backend/
+      - src/main.rs
+      - src/lib.rs
+      - src/server.rs
       - wit/
       - .cargo/
       - Cargo.toml

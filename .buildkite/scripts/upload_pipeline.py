@@ -30,7 +30,7 @@ from typing import Any
 
 import yaml
 
-from skip_docs import resolve_changed_files
+from changed_files import resolve_changed_files
 
 BUILDKITE_DIR = Path(__file__).resolve().parent.parent
 HARDWARE_PATH = BUILDKITE_DIR / "ci_mirror_hardwares.yml"
@@ -122,8 +122,8 @@ def expand_steps(
             expanded.append(step)
             continue
         step = dict(step)
-        dependencies = step.pop("source_file_dependencies", None)
-        if dependencies is not None:
+        if "source_file_dependencies" in step:
+            dependencies = step.pop("source_file_dependencies")
             if (
                 not isinstance(dependencies, list)
                 or not dependencies
@@ -207,9 +207,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     changed_files = None
-    pull_request = os.environ.get("BUILDKITE_PULL_REQUEST", "")
-    if args.filter_pr_changes and pull_request.isdecimal():
-        changed_files = resolve_changed_files(os.environ)
+    if args.filter_pr_changes:
+        pull_request = os.environ.get("BUILDKITE_PULL_REQUEST", "")
+        if pull_request.isdecimal():
+            changed_files = resolve_changed_files(os.environ)
+        else:
+            print("Skipping PR path filtering for a non-PR build.", file=sys.stderr)
     content = render(args.pipeline, changed_files=changed_files)
     if not args.upload:
         sys.stdout.write(content)

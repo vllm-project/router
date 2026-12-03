@@ -51,9 +51,11 @@ remain enabled.
 
 The ready uploader can omit jobs with `source_file_dependencies` when no
 changed path matches. Entries are exact file paths or directory prefixes ending
-in `/`. The single-H100 hybrid KV-aware smoke uses this filter for Router
-source, CI configuration, and its test harness. An empty or unresolved PR diff
-keeps all jobs eligible.
+in `/`. The single-H100 hybrid KV-aware smoke matches the KV index, routing
+policies, worker and backend code, Router configuration and entry points, build
+and CI inputs, and the hybrid test harness. Changes limited to standalone Rust
+integration tests or Python unit tests use the ready CPU jobs. An empty or
+unresolved PR diff keeps all jobs eligible.
 
 GPU machine presets are in [`ci_mirror_hardwares.yml`](ci_mirror_hardwares.yml).
 A step names one with `mirror_hardwares`. `scripts/upload_pipeline.py` expands
