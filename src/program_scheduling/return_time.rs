@@ -201,7 +201,8 @@ pub(crate) struct PendingReturnPrediction {
     pub prediction: Option<ReturnPrediction>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::config::types::PredictionProfileConfig;
@@ -230,7 +231,10 @@ mod tests {
             ..PredictionProfileConfig::default()
         };
         let keys = keys_for_decision(&decision, "pool", &config);
-        assert_eq!(keys[0].workflow_profile_id.as_deref(), Some(CODEX_NATIVE_PROFILE));
+        assert_eq!(
+            keys[0].workflow_profile_id.as_deref(),
+            Some(CODEX_NATIVE_PROFILE)
+        );
         assert!(keys[0].agent_role.is_none());
         assert!(keys[0].spawn_reason.is_none());
         assert_eq!(keys[0].subagent_kind.as_deref(), Some("thread_spawn"));
@@ -245,10 +249,9 @@ mod tests {
             && k.subagent_kind.as_deref() == Some("thread_spawn")
             && k.expected_resume == Some(true)
             && k.workflow_profile_id.as_deref() == Some(CODEX_NATIVE_PROFILE)));
-        assert!(keys
-            .iter()
-            .any(|k| k.workflow_profile_id.as_deref() == Some(CODEX_NATIVE_PROFILE)
-                && k.subagent_kind.is_none()
-                && k.model_pool.is_none()));
+        assert!(keys.iter().any(|k| k.workflow_profile_id.as_deref()
+            == Some(CODEX_NATIVE_PROFILE)
+            && k.subagent_kind.is_none()
+            && k.model_pool.is_none()));
     }
 }

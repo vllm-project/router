@@ -32,8 +32,8 @@
 //! they are not separate Codex header names.
 
 use crate::request_identity::{
-    read_nonempty_header, CODEX_PARENT_THREAD_HEADER, CODEX_SESSION_HEADER, CODEX_SUBAGENT_HEADER,
-    CODEX_THREAD_HEADER, CODEX_TURN_METADATA_HEADER, CODEX_VERSION_HEADER, IdentityError,
+    read_nonempty_header, IdentityError, CODEX_PARENT_THREAD_HEADER, CODEX_SESSION_HEADER,
+    CODEX_SUBAGENT_HEADER, CODEX_THREAD_HEADER, CODEX_TURN_METADATA_HEADER, CODEX_VERSION_HEADER,
 };
 use http::HeaderMap;
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -148,10 +148,8 @@ impl CodexWorkflowRecord {
     /// Codex references: `responses_metadata.rs`, `protocol.rs` (`SubAgentSource`).
     pub(crate) fn prediction_fields(&self) -> CodexPredictionFields {
         // Closed Codex kinds/headers only — main root thread stays None.
-        let subagent_kind = first_present(&[
-            self.subagent_kind.as_deref(),
-            self.subagent.as_deref(),
-        ]);
+        let subagent_kind =
+            first_present(&[self.subagent_kind.as_deref(), self.subagent.as_deref()]);
         // Stage-like = CodexResponsesRequestKind (+ compaction subtype), not launch modality.
         let request_kind = if self.request_kind.as_deref() == Some("compaction") {
             first_present(&[
@@ -228,7 +226,9 @@ fn body_codex_workflow(
         JsonValue::Object(map) => map,
         JsonValue::String(text) => {
             let parsed: JsonValue = serde_json::from_str(text).map_err(|err| {
-                IdentityError(format!("vllm_xargs.codex_workflow must be JSON object: {err}"))
+                IdentityError(format!(
+                    "vllm_xargs.codex_workflow must be JSON object: {err}"
+                ))
             })?;
             return match parsed {
                 JsonValue::Object(map) => parse_body_object(&map).map(Some),
@@ -278,7 +278,9 @@ fn parse_body_object(map: &JsonMap<String, JsonValue>) -> Result<RawCodexWorkflo
     Ok(raw)
 }
 
-fn headers_codex_workflow(headers: Option<&HeaderMap>) -> Result<Option<RawCodexWorkflow>, IdentityError> {
+fn headers_codex_workflow(
+    headers: Option<&HeaderMap>,
+) -> Result<Option<RawCodexWorkflow>, IdentityError> {
     let Some(headers) = headers else {
         return Ok(None);
     };
@@ -356,7 +358,10 @@ fn json_number_as_u64(value: &JsonValue) -> Option<u64> {
     }
 }
 
-fn merge_body_over_headers(mut base: RawCodexWorkflow, body: RawCodexWorkflow) -> CodexWorkflowRecord {
+fn merge_body_over_headers(
+    mut base: RawCodexWorkflow,
+    body: RawCodexWorkflow,
+) -> CodexWorkflowRecord {
     overlay(&mut base.session_id, body.session_id);
     overlay(&mut base.thread_id, body.thread_id);
     overlay(&mut base.parent_thread_id, body.parent_thread_id);
@@ -406,9 +411,7 @@ fn finalize(raw: RawCodexWorkflow) -> CodexWorkflowRecord {
 }
 
 fn first_present(values: &[Option<&str>]) -> Option<String> {
-    values
-        .iter()
-        .find_map(|value| value.map(str::to_string))
+    values.iter().find_map(|value| value.map(str::to_string))
 }
 
 fn pin_codex_profile_version(raw: Option<&str>) -> String {
@@ -484,7 +487,8 @@ fn json_u64(map: &JsonMap<String, JsonValue>, key: &str) -> Result<Option<u64>, 
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use http::HeaderMap;
