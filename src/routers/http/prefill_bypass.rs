@@ -1,7 +1,7 @@
 //! Prefill bypass policy and dispatch for native vLLM P/D.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -20,6 +20,7 @@ use super::super::{
     pd_kv_state::PdKvState,
     pd_router::select_decode_stage,
     pd_types::{error_chain, Loads, PdAttempt, PdEndpoint, Stage},
+    vllm_service_discovery::ServiceRegistry,
 };
 use super::{
     grpc_decode_outcome, own_grpc_decode, read_response_body, record_grpc_decode_stream_failure,
@@ -31,7 +32,7 @@ use crate::backend::{
     PreparedRequest,
 };
 use crate::config::{KvConnector, PolicyConfig, RouterConfig};
-use crate::core::Worker;
+use crate::core::{Worker, WorkerRegistry};
 use crate::kv_index::discovery::CONTROL_TIMEOUT;
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
@@ -90,13 +91,68 @@ struct PrefillEstimate {
     remaining_tokens: usize,
 }
 
-type PrefillCapacities = HashMap<String, Option<(u64, Instant)>>;
+#[derive(Debug)]
+enum PrefillRegistration {
+    Workers(Vec<Weak<dyn Worker>>),
+    Discovery(u64),
+}
+
+impl PrefillRegistration {
+    fn registry_targets(registry: &WorkerRegistry) -> HashMap<String, Self> {
+        let mut bases = HashMap::<_, Vec<_>>::new();
+        for worker in registry.get_prefill_workers() {
+            bases
+                .entry(worker.base_url().to_owned())
+                .or_default()
+                .push(Arc::downgrade(&worker));
+        }
+        bases
+            .into_iter()
+            .map(|(base, workers)| (base, Self::Workers(workers)))
+            .collect()
+    }
+
+    fn is_current(
+        &self,
+        worker: &dyn Worker,
+        registry: &WorkerRegistry,
+        discovery: Option<&ServiceRegistry>,
+    ) -> bool {
+        match self {
+            Self::Discovery(revision) => discovery
+                .is_some_and(|registry| registry.prefill_registration_revision() == *revision),
+            Self::Workers(observed) => {
+                // DP ranks share the sample. Every probed rank must still be registered.
+                let mut selected = false;
+                for old in observed {
+                    let Some(old) = old.upgrade() else {
+                        return false;
+                    };
+                    if !registry
+                        .get_by_url(old.url())
+                        .is_some_and(|current| Arc::ptr_eq(&old, &current))
+                    {
+                        return false;
+                    }
+                    selected |= std::ptr::addr_eq(old.as_ref(), worker);
+                }
+                selected
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PrefillCapacitySample {
+    capacity: Option<(u64, Instant)>,
+    registration: PrefillRegistration,
+}
 
 /// Validated, enabled Prefill bypass policy.
 #[derive(Debug)]
 pub(crate) struct PrefillBypass {
     config: PdPrefillBypassConfig,
-    prefill_capacities: Arc<RwLock<PrefillCapacities>>,
+    prefill_capacities: Arc<RwLock<HashMap<String, PrefillCapacitySample>>>,
     capacity_refresh: OnceLock<tokio::task::AbortHandle>,
 }
 
@@ -144,17 +200,21 @@ impl PrefillBypass {
             .is_some_and(PdPrefillBypassPolicy::uses_prefill_load)
     }
 
-    fn prefill_capacity(&self, worker: &dyn Worker) -> Option<u64> {
+    fn prefill_capacity(
+        &self,
+        worker: &dyn Worker,
+        registry: &WorkerRegistry,
+        discovery: Option<&ServiceRegistry>,
+    ) -> Option<u64> {
         if !self.needs_prefill_load() {
             return None;
         }
-        let (capacity, observed_at) = self
-            .prefill_capacities
-            .read()
-            .get(worker.base_url())
-            .copied()
-            .flatten()?;
-        (observed_at.elapsed() <= PREFILL_CAPACITY_MAX_AGE).then_some(capacity)
+        let capacities = self.prefill_capacities.read();
+        let sample = capacities.get(worker.base_url())?;
+        let (capacity, observed_at) = sample.capacity?;
+        (observed_at.elapsed() <= PREFILL_CAPACITY_MAX_AGE
+            && sample.registration.is_current(worker, registry, discovery))
+        .then_some(capacity)
     }
 
     fn within_limit(&self, estimate: PrefillEstimate) -> bool {
@@ -380,6 +440,7 @@ impl VllmPDRouter {
             let capacities = feature.prefill_capacities.clone();
             let state = state.clone();
             let registry = self.pd_router.worker_registry.clone();
+            let services = self.service_registry.clone();
             let refresh = async move {
                 let mut interval = tokio::time::interval(PREFILL_CAPACITY_REFRESH);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -387,28 +448,41 @@ impl VllmPDRouter {
                     interval.tick().await;
                     // Each worker reports the batch budget for its ranks. Capacity
                     // discovery is independent of P's routing policy and KV events.
-                    let workers = match &discover {
-                        Some(discover) => discover(ServiceType::Prefill),
-                        None => registry.get_prefill_workers(),
+                    let targets: HashMap<_, _> = match &discover {
+                        Some(discover) => {
+                            let revision = services.prefill_registration_revision();
+                            discover(ServiceType::Prefill)
+                                .into_iter()
+                                .map(|worker| {
+                                    (
+                                        worker.base_url().to_owned(),
+                                        PrefillRegistration::Discovery(revision),
+                                    )
+                                })
+                                .collect()
+                        }
+                        None => PrefillRegistration::registry_targets(&registry),
                     };
-                    let bases: HashSet<_> = workers
-                        .into_iter()
-                        .map(|worker| worker.base_url().to_owned())
-                        .collect();
-                    capacities.write().retain(|base, _| bases.contains(base));
+                    capacities
+                        .write()
+                        .retain(|base, _| targets.contains_key(base));
                     let state = state.as_ref();
-                    let mut probes = stream::iter(bases)
-                        .map(|base| async move {
+                    let mut probes = stream::iter(targets)
+                        .map(|(base, registration)| async move {
                             let capacity =
                                 query_prefill_capacity(&base, |url| state.worker_probe(url)).await;
-                            (base, capacity)
+                            (base, registration, capacity)
                         })
                         .buffer_unordered(8);
-                    while let Some((base, capacity)) = probes.next().await {
-                        let observed = capacity.map(|capacity| (capacity, Instant::now()));
+                    while let Some((base, registration, capacity)) = probes.next().await {
+                        let observed = PrefillCapacitySample {
+                            capacity: capacity.map(|capacity| (capacity, Instant::now())),
+                            registration,
+                        };
                         let previous = capacities.write().insert(base.clone(), observed);
-                        if previous.is_none_or(|previous| previous.is_some() != capacity.is_some())
-                        {
+                        if previous.is_none_or(|previous| {
+                            previous.capacity.is_some() != capacity.is_some()
+                        }) {
                             match capacity {
                                 Some(capacity) => tracing::debug!(
                                     worker = %base,
@@ -560,8 +634,15 @@ impl VllmPDRouter {
             return None;
         }
 
+        let prefill_capacity = || {
+            feature.prefill_capacity(
+                prefill,
+                &self.pd_router.worker_registry,
+                self.use_discovery.then_some(self.service_registry.as_ref()),
+            )
+        };
         if feature.config.policy == Some(PdPrefillBypassPolicy::BusyPrefill)
-            && feature.prefill_capacity(prefill).is_none()
+            && prefill_capacity().is_none()
         {
             return None;
         }
@@ -597,15 +678,12 @@ impl VllmPDRouter {
             .into_iter()
             .find(|worker| self.use_discovery || Arc::ptr_eq(worker, decode))?;
         let prefill_endpoint = PdEndpoint::for_worker(prefill);
-        let prefill_load = feature
-            .prefill_capacity(prefill)
-            .map(|capacity| (&prefill_endpoint, capacity));
         let allows = |loads: &Loads| {
             state.local_prefill_revision(worker.as_ref()) == Some(revision)
                 && load_allows(
                     feature,
                     loads,
-                    prefill_load,
+                    prefill_capacity().map(|capacity| (&prefill_endpoint, capacity)),
                     &endpoint,
                     reservation,
                     estimate,
@@ -924,7 +1002,75 @@ async fn local_http_response(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::core::{BasicWorker, WorkerType};
     use crate::routers::http::pd_types::{PdLoadManager, PdSelection, StageDecision};
+
+    #[test]
+    fn capacity_sample_cannot_follow_a_replacement_at_the_same_address() {
+        let feature = PrefillBypass::from_config(PdPrefillBypassConfig {
+            policy: Some(PdPrefillBypassPolicy::BusyPrefill),
+            p_busy_token_ratio: Some(0.8),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let registry = WorkerRegistry::new();
+        let services = ServiceRegistry::new();
+        let base = "http://prefill:8000";
+        let new_worker = || -> Arc<dyn Worker> {
+            Arc::new(BasicWorker::new(
+                base.to_owned(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ))
+        };
+        let store = |registration, tokens| {
+            feature.prefill_capacities.write().insert(
+                base.to_owned(),
+                PrefillCapacitySample {
+                    capacity: Some((tokens, Instant::now())),
+                    registration,
+                },
+            );
+        };
+        for discovery in [None, Some(&services)] {
+            let register = |worker: &Arc<dyn Worker>| {
+                if let Some(discovery) = discovery {
+                    discovery.register_service(
+                        base.into(),
+                        "tcp://prefill:9000".into(),
+                        ServiceType::Prefill,
+                    );
+                    PrefillRegistration::Discovery(discovery.prefill_registration_revision())
+                } else {
+                    registry.register(worker.clone());
+                    PrefillRegistration::registry_targets(&registry)
+                        .remove(base)
+                        .unwrap()
+                }
+            };
+            let first = new_worker();
+            let replacement = new_worker();
+            store(register(&first), 32);
+            assert_eq!(
+                feature.prefill_capacity(first.as_ref(), &registry, discovery),
+                Some(32)
+            );
+            let fresh = register(&replacement);
+            for worker in [&first, &replacement] {
+                assert_eq!(
+                    feature.prefill_capacity(worker.as_ref(), &registry, discovery),
+                    None
+                );
+            }
+            store(fresh, 128);
+            assert_eq!(
+                feature.prefill_capacity(replacement.as_ref(), &registry, discovery),
+                Some(128)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn server_info_reads_prefill_batch_budget() {
