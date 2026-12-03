@@ -117,7 +117,7 @@ steps:
     if: build.env("ROCM_ONLY") != "1"
     timeout_in_minutes: 60
     source_file_dependencies:
-      - src/
+      - src/kv_index/
       - wit/
       - .cargo/
       - Cargo.toml
