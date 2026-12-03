@@ -1469,7 +1469,9 @@ impl PdRouterBase {
 
             debug!("Worker loads updated: {:?}", loads);
 
-            // Update both policies with current loads
+            // An all-zero poll is tracking disabled, not a real sample.
+            // Publish an empty map so selection keeps the local counter.
+            let loads = super::worker_load::loads_for_policy(loads);
             prefill_policy.update_loads(&loads);
             decode_policy.update_loads(&loads);
 

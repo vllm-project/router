@@ -3146,7 +3146,9 @@ impl Router {
             }
 
             if !loads.is_empty() {
-                // Update policy with new loads
+                // An all-zero poll is tracking disabled, not a real sample.
+                // Publish an empty map so selection keeps the local counter.
+                let loads = super::worker_load::loads_for_policy(loads);
                 policy.update_loads(&loads);
 
                 // Send to watchers
