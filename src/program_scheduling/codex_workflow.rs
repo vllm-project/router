@@ -178,14 +178,17 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(CODEX_SESSION_HEADER, "s1".parse().unwrap());
         headers.insert(
-            "x-openai-subagent".parse().unwrap(),
+            http::HeaderName::from_static("x-openai-subagent"),
             "collab_spawn".parse().unwrap(),
         );
         headers.insert(
-            "x-codex-parent-thread-id".parse().unwrap(),
+            http::HeaderName::from_static("x-codex-parent-thread-id"),
             "parent-thread".parse().unwrap(),
         );
-        headers.insert("version".parse().unwrap(), "0.169.0".parse().unwrap());
+        headers.insert(
+            http::HeaderName::from_static("version"),
+            "0.169.0".parse().unwrap(),
+        );
         let record = CodexWorkflowRecord::resolve(Some(&headers))
             .unwrap()
             .unwrap();
