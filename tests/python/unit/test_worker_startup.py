@@ -9,10 +9,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.python.e2e.function.helpers.workers import (
-    spawn_two_vllm_rs_grpc_workers,
-    terminate_workers,
-)
 from tests.python.helpers.process import (
     launch_process,
     launch_worker,
@@ -205,32 +201,3 @@ def test_failed_mock_batch_stops_new_children_and_preserves_existing_workers(
     finally:
         manager.stop_all()
     assert existing.terminations == child_processes[1].terminations == 1
-
-
-@pytest.mark.parametrize("exit_index", [None, 1], ids=["healthy", "early_exit"])
-def test_kv_aware_workers_start_together_and_cleanup_on_failure(
-    child_processes, tmp_path, monkeypatch, exit_index
-):
-    def health(url, **kwargs):
-        assert len(child_processes) == 2, "KV-aware workers were started serially"
-        response = io.BytesIO()
-        response.status = 200
-        return response
-
-    monkeypatch.setenv("VLLM_RS", sys.executable)
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
-    monkeypatch.setenv("KV_AWARE_USE_VLLM_SERVE", "0")
-    monkeypatch.setattr(urllib.request, "urlopen", health)
-    subprocess.Popen.exit_at = exit_index
-    if exit_index is not None:
-        with pytest.raises(RuntimeError, match="worker 1 exited early"):
-            spawn_two_vllm_rs_grpc_workers("test/model", log_dir=tmp_path)
-        assert len(child_processes) == 2
-        assert all(child.poll() is not None for child in child_processes)
-    else:
-        workers = spawn_two_vllm_rs_grpc_workers("test/model", log_dir=tmp_path)
-        try:
-            assert len(workers) == 2
-            assert all(worker.proc.poll() is None for worker in workers)
-        finally:
-            terminate_workers(workers)

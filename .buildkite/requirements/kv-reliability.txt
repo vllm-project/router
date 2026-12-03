@@ -7,3 +7,4 @@ cbor2>=5.4
 prometheus-client>=0.20
 fastapi
 uvicorn
+psutil>=6.0
