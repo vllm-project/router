@@ -93,59 +93,66 @@ struct PrefillEstimate {
 
 #[derive(Debug)]
 enum PrefillRegistration {
-    Workers(Vec<Weak<dyn Worker>>),
-    Discovery(u64),
+    Worker(Weak<dyn Worker>),
+    Discovered(Weak<[u8]>),
 }
 
-impl PrefillRegistration {
-    fn registry_targets(registry: &WorkerRegistry) -> HashMap<String, Self> {
-        let mut bases = HashMap::<_, Vec<_>>::new();
+fn capacity_targets(
+    registry: &WorkerRegistry,
+    discovery: Option<&ServiceRegistry>,
+) -> HashMap<String, Vec<PrefillRegistration>> {
+    let mut bases = HashMap::<_, Vec<_>>::new();
+    if let Some(discovery) = discovery {
+        for (address, registration) in discovery.prefill_registrations() {
+            let (base, _) = dp_utils::parse_worker_url(&address);
+            let url = if base.starts_with("http://") || base.starts_with("https://") {
+                base
+            } else {
+                format!("http://{base}")
+            };
+            bases
+                .entry(url)
+                .or_default()
+                .push(PrefillRegistration::Discovered(registration));
+        }
+    } else {
         for worker in registry.get_prefill_workers() {
             bases
                 .entry(worker.base_url().to_owned())
                 .or_default()
-                .push(Arc::downgrade(&worker));
-        }
-        bases
-            .into_iter()
-            .map(|(base, workers)| (base, Self::Workers(workers)))
-            .collect()
-    }
-
-    fn is_current(
-        &self,
-        worker: &dyn Worker,
-        registry: &WorkerRegistry,
-        discovery: Option<&ServiceRegistry>,
-    ) -> bool {
-        match self {
-            Self::Discovery(revision) => discovery
-                .is_some_and(|registry| registry.prefill_registration_revision() == *revision),
-            Self::Workers(observed) => {
-                // DP ranks share the sample. Every probed rank must still be registered.
-                let mut selected = false;
-                for old in observed {
-                    let Some(old) = old.upgrade() else {
-                        return false;
-                    };
-                    if !registry
-                        .get_by_url(old.url())
-                        .is_some_and(|current| Arc::ptr_eq(&old, &current))
-                    {
-                        return false;
-                    }
-                    selected |= std::ptr::addr_eq(old.as_ref(), worker);
-                }
-                selected
-            }
+                .push(PrefillRegistration::Worker(Arc::downgrade(&worker)));
         }
     }
+    bases
 }
 
 #[derive(Debug)]
 struct PrefillCapacitySample {
     capacity: Option<(u64, Instant)>,
-    registration: PrefillRegistration,
+    registrations: Vec<PrefillRegistration>,
+}
+
+impl PrefillCapacitySample {
+    fn is_current(&self, worker: &dyn Worker, registry: &WorkerRegistry) -> bool {
+        let mut selected = false;
+        let current = self
+            .registrations
+            .iter()
+            .all(|registration| match registration {
+                PrefillRegistration::Discovered(entry) => {
+                    // The discovery registry is the sole owner of this handle.
+                    selected = true;
+                    entry.strong_count() > 0
+                }
+                PrefillRegistration::Worker(old) => old.upgrade().is_some_and(|old| {
+                    selected |= std::ptr::addr_eq(old.as_ref(), worker);
+                    registry
+                        .get_by_url(old.url())
+                        .is_some_and(|current| Arc::ptr_eq(&old, &current))
+                }),
+            });
+        current && selected
+    }
 }
 
 /// Validated, enabled Prefill bypass policy.
@@ -200,21 +207,15 @@ impl PrefillBypass {
             .is_some_and(PdPrefillBypassPolicy::uses_prefill_load)
     }
 
-    fn prefill_capacity(
-        &self,
-        worker: &dyn Worker,
-        registry: &WorkerRegistry,
-        discovery: Option<&ServiceRegistry>,
-    ) -> Option<u64> {
+    fn prefill_capacity(&self, worker: &dyn Worker, registry: &WorkerRegistry) -> Option<u64> {
         if !self.needs_prefill_load() {
             return None;
         }
         let capacities = self.prefill_capacities.read();
         let sample = capacities.get(worker.base_url())?;
         let (capacity, observed_at) = sample.capacity?;
-        (observed_at.elapsed() <= PREFILL_CAPACITY_MAX_AGE
-            && sample.registration.is_current(worker, registry, discovery))
-        .then_some(capacity)
+        (observed_at.elapsed() <= PREFILL_CAPACITY_MAX_AGE && sample.is_current(worker, registry))
+            .then_some(capacity)
     }
 
     fn within_limit(&self, estimate: PrefillEstimate) -> bool {
@@ -415,22 +416,19 @@ impl VllmPDRouter {
         let Some(state) = &self.pd_router.kv_state else {
             return Ok(());
         };
-        let discover = self.use_discovery.then(|| {
+        if self.use_discovery {
             let registry = self.service_registry.clone();
             let connector = self.kv_connector;
             let dp_size = self.intra_node_data_parallel_size;
-            move |role: ServiceType| {
+            state.track_discovered_decodes(move || {
                 Self::expand_discovery_candidates(
-                    registry.get_instance_snapshots(role.clone()),
-                    role,
+                    registry.get_instance_snapshots(ServiceType::Decode),
+                    ServiceType::Decode,
                     connector,
                     dp_size,
                 )
                 .unwrap_or_default()
-            }
-        });
-        if let Some(discover) = discover.clone() {
-            state.track_discovered_decodes(move || discover(ServiceType::Decode));
+            });
         }
         if let Some(feature) = self
             .prefill_bypass
@@ -440,7 +438,7 @@ impl VllmPDRouter {
             let capacities = feature.prefill_capacities.clone();
             let state = state.clone();
             let registry = self.pd_router.worker_registry.clone();
-            let services = self.service_registry.clone();
+            let services = self.use_discovery.then(|| self.service_registry.clone());
             let refresh = async move {
                 let mut interval = tokio::time::interval(PREFILL_CAPACITY_REFRESH);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -448,36 +446,22 @@ impl VllmPDRouter {
                     interval.tick().await;
                     // Each worker reports the batch budget for its ranks. Capacity
                     // discovery is independent of P's routing policy and KV events.
-                    let targets: HashMap<_, _> = match &discover {
-                        Some(discover) => {
-                            let revision = services.prefill_registration_revision();
-                            discover(ServiceType::Prefill)
-                                .into_iter()
-                                .map(|worker| {
-                                    (
-                                        worker.base_url().to_owned(),
-                                        PrefillRegistration::Discovery(revision),
-                                    )
-                                })
-                                .collect()
-                        }
-                        None => PrefillRegistration::registry_targets(&registry),
-                    };
+                    let targets = capacity_targets(&registry, services.as_deref());
                     capacities
                         .write()
                         .retain(|base, _| targets.contains_key(base));
                     let state = state.as_ref();
                     let mut probes = stream::iter(targets)
-                        .map(|(base, registration)| async move {
+                        .map(|(base, registrations)| async move {
                             let capacity =
                                 query_prefill_capacity(&base, |url| state.worker_probe(url)).await;
-                            (base, registration, capacity)
+                            (base, registrations, capacity)
                         })
                         .buffer_unordered(8);
-                    while let Some((base, registration, capacity)) = probes.next().await {
+                    while let Some((base, registrations, capacity)) = probes.next().await {
                         let observed = PrefillCapacitySample {
                             capacity: capacity.map(|capacity| (capacity, Instant::now())),
-                            registration,
+                            registrations,
                         };
                         let previous = capacities.write().insert(base.clone(), observed);
                         if previous.is_none_or(|previous| {
@@ -634,13 +618,8 @@ impl VllmPDRouter {
             return None;
         }
 
-        let prefill_capacity = || {
-            feature.prefill_capacity(
-                prefill,
-                &self.pd_router.worker_registry,
-                self.use_discovery.then_some(self.service_registry.as_ref()),
-            )
-        };
+        let prefill_capacity =
+            || feature.prefill_capacity(prefill, &self.pd_router.worker_registry);
         if feature.config.policy == Some(PdPrefillBypassPolicy::BusyPrefill)
             && prefill_capacity().is_none()
         {
@@ -1025,12 +1004,12 @@ mod tests {
                 },
             ))
         };
-        let store = |registration, tokens| {
+        let store = |registrations, tokens| {
             feature.prefill_capacities.write().insert(
                 base.to_owned(),
                 PrefillCapacitySample {
                     capacity: Some((tokens, Instant::now())),
-                    registration,
+                    registrations,
                 },
             );
         };
@@ -1038,37 +1017,34 @@ mod tests {
             let register = |worker: &Arc<dyn Worker>| {
                 if let Some(discovery) = discovery {
                     discovery.register_service(
-                        base.into(),
+                        "prefill:8000".into(),
                         "tcp://prefill:9000".into(),
                         ServiceType::Prefill,
                     );
-                    PrefillRegistration::Discovery(discovery.prefill_registration_revision())
                 } else {
                     registry.register(worker.clone());
-                    PrefillRegistration::registry_targets(&registry)
-                        .remove(base)
-                        .unwrap()
                 }
+                capacity_targets(&registry, discovery).remove(base).unwrap()
             };
             let first = new_worker();
             let replacement = new_worker();
+            let capacity =
+                |worker: &Arc<dyn Worker>| feature.prefill_capacity(worker.as_ref(), &registry);
             store(register(&first), 32);
-            assert_eq!(
-                feature.prefill_capacity(first.as_ref(), &registry, discovery),
-                Some(32)
-            );
-            let fresh = register(&replacement);
-            for worker in [&first, &replacement] {
-                assert_eq!(
-                    feature.prefill_capacity(worker.as_ref(), &registry, discovery),
-                    None
+            assert_eq!(capacity(&first), Some(32));
+            if let Some(discovery) = discovery {
+                discovery.register_service(
+                    "other:8000".into(),
+                    String::new(),
+                    ServiceType::Prefill,
                 );
+                assert_eq!(capacity(&first), Some(32));
             }
+            let fresh = register(&replacement);
+            assert_eq!(capacity(&first), None);
+            assert_eq!(capacity(&replacement), None);
             store(fresh, 128);
-            assert_eq!(
-                feature.prefill_capacity(replacement.as_ref(), &registry, discovery),
-                Some(128)
-            );
+            assert_eq!(capacity(&replacement), Some(128));
         }
     }
 
