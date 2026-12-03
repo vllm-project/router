@@ -855,11 +855,17 @@ impl RouterMetrics {
         gauge!("vllm_router_active_workers").set(count as f64);
     }
 
-    pub fn set_worker_health(worker_url: &str, healthy: bool) {
+    pub fn set_worker_health(worker: &str, healthy: bool) {
         gauge!("vllm_router_worker_health",
-            "worker" => worker_url.to_string()
+            "worker" => worker.to_string()
         )
         .set(if healthy { 1.0 } else { 0.0 });
+    }
+
+    pub(crate) fn clear_worker_status(slot: usize) {
+        let worker = slot.to_string();
+        gauge!("vllm_router_worker_health", "worker" => worker.clone()).set(f64::NAN);
+        gauge!("vllm_router_cb_state", "worker" => worker).set(f64::NAN);
     }
 
     /// Build the gauge key for a worker once, then reuse it on every load
@@ -884,9 +890,14 @@ impl RouterMetrics {
         Self::set_worker_load_by_key(&Self::worker_load_key(slot), load);
     }
 
-    pub fn record_processed_request(worker_url: &str) {
+    /// A URL alone does not identify a live registration.
+    pub fn record_processed_request(_worker_url: &str) {
+        Self::record_processed_request_by_slot(None);
+    }
+
+    pub(crate) fn record_processed_request_by_slot(slot: Option<usize>) {
         counter!("vllm_router_processed_requests_total",
-            "worker" => worker_url.to_string()
+            "worker" => slot.map_or_else(|| "unregistered".to_owned(), |slot| slot.to_string())
         )
         .increment(1);
     }

@@ -15,7 +15,6 @@ use super::hash_key;
 use super::LoadBalancingPolicy;
 use super::RequestHeaders;
 use crate::core::Worker;
-use crate::metrics::RouterMetrics;
 use crate::policies::ConsistentHashPolicy;
 
 /// Rendezvous hashing (Highest Random Weight) policy
@@ -71,8 +70,7 @@ impl LoadBalancingPolicy for RendezvousHashPolicy {
         );
 
         workers[selected_idx].increment_processed();
-        RouterMetrics::record_processed_request(worker_url);
-        workers[selected_idx].record_policy_decision(self.name());
+        workers[selected_idx].record_processed_policy_decision(self.name());
 
         Some(selected_idx)
     }

@@ -3,10 +3,7 @@
 //! Provides centralized registry for workers with model-based indexing
 
 use super::worker::WorkerLoadGauge;
-use crate::{
-    core::{ConnectionMode, Worker, WorkerType},
-    metrics::RouterMetrics,
-};
+use crate::core::{ConnectionMode, Worker, WorkerType};
 use dashmap::DashMap;
 use std::collections::HashMap;
 use std::sync::{
@@ -175,7 +172,7 @@ impl WorkerRegistry {
         }
 
         // Publish the initial state even if no health transition occurs.
-        RouterMetrics::set_worker_health(worker.url(), worker.is_healthy());
+        super::worker::publish_worker_status(worker.as_ref());
 
         self.notify_worker_state_change();
 
@@ -766,14 +763,88 @@ mod tests {
     }
 
     #[test]
+    fn slot_status_survives_replacement_and_late_completions() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let registry = WorkerRegistry::new();
+        let worker = |url: &str| {
+            Arc::new(
+                BasicWorker::new(url.into(), WorkerType::Regular).with_circuit_breaker_config(
+                    CircuitBreakerConfig {
+                        failure_threshold: 1,
+                        ..CircuitBreakerConfig::default()
+                    },
+                ),
+            )
+        };
+        let check = |samples: &[&str]| {
+            let scrape = handle.render();
+            for sample in samples {
+                assert!(
+                    scrape.lines().any(|s| s == *sample),
+                    "missing {sample} in {scrape}"
+                );
+            }
+        };
+        let old = worker("http://first");
+        registry.register(old.clone());
+        old.increment_load();
+        old.load_state().unwrap().track_running_requests();
+        old.set_healthy(false);
+        old.record_outcome(false);
+        check(&[
+            r#"vllm_router_worker_health{worker="0"} 0"#,
+            r#"vllm_router_cb_state{worker="0"} 1"#,
+            r#"vllm_router_cb_state_transitions_total{worker="0",from="closed",to="open"} 1"#,
+            r#"vllm_router_running_requests{worker="0"} 1"#,
+        ]);
+
+        let current = worker(old.url());
+        registry.register(current.clone());
+        current.increment_load();
+        check(&[r#"vllm_router_running_requests{worker="0"} 2"#]);
+        old.set_healthy(false);
+        old.record_outcome(false);
+        old.decrement_load();
+        check(&[
+            r#"vllm_router_worker_health{worker="0"} 1"#,
+            r#"vllm_router_cb_state{worker="0"} 0"#,
+            r#"vllm_router_cb_outcomes_total{worker="unregistered",outcome="failure"} 1"#,
+            r#"vllm_router_running_requests{worker="0"} 1"#,
+        ]);
+
+        registry.remove_by_url(current.url()).unwrap();
+        check(&[
+            r#"vllm_router_worker_health{worker="0"} NaN"#,
+            r#"vllm_router_cb_state{worker="0"} NaN"#,
+            r#"vllm_router_running_requests{worker="0"} 0"#,
+        ]);
+        let next = worker("http://second");
+        registry.register(next.clone());
+        next.increment_load();
+        next.load_state().unwrap().track_running_requests();
+        current.decrement_load();
+        current.set_healthy(false);
+        current.record_outcome(false);
+        check(&[
+            r#"vllm_router_worker_health{worker="0"} 1"#,
+            r#"vllm_router_cb_state{worker="0"} 0"#,
+            r#"vllm_router_running_requests{worker="0"} 1"#,
+            r#"vllm_router_cb_state_transitions_total{worker="unregistered",from="closed",to="open"} 1"#,
+        ]);
+    }
+
+    #[test]
     fn policy_decisions_reuse_slots_across_worker_churn() {
-        use crate::policies::{LoadBalancingPolicy, PowerOfTwoPolicy};
+        use crate::policies::{LoadBalancingPolicy, PowerOfTwoPolicy, RoundRobinPolicy};
 
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
         let registry = WorkerRegistry::new();
         let policy = PowerOfTwoPolicy::new();
+        let round_robin = RoundRobinPolicy::new();
         let workers: Vec<Arc<dyn Worker>> = (0..32)
             .map(|i| {
                 Arc::new(BasicWorker::new(
@@ -788,17 +859,25 @@ mod tests {
                 policy.select_worker(std::slice::from_ref(worker), None),
                 Some(0)
             );
+            assert_eq!(
+                round_robin.select_worker(std::slice::from_ref(worker), None),
+                Some(0)
+            );
             registry.remove_by_url(worker.url()).unwrap();
         }
         // The last worker owns slot 0 again. A choice through a retired
         // handle must not increase the active registration's counter.
         registry.register(workers.last().unwrap().clone());
         assert_eq!(policy.select_worker(&workers[..1], None), Some(0));
+        assert_eq!(round_robin.select_worker(&workers[..1], None), Some(0));
         assert!(policy.select_worker(&[], None).is_none());
         let rendered = handle.render();
         let mut series: Vec<_> = rendered
             .lines()
-            .filter(|line| line.starts_with("vllm_router_policy_decisions_total{"))
+            .filter(|line| {
+                line.starts_with("vllm_router_policy_decisions_total{")
+                    || line.starts_with("vllm_router_processed_requests_total{")
+            })
             .collect();
         series.sort_unstable();
         assert_eq!(
@@ -806,6 +885,10 @@ mod tests {
             [
                 r#"vllm_router_policy_decisions_total{policy="power_of_two",worker="0"} 32"#,
                 r#"vllm_router_policy_decisions_total{policy="power_of_two",worker="unregistered"} 1"#,
+                r#"vllm_router_policy_decisions_total{policy="round_robin",worker="0"} 32"#,
+                r#"vllm_router_policy_decisions_total{policy="round_robin",worker="unregistered"} 1"#,
+                r#"vllm_router_processed_requests_total{worker="0"} 32"#,
+                r#"vllm_router_processed_requests_total{worker="unregistered"} 1"#,
             ]
         );
     }

@@ -2,7 +2,6 @@
 
 use super::{get_healthy_worker_indices, LoadBalancingPolicy, RequestHeaders};
 use crate::core::Worker;
-use crate::metrics::RouterMetrics;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -41,8 +40,7 @@ impl LoadBalancingPolicy for RoundRobinPolicy {
         let index = healthy_indices[selected_idx];
         let worker = &workers[index];
 
-        RouterMetrics::record_processed_request(worker.url());
-        worker.record_policy_decision(self.name());
+        worker.record_processed_policy_decision(self.name());
         Some(index)
     }
 

@@ -35,7 +35,6 @@ use super::ConsistentHashPolicy;
 use super::LoadBalancingPolicy;
 use super::RequestHeaders;
 use crate::core::Worker;
-use crate::metrics::RouterMetrics;
 
 /// Default session expiration (2 hours), per the design spec.
 pub const DEFAULT_SESSION_EXPIRATION_SECS: u64 = 7200;
@@ -180,8 +179,7 @@ impl StickyLeastLoadedPolicy {
 
     fn record_selection(&self, worker: &Arc<dyn Worker>) {
         worker.increment_processed();
-        RouterMetrics::record_processed_request(worker.url());
-        worker.record_policy_decision(self.name());
+        worker.record_processed_policy_decision(self.name());
     }
 
     /// Number of currently active (tracked) sessions. Exposed for tests/metrics.

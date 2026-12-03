@@ -132,6 +132,9 @@ pub(super) struct RequestLoadGuard {
 
 impl RequestLoadGuard {
     pub(super) fn new(worker: Option<Arc<dyn Worker>>, kv_slot: Option<KvRequestSlot>) -> Self {
+        if let Some(load) = worker.as_ref().and_then(|w| w.load_state()) {
+            load.track_running_requests();
+        }
         Self {
             state: Arc::new(RequestLoadState {
                 worker,
@@ -147,11 +150,8 @@ impl RequestLoadGuard {
         tracked: bool,
     ) -> Self {
         let tracked = tracked || receipt.is_some();
-        if tracked {
-            if receipt.is_none() {
-                worker.increment_load();
-            }
-            RouterMetrics::set_running_requests(worker.url(), worker.load());
+        if tracked && receipt.is_none() {
+            worker.increment_load();
         }
         Self::new(
             tracked.then_some(worker),
@@ -178,7 +178,6 @@ impl RequestLoadGuard {
         }
         if let Some(worker) = &self.state.worker {
             worker.decrement_load();
-            RouterMetrics::set_running_requests(worker.url(), worker.load());
         }
     }
 }

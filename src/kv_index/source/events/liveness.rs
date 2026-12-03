@@ -137,6 +137,19 @@ mod tests {
         assert_eq!(expected.len(), 503);
         assert_eq!(ingestion_series(&handle.render()), expected);
 
+        // The named series above exhaust this workload's budget. Count every
+        // sample so a new metric family cannot quietly expose per-adapter labels.
+        let within_budget = |scrape: &str| {
+            scrape
+                .lines()
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .count()
+                <= expected.len()
+        };
+        assert!(within_budget(&handle.render()));
+        metrics::counter!("test_new_metric_total", "adapter" => "adapter-99").increment(1);
+        assert!(!within_budget(&handle.render()));
+
         // Negative control: one extra unbounded label must fail the same guard.
         metrics::counter!("vllm_router_kv_event_warnings_total", "kind" => "unknown_remove", "worker" => "http://worker-0:8000").increment(1);
         assert_ne!(ingestion_series(&handle.render()), expected);
