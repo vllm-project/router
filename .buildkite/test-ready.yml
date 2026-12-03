@@ -127,6 +127,7 @@ steps:
       - src/main.rs
       - src/lib.rs
       - src/server.rs
+      - src/request_identity.rs
       - wit/
       - .cargo/
       - Cargo.toml

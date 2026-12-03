@@ -52,6 +52,7 @@ def _leaf_steps(steps):
         (["src/main.rs"], True),
         (["src/lib.rs"], True),
         (["src/server.rs"], True),
+        pytest.param(["src/request_identity.rs"], True, id="request_identity"),
         (["tests/python/e2e/function/kv_aware/cases/example.json"], True),
         (["tests/python/helpers/mark.py"], True),
         (["docker/Dockerfile.ci"], True),
