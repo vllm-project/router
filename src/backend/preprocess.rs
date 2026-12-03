@@ -486,28 +486,10 @@ pub(crate) async fn prepare_http_token_inputs(
                                 .get_or_init(|| http_tokenize_fallback(body, route))
                                 .as_ref()
                                 .ok_or("render_unavailable")?;
-                            let mut prompts = Vec::with_capacity(requests.len());
-                            for request in requests {
-                                let tokenized = http_input_json(
-                                    client,
-                                    &url,
-                                    "/tokenize",
-                                    request,
-                                    headers,
-                                    api_key,
-                                    budget,
-                                )
-                                .await?;
-                                let ids = dense_token_ids(&tokenized["tokens"])?;
-                                if tokenized["count"].as_u64() != Some(ids.len() as u64)
-                                    || tokenized["max_model_len"]
-                                        .as_u64()
-                                        .is_some_and(|limit| ids.len() as u64 > limit)
-                                {
-                                    return Err("invalid_preparation_response");
-                                }
-                                prompts.push(ids);
-                            }
+                            let prompts = http_tokenize_prompts(
+                                client, &url, requests, headers, api_key, deadline,
+                            )
+                            .await?;
                             (Arc::from(prompts), "tokenize", None)
                         }
                         Err(reason) => return Err(reason),
@@ -539,6 +521,47 @@ pub(crate) async fn prepare_http_token_inputs(
         }
     }
     inputs
+}
+
+/// Runs the `/tokenize` fallback for one worker under the shared preparation
+/// deadline. `/render` can come back unavailable on the deadline tick, and
+/// `timeout_at` polls the probes before its own timer, so each fallback request
+/// rechecks the deadline and only gets the time that is left.
+async fn http_tokenize_prompts(
+    client: &reqwest::Client,
+    url: &str,
+    requests: &[serde_json::Value],
+    headers: Option<&http::HeaderMap>,
+    api_key: Option<&str>,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<Vec<u32>>, &'static str> {
+    let mut prompts = Vec::with_capacity(requests.len());
+    for request in requests {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("preparation_timeout");
+        }
+        let tokenized = http_input_json(
+            client,
+            url,
+            "/tokenize",
+            request,
+            headers,
+            api_key,
+            remaining,
+        )
+        .await?;
+        let ids = dense_token_ids(&tokenized["tokens"])?;
+        if tokenized["count"].as_u64() != Some(ids.len() as u64)
+            || tokenized["max_model_len"]
+                .as_u64()
+                .is_some_and(|limit| ids.len() as u64 > limit)
+        {
+            return Err("invalid_preparation_response");
+        }
+        prompts.push(ids);
+    }
+    Ok(prompts)
 }
 
 async fn http_input_json(
@@ -1515,6 +1538,49 @@ mod tests {
             results[&urls[8]].as_ref().err(),
             Some(&"preparation_not_started")
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn tokenize_fallback_rechecks_the_shared_deadline() {
+        use super::http_tokenize_prompts;
+        use axum::{routing::post, Json, Router};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = Router::new().route(
+            "/w/tokenize",
+            post(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Json(json!({"tokens":[1],"count":1}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/w", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let requests = [json!({"prompt":"a"}), json!({"prompt":"b"})];
+
+        // No time left: the fallback reports a timeout without contacting the worker.
+        let spent = tokio::time::Instant::now();
+        let result = http_tokenize_prompts(&client, &url, &requests, None, None, spent).await;
+        assert_eq!(result.err(), Some("preparation_timeout"));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // A fallback started late only gets the remaining budget, not a fresh one.
+        let started = std::time::Instant::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let result = http_tokenize_prompts(&client, &url, &requests, None, None, deadline).await;
+        assert_eq!(result.err(), Some("preparation_timeout"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
         server.abort();
     }
 
