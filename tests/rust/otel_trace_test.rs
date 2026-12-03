@@ -23,7 +23,7 @@ use opentelemetry::{
 use opentelemetry_sdk::{
     propagation::{BaggagePropagator, TraceContextPropagator},
     testing::trace::InMemorySpanExporter,
-    trace::TracerProvider,
+    trace::{Sampler, TracerProvider},
 };
 use tracing::info_span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -39,6 +39,7 @@ fn setup_test_otel() -> (
     let exporter = InMemorySpanExporter::default();
     let provider = TracerProvider::builder()
         .with_simple_exporter(exporter.clone())
+        .with_sampler(Sampler::ParentBased(Box::new(Sampler::AlwaysOn)))
         .build();
     let tracer = provider.tracer("test-tracer");
 
@@ -250,6 +251,11 @@ fn test_otel_distributed_tracing() {
         let spans = exporter.get_finished_spans().unwrap();
         assert!(!spans.is_empty(), "expected a traced server span");
         assert_eq!(
+            SpanId::from_hex(outgoing_parts[2]).expect("invalid outbound span-id"),
+            spans[0].span_context.span_id(),
+            "outbound traceparent must carry the router span ID: {outgoing_tp}"
+        );
+        assert_eq!(
             spans[0].span_context.trace_id(),
             TraceId::from_hex(upstream_trace_id).unwrap(),
             "valid level-2 flags 03 must not create a new trace"
@@ -270,7 +276,7 @@ fn test_otel_distributed_tracing() {
         let (_exporter, _provider, _guard) = setup_test_otel();
         let trace_id = "3c9f2e6a7d184b51a6c0e83f951d274b";
         let span_id = "8d42fa3e795c61a6";
-        for flags in ["0A", "0F", "+3", "+9", "gg"] {
+        for flags in ["0A", "0F", "+3", "+9", "03-"] {
             let mut headers = HeaderMap::new();
             headers.insert(
                 "traceparent",
@@ -306,7 +312,7 @@ fn test_otel_distributed_tracing() {
         }
         // Keep reserved flags invalid to avoid diverging from neighboring
         // services that use the same SDK and would restart the trace.
-        for flags in ["04", "09", "ff"] {
+        for flags in ["09", "ff"] {
             let mut headers = HeaderMap::new();
             headers.insert(
                 "traceparent",

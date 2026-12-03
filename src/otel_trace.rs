@@ -263,31 +263,29 @@ pub fn extract_trace_context_http(headers: &HeaderMap) -> opentelemetry::Context
         return opentelemetry::Context::current();
     }
 
-    let normalized = headers
+    let rewritten = headers
         .get("traceparent")
         .and_then(|value| value.to_str().ok())
         .and_then(|traceparent| {
-            // The v00 wire layout has exactly four fields and is 55 bytes long.
+            // Only canonical v00 headers are eligible for rewriting (no trailing '-').
             if traceparent.len() != 55 || !traceparent.starts_with("00-") {
                 return None;
             }
             let (prefix, flags) = traceparent.rsplit_once('-')?;
-            // Only 03 requires a compatibility shim: SDK accepts 00/01/02.
-            // Keep 04/09/ff (reserved flags) subject to SDK validation.
             if flags != "03" {
                 return None;
             }
-            let mut normalized = headers.clone();
-            normalized.insert(
+            let mut rewritten_headers = headers.clone();
+            rewritten_headers.insert(
                 "traceparent",
                 HeaderValue::from_str(&format!("{prefix}-01")).ok()?,
             );
-            Some(normalized)
+            Some(rewritten_headers)
         });
 
-    let input = normalized.as_ref().unwrap_or(headers);
+    let carrier = rewritten.as_ref().unwrap_or(headers);
     global::get_text_map_propagator(|propagator| {
-        propagator.extract(&opentelemetry_http::HeaderExtractor(input))
+        propagator.extract(&opentelemetry_http::HeaderExtractor(carrier))
     })
 }
 
