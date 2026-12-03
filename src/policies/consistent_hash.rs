@@ -373,7 +373,7 @@ impl LoadBalancingPolicy for ConsistentHashPolicy {
                     worker_url
                 );
                 RouterMetrics::record_processed_request(worker_url);
-                RouterMetrics::record_policy_decision(self.name(), worker_url);
+                workers[fallback_idx].record_policy_decision(self.name());
                 return Some(fallback_idx);
             }
         };
@@ -415,7 +415,7 @@ impl LoadBalancingPolicy for ConsistentHashPolicy {
                     // Increment processed counter
                     workers[idx].increment_processed();
                     RouterMetrics::record_processed_request(worker_url);
-                    RouterMetrics::record_policy_decision(self.name(), worker_url);
+                    workers[idx].record_policy_decision(self.name());
 
                     Some(idx)
                 } else {
@@ -429,7 +429,7 @@ impl LoadBalancingPolicy for ConsistentHashPolicy {
 
                     workers[fallback_idx].increment_processed();
                     RouterMetrics::record_processed_request(worker_url);
-                    RouterMetrics::record_policy_decision(self.name(), worker_url);
+                    workers[fallback_idx].record_policy_decision(self.name());
 
                     Some(fallback_idx)
                 }
@@ -445,7 +445,7 @@ impl LoadBalancingPolicy for ConsistentHashPolicy {
 
                 workers[fallback_idx].increment_processed();
                 RouterMetrics::record_processed_request(worker_url);
-                RouterMetrics::record_policy_decision(self.name(), worker_url);
+                workers[fallback_idx].record_policy_decision(self.name());
 
                 Some(fallback_idx)
             }

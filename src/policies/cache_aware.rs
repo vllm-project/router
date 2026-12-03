@@ -506,7 +506,7 @@ impl CacheAwarePolicy {
     fn record_selection(workers: &[Arc<dyn Worker>], idx: usize) {
         workers[idx].increment_processed();
         RouterMetrics::record_processed_request(workers[idx].url());
-        RouterMetrics::record_policy_decision("cache_aware", workers[idx].url());
+        workers[idx].record_policy_decision("cache_aware");
     }
 
     /// Prepare cache affinity outside the admission lock, then recheck load and

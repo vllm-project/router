@@ -13,6 +13,12 @@ For example, `"worker_load_slots":{"http://worker-a:8000":0}` corresponds to
 reuse. Dashboards that filter this gauge by URL need to use the slot label;
 a slot can represent different workers over time.
 
+`vllm_router_policy_decisions_total{policy,worker}` uses the same slots. Its
+counter accumulates across slot reuse. Use the increase over a time window to
+count selections. Each successful policy choice counts once, including each
+separately selected prefill or decode stage. A provisional decode choice does
+not run a policy. A selection without a live slot uses `worker="unregistered"`.
+
 ## Available Policies
 
 | Policy | Best For | Session Affinity | Load Aware |

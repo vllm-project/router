@@ -766,6 +766,51 @@ mod tests {
     }
 
     #[test]
+    fn policy_decisions_reuse_slots_across_worker_churn() {
+        use crate::policies::{LoadBalancingPolicy, PowerOfTwoPolicy};
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let registry = WorkerRegistry::new();
+        let policy = PowerOfTwoPolicy::new();
+        let workers: Vec<Arc<dyn Worker>> = (0..32)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://worker-{i}"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        for worker in &workers {
+            registry.register(worker.clone());
+            assert_eq!(
+                policy.select_worker(std::slice::from_ref(worker), None),
+                Some(0)
+            );
+            registry.remove_by_url(worker.url()).unwrap();
+        }
+        // The last worker owns slot 0 again. A choice through a retired
+        // handle must not increase the active registration's counter.
+        registry.register(workers.last().unwrap().clone());
+        assert_eq!(policy.select_worker(&workers[..1], None), Some(0));
+        assert!(policy.select_worker(&[], None).is_none());
+        let rendered = handle.render();
+        let mut series: Vec<_> = rendered
+            .lines()
+            .filter(|line| line.starts_with("vllm_router_policy_decisions_total{"))
+            .collect();
+        series.sort_unstable();
+        assert_eq!(
+            series,
+            [
+                r#"vllm_router_policy_decisions_total{policy="power_of_two",worker="0"} 32"#,
+                r#"vllm_router_policy_decisions_total{policy="power_of_two",worker="unregistered"} 1"#,
+            ]
+        );
+    }
+
+    #[test]
     fn concurrent_registrations_share_one_load_gauge() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();

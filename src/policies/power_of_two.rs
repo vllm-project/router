@@ -52,6 +52,7 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
         }
 
         if healthy_indices.len() == 1 {
+            workers[healthy_indices[0]].record_policy_decision(self.name());
             return Some(healthy_indices[0]);
         }
 
@@ -91,7 +92,7 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
         // Increment processed counter
         workers[selected_idx].increment_processed();
         RouterMetrics::record_processed_request(workers[selected_idx].url());
-        RouterMetrics::record_policy_decision(self.name(), workers[selected_idx].url());
+        workers[selected_idx].record_policy_decision(self.name());
 
         Some(selected_idx)
     }

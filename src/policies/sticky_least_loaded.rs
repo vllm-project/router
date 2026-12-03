@@ -181,7 +181,7 @@ impl StickyLeastLoadedPolicy {
     fn record_selection(&self, worker: &Arc<dyn Worker>) {
         worker.increment_processed();
         RouterMetrics::record_processed_request(worker.url());
-        RouterMetrics::record_policy_decision(self.name(), worker.url());
+        worker.record_policy_decision(self.name());
     }
 
     /// Number of currently active (tracked) sessions. Exposed for tests/metrics.

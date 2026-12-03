@@ -87,6 +87,22 @@ pub trait Worker: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Count the choice under the same registration slot exposed by /list_workers.
+    fn record_policy_decision(&self, policy: &'static str) {
+        let gauge = self
+            .load_state()
+            .and_then(|state| state.gauge.lock().clone());
+        if let Some(gauge) = gauge {
+            // Hold the registration live until the counter has been incremented.
+            let active = gauge.total.lock();
+            if active.is_some() {
+                RouterMetrics::record_policy_decision_by_slot(policy, Some(gauge.slot));
+                return;
+            }
+        }
+        RouterMetrics::record_policy_decision_by_slot(policy, None);
+    }
+
     /// Get the number of processed requests
     fn processed_requests(&self) -> usize;
 

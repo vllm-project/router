@@ -134,7 +134,7 @@ pub fn init_metrics() {
     );
     describe_counter!(
         "vllm_router_policy_decisions_total",
-        "Total routing policy decisions by policy and worker"
+        "Total routing policy decisions by policy and process-local worker slot"
     );
     describe_counter!(
         "vllm_router_prefix_routing_decisions_total",
@@ -892,10 +892,17 @@ impl RouterMetrics {
     }
 
     // Policy metrics
-    pub fn record_policy_decision(policy: &str, worker: &str) {
+    /// URL-only callers have no registry slot. Keep their decisions in a
+    /// bounded series. Use Worker::record_policy_decision for per-slot counts.
+    pub fn record_policy_decision(policy: &str, _worker: &str) {
+        Self::record_policy_decision_by_slot(policy, None);
+    }
+
+    pub(crate) fn record_policy_decision_by_slot(policy: &str, slot: Option<usize>) {
+        let worker = slot.map_or_else(|| "unregistered".to_owned(), |slot| slot.to_string());
         counter!("vllm_router_policy_decisions_total",
-            "policy" => policy.to_string(),
-            "worker" => worker.to_string()
+            "policy" => policy.to_owned(),
+            "worker" => worker
         )
         .increment(1);
     }

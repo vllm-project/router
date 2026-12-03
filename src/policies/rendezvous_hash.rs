@@ -72,7 +72,7 @@ impl LoadBalancingPolicy for RendezvousHashPolicy {
 
         workers[selected_idx].increment_processed();
         RouterMetrics::record_processed_request(worker_url);
-        RouterMetrics::record_policy_decision(self.name(), worker_url);
+        workers[selected_idx].record_policy_decision(self.name());
 
         Some(selected_idx)
     }
