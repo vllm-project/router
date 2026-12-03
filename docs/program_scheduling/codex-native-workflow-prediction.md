@@ -18,7 +18,7 @@ Implementation: `src/program_scheduling/codex_workflow.rs` + overlay in
 | Key column | Codex-native source |
 | --- | --- |
 | `workflow_profile_id` | constant `codex-native` |
-| `profile_version` | `x-codex-version` (major.minor pin) |
+| `profile_version` | `x-codex-version` (major.minor pin; absent means no pin — no fallback) |
 | `model_pool` | request model (unchanged) |
 | `subagent_kind` | metadata `subagent_kind` only (not `x-openai-subagent`, not `agent_name`, not `thread_source`) |
 | `request_kind` | `request_kind`, or compaction.reason/phase when `request_kind=compaction` (not `turn_trigger`) |
@@ -31,52 +31,22 @@ unset and fills `subagent_kind` / `request_kind` instead.
 
 ## Codex wire ingress
 
-Canonical blob: `client_metadata["x-codex-turn-metadata"]` /
-compatibility header `x-codex-turn-metadata`
-([`CodexResponsesMetadata`](https://github.com/openai/codex/blob/main/codex-rs/core/src/responses_metadata.rs)).
+Single ingress: the `x-codex-turn-metadata` payload
+([`CodexResponsesMetadata`](https://github.com/openai/codex/blob/main/codex-rs/core/src/responses_metadata.rs))
+plus the session gate `session-id` and the version pin `x-codex-version`.
+There is no `vllm_xargs.codex_workflow` body mirror, no `x-openai-subagent`
+fallback, and no `x-codex-parent-thread-id` header fallback.
 
 | Codex signal | Record field |
 | --- | --- |
-| `session-id` | `session_id` |
-| `thread-id` | `thread_id` |
-| `x-codex-parent-thread-id` / metadata `parent_thread_id` | `parent_thread_id` |
-| `x-openai-subagent` | `subagent` (parsed only; **not** used for prediction keys / `blocks_parent`) |
+| `session-id` (identity gate) | `session_id` |
+| metadata `parent_thread_id` | `parent_thread_id` |
 | metadata `subagent_kind` | `subagent_kind` (canonical role-like key) |
-| metadata `thread_source` | `thread_source` |
-| metadata `agent_name` | `agent_name` |
 | metadata `request_kind` | `request_kind` (`turn` / `prewarm` / `compaction` / `memory`) |
-| metadata `turn_trigger` | `turn_trigger` |
 | metadata `compaction.{phase,reason}` | `compaction_phase` / `compaction_reason` |
-| metadata `window_number` | `window_number` |
-| metadata `parent_turn_id` / `root_turn_id` / `turn_id` | lineage ids (stored; tree uses parent thread) |
-| metadata `sandbox_mode` | `sandbox_mode` |
 | `x-codex-version` | `codex_version` |
 
-### Optional body mirror
-
-Only Codex field names (for tests / non-header clients):
-
-```json
-{
-  "vllm_xargs": {
-    "codex_workflow": {
-      "session_id": "…",
-      "thread_id": "…",
-      "parent_thread_id": null,
-      "subagent_kind": "thread_spawn",
-      "thread_source": "subagent",
-      "agent_name": "explorer",
-      "request_kind": "turn",
-      "turn_trigger": "spawn_agent",
-      "window_number": 7,
-      "codex_version": "0.173.0"
-    }
-  }
-}
-```
-
-Precedence: body overrides headers field-by-field. Canonical `agentic_context`
-remains a separate path (takes precedence; no Codex overlay).
+Canonical `agentic_context` remains a separate path (takes precedence; no Codex overlay).
 
 ## What we deliberately do **not** do
 
@@ -87,6 +57,8 @@ remains a separate path (takes precedence; no Codex overlay).
   `blocks_parent` (different token than metadata `thread_spawn`; splits buckets).
 - Fall back to `agent_name` for `subagent_kind` (Codex `agent_name` is a path
   such as `/root` / `/root/worker`, not a kind token).
+- Read workflow facts from a body mirror or compatibility headers, or
+  default `profile_version` when `x-codex-version` is absent.
 - Map `thread_source` or `turn_trigger` into prediction keys (origin/launch
   modality, not workflow role/stage).
 - Pin `window_number` → `step_id` (freezes step buckets; leave unset to auto-increment).

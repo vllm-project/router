@@ -214,7 +214,7 @@ impl ProgramIdentity {
             identity.blocks_parent = !identity.expected_resume;
             // Codex-native overlay: raw Codex wire values for prediction keys.
             // Does not synthesize agentic_context or invent stage/role enums.
-            if let Some(record) = CodexWorkflowRecord::resolve(headers, request_object)? {
+            if let Some(record) = CodexWorkflowRecord::resolve(headers)? {
                 apply_codex_native_workflow(&mut identity, &record)?;
             }
         }
@@ -436,7 +436,7 @@ fn consistent_hash_request_key(headers: Option<&HeaderMap>, request: Option<&Jso
 /// `spawn_reason`):
 /// - `workflow_profile_id` = `codex-native`
 /// - `subagent_kind` / `request_kind` / `blocks_parent` / `expected_resume` / `step_id`
-/// - `parent_program_id` = `session` + `x-codex-parent-thread-id` when present
+/// - `parent_program_id` = `session` + turn-metadata `parent_thread_id` when present
 fn apply_codex_native_workflow(
     identity: &mut ProgramIdentity,
     record: &CodexWorkflowRecord,
@@ -445,7 +445,7 @@ fn apply_codex_native_workflow(
         return Ok(());
     }
     if identity.session_id.as_deref() != Some(record.session_id.as_str()) {
-        // Body/header session mismatch: ignore overlay rather than corrupt identity.
+        // Session mismatch: ignore overlay rather than corrupt identity.
         return Ok(());
     }
     let fields = record.prediction_fields();
@@ -464,7 +464,7 @@ fn apply_codex_native_workflow(
     };
     identity.root_program_id = None;
     identity.workflow_profile_id = Some(CODEX_NATIVE_PROFILE.to_string());
-    identity.profile_version = Some(record.profile_version());
+    identity.profile_version = record.profile_version();
     // Codex path owns its key columns; do not stuff into AgentInfer names.
     identity.agent_role = None;
     identity.spawn_reason = None;
@@ -475,7 +475,7 @@ fn apply_codex_native_workflow(
     identity.step_id = fields.step_id;
     if identity.blocks_parent && identity.parent_program_id.is_none() {
         return Err(ScheduleError::InvalidIdentity(
-            "Codex ThreadSpawn blocks_parent requires x-codex-parent-thread-id".to_string(),
+            "Codex ThreadSpawn blocks_parent requires turn-metadata parent_thread_id".to_string(),
         ));
     }
     Ok(())
@@ -668,9 +668,9 @@ fn context_duration(
 mod tests {
     use super::*;
     use crate::request_identity::{
-        resolve_stable_identity, CLAUDE_AGENT_HEADER, CODEX_PARENT_THREAD_HEADER,
-        CODEX_SUBAGENT_HEADER, CODEX_THREAD_HEADER, CODEX_TURN_METADATA_HEADER,
-        CODEX_VERSION_HEADER, DSH_SESSION_HEADER, MAX_AGENTIC_CONTEXT_BYTES,
+        resolve_stable_identity, CLAUDE_AGENT_HEADER, CODEX_THREAD_HEADER,
+        CODEX_TURN_METADATA_HEADER, CODEX_VERSION_HEADER, DSH_SESSION_HEADER,
+        MAX_AGENTIC_CONTEXT_BYTES,
     };
 
     #[test]
@@ -757,14 +757,13 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(CODEX_SESSION_HEADER, "session-a".parse().unwrap());
         headers.insert(CODEX_THREAD_HEADER, "child".parse().unwrap());
-        headers.insert(CODEX_PARENT_THREAD_HEADER, "lead".parse().unwrap());
-        headers.insert(CODEX_SUBAGENT_HEADER, "collab_spawn".parse().unwrap());
         headers.insert(
             CODEX_TURN_METADATA_HEADER,
             concat!(
                 r#"{"request_kind":"turn","subagent_kind":"thread_spawn","#,
-                r#""thread_source":"subagent","agent_name":"worker","#,
-                r#""turn_trigger":"spawn_agent","window_number":7}"#
+                r#""parent_thread_id":"lead","thread_source":"subagent","#,
+                r#""agent_name":"worker","turn_trigger":"spawn_agent","#,
+                r#""window_number":7}"#
             )
             .parse()
             .unwrap(),
@@ -791,7 +790,12 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(CODEX_SESSION_HEADER, "session-a".parse().unwrap());
         headers.insert(CODEX_THREAD_HEADER, "worker".parse().unwrap());
-        headers.insert(CODEX_PARENT_THREAD_HEADER, "worker".parse().unwrap());
+        headers.insert(
+            CODEX_TURN_METADATA_HEADER,
+            r#"{"request_kind":"turn","subagent_kind":"thread_spawn","parent_thread_id":"worker"}"#
+                .parse()
+                .unwrap(),
+        );
         assert!(matches!(
             ProgramIdentity::from_request(Some(&headers), None, Some("model")),
             Err(ScheduleError::InvalidIdentity(_))

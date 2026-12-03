@@ -152,11 +152,11 @@ seat. It does not reserve physical vLLM KV. To make a retained seat useful:
 Live Codex traffic under `program_scheduling_enable_key=auto` uses **Codex-native
 prediction key columns** (`subagent_kind`, `request_kind`, plus shared
 `blocks_parent` / `expected_resume` / `step_bucket`) sourced from Codex wire
-metadata (`x-codex-turn-metadata.subagent_kind` / `request_kind`,
-`x-codex-parent-thread-id`, …)—not from `agentic_context`, not from
-`x-openai-subagent` fallback, and not by stuffing values into AgentInfer's
-`agent_role` / `spawn_reason`. Histogram/EU algorithms are shared; the key
-schema is Codex-specific. See
+metadata only (`x-codex-turn-metadata.subagent_kind` / `request_kind` /
+`parent_thread_id`, …)—not from `agentic_context`, not from any header or
+body fallback, and not by stuffing values into AgentInfer's `agent_role` /
+`spawn_reason`. Histogram/EU algorithms are shared; the key schema is
+Codex-specific. See
 [Codex-native workflow prediction](codex-native-workflow-prediction.md).
 
 ## Router rollout

@@ -1,15 +1,68 @@
 //! Current-request output-length shadow prediction.
 
+use super::codex_workflow::CODEX_NATIVE_PROFILE;
 use super::prediction_profile::{OutputLengthKey, OutputPrediction};
 use super::ProgramIdentity;
 
+/// `codex-native` and canonical (AgentInfer) profiles are independent key
+/// spaces: selecting one never reads the other profile's fields.
 pub(crate) fn keys_for_request(identity: &ProgramIdentity) -> Vec<OutputLengthKey> {
-    // Codex uses request_kind/subagent_kind; AgentInfer uses spawn_reason/agent_role.
-    let profile_role = identity
-        .request_kind()
-        .or_else(|| identity.subagent_kind())
-        .or_else(|| identity.spawn_reason())
-        .or_else(|| identity.agent_role());
+    if identity.workflow_profile_id() == Some(CODEX_NATIVE_PROFILE) {
+        return keys_for_codex_native(identity);
+    }
+    keys_for_canonical(identity)
+}
+
+fn keys_for_codex_native(identity: &ProgramIdentity) -> Vec<OutputLengthKey> {
+    let profile_role = identity.request_kind().or_else(|| identity.subagent_kind());
+    let exact = OutputLengthKey {
+        workflow_profile_id: Some(CODEX_NATIVE_PROFILE.to_string()),
+        profile_version: identity.profile_version().map(str::to_string),
+        model_pool: Some(identity.model_pool().to_string()),
+        profile_role: profile_role.map(str::to_string),
+    };
+    let mut keys = vec![exact.clone()];
+    push_unique(
+        &mut keys,
+        OutputLengthKey {
+            workflow_profile_id: exact.workflow_profile_id.clone(),
+            profile_version: exact.profile_version.clone(),
+            model_pool: exact.model_pool.clone(),
+            profile_role: None,
+        },
+    );
+    push_unique(
+        &mut keys,
+        OutputLengthKey {
+            workflow_profile_id: exact.workflow_profile_id.clone(),
+            profile_version: None,
+            model_pool: exact.model_pool.clone(),
+            profile_role: exact.profile_role.clone(),
+        },
+    );
+    push_unique(
+        &mut keys,
+        OutputLengthKey {
+            workflow_profile_id: exact.workflow_profile_id.clone(),
+            profile_version: None,
+            model_pool: exact.model_pool.clone(),
+            profile_role: None,
+        },
+    );
+    push_unique(
+        &mut keys,
+        OutputLengthKey {
+            workflow_profile_id: exact.workflow_profile_id,
+            profile_version: None,
+            model_pool: None,
+            profile_role: None,
+        },
+    );
+    keys
+}
+
+fn keys_for_canonical(identity: &ProgramIdentity) -> Vec<OutputLengthKey> {
+    let profile_role = identity.spawn_reason().or_else(|| identity.agent_role());
     let exact = OutputLengthKey {
         workflow_profile_id: identity.workflow_profile_id().map(str::to_string),
         profile_version: identity.profile_version().map(str::to_string),
@@ -86,7 +139,6 @@ mod tests {
     fn workflow_stage_is_used_as_profile_role_with_layered_backoff() {
         for role in ["planner", "explorer", "engineer", "reviewer", "verifier"] {
             let keys = keys_for_request(&identity("lead", Some(role)));
-
             assert_eq!(keys.len(), 4);
             assert_eq!(keys[0].profile_role.as_deref(), Some(role));
             assert_eq!(keys[1].workflow_profile_id, None);
