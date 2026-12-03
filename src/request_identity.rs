@@ -18,10 +18,8 @@ pub(crate) const CLAUDE_AGENT_HEADER: &str = "x-claude-code-agent-id";
 pub(crate) const CLAUDE_PARENT_AGENT_HEADER: &str = "x-claude-code-parent-agent-id";
 pub(crate) const CODEX_SESSION_HEADER: &str = "session-id";
 pub(crate) const CODEX_THREAD_HEADER: &str = "thread-id";
-pub(crate) const CODEX_SUBAGENT_HEADER: &str = "x-openai-subagent";
 pub(crate) const CODEX_PARENT_THREAD_HEADER: &str = "x-codex-parent-thread-id";
 pub(crate) const CODEX_TURN_METADATA_HEADER: &str = "x-codex-turn-metadata";
-pub(crate) const CODEX_VERSION_HEADER: &str = "x-codex-version";
 pub(crate) const DSH_SESSION_HEADER: &str = "x-deepseek-harness-session-id";
 pub(crate) const GENERIC_SESSION_HEADER: &str = "x-session-id";
 
