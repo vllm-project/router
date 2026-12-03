@@ -1691,6 +1691,12 @@ impl Router {
         lora_name: Option<&str>,
         cache_salt: Option<&str>,
     ) -> Option<usize> {
+        // Same rule as kv_aware: once every healthy worker has failed this
+        // request, retry them all instead of returning no worker.
+        let every_healthy_failed = crate::policies::get_healthy_worker_indices(available)
+            .iter()
+            .all(|&idx| excluded.iter().any(|item| item == available[idx].url()));
+        let excluded = if every_healthy_failed { &[] } else { excluded };
         let allowed = |url: &str| !excluded.iter().any(|item| item == url);
         if policy.name() == "least_load" {
             let healthy = crate::policies::get_healthy_worker_indices(available);
@@ -8700,6 +8706,8 @@ mod tests {
             .route_typed_request(Some(&headers), &request, "/v1/chat/completions", None)
             .await;
         assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // With no other worker, every attempt still reaches the pinned one.
+        assert_eq!(failed_hits.load(Ordering::SeqCst), 3);
         assert_eq!(
             ctx.policy_registry
                 .session_affinity()
@@ -8713,7 +8721,7 @@ mod tests {
             .route_typed_request(Some(&headers), &request, "/v1/chat/completions", None)
             .await;
         assert_eq!(second.status(), StatusCode::OK);
-        assert!(failed_hits.load(Ordering::SeqCst) >= 2);
+        assert_eq!(failed_hits.load(Ordering::SeqCst), 4);
         assert_eq!(healthy_hits.load(Ordering::SeqCst), 1);
         assert_eq!(
             ctx.policy_registry
