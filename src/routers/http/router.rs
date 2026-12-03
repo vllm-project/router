@@ -6357,19 +6357,11 @@ mod tests {
         assert_eq!(snapshot.ranks[0].programs[0].context_tokens, 177);
     }
 
-    fn create_test_regular_router() -> Router {
-        // Create registries
-        let worker_registry = Arc::new(WorkerRegistry::new());
-        let policy_registry = Arc::new(PolicyRegistry::new(
-            crate::config::types::PolicyConfig::RoundRobin,
-        ));
-
-        // Register test workers
-        let worker1 = BasicWorker::new("http://worker1:8080".to_string(), WorkerType::Regular);
-        let worker2 = BasicWorker::new("http://worker2:8080".to_string(), WorkerType::Regular);
-        worker_registry.register(Arc::new(worker1));
-        worker_registry.register(Arc::new(worker2));
-
+    fn test_router_with_registries(
+        worker_registry: Arc<WorkerRegistry>,
+        policy_registry: Arc<PolicyRegistry>,
+        intra_node_data_parallel_size: usize,
+    ) -> Router {
         let (_, rx) = tokio::sync::watch::channel(HashMap::new());
         Router {
             epd: None,
@@ -6377,7 +6369,7 @@ mod tests {
             policy_registry,
             worker_startup_timeout_secs: 5,
             worker_startup_check_interval_secs: 1,
-            intra_node_data_parallel_size: 1,
+            intra_node_data_parallel_size,
             api_key: None,
             client: Client::new(),
             retry_config: RetryConfig::default(),
@@ -6394,6 +6386,119 @@ mod tests {
             program_targets_cache: Mutex::new(HashMap::new()),
             program_token_estimator: Arc::new(MomentumTokenEstimator::default()),
         }
+    }
+
+    fn create_test_regular_router() -> Router {
+        // Create registries
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let policy_registry = Arc::new(PolicyRegistry::new(
+            crate::config::types::PolicyConfig::RoundRobin,
+        ));
+
+        // Register test workers
+        let worker1 = BasicWorker::new("http://worker1:8080".to_string(), WorkerType::Regular);
+        let worker2 = BasicWorker::new("http://worker2:8080".to_string(), WorkerType::Regular);
+        worker_registry.register(Arc::new(worker1));
+        worker_registry.register(Arc::new(worker2));
+
+        test_router_with_registries(worker_registry, policy_registry, 1)
+    }
+
+    fn check_remove_worker_clears_cache_aware_placement_and_last_policy(dp_size: usize) {
+        let model = "cache-aware-model";
+        let base = "http://cache-worker:8080";
+        let labels = HashMap::from([("model_id".to_string(), model.to_string())]);
+        let urls: Vec<String> = (0..dp_size)
+            .map(|rank| {
+                if dp_size == 1 {
+                    base.to_string()
+                } else {
+                    format!("{base}@{rank}")
+                }
+            })
+            .collect();
+
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let policy_registry = Arc::new(PolicyRegistry::new(
+            crate::config::types::PolicyConfig::RoundRobin,
+        ));
+
+        let mut policy = None;
+        for (rank, url) in urls.iter().enumerate() {
+            let worker: Arc<dyn Worker> = if dp_size == 1 {
+                Arc::new(
+                    BasicWorker::new(base.to_string(), WorkerType::Regular)
+                        .with_labels(labels.clone()),
+                )
+            } else {
+                Arc::new(
+                    DPAwareWorker::new(base.to_string(), rank, dp_size, WorkerType::Regular)
+                        .with_labels(labels.clone()),
+                )
+            };
+            assert_eq!(worker.url(), url.as_str());
+            worker_registry.register(worker);
+            // Count every rank so the model policy outlives the per-rank cleanup
+            // and is dropped exactly when the last worker is removed.
+            policy = Some(policy_registry.on_worker_added(model, Some("cache_aware")));
+        }
+        let policy = policy.expect("dp_size must be positive");
+        let cache_aware = policy
+            .as_any()
+            .downcast_ref::<crate::policies::CacheAwarePolicy>()
+            .expect("cache_aware hint must build a CacheAwarePolicy");
+
+        let text = "the quick brown fox jumps over the lazy dog";
+        for url in &urls {
+            cache_aware.commit_placement(model, text, url);
+            let candidates = [crate::policies::CacheAwareCandidate {
+                target_id: url.as_str(),
+                kv_pressure: 0.0,
+            }];
+            assert_eq!(
+                cache_aware
+                    .evaluate_initial_placement(model, text, &candidates)
+                    .expect("a candidate must be evaluated")
+                    .match_rate,
+                1.0,
+                "commit must pin {url} in the cache-aware tree"
+            );
+        }
+
+        let router =
+            test_router_with_registries(worker_registry.clone(), policy_registry.clone(), dp_size);
+        router.remove_worker(base);
+
+        for url in &urls {
+            let candidates = [crate::policies::CacheAwareCandidate {
+                target_id: url.as_str(),
+                kv_pressure: 0.0,
+            }];
+            assert_eq!(
+                cache_aware
+                    .evaluate_initial_placement(model, text, &candidates)
+                    .expect("a candidate must be evaluated")
+                    .match_rate,
+                0.0,
+                "remove_worker must evict {url} from the cache-aware tree"
+            );
+        }
+        assert!(
+            policy_registry.get_policy(model).is_none(),
+            "removing the last worker must drop the model policy mapping"
+        );
+        assert_eq!(policy_registry.get_worker_counts().get(model), None);
+        assert!(worker_registry.get_all().is_empty());
+    }
+
+    #[test]
+    fn remove_worker_clears_cache_aware_placement_and_last_policy() {
+        check_remove_worker_clears_cache_aware_placement_and_last_policy(1);
+    }
+
+    #[test]
+    fn dp_remove_worker_clears_cache_aware_placement_and_last_policy() {
+        check_remove_worker_clears_cache_aware_placement_and_last_policy(2);
     }
 
     fn create_test_grpc_router() -> Router {
