@@ -169,8 +169,9 @@ Buildkite step **`:bar_chart: Perf · gRPC Prefix KV Test`** (`key: grpc-perf-e2
 `.buildkite/test-nightly.yml`, L3 **nightly**): **`mithril-h100-pool`** (preset
 `h100_2`). The job pulls the router CI image and does not build in-job.
 `vllm-router` is on `PATH` (`/usr/local/bin/vllm-router`); the step does not set
-`ROUTER_BIN`. `VLLM_CI_HF_TOKEN` comes from the `h100_2` pod secret, and
-`upload_pipeline.py` exports it as `HF_TOKEN` before the step command. Both case
+`ROUTER_BIN`. `VLLM_CI_HF_TOKEN` comes from `hf-readonly-token/token` on the
+isolated `h100_2` pod, and `upload_pipeline.py` exports it as `HF_TOKEN` before
+the step command. Both case
 JSON files set `model` to `Qwen/Qwen3.8-27B`. Stack and worker startup timeouts
 use the default **1800s**. Step timeout **90 min**, then:
 
