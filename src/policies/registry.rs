@@ -67,7 +67,9 @@ impl PolicyRegistry {
         }
     }
 
-    /// Turn on the hard session pin. Policies that already pin keep their own map.
+    /// Turn on the hard session pin. Each request checks its own model's
+    /// policy, so a `round_robin` model under a `kv_aware` default is pinned
+    /// and the `kv_aware` models keep their own map.
     pub fn with_session_affinity(
         mut self,
         affinity: Arc<crate::session_affinity::SessionAffinity>,
@@ -77,9 +79,8 @@ impl PolicyRegistry {
         {
             warn!(
                 policy = self.default_policy.name(),
-                "session affinity is off for this policy; it keeps its own placement"
+                "session affinity skips models on this policy; it keeps its own placement"
             );
-            return self;
         }
         self.session_affinity = affinity;
         self

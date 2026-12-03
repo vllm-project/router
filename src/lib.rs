@@ -52,6 +52,8 @@ struct Router {
     kv_penalty_external: f64,
     kv_penalty_disk: f64,
     kv_aware_session_affinity_ttl_secs: Option<u64>,
+    session_affinity: config::SessionAffinityMode,
+    session_affinity_ttl_secs: u64,
     pd_kv_events: Vec<String>,
     kv_event_source: Vec<String>,
     kv_event_replay_source: Vec<String>,
@@ -280,8 +282,8 @@ impl Router {
             disable_retries: self.disable_retries,
             disable_circuit_breaker: self.disable_circuit_breaker,
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
-            session_affinity: config::SessionAffinityMode::Off,
-            session_affinity_ttl_secs: 7200,
+            session_affinity: self.session_affinity,
+            session_affinity_ttl_secs: self.session_affinity_ttl_secs,
             health_check: config::HealthCheckConfig {
                 failure_threshold: self.health_failure_threshold,
                 success_threshold: self.health_success_threshold,
@@ -400,6 +402,8 @@ impl Router {
         kv_penalty_external = 0.6,
         kv_penalty_disk = 0.3,
         kv_aware_session_affinity_ttl_secs = None,
+        session_affinity = String::from("off"),
+        session_affinity_ttl_secs = 7200,
         pd_kv_events = vec![],
         kv_event_source = vec![],
         kv_event_replay_source = vec![],
@@ -481,6 +485,8 @@ impl Router {
         kv_penalty_external: f64,
         kv_penalty_disk: f64,
         kv_aware_session_affinity_ttl_secs: Option<u64>,
+        session_affinity: String,
+        session_affinity_ttl_secs: u64,
         pd_kv_events: Vec<String>,
         kv_event_source: Vec<String>,
         kv_event_replay_source: Vec<String>,
@@ -491,6 +497,15 @@ impl Router {
         kv_event_topic: Vec<String>,
         pd_pair: Vec<String>,
     ) -> PyResult<Self> {
+        let session_affinity = match session_affinity.as_str() {
+            "off" => config::SessionAffinityMode::Off,
+            "hard" => config::SessionAffinityMode::Hard,
+            other => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "session_affinity must be 'off' or 'hard', got {other:?}"
+                )))
+            }
+        };
         if wasm_middleware_sha256
             .as_deref()
             .map(str::trim)
@@ -516,6 +531,8 @@ impl Router {
             kv_penalty_external,
             kv_penalty_disk,
             kv_aware_session_affinity_ttl_secs,
+            session_affinity,
+            session_affinity_ttl_secs,
             pd_kv_events,
             kv_event_source,
             kv_event_replay_source,

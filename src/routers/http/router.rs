@@ -8630,6 +8630,20 @@ mod tests {
             ..RouterConfig::default()
         };
         let ctx = crate::server::AppContext::new(owned, Client::new(), 10, None, vec![]).unwrap();
+        assert!(ctx.policy_registry.session_affinity().is_enabled());
+        assert!(!crate::session_affinity::SessionAffinity::applies(
+            ctx.policy_registry.get_default_policy().name()
+        ));
+
+        let openai = RouterConfig {
+            mode: RoutingMode::OpenAI {
+                worker_urls: vec!["https://api.example.com".to_string()],
+            },
+            policy: PolicyConfig::RoundRobin,
+            session_affinity: SessionAffinityMode::Hard,
+            ..RouterConfig::default()
+        };
+        let ctx = crate::server::AppContext::new(openai, Client::new(), 10, None, vec![]).unwrap();
         assert!(!ctx.policy_registry.session_affinity().is_enabled());
 
         let pd = RouterConfig {
@@ -8690,6 +8704,50 @@ mod tests {
                 .session_affinity()
                 .active_sessions(pinned),
             0
+        );
+        first_server.abort();
+        second_server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stateless_model_is_pinned_under_an_owning_default_policy() {
+        let (first_url, first_hits, first_server) = spawn_chat_worker(StatusCode::OK).await;
+        let (second_url, second_hits, second_server) = spawn_chat_worker(StatusCode::OK).await;
+        let config = crate::config::RouterConfig {
+            policy: crate::config::PolicyConfig::StickyLeastLoaded,
+            ..hard_round_robin_config()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
+        );
+        let model_policy = ctx
+            .policy_registry
+            .on_worker_added(UNLABELED_WORKER_MODEL_ID, Some("round_robin"));
+        assert_eq!(model_policy.name(), "round_robin");
+        let router = Router::new(vec![first_url.clone(), second_url.clone()], &ctx)
+            .await
+            .unwrap();
+        let headers = session_header("s1");
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": UNLABELED_WORKER_MODEL_ID,
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .unwrap();
+        for _ in 0..4 {
+            let response = router
+                .route_typed_request(Some(&headers), &request, "/v1/chat/completions", None)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let hits = [
+            first_hits.load(Ordering::SeqCst),
+            second_hits.load(Ordering::SeqCst),
+        ];
+        assert!(hits == [4, 0] || hits == [0, 4], "{hits:?}");
+        let affinity = ctx.policy_registry.session_affinity();
+        assert_eq!(
+            affinity.active_sessions(&first_url) + affinity.active_sessions(&second_url),
+            1
         );
         first_server.abort();
         second_server.abort();

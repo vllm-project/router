@@ -90,6 +90,15 @@ impl AppContext {
                 warn!("session affinity is not used by the P/D router yet");
                 policy_registry
             }
+            crate::config::SessionAffinityMode::Hard
+                if matches!(
+                    router_config.mode,
+                    crate::config::RoutingMode::OpenAI { .. }
+                ) =>
+            {
+                warn!("session affinity is not used by the OpenAI router");
+                policy_registry
+            }
             crate::config::SessionAffinityMode::Hard => policy_registry.with_session_affinity(
                 Arc::new(crate::session_affinity::SessionAffinity::hard(
                     router_config.session_affinity_ttl_secs,

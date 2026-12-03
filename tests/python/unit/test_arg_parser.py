@@ -69,6 +69,49 @@ class TestKvLauncherArgs:
         assert router._router is native_router.return_value
 
 
+class TestSessionAffinityArgs:
+    def test_defaults_leave_it_off(self):
+        args = parse_router_args([])
+        assert args.session_affinity == "off"
+        assert args.session_affinity_ttl_secs == 7200
+
+    @pytest.mark.parametrize("use_prefix", [False, True])
+    def test_cli_options_reach_the_native_router(self, use_prefix):
+        prefix = "router-" if use_prefix else ""
+        parser = argparse.ArgumentParser()
+        RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+        namespace = parser.parse_args(
+            [
+                f"--{prefix}policy",
+                "round_robin",
+                f"--{prefix}session-affinity",
+                "hard",
+                f"--{prefix}session-affinity-ttl-secs",
+                "600",
+            ]
+        )
+        args = RouterArgs.from_cli_args(namespace, use_router_prefix=use_prefix)
+        args._validate_router_args()
+        with patch("vllm_router.router._Router") as native_router:
+            Router.from_args(args)
+        kwargs = native_router.call_args.kwargs
+        assert kwargs["session_affinity"] == "hard"
+        assert kwargs["session_affinity_ttl_secs"] == 600
+
+    def test_unknown_mode_is_rejected(self):
+        with pytest.raises(SystemExit):
+            parse_router_args(["--session-affinity", "soft"])
+
+    @pytest.mark.parametrize("ttl", [0, 31_536_001])
+    def test_hard_ttl_is_bounded(self, ttl):
+        args = RouterArgs(session_affinity="hard", session_affinity_ttl_secs=ttl)
+        with pytest.raises(ValueError, match="session_affinity_ttl_secs"):
+            args._validate_router_args()
+
+    def test_ttl_is_ignored_while_off(self):
+        RouterArgs(session_affinity_ttl_secs=0)._validate_router_args()
+
+
 class TestRouterArgs:
     """Test RouterArgs dataclass and its methods."""
 
