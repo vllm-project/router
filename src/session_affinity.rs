@@ -61,7 +61,21 @@ struct State {
 /// worker. A turn for another model does not replace this pool's pin, because
 /// that pool's worker is absent from the other candidate set.
 pub fn pin_key(source: &str, program_id: &str, model: &str) -> String {
-    format!("{source}|{program_id}|{model}")
+    format!(
+        "{}|{}|{}",
+        escape_segment(source),
+        escape_segment(program_id),
+        escape_segment(model)
+    )
+}
+
+/// `%` and `|` are escaped so a session id can contain the separator.
+fn escape_segment(segment: &str) -> String {
+    segment.replace('%', "%25").replace('|', "%7C")
+}
+
+fn unescape_segment(segment: &str) -> String {
+    segment.replace("%7C", "|").replace("%25", "%")
 }
 
 #[derive(Debug)]
@@ -156,6 +170,7 @@ impl SessionAffinity {
         key: Option<&str>,
         workers: &[Arc<dyn Worker>],
         excluded: &[String],
+        rank_by_sessions: bool,
         first_pick: F,
     ) -> Option<(usize, AffinityOutcome)>
     where
@@ -172,10 +187,13 @@ impl SessionAffinity {
                 let mut state = self.state.lock().unwrap();
                 evict_expired(&mut state, self.ttl, Instant::now());
             }
-            // An unkeyed request never takes a pin, so the pin map stays at
-            // zero on a worker that is busy only with this traffic. Rank it
-            // by the load the caller put on the worker.
-            let loads = worker_loads(workers);
+            // An unkeyed request never takes a pin. Only least_load reads a
+            // load here, and that load is the worker's in-flight count.
+            let loads = if rank_by_sessions {
+                worker_loads(workers)
+            } else {
+                HashMap::new()
+            };
             let idx = first_pick(SessionCounts { counts: &loads })?;
             return Some((idx, AffinityOutcome::NoSession));
         };
@@ -198,7 +216,11 @@ impl SessionAffinity {
             evict_expired(&mut state, self.ttl, now);
             if let Some(url) = live_url(&state, key, workers) {
                 if excluded.iter().any(|item| item == &url) {
-                    let counts = state.counts.clone();
+                    let counts = if rank_by_sessions {
+                        state.counts.clone()
+                    } else {
+                        HashMap::new()
+                    };
                     drop(state);
                     let idx = first_pick(SessionCounts { counts: &counts })?;
                     return Some((idx, AffinityOutcome::RetryBypass));
@@ -210,8 +232,15 @@ impl SessionAffinity {
             }
         }
 
-        let counts = self.state.lock().unwrap().counts.clone();
-        let had_pin = self.state.lock().unwrap().pins.contains_key(key);
+        let (counts, had_pin) = {
+            let state = self.state.lock().unwrap();
+            let counts = if rank_by_sessions {
+                state.counts.clone()
+            } else {
+                HashMap::new()
+            };
+            (counts, state.pins.contains_key(key))
+        };
         let Some(idx) = first_pick(SessionCounts { counts: &counts }) else {
             drop(_bind);
             self.drop_unused_binder(key, binder);
@@ -222,15 +251,14 @@ impl SessionAffinity {
             self.drop_unused_binder(key, binder);
             return None;
         };
-        // finish_session only sees pins. It can return while first_pick is
-        // still running, and storing afterwards would recreate the session
-        // for the whole TTL. The request still uses this worker.
-        if binder.aborted.load(Ordering::Acquire) {
+        // The abort flag and the insert share this lock. finish_session can
+        // return while first_pick is still running; the request keeps this
+        // worker, and the pin is not put back for the rest of the TTL.
+        if !self.store(&binder, key, &url, Instant::now()) {
             drop(_bind);
             self.drop_unused_binder(key, binder);
             return Some((idx, AffinityOutcome::NoSession));
         }
-        self.store(key, &url, Instant::now());
         Some((
             idx,
             if had_pin {
@@ -241,8 +269,12 @@ impl SessionAffinity {
         ))
     }
 
-    fn store(&self, key: &str, url: &str, now: Instant) {
+    /// Returns false when `finish_session` already aborted this binder.
+    fn store(&self, binder: &Binder, key: &str, url: &str, now: Instant) -> bool {
         let mut state = self.state.lock().unwrap();
+        if binder.aborted.load(Ordering::Acquire) {
+            return false;
+        }
         if let Some(previous) = state.pins.get(key).map(|pin| pin.last_access) {
             state
                 .expiry
@@ -265,6 +297,7 @@ impl SessionAffinity {
         state
             .expiry
             .insert((deadline(now, self.ttl), key.to_string()), ());
+        true
     }
 
     /// A failed first pick must not leave a binder that expiry and
@@ -344,9 +377,10 @@ fn evict_expired(state: &mut State, ttl: Duration, now: Instant) {
 
 /// Identity is the middle segment of `source|identity|model`. A key written
 /// before the model segment still uses everything after the source.
-fn identity_of(pin: &str) -> &str {
+fn identity_of(pin: &str) -> String {
     let rest = pin.split_once('|').map(|(_, rest)| rest).unwrap_or(pin);
-    rest.split_once('|').map(|(id, _)| id).unwrap_or(rest)
+    let id = rest.split_once('|').map(|(id, _)| id).unwrap_or(rest);
+    unescape_segment(id)
 }
 
 fn key_matches(pin: &str, session_id: &str) -> bool {
@@ -391,10 +425,12 @@ mod tests {
             calls.fetch_add(1, Ordering::SeqCst);
             Some(1)
         };
-        let (first, outcome) = affinity.route(Some("task-1"), &workers, &[], pick).unwrap();
+        let (first, outcome) = affinity
+            .route(Some("task-1"), &workers, &[], false, pick)
+            .unwrap();
         assert_eq!((first, outcome), (1, AffinityOutcome::Bind));
         let (second, outcome) = affinity
-            .route(Some("task-1"), &workers, &[], |_| {
+            .route(Some("task-1"), &workers, &[], false, |_| {
                 panic!("policy called again")
             })
             .unwrap();
@@ -409,7 +445,7 @@ mod tests {
         let workers = pool(&["http://w0:8000", "http://w1:8000"]);
         let cursor = AtomicUsize::new(0);
         let pick = || {
-            affinity.route(Some("chat"), &workers, &[], |_| {
+            affinity.route(Some("chat"), &workers, &[], false, |_| {
                 Some(cursor.fetch_add(1, Ordering::SeqCst) % 2)
             })
         };
@@ -423,23 +459,15 @@ mod tests {
         let affinity = SessionAffinity::hard(7200);
         let workers = pool(&["http://w0:8000", "http://w1:8000"]);
         affinity
-            .route(Some("a"), &workers, &[], |_| Some(0))
+            .route(Some("a"), &workers, &[], false, |_| Some(0))
             .unwrap();
         let (idx, _) = affinity
-            .route(Some("b"), &workers, &[], |counts| {
+            .route(Some("b"), &workers, &[], true, |counts| {
                 let loads = vec![
-                    (
-                        0,
-                        counts.get("http://w0:8000"),
-                        "http://w0:8000".to_string(),
-                    ),
-                    (
-                        1,
-                        counts.get("http://w1:8000"),
-                        "http://w1:8000".to_string(),
-                    ),
+                    (0, counts.get("http://w0:8000")),
+                    (1, counts.get("http://w1:8000")),
                 ];
-                crate::policies::least_by_load(&loads, "b")
+                crate::policies::least_by_load(&loads)
             })
             .unwrap();
         assert_eq!(idx, 1);
@@ -450,19 +478,20 @@ mod tests {
         let affinity = SessionAffinity::hard(7200);
         let workers = pool(&["http://w0:8000", "http://w1:8000"]);
         affinity
-            .route(Some("task-1"), &workers, &[], |_| Some(0))
+            .route(Some("task-1"), &workers, &[], false, |_| Some(0))
             .unwrap();
         let (idx, outcome) = affinity
             .route(
                 Some("task-1"),
                 &workers,
                 &["http://w0:8000".to_string()],
+                false,
                 |_| Some(1),
             )
             .unwrap();
         assert_eq!((idx, outcome), (1, AffinityOutcome::RetryBypass));
         let (again, outcome) = affinity
-            .route(Some("task-1"), &workers, &[], |_| panic!("moved"))
+            .route(Some("task-1"), &workers, &[], false, |_| panic!("moved"))
             .unwrap();
         assert_eq!((again, outcome), (0, AffinityOutcome::StickyHit));
     }
@@ -473,13 +502,13 @@ mod tests {
         let workers = pool(&["http://w0:8000"]);
         for key in ["task-1", "task-1:lead", "task-10"] {
             affinity
-                .route(Some(key), &workers, &[], |_| Some(0))
+                .route(Some(key), &workers, &[], false, |_| Some(0))
                 .unwrap();
         }
         assert_eq!(affinity.finish_session("task-1"), 2);
         assert_eq!(affinity.active_sessions("http://w0:8000"), 1);
         let (_idx, outcome) = affinity
-            .route(Some("task-10"), &workers, &[], |_| {
+            .route(Some("task-10"), &workers, &[], false, |_| {
                 panic!("task-10 was released")
             })
             .unwrap();
@@ -491,7 +520,7 @@ mod tests {
         let affinity = SessionAffinity::off();
         let workers = pool(&["http://w0:8000", "http://w1:8000"]);
         let (idx, outcome) = affinity
-            .route(Some("task-1"), &workers, &[], |_| Some(0))
+            .route(Some("task-1"), &workers, &[], false, |_| Some(0))
             .unwrap();
         assert_eq!((idx, outcome), (0, AffinityOutcome::NoSession));
         assert_eq!(affinity.finish_session("task-1"), 0);
@@ -515,16 +544,20 @@ mod tests {
         let affinity = SessionAffinity::hard(0);
         let workers = pool(&["http://w0:8000", "http://w1:8000"]);
         affinity
-            .route(Some("a"), &workers, &[], |_| Some(0))
+            .route(Some("a"), &workers, &[], false, |_| Some(0))
             .unwrap();
         let (idx, _) = affinity
-            .route(Some("b"), &workers, &[], |counts| {
+            .route(Some("b"), &workers, &[], true, |counts| {
                 assert_eq!(counts.get("http://w0:8000"), 0);
                 Some(1)
             })
             .unwrap();
         assert_eq!(idx, 1);
         assert_eq!(affinity.active_sessions("http://w0:8000"), 0);
+        let state = affinity.state.lock().unwrap();
+        assert!(!state.binders.contains_key("a"));
+        assert!(state.binders.contains_key("b"));
+        assert!(state.pins.contains_key("b"));
     }
 
     #[test]
@@ -534,10 +567,10 @@ mod tests {
         let body = pin_key("body_session", "task-1", "model-a");
         let hint = pin_key("agent_hint", "task-1", "model-a");
         affinity
-            .route(Some(&body), &workers, &[], |_| Some(0))
+            .route(Some(&body), &workers, &[], false, |_| Some(0))
             .unwrap();
         let (idx, outcome) = affinity
-            .route(Some(&hint), &workers, &[], |_| Some(1))
+            .route(Some(&hint), &workers, &[], false, |_| Some(1))
             .unwrap();
         assert_eq!((idx, outcome), (1, AffinityOutcome::Bind));
         assert_eq!(affinity.finish_session("task-1"), 2);
@@ -552,25 +585,17 @@ mod tests {
             workers[1].increment_load();
         }
         affinity
-            .route(Some("chat"), &workers, &[], |_| Some(0))
+            .route(Some("chat"), &workers, &[], false, |_| Some(0))
             .unwrap();
         let (idx, outcome) = affinity
-            .route(None, &workers, &[], |counts| {
+            .route(None, &workers, &[], true, |counts| {
                 let loads = vec![
-                    (
-                        0,
-                        counts.get("http://w0:8000"),
-                        "http://w0:8000".to_string(),
-                    ),
-                    (
-                        1,
-                        counts.get("http://w1:8000"),
-                        "http://w1:8000".to_string(),
-                    ),
+                    (0, counts.get("http://w0:8000")),
+                    (1, counts.get("http://w1:8000")),
                 ];
                 assert_eq!(loads[0].1, 0);
                 assert_eq!(loads[1].1, 4);
-                crate::policies::least_by_load(&loads, "plain")
+                crate::policies::least_by_load(&loads)
             })
             .unwrap();
         assert_eq!((idx, outcome), (0, AffinityOutcome::NoSession));
@@ -586,7 +611,7 @@ mod tests {
         let running = Arc::clone(&affinity);
         let placed = std::thread::spawn(move || {
             let workers = pool(&["http://w0:8000"]);
-            running.route(Some("task-1"), &workers, &[], |_| {
+            running.route(Some("task-1"), &workers, &[], false, |_| {
                 entered.send(()).unwrap();
                 release_rx.recv().unwrap();
                 Some(0)
@@ -605,7 +630,7 @@ mod tests {
         }
         let workers = pool(&["http://w0:8000", "http://w1:8000"]);
         let (idx, outcome) = affinity
-            .route(Some("task-1"), &workers, &[], |_| Some(1))
+            .route(Some("task-1"), &workers, &[], false, |_| Some(1))
             .unwrap();
         assert_eq!((idx, outcome), (1, AffinityOutcome::Bind));
     }
@@ -616,7 +641,7 @@ mod tests {
         let workers = pool(&["http://w0:8000"]);
         for i in 0..32 {
             assert!(affinity
-                .route(Some(&format!("miss-{i}")), &workers, &[], |_| None)
+                .route(Some(&format!("miss-{i}")), &workers, &[], false, |_| None)
                 .is_none());
         }
         let state = affinity.state.lock().unwrap();
@@ -630,11 +655,15 @@ mod tests {
         let workers = pool(&["http://w0:8000", "http://w1:8000"]);
         for i in 0..200 {
             affinity
-                .route(Some(&format!("s{i}")), &workers, &[], |_| Some(i % 2))
+                .route(Some(&format!("s{i}")), &workers, &[], false, |_| {
+                    Some(i % 2)
+                })
                 .unwrap();
         }
         let (idx, outcome) = affinity
-            .route(Some("s0"), &workers, &[], |_| panic!("policy called again"))
+            .route(Some("s0"), &workers, &[], false, |_| {
+                panic!("policy called again")
+            })
             .unwrap();
         assert_eq!((idx, outcome), (0, AffinityOutcome::StickyHit));
         assert_eq!(
@@ -653,21 +682,95 @@ mod tests {
         let model_b = pin_key("body_session", "task-1", "model-b");
         let other = pin_key("body_session", "task-10", "model-a");
         affinity
-            .route(Some(&model_a), &both, &[], |_| Some(0))
+            .route(Some(&model_a), &both, &[], false, |_| Some(0))
             .unwrap();
         let (idx, outcome) = affinity
-            .route(Some(&model_b), &only_b, &[], |_| Some(0))
+            .route(Some(&model_b), &only_b, &[], false, |_| Some(0))
             .unwrap();
         assert_eq!((idx, outcome), (0, AffinityOutcome::Bind));
         let (idx, outcome) = affinity
-            .route(Some(&model_a), &both, &[], |_| panic!("model a moved"))
+            .route(Some(&model_a), &both, &[], false, |_| {
+                panic!("model a moved")
+            })
             .unwrap();
         assert_eq!((idx, outcome), (0, AffinityOutcome::StickyHit));
         affinity
-            .route(Some(&other), &both, &[], |_| Some(1))
+            .route(Some(&other), &both, &[], false, |_| Some(1))
             .unwrap();
         assert_eq!(affinity.finish_session("task-1"), 2);
         assert_eq!(affinity.active_sessions("http://w1:8000"), 1);
         assert_eq!(affinity.finish_session("task-10"), 1);
+    }
+
+    #[test]
+    fn sticky_hit_moves_the_deadline() {
+        let affinity = SessionAffinity::hard(10);
+        let workers = pool(&["http://w0:8000"]);
+        affinity
+            .route(Some("s0"), &workers, &[], false, |_| Some(0))
+            .unwrap();
+        let before = {
+            let state = affinity.state.lock().unwrap();
+            let pin = &state.pins["s0"];
+            (pin.last_access, state.expiry.keys().next().unwrap().0)
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        affinity
+            .route(Some("s0"), &workers, &[], false, |_| {
+                panic!("policy called again")
+            })
+            .unwrap();
+        let state = affinity.state.lock().unwrap();
+        let pin = &state.pins["s0"];
+        assert!(pin.last_access > before.0);
+        assert_eq!(state.expiry.len(), 1);
+        let deadline_at = state.expiry.keys().next().unwrap().0;
+        assert!(deadline_at > before.1);
+        assert_eq!(deadline_at, deadline(pin.last_access, affinity.ttl));
+    }
+
+    #[test]
+    fn pipe_in_a_session_id_is_its_own_identity() {
+        let affinity = SessionAffinity::hard(7200);
+        let workers = pool(&["http://w0:8000"]);
+        let escaped = pin_key("body_session", "ses|sion", "model-b");
+        let other = pin_key("body_session", "ses", "sion|model-b");
+        assert_ne!(escaped, other);
+        affinity
+            .route(Some(&escaped), &workers, &[], false, |_| Some(0))
+            .unwrap();
+        let percent = pin_key("body_session", "100%", "m");
+        affinity
+            .route(Some(&percent), &workers, &[], false, |_| Some(0))
+            .unwrap();
+        assert_eq!(affinity.finish_session("ses"), 0);
+        assert_eq!(affinity.finish_session("ses|sion"), 1);
+        assert_eq!(affinity.finish_session("100%"), 1);
+        assert_eq!(affinity.active_sessions("http://w0:8000"), 0);
+    }
+
+    #[test]
+    fn picks_that_ignore_counts_do_not_allocate_them() {
+        let affinity = SessionAffinity::hard(7200);
+        let workers = pool(&["http://w0:8000", "http://w1:8000"]);
+        for _ in 0..4 {
+            workers[1].increment_load();
+        }
+        affinity
+            .route(Some("a"), &workers, &[], false, |_| Some(0))
+            .unwrap();
+        affinity
+            .route(Some("b"), &workers, &[], false, |counts| {
+                assert_eq!(counts.get("http://w0:8000"), 0);
+                Some(1)
+            })
+            .unwrap();
+        let (idx, outcome) = affinity
+            .route(None, &workers, &[], false, |counts| {
+                assert_eq!(counts.get("http://w1:8000"), 0);
+                Some(0)
+            })
+            .unwrap();
+        assert_eq!((idx, outcome), (0, AffinityOutcome::NoSession));
     }
 }

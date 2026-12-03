@@ -1684,7 +1684,6 @@ impl Router {
         available: &[Arc<dyn Worker>],
         excluded: &[String],
         counts: crate::session_affinity::SessionCounts<'_>,
-        tie_break: &str,
         text: Option<&str>,
         headers: Option<&crate::policies::RequestHeaders>,
         token_ids: KvRequestTokens<'_>,
@@ -1695,14 +1694,14 @@ impl Router {
         let allowed = |url: &str| !excluded.iter().any(|item| item == url);
         if policy.name() == "least_load" {
             let healthy = crate::policies::get_healthy_worker_indices(available);
-            let loads: Vec<(usize, usize, String)> = healthy
+            let loads: Vec<(usize, usize)> = healthy
                 .iter()
                 .filter_map(|&idx| {
                     let url = available[idx].url();
-                    allowed(url).then(|| (idx, counts.get(url), url.to_string()))
+                    allowed(url).then(|| (idx, counts.get(url)))
                 })
                 .collect();
-            let idx = crate::policies::least_by_load(&loads, tie_break)?;
+            let idx = crate::policies::least_by_load(&loads)?;
             let url = available[idx].url();
             RouterMetrics::record_processed_request(url);
             RouterMetrics::record_policy_decision(policy.name(), url);
@@ -1773,14 +1772,17 @@ impl Router {
         let affinity = self.policy_registry.session_affinity();
         if affinity.is_enabled() && crate::session_affinity::SessionAffinity::applies(policy.name())
         {
-            let (idx, outcome) =
-                affinity.route(session_key, available, excluded_workers, |counts| {
+            let (idx, outcome) = affinity.route(
+                session_key,
+                available,
+                excluded_workers,
+                policy.name() == "least_load",
+                |counts| {
                     Self::affinity_first_pick(
                         policy.as_ref(),
                         available,
                         excluded_workers,
                         counts,
-                        session_key.unwrap_or(text.unwrap_or("")),
                         text,
                         request_headers.as_ref(),
                         token_ids,
@@ -1788,7 +1790,8 @@ impl Router {
                         lora_name,
                         cache_salt,
                     )
-                })?;
+                },
+            )?;
             let worker = available.get(idx)?.clone();
             if outcome == crate::session_affinity::AffinityOutcome::StickyHit {
                 RouterMetrics::record_processed_request(worker.url());
@@ -2236,7 +2239,8 @@ impl Router {
                         lora_name,
                         cache_read_fallback.is_some(),
                     ));
-                    let session_key = crate::session_affinity::SessionAffinity::applies(policy.name())
+                    let session_key = (self.policy_registry.session_affinity().is_enabled()
+                        && crate::session_affinity::SessionAffinity::applies(policy.name()))
                         .then(|| {
                             crate::request_identity::resolve_affinity_identity(
                                 headers,
@@ -2321,7 +2325,11 @@ impl Router {
                 if was_available != worker.is_available() {
                     self.worker_registry.notify_worker_state_change();
                 }
-                if is_retryable_status(status) && kv_ops.is_some() {
+                if is_retryable_status(status)
+                    && (kv_ops.is_some()
+                        || (self.policy_registry.session_affinity().is_enabled()
+                            && crate::session_affinity::SessionAffinity::applies(policy.name())))
+                {
                     failed_workers.lock().push(worker.url().to_string());
                 }
 
@@ -3877,23 +3885,26 @@ impl RouterTrait for Router {
             let request_headers = Self::headers_to_request_headers(headers);
             let affinity = self.policy_registry.session_affinity();
             affinity
-                .route(session_key.as_deref(), &workers, &[], |counts| {
-                    Self::affinity_first_pick(
-                        policy.as_ref(),
-                        &workers,
-                        &[],
-                        counts,
-                        session_key
-                            .as_deref()
-                            .unwrap_or(request_text.as_deref().unwrap_or("")),
-                        request_text.as_deref(),
-                        request_headers.as_ref(),
-                        request_tokens,
-                        model_id,
-                        lora_name,
-                        cache_salt,
-                    )
-                })
+                .route(
+                    session_key.as_deref(),
+                    &workers,
+                    &[],
+                    policy.name() == "least_load",
+                    |counts| {
+                        Self::affinity_first_pick(
+                            policy.as_ref(),
+                            &workers,
+                            &[],
+                            counts,
+                            request_text.as_deref(),
+                            request_headers.as_ref(),
+                            request_tokens,
+                            model_id,
+                            lora_name,
+                            cache_salt,
+                        )
+                    },
+                )
                 .and_then(|(idx, outcome)| {
                     workers.get(idx).cloned().map(|worker| {
                         if outcome == crate::session_affinity::AffinityOutcome::StickyHit {
@@ -8527,6 +8538,197 @@ mod tests {
             method1, method2,
             "Both header conversion methods should produce identical results"
         );
+    }
+
+    async fn spawn_chat_worker(
+        status: StatusCode,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::{routing::get, routing::post, Router as AxumRouter};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = hits.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = AxumRouter::new()
+            .route("/health", get(|| async { StatusCode::OK }))
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let counted = counted.clone();
+                    async move {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        status.into_response()
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (url, hits, server)
+    }
+
+    fn hard_round_robin_config() -> crate::config::RouterConfig {
+        use crate::config::{PolicyConfig, RetryConfig, RouterConfig, SessionAffinityMode};
+        RouterConfig {
+            policy: PolicyConfig::RoundRobin,
+            session_affinity: SessionAffinityMode::Hard,
+            disable_circuit_breaker: true,
+            retry: RetryConfig {
+                max_retries: 3,
+                initial_backoff_ms: 0,
+                max_backoff_ms: 0,
+                jitter_factor: 0.0,
+                ..RetryConfig::default()
+            },
+            worker_startup_timeout_secs: 5,
+            worker_startup_check_interval_secs: 1,
+            ..RouterConfig::default()
+        }
+    }
+
+    fn session_header(id: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", id.parse().unwrap());
+        headers
+    }
+
+    fn chat_request() -> ChatCompletionRequest {
+        serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn hard_affinity_follows_policy_and_mode() {
+        use crate::config::{PolicyConfig, RouterConfig, RoutingMode, SessionAffinityMode};
+
+        let regular = RouterConfig {
+            policy: PolicyConfig::RoundRobin,
+            session_affinity: SessionAffinityMode::Hard,
+            ..RouterConfig::default()
+        };
+        let ctx = crate::server::AppContext::new(regular, Client::new(), 10, None, vec![]).unwrap();
+        assert!(ctx.policy_registry.session_affinity().is_enabled());
+
+        let owned = RouterConfig {
+            policy: PolicyConfig::StickyLeastLoaded,
+            session_affinity: SessionAffinityMode::Hard,
+            ..RouterConfig::default()
+        };
+        let ctx = crate::server::AppContext::new(owned, Client::new(), 10, None, vec![]).unwrap();
+        assert!(!ctx.policy_registry.session_affinity().is_enabled());
+
+        let pd = RouterConfig {
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![("http://prefill:8000".to_string(), None)],
+                decode_urls: vec!["http://decode:8000".to_string()],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            policy: PolicyConfig::RoundRobin,
+            session_affinity: SessionAffinityMode::Hard,
+            ..RouterConfig::default()
+        };
+        let ctx = crate::server::AppContext::new(pd, Client::new(), 10, None, vec![]).unwrap();
+        assert!(!ctx.policy_registry.session_affinity().is_enabled());
+    }
+
+    #[tokio::test]
+    async fn typed_path_keeps_one_session_on_one_worker() {
+        let (first_url, first_hits, first_server) = spawn_chat_worker(StatusCode::OK).await;
+        let (second_url, second_hits, second_server) = spawn_chat_worker(StatusCode::OK).await;
+        let (router, ctx) = start_router(
+            hard_round_robin_config(),
+            vec![first_url.clone(), second_url.clone()],
+        )
+        .await;
+        let headers = session_header("s1");
+        let request = chat_request();
+        for _ in 0..2 {
+            let response = router
+                .route_typed_request(Some(&headers), &request, "/v1/chat/completions", None)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let hits = [
+            (first_url.as_str(), first_hits.load(Ordering::SeqCst)),
+            (second_url.as_str(), second_hits.load(Ordering::SeqCst)),
+        ];
+        assert_eq!(hits.iter().map(|(_, hits)| *hits).sum::<usize>(), 2);
+        let pinned = hits.iter().find(|(_, hits)| *hits == 2).unwrap().0;
+        let other = hits.iter().find(|(_, hits)| *hits == 0).unwrap().0;
+        assert_eq!(
+            ctx.policy_registry
+                .session_affinity()
+                .active_sessions(pinned),
+            1
+        );
+        assert_eq!(
+            ctx.policy_registry
+                .session_affinity()
+                .active_sessions(other),
+            0
+        );
+        ctx.policy_registry.finish_session("s1");
+        assert_eq!(
+            ctx.policy_registry
+                .session_affinity()
+                .active_sessions(pinned),
+            0
+        );
+        first_server.abort();
+        second_server.abort();
+    }
+
+    #[tokio::test]
+    async fn typed_retry_leaves_the_pin_and_uses_another_worker() {
+        let (failed_url, failed_hits, failed_server) =
+            spawn_chat_worker(StatusCode::SERVICE_UNAVAILABLE).await;
+        let (router, ctx) = start_router(hard_round_robin_config(), vec![failed_url.clone()]).await;
+        let headers = session_header("s1");
+        let request = chat_request();
+        let first = router
+            .route_typed_request(Some(&headers), &request, "/v1/chat/completions", None)
+            .await;
+        assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            ctx.policy_registry
+                .session_affinity()
+                .active_sessions(&failed_url),
+            1
+        );
+
+        let (healthy_url, healthy_hits, healthy_server) = spawn_chat_worker(StatusCode::OK).await;
+        router.add_worker(&healthy_url).await.unwrap();
+        let second = router
+            .route_typed_request(Some(&headers), &request, "/v1/chat/completions", None)
+            .await;
+        assert_eq!(second.status(), StatusCode::OK);
+        assert!(failed_hits.load(Ordering::SeqCst) >= 2);
+        assert_eq!(healthy_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            ctx.policy_registry
+                .session_affinity()
+                .active_sessions(&failed_url),
+            1
+        );
+        assert_eq!(
+            ctx.policy_registry
+                .session_affinity()
+                .active_sessions(&healthy_url),
+            0
+        );
+        failed_server.abort();
+        healthy_server.abort();
     }
 
     /// Helper: start a minimal mock server that responds 200 on /health.
