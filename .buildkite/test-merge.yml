@@ -95,4 +95,4 @@ steps:
     shared_gpu_timeout_in_minutes: 89
     depends_on: "upload-merge-pipeline"
     artifact_paths:
-      - "target/ci-logs/moriio-rdma-smoke/*"
+      - "target/ci-logs/moriio-rdma-smoke*/*.log"

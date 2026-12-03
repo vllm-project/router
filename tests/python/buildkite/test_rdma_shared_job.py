@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 import pytest
+import yaml
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 ROOT = Path(__file__).resolve().parents[3]
@@ -43,7 +44,7 @@ def test_harness_uses_both_node_grants_and_keeps_legacy_arguments(tmp_path, shar
         "PATH": str(tmp_path) + ":" + os.environ["PATH"],
         "CALLS": str(calls),
         "ROUTER_BIN": str(router),
-        "LOG_DIR": str(tmp_path / "logs"),
+        "LOG_DIR": str(tmp_path / "target/ci-logs/moriio-rdma-smoke"),
         "SMOKE_ONLY": "true",
         "RUN_PD_LIFECYCLE": "false",
         "HF_CACHE_DIR": str(tmp_path),
@@ -88,6 +89,23 @@ EVAL_DOCKER_ARGS=(--label=amd-ci-lease=p --cpus=1 --memory=2147483648)
         timeout=15,
     )
     assert result.returncode == 0, result.stderr
+    workflow = yaml.safe_load((ROOT / ".buildkite/test-merge.yml").read_text())
+    smoke = next(
+        s for s in workflow["steps"] if s.get("key") == "pd-disagg-moriio-rdma-smoke"
+    )
+    artifacts = {
+        p for pattern in smoke["artifact_paths"] for p in tmp_path.glob(pattern)
+    }
+    log_dir = Path(env["LOG_DIR"] + ("-leased-p" if shared else ""))
+    assert {
+        log_dir / name for name in ("prefill.log", "decode.log", "router.log")
+    } <= artifacts
+    # Smoke only collects logs, never a stale lifecycle success report.
+    stale = log_dir / "pd-lifecycle.json"
+    stale.write_text('{"passed": true}')
+    assert all(
+        stale not in tmp_path.glob(pattern) for pattern in smoke["artifact_paths"]
+    )
     recorded = [json.loads(line) for line in calls.read_text().splitlines()]
     servers = [(host, args) for host, args in recorded if "serve" in args]
     assert len(servers) == 2
