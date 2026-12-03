@@ -1,4 +1,4 @@
-"""Pytest marks for selecting CI hardware (NVIDIA L4, AMD MI300X).
+"""Pytest marks for selecting the hardware registered in pytest.ini.
 
 Importing this module needs only the standard library. ``pytest`` and
 ``torch`` are imported inside the decorators and the platform probes so
