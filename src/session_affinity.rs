@@ -46,8 +46,10 @@ struct Binder {
     aborted: AtomicBool,
 }
 
+/// Ordinary-session table for this module: pins, per-worker counts,
+/// per-key binders, the deadline index, and the finish index.
 #[derive(Debug, Default)]
-struct State {
+struct SessionStore {
     pins: HashMap<String, Pin>,
     counts: HashMap<String, usize>,
     /// One lock per key so two first requests for that key cannot both bind.
@@ -59,7 +61,7 @@ struct State {
     by_identity: BTreeMap<String, HashSet<String>>,
 }
 
-impl State {
+impl SessionStore {
     fn binder(&mut self, key: &str) -> Arc<Binder> {
         if let Some(binder) = self.binders.get(key) {
             return Arc::clone(binder);
@@ -143,7 +145,7 @@ fn unescape_segment(segment: &str) -> String {
 pub struct SessionAffinity {
     enabled: bool,
     ttl: Duration,
-    state: Mutex<State>,
+    store: Mutex<SessionStore>,
 }
 
 impl SessionAffinity {
@@ -151,7 +153,7 @@ impl SessionAffinity {
         Self {
             enabled: false,
             ttl: Duration::from_secs(7200),
-            state: Mutex::new(State::default()),
+            store: Mutex::new(SessionStore::default()),
         }
     }
 
@@ -159,7 +161,7 @@ impl SessionAffinity {
         Self {
             enabled: true,
             ttl: Duration::from_secs(ttl_secs),
-            state: Mutex::new(State::default()),
+            store: Mutex::new(SessionStore::default()),
         }
     }
 
@@ -176,7 +178,7 @@ impl SessionAffinity {
     }
 
     pub fn active_sessions(&self, url: &str) -> usize {
-        self.state
+        self.store
             .lock()
             .unwrap()
             .counts
@@ -190,20 +192,20 @@ impl SessionAffinity {
         if !self.enabled {
             return 0;
         }
-        let mut state = self.state.lock().unwrap();
+        let mut store = self.store.lock().unwrap();
         let mut released = 0;
-        for key in state.keys_of_session(session_id) {
-            if let Some(binder) = state.binders.remove(&key) {
+        for key in store.keys_of_session(session_id) {
+            if let Some(binder) = store.binders.remove(&key) {
                 binder.aborted.store(true, Ordering::Release);
             }
-            if let Some(pin) = state.pins.remove(&key) {
-                state
+            if let Some(pin) = store.pins.remove(&key) {
+                store
                     .expiry
                     .remove(&(deadline(pin.last_access, self.ttl), key.clone()));
-                decrement(&mut state.counts, &pin.url);
+                decrement(&mut store.counts, &pin.url);
                 released += 1;
             }
-            state.reindex(&key);
+            store.reindex(&key);
         }
         released
     }
@@ -227,8 +229,8 @@ impl SessionAffinity {
         }
         let Some(key) = key.filter(|key| !key.is_empty()) else {
             {
-                let mut state = self.state.lock().unwrap();
-                evict_expired(&mut state, self.ttl, Instant::now());
+                let mut store = self.store.lock().unwrap();
+                evict_expired(&mut store, self.ttl, Instant::now());
             }
             // An unkeyed request never takes a pin. Only least_load reads a
             // load here, and that load is the worker's in-flight count.
@@ -242,42 +244,42 @@ impl SessionAffinity {
         };
 
         let binder = {
-            let mut state = self.state.lock().unwrap();
-            evict_expired(&mut state, self.ttl, Instant::now());
-            state.binder(key)
+            let mut store = self.store.lock().unwrap();
+            evict_expired(&mut store, self.ttl, Instant::now());
+            store.binder(key)
         };
         let _bind = binder.lock.lock().unwrap();
 
         let now = Instant::now();
         {
-            let mut state = self.state.lock().unwrap();
-            evict_expired(&mut state, self.ttl, now);
-            if let Some(url) = live_url(&state, key, workers) {
+            let mut store = self.store.lock().unwrap();
+            evict_expired(&mut store, self.ttl, now);
+            if let Some(url) = live_url(&store, key, workers) {
                 if excluded.iter().any(|item| item == &url) {
                     let counts = if rank_by_sessions {
-                        state.counts.clone()
+                        store.counts.clone()
                     } else {
                         HashMap::new()
                     };
-                    drop(state);
+                    drop(store);
                     let idx = first_pick(SessionCounts { counts: &counts })?;
                     return Some((idx, AffinityOutcome::RetryBypass));
                 }
                 if let Some(idx) = workers.iter().position(|worker| worker.url() == url) {
-                    touch(&mut state, key, self.ttl, now);
+                    touch(&mut store, key, self.ttl, now);
                     return Some((idx, AffinityOutcome::StickyHit));
                 }
             }
         }
 
         let (counts, had_pin) = {
-            let state = self.state.lock().unwrap();
+            let store = self.store.lock().unwrap();
             let counts = if rank_by_sessions {
-                state.counts.clone()
+                store.counts.clone()
             } else {
                 HashMap::new()
             };
-            (counts, state.pins.contains_key(key))
+            (counts, store.pins.contains_key(key))
         };
         let Some(idx) = first_pick(SessionCounts { counts: &counts }) else {
             drop(_bind);
@@ -309,16 +311,16 @@ impl SessionAffinity {
 
     /// Returns false when `finish_session` already aborted this binder.
     fn store(&self, binder: &Binder, key: &str, url: &str, now: Instant) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut store = self.store.lock().unwrap();
         if binder.aborted.load(Ordering::Acquire) {
             return false;
         }
-        if let Some(previous) = state.pins.get(key).map(|pin| pin.last_access) {
-            state
+        if let Some(previous) = store.pins.get(key).map(|pin| pin.last_access) {
+            store
                 .expiry
                 .remove(&(deadline(previous, self.ttl), key.to_string()));
         }
-        if let Some(previous) = state.pins.insert(
+        if let Some(previous) = store.pins.insert(
             key.to_string(),
             Pin {
                 url: url.to_string(),
@@ -326,16 +328,16 @@ impl SessionAffinity {
             },
         ) {
             if previous.url != url {
-                decrement(&mut state.counts, &previous.url);
-                *state.counts.entry(url.to_string()).or_insert(0) += 1;
+                decrement(&mut store.counts, &previous.url);
+                *store.counts.entry(url.to_string()).or_insert(0) += 1;
             }
         } else {
-            *state.counts.entry(url.to_string()).or_insert(0) += 1;
+            *store.counts.entry(url.to_string()).or_insert(0) += 1;
         }
-        state
+        store
             .expiry
             .insert((deadline(now, self.ttl), key.to_string()), ());
-        state.reindex(key);
+        store.reindex(key);
         true
     }
 
@@ -343,7 +345,7 @@ impl SessionAffinity {
     /// pins, so nothing else would ever drop it.
     fn drop_unused_binder(&self, key: &str, binder: Arc<Binder>) {
         drop(binder);
-        self.state.lock().unwrap().release_idle_binder(key);
+        self.store.lock().unwrap().release_idle_binder(key);
     }
 }
 
@@ -354,8 +356,8 @@ fn worker_loads(workers: &[Arc<dyn Worker>]) -> HashMap<String, usize> {
         .collect()
 }
 
-fn live_url(state: &State, key: &str, workers: &[Arc<dyn Worker>]) -> Option<String> {
-    let pin = state.pins.get(key)?;
+fn live_url(store: &SessionStore, key: &str, workers: &[Arc<dyn Worker>]) -> Option<String> {
+    let pin = store.pins.get(key)?;
     let live = workers
         .iter()
         .any(|worker| worker.url() == pin.url && worker.is_healthy() && worker.is_available());
@@ -366,35 +368,35 @@ fn deadline(last_access: Instant, ttl: Duration) -> Instant {
     last_access.checked_add(ttl).unwrap_or(last_access)
 }
 
-fn touch(state: &mut State, key: &str, ttl: Duration, now: Instant) {
-    let Some(previous) = state.pins.get(key).map(|pin| pin.last_access) else {
+fn touch(store: &mut SessionStore, key: &str, ttl: Duration, now: Instant) {
+    let Some(previous) = store.pins.get(key).map(|pin| pin.last_access) else {
         return;
     };
-    state
+    store
         .expiry
         .remove(&(deadline(previous, ttl), key.to_string()));
-    let pin = state.pins.get_mut(key).expect("pin present");
+    let pin = store.pins.get_mut(key).expect("pin present");
     pin.last_access = now;
-    state
+    store
         .expiry
         .insert((deadline(now, ttl), key.to_string()), ());
 }
 
-fn evict_expired(state: &mut State, ttl: Duration, now: Instant) {
-    while let Some((&(when, _), _)) = state.expiry.first_key_value() {
+fn evict_expired(store: &mut SessionStore, ttl: Duration, now: Instant) {
+    while let Some((&(when, _), _)) = store.expiry.first_key_value() {
         if when > now {
             break;
         }
-        let ((when, key), _) = state.expiry.pop_first().expect("expiry entry");
-        let Some(previous) = state.pins.get(&key).map(|pin| pin.last_access) else {
+        let ((when, key), _) = store.expiry.pop_first().expect("expiry entry");
+        let Some(previous) = store.pins.get(&key).map(|pin| pin.last_access) else {
             continue;
         };
         if deadline(previous, ttl) != when {
             continue;
         }
-        let pin = state.pins.remove(&key).expect("pin present");
-        decrement(&mut state.counts, &pin.url);
-        state.release_idle_binder(&key);
+        let pin = store.pins.remove(&key).expect("pin present");
+        decrement(&mut store.counts, &pin.url);
+        store.release_idle_binder(&key);
     }
 }
 
@@ -432,11 +434,11 @@ mod tests {
     }
 
     fn assert_index_matches(affinity: &SessionAffinity) {
-        let state = affinity.state.lock().unwrap();
-        let indexed: HashSet<&String> = state.by_identity.values().flatten().collect();
-        let held: HashSet<&String> = state.pins.keys().chain(state.binders.keys()).collect();
+        let store = affinity.store.lock().unwrap();
+        let indexed: HashSet<&String> = store.by_identity.values().flatten().collect();
+        let held: HashSet<&String> = store.pins.keys().chain(store.binders.keys()).collect();
         assert_eq!(indexed, held);
-        for (identity, keys) in &state.by_identity {
+        for (identity, keys) in &store.by_identity {
             assert!(!keys.is_empty());
             assert!(keys.iter().all(|key| &identity_of(key) == identity));
         }
@@ -580,10 +582,10 @@ mod tests {
             .unwrap();
         assert_eq!(idx, 1);
         assert_eq!(affinity.active_sessions("http://w0:8000"), 0);
-        let state = affinity.state.lock().unwrap();
-        assert!(!state.binders.contains_key("a"));
-        assert!(state.binders.contains_key("b"));
-        assert!(state.pins.contains_key("b"));
+        let store = affinity.store.lock().unwrap();
+        assert!(!store.binders.contains_key("a"));
+        assert!(store.binders.contains_key("b"));
+        assert!(store.pins.contains_key("b"));
     }
 
     #[test]
@@ -650,9 +652,9 @@ mod tests {
         assert_eq!((idx, outcome), (0, AffinityOutcome::NoSession));
         assert_eq!(affinity.active_sessions("http://w0:8000"), 0);
         {
-            let state = affinity.state.lock().unwrap();
-            assert!(state.pins.is_empty());
-            assert!(state.binders.is_empty());
+            let store = affinity.store.lock().unwrap();
+            assert!(store.pins.is_empty());
+            assert!(store.binders.is_empty());
         }
         let workers = pool(&["http://w0:8000", "http://w1:8000"]);
         let (idx, outcome) = affinity
@@ -670,9 +672,9 @@ mod tests {
                 .route(Some(&format!("miss-{i}")), &workers, &[], false, |_| None)
                 .is_none());
         }
-        let state = affinity.state.lock().unwrap();
-        assert!(state.binders.is_empty());
-        assert!(state.pins.is_empty());
+        let store = affinity.store.lock().unwrap();
+        assert!(store.binders.is_empty());
+        assert!(store.pins.is_empty());
     }
 
     #[test]
@@ -696,7 +698,7 @@ mod tests {
             affinity.active_sessions("http://w0:8000") + affinity.active_sessions("http://w1:8000"),
             200
         );
-        assert_eq!(affinity.state.lock().unwrap().expiry.len(), 200);
+        assert_eq!(affinity.store.lock().unwrap().expiry.len(), 200);
     }
 
     #[test]
@@ -736,9 +738,9 @@ mod tests {
             .route(Some("s0"), &workers, &[], false, |_| Some(0))
             .unwrap();
         let before = {
-            let state = affinity.state.lock().unwrap();
-            let pin = &state.pins["s0"];
-            (pin.last_access, state.expiry.keys().next().unwrap().0)
+            let store = affinity.store.lock().unwrap();
+            let pin = &store.pins["s0"];
+            (pin.last_access, store.expiry.keys().next().unwrap().0)
         };
         std::thread::sleep(Duration::from_millis(30));
         affinity
@@ -746,11 +748,11 @@ mod tests {
                 panic!("policy called again")
             })
             .unwrap();
-        let state = affinity.state.lock().unwrap();
-        let pin = &state.pins["s0"];
+        let store = affinity.store.lock().unwrap();
+        let pin = &store.pins["s0"];
         assert!(pin.last_access > before.0);
-        assert_eq!(state.expiry.len(), 1);
-        let deadline_at = state.expiry.keys().next().unwrap().0;
+        assert_eq!(store.expiry.len(), 1);
+        let deadline_at = store.expiry.keys().next().unwrap().0;
         assert!(deadline_at > before.1);
         assert_eq!(deadline_at, deadline(pin.last_access, affinity.ttl));
     }
@@ -833,12 +835,12 @@ mod tests {
         assert_eq!(affinity.finish_session("task-1"), 0);
         assert_eq!(affinity.active_sessions("http://w0:8000"), 1008);
         assert_index_matches(&affinity);
-        let state = affinity.state.lock().unwrap();
+        let store = affinity.store.lock().unwrap();
         for id in ["task-10", "task-1;x", "task-1-a", "task-"] {
-            assert_eq!(state.by_identity[id].len(), 2, "{id}");
+            assert_eq!(store.by_identity[id].len(), 2, "{id}");
         }
-        assert!(!state.by_identity.contains_key("task-1"));
-        assert!(!state.by_identity.contains_key("task-1:lead:tool"));
+        assert!(!store.by_identity.contains_key("task-1"));
+        assert!(!store.by_identity.contains_key("task-1:lead:tool"));
     }
 
     #[test]
@@ -854,13 +856,13 @@ mod tests {
                 .is_none());
         }
         assert_index_matches(&affinity);
-        assert_eq!(affinity.state.lock().unwrap().by_identity.len(), 8);
+        assert_eq!(affinity.store.lock().unwrap().by_identity.len(), 8);
         std::thread::sleep(Duration::from_millis(1100));
         affinity
             .route(None, &workers, &[], false, |_| Some(0))
             .unwrap();
         assert_index_matches(&affinity);
-        assert!(affinity.state.lock().unwrap().by_identity.is_empty());
+        assert!(affinity.store.lock().unwrap().by_identity.is_empty());
     }
 
     #[test]
