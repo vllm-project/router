@@ -27,11 +27,13 @@ impl PowerOfTwoPolicy {
 
     fn get_worker_load(&self, worker: &dyn Worker) -> isize {
         if worker.connection_mode() == crate::core::ConnectionMode::Grpc {
-            let load = worker
+            let local = worker.load();
+            let reported = worker
                 .load_state()
-                .and_then(|state| state.reported_load(std::time::Instant::now()))
-                .unwrap_or_else(|| worker.load());
-            return isize::try_from(load).unwrap_or(isize::MAX);
+                .and_then(|state| state.reported_load(std::time::Instant::now()));
+            // The last scrape may not include requests admitted since then.
+            return isize::try_from(reported.map_or(local, |load| load.max(local)))
+                .unwrap_or(isize::MAX);
         }
         // First check cached loads (from external monitoring)
         if let Ok(loads) = self.cached_loads.read() {
@@ -202,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn grpc_reports_override_local_load_only_until_they_expire() {
+    fn grpc_reports_fall_back_to_local_load_when_expired_or_missing() {
         use std::time::{Duration, Instant};
 
         let policy = PowerOfTwoPolicy::new();
@@ -223,13 +225,42 @@ mod tests {
         second.set_reported_load(Some((0, expires)), &topology);
         assert_eq!(policy.select_worker(&workers, None), Some(1));
 
-        // A reported zero still wins even when the router has admitted requests.
         workers[1].increment_load();
         first.set_reported_load(Some((5, Instant::now())), &topology);
-        assert_eq!(policy.get_worker_load(workers[0].as_ref()), 0);
-        assert_eq!(policy.get_worker_load(workers[1].as_ref()), 0);
-        second.set_reported_load(None, &topology);
         assert_eq!(policy.select_worker(&workers, None), Some(0));
+        second.set_reported_load(None, &topology);
+        assert_eq!(policy.get_worker_load(workers[1].as_ref()), 1);
+    }
+
+    #[test]
+    fn grpc_power_of_two_accounts_for_repeated_admissions_between_scrapes() {
+        use std::time::{Duration, Instant};
+
+        let policy = PowerOfTwoPolicy::new();
+        let workers: [Arc<dyn Worker>; 2] = ["grpc://a:50051", "grpc://b:50051"]
+            .map(|url| Arc::new(BasicWorker::new(url.into(), WorkerType::Regular)) as _);
+        let epoch = Arc::new(());
+        let topology = Arc::downgrade(&epoch);
+        let expires = Instant::now() + Duration::from_secs(60);
+        for (worker, count) in workers.iter().zip([0, 2]) {
+            worker
+                .load_state()
+                .unwrap()
+                .set_reported_load(Some((count, expires)), &topology);
+        }
+
+        for _ in 0..2 {
+            let selected = policy.select_worker(&workers, None).unwrap();
+            assert_eq!(selected, 0);
+            workers[selected].increment_load();
+        }
+
+        // Either worker can win the tie. If A wins, its next admission
+        // makes B strictly less loaded without another scrape.
+        if policy.select_worker(&workers, None).unwrap() == 0 {
+            workers[0].increment_load();
+            assert_eq!(policy.select_worker(&workers, None), Some(1));
+        }
     }
 
     #[test]

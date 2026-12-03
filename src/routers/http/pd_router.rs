@@ -2860,18 +2860,41 @@ mod admission_tests {
             }
         }
         let policy = crate::policies::PowerOfTwoPolicy::new();
-        let selected = select_pd_pair(
-            &Loads::new(),
-            &prefills,
-            &decodes,
-            &policy,
-            &policy,
-            &context(),
-            true,
-        )
-        .unwrap();
+        let select = |loads: &Loads| {
+            select_pd_pair(
+                loads,
+                &prefills,
+                &decodes,
+                &policy,
+                &policy,
+                &context(),
+                true,
+            )
+            .unwrap()
+        };
+        let selected = select(&Loads::new());
         assert_eq!(selected.prefill.worker_index, 1);
         assert_eq!(selected.decode.worker_index, 0);
+
+        let loads = Loads::from([
+            (
+                (Stage::Prefill, PdEndpoint::for_worker(prefills[1].as_ref())),
+                PdLoadSample {
+                    prefill_requests: 9,
+                    ..Default::default()
+                },
+            ),
+            (
+                (Stage::Decode, PdEndpoint::for_worker(decodes[0].as_ref())),
+                PdLoadSample {
+                    pending_decode_requests: 6,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let selected = select(&loads);
+        assert_eq!(selected.prefill.worker_index, 0);
+        assert_eq!(selected.decode.worker_index, 1);
     }
 
     #[cfg(all(feature = "cpu", feature = "ready"))]

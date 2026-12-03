@@ -80,10 +80,15 @@ gauges at zero even while a worker is serving requests.
 For regular, prefill, and decode workers, reported load is the number of
 running plus waiting requests. A candidate pinned to a DP rank uses that
 rank's count; an unpinned candidate uses the total across the engines reported
-by its endpoint. If scraping is disabled or a sample is unavailable, invalid,
-or expired, the router uses that worker's local in-flight counter. It also
-uses local counts when different gRPC ports on one host map to the same
-metrics address or the configured metrics port is a gRPC port on that host.
+by its endpoint.
+
+A worker can report zero while requests the router has already assigned
+are still in flight. `power_of_two` uses the router's own in-flight count
+as a minimum, so a report cannot make the worker look idle in that case.
+If scraping is disabled or a sample is unavailable, invalid, or expired,
+the router uses only its local count for that worker. It also uses local
+counts when different gRPC ports on one host map to the same metrics address
+or the configured metrics port is a gRPC port on that host.
 Adding, replacing, or removing a gRPC worker invalidates reports for that
 host until the next successful scrape.
 
