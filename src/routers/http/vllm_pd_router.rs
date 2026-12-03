@@ -1003,6 +1003,7 @@ impl VllmPDRouter {
 
     /// Inspect physical entries in lifecycle tests, including retired entries.
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn get_nixl_info(&self, prefill_url: &str, dp_rank: Option<usize>) -> Option<Value> {
         let info = self.nixl_prefill_info.read().unwrap();
         let per_rank = info.get(prefill_url)?;
