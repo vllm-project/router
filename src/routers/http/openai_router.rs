@@ -233,8 +233,8 @@ impl super::super::RouterTrait for OpenAIRouter {
             return (StatusCode::SERVICE_UNAVAILABLE, "Circuit breaker open").into_response();
         }
 
-        // Serialize request body, removing VLLM-only fields
-        let mut payload = match serde_json::to_value(body) {
+        // Preserve sampling and extension fields for OpenAI-compatible upstreams.
+        let payload = match serde_json::to_value(body) {
             Ok(v) => v,
             Err(e) => {
                 return (
@@ -244,29 +244,6 @@ impl super::super::RouterTrait for OpenAIRouter {
                     .into_response();
             }
         };
-        if let Some(obj) = payload.as_object_mut() {
-            for key in [
-                "top_k",
-                "min_p",
-                "min_tokens",
-                "regex",
-                "ebnf",
-                "stop_token_ids",
-                "no_stop_trim",
-                "ignore_eos",
-                "continue_final_message",
-                "skip_special_tokens",
-                "lora_path",
-                "session_params",
-                "separate_reasoning",
-                "stream_reasoning",
-                "chat_template_kwargs",
-                "return_hidden_states",
-                "repetition_penalty",
-            ] {
-                obj.remove(key);
-            }
-        }
 
         let url = format!("{}/v1/chat/completions", self.base_url);
         let mut req = self.client.post(&url).json(&payload);

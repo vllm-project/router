@@ -253,6 +253,72 @@ async fn test_openai_router_chat_completion_with_mock() {
     assert!(!chat_response["choices"].as_array().unwrap().is_empty());
 }
 
+/// OpenAI-compatible upstreams may support the same sampling extensions as vLLM.
+#[tokio::test]
+async fn test_openai_router_preserves_sampling_and_extension_fields() {
+    let mock_server = MockOpenAIServer::new().await;
+    mock_server.clear_captured_requests();
+    let router = OpenAIRouter::new(mock_server.base_url(), None)
+        .await
+        .unwrap();
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "gpt-3.5-turbo",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "top_k": 40,
+        "min_p": 0.05,
+        "min_tokens": 8,
+        "repetition_penalty": 1.1,
+        "regex": "[a-z]+",
+        "ebnf": "root ::= [a-z]+",
+        "stop_token_ids": [13],
+        "no_stop_trim": true,
+        "ignore_eos": true,
+        "continue_final_message": true,
+        "skip_special_tokens": false,
+        "lora_path": "/models/customer-lora",
+        "session_params": {"session_id": "customer-session"},
+        "separate_reasoning": false,
+        "stream_reasoning": false,
+        "chat_template_kwargs": {"enable_thinking": false},
+        "return_hidden_states": true,
+        "custom_extension": {"preserve": [1, 2, 3]}
+    }))
+    .unwrap();
+
+    let response = router.route_chat(None, &request, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let captured = mock_server.captured_requests();
+    assert_eq!(captured.len(), 1);
+    let body = &captured[0].body;
+    for key in [
+        "top_k",
+        "min_p",
+        "min_tokens",
+        "repetition_penalty",
+        "regex",
+        "ebnf",
+        "stop_token_ids",
+        "no_stop_trim",
+        "ignore_eos",
+        "continue_final_message",
+        "skip_special_tokens",
+        "lora_path",
+        "session_params",
+        "separate_reasoning",
+        "stream_reasoning",
+        "chat_template_kwargs",
+        "return_hidden_states",
+        "custom_extension",
+    ] {
+        assert_eq!(
+            body.get(key),
+            serde_json::to_value(&request).unwrap().get(key),
+            "upstream field {key} was changed"
+        );
+    }
+}
+
 /// Test full E2E flow with Axum server
 #[tokio::test]
 async fn test_openai_e2e_with_server() {
