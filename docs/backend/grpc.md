@@ -85,6 +85,9 @@ by its endpoint.
 A worker can report zero while requests the router has already assigned
 are still in flight. `power_of_two` uses the router's own in-flight count
 as a minimum, so a report cannot make the worker look idle in that case.
+New assignments do not increase the score while the report is higher
+than the local count. If a scrape fails, the router keeps the last good
+report until it expires.
 If scraping is disabled or a sample is unavailable, invalid, or expired,
 the router uses only its local count for that worker. It also uses local
 counts when different gRPC ports on one host map to the same metrics address

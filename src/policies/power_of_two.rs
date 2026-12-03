@@ -264,6 +264,23 @@ mod tests {
     }
 
     #[test]
+    fn grpc_power_of_two_keeps_a_report_above_the_local_floor() {
+        use std::time::{Duration, Instant};
+
+        let policy = PowerOfTwoPolicy::new();
+        let worker = BasicWorker::new("grpc://a:50051".into(), WorkerType::Regular);
+        let epoch = Arc::new(());
+        worker.load_state().unwrap().set_reported_load(
+            Some((5, Instant::now() + Duration::from_secs(60))),
+            &Arc::downgrade(&epoch),
+        );
+        for _ in 0..3 {
+            worker.increment_load();
+        }
+        assert_eq!(policy.get_worker_load(&worker), 5);
+    }
+
+    #[test]
     fn test_power_of_two_single_worker() {
         let policy = PowerOfTwoPolicy::new();
         let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(BasicWorker::new(

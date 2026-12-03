@@ -76,7 +76,12 @@ impl GrpcLoadMonitor {
             .for_each_concurrent(8, |(url, group)| async move {
                 let expires_at = Instant::now().checked_add(self.interval.saturating_mul(2));
                 let loads = if group.has_consumer && !group.ambiguous {
-                    load_metrics::scrape(&self.client, &url, timeout).await
+                    // Keep the previous report and its deadline on a failed scrape.
+                    let Some(loads) = load_metrics::scrape(&self.client, &url, timeout).await
+                    else {
+                        return;
+                    };
+                    Some(loads)
                 } else {
                     None
                 };
@@ -167,6 +172,8 @@ mod tests {
             vllm:num_requests_waiting{engine=\"0\"} 2\n\
             vllm:num_requests_running{engine=\"1\"} 5\n\
             vllm:num_requests_waiting{engine=\"1\"} 0\n";
+        const UPDATED_METRICS: &str = "vllm:num_requests_running 9\n\
+            vllm:num_requests_waiting 0\n";
         let probes = Arc::new(AtomicUsize::new(0));
         let app = Router::new()
             .route(
@@ -178,10 +185,10 @@ mod tests {
                         let other_host = headers
                             .get("host")
                             .is_some_and(|host| host.as_bytes().starts_with(b"localhost:"));
-                        if probe < 2 || other_host {
-                            (StatusCode::OK, METRICS)
-                        } else {
-                            (StatusCode::SERVICE_UNAVAILABLE, "")
+                        match (probe < 2, other_host) {
+                            (true, _) => (StatusCode::OK, METRICS),
+                            (false, true) => (StatusCode::OK, UPDATED_METRICS),
+                            (false, false) => (StatusCode::SERVICE_UNAVAILABLE, ""),
                         }
                     },
                 ),
@@ -215,9 +222,10 @@ mod tests {
             .await;
         assert_eq!(probes.load(Ordering::Relaxed), 0);
         let policies = power_of_two();
+        let mut original_expiry_upper_bound = Instant::now();
         for (round, expected) in [
             [Some(8), Some(5), Some(3), Some(8)],
-            [None, None, None, Some(8)],
+            [Some(8), Some(5), Some(3), Some(9)],
         ]
         .into_iter()
         .enumerate()
@@ -229,6 +237,18 @@ mod tests {
                 assert_eq!(worker.load(), 1);
             }
             assert_eq!(probes.load(Ordering::Relaxed), 2 * (round + 1));
+            if round == 0 {
+                original_expiry_upper_bound = now + monitor.interval * 2;
+            }
+        }
+        for worker in &workers[..3] {
+            assert_eq!(
+                worker
+                    .load_state()
+                    .unwrap()
+                    .reported_load(original_expiry_upper_bound),
+                None,
+            );
         }
         server.abort();
     }
