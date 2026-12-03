@@ -20,9 +20,9 @@ Implementation: `src/program_scheduling/codex_workflow.rs` + overlay in
 | `workflow_profile_id` | constant `codex-native` |
 | `profile_version` | `x-codex-version` (major.minor pin) |
 | `model_pool` | request model (unchanged) |
-| `subagent_kind` | record `subagent_kind` → `x-openai-subagent` (not `agent_name` path, not `thread_source`) |
+| `subagent_kind` | metadata `subagent_kind` only (not `x-openai-subagent`, not `agent_name`, not `thread_source`) |
 | `request_kind` | `request_kind`, or compaction.reason/phase when `request_kind=compaction` (not `turn_trigger`) |
-| `blocks_parent` | `true` iff `parent_thread_id` present **and** ThreadSpawn (`subagent_kind=thread_spawn` or `x-openai-subagent=collab_spawn`) |
+| `blocks_parent` | `true` iff `parent_thread_id` present **and** metadata `subagent_kind=thread_spawn` |
 | `expected_resume` | `true` when `request_kind` is absent or `turn`; `false` for Codex non-Turn kinds `prewarm` / `compaction` / `memory` |
 | `step_id` / `step_bucket` | unset (scheduler auto-increments; not `window_number`) |
 
@@ -40,8 +40,8 @@ compatibility header `x-codex-turn-metadata`
 | `session-id` | `session_id` |
 | `thread-id` | `thread_id` |
 | `x-codex-parent-thread-id` / metadata `parent_thread_id` | `parent_thread_id` |
-| `x-openai-subagent` | `subagent` |
-| metadata `subagent_kind` | `subagent_kind` |
+| `x-openai-subagent` | `subagent` (parsed only; **not** used for prediction keys / `blocks_parent`) |
+| metadata `subagent_kind` | `subagent_kind` (canonical role-like key) |
 | metadata `thread_source` | `thread_source` |
 | metadata `agent_name` | `agent_name` |
 | metadata `request_kind` | `request_kind` (`turn` / `prewarm` / `compaction` / `memory`) |
@@ -51,11 +51,6 @@ compatibility header `x-codex-turn-metadata`
 | metadata `parent_turn_id` / `root_turn_id` / `turn_id` | lineage ids (stored; tree uses parent thread) |
 | metadata `sandbox_mode` | `sandbox_mode` |
 | `x-codex-version` | `codex_version` |
-
-### `x-openai-subagent` values (Codex `subagent_header_value`)
-
-`review` | `compact` | `memory_consolidation` | `collab_spawn` | `Other(label)` |
-`guardian` / `memory_consolidation` (Internal) | omitted for Cli/VSCode/…
 
 ### Optional body mirror
 
@@ -68,7 +63,6 @@ Only Codex field names (for tests / non-header clients):
       "session_id": "…",
       "thread_id": "…",
       "parent_thread_id": null,
-      "subagent": "collab_spawn",
       "subagent_kind": "thread_spawn",
       "thread_source": "subagent",
       "agent_name": "explorer",
@@ -89,6 +83,8 @@ remains a separate path (takes precedence; no Codex overlay).
 - Change histogram / EU / CVaR **algorithms** relative to AgentInfer; only the
   Codex key schema differs.
 - Stuff Codex values into AgentInfer columns (`agent_role` / `spawn_reason`).
+- Fall back to `x-openai-subagent` / `collab_spawn` for `subagent_kind` or
+  `blocks_parent` (different token than metadata `thread_spawn`; splits buckets).
 - Fall back to `agent_name` for `subagent_kind` (Codex `agent_name` is a path
   such as `/root` / `/root/worker`, not a kind token).
 - Map `thread_source` or `turn_trigger` into prediction keys (origin/launch
@@ -96,7 +92,6 @@ remains a separate path (takes precedence; no Codex overlay).
 - Pin `window_number` → `step_id` (freezes step buckets; leave unset to auto-increment).
 - Borrow AgentInfer body fields (`agentic_context.step_id`, SWE `spawn_reason`, …)
   into the Codex contract.
-- Collapse Codex tokens into a private stage enum (`collab` vs `collab_spawn`).
 - Invent `lead` / `child` roles.
 
 ## Backoff

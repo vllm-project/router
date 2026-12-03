@@ -8,15 +8,18 @@
 //!   — canonical blob `client_metadata["x-codex-turn-metadata"]` / header
 //!   `x-codex-turn-metadata` (`request_kind`, `subagent_kind`, `thread_source`,
 //!   `agent_name`, `turn_trigger`, `window_number`, `compaction`, …).
-//! - [`subagent_header_value`](https://github.com/openai/codex/blob/main/codex-rs/core/src/responses_metadata.rs)
-//!   — header `x-openai-subagent` (`review` / `compact` / `memory_consolidation` /
-//!   `collab_spawn` / `Other(label)` / Internal `guardian`…).
 //! - [`CodexResponsesRequestKind`](https://github.com/openai/codex/blob/main/codex-rs/core/src/responses_metadata.rs)
 //!   — `turn` | `prewarm` | `compaction` | `memory`.
 //! - [`SubAgentSource::kind`](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs)
-//!   — `review` | `compact` | `thread_spawn` | `memory_consolidation` | …
-//! - Compatibility headers also projected in `compatibility_headers()` in the
-//!   same `responses_metadata.rs` (`x-codex-parent-thread-id`, `x-openai-subagent`).
+//!   — metadata `subagent_kind`: `review` | `compact` | `thread_spawn` |
+//!   `memory_consolidation` | …
+//! - Parent lineage header/metadata: `x-codex-parent-thread-id` /
+//!   `parent_thread_id`.
+//!
+//! `x-openai-subagent` may still appear on the wire (Codex
+//! `subagent_header_value`, e.g. `collab_spawn` for ThreadSpawn), but this
+//! module does **not** use it for prediction keys or `blocks_parent`. Only
+//! metadata `subagent_kind` is canonical for those decisions.
 //!
 //! This module does **not** synthesize `vllm_xargs.agentic_context` and does not
 //! invent SWE role/spawn vocabularies.
@@ -57,10 +60,12 @@ pub(crate) struct CodexWorkflowRecord {
     /// Codex `parent_thread_id` / HTTP `x-codex-parent-thread-id`
     /// (`SubAgentSource::ThreadSpawn` lineage).
     pub parent_thread_id: Option<String>,
-    /// HTTP `x-openai-subagent` from Codex `subagent_header_value`.
+    /// HTTP `x-openai-subagent` (Codex `subagent_header_value`). Parsed for
+    /// observability only; **not** a prediction-key source.
     pub subagent: Option<String>,
     /// Turn-metadata `subagent_kind` ← `SubAgentSource::kind()`
     /// (`review` / `compact` / `thread_spawn` / `memory_consolidation` / …).
+    /// Canonical role-like prediction key.
     pub subagent_kind: Option<String>,
     /// Turn-metadata `thread_source` ← Codex `ThreadSource`
     /// (`user` / `subagent` / `guardian_review` / `memory_consolidation` / …).
@@ -93,12 +98,12 @@ pub(crate) struct CodexWorkflowRecord {
 /// Codex-native prediction / identity key fields (not AgentInfer names).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CodexPredictionFields {
-    /// → `ReturnTimeKey.subagent_kind` (Codex role-like token).
+    /// → `ReturnTimeKey.subagent_kind` (metadata only; never header fallback).
     pub subagent_kind: Option<String>,
     /// → `ReturnTimeKey.request_kind` (Codex stage-like token).
     pub request_kind: Option<String>,
-    /// → `blocks_parent`. Derived: ThreadSpawn child with `parent_thread_id`
-    /// (`subagent_kind=thread_spawn` or header `collab_spawn`).
+    /// → `blocks_parent`. Derived: parent thread + metadata
+    /// `subagent_kind=thread_spawn` only.
     pub blocks_parent: bool,
     /// → `expected_resume`. Derived: Codex `request_kind` is Turn (or absent)
     /// vs non-Turn kinds `prewarm` / `compaction` / `memory`.
@@ -135,21 +140,21 @@ impl CodexWorkflowRecord {
     ///
     /// | Codex key column | Codex source (priority) |
     /// | --- | --- |
-    /// | `subagent_kind` | record `subagent_kind` → `x-openai-subagent` (**not** `agent_name`, **not** `thread_source`) |
+    /// | `subagent_kind` | metadata `subagent_kind` only (**not** `x-openai-subagent`, **not** `agent_name`, **not** `thread_source`) |
     /// | `request_kind` | `request_kind`, or compaction.reason/phase when kind is compaction (**not** `turn_trigger`) |
-    /// | `blocks_parent` | ThreadSpawn + `parent_thread_id` |
+    /// | `blocks_parent` | `parent_thread_id` + metadata `subagent_kind=thread_spawn` |
     /// | `expected_resume` | `request_kind` is Turn/absent |
     /// | `step_id` | left unset (scheduler auto-increments; **not** `window_number`) |
     ///
-    /// Do **not** fall back to `agent_name`: Codex stores the canonical agent
-    /// *path* there (`/root`, `/root/worker`, …; root sessions default to
-    /// `/root`). That is lineage addressing, not a role/kind token.
+    /// Do **not** fall back to `x-openai-subagent` (`collab_spawn`, …): that
+    /// header is a parallel Codex encoding with different tokens and would
+    /// split histogram buckets. Do **not** fall back to `agent_name`: Codex
+    /// stores the canonical agent *path* there (`/root`, `/root/worker`, …).
     ///
     /// Codex references: `responses_metadata.rs`, `protocol.rs` (`SubAgentSource`).
     pub(crate) fn prediction_fields(&self) -> CodexPredictionFields {
-        // Closed Codex kinds/headers only — main root thread stays None.
-        let subagent_kind =
-            first_present(&[self.subagent_kind.as_deref(), self.subagent.as_deref()]);
+        // Metadata kind only — main root thread / header-only traffic stays None.
+        let subagent_kind = self.subagent_kind.clone();
         // Stage-like = CodexResponsesRequestKind (+ compaction subtype), not launch modality.
         let request_kind = if self.request_kind.as_deref() == Some("compaction") {
             first_present(&[
@@ -178,14 +183,11 @@ impl CodexWorkflowRecord {
         }
     }
 
-    /// Codex collab child: `SubAgentSource::ThreadSpawn` exposes `parent_thread_id`
-    /// and header `collab_spawn` / metadata `subagent_kind=thread_spawn`.
+    /// Codex ThreadSpawn child: metadata `subagent_kind=thread_spawn` + parent.
+    /// Does not treat header `x-openai-subagent=collab_spawn` as equivalent.
     fn is_thread_spawn_child(&self) -> bool {
-        if self.parent_thread_id.is_none() {
-            return false;
-        }
-        matches!(self.subagent_kind.as_deref(), Some("thread_spawn"))
-            || matches!(self.subagent.as_deref(), Some("collab_spawn"))
+        self.parent_thread_id.is_some()
+            && matches!(self.subagent_kind.as_deref(), Some("thread_spawn"))
     }
 }
 
@@ -523,7 +525,7 @@ mod tests {
         assert_eq!(record.window_number, Some(12));
 
         let fields = record.prediction_fields();
-        // Role from subagent_kind; stage from request_kind (not turn_trigger).
+        // Role from metadata subagent_kind only; header collab_spawn is ignored.
         assert_eq!(fields.subagent_kind.as_deref(), Some("thread_spawn"));
         assert_eq!(fields.request_kind.as_deref(), Some("turn"));
         assert!(fields.blocks_parent);
@@ -532,6 +534,28 @@ mod tests {
         assert_eq!(record.turn_trigger.as_deref(), Some("delegate"));
         assert_eq!(record.window_number, Some(12));
         assert_eq!(record.profile_version(), "0.173");
+    }
+
+    #[test]
+    fn openai_subagent_header_is_not_a_prediction_fallback() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CODEX_SESSION_HEADER, "s1".parse().unwrap());
+        headers.insert(CODEX_THREAD_HEADER, "child".parse().unwrap());
+        headers.insert(CODEX_PARENT_THREAD_HEADER, "lead".parse().unwrap());
+        headers.insert(CODEX_SUBAGENT_HEADER, "collab_spawn".parse().unwrap());
+        headers.insert(
+            CODEX_TURN_METADATA_HEADER,
+            r#"{"request_kind":"turn"}"#.parse().unwrap(),
+        );
+        let record = CodexWorkflowRecord::resolve(Some(&headers), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.subagent.as_deref(), Some("collab_spawn"));
+        assert!(record.subagent_kind.is_none());
+        let fields = record.prediction_fields();
+        assert!(fields.subagent_kind.is_none());
+        assert!(!fields.blocks_parent);
+        assert_eq!(fields.request_kind.as_deref(), Some("turn"));
     }
 
     #[test]
