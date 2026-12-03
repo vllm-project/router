@@ -779,6 +779,7 @@ impl ConfigValidator {
                 });
             }
         }
+        validate_pd_peer_fetch(config)?;
         // IGW mode is independent - skip other compatibility checks when enabled
         if config.enable_igw {
             return Ok(());
@@ -932,6 +933,71 @@ fn strictly_increasing_f64(values: &[f64]) -> bool {
     !values.is_empty()
         && values.iter().all(|value| value.is_finite() && *value > 0.0)
         && values.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+fn validate_pd_peer_fetch(config: &RouterConfig) -> ConfigResult<()> {
+    let Some(peer) = &config.pd_peer_fetch else {
+        return Ok(());
+    };
+    let invalid = |reason: &str| ConfigError::IncompatibleConfig {
+        reason: format!("pd_peer_fetch {reason}"),
+    };
+    let RoutingMode::VllmPrefillDecode {
+        prefill_urls,
+        decode_urls,
+        discovery_address: None,
+        prefill_policy,
+        ..
+    } = &config.mode
+    else {
+        return Err(invalid("requires static HTTP P/D workers"));
+    };
+    if config.enable_igw
+        || config.epd.is_some()
+        || config.kv_connector != KvConnector::Nixl
+        || prefill_urls
+            .iter()
+            .map(|(url, _)| url.as_str())
+            .chain(decode_urls.iter().map(String::as_str))
+            .any(crate::backend::is_grpc_url)
+        || !matches!(
+            prefill_policy.as_ref().unwrap_or(&config.policy),
+            PolicyConfig::KvAware { .. }
+        )
+    {
+        return Err(invalid(
+            "requires static HTTP NIXL P/D with kv_aware prefill",
+        ));
+    }
+    if peer.sources.len() < 2
+        || peer.min_prefix_blocks == 0
+        || !(0.0..=1.0).contains(&peer.copy_credit)
+    {
+        return Err(invalid(
+            "requires at least two sources, min_prefix_blocks > 0 and copy_credit within [0, 1]",
+        ));
+    }
+    let base = |url: &str| -> String {
+        url.rsplit_once('@')
+            .filter(|(_, rank)| rank.parse::<usize>().is_ok())
+            .map_or(url, |(base, _)| base)
+            .trim_end_matches('/')
+            .to_owned()
+    };
+    let mut addresses = std::collections::HashSet::new();
+    for (worker, address) in &peer.sources {
+        let address = PdPeerFetchConfig::control_address(address)
+            .filter(|_| {
+                prefill_urls
+                    .iter()
+                    .any(|(url, _)| base(url) == base(worker))
+            })
+            .ok_or_else(|| invalid("sources must map configured prefill URLs to P2P host:port"))?;
+        if !addresses.insert(address) {
+            return Err(invalid("requires a distinct P2P control address per rank"));
+        }
+    }
+    Ok(())
 }
 
 fn validate_pd_worker_pairs(config: &RouterConfig) -> ConfigResult<()> {
@@ -1680,6 +1746,33 @@ mod tests {
     #[test]
     fn test_pd_kv_event_sources_valid() {
         assert!(ConfigValidator::validate(&pd_config_with_static_kv_sources()).is_ok());
+    }
+
+    #[test]
+    fn pd_peer_fetch_requires_distinct_control_addresses() {
+        let mut config = pd_config_with_static_kv_sources();
+        config.kv_connector = KvConnector::Nixl;
+        let RoutingMode::VllmPrefillDecode { prefill_urls, .. } = &mut config.mode else {
+            panic!("expected P/D mode");
+        };
+        prefill_urls.push(("http://peer:8000".into(), None));
+        config.pd_peer_fetch = Some(PdPeerFetchConfig {
+            sources: std::collections::HashMap::from([
+                ("http://prefill:8000".into(), "127.0.0.1:5710".into()),
+                ("http://peer:8000".into(), "127.0.0.1:5711".into()),
+            ]),
+            ..PdPeerFetchConfig::default()
+        });
+        assert!(validate_pd_peer_fetch(&config).is_ok());
+
+        config
+            .pd_peer_fetch
+            .as_mut()
+            .unwrap()
+            .sources
+            .insert("http://peer:8000".into(), "127.0.0.1:5710".into());
+        let error = validate_pd_peer_fetch(&config).unwrap_err();
+        assert!(error.to_string().contains("distinct P2P control address"));
     }
 
     #[test]

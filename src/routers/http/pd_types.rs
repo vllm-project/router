@@ -61,6 +61,43 @@ impl PdEndpoint {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PdPeerControlAddress {
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PdPrefillPeerConfig {
+    pub sources: HashMap<PdEndpoint, PdPeerControlAddress>,
+    pub min_prefix_blocks: u32,
+    pub copy_credit: f64,
+}
+
+#[derive(Clone)]
+pub(super) struct PdPrefillPeerPlan {
+    pub source: PdEndpoint,
+    pub address: PdPeerControlAddress,
+    pub source_worker: Arc<dyn Worker>,
+    pub(super) evidence: Arc<Vec<crate::kv_index::PlacementEvidence>>,
+}
+
+impl std::fmt::Debug for PdPrefillPeerPlan {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PdPrefillPeerPlan")
+            .field("source", &self.source)
+            .field("address", &self.address)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PdPrefillPeerPlan {
+    pub(super) fn is_current(&self) -> bool {
+        !self.evidence.iter().any(|proof| proof.is_revoked())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Stage {
     Prefill,
@@ -202,6 +239,7 @@ pub struct PdRequestContext<'a> {
     pub cache_salt: Option<&'a str>,
     /// Prefill work per candidate, validated before admission ranks the workers.
     pub(super) prefill_pricing: Option<StagePricing<'a>>,
+    pub(super) prefill_peer: Option<&'a PdPrefillPeerConfig>,
     /// Marginal Decode context per candidate, validated at its own commit.
     pub(super) decode_pricing: Option<StagePricing<'a>>,
     pub route: &'a str,
@@ -230,6 +268,13 @@ impl<'a> StagePricing<'a> {
 }
 
 impl PdRequestContext<'_> {
+    pub(super) fn validated_prefill_prices(&self) -> Option<&ValidatedWorkPrices<'_>> {
+        if let Some(StagePricing::Validated(prices)) = self.prefill_pricing {
+            return Some(prices);
+        }
+        None
+    }
+
     pub(super) fn prefill_work(&self, worker_url: &str) -> Option<PrefillWorkEstimate> {
         match self.prefill_pricing {
             Some(StagePricing::Validated(prices)) => prices.prefill_work(worker_url),
@@ -267,6 +312,7 @@ pub struct StageDecision {
     /// Held binding reference for this stage's decision; the admission
     /// attempt releases it on cleanup.
     pub affinity: Option<Arc<AffinityRecord>>,
+    pub(super) prefill_peer: Option<PdPrefillPeerPlan>,
 }
 
 #[derive(Debug, Clone)]
@@ -393,6 +439,7 @@ impl PdLoadManager {
             prefill_worker: Mutex::new(None),
             decode_worker: Mutex::new(None),
             prefill_tokens: selection.prefill.new_prefill_tokens,
+            prefill_peer: selection.prefill.prefill_peer.clone(),
             decode_prompt_tokens: prompt,
             state: Mutex::new(AttemptState {
                 prefill: true,
@@ -476,6 +523,7 @@ impl PdLoadManager {
             prefill_worker: Mutex::new(None),
             decode_worker: Mutex::new(None),
             prefill_tokens: None,
+            prefill_peer: None,
             // The prompt length is unknown here, so the Decode charge is
             // unknown too and the pool stays on request counts for this
             // attempt.
@@ -522,6 +570,7 @@ struct AttemptInner {
     prefill_worker: Mutex<Option<Arc<dyn Worker>>>,
     decode_worker: Mutex<Option<Arc<dyn Worker>>>,
     prefill_tokens: Option<u64>,
+    prefill_peer: Option<PdPrefillPeerPlan>,
     /// Prompt length this attempt will hold on a Decode engine, counted once per request:
     /// the request's sequences share one copy of those blocks. `None` when the prompt was
     /// never measured.
@@ -689,6 +738,13 @@ impl Drop for DecodeBodyGuard {
 }
 
 impl PdAttempt {
+    pub(super) fn prefill_peer(&self) -> Option<&PdPrefillPeerPlan> {
+        self.0
+            .prefill_peer
+            .as_ref()
+            .filter(|plan| plan.is_current())
+    }
+
     pub(super) fn attach_workers(
         &self,
         prefill_worker: Arc<dyn Worker>,

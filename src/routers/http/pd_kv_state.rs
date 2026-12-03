@@ -337,6 +337,7 @@ impl PdKvState {
         headers: Option<&HeaderMap>,
         router_prompts: Option<&Arc<[Vec<u32>]>>,
         defer_decode: bool,
+        collect_prefill_peer: bool,
     ) -> (
         HashMap<String, PdPrefillInput>,
         Option<PdWorkPrices>,
@@ -383,10 +384,31 @@ impl PdKvState {
                 }
             },
         );
-        let prepared = Self::build_prefill_inputs(request, &allow_credit, prefill_results);
+        let mut prepared = Self::build_prefill_inputs(request, &allow_credit, prefill_results);
+        if collect_prefill_peer {
+            // Intern exact rendered tokens before admission. In the selection
+            // lock, two workers can compare prompt identity by pointer.
+            let mut prompts = HashSet::new();
+            for input in prepared.values_mut().filter(|input| input.image.is_none()) {
+                if let Some(tokens) = &mut input.prompts {
+                    if let Some(first) = prompts.get(tokens) {
+                        *tokens = Arc::clone(first);
+                    } else {
+                        prompts.insert(Arc::clone(tokens));
+                    }
+                }
+            }
+        }
         let mut hashes = PromptHashes::new();
-        let prefill_prices = kv_aware_ops(prefill_policy.as_ref())
-            .and_then(|kv| Self::prefill_prices(kv, prefill_workers, &prepared, &mut hashes));
+        let prefill_prices = kv_aware_ops(prefill_policy.as_ref()).and_then(|kv| {
+            Self::prefill_prices(
+                kv,
+                prefill_workers,
+                &prepared,
+                &mut hashes,
+                collect_prefill_peer,
+            )
+        });
         let decode_prices = if decode_priced_here {
             let kv = kv_aware_ops(decode_policy.as_ref()).expect("priced decode policy");
             self.decode_prices_from_results(
@@ -473,6 +495,7 @@ impl PdKvState {
         workers: &[Arc<dyn Worker>],
         prepared: &'tokens HashMap<String, PdPrefillInput>,
         hashes: &mut PromptHashes<'tokens>,
+        collect_peer: bool,
     ) -> Option<PdWorkPrices> {
         let inputs: Vec<_> = workers
             .iter()
@@ -485,7 +508,11 @@ impl PdKvState {
                 Some((worker.as_ref(), prompts, input.allow_credit))
             })
             .collect();
-        kv.prepare_prefill_prices(&inputs, hashes)
+        if collect_peer {
+            kv.prepare_prefill_prices_with_peer(&inputs, hashes)
+        } else {
+            kv.prepare_prefill_prices(&inputs, hashes)
+        }
     }
 
     /// Pure: the Decode estimate over already-rendered prompts.
@@ -609,6 +636,7 @@ mod kv_input_tests {
                 headers,
                 None,
                 true,
+                false,
             )
             .await;
         (inputs, prices)
@@ -654,9 +682,14 @@ mod kv_input_tests {
                 fallback_reason: None,
             },
         )]);
-        let prefill =
-            PdKvState::prefill_prices(&policy, &workers, &prepared, &mut PromptHashes::default())
-                .unwrap();
+        let prefill = PdKvState::prefill_prices(
+            &policy,
+            &workers,
+            &prepared,
+            &mut PromptHashes::default(),
+            false,
+        )
+        .unwrap();
         let validated = prefill.validate(&workers);
         assert_eq!(
             validated
@@ -1315,6 +1348,7 @@ mod kv_input_tests {
                     "/v1/completions",
                     None,
                     Some(&prompts),
+                    false,
                     false,
                 )
                 .await;

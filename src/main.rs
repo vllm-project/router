@@ -154,6 +154,11 @@ struct CliArgs {
     #[arg(long = "pd-pair", action = ArgAction::Append, value_name = "PREFILL=DECODE[,DECODE...]")]
     pd_pair: Vec<String>,
 
+    /// Opt-in JSON for native CPU peer-prefix fetch in static HTTP NIXL P/D.
+    /// Configure per-P control endpoints in sources, with optional min_prefix_blocks and copy_credit.
+    #[arg(long)]
+    pd_peer_fetch_config: Option<String>,
+
     /// Static KV event publishers for KV-aware prefill or decode workers.
     /// Specify "URL=ZMQ_PUB_ENDPOINT[,ENDPOINT...]" once per worker in DP-rank
     /// order. Block size defaults to 16.
@@ -654,6 +659,14 @@ impl CliArgs {
             mode,
             pd_kv_event_sources: kv_sources.pd,
             pd_worker_pairs: vllm_router_rs::config::parse_pd_worker_pairs(&self.pd_pair)?,
+            pd_peer_fetch: self
+                .pd_peer_fetch_config
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|e| vllm_router_rs::config::ConfigError::ValidationFailed {
+                    reason: format!("Invalid --pd-peer-fetch-config: {e}"),
+                })?,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
             policy,
             connection_mode,

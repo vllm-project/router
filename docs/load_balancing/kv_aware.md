@@ -174,6 +174,48 @@ For KV-aware Decode, add `--decode-policy kv_aware` and run the event setup on D
 --pd-pair 'http://p2:8000=http://d3:8000'
 ```
 
+#### CPU peer prefix fetch
+
+With HTTP NIXL pull P/D, vLLM 0.34.0 prefill workers can pull a
+CPU-resident prefix from another prefill worker before computing the suffix.
+Configure each participating P with a `MultiConnector` that contains its
+NIXL connector and an `OffloadingConnector`. Set
+`spec_name: TieringOffloadingSpec`, `secondary_tiers: [{"type":"p2p"}]` and
+`self_describing_kv_events: true` in the OffloadingConnector configuration.
+Enable KV events with a nonempty topic and replay endpoint for each P rank.
+Use a distinct, reachable P2P control address per participating rank. The
+configured peers must serve the same model checkpoint and revision, with
+compatible KV cache layout, dtype and block size. For automatic
+full-attention layout discovery, use `sha256_cbor` and leave
+`PYTHONHASHSEED` unset so the router can verify the default hash root.
+Decode workers continue to use NIXL. See the
+[vLLM P2P configuration](https://github.com/vllm-project/vllm/blob/v0.34.0/docs/features/kv_offloading_usage.md#p2p-including-pd).
+
+Enable with `--prefill-policy kv_aware` and pass the JSON below as
+`--pd-peer-fetch-config`. Use the actual P2P port for each rank. Add `@rank`
+to worker keys in ranked pools.
+
+```json
+{
+  "sources": {
+    "http://127.0.0.1:8100": "127.0.0.1:5710",
+    "http://127.0.0.1:8200": "127.0.0.1:5720"
+  },
+  "min_prefix_blocks": 16,
+  "copy_credit": 0.5
+}
+```
+
+The router scores a fetchable CPU prefix at `copy_credit` times the
+additional tokens it covers. Admission keeps the full estimated local
+prefill work, since the source can miss by the time it receives the lookup.
+The feature is available for ordinary HTTP P/D completion and chat requests.
+The tested topology is a single host with independent TP1 workers. Source
+selection requires verified full-attention placement. The router can skip
+the hint and the destination can compute on a miss.
+Compare `vllm_router_pd_peer_fetch_total{outcome="sent"}` with the destination's
+`vllm:prompt_tokens_cached_by_source_total{source="p2p"}` to confirm reuse.
+
 ## Layout files
 
 ### Layout template

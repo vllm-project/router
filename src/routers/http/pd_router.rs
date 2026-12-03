@@ -3,8 +3,8 @@
 use super::dp_utils;
 use super::pd_kv_state::PdKvState;
 use super::pd_types::{
-    Loads, PDRouterError, PdAttempt, PdEndpoint, PdLoadManager, PdPrefillInput, PdRequestContext,
-    PdSelection, Stage, StageDecision,
+    Loads, PDRouterError, PdAttempt, PdEndpoint, PdLoadManager, PdPrefillInput, PdPrefillPeerPlan,
+    PdRequestContext, PdSelection, Stage, StageDecision,
 };
 use crate::backend::preprocess::{prepare_http_token_inputs, router_token_inputs, HttpTokenInput};
 use crate::core::worker::WorkerMetadata;
@@ -189,6 +189,7 @@ fn provisional_decode(
         new_prefill_tokens: None,
         affinity_outcome: None,
         affinity: None,
+        prefill_peer: None,
     })
 }
 
@@ -223,6 +224,87 @@ pub(super) fn select_decode_stage(
 /// be chosen cannot deny credit to the ones that can.
 pub(super) fn model_eligible(worker: &dyn Worker, model_id: Option<&str>) -> bool {
     model_id.is_none_or(|model| worker.model_id() == "unknown" || worker.model_id() == model)
+}
+
+fn prefill_peer_choices(
+    workers: &[Arc<dyn Worker>],
+    endpoints: &[PdEndpoint],
+    indices: &[usize],
+    context: &PdRequestContext<'_>,
+    costs: &[f64],
+    work: &[crate::policies::PrefillWorkEstimate],
+) -> Option<Vec<Option<(f64, PdPrefillPeerPlan)>>> {
+    let config = context.prefill_peer?;
+    let prices = context.validated_prefill_prices()?;
+    let inputs = context.prefill_inputs?;
+    if context.probe
+        || context.lora_name.is_some()
+        || context.cache_salt.is_some()
+        || config.copy_credit <= 0.0
+    {
+        return None;
+    }
+    let prompt = |worker: &dyn Worker| {
+        let input = inputs.get(worker.base_url())?;
+        (input.image.is_none() && input.allow_credit).then_some(input.prompts.as_ref()?)
+    };
+    Some(
+        indices
+            .iter()
+            .enumerate()
+            .map(|(position, &index)| {
+                let destination = &workers[index];
+                if !config.sources.contains_key(&endpoints[index]) {
+                    return None;
+                }
+                let destination_prompt = prompt(destination.as_ref())?;
+                indices
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, source_index)| *source_index != index)
+                    .filter_map(|(source_position, &source_index)| {
+                        let source = &workers[source_index];
+                        let source_endpoint = &endpoints[source_index];
+                        let address = config.sources.get(source_endpoint)?;
+                        if !Arc::ptr_eq(destination_prompt, prompt(source.as_ref())?) {
+                            return None;
+                        }
+                        let (blocks, block_size, evidence) =
+                            prices.prefill_peer_delta(destination.url(), source.url())?;
+                        if blocks < config.min_prefix_blocks {
+                            return None;
+                        }
+                        let extra_tokens = (u64::from(blocks) * u64::from(block_size))
+                            .min(work[position].new_prefill_tokens);
+                        let score = costs[position] - extra_tokens as f64 * config.copy_credit;
+                        (score < costs[position]).then_some((
+                            score,
+                            costs[source_position],
+                            source,
+                            source_endpoint,
+                            address,
+                            evidence,
+                        ))
+                    })
+                    .min_by(|left, right| {
+                        left.0
+                            .total_cmp(&right.0)
+                            .then_with(|| left.1.total_cmp(&right.1))
+                    })
+                    .map(|(score, _, source, endpoint, address, evidence)| {
+                        (
+                            score,
+                            PdPrefillPeerPlan {
+                                source: endpoint.clone(),
+                                address: address.clone(),
+                                source_worker: source.clone(),
+                                evidence,
+                            },
+                        )
+                    })
+            })
+            .collect(),
+    )
 }
 
 fn select_stage(
@@ -286,7 +368,7 @@ fn select_stage(
         // eligible P has unknown work, compare the whole pool by occupancy.
         if let Some(inputs) = inputs {
             let work: Vec<_> = inputs.iter().map(|(_, _, work)| *work).collect();
-            let costs: Vec<_> = selected_indices
+            let mut costs: Vec<_> = selected_indices
                 .iter()
                 .zip(&work)
                 .map(|(&index, work)| {
@@ -298,6 +380,21 @@ fn select_stage(
                         .saturating_add(work.new_prefill_tokens) as f64
                 })
                 .collect();
+            let mut peer_choices = prefill_peer_choices(
+                workers,
+                endpoints,
+                &selected_indices,
+                context,
+                &costs,
+                &work,
+            );
+            if let Some(choices) = &peer_choices {
+                for (cost, choice) in costs.iter_mut().zip(choices) {
+                    if let Some((score, _)) = choice {
+                        *cost = *score;
+                    }
+                }
+            }
             let occupancy: Vec<_> = projected.iter().map(|worker| worker.load()).collect();
             debug!(version = 1, stage = "prefill", endpoints = ?selected_indices.iter()
                 .map(|&index| &endpoints[index]).collect::<Vec<_>>(), ?costs, ?occupancy,
@@ -333,6 +430,10 @@ fn select_stage(
                         .or((!estimate.placement_verified).then_some("unverified_placement")),
                     affinity_outcome: None,
                     affinity: None,
+                    prefill_peer: peer_choices
+                        .as_mut()
+                        .and_then(|choices| choices[picked].take())
+                        .map(|(_, plan)| plan),
                 });
             }
             // pick_prefill refused the candidates (non-finite or misaligned
@@ -497,6 +598,7 @@ fn select_stage(
         new_prefill_tokens: selected_tokens,
         affinity_outcome,
         affinity: affinity_binding,
+        prefill_peer: None,
     })
 }
 
@@ -1631,6 +1733,7 @@ impl PdRouterBase {
             lora_name: None,
             cache_salt: None,
             prefill_pricing: None,
+            prefill_peer: None,
             decode_pricing: None,
             route: "/health_generate",
             probe: true,
@@ -2166,6 +2269,7 @@ mod tests {
             lora_name: None,
             cache_salt: None,
             prefill_pricing: None,
+            prefill_peer: None,
             decode_pricing: None,
             route: "/health_generate",
             probe: true,
@@ -2199,6 +2303,7 @@ mod tests {
             lora_name: None,
             cache_salt: None,
             prefill_pricing: None,
+            prefill_peer: None,
             decode_pricing: None,
             route: "/health_generate",
             probe: true,
@@ -2892,6 +2997,135 @@ mod admission_tests {
 
     #[cfg(all(feature = "cpu", feature = "ready"))]
     #[test]
+    fn cpu_peer_credit_can_pick_an_idle_prefiller_without_discounting_admission() {
+        use super::super::pd_types::{PdPeerControlAddress, PdPrefillPeerConfig};
+        use crate::kv_index::source::test_support::{event_batch, full_binding, full_store};
+        use crate::kv_index::{CacheKey, KVEvent, RoutableTarget};
+
+        let prefills = pool("p", 2);
+        let decodes = pool("d", 1);
+        let [destination, source] = [0, 1].map(|i| PdEndpoint::for_worker(prefills[i].as_ref()));
+        let prompts: Arc<[Vec<u32>]> = Arc::from([(0..33).collect()]);
+        let policy = KvAwarePolicy::default();
+        let mut bindings = Vec::new();
+        let inputs: HashMap<_, _> = prefills
+            .iter()
+            .map(|worker| {
+                let target = RoutableTarget {
+                    instance_id: worker.base_url().into(),
+                    dp_rank: 0,
+                };
+                let binding = Arc::new(full_binding(target.clone(), 16));
+                binding.begin_empty(0);
+                policy.register_target_with_cache_identity(
+                    worker.url(),
+                    target,
+                    CacheKey {
+                        model: "model".into(),
+                        block_size: 16,
+                    },
+                    binding.clone(),
+                );
+                bindings.push(binding);
+                (
+                    worker.base_url().to_owned(),
+                    PdPrefillInput {
+                        prompts: Some(prompts.clone()),
+                        image: None,
+                        allow_credit: true,
+                        fallback_reason: None,
+                    },
+                )
+            })
+            .collect();
+        let mut store = full_store(&prompts[0][..32], 16, None);
+        store.medium = Some("CPU".into());
+        bindings[1]
+            .apply_batch(0, &event_batch(vec![KVEvent::BlockStored(store)]))
+            .unwrap();
+        let token_inputs: Vec<_> = prefills
+            .iter()
+            .map(|worker| (worker.as_ref(), prompts.as_ref(), true))
+            .collect();
+        let prices = kv_aware_ops(&policy)
+            .unwrap()
+            .prepare_prefill_prices_with_peer(
+                &token_inputs,
+                &mut crate::policies::PromptHashes::new(),
+            )
+            .unwrap();
+        let config = PdPrefillPeerConfig {
+            sources: HashMap::from([
+                (
+                    destination.clone(),
+                    PdPeerControlAddress {
+                        host: "p0".into(),
+                        port: 5710,
+                    },
+                ),
+                (
+                    source.clone(),
+                    PdPeerControlAddress {
+                        host: "p1".into(),
+                        port: 5711,
+                    },
+                ),
+            ]),
+            min_prefix_blocks: 1,
+            copy_credit: 0.5,
+        };
+        let backlog = Loads::from([(
+            (Stage::Prefill, source.clone()),
+            PdLoadSample {
+                prefill_requests: 1,
+                active_prefill_tokens: 20,
+                ..Default::default()
+            },
+        )]);
+        let manager = PdLoadManager::default();
+        let attempt = {
+            let validated = prices.validate(&prefills);
+            let mut context = PdRequestContext {
+                prefill_inputs: Some(&inputs),
+                prefill_pricing: Some(StagePricing::Validated(&validated)),
+                ..context()
+            };
+            let ordinary = select_pd_pair(
+                &backlog, &prefills, &decodes, &policy, &policy, &context, true,
+            )
+            .unwrap();
+            assert_eq!(ordinary.prefill.endpoint, source);
+
+            context.prefill_peer = Some(&config);
+            let (joint, attempt) = manager
+                .admit(|_| {
+                    select_pd_pair(
+                        &backlog, &prefills, &decodes, &policy, &policy, &context, true,
+                    )
+                })
+                .unwrap();
+            assert_eq!(joint.prefill.endpoint, destination);
+            assert_eq!(joint.prefill.score, Some(17.0));
+            assert_eq!(joint.prefill.new_prefill_tokens, Some(33));
+            assert_eq!(attempt.prefill_peer().unwrap().source, source);
+            assert_eq!(
+                sample(&manager, Stage::Prefill, &destination).active_prefill_tokens,
+                33
+            );
+            attempt
+        };
+
+        bindings[1]
+            .apply_batch(
+                1,
+                &event_batch(vec![KVEvent::AllBlocksCleared(Default::default())]),
+            )
+            .unwrap();
+        assert!(attempt.prefill_peer().is_none());
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    #[test]
     fn pd_clear_after_pricing_removes_only_the_revoked_candidates_credit() {
         use crate::kv_index::source::test_support::{event_batch, full_binding, warm_full};
         use crate::kv_index::{CacheKey, KVEvent, RoutableTarget};
@@ -3103,6 +3337,7 @@ mod admission_tests {
             lora_name: None,
             cache_salt: None,
             prefill_pricing: None,
+            prefill_peer: None,
             decode_pricing: None,
             route: "/v1/completions",
             probe: false,
@@ -3193,6 +3428,7 @@ mod admission_tests {
             lora_name: None,
             cache_salt: None,
             prefill_pricing: None,
+            prefill_peer: None,
             decode_pricing: None,
             route: "/v1/completions",
             probe: false,
@@ -3952,6 +4188,7 @@ mod admission_tests {
                 lora_name: None,
                 cache_salt: None,
                 prefill_pricing: None,
+                prefill_peer: None,
                 decode_pricing: None,
                 route: "/v1/completions",
                 probe: false,

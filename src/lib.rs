@@ -241,6 +241,7 @@ impl Router {
             mode,
             pd_kv_event_sources: sources.pd,
             pd_worker_pairs: config::parse_pd_worker_pairs(&self.pd_pair)?,
+            pd_peer_fetch: None,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
             policy,
             host: self.host.clone(),
