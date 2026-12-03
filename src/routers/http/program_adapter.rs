@@ -28,12 +28,15 @@ pub(super) const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 pub(super) enum StreamEnd {
     Eof,
     OpenAiDone,
+    /// Anthropic streams end with a `message_stop` event, not `[DONE]`.
+    AnthropicMessageStop,
 }
 
 impl StreamEnd {
     pub(super) fn for_http_route(route: &str) -> Self {
         match route {
             "/v1/chat/completions" | "/v1/completions" => Self::OpenAiDone,
+            "/v1/messages" => Self::AnthropicMessageStop,
             _ => Self::Eof,
         }
     }
@@ -309,13 +312,14 @@ impl ProgramCompletionInner {
         if self.finished.swap(true, Ordering::AcqRel) {
             return;
         }
-        let (mut usage, wire_error, saw_done) = {
+        let (mut usage, wire_error, saw_done, saw_message_stop) = {
             let mut accumulator = self.usage.lock();
             accumulator.finish_sse();
             (
                 accumulator.observation,
                 accumulator.wire_error,
                 accumulator.saw_done,
+                accumulator.saw_message_stop,
             )
         };
         // The gRPC producer knows the Engine's final counts even when the client
@@ -336,7 +340,12 @@ impl ProgramCompletionInner {
             // not a successful completion even though the SSE body ended.
             success = false;
         }
-        if wire_error || (matches!(stream_end, StreamEnd::OpenAiDone) && !saw_done) {
+        let saw_end = match stream_end {
+            StreamEnd::Eof => true,
+            StreamEnd::OpenAiDone => saw_done,
+            StreamEnd::AnthropicMessageStop => saw_message_stop,
+        };
+        if wire_error || !saw_end {
             success = false;
         }
         self.finished_success.store(success, Ordering::Release);
@@ -379,6 +388,7 @@ struct ProgramUsageAccumulator {
     /// be treated as success.
     wire_error: bool,
     saw_done: bool,
+    saw_message_stop: bool,
 }
 
 impl ProgramUsageAccumulator {
@@ -416,6 +426,14 @@ impl ProgramUsageAccumulator {
         };
         if data == b"[DONE]" {
             self.saw_done = true;
+            return;
+        }
+        if data.windows(12).any(|window| window == b"message_stop")
+            && serde_json::from_slice::<Value>(data).is_ok_and(|value| {
+                value.get("type").and_then(Value::as_str) == Some("message_stop")
+            })
+        {
+            self.saw_message_stop = true;
             return;
         }
         // Ordinary deltas without usage or error metadata need no JSON decode.
@@ -776,6 +794,39 @@ mod tests {
         completion.engine_observer().record_error();
         completion.finish(true);
         assert!(!completion.finished_success());
+    }
+
+    #[tokio::test]
+    async fn anthropic_stream_needs_message_stop_to_succeed() {
+        let start = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n";
+        let delta = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"message_stop\"}}\n\n";
+        let stop = b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        assert!(matches!(
+            StreamEnd::for_http_route("/v1/messages"),
+            StreamEnd::AnthropicMessageStop
+        ));
+
+        // A clean EOF after content but before message_stop is a truncated round.
+        let (_, truncated) = settlement_fixture("truncated anthropic").await;
+        truncated.observe_sse_chunk(start);
+        truncated.observe_sse_chunk(delta);
+        truncated.finish_http_stream(true, StreamEnd::AnthropicMessageStop);
+        assert!(!truncated.finished_success());
+
+        // `[DONE]` is not Anthropic's terminal event either.
+        let (_, done_only) = settlement_fixture("done only").await;
+        done_only.observe_sse_chunk(start);
+        done_only.observe_sse_chunk(b"data: [DONE]\n\n");
+        done_only.finish_http_stream(true, StreamEnd::AnthropicMessageStop);
+        assert!(!done_only.finished_success());
+
+        let (_, complete) = settlement_fixture("complete anthropic").await;
+        complete.observe_sse_chunk(start);
+        complete.observe_sse_chunk(delta);
+        complete.observe_sse_chunk(&stop[..20]);
+        complete.observe_sse_chunk(&stop[20..]);
+        complete.finish_http_stream(true, StreamEnd::AnthropicMessageStop);
+        assert!(complete.finished_success());
     }
 
     #[tokio::test]

@@ -238,9 +238,15 @@ impl ContentBlock {
             }
             "tool_result" => match field("content") {
                 Some(Value::String(text)) => out.push(text.clone()),
+                // Nested blocks follow the top-level rules: text counts as
+                // text and media becomes the same small marker, so image or
+                // document data inside a tool result is not sized as prompt.
                 Some(Value::Array(blocks)) => {
                     for block in blocks {
-                        out.push(block.to_string());
+                        match ContentBlock::deserialize(block) {
+                            Ok(block) => block.push_program_text(out),
+                            Err(_) => out.push(block.to_string()),
+                        }
                     }
                 }
                 _ => {}
@@ -555,12 +561,16 @@ mod tests {
                 ]},
                 {"role": "user", "content": [
                     {"type": "tool_result", "tool_use_id": "1", "content": "secret payload"},
-                    {"type": "tool_result", "tool_use_id": "1", "content": [{"type": "text", "text": "nested payload"}]}
+                    {"type": "tool_result", "tool_use_id": "1", "content": [
+                        {"type": "text", "text": "nested payload"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "BBBBNESTED"}}
+                    ]}
                 ]}
             ]
         }));
         let routing = req.extract_text_for_routing();
         let program = req.extract_text_for_program_scheduling();
+        assert!(!program.contains("BBBBNESTED") && !program.contains("image/png"));
         assert!(!routing.contains("secret payload") && !routing.contains("needle"));
         for needle in [
             "sys",
