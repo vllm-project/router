@@ -1060,7 +1060,75 @@ impl VllmPDRouter {
             }
         }
         drop(info);
-        #[cfg(all(test, feature = "cpu", feature = "ready"))]
+        self.after_nixl_eviction();
+    }
+
+    /// Evict only the identities the read path would now reject.
+    ///
+    /// An entry is kept only while its owner is the worker instance currently
+    /// registered at the owner's URL — the same predicate
+    /// [`Self::get_nixl_push_identity_for_worker`] applies. Retired owners,
+    /// replaced registrations, and discovery-sourced entries (which carry no
+    /// per-registration generation) are removed. The registry check and the
+    /// removal both run under the cache write lock, so a replacement that has
+    /// already published is current here and survives, while one that
+    /// publishes after this call simply lands on a later insert.
+    fn evict_nixl_info_stale(&self, target_url: &str) {
+        self.before_nixl_eviction();
+        let (base_url, only_rank) = dp_utils::parse_worker_url(target_url);
+        let mut info = self.nixl_prefill_info.write().unwrap();
+        if let Some(per_rank) = info.get_mut(&base_url) {
+            let ranks: Vec<usize> = match only_rank {
+                Some(rank) => vec![rank],
+                None => per_rank.keys().copied().collect(),
+            };
+            for rank in ranks {
+                // Keep exactly the entry the read path would accept. Using
+                // `owner.url()` to re-read the registry handles both
+                // BasicWorker (rank=None) and DPAwareWorker (`@rank`) without
+                // reconstructing the URL from (base, rank).
+                let keep = per_rank
+                    .get(&rank)
+                    .is_some_and(|cached| match &cached.owner {
+                        NixlIdentityOwner::Worker(owner) => owner.upgrade().is_some_and(|owner| {
+                            self.pd_router
+                                .worker_registry
+                                .get_by_url(owner.url())
+                                .is_some_and(|current| Arc::ptr_eq(&current, &owner))
+                        }),
+                        // Discovery identities are URL-scoped and refreshed by
+                        // the backend response; removal clears them by design.
+                        NixlIdentityOwner::Discovery => false,
+                    });
+                if !keep {
+                    per_rank.remove(&rank);
+                }
+            }
+            if per_rank.is_empty() {
+                info.remove(&base_url);
+            }
+        }
+        drop(info);
+        self.after_nixl_eviction();
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn before_nixl_eviction(&self) {
+        tests::BEFORE_NIXL_EVICTION.with(|slot| {
+            let callback = slot.borrow_mut().take();
+            if let Some(callback) = callback {
+                callback();
+            }
+        });
+    }
+
+    #[cfg(not(all(test, feature = "cpu", feature = "ready")))]
+    fn before_nixl_eviction(&self) {}
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn after_nixl_eviction(&self) {
         tests::AFTER_NIXL_EVICTION.with(|slot| {
             let callback = slot.borrow_mut().take();
             if let Some(callback) = callback {
@@ -1068,6 +1136,9 @@ impl VllmPDRouter {
             }
         });
     }
+
+    #[cfg(not(all(test, feature = "cpu", feature = "ready")))]
+    fn after_nixl_eviction(&self) {}
 
     /// Generate vLLM-specific request ID with prefill/decode addressing
     fn generate_vllm_request_id(prefill_addr: &str, decode_addr: &str) -> String {
@@ -3584,11 +3655,14 @@ impl VllmPDRouter {
     /// Delegates to the underlying PdRouterBase
     pub async fn remove_prefill_server(&self, url: &str) -> Result<String, PDRouterError> {
         let result = self.pd_router.remove_prefill_server(url).await;
-        // Evict after registry removal so a late response cannot republish
-        // the old identity between eviction and removal. Clear orphaned state
-        // on errors too, but preserve a registered worker with another role.
+        // Evict only identities the read path can no longer accept. A
+        // replacement registered at the same address keeps its freshly
+        // published identity, while a late response from the removed instance
+        // is still rejected by store_nixl_info's registration check. Clear
+        // orphaned state on errors too, but preserve a registered worker with
+        // another role.
         if result.is_ok() || !self.has_worker_for_removal_target(url) {
-            self.evict_nixl_info(url);
+            self.evict_nixl_info_stale(url);
             self.grpc_frontend.remove_worker(url);
         }
         result
@@ -4096,12 +4170,17 @@ impl WorkerManagement for VllmPDRouter {
 
     fn remove_worker(&self, worker_url: &str) {
         self.pd_router.remove_worker(worker_url);
-        self.evict_nixl_info(worker_url);
+        // Scope cleanup to the registration that was actually removed; a
+        // still-registered rank (e.g. a bare URL that only matched dp rank 0)
+        // keeps its identity.
+        self.evict_nixl_info_stale(worker_url);
     }
 
     fn invalidate_worker_state(&self, worker: &dyn Worker) {
         if matches!(worker.worker_type(), WorkerType::Prefill { .. }) {
-            self.evict_nixl_info(worker.url());
+            // Called after a replacement is registered, so keep the new
+            // instance's identity and drop only the retired one.
+            self.evict_nixl_info_stale(worker.url());
         }
     }
 
@@ -4117,10 +4196,14 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tower::ServiceExt;
 
-    // One-shot, thread-local scheduling point: a deferred response can write
+    // One-shot, thread-local scheduling points: a deferred response can write
     // after eviction releases its lock, while the public removal is running.
     thread_local! {
         pub(super) static AFTER_NIXL_EVICTION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+        // Runs before eviction takes the cache lock, so a test can register a
+        // same-address replacement and publish its identity during cleanup.
+        pub(super) static BEFORE_NIXL_EVICTION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
     }
 
@@ -4578,6 +4661,191 @@ mod tests {
             .is_err());
         assert!(router.get_nixl_info(base, Some(0)).is_none());
         assert!(router.policy_registry.get_worker_counts().is_empty());
+    }
+
+    // A replacement registering and publishing at the same address while the
+    // old registration is being removed must keep its identity: the cleanup is
+    // scoped to the removed registration, not the URL.
+    #[tokio::test]
+    async fn same_address_readd_during_prefill_removal_keeps_new_identity() {
+        let router = Arc::new(test_vllm_pd_router().await);
+        let url = "http://prefill:8000";
+        let prefill = || -> Arc<dyn Worker> {
+            Arc::new(BasicWorker::new(
+                url.into(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ))
+        };
+        let old = prefill();
+        router.worker_registry().register(old.clone());
+        router.store_nixl_info(url, None, IgwNixlFixture::identity(0), Some(&old));
+
+        let new = prefill();
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        BEFORE_NIXL_EVICTION.with(|slot| {
+            let router = router.clone();
+            let new = new.clone();
+            let published = published.clone();
+            *slot.borrow_mut() = Some(Box::new(move || {
+                router.worker_registry().register(new.clone());
+                router.store_nixl_info(url, None, IgwNixlFixture::identity(1), Some(&new));
+                published.store(true, Ordering::SeqCst);
+            }));
+        });
+
+        router.remove_prefill_server(url).await.unwrap();
+
+        assert!(published.load(Ordering::SeqCst));
+        assert_eq!(
+            router.get_nixl_info(url, None),
+            Some(IgwNixlFixture::identity(1))
+        );
+        assert_eq!(
+            router.get_nixl_push_identity_for_worker(&new),
+            Some(IgwNixlFixture::identity(1))
+        );
+        assert!(router.get_nixl_push_identity_for_worker(&old).is_none());
+        assert!(Arc::ptr_eq(
+            &router.worker_registry().get_by_url(url).unwrap(),
+            &new
+        ));
+    }
+
+    #[tokio::test]
+    async fn same_address_readd_during_dp_rank_removal_keeps_new_identity() {
+        let router = Arc::new(test_vllm_pd_router().await);
+        let base = "http://prefill:8000";
+        let rank_worker = |rank| -> Arc<dyn Worker> {
+            Arc::new(DPAwareWorker::new(
+                base.into(),
+                rank,
+                2,
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ))
+        };
+        let first = rank_worker(0);
+        let survivor = rank_worker(1);
+        for (worker, generation) in [(&first, 0usize), (&survivor, 1usize)] {
+            router.worker_registry().register(worker.clone());
+            router.store_nixl_info(
+                base,
+                worker.dp_rank(),
+                IgwNixlFixture::identity(generation),
+                Some(worker),
+            );
+        }
+
+        let replacement = rank_worker(0);
+        BEFORE_NIXL_EVICTION.with(|slot| {
+            let router = router.clone();
+            let replacement = replacement.clone();
+            *slot.borrow_mut() = Some(Box::new(move || {
+                router.worker_registry().register(replacement.clone());
+                router.store_nixl_info(
+                    base,
+                    replacement.dp_rank(),
+                    IgwNixlFixture::identity(2),
+                    Some(&replacement),
+                );
+            }));
+        });
+
+        router
+            .remove_prefill_server(&format!("{base}@0"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            router.get_nixl_info(base, Some(0)),
+            Some(IgwNixlFixture::identity(2))
+        );
+        assert_eq!(
+            router.get_nixl_info(base, Some(1)),
+            Some(IgwNixlFixture::identity(1))
+        );
+        assert_eq!(
+            router.get_nixl_push_identity_for_worker(&replacement),
+            Some(IgwNixlFixture::identity(2))
+        );
+        assert_eq!(
+            router.get_nixl_push_identity_for_worker(&survivor),
+            Some(IgwNixlFixture::identity(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn same_address_readd_during_worker_removal_keeps_new_identity() {
+        let router = Arc::new(test_vllm_pd_router().await);
+        let url = "http://prefill:8000";
+        let prefill = || -> Arc<dyn Worker> {
+            Arc::new(BasicWorker::new(
+                url.into(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ))
+        };
+        let old = prefill();
+        router.worker_registry().register(old.clone());
+        router.store_nixl_info(url, None, IgwNixlFixture::identity(0), Some(&old));
+
+        let new = prefill();
+        BEFORE_NIXL_EVICTION.with(|slot| {
+            let router = router.clone();
+            let new = new.clone();
+            *slot.borrow_mut() = Some(Box::new(move || {
+                router.worker_registry().register(new.clone());
+                router.store_nixl_info(url, None, IgwNixlFixture::identity(1), Some(&new));
+            }));
+        });
+
+        router.remove_worker(url);
+
+        assert_eq!(
+            router.get_nixl_info(url, None),
+            Some(IgwNixlFixture::identity(1))
+        );
+        assert_eq!(
+            router.get_nixl_push_identity_for_worker(&new),
+            Some(IgwNixlFixture::identity(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn invalidate_retired_worker_preserves_replacement_identity() {
+        let router = Arc::new(test_vllm_pd_router().await);
+        let url = "http://prefill:8000";
+        let prefill = || -> Arc<dyn Worker> {
+            Arc::new(BasicWorker::new(
+                url.into(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ))
+        };
+        let retired = prefill();
+        router.worker_registry().register(retired.clone());
+        router.store_nixl_info(url, None, IgwNixlFixture::identity(0), Some(&retired));
+
+        let current = prefill();
+        router.worker_registry().register(current.clone());
+        router.store_nixl_info(url, None, IgwNixlFixture::identity(1), Some(&current));
+
+        router.invalidate_worker_state(retired.as_ref());
+
+        assert_eq!(
+            router.get_nixl_info(url, None),
+            Some(IgwNixlFixture::identity(1))
+        );
+        assert_eq!(
+            router.get_nixl_push_identity_for_worker(&current),
+            Some(IgwNixlFixture::identity(1))
+        );
+        assert!(router.get_nixl_push_identity_for_worker(&retired).is_none());
     }
 
     struct IgwNixlFixture {
