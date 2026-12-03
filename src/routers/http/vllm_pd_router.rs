@@ -3478,10 +3478,10 @@ impl VllmPDRouter {
         // A prefill without bootstrap info cannot supply those params, but
         // health remains the membership gate: a failed query keeps the
         // worker with a loud error.
-        if matches!(self.kv_connector, KvConnector::Mooncake) {
+        let registration = if matches!(self.kv_connector, KvConnector::Mooncake) {
             // Query without holding the table lock: the retried bootstrap
             // query is slow and must not block metadata readers.
-            let registration = match self.query_mooncake_registration(&url, bootstrap_port).await {
+            match self.query_mooncake_registration(&url, bootstrap_port).await {
                 Ok(registration) => Some(registration),
                 Err(e) => {
                     error!(
@@ -3492,17 +3492,22 @@ impl VllmPDRouter {
                     );
                     None
                 }
-            };
-            // The table's write lock is the registration lifecycle guard
-            // shared with `evict_mooncake_info`: install + publish and
-            // snapshot + evict are mutually exclusive, so a concurrent
-            // replacement cannot have its fresh metadata removed by a
-            // stale survivor snapshot.
-            let mut table = self.mooncake_prefill_info.write().unwrap();
-            if let Some(registration) = registration {
-                Self::install_mooncake_prefill(&mut table, registration);
             }
-            return Ok(self.pd_router.publish_server(prepared));
+        } else {
+            None
+        };
+        // The table's write lock is the publication lifecycle guard shared
+        // with `evict_mooncake_info` and with overlapping adds: install +
+        // publish and snapshot + evict are mutually exclusive, and the
+        // duplicate recheck runs under it because `prepare_server`'s check
+        // races a concurrent add of the same URL — without the recheck, the
+        // slower add would replace the live worker and its metadata.
+        let mut table = self.mooncake_prefill_info.write().unwrap();
+        if self.pd_router.already_published(&prepared) {
+            return Err(PDRouterError::WorkerAlreadyExists { url });
+        }
+        if let Some(registration) = registration {
+            Self::install_mooncake_prefill(&mut table, registration);
         }
         Ok(self.pd_router.publish_server(prepared))
     }
@@ -4401,6 +4406,40 @@ mod tests {
         (port, gate_tx)
     }
 
+    /// A bootstrap server whose first `/query` parks until the gate opens;
+    /// later requests are answered immediately. Used to hold one of two
+    /// overlapping adds between its health checks and its publication.
+    async fn spawn_first_request_gated_mooncake_bootstrap(
+    ) -> (u16, tokio::sync::watch::Sender<bool>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        let served = Arc::new(AtomicUsize::new(0));
+        let url = spawn_test_server(axum::Router::new().route(
+            "/query",
+            axum::routing::get(move || {
+                let mut gate = gate_rx.clone();
+                let served = served.clone();
+                async move {
+                    if served.fetch_add(1, Ordering::SeqCst) == 0 {
+                        while !*gate.borrow() {
+                            if gate.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        r#"{"0": {"engine_id": "engine-0"}, "1": {"engine_id": "engine-1"}}"#
+                            .to_string(),
+                    )
+                }
+            }),
+        ))
+        .await;
+        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        (port, gate_tx)
+    }
+
     #[tokio::test]
     async fn mooncake_bootstrap_registered_for_runtime_added_prefill() {
         let worker_url = spawn_mock_prefill_worker().await;
@@ -4704,6 +4743,61 @@ mod tests {
         replacement.await.unwrap();
         assert!(router
             .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
+            .is_some());
+        let worker = BasicWorker::new(
+            worker_url.clone(),
+            WorkerType::Prefill {
+                bootstrap_port: Some(bootstrap_port),
+            },
+        );
+        assert!(router
+            .build_decode_kv_transfer_params(&worker, None, Some("xfer-1"), None)
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn mooncake_overlapping_adds_do_not_replace_published_worker() {
+        // Review follow-up: the duplicate check ran in prepare_server,
+        // before the publication lifecycle guard, so two overlapping adds
+        // of the same prefill could both pass it; the slower add then
+        // replaced the live worker and its bootstrap metadata. The
+        // recheck now runs under the guard: exactly one add wins.
+        let worker_url = spawn_mock_prefill_worker_dp2().await;
+        let (bootstrap_port, gate) = spawn_first_request_gated_mooncake_bootstrap().await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+        let router = Arc::new(router);
+
+        // Both adds pass prepare_server while the registry is empty; one
+        // parks in its bootstrap query, the other publishes.
+        let add = |url: String| {
+            let router = router.clone();
+            tokio::spawn(async move { router.add_prefill_server(url, Some(bootstrap_port)).await })
+        };
+        let a = add(worker_url.clone());
+        let b = add(worker_url.clone());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
+            .is_some());
+
+        // Releasing the parked add must not replace the published worker:
+        // it fails the duplicate recheck under the guard.
+        gate.send(true).unwrap();
+        let results = [a.await.unwrap(), b.await.unwrap()];
+        let winners = results.iter().filter(|r| r.is_ok()).count();
+        let losers = results
+            .iter()
+            .filter(|r| matches!(r, Err(PDRouterError::WorkerAlreadyExists { .. })))
+            .count();
+        assert_eq!(
+            (winners, losers),
+            (1, 1),
+            "exactly one add must win and the loser must report a duplicate: {results:?}"
+        );
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
             .is_some());
         let worker = BasicWorker::new(
             worker_url.clone(),

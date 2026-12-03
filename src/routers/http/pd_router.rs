@@ -1121,6 +1121,17 @@ impl PdRouterBase {
         )
     }
 
+    /// Whether any of a prepared server's workers is already registered.
+    /// `prepare_server`'s duplicate check races concurrent publications, so
+    /// the authoritative recheck must run under the publication lifecycle
+    /// guard in the caller.
+    pub(crate) fn already_published(&self, prepared: &PreparedServer) -> bool {
+        prepared
+            .workers
+            .iter()
+            .any(|worker| self.worker_registry.get_by_url(worker.url()).is_some())
+    }
+
     /// Register a worker and notify the policy registry.
     fn register_and_notify(&self, worker_arc: Arc<dyn Worker>) {
         self.worker_registry.register(worker_arc.clone());
