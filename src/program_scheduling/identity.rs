@@ -464,7 +464,7 @@ fn apply_codex_native_workflow(
     };
     identity.root_program_id = None;
     identity.workflow_profile_id = Some(CODEX_NATIVE_PROFILE.to_string());
-    identity.profile_version = record.profile_version();
+    // `profile_version` stays unset: Codex turn metadata carries no version.
     // Codex path owns its key columns; do not stuff into AgentInfer names.
     identity.agent_role = None;
     identity.spawn_reason = None;
@@ -669,8 +669,7 @@ mod tests {
     use super::*;
     use crate::request_identity::{
         resolve_stable_identity, CLAUDE_AGENT_HEADER, CODEX_THREAD_HEADER,
-        CODEX_TURN_METADATA_HEADER, CODEX_VERSION_HEADER, DSH_SESSION_HEADER,
-        MAX_AGENTIC_CONTEXT_BYTES,
+        CODEX_TURN_METADATA_HEADER, DSH_SESSION_HEADER, MAX_AGENTIC_CONTEXT_BYTES,
     };
 
     #[test]
@@ -768,14 +767,13 @@ mod tests {
             .parse()
             .unwrap(),
         );
-        headers.insert(CODEX_VERSION_HEADER, "0.173.0".parse().unwrap());
         let identity = ProgramIdentity::from_request(Some(&headers), None, Some("model"))
             .unwrap()
             .unwrap();
         assert_eq!(identity.program_id(), "session-a:child");
         assert_eq!(identity.parent_program_id(), Some("session-a:lead"));
         assert_eq!(identity.workflow_profile_id(), Some(CODEX_NATIVE_PROFILE));
-        assert_eq!(identity.profile_version(), Some("0.173"));
+        assert_eq!(identity.profile_version(), None);
         assert_eq!(identity.agent_role(), None);
         assert_eq!(identity.spawn_reason(), None);
         assert_eq!(identity.subagent_kind(), Some("thread_spawn"));

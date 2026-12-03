@@ -18,7 +18,6 @@ Implementation: `src/program_scheduling/codex_workflow.rs` + overlay in
 | Key column | Codex-native source |
 | --- | --- |
 | `workflow_profile_id` | constant `codex-native` |
-| `profile_version` | `x-codex-version` (major.minor pin; absent means no pin — no fallback) |
 | `model_pool` | request model (unchanged) |
 | `subagent_kind` | metadata `subagent_kind` only (not `x-openai-subagent`, not `agent_name`, not `thread_source`) |
 | `request_kind` | `request_kind`, or compaction.reason/phase when `request_kind=compaction` (not `turn_trigger`) |
@@ -33,7 +32,7 @@ unset and fills `subagent_kind` / `request_kind` instead.
 
 Single ingress: the `x-codex-turn-metadata` payload
 ([`CodexResponsesMetadata`](https://github.com/openai/codex/blob/main/codex-rs/core/src/responses_metadata.rs))
-plus the session gate `session-id` and the version pin `x-codex-version`.
+plus the session gate `session-id` only.
 There is no `vllm_xargs.codex_workflow` body mirror, no `x-openai-subagent`
 fallback, and no `x-codex-parent-thread-id` header fallback.
 
@@ -44,8 +43,6 @@ fallback, and no `x-codex-parent-thread-id` header fallback.
 | metadata `subagent_kind` | `subagent_kind` (canonical role-like key) |
 | metadata `request_kind` | `request_kind` (`turn` / `prewarm` / `compaction` / `memory`) |
 | metadata `compaction.{phase,reason}` | `compaction_phase` / `compaction_reason` |
-| `x-codex-version` | `codex_version` |
-
 Canonical `agentic_context` remains a separate path (takes precedence; no Codex overlay).
 
 ## What we deliberately do **not** do
@@ -58,7 +55,7 @@ Canonical `agentic_context` remains a separate path (takes precedence; no Codex 
 - Fall back to `agent_name` for `subagent_kind` (Codex `agent_name` is a path
   such as `/root` / `/root/worker`, not a kind token).
 - Read workflow facts from a body mirror or compatibility headers, or
-  default `profile_version` when `x-codex-version` is absent.
+  invent a profile version: Codex turn metadata carries no version field.
 - Map `thread_source` or `turn_trigger` into prediction keys (origin/launch
   modality, not workflow role/stage).
 - Pin `window_number` → `step_id` (freezes step buckets; leave unset to auto-increment).

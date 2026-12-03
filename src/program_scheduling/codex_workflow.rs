@@ -19,7 +19,6 @@
 
 use crate::request_identity::{
     read_nonempty_header, IdentityError, CODEX_SESSION_HEADER, CODEX_TURN_METADATA_HEADER,
-    CODEX_VERSION_HEADER,
 };
 use http::HeaderMap;
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -42,8 +41,6 @@ pub(crate) struct CodexWorkflowRecord {
     pub compaction_phase: Option<String>,
     /// Turn-metadata `compaction.reason` (`CompactionTurnMetadata.reason`).
     pub compaction_reason: Option<String>,
-    /// HTTP `x-codex-version` (profile pin). Absent means no version pin.
-    pub codex_version: Option<String>,
 }
 
 /// Codex-native prediction / identity key fields (not AgentInfer names).
@@ -62,7 +59,7 @@ pub(crate) struct CodexPredictionFields {
 }
 
 impl CodexWorkflowRecord {
-    /// Resolve the single Codex ingress: turn metadata plus the version header.
+    /// Resolve the single Codex ingress: turn metadata only.
     pub(crate) fn resolve(headers: Option<&HeaderMap>) -> Result<Option<Self>, IdentityError> {
         let Some(headers) = headers else {
             return Ok(None);
@@ -77,16 +74,11 @@ impl CodexWorkflowRecord {
             request_kind: None,
             compaction_phase: None,
             compaction_reason: None,
-            codex_version: read_nonempty_header(headers, CODEX_VERSION_HEADER)?,
         };
         if let Some(turn_metadata) = read_nonempty_header(headers, CODEX_TURN_METADATA_HEADER)? {
             apply_turn_metadata_json(&mut record, &turn_metadata);
         }
         Ok(Some(record))
-    }
-
-    pub(crate) fn profile_version(&self) -> Option<String> {
-        pin_codex_profile_version(self.codex_version.as_deref())
     }
 
     pub(crate) fn prediction_fields(&self) -> CodexPredictionFields {
@@ -148,31 +140,6 @@ fn take_string(map: &JsonMap<String, JsonValue>, key: &str, slot: &mut Option<St
     }
 }
 
-fn pin_codex_profile_version(raw: Option<&str>) -> Option<String> {
-    let raw = raw.map(str::trim).filter(|v| !v.is_empty())?;
-    let mut parts = raw.split('.');
-    match (parts.next(), parts.next()) {
-        (Some(major), Some(minor))
-            if !major.is_empty()
-                && major.len() <= 8
-                && !minor.is_empty()
-                && minor.len() <= 8
-                && major.chars().all(|c| c.is_ascii_alphanumeric())
-                && minor.chars().all(|c| c.is_ascii_alphanumeric()) =>
-        {
-            Some(format!("{major}.{minor}"))
-        }
-        _ if raw.len() <= 16
-            && raw
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') =>
-        {
-            Some(raw.to_string())
-        }
-        _ => None,
-    }
-}
-
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -183,7 +150,6 @@ mod tests {
     fn parses_rich_turn_metadata_into_prediction_fields() {
         let mut headers = HeaderMap::new();
         headers.insert(CODEX_SESSION_HEADER, "s1".parse().unwrap());
-        headers.insert(CODEX_VERSION_HEADER, "0.173.0".parse().unwrap());
         headers.insert(
             CODEX_TURN_METADATA_HEADER,
             concat!(
@@ -205,7 +171,6 @@ mod tests {
         assert!(fields.blocks_parent);
         assert!(fields.expected_resume);
         assert!(fields.step_id.is_none());
-        assert_eq!(record.profile_version().as_deref(), Some("0.173"));
     }
 
     #[test]
@@ -226,7 +191,6 @@ mod tests {
             .unwrap();
         assert!(record.subagent_kind.is_none());
         assert!(record.parent_thread_id.is_none());
-        assert!(record.profile_version().is_none());
         let fields = record.prediction_fields();
         assert!(fields.subagent_kind.is_none());
         assert!(!fields.blocks_parent);
@@ -269,7 +233,6 @@ mod tests {
         assert!(!fields.blocks_parent);
         assert!(fields.expected_resume);
         assert!(fields.step_id.is_none());
-        assert!(record.profile_version().is_none());
     }
 
     #[test]
