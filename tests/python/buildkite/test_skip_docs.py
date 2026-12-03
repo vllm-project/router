@@ -113,7 +113,10 @@ class TestDocsOnlyChanges:
     def test_code_renamed_into_docs(self):
         self.git("mv", "src/main.rs", "example.md")
         self.commit()
-        assert not skip_docs.docs_only_change(self.env)
+        assert set(skip_docs.resolve_changed_files(self.env) or ()) == {
+            "example.md",
+            "src/main.rs",
+        }
 
     def test_empty_diff(self):
         assert not skip_docs.docs_only_change(self.env)
@@ -126,7 +129,7 @@ class TestDocsOnlyChanges:
 
     def test_unknown_base(self):
         self.env["BUILDKITE_PULL_REQUEST_BASE_BRANCH"] = "missing"
-        assert not skip_docs.docs_only_change(self.env)
+        assert skip_docs.resolve_changed_files(self.env) is None
 
     def main_env(self, **overrides):
         return {

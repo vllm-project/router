@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Mapping
 
@@ -32,17 +33,18 @@ def is_doc(path: str) -> bool:
     return path.startswith("docs/") or path.endswith(".md") or path == "mkdocs.yml"
 
 
-def docs_only_change(env: Mapping[str, str]) -> bool:
+def resolve_changed_files(env: Mapping[str, str]) -> list[str] | None:
+    """Return the complete build diff when it can be used to filter CI."""
     pr = env.get("BUILDKITE_PULL_REQUEST", "false")
     base = env.get("BUILDKITE_PULL_REQUEST_BASE_BRANCH", "")
     # Explicit nightly requests should still exercise the full pipeline.
     if env.get("NIGHTLY") == "1" or env.get("BUILDKITE_SOURCE") == "schedule":
-        return False
+        return None
     try:
         if env.get("BUILDKITE_MERGE_QUEUE_BASE_BRANCH"):
             ancestor = env.get("BUILDKITE_MERGE_QUEUE_BASE_COMMIT", "")
             if not ancestor:
-                return False
+                return None
             # Confirm the recorded queue base belongs to the proposed merge.
             ancestor = git("rev-parse", "--verify", f"{ancestor}^{{commit}}")
             git("merge-base", "--is-ancestor", ancestor, "HEAD")
@@ -54,17 +56,26 @@ def docs_only_change(env: Mapping[str, str]) -> bool:
         else:
             # HEAD^1 only covers the last commit, not necessarily the full push.
             # Without a verified webhook `before` SHA, do not skip branch CI.
-            return False
+            return None
         changed = git_raw("diff", "--name-only", "--no-renames", "-z", ancestor, "HEAD")
         files = [
             path.decode("utf-8", errors="surrogateescape")
             for path in changed.split(b"\0")
             if path
         ]
-        return bool(files) and all(is_doc(path) for path in files)
+        return files or None
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
-        print(f"Cannot resolve change diff; running full CI: {exc}", flush=True)
-        return False
+        print(
+            f"Cannot resolve change diff; running full CI: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+
+
+def docs_only_change(env: Mapping[str, str]) -> bool:
+    files = resolve_changed_files(env)
+    return files is not None and all(is_doc(path) for path in files)
 
 
 def main() -> None:

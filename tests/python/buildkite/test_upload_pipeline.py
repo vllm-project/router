@@ -2,6 +2,7 @@
 
 import copy
 import importlib.util
+import shlex
 from pathlib import Path
 
 import pytest
@@ -13,8 +14,9 @@ pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
 
 @pytest.fixture
-def upload_pipeline():
+def upload_pipeline(monkeypatch):
     path = ROOT / ".buildkite/scripts/upload_pipeline.py"
+    monkeypatch.syspath_prepend(str(path.parent))
     spec = importlib.util.spec_from_file_location(
         "router_pipeline_uploader_under_test", path
     )
@@ -31,6 +33,59 @@ def _leaf_steps(steps):
             yield from _leaf_steps(step["steps"])
         else:
             yield step
+
+
+@pytest.mark.parametrize(
+    ("changed_files", "expect_h100"),
+    [
+        (["tests/python/e2e/perf/grpc/test_grpc_perf.py"], False),
+        (["tests/python/e2e/function/kv_aware_backup/test_example.py"], False),
+        (["src/kv_index/mod.rs"], True),
+        (["tests/python/e2e/function/kv_aware/cases/example.json"], True),
+        (["tests/python/helpers/mark.py"], True),
+        (["docker/Dockerfile.ci"], True),
+        ([".buildkite/ci_mirror_hardwares.yml"], True),
+        (None, True),
+    ],
+)
+def test_ready_upload_filters_only_h100(
+    changed_files, expect_h100, monkeypatch, upload_pipeline
+):
+    bootstrap = yaml.safe_load(
+        (ROOT / ".buildkite/bootstrap-upload-steps.yml").read_text(encoding="utf-8")
+    )
+    ready = next(
+        step
+        for step in bootstrap["steps"]
+        if step.get("key") == "upload-ready-pipeline"
+    )
+    args = shlex.split(ready["command"])[2:]
+    path = ROOT / args[-1]
+    args[-1] = str(path)
+    uploads = []
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "639")
+    monkeypatch.setattr(
+        upload_pipeline, "resolve_changed_files", lambda env: changed_files
+    )
+    monkeypatch.setattr(
+        upload_pipeline.subprocess,
+        "run",
+        lambda command, *, input, **kwargs: uploads.append(input),
+    )
+
+    assert upload_pipeline.main(args) == 0
+    (upload,) = uploads
+    expected = yaml.safe_load(upload_pipeline.render(path))["steps"]
+    if not expect_h100:
+        expected = [
+            step for step in expected if step.get("key") != "kv-aware-hybrid-smoke"
+        ]
+    steps = yaml.safe_load(upload)["steps"]
+    assert steps == expected
+    assert (
+        any(step.get("key") == "kv-aware-hybrid-smoke" for step in steps) is expect_h100
+    )
+    assert all("source_file_dependencies" not in step for step in _leaf_steps(steps))
 
 
 @pytest.mark.parametrize(

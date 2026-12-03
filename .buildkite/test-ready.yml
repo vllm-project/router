@@ -116,6 +116,18 @@ steps:
     key: "kv-aware-hybrid-smoke"
     if: build.env("ROCM_ONLY") != "1"
     timeout_in_minutes: 60
+    source_file_dependencies:
+      - src/
+      - wit/
+      - .cargo/
+      - Cargo.toml
+      - Cargo.lock
+      - .buildkite/
+      - docker/Dockerfile.ci
+      - pytest.ini
+      - tests/python/e2e/function/kv_aware/
+      - tests/python/e2e/function/helpers/
+      - tests/python/helpers/
     mirror_hardwares: h100_1
     command: |
       bash <<'BASH'

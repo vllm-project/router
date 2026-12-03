@@ -49,6 +49,12 @@ to `merge-test` and merge-queue L2 uploads. Default-branch push L2 uploads
 remain enabled.
 `test-merge.yml` has no per-job `if`. In `test-ready.yml` and `test-nightly.yml`, a job whose gate is narrower than the upload keeps its own `if`.
 
+The ready uploader can omit jobs with `source_file_dependencies` when no
+changed path matches. Entries are exact file paths or directory prefixes ending
+in `/`. The single-H100 hybrid KV-aware smoke uses this filter for Router
+source, CI configuration, and its test harness. An empty or unresolved PR diff
+keeps all jobs eligible.
+
 GPU machine presets are in [`ci_mirror_hardwares.yml`](ci_mirror_hardwares.yml).
 A step names one with `mirror_hardwares`. `scripts/upload_pipeline.py` expands
 that name into `agents` and `plugins` before Buildkite upload. H100 and L4
