@@ -5,6 +5,7 @@ from pathlib import Path
 import queue
 import shutil
 import subprocess
+import tarfile
 from unittest.mock import Mock
 
 import pytest
@@ -52,6 +53,10 @@ def test_job_propagates_failures_and_removes_old_evidence(
     )
     docker = job["plugins"][0]["docker#v5.11.0"]
     assert "SYS_PTRACE" in docker["add-caps"]
+    assert job["artifact_paths"] == [
+        "target/ci-logs/kv-reliability/junit.xml",
+        "target/ci-logs/kv-reliability-diagnostics.tar.gz",
+    ]
     scripts = tmp_path / ".buildkite/scripts"
     scripts.mkdir(parents=True)
     shutil.copyfile(
@@ -80,6 +85,7 @@ mkdir -p target/ci-logs/kv-reliability/cases
 printf '<testsuite/>' > target/ci-logs/kv-reliability/junit.xml
 printf 'current run' > target/ci-logs/kv-reliability/cases/router.log
 chmod 600 target/ci-logs/kv-reliability/cases/router.log
+ln -s /workdir/unavailable target/ci-logs/kv-reliability/cases/current
 if [ "$ACC_FAILURE_STAGE" = pytest ]; then exit 33; fi
 """,
     )
@@ -87,6 +93,8 @@ if [ "$ACC_FAILURE_STAGE" = pytest ]; then exit 33; fi
     evidence.mkdir(parents=True)
     stale = evidence / "old-success.log"
     stale.write_text("previous run")
+    bundle = tmp_path / "target/ci-logs/kv-reliability-diagnostics.tar.gz"
+    bundle.write_text("old archive")
     trace = tmp_path / "commands.log"
     environment = dict(os.environ)
     environment.update(
@@ -108,6 +116,14 @@ if [ "$ACC_FAILURE_STAGE" = pytest ]; then exit 33; fi
         == {None: 0, "dependencies": 31, "build": 32, "pytest": 33}[failed_stage]
     ), result.stderr
     assert not stale.exists()
+    with tarfile.open(bundle) as archive:
+        members = archive.getmembers()
+        assert all(member.isfile() for member in members)
+        contents = {
+            member.name.removeprefix("./"): archive.extractfile(member).read()
+            for member in members
+        }
+    assert "old-success.log" not in contents
     calls = trace.read_text().splitlines()
     assert calls[0] == "dependencies:python-acc"
     assert any(line.startswith("cargo:") for line in calls) == (
@@ -117,6 +133,7 @@ if [ "$ACC_FAILURE_STAGE" = pytest ]; then exit 33; fi
     if failed_stage in ("dependencies", "build"):
         assert not pytest_calls
         assert not (evidence / "junit.xml").exists()
+        assert not contents
     else:
         assert len(pytest_calls) == 1
         arguments = pytest_calls[0].split()
@@ -126,6 +143,9 @@ if [ "$ACC_FAILURE_STAGE" = pytest ]; then exit 33; fi
         )
         assert (evidence / "junit.xml").is_file()
         assert (evidence / "cases/router.log").stat().st_mode & 0o044 == 0o044
+        assert contents["cases/router.log"] == b"current run"
+        assert contents["junit.xml"] == b"<testsuite/>"
+        assert bundle.stat().st_mode & 0o044 == 0o044
 
 
 def test_dependency_mode_installs_gdb_and_only_mock_python_requirements(tmp_path):
@@ -192,8 +212,10 @@ fi
 def test_generic_debug_function_uses_its_definition_for_every_instance():
     pause = RequestPause.__new__(RequestPause)
     pause.breakpoint = None
+    pause.paused_call = None
     pause.stops = queue.Queue()
     pause._resume_other_threads = Mock()
+    pause._park_request = Mock()
     pause.command = Mock(
         side_effect=[
             '1^error,msg="Function not defined"',
@@ -214,6 +236,7 @@ def test_generic_debug_function_uses_its_definition_for_every_instance():
     pause.stops.put('*stopped,reason="breakpoint-hit",bkptno="4.2",thread-id="7"')
     pause.wait()
     pause._resume_other_threads.assert_called_once_with("7")
+    pause._park_request.assert_called_once_with("7")
     pause.resume()
     assert pause.breakpoint is None
     assert [call.args[0] for call in pause.command.call_args_list][-2:] == [

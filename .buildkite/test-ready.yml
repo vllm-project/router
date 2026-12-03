@@ -102,7 +102,8 @@ steps:
                 - -c
                 - bash .buildkite/scripts/run_kv_reliability.sh
         artifact_paths:
-          - "target/ci-logs/kv-reliability/**/*"
+          - "target/ci-logs/kv-reliability/junit.xml"
+          - "target/ci-logs/kv-reliability-diagnostics.tar.gz"
         agents:
           queue: "medium_cpu_queue_premerge"
 

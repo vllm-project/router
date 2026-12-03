@@ -130,7 +130,7 @@ P/D 的 Clear 和断档分别参数化，两项场景共展开为四条用例。
 
 ## 在 Linux 调试机运行
 
-测试环境需要可执行的 Router，以及 pytest、requests、pyzmq、msgpack、cbor2、prometheus-client、fastapi 和 uvicorn。#513 的 11 条精确时序用例及 #622 的 X04，共 12 条，还需要 GDB、允许附加本次启动进程的调试权限，以及保留对应函数符号的 Router。它们单独标记为 `requires_gdb`，不带 `ready` 标记；主动选择它们运行但缺少依赖时，用例明确失败，不会跳过。相关文件中其他普通用例仍带 `ready` 标记。
+测试环境需要可执行的 Router，以及 pytest、requests、pyzmq、msgpack、cbor2、prometheus-client、fastapi、uvicorn 和 psutil。#513 的 11 条精确时序用例及 #622 的 X04，共 12 条，还需要 GDB、允许附加本次启动进程的调试权限，以及保留对应函数符号的 Router。它们单独标记为 `requires_gdb`，不带 `ready` 标记；主动选择它们运行但缺少依赖时，用例明确失败，不会跳过。相关文件中其他普通用例仍带 `ready` 标记。
 
 从仓库根目录运行普通 CPU 组，共 80 条，不需要 GDB：
 
@@ -162,9 +162,11 @@ Router 路径沿用仓库的查找规则，可从 PATH、target/release 或 targ
 
 ready 和 nightly 的 CPU 测试组已配置独立的 `KV reliability (CPU)` job。job 内安装 GDB 和本目录需要的 Python 依赖，准备保留函数符号的 Router，并允许容器内的调试附加。默认一条 pytest 命令运行全部 92 条，不需要额外的 GDB 开关；`requires_gdb` 标签仍可供本地单独筛选。
 
-入口为 `.buildkite/scripts/run_kv_reliability.sh`。应用编译属于环境准备，用例执行只调用 pytest。job 的 60 分钟超时包含安装、编译和测试；JUnit、Router 日志、观测文件和 GDB 日志统一保存在 `target/ci-logs/kv-reliability/`。安装或编译失败会直接失败，旧报告会在准备环境前清除。
+入口为 `.buildkite/scripts/run_kv_reliability.sh`。应用编译属于环境准备，用例执行只调用 pytest。job 的 60 分钟超时包含安装、编译和测试；JUnit、Router 日志、观测文件和 GDB 日志统一保存在 `target/ci-logs/kv-reliability/`。CI 单独上传 JUnit，其余诊断文件打包到 `target/ci-logs/kv-reliability-diagnostics.tar.gz`，不包含依赖容器绝对路径的 pytest `current` 软链接。安装或编译失败会直接失败，旧报告和旧诊断包会在准备环境前清除。
 
 `tests/python/buildkite/test_kv_reliability.py` 另有 12 条 CI 接入与调试辅助检查：9 条验证两个流水线的全量入口、GDB 安装、失败状态和报告处理；3 条验证泛型函数断点、多实例命中，以及符号缺失或存在歧义时明确失败。不计入本目录的 92 条。
+
+GDB 停住请求后，会调用本分支原生开发版 Router CLI 的调试暂停辅助，让当前线程先把调度工作和待执行任务交给其他线程，再停在辅助断点等待。这样指标查询和 KV 事件仍能处理，当前请求保留已经算好的价格。恢复时会核对执行位置回到了原来的算法断点，再继续请求。辅助函数的地址在发请求前解析，缺少符号会明确失败；辅助函数只保留在开发构建中，普通请求处理不会调用它。此前直接停住 Tokio 线程，会连带卡住 I/O 或线程队列里的其他任务，造成测试自己的故障注入超时。
 
 ### 本轮验证记录
 
@@ -176,8 +178,16 @@ ready 和 nightly 的 CPU 测试组已配置独立的 `KV reliability (CPU)` job
 
 随后补强 X04 的 Router 接收检查点：同文件 10 条用例通过（75.14 秒）。反向验证中，扣住两份实时 Clear，旧版场景仍通过（5.69 秒）；补强后的场景因收不到检查点而按预期失败（44.83 秒），不再仅靠回放通过。X04 随之移入 GDB 组，最终收集结果为普通组 80 条、GDB 组 12 条，合计仍为 92 条，两组无交叉。
 
-本轮 CI 接入验证在 10016 的等效 Rust 容器中执行实际 job 脚本：单次完整运行 **92/92 通过，0 失败、0 跳过，pytest 用时 683.08 秒（11 分 23 秒）**。另外 12 条 CI 接入与调试辅助检查通过，用时 0.81 秒。容器使用 `rust:1.95.0-bookworm`、Python 3.11、GDB 13，仅增加 `SYS_PTRACE`，保留 Docker 默认 seccomp；JUnit 及普通日志文件确认可由宿主机读取。
+此前 CI 接入验证在 10016 的等效 Rust 容器中执行实际 job 脚本：单次完整运行 **92/92 通过，0 失败、0 跳过，pytest 用时 683.08 秒（11 分 23 秒）**。另外 12 条 CI 接入与调试辅助检查通过，用时 0.81 秒。容器使用 `rust:1.95.0-bookworm`、Python 3.11、GDB 13，仅增加 `SYS_PTRACE`，保留 Docker 默认 seccomp；JUnit 及普通日志文件确认可由宿主机读取。
 
 首次完整运行是 89 通过、3 失败（651.97 秒）：GDB 13 无法直接识别 `pin_credit` 的泛型短名称。调试助手改为从可执行文件的调试信息定位唯一的函数定义，为其全部实例设置断点；缺少符号或定义有歧义仍明确失败。受影响的 3 条真实 Router 场景复测通过（119.31 秒），之后才取得上述单次 92/92 的完整通过结果。原始失败报告和复测报告均保留。
 
 验证时使用临时依赖镜像和缓存加速下载，未写入仓库配置、未发布镜像。无应用编译产物时构建 Router 用时 303 秒，最终全量运行复用编译产物，构建用时 15.72 秒；该次脚本连同依赖检查、编译和测试共 829.65 秒（13 分 50 秒），不能作为无缓存 CI 的总耗时保证。这是 CI 机器上的等效容器验证，尚非 Buildkite 服务内的一次执行记录。
+
+2026-12-03 的 Buildkite 1481 实际执行结果为 91 通过、1 失败，pytest 用时 560.43 秒；失败点是暂停 Decode 请求后读取 Router 指标。直接冻结 Tokio 线程会阻碍 I/O 或排队任务继续执行。本轮用开发版 CLI 的线程交接辅助保留原时序断点和断言，让其他线程接手调度工作。原有场景数量和选组方式保持不变。
+
+合并 main `c0d109c` 后，在 10016 的等效容器中执行修复后的实际 job 入口，单次 **92/92 通过，0 失败、0 跳过，pytest 用时 708.09 秒（11 分 48 秒）**。单独的 12 条 GDB 用例全部通过（262.79 秒）；健康候选 Clear 和 Decode 断档各重复 3 次，合计 6 次通过（98.83 秒）。额外稳定性验证在构建结束后只读使用调试文件，原始失败和复测报告分别保留。
+
+另外 30 条辅助检查通过（3.84 秒）：12 条 CI/调试辅助、13 条流水线检查及 5 条 gRPC 端口占用回归。ready/nightly schema、Ruff、Rustfmt、Clippy、测试标记、CLI 文档同步与 shell 检查通过。日志包中的 171 个普通文件与实际结果一致，剔除了 48 个软链接，JUnit 和压缩包均可由宿主机读取。
+
+本次容器为 8 CPU、32 GiB、Python 3.11、GDB 13，仅增加 `SYS_PTRACE`，使用默认 seccomp。依赖和编译缓存被复用，应用构建约 100 秒，整个 job 脚本用时 821.36 秒（13 分 41 秒）。临时下载镜像及离线依赖缓存仅用于验证环境，没有写入仓库 CI 配置。真实四 L4 的 gRPC P/D Smoke 和 Buildkite job 的完整结束状态仍需推送后的 CI 验证。

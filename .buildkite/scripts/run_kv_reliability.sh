@@ -6,8 +6,27 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 # Do not upload reports or logs left by an earlier attempt if setup fails.
 rm -rf -- target/ci-logs/kv-reliability
+rm -f -- target/ci-logs/kv-reliability-diagnostics.tar.gz
 mkdir -p target/ci-logs/kv-reliability
-trap 'chmod -R a+rX target/ci-logs/kv-reliability' EXIT
+
+finish() {
+  local status=$?
+  trap - EXIT
+  # Upload one portable bundle instead of hundreds of files and pytest's
+  # absolute "current" symlinks. Keep JUnit separately accessible in CI.
+  if chmod -R a+rX target/ci-logs/kv-reliability && (
+    cd target/ci-logs/kv-reliability
+    find . -type f -print0 |
+      tar --null --no-recursion -czf ../kv-reliability-diagnostics.tar.gz -T -
+  ) && chmod a+r target/ci-logs/kv-reliability-diagnostics.tar.gz; then
+    exit "${status}"
+  fi
+  if ((status == 0)); then
+    status=1
+  fi
+  exit "${status}"
+}
+trap finish EXIT
 
 # shellcheck disable=SC1091
 source .buildkite/scripts/install_packages.sh python-acc

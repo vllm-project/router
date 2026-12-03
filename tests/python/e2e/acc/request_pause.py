@@ -24,6 +24,7 @@ class RequestPause:
         self.stops = queue.Queue()
         self.token = 0
         self.breakpoint = None
+        self.paused_call = None
         self.process = subprocess.Popen(
             [executable, "--quiet", "--nx", "--interpreter=mi2"],
             stdin=subprocess.PIPE,
@@ -37,11 +38,13 @@ class RequestPause:
         try:
             self.command("-gdb-set pagination off")
             self.command("-gdb-set debuginfod enabled off")
+            self.command("-gdb-set print frame-arguments none")
             self.command("-gdb-set non-stop on")
             self.command("-gdb-set mi-async on")
             self.command(f"-target-attach {process_id}")
             self.command("-exec-continue --all")
             self._resume_other_threads()
+            self._prepare_handoff()
         except BaseException:
             self.close()
             raise
@@ -126,11 +129,81 @@ class RequestPause:
         # Attach notifications can stop another thread after the initial continue.
         # Keep only the request at its breakpoint while event subscribers run.
         self._resume_other_threads(stopped)
+        self._park_request(stopped)
+
+    def _prepare_handoff(self):
+        # Resolve debug helpers before sending the request, while I/O runs.
+        self.command("-gdb-set language c")
+        try:
+            addresses = []
+            for function in (
+                "vllm_router_debug_pause",
+                "vllm_router::vllm_router_debug_pause_point",
+            ):
+                reply = self.command(
+                    "-data-evaluate-expression " + json.dumps(f"(void *)'{function}'"),
+                    allow_error=True,
+                )
+                address = re.search(r'value="(0x[0-9a-f]+)', reply)
+                assert address is not None, (
+                    f"Timing scenarios require this branch's native debug Router helper: {reply}"
+                )
+                addresses.append(address.group(1))
+            self.pause_entry, self.pause_marker = addresses
+        finally:
+            self.command("-gdb-set language auto")
+
+    def _park_request(self, stopped):
+        # A stopped Tokio worker can strand I/O or a ready task in its LIFO
+        # slot. block_in_place hands the scheduler core to another worker,
+        # while GDB keeps the original request's stack and prices unchanged.
+        self.command(f"-thread-select {stopped}")
+        self.command("-stack-select-frame 0")
+        reply = self.command('-data-evaluate-expression "$pc"')
+        location = re.search(r'value="(0x[0-9a-f]+)', reply).group(1)
+        self.command(f"-break-disable {self.breakpoint}")
+        reply = self.command(f"-break-insert -t *{self.pause_marker}")
+        marker = re.search(r'number="(\d+)"', reply).group(1)
+        self.command("-gdb-set language c")
+        try:
+            reply = self.command(
+                "-data-evaluate-expression "
+                + json.dumps(f"((void (*)(void)){self.pause_entry})()"),
+                allow_error=True,
+            )
+            assert "stopped while in a function called from GDB" in reply, reply
+            self.paused_call = stopped, location
+            stop = self.stops.get(timeout=15)
+            assert f'bkptno="{marker}"' in stop and f'thread-id="{stopped}"' in stop, (
+                stop
+            )
+        finally:
+            self.command("-gdb-set language auto")
+        self._resume_other_threads(stopped)
 
     def resume(self, *, keep_breakpoint=False):
         if self.breakpoint is not None and not keep_breakpoint:
             self.command(f"-break-delete {self.breakpoint}")
             self.breakpoint = None
+        if self.paused_call is not None:
+            stopped, location = self.paused_call
+            self.command(f"-exec-continue --thread {stopped}")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if 'state="stopped"' in self.command(f"-thread-info {stopped}"):
+                    break
+                time.sleep(0.01)
+            else:
+                raise AssertionError("Router did not return from its debugger helper")
+            self.command(f"-thread-select {stopped}")
+            self.command("-stack-select-frame 0")
+            reply = self.command('-data-evaluate-expression "$pc"')
+            assert re.search(r'value="(0x[0-9a-f]+)', reply).group(1) == location, (
+                "Debugger helper did not restore the original timing boundary"
+            )
+            self.paused_call = None
+            if keep_breakpoint:
+                self.command(f"-break-enable {self.breakpoint}")
         self.command("-exec-continue --all")
 
     def close(self):

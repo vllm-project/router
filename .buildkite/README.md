@@ -91,17 +91,36 @@ executables are not part of this command. The job's 60-minute limit includes
 dependency installation, application compilation, and test execution.
 
 JUnit, Router logs, observations, and debugger logs are retained under
-`target/ci-logs/kv-reliability/`. The runner clears the previous attempt before
-setup, propagates installation/build/test failures, and makes any resulting
-artifacts readable by the host agent on exit. Missing GDB, attachment
-permission, or required function symbols fails the job rather than skipping
-cases. The other E2E suites remain excluded from the general CPU Python job.
+`target/ci-logs/kv-reliability/`. CI uploads JUnit separately and packs the
+regular diagnostic files into `target/ci-logs/kv-reliability-diagnostics.tar.gz`.
+The bundle excludes pytest's absolute `current` symlinks, so a download does
+not depend on the container's `/workdir` path. The runner clears both the old
+report directory and bundle before setup, preserves installation/build/test
+failure status, and makes artifacts readable by the host agent on exit.
+Missing GDB, attachment permission, or required function symbols fails the job
+rather than skipping cases. The other E2E suites remain excluded from the
+general CPU Python job.
 
 The debugger helper resolves generic function definitions from GDB's own
 symbol metadata when an unqualified generic name is unavailable. A single
 source-location breakpoint covers its instances; missing or ambiguous
 definitions remain errors. The general CPU tests include 12 CI/debugger
 checks, separate from the 92 acceptance-directory cases.
+
+After an algorithm breakpoint, GDB enters the native debug CLI's pause
+helper. It uses Tokio's `block_in_place` to hand off the scheduler core,
+including queued work, before stopping at a helper marker. Metrics and KV
+events can then progress while the original request keeps its prepared
+prices. Resuming checks that control returns to the original instruction
+before continuing the request. Helper symbols are resolved before dispatch;
+missing symbols fail explicitly. The helper is compiled only with
+`debug_assertions` and is not called by normal request handling.
+
+The gRPC P/D launcher checks every DP rank's side-channel port before starting
+workers, including sockets that are bound but not listening and overlapping
+configured ranges. Its default Prefill/Decode bases are 28620/28640, below
+Linux's default ephemeral range. Five CPU unit regressions cover those port
+conflicts without requiring model engines or GPUs.
 
 ### Rust coverage artifacts
 
