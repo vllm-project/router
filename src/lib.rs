@@ -402,8 +402,6 @@ impl Router {
         kv_penalty_external = 0.6,
         kv_penalty_disk = 0.3,
         kv_aware_session_affinity_ttl_secs = None,
-        session_affinity = String::from("off"),
-        session_affinity_ttl_secs = 7200,
         pd_kv_events = vec![],
         kv_event_source = vec![],
         kv_event_replay_source = vec![],
@@ -412,7 +410,11 @@ impl Router {
         kv_event_strict_recovery = false,
         kv_hybrid_layout = None,
         kv_event_topic = vec![],
-        pd_pair = vec![]
+        pd_pair = vec![],
+        // After every existing parameter. Positional callers pass
+        // `pd_kv_events` in the slot it had before these two existed.
+        session_affinity = String::from("off"),
+        session_affinity_ttl_secs = 7200
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -485,8 +487,6 @@ impl Router {
         kv_penalty_external: f64,
         kv_penalty_disk: f64,
         kv_aware_session_affinity_ttl_secs: Option<u64>,
-        session_affinity: String,
-        session_affinity_ttl_secs: u64,
         pd_kv_events: Vec<String>,
         kv_event_source: Vec<String>,
         kv_event_replay_source: Vec<String>,
@@ -496,6 +496,8 @@ impl Router {
         kv_hybrid_layout: Option<std::path::PathBuf>,
         kv_event_topic: Vec<String>,
         pd_pair: Vec<String>,
+        session_affinity: String,
+        session_affinity_ttl_secs: u64,
     ) -> PyResult<Self> {
         let session_affinity = match session_affinity.as_str() {
             "off" => config::SessionAffinityMode::Off,

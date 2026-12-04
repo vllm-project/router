@@ -98,6 +98,54 @@ class TestSessionAffinityArgs:
         assert kwargs["session_affinity"] == "hard"
         assert kwargs["session_affinity_ttl_secs"] == 600
 
+    def test_pd_kv_events_keeps_its_positional_slot(self):
+        """A list in the historical pd_kv_events position must not land on session_affinity.
+
+        The native constructor accepts positional arguments. Keyword forwarding
+        never passes that list through the slot these two options used to occupy.
+        """
+        import inspect
+
+        from vllm_router_rs import Router as NativeRouter
+
+        signature = inspect.signature(NativeRouter)
+        names = [name for name in signature.parameters if name != "self"]
+        events_at = names.index("pd_kv_events")
+        assert names.index("session_affinity") > events_at
+        assert names.index("session_affinity_ttl_secs") > events_at
+
+        from vllm_router_rs import PolicyType
+
+        # Rust expressions in the signature are not Python literals, so inspect
+        # reports them as Ellipsis. These are the values that expression stood for.
+        literal = {
+            "worker_urls": [],
+            "policy": PolicyType.RoundRobin,
+            "host": "127.0.0.1",
+            "max_tree_size": 2**25,
+            "max_payload_size": 512 * 1024 * 1024,
+            "api_key_validation_urls": [],
+            "selector": {},
+            "prefill_selector": {},
+            "decode_selector": {},
+            "bootstrap_port_annotation": "vllm.ai/bootstrap-port",
+            "cors_allowed_origins": [],
+            "health_check_endpoint": "/health",
+            "kv_connector": "nixl",
+            "wasm_middleware_routes": [],
+            "pd_kv_events": ["http://p:8000=tcp://p:5557"],
+        }
+        positional = []
+        for name in names[: events_at + 1]:
+            default = signature.parameters[name].default
+            if name in literal:
+                positional.append(literal[name])
+            else:
+                assert default is not inspect.Parameter.empty, name
+                assert default is not Ellipsis, name
+                positional.append(default)
+        NativeRouter(*positional)
+
     def test_unknown_mode_is_rejected(self):
         with pytest.raises(SystemExit):
             parse_router_args(["--session-affinity", "soft"])
