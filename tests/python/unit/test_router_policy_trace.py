@@ -167,6 +167,7 @@ def test_pd_agentx_fits_all_pd_cases():
     body = trace.read_bytes().replace(b"\r\n", b"\n")
     assert hashlib.sha256(body).hexdigest() == extract_agentx_ci.TRACE_SHA256
     sessions = [json.loads(line) for line in body.splitlines()]
+    assert len(sessions) == 8
     assert [session["id"] for session in sessions] == list(extract_agentx_ci.WINDOWS)
     requests = []
     for session in sessions:
@@ -183,7 +184,7 @@ def test_pd_agentx_fits_all_pd_cases():
                     // session["block_size"]
                 )
                 requests.append(request)
-    assert len(requests) == 12
+    assert len(requests) == 24
     longest = max(request["in"] + request["out"] for request in requests)
     assert longest == 64619
     for policy in ("cache_aware", "kv_aware", "round_robin"):
@@ -192,7 +193,7 @@ def test_pd_agentx_fits_all_pd_cases():
         assert case["runtime"]["trace_type"] == "agentX"
         assert case["runtime"]["trace_sha256"] == extract_agentx_ci.TRACE_SHA256
         assert case["runtime"]["endpoint"] == "/v1/completions"
-        assert case["benchmark_params"]["task-num"] == 16
+        assert case["benchmark_params"]["task-num"] == 8
         assert case["benchmark_params"]["max-concurrency"] == [1]
         assert case["benchmark_params"]["max_inflight"] == 2
         assert case["workers"]["count"] == 4

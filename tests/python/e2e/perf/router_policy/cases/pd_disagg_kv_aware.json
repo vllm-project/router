@@ -2,13 +2,13 @@
   "id": "pd_disagg_kv_aware",
   "runtime": {
     "model": "Qwen/Qwen3-4B-Instruct-2507",
-    "trace_path": "tests/python/e2e/perf/router_policy/data/agentx-l4-fanout-4x3.jsonl",
+    "trace_path": "tests/python/e2e/perf/router_policy/data/agentx-l4-fanout-8x3.jsonl",
     "trace_type": "agentX",
-    "trace_sha256": "385835fa65cce0139855eea05c9728023cb9ea1de7bc4e1db7832018b14ebc13",
+    "trace_sha256": "178a94d83d844e43c51415a363a0dfefc2e53f9d74cc4a20d1395ed4ad095987",
     "endpoint": "/v1/completions"
   },
   "benchmark_params": {
-    "task-num": 16,
+    "task-num": 8,
     "max-concurrency": [
       1
     ],

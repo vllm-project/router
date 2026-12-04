@@ -1,4 +1,4 @@
-"""Reproduce the four-session AgentX slice for the L4 PD policy test."""
+"""Reproduce the eight-session AgentX slice for the L4 PD policy test."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ import json
 from pathlib import Path
 
 SOURCE_SHA256 = "e39cd2ff3eba21d4a3664be51da743ac3d2149a1933898cafc7bfeac8147eeef"
-TRACE_FILE = "agentx-l4-fanout-4x3.jsonl"
-TRACE_SHA256 = "385835fa65cce0139855eea05c9728023cb9ea1de7bc4e1db7832018b14ebc13"
+TRACE_FILE = "agentx-l4-fanout-8x3.jsonl"
+TRACE_SHA256 = "178a94d83d844e43c51415a363a0dfefc2e53f9d74cc4a20d1395ed4ad095987"
 MAX_MODEL_LEN = 65536
 # Zero-based (subagent group, request indices) in original serialization order.
 WINDOWS = {
@@ -17,6 +17,10 @@ WINDOWS = {
     "3e573575f7a9f0d647460e769c0a64e71d59": ((25, (30,)), (26, (22,)), (27, (1,))),
     "0ede42538334da8586bc60008762abfc0ab7": ((20, (11,)), (21, (12,)), (22, (10,))),
     "0196085d85d2075a50b74cd8795ffbdcea9a": ((10, (2,)), (11, (0, 1))),
+    "085aacf44ac5428ad3c6b4f6cd431e083832": ((51, (9,)), (52, (4,)), (53, (1,))),
+    "57f2a77e2d331c0bd73b6fcf3157d48b4190": ((183, (37,)), (185, (16,)), (187, (22,))),
+    "f5a33d22f368182860a2a60fa9fb6ab0831c": ((42, (5,)), (45, (4,)), (48, (2,))),
+    "5fc8495d01a2ad301e8ca7879579f2529029": ((25, (17,)), (26, (21,)), (27, (20,))),
 }
 
 

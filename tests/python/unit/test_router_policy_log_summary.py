@@ -22,16 +22,16 @@ def accepted_replay(result_dir, rows, *, task_num):
 @pytest.mark.parametrize(
     "sampled_sources,row_count,error",
     [
-        ((0, 1, 2, 3) * 4, 48, None),
-        ((0, 1, 2, 3) * 4, 47, "request count mismatch: expected 48, got 47"),
-        ((0, 1, 2, 3) * 3 + (0, 1, 2, 2), 48, "required source cycles"),
+        ((0, 1, 2, 3, 4, 5, 6, 7), 24, None),
+        ((0, 1, 2, 3, 4, 5, 6, 7), 23, "request count mismatch: expected 24, got 23"),
+        ((0, 1, 2, 3, 4, 5, 6, 6), 24, "complete source cycle"),
     ],
     ids=["complete", "missing-row", "unbalanced-sources"],
 )
-def test_pinned_replay_requires_four_complete_source_cycles(
+def test_pinned_agentx_replay_requires_each_source_session_once(
     tmp_path, sampled_sources, row_count, error
 ):
-    source_keys = {f"s{s}": [f"s{s}-r{r}" for r in range(3)] for s in range(4)}
+    source_keys = {f"s{s}": [f"s{s}-r{r}" for r in range(3)] for s in range(8)}
     sessions = [
         {
             "source_session_id": source,
@@ -72,12 +72,11 @@ def test_pinned_replay_requires_four_complete_source_cycles(
     checks = validate_replay(
         tmp_path,
         rows[:row_count],
-        task_num=16,
-        expected_inventory=(4, 12),
-        source_repeats=4,
+        task_num=8,
+        expected_inventory=(8, 24),
     )
-    assert checks["expected_source_sessions"] == 4
-    assert checks["expected_requests"] == 48
+    assert checks["expected_source_sessions"] == 8
+    assert checks["expected_requests"] == 24
     if error is None:
         assert not checks["errors"]
     else:

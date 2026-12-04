@@ -9,8 +9,8 @@ Each **scenario JSON** under `cases/` is one routing scenario. `benchmark_params
 - **`benchmark_params`** — `max-concurrency`, task-num, and the rest of the replay settings. pytest requires **all** replay requests to succeed and match the complete replay plan.
 
 The `c8` merged cases run eight sessions, with serial requests within each
-session. The `c1` PD cases run four sequential cycles of four AgentX source
-sessions, with up to two concurrent requests per runtime session. The `c`
+session. The `c1` PD cases run eight distinct AgentX sessions sequentially,
+with up to two concurrent requests per session. The `c`
 label is the session-concurrency limit.
 
 Example: [cases/pd_merge_kv_aware.json](cases/pd_merge_kv_aware.json).
@@ -154,17 +154,17 @@ AgentInfer's `result/replay-source-analysis.json` and `result/replay-plan.json`,
 which are written before measured requests start. Each planned task must contain
 all measured request keys from its source session. The configured task count,
 runtime session IDs, and request IDs must be valid; the pinned
-cases must cover all configured source cycles. Only `request` nodes are counted;
-timing dependencies do not generate measured request rows.
+cases must cover each source session once. Only `request` nodes produce measured
+request rows.
 
 Actual rows must have nonempty, globally unique `request_id` values and exactly
 match the planned `(session_id, request_id)` pairs. Missing or extra rows, wrong
 IDs, duplicates, and missing or malformed plan/source artifacts fail the cell
 and prevent dashboard publication. Pinned workload counts are fixed independently
 of the importer, source analysis, plan, and measured rows. Merged TraceLab
-uses eight sessions and 28 requests. Disaggregated AgentX uses four source
-sessions and 12 source requests, with 48 measured requests across four cycles.
-Source counts and the planned source cycles must both match, so a
+uses eight sessions and 28 requests. Disaggregated AgentX uses eight source
+sessions and 24 source requests, each replayed once.
+Source counts and the planned source identities must both match, so a
 shortened import cannot pass by repeating one of its remaining sessions. An
 explicit merged TraceLab URL override is checked against its own inventory and plan. Counts and
 failure reasons are recorded in `replay_validation` in `calibration.json`.
@@ -241,8 +241,8 @@ case uses CPU offload.
 
 The CI image supplies `agentinfer==0.2.0`, vLLM 0.30.0, NIXL, and the Rust
 router. Merged cases use `data/tracelab-ci-uniform-28.jsonl` (eight sessions,
-28 requests). The three PD cases share `data/agentx-l4-fanout-4x3.jsonl` (four
-source sessions, 12 source requests) with `trace_type=agentX`, `/v1/completions`,
+28 requests). The three PD cases share `data/agentx-l4-fanout-8x3.jsonl` (eight
+source sessions, 24 source requests) with `trace_type=agentX`, `/v1/completions`,
 and `gap_scale=0.002`. AgentInfer's `replay_agentX.yaml` supplies the matching
 token-ID replay settings. See [data provenance and reproduction](data/README.md).
 
@@ -265,7 +265,7 @@ python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scen
 Earlier TraceLab runs of cache-aware and KV-aware affinity passed on two L20
 GPUs with one prefill worker, one decode worker, and all 28 requests successful.
 Those runs used the vLLM native sampler because FlashInfer CUDA compilation
-failed in the test container. The PD slice writes `c1_t16.json` under the
+failed in the test container. The PD slice writes `c1_t8.json` under the
 existing `pd_disagg_*` scenarios. The earlier
 [AgentX results](https://github.com/vllm-project/router/pull/615#issuecomment-7270981617)
 used `c6_t6` and represent a different workload.

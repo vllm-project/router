@@ -403,7 +403,7 @@ def test_replay_uses_the_matching_adapter_template(
     if scenario.startswith("pd_disagg_"):
         assert case.prefill_count == 2
         assert case.trace_sha256
-        assert config["experiment"]["task_num"] == 16
+        assert config["experiment"]["task_num"] == 8
         assert config["experiment"]["max_concurrency"] == 1
         assert config["replay"]["max_inflight_requests"] == 2
     else:

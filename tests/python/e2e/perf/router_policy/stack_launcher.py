@@ -8,7 +8,7 @@ Flow:
   5. Run agentinfer replay bench against the router.
 
 Merged cases use the TraceLab 8-session / 28-request subset.
-Disaggregated cases replay the 4-session AgentX subset over four cycles.
+Disaggregated cases replay the 8-session AgentX subset once per policy.
 Replay executes the selected plan and writes
 ``result/requests.jsonl`` (per-request TTFT/latency — analysis output, not the bench input).
 
