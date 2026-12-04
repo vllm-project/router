@@ -15,7 +15,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{get_healthy_worker_indices, pick_tied, LoadBalancingPolicy, RequestHeaders};
 use crate::core::Worker;
-use crate::kv_index::request_hash::ImagePrefix;
+use crate::kv_index::request_hash::ImageFeatures;
 use crate::kv_index::{
     CacheKey, PlacementEvidence, PlacementPinError, PromptKey, RequestHashCache, RoutableTarget,
     SharedPrefixLookup, SourceReadGuard, StorageTier, TierMatch, WorkerKvInfo,
@@ -29,7 +29,7 @@ pub use crate::kv_index::TieredMatchProvider;
 #[derive(Debug, Clone, Default)]
 pub struct WorkerTokenInputs {
     prompts: HashMap<String, Arc<[Vec<u32>]>>,
-    images: HashMap<String, ImagePrefix>,
+    images: HashMap<String, ImageFeatures>,
 }
 
 impl WorkerTokenInputs {
@@ -46,10 +46,10 @@ impl WorkerTokenInputs {
         &mut self,
         worker: String,
         prompts: Arc<[Vec<u32>]>,
-        image: ImagePrefix,
+        images: ImageFeatures,
     ) {
         self.prompts.insert(worker.clone(), prompts);
-        self.images.insert(worker, image);
+        self.images.insert(worker, images);
     }
 
     pub(crate) fn merge(&mut self, inputs: Self) {
@@ -142,7 +142,7 @@ impl<'a> WorkerPrompts<'a> {
 }
 
 impl<'a> KvRequestTokens<'a> {
-    pub(crate) fn image_for(self, worker: &dyn Worker) -> Option<&'a ImagePrefix> {
+    pub(crate) fn images_for(self, worker: &dyn Worker) -> Option<&'a ImageFeatures> {
         match self {
             Self::PerWorker(inputs) => inputs.images.get(worker.base_url()),
             Self::Shared(_) => None,
@@ -1197,8 +1197,8 @@ impl<'a> PromptHashes<'a> {
         Self::default()
     }
 
-    pub(crate) fn register_image(&mut self, tokens: &'a [u32], image: &'a ImagePrefix) {
-        self.hashes.register_image(tokens, image);
+    pub(crate) fn register_images(&mut self, tokens: &'a [u32], images: &'a ImageFeatures) {
+        self.hashes.register_images(tokens, images);
     }
 
     fn set_stage_targets(
@@ -2000,11 +2000,11 @@ impl KvAwarePolicy {
         query_cache.hashes.placement = reserve_prefill.then(Vec::new);
         query_cache.hashes.stop_at_gap = self.prefix_scoring;
         for (&index, prompt) in healthy.iter().zip(&prompts) {
-            if let (Some(tokens), Some(image)) = (
+            if let (Some(tokens), Some(images)) = (
                 prompt.single(),
-                input.tokens.image_for(workers[index].as_ref()),
+                input.tokens.images_for(workers[index].as_ref()),
             ) {
-                query_cache.register_image(tokens, image);
+                query_cache.register_images(tokens, images);
             }
         }
         query_cache.hashes.single_target = healthy

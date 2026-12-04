@@ -2,7 +2,7 @@
 //! Loaded models share optional L0 (exact) and L1 (prefix) encoding caches.
 
 use crate::core::Worker;
-use crate::kv_index::request_hash::ImagePrefix;
+use crate::kv_index::request_hash::{ImageFeature, ImageFeatures};
 use crate::metrics::RouterMetrics;
 use crate::policies::WorkerTokenInputs;
 use http::HeaderMap;
@@ -107,7 +107,7 @@ fn http_cache_identity_for_render(
                 for part in parts {
                     match part.get("type").and_then(serde_json::Value::as_str) {
                         Some("text") => {}
-                        Some("image_url") if allow_image && !image => image = true,
+                        Some("image_url") if allow_image => image = true,
                         _ => return Err("multimodal_input"),
                     }
                 }
@@ -360,7 +360,7 @@ pub(crate) fn http_input_requires_render(body: &serde_json::Value, route: &str) 
 #[derive(Clone)]
 pub(crate) struct HttpTokenInput {
     pub prompts: Arc<[Vec<u32>]>,
-    pub image: Option<ImagePrefix>,
+    pub images: Option<ImageFeatures>,
     pub source: &'static str,
 }
 
@@ -377,7 +377,7 @@ pub(crate) fn router_token_inputs(
     };
     let input = checked.map(|()| HttpTokenInput {
         prompts: prompts.clone(),
-        image: None,
+        images: None,
         source: "prepared",
     });
     urls.into_iter().map(|url| (url, input.clone())).collect()
@@ -409,7 +409,7 @@ pub(crate) async fn prepare_http_token_inputs(
                     url,
                     Ok(HttpTokenInput {
                         prompts: prompts.clone(),
-                        image: None,
+                        images: None,
                         source: "token_ids",
                     }),
                 )
@@ -447,13 +447,13 @@ pub(crate) async fn prepare_http_token_inputs(
             let tokenize_fallback = &tokenize_fallback;
             async move {
                 let result = async {
-                    let (prompts, source, image) =
+                    let (prompts, source, images) =
                         match http_input_json(client, &url, path, render_body, headers, api_key)
                             .await
                         {
                             Ok(rendered) if image => {
-                                let (tokens, image) = http_rendered_image(&rendered)?;
-                                (Arc::from(vec![tokens]), "render", Some(image))
+                                let (tokens, images) = http_rendered_image(&rendered)?;
+                                (Arc::from(vec![tokens]), "render", Some(images))
                             }
                             Ok(rendered) => (http_rendered_tokens(&rendered)?, "render", None),
                             Err("render_unavailable") if !image => {
@@ -492,7 +492,7 @@ pub(crate) async fn prepare_http_token_inputs(
                     Ok(HttpTokenInput {
                         prompts,
                         source,
-                        image,
+                        images,
                     })
                 }
                 .await;
@@ -633,30 +633,43 @@ fn http_rendered_tokens(body: &serde_json::Value) -> Result<Arc<[Vec<u32>]>, &'s
     Ok(Arc::from(prompts))
 }
 
-fn http_rendered_image(body: &serde_json::Value) -> Result<(Vec<u32>, ImagePrefix), &'static str> {
+fn http_rendered_image(
+    body: &serde_json::Value,
+) -> Result<(Vec<u32>, ImageFeatures), &'static str> {
     let tokens = dense_token_ids(&body["token_ids"])?;
     let features = &body["features"];
-    let image = (|| {
+    let images = (|| {
         let hashes = features["mm_hashes"].as_object()?;
         let placeholders = features["mm_placeholders"].as_object()?;
-        if hashes.len() != 1 || placeholders.len() != 1 {
+        // Only the image modality has a verified Router identity contract.
+        if hashes.keys().any(|modality| modality != "image")
+            || placeholders.keys().any(|modality| modality != "image")
+        {
             return None;
         }
-        let [hash] = hashes.get("image")?.as_array()?.as_slice() else {
+        let hashes = hashes.get("image")?.as_array()?;
+        let placeholders = placeholders.get("image")?.as_array()?;
+        // Equal cardinality is required between the parallel render lists.
+        // An image request that rendered zero items is ambiguous, not text.
+        if hashes.is_empty() || hashes.len() != placeholders.len() {
             return None;
-        };
-        let [placement] = placeholders.get("image")?.as_array()?.as_slice() else {
-            return None;
-        };
-        ImagePrefix::new(
-            hash.as_str()?,
-            placement["offset"].as_u64()?.try_into().ok()?,
-            placement["length"].as_u64()?.try_into().ok()?,
-            tokens.len(),
-        )
+        }
+        let features = hashes
+            .iter()
+            .zip(placeholders)
+            .map(|(hash, placement)| {
+                ImageFeature::new(
+                    hash.as_str()?,
+                    placement["offset"].as_u64()?.try_into().ok()?,
+                    placement["length"].as_u64()?.try_into().ok()?,
+                    tokens.len(),
+                )
+            })
+            .collect::<Option<Vec<_>>>()?;
+        ImageFeatures::new(features)
     })()
     .ok_or("invalid_image_cache_identity")?;
-    Ok((tokens, image))
+    Ok((tokens, images))
 }
 
 /// Prepare request-local token evidence without serializing the completion.
@@ -737,8 +750,8 @@ pub(crate) async fn prepare_http_kv_inputs(
         match result {
             Ok(input) => {
                 RouterMetrics::record_kv_routing_input("http", input.source);
-                if let Some(image) = input.image {
-                    inputs.insert_image(url, input.prompts, image);
+                if let Some(images) = input.images {
+                    inputs.insert_image(url, input.prompts, images);
                 } else {
                     inputs.insert(url, input.prompts);
                 }
@@ -1760,34 +1773,188 @@ mod tests {
     }
 
     #[test]
-    fn image_inputs_require_one_worker_identified_image() {
+    fn image_inputs_parse_validated_multimodal_geometry() {
         use serde_json::json;
 
-        let rendered = |hashes, placements| {
-            json!({
-                "token_ids":[1,2,3],
-                "features":{
-                    "mm_hashes":{"image":hashes},
-                    "mm_placeholders":{"image":placements}
-                }
-            })
-        };
         let hash = "a".repeat(64);
-        let placement = json!({"offset":1,"length":1});
-        for (hashes, placements) in [
-            (json!([format!("uuid:{hash}")]), json!([placement])),
-            (json!([hash, hash]), json!([placement, placement])),
-            (json!([hash]), json!([{"offset": 2, "length": 2}])),
+        let other = "b".repeat(64);
+        let third = "c".repeat(64);
+        let tokens: Vec<u32> = (0..32).collect();
+        let rendered =
+            |token_ids: &[u32], hashes: serde_json::Value, placements: serde_json::Value| {
+                json!({
+                    "token_ids": token_ids,
+                    "features": {
+                        "mm_hashes": {"image": hashes},
+                        "mm_placeholders": {"image": placements}
+                    }
+                })
+            };
+
+        // Zero images take the text path; no image identity is fabricated.
+        assert!(super::http_rendered_image(&json!({"token_ids":[1,2]})).is_err());
+        assert!(super::http_rendered_image(&rendered(&tokens, json!([]), json!([]))).is_err());
+
+        // One image spanning a block boundary keeps the existing identity.
+        let (parsed, images) = super::http_rendered_image(&rendered(
+            &tokens,
+            json!([hash]),
+            json!([{"offset": 3, "length": 6}]),
+        ))
+        .unwrap();
+        assert_eq!(parsed, tokens);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images.keys(0, 8).to_vec(), vec![(hash.as_str(), 3)]);
+        assert_eq!(images.keys(8, 16).to_vec(), vec![(hash.as_str(), -5)]);
+
+        // Two images in separate blocks.
+        let images = super::http_rendered_image(&rendered(
+            &tokens,
+            json!([hash, other]),
+            json!([{"offset": 2, "length": 2}, {"offset": 9, "length": 3}]),
+        ))
+        .unwrap()
+        .1;
+        assert_eq!(images.len(), 2);
+        assert_eq!(images.keys(0, 8).to_vec(), vec![(hash.as_str(), 2)]);
+        assert_eq!(images.keys(8, 16).to_vec(), vec![(other.as_str(), 1)]);
+
+        // Three images in one block keep positional order.
+        let images = super::http_rendered_image(&rendered(
+            &tokens,
+            json!([hash, other, third]),
+            json!([
+                {"offset": 1, "length": 2},
+                {"offset": 4, "length": 3},
+                {"offset": 10, "length": 2}
+            ]),
+        ))
+        .unwrap()
+        .1;
+        assert_eq!(
+            images.keys(0, 16).to_vec(),
+            vec![
+                (hash.as_str(), 1),
+                (other.as_str(), 4),
+                (third.as_str(), 10)
+            ]
+        );
+
+        // Images crossing block boundaries are repeated with relative offsets.
+        let images = super::http_rendered_image(&rendered(
+            &tokens,
+            json!([hash, other]),
+            json!([{"offset": 6, "length": 6}, {"offset": 14, "length": 10}]),
+        ))
+        .unwrap()
+        .1;
+        assert_eq!(images.keys(0, 8).to_vec(), vec![(hash.as_str(), 6)]);
+        assert_eq!(
+            images.keys(8, 16).to_vec(),
+            vec![(hash.as_str(), -2), (other.as_str(), 6)]
+        );
+        assert_eq!(images.keys(16, 24).to_vec(), vec![(other.as_str(), -2)]);
+
+        // Repeated identical bytes at different offsets stay distinct entries.
+        let images = super::http_rendered_image(&rendered(
+            &tokens,
+            json!([hash, hash]),
+            json!([{"offset": 2, "length": 2}, {"offset": 5, "length": 2}]),
+        ))
+        .unwrap()
+        .1;
+        assert_eq!(
+            images.keys(0, 8).to_vec(),
+            vec![(hash.as_str(), 2), (hash.as_str(), 5)]
+        );
+
+        for body in [
+            // Unequal cardinality.
+            rendered(
+                &tokens,
+                json!([hash, other]),
+                json!([{"offset": 1, "length": 1}]),
+            ),
+            rendered(
+                &tokens,
+                json!([hash]),
+                json!([
+                    {"offset": 1, "length": 1},
+                    {"offset": 2, "length": 1}
+                ]),
+            ),
+            // Out of order.
+            rendered(
+                &tokens,
+                json!([hash, other]),
+                json!([
+                    {"offset": 10, "length": 2},
+                    {"offset": 2, "length": 2}
+                ]),
+            ),
+            // Overlap.
+            rendered(
+                &tokens,
+                json!([hash, other]),
+                json!([
+                    {"offset": 2, "length": 4},
+                    {"offset": 4, "length": 2}
+                ]),
+            ),
+            // Out of bounds and zero length.
+            rendered(&tokens, json!([hash]), json!([{"offset": 30, "length": 3}])),
+            rendered(&tokens, json!([hash]), json!([{"offset": 0, "length": 0}])),
+            // Non-worker-identified hash.
+            rendered(
+                &tokens,
+                json!([format!("uuid:{hash}")]),
+                json!([{"offset": 1, "length": 1}]),
+            ),
+            // Unsupported modality.
+            json!({
+                "token_ids": tokens,
+                "features": {
+                    "mm_hashes": {"image": [hash], "video": [other]},
+                    "mm_placeholders": {
+                        "image": [{"offset": 1, "length": 1}],
+                        "video": [{"offset": 2, "length": 1}]
+                    }
+                }
+            }),
         ] {
-            assert!(super::http_rendered_image(&rendered(hashes, placements)).is_err());
+            assert_eq!(
+                super::http_rendered_image(&body),
+                Err("invalid_image_cache_identity"),
+                "{body}"
+            );
         }
 
+        // HTTP input identity accepts any number of supported image parts and
+        // still refuses every unsupported media part.
         let image = json!({"type":"image_url","image_url":{"url":"image"}});
         let body = json!({"messages":[{"role":"user","content":[image, image]}]});
+        assert_eq!(
+            super::http_cache_identity_for_render(body.as_object().unwrap(), true),
+            Ok(true)
+        );
+        assert_eq!(
+            super::http_cache_identity_for_render(body.as_object().unwrap(), false),
+            Err("multimodal_input")
+        );
         assert!(matches!(
             http_kv_input(&body, "/v1/chat/completions", true),
-            Err("multimodal_input")
+            Ok(HttpKvInput::Render { image: true, .. })
         ));
+        let video = json!({"type":"video_url","video_url":{"url":"video"}});
+        assert_eq!(
+            super::http_cache_identity_for_render(
+                json!({"messages":[{"role":"user","content":[image, video]}]})
+                    .as_object()
+                    .unwrap(),
+                true
+            ),
+            Err("multimodal_input")
+        );
     }
     use super::*;
     use std::path::{Path, PathBuf};
