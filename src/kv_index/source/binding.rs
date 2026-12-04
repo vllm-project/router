@@ -511,10 +511,12 @@ impl SourceBinding {
             .as_ref()
             .is_some_and(|binding| !binding.is_active())
         {
+            cache.reject_lookup();
             return None;
         }
         let generation = self.control.generation();
         if generation == 0 {
+            cache.reject_lookup();
             return None;
         }
         let adapter = match namespace {
@@ -615,6 +617,10 @@ impl SourceBinding {
             .iter()
             .all(|pages| pages.prefix_len == 0 && pages.tail.is_empty())
         {
+            drop(claims);
+            if cache.lookup_rejected.is_some() && !self.snapshot_is_current(&snapshot) {
+                cache.reject_lookup();
+            }
             return None;
         }
         let (credited, tier) = crate::kv_index::layout::credit_from_pages(
@@ -632,13 +638,18 @@ impl SourceBinding {
                 dense_lookups: &self.dense_lookups,
             },
         );
-        let tier = tier?;
-        if u32::try_from(credited / self.keys.block_size() as u64).is_err()
-            || !self.snapshot_is_current(&snapshot)
+        drop(claims);
+        if (tier.is_some() || cache.lookup_rejected.is_some())
+            && !self.snapshot_is_current(&snapshot)
         {
+            cache.reject_lookup();
             return None;
         }
-        Some((credited, tier, snapshot))
+        if u32::try_from(credited / self.keys.block_size() as u64).is_err() {
+            cache.reject_lookup();
+            return None;
+        }
+        Some((credited, tier?, snapshot))
     }
     pub(in crate::kv_index) fn snapshot_is_current(&self, snapshot: &PlacementSnapshot) -> bool {
         snapshot.is_current(&self.control, self.binding.as_ref())

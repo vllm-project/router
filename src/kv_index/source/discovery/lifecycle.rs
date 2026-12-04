@@ -23,6 +23,7 @@ use crate::kv_index::{
     CacheCapabilities, EventStream, EventSubscriberHandle, IngestionSignal, KvBlockIndexer,
     RequestHashCache, SourceBinding, TierMatch,
 };
+use crate::policies::{RegistrationCurrent, TieredMatchProvider};
 
 pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const OPTIONAL_METADATA_BUDGET: Duration = CONTROL_TIMEOUT.checked_div(4).unwrap();
@@ -35,7 +36,24 @@ const LAYOUT_FRESHNESS: Duration = Duration::from_secs(5);
 pub(crate) struct WorkerRegistration {
     pub(crate) revision: u64,
     pub(crate) info: Option<WorkerKvInfo>,
-    pub(crate) provider: Option<Arc<dyn crate::policies::TieredMatchProvider>>,
+    pub(crate) provider: Option<Arc<dyn TieredMatchProvider>>,
+    pub(crate) current: Option<Arc<dyn RegistrationCurrent>>,
+}
+
+impl WorkerRegistration {
+    pub(super) fn snapshot(lifecycle: &WorkerLifecycle, worker: Option<&WorkerSubs>) -> Self {
+        let state = lifecycle.state.lock();
+        // Both ports come from the same installed owner as this metadata.
+        let provider = worker
+            .filter(|worker| state.info.is_some() && Arc::ptr_eq(&worker.active, &lifecycle.active))
+            .map(|worker| &worker.provider);
+        Self {
+            revision: state.revision,
+            info: state.info.clone(),
+            provider: provider.map(|provider| provider.clone() as Arc<dyn TieredMatchProvider>),
+            current: provider.map(|provider| provider.clone() as Arc<dyn RegistrationCurrent>),
+        }
+    }
 }
 
 /// Control observations for the same owner used by its event subscribers.
@@ -151,8 +169,12 @@ impl WorkerLifecycle {
         rank: &SourceBinding,
         mut first_trust_check: Option<Instant>,
         now: impl Fn() -> Instant,
+        mut rejected: Option<&mut bool>,
         mut query: impl FnMut() -> Option<T>,
     ) -> Option<T> {
+        if let Some(rejected) = rejected.as_deref_mut() {
+            *rejected = true;
+        }
         for _ in 0..2 {
             let generation = rank.control.generation();
             let initial = {
@@ -164,7 +186,14 @@ impl WorkerLifecycle {
                 }
                 state.verified_at
             };
-            let hits = query()?;
+            let visibility = rejected
+                .is_some()
+                .then(|| rank.index.source_version(&rank.target))
+                .flatten();
+            let hits = query();
+            if hits.is_none() && rejected.is_none() {
+                return None;
+            }
             let state = self.state.lock();
             let end = now();
             if !self.trusted_at(&state, || end) {
@@ -175,8 +204,14 @@ impl WorkerLifecycle {
             if rank.control.generation() == generation
                 && (!self.layout || end.saturating_duration_since(initial) <= LAYOUT_FRESHNESS)
             {
-                return Some(hits);
+                if let Some(rejected) = rejected {
+                    // Continuous replay can hide the index without changing the stream generation.
+                    *rejected =
+                        hits.is_none() && !visibility.is_some_and(|version| version.is_current());
+                }
+                return hits;
             }
+            hits.as_ref()?;
         }
         None
     }
@@ -190,9 +225,25 @@ impl WorkerLifecycle {
         let first_trust_check = self
             .layout
             .then(|| *cache.first_trust_check.get_or_insert_with(Instant::now));
+        let track_rejection = cache.lookup_rejected.is_some();
+        let mut rejected = false;
         // Only the accepted attempt can publish evidence for the reservation.
-        self.read_rank(index, first_trust_check, Instant::now, || query(cache))
-            .map_or_else(Vec::new, |hit| hit.publish(index, cache))
+        let accepted = self.read_rank(
+            index,
+            first_trust_check,
+            Instant::now,
+            track_rejection.then_some(&mut rejected),
+            || {
+                if track_rejection {
+                    cache.lookup_rejected = Some(false);
+                }
+                query(cache)
+            },
+        );
+        if rejected {
+            cache.reject_lookup();
+        }
+        accepted.map_or_else(Vec::new, |hit| hit.publish(index, cache))
     }
 
     pub(super) fn expire_if_needed(&self) -> bool {
@@ -385,7 +436,21 @@ impl LayoutWorkerProvider {
     }
 }
 
-impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
+impl RegistrationCurrent for LayoutWorkerProvider {
+    fn current(&self, rank: u32) -> bool {
+        if !self.indexes.contains_key(&rank) {
+            return false;
+        }
+        let state = self.lifecycle.state.lock();
+        self.lifecycle.active.load(Ordering::Acquire)
+            && state
+                .info
+                .as_ref()
+                .is_some_and(|info| info.cache_key.is_some() && info.ranks.contains(&rank))
+    }
+}
+
+impl TieredMatchProvider for LayoutWorkerProvider {
     fn shared_prefix_lookup(&self, rank: u32) -> Option<crate::kv_index::SharedPrefixLookup> {
         self.indexes.get(&rank)?.shared_prefix_lookup(rank)
     }
@@ -425,6 +490,7 @@ impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
         cache: &mut crate::kv_index::RequestHashCache<'a>,
     ) -> Vec<crate::kv_index::TierMatch> {
         let Some(index) = self.indexes.get(&dp_rank) else {
+            cache.reject_lookup();
             return Vec::new();
         };
         self.lifecycle.match_rank(index, cache, |cache| {

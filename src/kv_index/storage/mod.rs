@@ -135,6 +135,15 @@ impl KvBlockIndexer {
         self.source_locks.read().get(target).cloned()
     }
 
+    pub(in crate::kv_index) fn source_version(
+        &self,
+        target: &RoutableTarget,
+    ) -> Option<SourceVersion> {
+        let source = self.existing_source(target)?;
+        let generation = source.generation.load(Ordering::Acquire);
+        Some(SourceVersion { source, generation })
+    }
+
     fn source_lock(&self, target: &RoutableTarget) -> Arc<SourceLock> {
         if let Some(source) = self.existing_source(target) {
             return source;
