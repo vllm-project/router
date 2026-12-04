@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from tests.python.e2e.perf.baseline import BaselineConfig
+
 CASES_DIR = Path(__file__).resolve().parent / "cases"
 CASE_FILE = CASES_DIR / "qwen3_16k.json"
 
@@ -46,6 +48,7 @@ class L1Case:
     waves: tuple[WaveSpec, ...]
     test_name: str
     l1_on: bool
+    baseline: BaselineConfig
 
 
 def _apply_tp_override(cli: tuple[str, ...]) -> tuple[str, ...]:
@@ -222,6 +225,7 @@ def _parse_case(item: dict[str, Any], case_path: Path, index: int) -> L1Case:
         ),
         test_name=test_name,
         l1_on=_parse_l1_mode(router.get("l1"), where=where),
+        baseline=BaselineConfig.from_case(item, where=where),
     )
 
 

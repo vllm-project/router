@@ -6,6 +6,7 @@ import importlib.util
 import os
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -115,9 +116,9 @@ def perf_output_dir(perf_case, bench_mod) -> str:
     return path
 
 
-@pytest.fixture(scope="function")
-def perf_stack(perf_case, request):
-    """Cold start: launch worker + router for each wave (teardown after the test)."""
+@contextmanager
+def _start_perf_stack(perf_case, wave_label):
+    """Start a fresh stack for each wave attempt when launching locally."""
     if use_external_router():
         url = os.environ.get("ROUTER_URL", "").strip()
         if not url:
@@ -126,8 +127,6 @@ def perf_stack(perf_case, request):
         return
 
     model = perf_model()
-    wave_id = getattr(request, "node", None)
-    wave_label = wave_id.nodeid if wave_id is not None else "wave"
     _progress(
         f"perf_stack cold start [{wave_label}]: {perf_case.backend} model={model!r}"
     )
@@ -145,19 +144,30 @@ def perf_stack(perf_case, request):
 
 
 @pytest.fixture(scope="function")
-def perf_settings(perf_case, perf_stack, bench_mod, perf_output_dir, run_idx):
-    settings = bench_mod.read_perf_settings(
-        backend_label=perf_case.backend,
-        bench_tokens=perf_case.bench_tokens,
-        bench_max_tokens=perf_case.bench_max_tokens,
-        bench_timeout=perf_case.bench_timeout,
-    )
-    settings["output_dir"] = (
-        str(Path(perf_output_dir) / f"run{run_idx}")
-        if _repeat_count() > 1
-        else perf_output_dir
-    )
-    return settings
+def perf_stack(perf_case, request):
+    def start():
+        return _start_perf_stack(perf_case, request.node.nodeid)
+
+    return start
+
+
+@pytest.fixture(scope="function")
+def perf_settings(perf_case, bench_mod, perf_output_dir, run_idx):
+    def read():
+        settings = bench_mod.read_perf_settings(
+            backend_label=perf_case.backend,
+            bench_tokens=perf_case.bench_tokens,
+            bench_max_tokens=perf_case.bench_max_tokens,
+            bench_timeout=perf_case.bench_timeout,
+        )
+        settings["output_dir"] = (
+            str(Path(perf_output_dir) / f"run{run_idx}")
+            if _repeat_count() > 1
+            else perf_output_dir
+        )
+        return settings
+
+    return read
 
 
 def _wave_params(case) -> tuple[list[tuple], list[str]]:

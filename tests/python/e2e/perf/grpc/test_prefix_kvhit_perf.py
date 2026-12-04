@@ -12,6 +12,7 @@ import sys
 import pytest
 
 from case_loader import perf_case_selected, perf_model_ready, use_external_router
+from tests.python.e2e.perf.baseline import BaselineAttempt, run_with_baseline
 
 pytestmark = pytest.mark.e2e
 
@@ -38,31 +39,48 @@ def test_prefix_kvhit_waves(
     concurrency: int,
     requests: int,
 ) -> None:
-    payload = bench_mod.run_prefix_kvhit_wave(
-        perf_settings,
-        hit_rate=hit_rate,
-        concurrency=concurrency,
-        requests=requests,
-    )
-    bench_mod.assert_wave_summary(payload["wave"], requests)
-    bench_mod.print_wave_summary(
-        payload["wave"],
-        backend=perf_case.backend,
-        run_idx=run_idx,
-        hit_rate=hit_rate,
-        concurrency=concurrency,
-        requests=requests,
-    )
-    result_path = bench_mod.maybe_write_result(
-        perf_settings,
-        hit_rate=hit_rate,
-        concurrency=concurrency,
-        requests=requests,
-        payload=payload,
-    )
-    if result_path is not None:
-        print(
-            f"[perf] wrote result: {result_path.resolve()}",
-            file=sys.stderr,
-            flush=True,
+    tag = bench_mod.hit_rate_file_tag(hit_rate)
+    wave_id = f"hit{tag}_c{concurrency}_r{requests}"
+
+    def run(attempt: BaselineAttempt) -> None:
+        with perf_stack():
+            settings = perf_settings()
+            payload = bench_mod.run_prefix_kvhit_wave(
+                settings,
+                hit_rate=hit_rate,
+                concurrency=concurrency,
+                requests=requests,
+            )
+            try:
+                bench_mod.assert_wave_summary(payload["wave"], requests)
+                attempt.check(payload)
+            finally:
+                attempt.save_wave(
+                    payload,
+                    suite="grpc",
+                    results_dir=settings["output_dir"],
+                    wave_id=wave_id,
+                )
+        bench_mod.print_wave_summary(
+            payload["wave"],
+            backend=perf_case.backend,
+            run_idx=run_idx,
+            hit_rate=hit_rate,
+            concurrency=concurrency,
+            requests=requests,
         )
+        result_path = bench_mod.maybe_write_result(
+            settings,
+            hit_rate=hit_rate,
+            concurrency=concurrency,
+            requests=requests,
+            payload=payload,
+        )
+        if result_path is not None:
+            print(
+                f"[perf] wrote result: {result_path.resolve()}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    run_with_baseline(perf_case.baseline, run)

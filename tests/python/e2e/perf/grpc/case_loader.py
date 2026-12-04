@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from tests.python.e2e.perf.baseline import BaselineConfig
+
 CASES_DIR = Path(__file__).resolve().parent / "cases"
 
 PERF_MODEL_ENV = "MODEL"
@@ -47,6 +49,7 @@ class BackendCaseFile:
     path: Path
     stack: StackConfig
     worker_cli: tuple[str, ...]
+    baseline: BaselineConfig
     model: str | None = None
     model_dir: str | None = None
     bench_tokens: int = 131072
@@ -200,6 +203,7 @@ def load_case_file(path: Path) -> BackendCaseFile:
         path=path,
         stack=_parse_stack(env, router, worker, backend),
         worker_cli=_parse_worker_cli(worker, path=path),
+        baseline=BaselineConfig.from_case(data, where=path),
         model=model,
         model_dir=model_dir,
         bench_tokens=int(bench.get("tokens", 131072)),

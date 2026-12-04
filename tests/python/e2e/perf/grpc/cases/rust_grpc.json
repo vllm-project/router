@@ -1,5 +1,10 @@
 {
   "backend": "rust_grpc",
+  "baseline_metrics": {
+    "wave.summary.ttft_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": 0},
+    "wave.summary.e2e_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": 0}
+  },
+  "retry": 1,
   "model": "Qwen/Qwen3.8-27B",
   "env": {
     "host": "127.0.0.1"

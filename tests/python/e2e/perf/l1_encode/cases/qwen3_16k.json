@@ -1,6 +1,11 @@
 [
   {
     "test_name": "test_qwen3_16k_l1on",
+    "baseline_metrics": {
+      "wave.summary.encode_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": 0},
+      "wave.summary.frontend_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": 0}
+    },
+    "retry": 1,
     "model": "Qwen/Qwen3-0.6B",
     "env": {
       "host": "127.0.0.1",
@@ -42,6 +47,11 @@
   },
   {
     "test_name": "test_qwen3_16k_l1off",
+    "baseline_metrics": {
+      "wave.summary.encode_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": 0},
+      "wave.summary.frontend_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": 0}
+    },
+    "retry": 1,
     "model": "Qwen/Qwen3-0.6B",
     "env": {
       "host": "127.0.0.1",

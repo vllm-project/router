@@ -9,7 +9,11 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-
+from tests.python.e2e.perf.baseline import (
+    BaselineAttempt,
+    BaselineConfig,
+    run_with_baseline,
+)
 from tests.python.e2e.perf.router_policy.case_loader import (
     case_at_concurrency,
     cell_output_dir,
@@ -185,6 +189,7 @@ def validate_replay(
 
 def _run_cell(case_file: Path, concurrency: int) -> Path:
     case = case_at_concurrency(load_case(case_file), concurrency)
+    baseline_config = BaselineConfig.from_case(case, where=case_file)
     trace_type = case["runtime"].get("trace_type", "tracelab")
     # Independent fixture facts: a truncated import/plan cannot redefine them.
     expected_inventory: tuple[int, int] | None = {
@@ -199,15 +204,20 @@ def _run_cell(case_file: Path, concurrency: int) -> Path:
         expected_inventory = None
     run_suffix = cell_run_suffix()
     out = cell_output_dir(case, run_suffix=run_suffix)
-    return run_router_policy_cell(
-        case_file,
-        replay_validator=partial(
-            validate_replay, expected_inventory=expected_inventory
-        ),
-        concurrency=concurrency,
-        out_dir=out,
-        run_suffix=run_suffix,
-    )
+
+    def run(attempt: BaselineAttempt) -> Path:
+        return run_router_policy_cell(
+            case_file,
+            replay_validator=partial(
+                validate_replay, expected_inventory=expected_inventory
+            ),
+            concurrency=concurrency,
+            out_dir=out / f"attempt-{attempt.number}" if attempt.metrics else out,
+            run_suffix=run_suffix,
+            baseline=attempt,
+        )
+
+    return run_with_baseline(baseline_config, run)
 
 
 def test_router_policy_replay_cell(case_file: Path, concurrency: int):

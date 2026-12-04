@@ -136,7 +136,8 @@ at least TTFT. Zero timings are valid. `latency_coverage` records `expected` and
 records the affected metrics in `incomplete_latency_metrics`, and prevents
 dashboard publication. The console diagnostic includes each actual/expected
 count; `calibration.json` retains the available samples for diagnosis. These
-are measurement-completeness checks with no performance thresholds.
+are measurement-completeness checks. See [baseline comparison](../README.md#baseline-comparison)
+for the optional performance checks and retry settings.
 Every applicable failure reason is printed as a separate `DIAGNOSTIC` line,
 including replay, measurement, completeness, KV-index, and final-snapshot errors.
 These checks apply to both merged and disaggregated cells. A replay with all
@@ -189,9 +190,8 @@ snapshot HTTP status codes before saving metrics.
 Counts and diagnostic errors are recorded in `router_policy_checks`. Missing,
 zero, or invalid required counters fail the cell before dashboard publication,
 even if every request succeeded. Index failures point to KV event subscriptions
-and the engine's `sha256_cbor` discovery contract (see #493). These are functional
-activity checks, with no latency thresholds or baseline comparisons. No extra
-replay requests or metric scrapes are added.
+and the engine's `sha256_cbor` discovery contract (see #493). The activity checks
+use the existing replay and metrics snapshots.
 
 The `prefill` block reports interval metrics computed once in
 `write_calibration()` from the existing `before/` and `after/` Prometheus
@@ -211,8 +211,8 @@ Counter label series are summed within each worker. The `local_cache_hit` and
 The counter definitions follow [vLLM 0.30.0](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/v1/metrics/stats.py).
 An aggregate is `null` if any contributing worker is unavailable. Zero counters
 stay zero; a hit rate with no queries or skew with no new tokens is `null`.
-These fields are report-only and do not add performance thresholds or affect
-the existing latency-validation gate. The result publisher copies the same
+These fields are report-only by default. A case can use `baseline_metrics` to
+set a required improvement on an aggregate. The result publisher copies the same
 `calibration.json`, including this block, without recomputing any metrics.
 
 The historical `cache_hit_rate` field remains the cumulative, all-worker cache
