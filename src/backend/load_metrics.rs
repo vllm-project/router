@@ -7,17 +7,28 @@ use crate::protocols::prometheus_text::samples;
 
 const RUNNING: &str = "vllm:num_requests_running";
 const WAITING: &str = "vllm:num_requests_waiting";
+const MAX_SCRAPE_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) async fn scrape(
     client: &reqwest::Client,
     url: &Url,
     timeout: Duration,
 ) -> Option<EngineLoads> {
-    let response = client.get(url.clone()).timeout(timeout).send().await.ok()?;
-    if !response.status().is_success() {
+    let mut response = client.get(url.clone()).timeout(timeout).send().await.ok()?;
+    if !response.status().is_success()
+        || response
+            .content_length()
+            .is_some_and(|length| length > MAX_SCRAPE_BYTES as u64)
+    {
         return None;
     }
-    let body = response.bytes().await.ok()?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > MAX_SCRAPE_BYTES - body.len() {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
     parse_loads(std::str::from_utf8(&body).ok()?)
 }
 
@@ -248,6 +259,52 @@ vllm:num_requests_waiting{engine="1",model_name="m"} 10e-1
         .await
         .expect("the scrape timeout should end the request")
         .is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn scrape_bounds_response_bodies_with_or_without_content_length() {
+        use std::convert::Infallible;
+
+        use axum::{
+            body::{Body, Bytes},
+            routing::get,
+            Router,
+        };
+        use futures_util::stream;
+
+        let app = Router::new()
+            .route(
+                "/oversized",
+                get(|| async { " ".repeat(MAX_SCRAPE_BYTES + 1) }),
+            )
+            .route(
+                "/stream/{extra}",
+                get(
+                    |axum::extract::Path(extra): axum::extract::Path<usize>| async move {
+                        let padding = vec![b' '; MAX_SCRAPE_BYTES - COMPLETE.len() + extra];
+                        Body::from_stream(stream::iter([
+                            Ok::<_, Infallible>(Bytes::from_static(COMPLETE.as_bytes())),
+                            Ok(Bytes::from(padding)),
+                        ]))
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let timeout = Duration::from_secs(5);
+
+        let exact = scrape(&client, &endpoint.join("stream/0").unwrap(), timeout)
+            .await
+            .unwrap();
+        assert_eq!(exact.load_for(None), Some(8));
+        for path in ["oversized", "stream/1"] {
+            assert!(scrape(&client, &endpoint.join(path).unwrap(), timeout)
+                .await
+                .is_none());
+        }
         server.abort();
     }
 }
