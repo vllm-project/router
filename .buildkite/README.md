@@ -40,7 +40,7 @@ on `release-pipeline.yml` (the `router-release` pipeline) publishes images.
 | --- | --- | --- | --- |
 | `test-ready.yml` | L1 ready | non-default branch labeled `ready` | Rust and Python unit/integration tests, CPU mock KV reliability, one NVIDIA P/D completion, and one hybrid KV-aware job running Qwen3.5-4B and DeepSeek V4 tiny sequentially on 1× H100 (`ROCM_ONLY != 1` on the GPU jobs) |
 | `test-merge.yml` | L2 merge | default branch (except `NIGHTLY=1`), its merge queue, or any other branch labeled `merge-test` | one-mode xGMI smoke and RDMA `SMOKE_ONLY` |
-| `test-nightly.yml` | L3 nightly | default branch with `NIGHTLY=1`, or any other branch labeled `nightly-test` | Rust and Python unit/integration tests plus CPU mock KV reliability (skipped when the PR also has `ready`), full NVIDIA GSM8K (`ROCM_ONLY != 1`), gRPC prefix-KV perf on 2× H100 (`ROCM_ONLY != 1`), router_policy TraceLab merged c8 / AgentX PD c12 on 4× L4 (`ROCM_ONLY != 1`), L1 prefix-encoding perf on 1× L4 with Qwen3-0.6B (`ROCM_ONLY != 1`, 24 waves), full xGMI matrix, full RDMA |
+| `test-nightly.yml` | L3 nightly | default branch with `NIGHTLY=1`, or any other branch labeled `nightly-test` | Rust and Python unit/integration tests, full NVIDIA GSM8K (`ROCM_ONLY != 1`), gRPC prefix-KV perf on 2× H100 (`ROCM_ONLY != 1`), router_policy TraceLab merged c8 / AgentX PD c12 on 4× L4 (`ROCM_ONLY != 1`), L1 prefix-encoding perf on 1× L4 with Qwen3-0.6B (`ROCM_ONLY != 1`, 24 waves), full xGMI matrix, full RDMA |
 | `release-pipeline.yml` | release | tag / release pipeline | wheels and images only |
 
 A pull request labeled `ready` uploads `test-ready.yml`, including forks,
@@ -73,9 +73,9 @@ CPU steps keep `medium_cpu_queue_premerge` inline. Their command lives in the Do
 
 ### Mock KV reliability acceptance
 
-The ready and nightly CPU groups include `KV reliability (CPU)`. The nightly
-group keeps its existing condition, so a PR with both labels runs this job
-only through ready. No extra environment switch or GPU is required.
+The ready CPU group includes `KV reliability (CPU)`. The nightly pipeline
+does not schedule this acceptance suite. No extra environment switch or GPU
+is required.
 
 The YAML job command sources `scripts/setup_kv_reliability.sh`, then invokes
 pytest directly, as the other Python jobs do. The shared setup helper installs
@@ -100,8 +100,8 @@ The bundle excludes pytest's absolute `current` symlinks, so a download does
 not depend on the container's `/workdir` path. The shared setup helper clears
 the old report directory and bundle and registers an exit handler that retains
 failure status from installation, compilation, and pytest. It makes artifacts
-readable by the host agent on exit. Both pipelines share this setup and cleanup;
-pytest remains in each YAML command, and the helper must be sourced.
+readable by the host agent on exit. The helper owns setup and cleanup;
+pytest remains in the ready YAML command, and the helper must be sourced.
 Missing GDB, attachment permission, or required function symbols fails the job
 rather than skipping cases. The other E2E suites remain excluded from the
 general CPU Python job.
@@ -109,7 +109,7 @@ general CPU Python job.
 The debugger helper resolves generic function definitions from GDB's own
 symbol metadata when an unqualified generic name is unavailable. A single
 source-location breakpoint covers its instances; missing or ambiguous
-definitions remain errors. The general CPU tests include 12 CI/debugger
+definitions remain errors. The general CPU tests include 8 CI/debugger
 checks, separate from the 102 acceptance-directory cases.
 
 After an algorithm breakpoint, GDB enters the native debug CLI's pause

@@ -83,33 +83,6 @@ steps:
         agents:
           queue: "medium_cpu_queue_premerge"
 
-      - label: ":python: KV reliability (CPU)"
-        key: "kv-reliability-nightly"
-        timeout_in_minutes: 60
-        plugins:
-          - docker#v5.11.0:
-              image: "$RUST_IMAGE"
-              workdir: /workdir
-              volumes:
-                - ".:/workdir"
-              add-caps:
-                - SYS_PTRACE
-              environment:
-                - "CARGO_INCREMENTAL=0"
-              command:
-                - bash
-                - -c
-                - |
-                  source .buildkite/scripts/setup_kv_reliability.sh
-                  pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v \
-                    --basetemp=target/ci-logs/kv-reliability/cases \
-                    --junitxml=target/ci-logs/kv-reliability/junit.xml
-        artifact_paths:
-          - "target/ci-logs/kv-reliability/junit.xml"
-          - "target/ci-logs/kv-reliability-diagnostics.tar.gz"
-        agents:
-          queue: "medium_cpu_queue_premerge"
-
   - group: "Cuda Test"
     steps:
       # ============================================================================

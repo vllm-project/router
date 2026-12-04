@@ -30,26 +30,17 @@ def bash_executable():
     return bash
 
 
-@pytest.mark.parametrize(
-    "pipeline,key",
-    [
-        ("test-ready.yml", "kv-reliability-ready"),
-        ("test-nightly.yml", "kv-reliability-nightly"),
-    ],
-)
 @pytest.mark.parametrize("failed_stage", [None, "dependencies", "build", "pytest"])
-def test_job_propagates_failures_and_removes_old_evidence(
-    tmp_path, pipeline, key, failed_stage
-):
+def test_job_propagates_failures_and_removes_old_evidence(tmp_path, failed_stage):
     bash = bash_executable()
     config = yaml.safe_load(
-        (ROOT / ".buildkite" / pipeline).read_text(encoding="utf-8")
+        (ROOT / ".buildkite" / "test-ready.yml").read_text(encoding="utf-8")
     )
     job = next(
         step
         for group in config["steps"]
         for step in group.get("steps", [])
-        if step.get("key") == key
+        if step.get("key") == "kv-reliability-ready"
     )
     docker = job["plugins"][0]["docker#v5.11.0"]
     assert "SYS_PTRACE" in docker["add-caps"]
