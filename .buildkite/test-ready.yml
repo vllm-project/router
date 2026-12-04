@@ -130,11 +130,17 @@ steps:
       - src/server.rs
       - src/middleware.rs
       - src/request_identity.rs
-      - wit/
       - .cargo/
       - Cargo.toml
       - Cargo.lock
-      - .buildkite/
+      # Router binary and NVIDIA image build, H100 pod setup, and test command.
+      - .buildkite/bootstrap-upload-steps.yml
+      - .buildkite/test-ready.yml
+      - .buildkite/ci_mirror_hardwares.yml
+      - .buildkite/scripts/upload_pipeline.py
+      - .buildkite/scripts/build-ci-image.sh
+      - .buildkite/scripts/install_packages.sh
+      - .buildkite/ci_apt_packages.conf
       - docker/Dockerfile.ci
       - pytest.ini
       - tests/python/e2e/function/kv_aware/
