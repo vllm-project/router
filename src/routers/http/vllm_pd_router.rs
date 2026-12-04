@@ -1293,6 +1293,14 @@ impl PdRuntime {
     fn evict_mooncake_info(&self, worker_url: &str) {
         let (base_url, _) = dp_utils::parse_worker_url(worker_url);
         let mut table = self.mooncake_prefill_info.write().unwrap();
+        self.retain_owned_mooncake_buckets(&mut table, &base_url);
+    }
+
+    /// Drop `(base_url, bootstrap_port)` buckets no registered prefill
+    /// worker still owns. Callers must hold the table's write lock (the
+    /// publication lifecycle guard) so the survivor snapshot matches the
+    /// state they act on; the entry cannot outlive its live owners.
+    fn retain_owned_mooncake_buckets(&self, table: &mut MooncakePrefillTable, base_url: &str) {
         let survivors: Vec<(String, u16)> = self
             .pd_router
             .worker_registry
@@ -1311,9 +1319,9 @@ impl PdRuntime {
         for (port, per_url) in table.iter_mut() {
             let still_served = survivors
                 .iter()
-                .any(|(base, survivor_port)| base == &base_url && *survivor_port == *port);
+                .any(|(base, survivor_port)| base == base_url && *survivor_port == *port);
             if !still_served {
-                per_url.remove(&base_url);
+                per_url.remove(base_url);
             }
         }
         table.retain(|_, per_url| !per_url.is_empty());
@@ -2241,8 +2249,22 @@ impl VllmPDRouter {
         if self.runtime.pd_router.already_published(&prepared) {
             return Err(PDRouterError::WorkerAlreadyExists { url });
         }
-        if let Some(registration) = registration {
-            PdRuntime::install_mooncake_prefill(&mut table, registration);
+        match registration {
+            Some(registration) => PdRuntime::install_mooncake_prefill(&mut table, registration),
+            None if matches!(self.runtime.kv_connector, KvConnector::Mooncake) => {
+                // A failed bootstrap query must not inherit the retired
+                // worker's entry: publishing between the old worker's
+                // registry removal and its eviction would otherwise let the
+                // later eviction retain the stale entry with this
+                // replacement as the "survivor". Drop the buckets no
+                // registered prefill still owns before publishing; the
+                // worker still joins fail-open.
+                for base in PdRouterBase::prepared_base_urls(&prepared) {
+                    self.runtime
+                        .retain_owned_mooncake_buckets(&mut table, &base);
+                }
+            }
+            None => {}
         }
         Ok(self.runtime.pd_router.publish_server(prepared))
     }
@@ -3760,6 +3782,65 @@ mod tests {
             .runtime
             .build_decode_kv_transfer_params(&worker, None, Some("xfer-1"), None)
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn mooncake_failed_requery_readd_between_removal_and_eviction() {
+        // Review follow-up: a replacement whose bootstrap query fails could
+        // publish between the retired worker's registry removal and its
+        // eviction; the later eviction then saw the replacement as a
+        // survivor and retained the retired worker's stale entry. A failed
+        // query now drops unowned buckets before publishing. This builds
+        // the interleaving directly: the removal's registry step, then the
+        // failed-query re-add, then the removal's eviction step.
+        let worker_url = spawn_mock_prefill_worker().await;
+        let (bootstrap_port, failing) = spawn_flippable_mooncake_bootstrap("engine-old").await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.runtime.kv_connector = KvConnector::Mooncake;
+
+        router
+            .add_prefill_server(worker_url.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        assert!(router
+            .runtime
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), None)
+            .is_some());
+
+        // The removal path removes the worker from the registry first...
+        router
+            .runtime
+            .pd_router
+            .worker_registry
+            .remove_by_url(&worker_url);
+        // ...and a dead pod's bootstrap server now fails the query.
+        failing.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // The replacement passes the now-clean registry checks, fails its
+        // bootstrap query, and publishes fail-open between the two removal
+        // steps.
+        router
+            .add_prefill_server(worker_url.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+
+        // The removal's eviction finally runs, with the replacement live.
+        router.runtime.evict_mooncake_info(&worker_url);
+
+        let replacement = BasicWorker::new(
+            worker_url.clone(),
+            WorkerType::Prefill {
+                bootstrap_port: Some(bootstrap_port),
+            },
+        );
+        assert!(
+            router
+                .runtime
+                .build_decode_kv_transfer_params(&replacement, None, Some("xfer-1"), None)
+                .is_none(),
+            "a failed-query replacement must not inherit the retired worker's engine IDs"
+        );
     }
 
     #[tokio::test]
