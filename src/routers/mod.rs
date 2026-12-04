@@ -97,6 +97,19 @@ pub trait RouterTrait: Send + Sync + Debug + WorkerManagement {
         model_id: Option<&str>,
     ) -> Response;
 
+    /// Preserve validated ingress bytes where a router supports transparent
+    /// Chat Completion forwarding. Other backends retain their typed behavior.
+    async fn route_chat_raw(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: std::sync::Arc<ChatCompletionRequest>,
+        raw: axum::body::Bytes,
+        model_id: Option<&str>,
+    ) -> Response {
+        drop(raw);
+        self.route_chat(headers, body.as_ref(), model_id).await
+    }
+
     /// Route a completion request
     async fn route_completion(
         &self,
