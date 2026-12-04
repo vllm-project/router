@@ -264,6 +264,7 @@ impl SourceBinding {
         }
         // The vLLM publisher stamps every batch with its configured DP rank.
         if batch.data_parallel_rank != Some(self.target.dp_rank) {
+            RouterMetrics::record_kv_batch_rejection("rank_mismatch");
             return Self::fail(state, tx, &self.owner, SourceError::InvalidBatch);
         }
         let prepared = match prepared {

@@ -104,6 +104,10 @@ pub fn init_metrics() {
         "Indexed KV events by event type and admission outcome"
     );
     describe_counter!(
+        "vllm_router_kv_batch_rejections_total",
+        "KV batches rejected before event admission by reason"
+    );
+    describe_counter!(
         "vllm_router_kv_index_requests_total",
         "Completed placement lookups; a shared negative lookup is one operation"
     );
@@ -754,6 +758,10 @@ impl RouterMetrics {
 
     pub(crate) fn record_kv_event_warning(kind: &'static str, count: u64) {
         counter!("vllm_router_kv_event_warnings_total", "kind" => kind).increment(count);
+    }
+
+    pub(crate) fn record_kv_batch_rejection(reason: &'static str) {
+        counter!("vllm_router_kv_batch_rejections_total", "reason" => reason).increment(1);
     }
 
     pub(crate) fn record_kv_events(event_type: &'static str, status: &'static str, count: u64) {

@@ -1162,6 +1162,20 @@ async fn first_live_batch_overlaps_only_the_same_replayed_payload() {
 
 #[tokio::test]
 async fn malformed_live_batch_can_recover_through_replay() {
+    assert_live_batch_rejection(&[0xc1], "decode_failed").await;
+}
+
+#[tokio::test]
+async fn wrong_rank_live_batch_is_rejected_once_before_counting_events() {
+    let clear = KVEvent::AllBlocksCleared(Default::default());
+    let payload = event_payload(1.0, &[clear, KVEvent::BlockStored(store_prompt())], Some(1));
+    assert_live_batch_rejection(&payload, "rank_mismatch").await;
+}
+
+async fn assert_live_batch_rejection(payload: &[u8], reason: &str) {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let metrics = recorder.handle();
     let tcp = TcpReplay::new();
     let index = Arc::new(full_binding(target("malformed-live"), BLOCK_SIZE));
     let (tx, mut signals) = mpsc::channel(8);
@@ -1174,7 +1188,7 @@ async fn malformed_live_batch_can_recover_through_replay() {
     tcp.live(0, &store);
     wait_until(|| credit(&index) == 4).await;
 
-    tcp.live(1, &[0xc1]);
+    tcp.live(1, payload);
     assert!(matches!(
         signal(&mut signals).await,
         IngestionSignal::Invalidated {
@@ -1184,6 +1198,22 @@ async fn malformed_live_batch_can_recover_through_replay() {
     ));
     let insufficient = tcp.request(0).await;
     assert_eq!(credit(&index), 0);
+    let scrape = metrics.render();
+    let mut outcomes: Vec<_> = scrape
+        .lines()
+        .filter(|line| {
+            line.starts_with("vllm_router_kv_batch_rejections_total{")
+                || line.starts_with("vllm_router_kv_events_total{")
+        })
+        .collect();
+    outcomes.sort_unstable();
+    assert_eq!(
+        outcomes,
+        [
+            format!(r#"vllm_router_kv_batch_rejections_total{{reason="{reason}"}} 1"#),
+            r#"vllm_router_kv_events_total{event_type="stored",status="ok"} 1"#.to_owned(),
+        ]
+    );
     tcp.history(&insufficient, &[(0, &store)]);
 
     let replay = tcp.request(1).await;

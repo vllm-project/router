@@ -20,6 +20,10 @@ const END_SEQ: i64 = -1;
 const MAX_REPLAY_FAILURES: u32 = 3;
 const REPLAY_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn decode_subscriber_batch(payload: &[u8]) -> Result<KVEventBatch, ()> {
+    decode_batch(payload).map_err(|_| RouterMetrics::record_kv_batch_rejection("decode_failed"))
+}
+
 struct ReplayProgress {
     applied_seq: i64,
 }
@@ -143,7 +147,7 @@ impl Subscriber {
     }
 
     fn apply_next_batch(&self, seq: i64, payload: &[u8]) -> Result<(), ()> {
-        let batch = decode_batch(payload).ok();
+        let batch = decode_subscriber_batch(payload).ok();
         let cleared = if let Some((stream, lease)) = &self.binding {
             stream
                 .apply_next_batch(*lease, seq as u64, batch.as_ref())
@@ -156,7 +160,7 @@ impl Subscriber {
     }
 
     fn apply_fresh_live_batch(&self, seq: i64, payload: &[u8]) -> Result<(), ()> {
-        let batch = decode_batch(payload).map_err(|_| ())?;
+        let batch = decode_subscriber_batch(payload)?;
         let cleared = if let Some((stream, lease)) = &self.binding {
             stream
                 .reset_and_try_publish_from_live_batch(*lease, seq as u64, &batch)
@@ -184,9 +188,10 @@ impl Subscriber {
     /// A retained suffix can start after the requested cursor. Discard earlier
     /// claims only if the suffix supplies a valid clear for this worker rank.
     fn apply_replay_clear_if_present(&self, seq: i64, payload: &[u8]) -> Result<bool, ReplayError> {
-        let batch = decode_batch(payload).map_err(|_| ReplayError::Rejected)?;
+        let batch = decode_subscriber_batch(payload).map_err(|()| ReplayError::Rejected)?;
         // Check even skipped batches while looking for a clear.
         if batch.data_parallel_rank != Some(self.source.dp_rank) {
+            RouterMetrics::record_kv_batch_rejection("rank_mismatch");
             return Err(ReplayError::Rejected);
         }
         if !batch_contains_clear(&batch) {
