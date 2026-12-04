@@ -389,6 +389,14 @@ struct ProgramUsageAccumulator {
     wire_error: bool,
     saw_done: bool,
     saw_message_stop: bool,
+    /// `data:` field values of the current SSE event, joined with `\n` as an
+    /// SSE client does. Each `data:` line is still read on its own as it
+    /// arrives; an event with several `data:` lines is read again, joined, at
+    /// its blank line, so JSON split across fields is not lost.
+    event_data: Vec<u8>,
+    event_data_lines: usize,
+    /// The current event outgrew `MAX_SSE_LINE_BYTES`; skip it up to its blank line.
+    event_overflow: bool,
 }
 
 impl ProgramUsageAccumulator {
@@ -415,15 +423,55 @@ impl ProgramUsageAccumulator {
             let line = std::mem::take(&mut self.sse_buffer);
             self.observe_sse_line(&line);
         }
+        // A body that ends without the final blank line still delivered its last event.
+        self.dispatch_sse_event();
     }
 
     fn observe_sse_line(&mut self, line: &[u8]) {
         let Ok(line) = std::str::from_utf8(line) else {
             return;
         };
-        let Some(data) = sse_data(line.trim().as_bytes()) else {
+        let line = line.trim();
+        if line.is_empty() {
+            self.dispatch_sse_event();
+            return;
+        }
+        // Comments and other fields (`event:`, `id:`, `retry:`) carry no data.
+        let Some(data) = sse_data(line.as_bytes()) else {
             return;
         };
+        // Observations are idempotent (flags and max-merged usage), so reading
+        // a single-line event here and never again keeps the old behavior for
+        // streams that omit the blank line between events.
+        self.observe_sse_data(data);
+        if self.event_overflow {
+            return;
+        }
+        let separator = usize::from(self.event_data_lines > 0);
+        if self.event_data.len() + separator + data.len() > MAX_SSE_LINE_BYTES {
+            self.event_data.clear();
+            self.event_data_lines = 0;
+            self.event_overflow = true;
+            return;
+        }
+        if self.event_data_lines > 0 {
+            self.event_data.push(b'\n');
+        }
+        self.event_data.extend_from_slice(data);
+        self.event_data_lines += 1;
+    }
+
+    fn dispatch_sse_event(&mut self) {
+        self.event_overflow = false;
+        let lines = std::mem::take(&mut self.event_data_lines);
+        let data = std::mem::take(&mut self.event_data);
+        if lines > 1 {
+            self.observe_sse_data(&data);
+        }
+    }
+
+    fn observe_sse_data(&mut self, data: &[u8]) {
+        let data = data.trim_ascii();
         if data == b"[DONE]" {
             self.saw_done = true;
             return;
@@ -626,6 +674,49 @@ mod tests {
         assert!(!accumulator.saw_done);
         accumulator.observe_sse_chunk(b"NE]\r\n\r\n");
         assert!(accumulator.saw_done);
+    }
+
+    #[test]
+    fn sse_terminal_markers_are_read_per_event_not_per_data_line() {
+        // A compliant upstream may split one event's JSON across several `data:`
+        // fields; a client joins them at the blank line.
+        let mut accumulator = ProgramUsageAccumulator::default();
+        accumulator.observe_sse_chunk(b"event: message_stop\ndata: {\"type\":\r\n");
+        assert!(!accumulator.saw_message_stop);
+        accumulator.observe_sse_chunk(b"data: \"message_stop\"}\r\n");
+        assert!(!accumulator.saw_message_stop);
+        accumulator.observe_sse_chunk(b"\r\n");
+        assert!(accumulator.saw_message_stop);
+
+        let mut accumulator = ProgramUsageAccumulator::default();
+        accumulator.observe_sse_chunk(b"data: {\"usage\":{\"prompt_tokens\":12,\n");
+        accumulator.observe_sse_chunk(b": keepalive\ndata: \"completion_tokens\":3}}\n\n");
+        assert_eq!(accumulator.observation.prompt_tokens, Some(12));
+        assert_eq!(accumulator.observation.completion_tokens, Some(3));
+
+        // Fragments of two different events are not joined into a marker.
+        let mut accumulator = ProgramUsageAccumulator::default();
+        accumulator.observe_sse_chunk(b"data: {\"type\":\n\ndata: \"message_stop\"}\n\n");
+        assert!(!accumulator.saw_message_stop);
+
+        // The last event still counts when the body ends without its blank line.
+        let mut accumulator = ProgramUsageAccumulator::default();
+        accumulator.observe_sse_chunk(b"data: {\"type\":\ndata: \"message_stop\"}");
+        accumulator.finish_sse();
+        assert!(accumulator.saw_message_stop);
+    }
+
+    #[tokio::test]
+    async fn anthropic_multiline_message_stop_completes_the_round() {
+        let (_, completion) = settlement_fixture("multiline anthropic").await;
+        completion.observe_sse_chunk(
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n",
+        );
+        completion.observe_sse_chunk(
+            b"event: message_stop\ndata: {\ndata: \"type\": \"message_stop\"\ndata: }\n\n",
+        );
+        completion.finish_http_stream(true, StreamEnd::AnthropicMessageStop);
+        assert!(completion.finished_success());
     }
 
     #[tokio::test]
