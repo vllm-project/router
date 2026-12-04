@@ -30,6 +30,13 @@ struct TargetRegistration {
     decode: bool,
 }
 
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[derive(Default)]
+struct DetachGate {
+    detached: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
 pub(super) struct PdKvState {
     client: reqwest::Client,
     api_key: Option<String>,
@@ -45,6 +52,8 @@ pub(super) struct PdKvState {
     nixl_decode_replay: bool,
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
     credit_gate: Mutex<()>,
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    detach_gate: Option<Arc<DetachGate>>,
 }
 
 impl std::fmt::Debug for PdKvState {
@@ -113,6 +122,16 @@ impl PdKvState {
         self.credit_gate.lock().await
     }
 
+    /// Pause removal after releasing `targets` and before notifying policies.
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) async fn pause_after_detach_for_test(&self) {
+        if let Some(gate) = &self.detach_gate {
+            gate.detached.notify_one();
+            gate.resume.notified().await;
+        }
+    }
+
     fn new_with_statics(
         client: reqwest::Client,
         static_sources: HashMap<String, crate::config::types::PdKvEventSources>,
@@ -133,6 +152,8 @@ impl PdKvState {
             nixl_decode_replay: false,
             #[cfg(all(test, feature = "cpu", feature = "ready"))]
             credit_gate: Mutex::new(()),
+            #[cfg(all(test, feature = "cpu", feature = "ready"))]
+            detach_gate: None,
         }
     }
 
@@ -1126,6 +1147,89 @@ mod kv_input_tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (base, task)
+    }
+
+    #[tokio::test]
+    async fn decode_removal_preserves_same_url_kv_replacement() {
+        use crate::core::DPAwareWorker;
+        use crate::routers::http::pd_router::tests::create_test_pd_router;
+
+        let (base, server) = models_server().await;
+        let url = format!("{base}/d");
+        for dp_expanded in [false, true] {
+            let publisher = TestPublisher::new("kv/decode-replacement");
+            let mut router = create_test_pd_router();
+            let policy = Arc::new(KvAwarePolicy::default());
+            router.policy_registry.set_decode_policy(policy.clone());
+            let gate = Arc::new(DetachGate::default());
+            let mut state = PdKvState::new_with_statics(
+                router.client.clone(),
+                HashMap::from([(url.clone(), publisher.static_source("m"))]),
+            );
+            state.registry = Some(router.worker_registry.clone());
+            state.decode_policy = Some(policy.clone());
+            state.detach_gate = Some(gate.clone());
+            let state = Arc::new(state);
+            router.kv_state = Some(state.clone());
+
+            let worker = || -> Arc<dyn Worker> {
+                if dp_expanded {
+                    Arc::new(DPAwareWorker::new(url.clone(), 0, 2, WorkerType::Decode))
+                } else {
+                    Arc::new(BasicWorker::new(url.clone(), WorkerType::Decode))
+                }
+            };
+            let old = worker();
+            router.policy_registry.on_worker_added(old.model_id(), None);
+            router.worker_registry.register(old.clone());
+            state.bind_refresh().await;
+            let decode_work = |worker: &dyn Worker| {
+                policy.estimate_decode_work(
+                    &[(worker, &[vec![1, 2, 3]], true)],
+                    &mut PromptHashes::new(),
+                )[0]
+                .additional_tokens
+            };
+            assert!(decode_work(old.as_ref()).is_some());
+
+            let removal = {
+                let router = router.clone();
+                let url = url.clone();
+                tokio::spawn(async move { router.remove_decode_server(&url).await })
+            };
+            tokio::time::timeout(Duration::from_secs(3), gate.detached.notified())
+                .await
+                .expect("removal did not detach the old KV target");
+            assert!(router.worker_registry.get_by_url(old.url()).is_none());
+            assert_eq!(decode_work(old.as_ref()), None);
+
+            let replacement = worker();
+            router
+                .policy_registry
+                .on_worker_added(replacement.model_id(), None);
+            router.worker_registry.register(replacement.clone());
+            state.bind_refresh().await;
+            assert!(decode_work(replacement.as_ref()).is_some());
+            let revision = state.targets.lock().await[replacement.url()].revision;
+
+            gate.resume.notify_one();
+            removal.await.unwrap().unwrap();
+            assert!(
+                decode_work(replacement.as_ref()).is_some(),
+                "old-worker notification detached the replacement (DP-expanded={dp_expanded})"
+            );
+            state.bind_refresh().await;
+            assert_eq!(
+                state.targets.lock().await[replacement.url()].revision,
+                revision,
+            );
+            assert!(decode_work(replacement.as_ref()).is_some());
+            assert_eq!(
+                router.policy_registry.get_worker_counts(),
+                HashMap::from([(replacement.model_id().to_owned(), 1)])
+            );
+        }
+        server.abort();
     }
 
     #[tokio::test]

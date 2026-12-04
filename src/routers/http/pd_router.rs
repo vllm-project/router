@@ -1134,18 +1134,27 @@ impl PdRouterBase {
         }
     }
 
-    async fn unregister_kv_worker(&self, url: &str, decode: bool) {
-        let policy = if decode {
-            self.policy_registry.get_decode_policy()
+    async fn finish_pd_worker_removal(&self, removed: &dyn Worker) {
+        let policy = match removed.worker_type() {
+            WorkerType::Decode => self.policy_registry.get_decode_policy(),
+            WorkerType::Prefill { .. } => self.policy_registry.get_prefill_policy(),
+            _ => unreachable!("PD removal requires a Prefill or Decode worker"),
+        };
+        if let Some(kv) = kv_aware_ops(policy.as_ref()) {
+            match self.kv_state.as_ref() {
+                Some(state) => {
+                    state.unregister_worker(removed.url(), kv).await;
+                    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+                    state.pause_after_detach_for_test().await;
+                }
+                None => kv.unregister_worker(removed.url()),
+            }
+            // Refresh may already have attached a replacement at this URL.
+            // The removal notification must not detach that binding again.
+            self.policy_registry
+                .notify_consumer_removed_after_kv_detach(removed);
         } else {
-            self.policy_registry.get_prefill_policy()
-        };
-        let Some(kv) = kv_aware_ops(policy.as_ref()) else {
-            return;
-        };
-        match self.kv_state.as_ref() {
-            Some(state) => state.unregister_worker(url, kv).await,
-            None => kv.unregister_worker(url),
+            self.policy_registry.notify_consumer_removed(removed);
         }
     }
 
@@ -1160,9 +1169,7 @@ impl PdRouterBase {
             .worker_registry
             .remove_by_url_if(url, |worker| matches_pd_worker_role(worker, Stage::Prefill))
         {
-            self.unregister_kv_worker(removed.url(), false).await;
-            self.policy_registry
-                .notify_consumer_removed(removed.as_ref());
+            self.finish_pd_worker_removal(removed.as_ref()).await;
             info!("Removed prefill server: {}", url);
             Ok(format!("Successfully removed prefill server: {}", url))
         } else {
@@ -1181,9 +1188,7 @@ impl PdRouterBase {
             .worker_registry
             .remove_by_url_if(url, |worker| matches_pd_worker_role(worker, Stage::Decode))
         {
-            self.unregister_kv_worker(removed.url(), true).await;
-            self.policy_registry
-                .notify_consumer_removed(removed.as_ref());
+            self.finish_pd_worker_removal(removed.as_ref()).await;
             info!("Removed decode server: {}", url);
             Ok(format!("Successfully removed decode server: {}", url))
         } else {
@@ -1214,10 +1219,7 @@ impl PdRouterBase {
                     .worker_registry
                     .remove_by_url_if(w.url(), |worker| matches_pd_worker_role(worker, stage))
                 {
-                    let decode = matches!(removed.worker_type(), WorkerType::Decode);
-                    self.unregister_kv_worker(removed.url(), decode).await;
-                    self.policy_registry
-                        .notify_consumer_removed(removed.as_ref());
+                    self.finish_pd_worker_removal(removed.as_ref()).await;
                     removed_count += 1;
                 }
             }
@@ -1916,11 +1918,11 @@ impl PdRouterBase {
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerFactory, WorkerType};
 
-    fn create_test_pd_router() -> PdRouterBase {
+    pub(in crate::routers::http) fn create_test_pd_router() -> PdRouterBase {
         let worker_registry = Arc::new(WorkerRegistry::new());
         let policy_registry =
             Arc::new(PolicyRegistry::new(crate::config::PolicyConfig::RoundRobin));

@@ -117,20 +117,33 @@ impl PolicyRegistry {
     /// consumer count. Call once with the object returned by registry removal.
     /// Encode workers do not participate in consumer policies or accounting.
     pub fn notify_consumer_removed(&self, removed: &dyn Worker) {
+        self.finish_consumer_removal(removed, true);
+    }
+
+    /// Finish removal after the caller has already detached the KV target.
+    pub(crate) fn notify_consumer_removed_after_kv_detach(&self, removed: &dyn Worker) {
+        self.finish_consumer_removal(removed, false);
+    }
+
+    fn finish_consumer_removal(&self, removed: &dyn Worker, detach_decode_kv: bool) {
         if !removed.worker_type().is_consumer() {
             return;
         }
-        self.clear_consumer_cache_state(removed);
+        self.clear_consumer_cache_state_inner(removed, detach_decode_kv);
         self.on_worker_removed(removed.model_id());
     }
 
     /// Invalidate affinity for an actual removed or replaced consumer without
     /// changing model accounting. Same-model replacements retain their policy.
     pub fn clear_consumer_cache_state(&self, removed: &dyn Worker) {
+        self.clear_consumer_cache_state_inner(removed, true);
+    }
+
+    fn clear_consumer_cache_state_inner(&self, removed: &dyn Worker, detach_decode_kv: bool) {
         if !removed.worker_type().is_consumer() {
             return;
         }
-        if matches!(removed.worker_type(), WorkerType::Decode) {
+        if detach_decode_kv && matches!(removed.worker_type(), WorkerType::Decode) {
             if let Some(kv) = super::kv_aware_ops(self.get_decode_policy().as_ref()) {
                 kv.unregister_worker(removed.url());
             }
