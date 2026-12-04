@@ -3,6 +3,7 @@
 use super::codex_workflow::CODEX_NATIVE_PROFILE;
 use super::prediction_profile::{ReturnPrediction, ReturnTimeKey};
 use super::scheduler_state::ProgramDecisionState;
+use super::WorkflowSchema;
 use crate::config::types::PredictionProfileConfig;
 
 pub(crate) fn keys_for_decision(
@@ -10,7 +11,7 @@ pub(crate) fn keys_for_decision(
     model_pool: &str,
     config: &PredictionProfileConfig,
 ) -> Vec<ReturnTimeKey> {
-    if decision.workflow_profile_id.as_deref() == Some(CODEX_NATIVE_PROFILE) {
+    if decision.workflow_schema == WorkflowSchema::CodexNative {
         return keys_for_codex_native(decision, model_pool, config);
     }
     keys_for_canonical(decision, model_pool, config)
@@ -220,6 +221,7 @@ mod tests {
             Instant::now(),
         );
         decision.workflow_profile_id = Some(CODEX_NATIVE_PROFILE.to_string());
+        decision.workflow_schema = WorkflowSchema::CodexNative;
         decision.profile_version = Some("0.173".into());
         decision.subagent_kind = Some("thread_spawn".into());
         decision.request_kind = Some("turn".into());

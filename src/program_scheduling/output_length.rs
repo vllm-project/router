@@ -2,12 +2,15 @@
 
 use super::codex_workflow::CODEX_NATIVE_PROFILE;
 use super::prediction_profile::{OutputLengthKey, OutputPrediction};
-use super::ProgramIdentity;
+use super::{ProgramIdentity, WorkflowSchema};
 
 /// `codex-native` and canonical (AgentInfer) profiles are independent key
 /// spaces: selecting one never reads the other profile's fields.
+/// Branching is on the resolved `WorkflowSchema` (ingress source), never on
+/// the free-form `workflow_profile_id` string, so a canonical client that
+/// happens to use the same label cannot enter the Codex key space.
 pub(crate) fn keys_for_request(identity: &ProgramIdentity) -> Vec<OutputLengthKey> {
-    if identity.workflow_profile_id() == Some(CODEX_NATIVE_PROFILE) {
+    if identity.workflow_schema() == WorkflowSchema::CodexNative {
         return keys_for_codex_native(identity);
     }
     keys_for_canonical(identity)

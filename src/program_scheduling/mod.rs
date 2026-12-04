@@ -40,7 +40,7 @@ pub use domain::{
     ProgramUsageObservation,
 };
 pub use factors::{ContinuitySample, ProgressTtlFactors, RequestSample};
-pub use identity::{ProgramIdentity, ProgramRequestHints, ProgramSchedulingEnableKey};
+pub use identity::{ProgramIdentity, ProgramRequestHints, ProgramSchedulingEnableKey, WorkflowSchema};
 pub(crate) use observations::{max_prometheus_gauge, sum_prometheus_gauge};
 pub use observations::{
     BackendObservation, BackendObservationFailure, BackendObservationProvider,

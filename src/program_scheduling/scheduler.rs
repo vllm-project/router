@@ -676,6 +676,7 @@ impl ProgramScheduler {
             decision.subagent_kind = identity.subagent_kind().map(str::to_string);
             decision.request_kind = identity.request_kind().map(str::to_string);
             decision.workflow_profile_id = identity.workflow_profile_id().map(str::to_string);
+            decision.workflow_schema = identity.workflow_schema();
             decision.profile_version = identity.profile_version().map(str::to_string);
             if !preserve_front {
                 decision.output_token_reservation = identity.request_hints().expected_output_tokens;
@@ -705,6 +706,7 @@ impl ProgramScheduler {
         decision.subagent_kind = identity.subagent_kind().map(str::to_string);
         decision.request_kind = identity.request_kind().map(str::to_string);
         decision.workflow_profile_id = identity.workflow_profile_id().map(str::to_string);
+        decision.workflow_schema = identity.workflow_schema();
         decision.profile_version = identity.profile_version().map(str::to_string);
         decision.output_token_reservation = identity.request_hints().expected_output_tokens;
         decision.step_id = identity.step_id().unwrap_or(0);

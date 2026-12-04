@@ -53,6 +53,20 @@ pub struct ProgramRequestHints {
     pub kv_retention_ttl: Option<Duration>,
 }
 
+/// Which upstream schema produced this identity.
+///
+/// Determined once at ingress from the metadata source, never from the
+/// free-form `workflow_profile_id` string. New harness = new variant.
+/// `workflow_profile_id` stays an opaque label for diagnostics and keys.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WorkflowSchema {
+    /// Canonical `vllm_xargs.agentic_context` body contract (AgentInfer).
+    #[default]
+    CanonicalAgenticContext,
+    /// Codex header contract (`x-codex-turn-metadata`).
+    CodexNative,
+}
+
 /// Stable scheduling identity for one Program generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgramIdentity {
@@ -76,6 +90,7 @@ pub struct ProgramIdentity {
     /// Codex-native prediction key (not AgentInfer `spawn_reason`).
     request_kind: Option<String>,
     workflow_profile_id: Option<String>,
+    workflow_schema: WorkflowSchema,
     profile_version: Option<String>,
     step_id: Option<u64>,
     request_hints: ProgramRequestHints,
@@ -139,6 +154,7 @@ impl ProgramIdentity {
             subagent_kind: None,
             request_kind: None,
             workflow_profile_id: None,
+            workflow_schema: WorkflowSchema::CanonicalAgenticContext,
             profile_version: None,
             step_id: None,
             request_hints: ProgramRequestHints::default(),
@@ -265,6 +281,7 @@ impl ProgramIdentity {
             subagent_kind: None,
             request_kind: None,
             workflow_profile_id: None,
+            workflow_schema: WorkflowSchema::CanonicalAgenticContext,
             profile_version: None,
             step_id: None,
             request_hints: ProgramRequestHints::default(),
@@ -382,6 +399,10 @@ impl ProgramIdentity {
         self.workflow_profile_id.as_deref()
     }
 
+    pub fn workflow_schema(&self) -> WorkflowSchema {
+        self.workflow_schema
+    }
+
     pub fn profile_version(&self) -> Option<&str> {
         self.profile_version.as_deref()
     }
@@ -464,6 +485,7 @@ fn apply_codex_native_workflow(
     };
     identity.root_program_id = None;
     identity.workflow_profile_id = Some(CODEX_NATIVE_PROFILE.to_string());
+    identity.workflow_schema = WorkflowSchema::CodexNative;
     // `profile_version` stays unset: Codex turn metadata carries no version.
     // Codex path owns its key columns; do not stuff into AgentInfer names.
     identity.agent_role = None;
