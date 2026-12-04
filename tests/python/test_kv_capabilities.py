@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = [pytest.mark.ready, pytest.mark.cpu]
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "py_src"))
 
 from vllm_router.kv_capabilities import (  # noqa: E402
@@ -20,11 +22,21 @@ class _MambaConfig:
 
 
 class _Group:
-    def __init__(self, *, kind="full_attention", block_size=16, prefix_cacheable=True, prefix_replay=0, sliding_window=None):
+    def __init__(
+        self,
+        *,
+        kind="full_attention",
+        block_size=16,
+        prefix_cacheable=True,
+        prefix_replay=0,
+        sliding_window=None,
+    ):
         self.block_size = block_size
         self.prefix_cacheable = prefix_cacheable
         self.prefix_replay_tokens = prefix_replay
-        self.manager_config = type("MC", (), {"params": type("P", (), {"sliding_window": sliding_window})()})()
+        self.manager_config = type(
+            "MC", (), {"params": type("P", (), {"sliding_window": sliding_window})()}
+        )()
         self.distinct_specs = ()
         self.kind = kind
 
@@ -38,7 +50,9 @@ class _Spec:
 def _patch_get_kind(monkeypatch, value):
     import vllm.v1.core.single_type_kv_cache_manager as mgr
 
-    monkeypatch.setattr(mgr, "get_kv_cache_kind", lambda mc, s: type("K", (), {"value": value})())
+    monkeypatch.setattr(
+        mgr, "get_kv_cache_kind", lambda mc, s: type("K", (), {"value": value})()
+    )
 
 
 def test_mamba_requires_align_mode(monkeypatch):
@@ -137,7 +151,10 @@ def test_collect_groups_uniform_results():
     from vllm_router.kv_capabilities import _collect_groups
 
     groups = [{"kind": "full_attention", "group_idx": 0}]
-    assert asyncio.run(_collect_groups(None, _fake_client([groups, list(groups)]))) == groups
+    assert (
+        asyncio.run(_collect_groups(None, _fake_client([groups, list(groups)])))
+        == groups
+    )
 
 
 def test_collect_groups_divergent_results_refused():
@@ -161,12 +178,19 @@ def test_hash_block_size_hybrid_uses_prefix_match_unit_or_gcd():
         {"block_size": 16, "prefix_cacheable": True},
         {"block_size": 32, "prefix_cacheable": True},
     ]
-    assert _hash_block_size(
-        type("C", (), {"hash_block_size": None, "prefix_match_unit": None})(), groups
-    ) == 16
-    assert _hash_block_size(
-        type("C", (), {"hash_block_size": None, "prefix_match_unit": 32})(), groups
-    ) == 32
+    assert (
+        _hash_block_size(
+            type("C", (), {"hash_block_size": None, "prefix_match_unit": None})(),
+            groups,
+        )
+        == 16
+    )
+    assert (
+        _hash_block_size(
+            type("C", (), {"hash_block_size": None, "prefix_match_unit": 32})(), groups
+        )
+        == 32
+    )
 
 
 def test_collect_groups_none_result_refused():

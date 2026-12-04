@@ -94,9 +94,7 @@ def group_dict(
     try:
         from vllm.v1.core.single_type_kv_cache_manager import get_kv_cache_kind
 
-        kind_value = get_kv_cache_kind(
-            group.manager_config, group.distinct_specs
-        ).value
+        kind_value = get_kv_cache_kind(group.manager_config, group.distinct_specs).value
     except Exception:  # pragma: no cover - import guard for unit tests
         kind_value = getattr(group, "kind", None)
         if kind_value is None:
@@ -349,9 +347,7 @@ async def _collect_groups(
         if not groups:
             return None
         if any([dict(g) for g in w] != groups for w in per_worker[1:]):
-            _logger.warning(
-                "workers report divergent kv groups; refusing capabilities"
-            )
+            _logger.warning("workers report divergent kv groups; refusing capabilities")
             return None
         return groups
     except Exception:
@@ -428,15 +424,11 @@ class KvCapabilitiesPlugin:
                 speculative_tokens=speculative,
                 prefix_caching=True,
                 full_hashes=full_hashes,
-                ranks=[
-                    {**rank, "groups": [dict(g) for g in groups]} for rank in ranks
-                ],
+                ranks=[{**rank, "groups": [dict(g) for g in groups]} for rank in ranks],
             )
             return JSONResponse(payload)
 
-    async def init_state(
-        self, engine_client: Any, state: Any, args: Any
-    ) -> None:  # noqa: N802 - protocol name
+    async def init_state(self, engine_client: Any, state: Any, args: Any) -> None:  # noqa: N802 - protocol name
         return None
 
 
