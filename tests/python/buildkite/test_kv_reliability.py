@@ -53,16 +53,17 @@ def test_job_propagates_failures_and_removes_old_evidence(
     )
     docker = job["plugins"][0]["docker#v5.11.0"]
     assert "SYS_PTRACE" in docker["add-caps"]
+    assert docker["command"][:2] == ["bash", "-c"]
+    script = docker["command"][2]
+    assert any(line.lstrip().startswith("pytest ") for line in script.splitlines()), (
+        "The job must invoke pytest directly in its YAML command"
+    )
     assert job["artifact_paths"] == [
         "target/ci-logs/kv-reliability/junit.xml",
         "target/ci-logs/kv-reliability-diagnostics.tar.gz",
     ]
     scripts = tmp_path / ".buildkite/scripts"
     scripts.mkdir(parents=True)
-    shutil.copyfile(
-        ROOT / ".buildkite/scripts/run_kv_reliability.sh",
-        scripts / "run_kv_reliability.sh",
-    )
     (scripts / "install_packages.sh").write_text(
         'printf "dependencies:%s\\n" "$1" >> "$ACC_TRACE"\n'
         'if [ "$ACC_FAILURE_STAGE" = dependencies ]; then return 31; fi\n'
@@ -102,7 +103,8 @@ if [ "$ACC_FAILURE_STAGE" = pytest ]; then exit 33; fi
         ACC_TRACE=str(trace),
         ACC_FAILURE_STAGE=failed_stage or "none",
     )
-    command = [bash, *docker["command"][1:]]
+    # Buildkite unescapes dollars during upload; local execution needs the same.
+    command = [bash, "-c", script.replace("$$", "$")]
     result = subprocess.run(
         command,
         cwd=tmp_path,
@@ -126,8 +128,8 @@ if [ "$ACC_FAILURE_STAGE" = pytest ]; then exit 33; fi
     assert "old-success.log" not in contents
     calls = trace.read_text().splitlines()
     assert calls[0] == "dependencies:python-acc"
-    assert any(line.startswith("cargo:") for line in calls) == (
-        failed_stage != "dependencies"
+    assert [line for line in calls if line.startswith("cargo:")] == (
+        [] if failed_stage == "dependencies" else ["cargo:build --bin vllm-router"]
     )
     pytest_calls = [line for line in calls if line.startswith("pytest:")]
     if failed_stage in ("dependencies", "build"):
