@@ -63,14 +63,19 @@ def test_router_policy_workers_use_portable_kv_hashes(worker_case):
             ("grpc", 32000),
             ("kv_pub", 33000),
             ("kv_replay", 34000),
+            ("handshake", 35000),
         )
     }
     run = SimpleNamespace(case=worker_case, ports=ports)
     topics = []
     for i in range(count):
         argv = engine_command(run, i)
+        frontend = argv[: argv.index("--")]
         engine = argv[argv.index("--") + 1 :]
-        assert "--prefix-caching-hash-algo" not in argv[: argv.index("--")]
+        assert frontend[frontend.index("--handshake-port") + 1] == str(
+            ports["handshake"][i]
+        )
+        assert "--prefix-caching-hash-algo" not in frontend
         assert engine[engine.index("--prefix-caching-hash-algo") + 1] == "sha256_cbor"
         assert "--enable-prefix-caching" in engine
         events = json.loads(engine[engine.index("--kv-events-config") + 1])
@@ -169,7 +174,13 @@ def worker_startup(worker_case, tmp_path, monkeypatch):
 def test_worker_startup_launches_all_gpus_before_waiting(worker_startup, monkeypatch):
     run, processes, health_checks = worker_startup
     monkeypatch.setenv("UCX_TLS", "tcp,self")
+    handshake_ports = run.ports["handshake"]
+    assert len(set(handshake_ports)) == run.case.worker_count
+    assert [holder.getsockname()[1] for holder in run.handshake_port_holders] == (
+        handshake_ports
+    )
     start_workers(run)
+    assert all(holder is None for holder in run.handshake_port_holders)
     assert health_checks == [
         f"http://127.0.0.1:{port}/health" for port in run.ports["http"]
     ]
@@ -188,6 +199,7 @@ def test_worker_startup_timeout_cleans_up_every_started_process(worker_startup):
     assert not run.stack
     assert not run.port_holders
     assert not run.kv_port_holders
+    assert not run.handshake_port_holders
     assert not run.nixl_port_holders
 
 
