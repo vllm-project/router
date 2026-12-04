@@ -2,6 +2,8 @@
 //!
 //! Provides centralized registry for workers with model-based indexing
 
+use super::worker_canary::RetiredTraffic;
+
 use crate::{
     core::{ConnectionMode, Worker, WorkerType},
     metrics::RouterMetrics,
@@ -67,6 +69,7 @@ pub struct WorkerRegistry {
 
     /// Monotonic topology and availability revision for read-side caches.
     revision: Arc<AtomicU64>,
+    canary: parking_lot::Mutex<Option<RetiredTraffic>>,
 
     /// Serialize ownership transfers, including concurrent first registration
     /// and removal/re-registration of the same URL. Load transitions never take it.
@@ -84,6 +87,7 @@ impl WorkerRegistry {
             registration_order: Arc::new(RwLock::new(Vec::new())),
             url_to_id: Arc::new(DashMap::new()),
             revision: Arc::new(AtomicU64::new(0)),
+            canary: parking_lot::Mutex::new(None),
             mutation_lock: parking_lot::Mutex::new(()),
         }
     }
@@ -133,7 +137,24 @@ impl WorkerRegistry {
             }
         }
 
-        self.publish_worker(&worker_id, &worker, previous.as_deref());
+        {
+            // Keep publication and the canary lifecycle ordered with canary
+            // startup/shutdown, without holding this lock during load handoff.
+            let mut canary = self.canary.lock();
+            let replaced = previous
+                .as_ref()
+                .filter(|old| !Arc::ptr_eq(old, &worker))
+                .map(Arc::as_ref);
+            if let Some(retired) = canary.as_mut() {
+                // Attach traffic accounting before this worker is visible to
+                // new requests. Probe evidence stays registration-scoped.
+                retired.enable(worker.as_ref(), replaced);
+            }
+            self.publish_worker(&worker_id, &worker, previous.as_deref());
+            if let Some(old) = replaced {
+                super::worker_canary::retire_replaced(old, worker.as_ref());
+            }
+        }
         self.url_to_id
             .insert(worker.url().to_string(), worker_id.clone());
 
@@ -232,6 +253,11 @@ impl WorkerRegistry {
             if let Some(model_workers) = &mut model_workers {
                 model_workers.retain(|old| old.url() != worker.url());
             }
+        }
+        if let Some(retired) = self.canary.lock().as_mut() {
+            retired.retire(worker.as_ref());
+        } else if let Some(state) = worker.canary_state() {
+            state.retire();
         }
         if let Some(load) = worker.load_state() {
             load.retire();
@@ -462,6 +488,52 @@ impl WorkerRegistry {
             prefill_workers: prefill_count,
             decode_workers: decode_count,
         }
+    }
+
+    pub(crate) fn enable_canary(&self) -> bool {
+        let mut canary = self.canary.lock();
+        if canary.is_some() {
+            return false;
+        }
+        let mut retired = RetiredTraffic::default();
+        for entry in self.workers.iter() {
+            retired.enable(entry.value().as_ref(), None);
+        }
+        *canary = Some(retired);
+        true
+    }
+
+    pub(crate) fn prune_retired_canary_traffic(&self) {
+        if let Some(retired) = self.canary.lock().as_mut() {
+            retired.prune();
+        }
+    }
+
+    pub(crate) fn disable_canary(&self) {
+        let mut canary = self.canary.lock();
+        *canary = None;
+        for entry in self.workers.iter() {
+            let worker = entry.value();
+            if let Some(state) = worker.canary_state() {
+                let was = worker.is_healthy();
+                state.retire();
+                if worker.is_healthy() != was {
+                    RouterMetrics::set_worker_health(worker.url(), worker.is_healthy());
+                    self.notify_worker_state_change();
+                }
+            }
+        }
+    }
+
+    /// Fence verdict publication against removal and same-URL replacement.
+    pub(crate) fn with_registered_worker<T>(
+        &self,
+        id: &WorkerId,
+        expected: &Arc<dyn Worker>,
+        inspect: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let worker = self.workers.get(id)?;
+        Arc::ptr_eq(worker.value(), expected).then(inspect)
     }
 
     /// Start a health checker for all workers in the registry

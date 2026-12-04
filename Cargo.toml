@@ -165,6 +165,10 @@ path = "benches/otel_disabled_path.rs"
 # Adding a file there requires a matching [[test]] entry; pre-commit hook
 # check-rust-tests enforces that.
 [[test]]
+name = "worker_canary"
+path = "tests/rust/worker_canary.rs"
+
+[[test]]
 name = "api_endpoints_test"
 path = "tests/rust/api_endpoints_test.rs"
 
