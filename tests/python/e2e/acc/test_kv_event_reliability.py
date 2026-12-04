@@ -11,6 +11,7 @@ import json
 import time
 
 import pytest
+import requests
 
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
@@ -449,11 +450,20 @@ def test_15_repeated_faults_recover(acc_case):
 
 def test_16_measure_routing_during_cache_credit_suspension(acc_case):
     """Measure cold-B diversion using fresh A-only prefixes, with normal routing."""
+    from tests.python.e2e.acc.runtime import wait_for
+
     case = acc_case
-    # A cold 1025-token request can temporarily reserve that much load on B.
-    # B's independent warmed monitor prefix must outweigh that reservation so
-    # the monitor still exercises B during these natural routing measurements.
+    # Keep B's health probes separate from the measured requests: while a cold
+    # request occupies B, a healthy Router may legitimately send a probe to A.
     case.check_b(updates=True, prompt_tokens=2049)
+
+    def released():
+        response = requests.get(f"{case.url}/workers", timeout=5)
+        response.raise_for_status()
+        workers = response.json()["workers"]
+        assert len(workers) == len(case.workers), workers
+        return all(worker["load"] == 0 for worker in workers)
+
     prompts = [case.new_prompt(1025) for _ in range(10)]
     for tokens in prompts:
         case.prime(0, tokens)
@@ -463,8 +473,11 @@ def test_16_measure_routing_during_cache_credit_suspension(acc_case):
     case.check_b()
     during = []
     for tokens in prompts[1:-1]:
-        before = len(case.lines())
-        observation = case.completion(tokens, stream=True)
+        with case.b_lock:
+            wait_for(released, "previous request reservations released")
+            before = len(case.lines())
+            observation = case.completion(tokens, stream=True)
+            wait_for(released, "measured request reservations released")
         observation["new_prefill_tokens"] = case.decision(
             observation["worker"], after=before, input_tokens=len(tokens)
         )
@@ -474,6 +487,7 @@ def test_16_measure_routing_during_cache_credit_suspension(acc_case):
         )
         assert cached == (1024 if observation["worker"] == 0 else 0), observation
         during.append(observation)
+        case.check_b()
     case.recover()
     restored = case.completion(prompts[-1], stream=True)
     assert restored["worker"] == 0, restored

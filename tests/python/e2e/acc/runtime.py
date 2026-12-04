@@ -44,7 +44,7 @@ def wait_for(predicate, description, timeout=15):
     try:
         while time.monotonic() < deadline:
             value = predicate()
-            if value:
+            if value and time.monotonic() < deadline:
                 return value
             time.sleep(min(0.01, max(0, deadline - time.monotonic())))
         raise AssertionError(f"Timed out waiting for {description}")
@@ -734,7 +734,10 @@ class Scenario:
                     raise
                 last_error = error
             else:
-                return sum(
+                # Socket timeouts do not bound the complete scrape's duration.
+                if time.monotonic() >= deadline:
+                    break
+                value = sum(
                     sample.value
                     for family in text_string_to_metric_families(response.text)
                     for sample in family.samples
@@ -743,6 +746,10 @@ class Scenario:
                         sample.labels.get(key) == value for key, value in labels.items()
                     )
                 )
+                # Include lazy parsing and aggregation in the same budget.
+                if time.monotonic() < deadline:
+                    return value
+                break
             time.sleep(min(0.05, max(0, deadline - time.monotonic())))
         raise AssertionError(
             f"Timed out querying Router metric {name} {labels}"

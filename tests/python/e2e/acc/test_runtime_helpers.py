@@ -54,6 +54,19 @@ def test_wait_for_does_not_retry_failed_assertions(clock):
     assert clock.now == 0
 
 
+@pytest.mark.parametrize("late_by", [0, 0.01], ids=["on_deadline", "after_deadline"])
+def test_wait_for_rejects_late_success(clock, late_by):
+    def late_success():
+        clock.sleep(1 + late_by)
+        return True
+
+    predicate = Mock(side_effect=late_success)
+    with pytest.raises(AssertionError, match="Timed out waiting for late result"):
+        runtime.wait_for(predicate, "late result", timeout=1)
+    assert predicate.call_count == 1
+    assert runtime._WAIT_DEADLINE.get() is None
+
+
 @pytest.mark.parametrize("failure", ["connection", "timeout", "chunked", "503"])
 def test_metrics_retry_without_falsely_reporting_idle(
     metric_case, clock, monkeypatch, failure
@@ -100,6 +113,46 @@ def test_metrics_fail_within_the_original_deadline(
     # A failed wait must not leak its deadline into the next independent scrape.
     monkeypatch.setattr(runtime.requests, "get", Mock(return_value=metric_response(3)))
     assert metric_case.metric("acc_load") == 3
+
+
+@pytest.mark.parametrize("wait_timeout", [None, 0.12], ids=["direct", "enclosing_wait"])
+@pytest.mark.parametrize("phase", ["response", "parsing"])
+@pytest.mark.parametrize("late_by", [0, 0.01], ids=["on_deadline", "after_deadline"])
+def test_metrics_reject_late_success(
+    metric_case, clock, monkeypatch, wait_timeout, phase, late_by
+):
+    budget = 10 if wait_timeout is None else wait_timeout
+    parser = runtime.text_string_to_metric_families
+
+    def scrape(*args, timeout):
+        assert timeout == pytest.approx(budget)
+        if phase == "response":
+            clock.sleep(budget + late_by)
+        return metric_response(0)
+
+    def parse(text):
+        yield from parser(text)
+        if phase == "parsing":
+            clock.sleep(budget + late_by)
+
+    get = Mock(side_effect=scrape)
+    monkeypatch.setattr(runtime.requests, "get", get)
+    monkeypatch.setattr(runtime, "text_string_to_metric_families", parse)
+    with pytest.raises(AssertionError, match="Timed out querying Router metric"):
+        if wait_timeout is None:
+            metric_case.metric("acc_load", worker="A")
+        else:
+            runtime.wait_for(
+                lambda: metric_case.metric("acc_load", worker="A") == 0,
+                "idle worker",
+                timeout=wait_timeout,
+            )
+    assert get.call_count == 1, "A late successful scrape must not start a new budget"
+    assert clock.now == pytest.approx(budget + late_by)
+    assert runtime._WAIT_DEADLINE.get() is None
+    monkeypatch.setattr(runtime.requests, "get", Mock(return_value=metric_response(3)))
+    monkeypatch.setattr(runtime, "text_string_to_metric_families", parser)
+    assert metric_case.metric("acc_load", worker="A") == 3
 
 
 def test_metrics_do_not_retry_permanent_http_errors(metric_case, clock, monkeypatch):
