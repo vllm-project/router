@@ -7,6 +7,9 @@ from types import SimpleNamespace
 import pytest
 
 from tests.python.e2e.perf.router_policy import case_loader, log_summary
+from tests.python.e2e.perf.router_policy.test_router_policy_scenarios import (
+    validate_replay,
+)
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
@@ -14,6 +17,71 @@ pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 def accepted_replay(result_dir, rows, *, task_num):
     """Stub an accepted validation result to isolate summary behavior."""
     return {"errors": []}
+
+
+@pytest.mark.parametrize(
+    "sampled_sources,row_count,error",
+    [
+        ((0, 1, 2, 3) * 4, 48, None),
+        ((0, 1, 2, 3) * 4, 47, "request count mismatch: expected 48, got 47"),
+        ((0, 1, 2, 3) * 3 + (0, 1, 2, 2), 48, "required source cycles"),
+    ],
+    ids=["complete", "missing-row", "unbalanced-sources"],
+)
+def test_pinned_replay_requires_four_complete_source_cycles(
+    tmp_path, sampled_sources, row_count, error
+):
+    source_keys = {f"s{s}": [f"s{s}-r{r}" for r in range(3)] for s in range(4)}
+    sessions = [
+        {
+            "source_session_id": source,
+            "replayable": True,
+            "requests": [{"replay_kind": "request", "key": key} for key in keys],
+        }
+        for source, keys in source_keys.items()
+    ]
+    tasks = [
+        {
+            "runtime_session_id": f"task-{task}",
+            "source_session_id": f"s{source}",
+            "requests": [
+                {
+                    "node_type": "request",
+                    "source_key": key,
+                    "runtime_request_id": f"task-{task}-{key}",
+                }
+                for key in source_keys[f"s{source}"]
+            ],
+        }
+        for task, source in enumerate(sampled_sources)
+    ]
+    (tmp_path / "replay-source-analysis.json").write_text(
+        json.dumps({"sessions": sessions}), encoding="utf-8"
+    )
+    (tmp_path / "replay-plan.json").write_text(
+        json.dumps({"tasks": tasks}), encoding="utf-8"
+    )
+    rows = [
+        {
+            "session_id": task["runtime_session_id"],
+            "request_id": node["runtime_request_id"],
+        }
+        for task in tasks
+        for node in task["requests"]
+    ]
+    checks = validate_replay(
+        tmp_path,
+        rows[:row_count],
+        task_num=16,
+        expected_inventory=(4, 12),
+        source_repeats=4,
+    )
+    assert checks["expected_source_sessions"] == 4
+    assert checks["expected_requests"] == 48
+    if error is None:
+        assert not checks["errors"]
+    else:
+        assert any(error in message for message in checks["errors"])
 
 
 def test_calibration_counts_filtered_samples(tmp_path, monkeypatch):

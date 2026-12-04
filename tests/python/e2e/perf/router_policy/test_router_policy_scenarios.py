@@ -45,7 +45,11 @@ def _requests(value: Any, kind_field: str) -> list[dict[str, Any]]:
 
 
 def _expected_requests(
-    result_dir: Path, task_num: int, expected_inventory: tuple[int, int] | None
+    result_dir: Path,
+    task_num: int,
+    expected_inventory: tuple[int, int] | None,
+    *,
+    source_repeats: int,
 ) -> set[tuple[str, str]]:
     # AgentInfer writes both artifacts before sending any measured requests.
     # Source keys prevent a truncated plan from defining a smaller expected load.
@@ -110,15 +114,17 @@ def _expected_requests(
                 raise ValueError(f"duplicate planned request ID: {request_id}")
             request_ids.add(request_id)
             expected.add((session_id, request_id))
-    # The pinned cases sample one complete source cycle.
+    # Pinned traces must cover every source session in each complete cycle.
     if (expected_inventory is not None or len(tasks) == len(sources)) and Counter(
         sampled_sources
-    ) != Counter(sources.keys()):
-        raise ValueError("planned sessions do not cover the complete source cycle")
-    if expected_inventory is not None and len(expected) != expected_inventory[1]:
-        raise ValueError(
-            f"planned request count mismatch: expected {expected_inventory[1]}, got {len(expected)}"
-        )
+    ) != Counter(dict.fromkeys(sources, source_repeats)):
+        raise ValueError("planned sessions do not cover the required source cycles")
+    if expected_inventory is not None:
+        expected_request_count = request_count * source_repeats
+        if len(expected) != expected_request_count:
+            raise ValueError(
+                f"planned request count mismatch: expected {expected_request_count}, got {len(expected)}"
+            )
     return expected
 
 
@@ -128,6 +134,7 @@ def validate_replay(
     *,
     task_num: int,
     expected_inventory: tuple[int, int] | None,
+    source_repeats: int = 1,
 ) -> dict[str, Any]:
     """Fail closed on incomplete, duplicate, or misidentified measured requests."""
     errors: list[str] = []
@@ -135,7 +142,7 @@ def validate_replay(
         "expected_source_sessions": expected_inventory[0]
         if expected_inventory is not None
         else None,
-        "expected_requests": expected_inventory[1]
+        "expected_requests": expected_inventory[1] * source_repeats
         if expected_inventory is not None
         else None,
         "observed_requests": len(rows),
@@ -167,7 +174,9 @@ def validate_replay(
     if duplicates:
         errors.append(f"duplicate request IDs in {duplicates} extra rows")
     try:
-        expected = _expected_requests(result_dir, task_num, expected_inventory)
+        expected = _expected_requests(
+            result_dir, task_num, expected_inventory, source_repeats=source_repeats
+        )
     except (OSError, ValueError, KeyError, TypeError) as exc:
         errors.append(f"invalid replay plan/source inventory: {exc}")
         return checks
@@ -187,9 +196,9 @@ def _run_cell(case_file: Path, concurrency: int) -> Path:
     case = case_at_concurrency(load_case(case_file), concurrency)
     trace_type = case["runtime"].get("trace_type", "tracelab")
     # Independent fixture facts: a truncated import/plan cannot redefine them.
-    expected_inventory: tuple[int, int] | None = {
-        "tracelab-ci-uniform-28.jsonl": (8, 28),
-        "agentx-l4-6x6.jsonl": (6, 36),
+    expected_inventory, source_repeats = {
+        "tracelab-ci-uniform-28.jsonl": ((8, 28), 1),
+        "agentx-l4-fanout-4x3.jsonl": ((4, 12), 4),
     }[Path(case["runtime"]["trace_path"]).name]
     if (
         trace_type == "tracelab"
@@ -202,7 +211,9 @@ def _run_cell(case_file: Path, concurrency: int) -> Path:
     return run_router_policy_cell(
         case_file,
         replay_validator=partial(
-            validate_replay, expected_inventory=expected_inventory
+            validate_replay,
+            expected_inventory=expected_inventory,
+            source_repeats=source_repeats,
         ),
         concurrency=concurrency,
         out_dir=out,
