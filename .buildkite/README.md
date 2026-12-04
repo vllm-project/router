@@ -77,13 +77,13 @@ The ready and nightly CPU groups include `KV reliability (CPU)`. The nightly
 group keeps its existing condition, so a PR with both labels runs this job
 only through ready. No extra environment switch or GPU is required.
 
-The YAML job command directly prepares the environment and invokes pytest,
-as the other Python jobs do. Its sourced `python-acc` dependency set installs
-GDB and the Python packages in `requirements/kv-reliability.txt` inside the
-job container. It builds the Router application from the same checkout using
-the existing dev profile, then installs that executable into the activated
-venv's PATH. This build retains function symbols and debug-only pause helpers
-needed by the 12 timing cases; the release build excludes those helpers.
+The YAML job command sources `scripts/setup_kv_reliability.sh`, then invokes
+pytest directly, as the other Python jobs do. The shared setup helper installs
+GDB and the Python packages in `requirements/kv-reliability.txt` through the
+`python-acc` dependency set. It builds the Router application from the same
+checkout using the existing dev profile, then installs that executable into
+the activated venv's PATH. This build retains function symbols and debug-only
+pause helpers needed by the 12 timing cases; the release build excludes them.
 It does not install the Python Router package or download the production
 release binary. The Docker plugin adds `SYS_PTRACE` for debugger attachment
 within the container.
@@ -97,10 +97,11 @@ JUnit, Router logs, observations, and debugger logs are retained under
 `target/ci-logs/kv-reliability/`. CI uploads JUnit separately and packs the
 regular diagnostic files into `target/ci-logs/kv-reliability-diagnostics.tar.gz`.
 The bundle excludes pytest's absolute `current` symlinks, so a download does
-not depend on the container's `/workdir` path. The inline job command clears
-both the old report directory and bundle before setup, preserves failure status
-from installation, compilation, and pytest, and makes artifacts readable by the
-host agent on exit.
+not depend on the container's `/workdir` path. The shared setup helper clears
+the old report directory and bundle and registers an exit handler that retains
+failure status from installation, compilation, and pytest. It makes artifacts
+readable by the host agent on exit. Both pipelines share this setup and cleanup;
+pytest remains in each YAML command, and the helper must be sourced.
 Missing GDB, attachment permission, or required function symbols fails the job
 rather than skipping cases. The other E2E suites remain excluded from the
 general CPU Python job.

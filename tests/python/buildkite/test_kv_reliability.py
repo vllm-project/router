@@ -64,6 +64,10 @@ def test_job_propagates_failures_and_removes_old_evidence(
     ]
     scripts = tmp_path / ".buildkite/scripts"
     scripts.mkdir(parents=True)
+    shutil.copyfile(
+        ROOT / ".buildkite/scripts/setup_kv_reliability.sh",
+        scripts / "setup_kv_reliability.sh",
+    )
     (scripts / "install_packages.sh").write_text(
         'printf "dependencies:%s\\n" "$1" >> "$ACC_TRACE"\n'
         'if [ "$ACC_FAILURE_STAGE" = dependencies ]; then return 31; fi\n'
@@ -103,8 +107,7 @@ if [ "$ACC_FAILURE_STAGE" = pytest ]; then exit 33; fi
         ACC_TRACE=str(trace),
         ACC_FAILURE_STAGE=failed_stage or "none",
     )
-    # Buildkite unescapes dollars during upload; local execution needs the same.
-    command = [bash, "-c", script.replace("$$", "$")]
+    command = [bash, *docker["command"][1:]]
     result = subprocess.run(
         command,
         cwd=tmp_path,
