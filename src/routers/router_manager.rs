@@ -754,6 +754,35 @@ impl RouterTrait for RouterManager {
         }
     }
 
+    /// Preserve the validated ingress JSON for routers that support it.
+    async fn route_chat_raw(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: std::sync::Arc<ChatCompletionRequest>,
+        raw: axum::body::Bytes,
+        _model_id: Option<&str>,
+    ) -> Response {
+        let model_id = body.model.clone();
+        let router = self.select_router_for_request(headers, model_id.as_deref());
+
+        if let Some(router) = router {
+            if let Some(response) =
+                self.reject_shared_full_report(router.as_ref(), body.other.get("vllm_xargs"))
+            {
+                return response;
+            }
+            router
+                .route_chat_raw(headers, body, raw, model_id.as_deref())
+                .await
+        } else {
+            let msg = match model_id {
+                Some(m) => format!("Model '{}' not found or no router available", m),
+                None => "No routers registered to handle this request".to_string(),
+            };
+            (StatusCode::NOT_FOUND, msg).into_response()
+        }
+    }
+
     /// Route a completion request
     async fn route_completion(
         &self,

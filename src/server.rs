@@ -260,13 +260,16 @@ async fn inference_generate(
 async fn v1_chat_completions(
     State(state): State<Arc<AppState>>,
     headers: http::HeaderMap,
-    Json(body): Json<ChatCompletionRequest>,
+    JsonWithRaw { value: body, raw }: JsonWithRaw<ChatCompletionRequest>,
 ) -> Response {
     if let Err(response) = authorize_request(&state, &headers).await {
         return response;
     }
 
-    state.router.route_chat(Some(&headers), &body, None).await
+    state
+        .router
+        .route_chat_raw(Some(&headers), Arc::new(body), raw, None)
+        .await
 }
 
 async fn epd_chat_completions(

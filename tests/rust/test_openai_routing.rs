@@ -253,6 +253,108 @@ async fn test_openai_router_chat_completion_with_mock() {
     assert!(!chat_response["choices"].as_array().unwrap().is_empty());
 }
 
+/// OpenAI-compatible upstreams may support the same sampling extensions as vLLM.
+#[tokio::test]
+async fn test_openai_router_preserves_sampling_and_extension_fields() {
+    let mock_server = MockOpenAIServer::new().await;
+    mock_server.clear_captured_requests();
+    let router = OpenAIRouter::new(mock_server.base_url(), None)
+        .await
+        .unwrap();
+    let input = json!({
+        "model": "gpt-3.5-turbo",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "top_k": 40,
+        "min_p": 0.05,
+        "min_tokens": 8,
+        "repetition_penalty": 1.1,
+        "regex": "[a-z]+",
+        "ebnf": "root ::= [a-z]+",
+        "stop_token_ids": [13],
+        "no_stop_trim": true,
+        "ignore_eos": true,
+        "continue_final_message": true,
+        "skip_special_tokens": false,
+        "lora_path": "/models/customer-lora",
+        "session_params": {"session_id": "customer-session"},
+        "separate_reasoning": false,
+        "stream_reasoning": false,
+        "chat_template_kwargs": {"enable_thinking": false},
+        "return_hidden_states": true,
+        "custom_extension": {"preserve": [1, 2, 3]}
+    });
+    let request: ChatCompletionRequest = serde_json::from_value(input.clone()).unwrap();
+
+    let response = router
+        .route_chat_raw(
+            None,
+            Arc::new(request),
+            serde_json::to_vec(&input).unwrap().into(),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let captured = mock_server.captured_requests();
+    assert_eq!(captured.len(), 1);
+    let body = &captured[0].body;
+    for (key, expected) in [
+        ("top_k", json!(40)),
+        ("min_p", json!(0.05)),
+        ("min_tokens", json!(8)),
+        ("repetition_penalty", json!(1.1)),
+        ("regex", json!("[a-z]+")),
+        ("ebnf", json!("root ::= [a-z]+")),
+        ("stop_token_ids", json!([13])),
+        ("no_stop_trim", json!(true)),
+        ("ignore_eos", json!(true)),
+        ("continue_final_message", json!(true)),
+        ("skip_special_tokens", json!(false)),
+        ("lora_path", json!("/models/customer-lora")),
+        ("session_params", json!({"session_id": "customer-session"})),
+        ("separate_reasoning", json!(false)),
+        ("stream_reasoning", json!(false)),
+        ("chat_template_kwargs", json!({"enable_thinking": false})),
+        ("return_hidden_states", json!(true)),
+        ("custom_extension", json!({"preserve": [1, 2, 3]})),
+    ] {
+        assert_eq!(body.get(key), Some(&expected), "upstream field {key}");
+    }
+}
+
+/// A request omitting extension options must not gain typed vLLM defaults.
+#[tokio::test]
+async fn test_openai_router_does_not_inject_vllm_defaults() {
+    let mock_server = MockOpenAIServer::new().await;
+    mock_server.clear_captured_requests();
+    let router = OpenAIRouter::new(mock_server.base_url(), None)
+        .await
+        .unwrap();
+    let input = json!({
+        "model": "gpt-3.5-turbo",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "max_tokens": 100
+    });
+    let request: ChatCompletionRequest = serde_json::from_value(input.clone()).unwrap();
+
+    let response = router
+        .route_chat_raw(
+            None,
+            Arc::new(request),
+            serde_json::to_vec(&input).unwrap().into(),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let captured = mock_server.captured_requests();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(
+        captured[0].body, input,
+        "omitted extension fields must stay absent instead of receiving defaults"
+    );
+}
+
 /// Test full E2E flow with Axum server
 #[tokio::test]
 async fn test_openai_e2e_with_server() {
@@ -273,13 +375,16 @@ async fn test_openai_e2e_with_server() {
                 async move {
                     let (parts, body) = req.into_parts();
                     let body_bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-                    let body_str = String::from_utf8(body_bytes.to_vec()).unwrap();
-
                     let chat_request: ChatCompletionRequest =
-                        serde_json::from_str(&body_str).unwrap();
+                        serde_json::from_slice(&body_bytes).unwrap();
 
                     router
-                        .route_chat(Some(&parts.headers), &chat_request, None)
+                        .route_chat_raw(
+                            Some(&parts.headers),
+                            Arc::new(chat_request),
+                            body_bytes,
+                            None,
+                        )
                         .await
                 }
             }
