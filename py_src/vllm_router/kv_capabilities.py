@@ -332,7 +332,7 @@ async def _collect_groups(
         # other clients; await both shapes. The callable is executed on
         # each worker (``func(worker)``). Every worker must report the
         # same groups: publishing a first-wins subset of a heterogeneous
-        # pool would silently mis-describe the other workers, so a
+        # pool would silently misdescribe the other workers, so a
         # mismatch refuses the whole contract (safe 404 fallback).
         import inspect
 
