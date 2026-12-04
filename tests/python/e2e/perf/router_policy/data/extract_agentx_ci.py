@@ -8,19 +8,19 @@ import json
 from pathlib import Path
 
 SOURCE_SHA256 = "e39cd2ff3eba21d4a3664be51da743ac3d2149a1933898cafc7bfeac8147eeef"
-TRACE_FILE = "agentx-l4-fanout-8x3.jsonl"
-TRACE_SHA256 = "178a94d83d844e43c51415a363a0dfefc2e53f9d74cc4a20d1395ed4ad095987"
+TRACE_FILE = "agentx-l4-pd-waves-8x3.jsonl"
+TRACE_SHA256 = "f0899dd03d1771e48fa7cccd8e74b843b95262e1d04ecc58afb70bdbe2854335"
 MAX_MODEL_LEN = 65536
-# Zero-based (subagent group, request indices) in original serialization order.
+# Zero-based (record index, subagent request indices). None retains a direct call.
 WINDOWS = {
-    "5b6e131844fbcb4a57f8cf516831dc679004": ((646, (17,)), (647, (13,)), (648, (20,))),
     "3e573575f7a9f0d647460e769c0a64e71d59": ((25, (30,)), (26, (22,)), (27, (1,))),
+    "94055207ca7ba1e62a4bdaf29652e35fdf14": ((84, None), (85, None), (86, None)),
     "0ede42538334da8586bc60008762abfc0ab7": ((20, (11,)), (21, (12,)), (22, (10,))),
+    "5ed3de2b572d237576f034af300c1a1f65d3": ((38, (12, 13, 14)),),
+    "5b6e131844fbcb4a57f8cf516831dc679004": ((646, (17,)), (647, (13,)), (648, (20,))),
+    "873df670bb4cc874c04b79732390b76504b7": ((67, None), (68, None), (69, None)),
     "0196085d85d2075a50b74cd8795ffbdcea9a": ((10, (2,)), (11, (0, 1))),
-    "085aacf44ac5428ad3c6b4f6cd431e083832": ((51, (9,)), (52, (4,)), (53, (1,))),
-    "57f2a77e2d331c0bd73b6fcf3157d48b4190": ((183, (37,)), (185, (16,)), (187, (22,))),
-    "f5a33d22f368182860a2a60fa9fb6ab0831c": ((42, (5,)), (45, (4,)), (48, (2,))),
-    "5fc8495d01a2ad301e8ca7879579f2529029": ((25, (17,)), (26, (21,)), (27, (20,))),
+    "c7f957fd16feff9c2426ddb164994f410ebb": ((9, (1, 11, 43)),),
 }
 
 
@@ -31,8 +31,14 @@ def _select_groups(session, window):
         raise ValueError(f"invalid AgentX hash layout for {session['id']}")
     for group_index, request_indices in window:
         group = session["requests"][group_index]
-        requests = [group["requests"][index] for index in request_indices]
-        if group["type"] != "subagent" or not all(
+        if (group.get("type") == "subagent") != (request_indices is not None):
+            raise ValueError(f"invalid selected group {group_index} in {session['id']}")
+        if request_indices is None:
+            requests = [group]
+        else:
+            requests = [group["requests"][index] for index in request_indices]
+            group = {**group, "requests": requests}
+        if not all(
             req.get("type") != "subagent"
             and req["in"] > 0
             and req["out"] > 1
@@ -41,12 +47,12 @@ def _select_groups(session, window):
             for req in requests
         ):
             raise ValueError(f"invalid selected group {group_index} in {session['id']}")
-        groups.append({**group, "requests": requests})
+        groups.append(group)
     return groups
 
 
 def extract(source: Path) -> bytes:
-    """Keep one prefix-priming call and its two overlapping successors per session."""
+    """Keep three original calls per session in four heavy/light pairs."""
     with source.open("rb") as handle:
         if hashlib.file_digest(handle, "sha256").hexdigest() != SOURCE_SHA256:
             raise ValueError("upstream AgentX SHA-256 mismatch")

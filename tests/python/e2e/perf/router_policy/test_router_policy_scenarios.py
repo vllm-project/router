@@ -189,7 +189,7 @@ def _run_cell(case_file: Path, concurrency: int) -> Path:
     # Independent fixture facts: a truncated import/plan cannot redefine them.
     expected_inventory: tuple[int, int] | None = {
         "tracelab-ci-uniform-28.jsonl": (8, 28),
-        "agentx-l4-fanout-8x3.jsonl": (8, 24),
+        "agentx-l4-pd-waves-8x3.jsonl": (8, 24),
     }[Path(case["runtime"]["trace_path"]).name]
     if (
         trace_type == "tracelab"

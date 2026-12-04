@@ -111,6 +111,7 @@ def open_cell(case: RouterPolicyCase, *, out_dir: Path | None) -> RouterPolicySt
         "VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES": "0",
         "RUST_LOG": os.environ.get("RUST_LOG", "info"),
         "AGENTX_TASK_STAGGER": str(case.task_stagger),
+        "AGENTX_TASK_WAVES": str(int(case.task_waves)),
     }
     if py_prefix:
         env["PATH"] = os.pathsep.join(
@@ -455,7 +456,7 @@ def runtime_config(run: RouterPolicyStack):
         "trace_same_agent_gap_offset_seconds": 0.0,
         "interval_mode": "trace",
         "max_inflight_requests": case.max_inflight,
-        "sample_seed": 0,
+        "sample_seed": case.sample_seed,
         "request_timeout_seconds": 3600,
     }
     if case.trace_type == "tracelab":
@@ -717,7 +718,19 @@ async def _validate_against_worker_http(self, plan, warmup_tokens):
 ReplayTransport.validate_tracelab_context = _validate_against_worker_http
 
 _delay = float(os.environ.get("AGENTX_TASK_STAGGER", "0") or 0)
-if _delay > 0:
+if os.environ.get("AGENTX_TASK_WAVES") == "1":
+    async def execute(self):
+        width = self.config.experiment.max_concurrency
+        tasks = self.plan.tasks
+        results = []
+        for start in range(0, len(tasks), width):
+            wave = tasks[start : start + width]
+            results.extend(await asyncio.gather(*(self._execute_task(task) for task in wave)))
+        return tuple(results)
+
+    ReplayExecutor.execute = execute
+    print("Replay uses session waves", flush=True)
+elif _delay > 0:
     async def execute(self):
         semaphore = asyncio.Semaphore(self.config.experiment.max_concurrency)
 

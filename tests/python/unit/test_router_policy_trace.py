@@ -172,18 +172,22 @@ def test_pd_agentx_fits_all_pd_cases():
     requests = []
     for session in sessions:
         assert session["hash_id_scope"] == "local"
-        assert sum(len(group["requests"]) for group in session["requests"]) == 3
-        for group in session["requests"]:
-            assert group["type"] == "subagent"
-            for request in group["requests"]:
-                assert request.get("type") != "subagent"
-                assert request["in"] > 0 and request["out"] > 1
-                assert (
-                    len(request["hash_ids"])
-                    == (request["in"] + session["block_size"] - 1)
-                    // session["block_size"]
-                )
-                requests.append(request)
+        session_requests = [
+            request
+            for group in session["requests"]
+            for request in (
+                group["requests"] if group.get("type") == "subagent" else [group]
+            )
+        ]
+        assert len(session_requests) == 3
+        for request in session_requests:
+            assert request.get("type") != "subagent"
+            assert request["in"] > 0 and request["out"] > 1
+            assert (
+                len(request["hash_ids"])
+                == (request["in"] + session["block_size"] - 1) // session["block_size"]
+            )
+        requests.extend(session_requests)
     assert len(requests) == 24
     longest = max(request["in"] + request["out"] for request in requests)
     assert longest == 64619
@@ -193,9 +197,11 @@ def test_pd_agentx_fits_all_pd_cases():
         assert case["runtime"]["trace_type"] == "agentX"
         assert case["runtime"]["trace_sha256"] == extract_agentx_ci.TRACE_SHA256
         assert case["runtime"]["endpoint"] == "/v1/completions"
+        assert case["runtime"]["sample_seed"] == 23123
         assert case["benchmark_params"]["task-num"] == 8
-        assert case["benchmark_params"]["max-concurrency"] == [4]
+        assert case["benchmark_params"]["max-concurrency"] == [2]
         assert case["benchmark_params"]["max_inflight"] == 2
+        assert case["benchmark_params"]["task_waves"] is True
         assert case["workers"]["count"] == 4
         assert case["workers"]["prefill_count"] == 2
         worker = case["workers"]["per_worker"]
