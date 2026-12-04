@@ -130,9 +130,7 @@ steps:
       - src/server.rs
       - src/middleware.rs
       - src/request_identity.rs
-      # Router dependencies and the vLLM/CUDA runtime versions used by this smoke.
-      - Cargo.toml
-      - Cargo.lock
+      # vLLM/CUDA runtime versions used by this smoke.
       - docker/Dockerfile.ci
       - tests/python/e2e/function/kv_aware/
       - tests/python/e2e/function/helpers/
