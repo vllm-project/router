@@ -551,6 +551,23 @@ class TestStartupValidation:
             assert "prefill_policy='power_of_two'" in info_call
             assert "decode_policy='round_robin'" in info_call
 
+    def test_policy_info_igw_decode_only_without_pd_flag(self):
+        """IGW reports a decode override without --vllm-pd-disaggregation."""
+        args = RouterArgs(
+            enable_igw=True,
+            vllm_pd_disaggregation=False,
+            policy="cache_aware",
+            decode_policy="consistent_hash",
+        )
+
+        with patch("vllm_router.router_args.logger") as mock_logger:
+            args._validate_router_args()
+
+            mock_logger.info.assert_called_once()
+            info_call = mock_logger.info.call_args[0][0]
+            assert "Using --policy 'cache_aware'" in info_call
+            assert "and --decode-policy 'consistent_hash'" in info_call
+
     def test_policy_info_during_startup(self):
         """Test policy info logging during startup in PD mode."""
         # Test with only prefill policy specified
