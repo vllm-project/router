@@ -33,7 +33,7 @@ affinity threshold of 0.3. In each session, the two branches need about
 including their planned outputs. A 12 GiB Qwen3-4B BF16 KV pool has 87,376
 slots per worker with 16-token blocks.
 
-Each PD case uses `task-num=8`, `max-concurrency=[1]`, `max_inflight=2`, and
+Each PD case uses `task-num=8`, `max-concurrency=[4]`, `max_inflight=2`, and
 `gap_scale=0.002`. AgentInfer uses `replay_agentX.yaml` and sends hash snapshots
 as token IDs through `/v1/completions`. Maximum input plus output is 64,619
 tokens. Each of the 24 source requests is replayed once per policy, for

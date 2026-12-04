@@ -194,7 +194,7 @@ def test_pd_agentx_fits_all_pd_cases():
         assert case["runtime"]["trace_sha256"] == extract_agentx_ci.TRACE_SHA256
         assert case["runtime"]["endpoint"] == "/v1/completions"
         assert case["benchmark_params"]["task-num"] == 8
-        assert case["benchmark_params"]["max-concurrency"] == [1]
+        assert case["benchmark_params"]["max-concurrency"] == [4]
         assert case["benchmark_params"]["max_inflight"] == 2
         assert case["workers"]["count"] == 4
         assert case["workers"]["prefill_count"] == 2

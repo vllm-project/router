@@ -10,7 +10,7 @@
   "benchmark_params": {
     "task-num": 8,
     "max-concurrency": [
-      1
+      4
     ],
     "gap_scale": 0.002,
     "max_inflight": 2,
