@@ -1120,10 +1120,53 @@ async fn discover_full_attention_http_worker(
         .as_ref()
         .map(|info| Some(server_model_id(info).unwrap_or_else(|| worker_url.to_string())))
         .map_err(Clone::clone);
+    // Distinguish "old engine without the endpoint" from "new engine
+    // without the exporter plugin" when the layout probe came back
+    // absent. Only log at warn when event discovery succeeded but the
+    // layout is missing, so plain full-attention workers stay quiet.
+    let sources_ok = sources.as_ref().is_ok();
+    let layout_absent = matches!(&layout, Ok(None));
+    if sources_ok && layout_absent {
+        let version = probe::query_vllm_version(client, worker_url, api_key).await;
+        match version {
+            Some((0, 0..=30)) => warn!(
+                worker_url,
+                ?version,
+                "worker does not expose /kv_routing_capabilities; vLLM <0.31 has no endpoint plugin support — use a static --kv-hybrid-layout or upgrade the worker"
+            ),
+            Some(ver) => warn!(
+                worker_url,
+                ?ver,
+                "worker does not expose /kv_routing_capabilities; install the vllm-router KV capabilities plugin (VLLM_PLUGINS=vllm-router-kv-capabilities) or supply --kv-hybrid-layout"
+            ),
+            None => warn!(
+                worker_url,
+                "worker does not expose /kv_routing_capabilities; install the vllm-router KV capabilities plugin (VLLM_PLUGINS=vllm-router-kv-capabilities) or supply --kv-hybrid-layout"
+            ),
+        }
+    }
     let mut discovery = native_worker_discovery(worker_url, server_info, sources, model_id, layout);
     discovery.base_models = server.base_models;
     discovery.engine_cache_configs = server.engine_cache_configs;
     discovery.native_startup = server.native_startup;
+    // Fill a missing hash_block_size from the always-on /metrics scrape
+    // so exporters that omit it (frontend hash_block_size is not yet
+    // resolved) still verify: prefer the explicit hash size and fall
+    // back to the engine's stable attention unit. Mismatches are left
+    // for verify_layout to reject with a rank-scoped error.
+    if let (Some(layout), Some(engines)) = (
+        discovery.hybrid.as_mut(),
+        discovery.engine_cache_configs.as_ref(),
+    ) {
+        for rank in &mut layout.ranks {
+            if rank.hash_block_size.is_some() {
+                continue;
+            }
+            if let Some(engine) = engines.get(&rank.rank) {
+                rank.hash_block_size = engine.hash_block_size.or_else(|| engine.hash_unit());
+            }
+        }
+    }
     discovery
 }
 
@@ -1142,7 +1185,7 @@ fn native_worker_discovery(
                     (Some(layout), false)
                 }
                 Err(reason) => {
-                    debug!(worker_url, %reason, "worker-reported KV layout rejected");
+                    warn!(worker_url, %reason, "worker-reported KV layout rejected");
                     (None, false)
                 }
             }
@@ -1159,7 +1202,7 @@ fn native_worker_discovery(
             (layout, assumed)
         }
         (_, _, _, Err(error)) => {
-            debug!(worker_url, reason = %error, "worker-reported KV layout rejected");
+            warn!(worker_url, reason = %error, "worker-reported KV layout rejected");
             (None, false)
         }
         (_, _, _, Ok(Some(_))) => {
@@ -1172,7 +1215,7 @@ fn native_worker_discovery(
             } else {
                 "worker did not report a served model"
             };
-            debug!(worker_url, %reason, "worker-reported KV layout rejected");
+            warn!(worker_url, %reason, "worker-reported KV layout rejected");
             (None, false)
         }
         _ => (None, false),
@@ -1211,7 +1254,7 @@ fn validate_native_publishers(
     }
     let engine_model = layout_model(info, model, layout);
     let plain = layout.is_plain_full_attention();
-    let mut topics = HashSet::new();
+    let mut event_sources = HashSet::new();
     for (key, source) in active {
         let rejected = |reason| format!("DP rank {key}: {reason}");
         let rank = key
@@ -1219,8 +1262,12 @@ fn validate_native_publishers(
             .ok()
             .filter(|rank| key == &rank.to_string())
             .ok_or_else(|| rejected("invalid event source rank"))?;
-        if !topics.insert(source.topic.as_str()) {
-            return Err(rejected("event topic is shared by multiple ranks"));
+        if !event_sources.insert((
+            source.endpoint.as_str(),
+            source.replay_endpoint.as_deref().unwrap_or_default(),
+            source.topic.as_str(),
+        )) {
+            return Err(rejected("event source is shared by multiple ranks"));
         }
         let verified = layout
             .verify_layout(

@@ -36,6 +36,7 @@ A manual layout describes the worker's cache groups, hashing and reuse rules. Ro
 | Hash algorithm | Pass `--prefix-caching-hash-algo sha256_cbor` so Router and vLLM compute the same block keys. |
 | Event hashes | Set `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0` to publish the full 32-byte hashes. |
 | KV events | Enable events through `--kv-events-config` and keep incremental reporting. Router uses live events to track cache changes and replay to recover missed events. |
+| KV layout discovery | For `GET /kv_routing_capabilities` (no `layout.json`), load the `vllm-router-kv-capabilities` plugin (`VLLM_PLUGINS=vllm-router-kv-capabilities`) and set `VLLM_ALLOW_INSECURE_SERIALIZATION=1`. The plugin computes the group layout on the workers via a custom `collective_rpc` callable; without the env flag it answers 404 and Router falls back without crashing. |
 | HTTP text and chat | KV scoring uses the worker's render endpoint. Pass `--enable-scale-out` to vLLM if required to enable rendering. Simple text completions can use `/tokenize`. If preparation is unavailable, the request still routes using load and keeps its original body. Explicit token ID prompts can be scored directly. |
 
 Worker retries can reuse prepared inputs. If preparation fails, Router sends the original request body and skips cache scoring for that worker.
@@ -46,7 +47,7 @@ HTTP workers prepare token IDs under one shared `--prefix-preparation-timeout-ms
 
 Run this in each worker terminal. The default live port is `5557`. Set `LIVE_PORT` to override it and choose a free `REPLAY_PORT` (the example uses `5558`). Reserve separate port ranges for workers on the same host because vLLM offsets fixed event ports by DP rank. For [P/D](#pd-routing), set each stage's ports first.
 
-On vLLM 0.33–0.34, the worker generates a fresh topic with `instance_topic`. On vLLM 0.30–0.32, run `KV_TOPIC=$(python3 -c 'from uuid import uuid4; print(uuid4().hex)')` before each worker start.
+On vLLM 0.33, the worker generates a fresh topic with `instance_topic`. On vLLM 0.30–0.32 and on 0.34 where the field was removed (the config rejects it), run `KV_TOPIC=$(python3 -c 'from uuid import uuid4; print(uuid4().hex)')` before each worker start.
 
 ```bash
 export VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0
