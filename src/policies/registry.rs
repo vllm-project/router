@@ -254,7 +254,9 @@ impl PolicyRegistry {
                 .with_shared_affinity(Arc::clone(kv_affinity_table)),
             ),
             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
-            PolicyConfig::ConsistentHash { .. } => Arc::new(ConsistentHashPolicy::new()),
+            PolicyConfig::ConsistentHash { virtual_nodes } => {
+                Arc::new(ConsistentHashPolicy::with_virtual_nodes(*virtual_nodes))
+            }
             PolicyConfig::StickyLeastLoaded => Arc::new(StickyLeastLoadedPolicy::new()),
             PolicyConfig::LeastLoad => Arc::new(LeastLoadPolicy::new()),
             PolicyConfig::RendezvousHash => Arc::new(RendezvousHashPolicy::new()),

@@ -26,6 +26,8 @@ pub const VIRTUAL_NODES_PER_WORKER: u32 = 160;
 /// ensuring that requests from the same user/session consistently go to the same worker.
 #[derive(Debug)]
 pub struct ConsistentHashPolicy {
+    /// Number of virtual nodes per physical worker
+    virtual_nodes: u32,
     /// Hash ring mapping hash values to worker URLs
     hash_ring: RwLock<BTreeMap<u64, String>>,
     /// Current set of workers (for detecting changes)
@@ -34,7 +36,13 @@ pub struct ConsistentHashPolicy {
 
 impl ConsistentHashPolicy {
     pub fn new() -> Self {
+        Self::with_virtual_nodes(VIRTUAL_NODES_PER_WORKER)
+    }
+
+    /// Create a consistent hashing policy with a custom number of virtual nodes.
+    pub fn with_virtual_nodes(virtual_nodes: u32) -> Self {
         Self {
+            virtual_nodes,
             hash_ring: RwLock::new(BTreeMap::new()),
             current_workers: RwLock::new(Vec::new()),
         }
@@ -259,7 +267,7 @@ impl ConsistentHashPolicy {
 
         for worker_url in &worker_urls {
             // Create virtual nodes for better distribution
-            for i in 0..VIRTUAL_NODES_PER_WORKER {
+            for i in 0..self.virtual_nodes {
                 let virtual_key = format!("{}:{}", worker_url, i);
                 let hash_value = Self::fbi_hash(&virtual_key);
                 new_ring.insert(hash_value, worker_url.clone());
@@ -279,7 +287,7 @@ impl ConsistentHashPolicy {
         info!(
             "Updated consistent hash ring with {} workers and {} virtual nodes",
             workers.len(),
-            workers.len() as u32 * VIRTUAL_NODES_PER_WORKER
+            workers.len() as u32 * self.virtual_nodes
         );
     }
 
@@ -603,5 +611,48 @@ mod tests {
             );
             assert_eq!(policy.select_worker(&workers, Some(&request)), Some(idx));
         }
+    }
+
+    fn three_workers() -> Vec<Arc<dyn Worker>> {
+        ["http://a:8000", "http://b:8000", "http://c:8000"]
+            .into_iter()
+            .map(|url| {
+                Arc::new(BasicWorker::new(url.to_string(), WorkerType::Regular)) as Arc<dyn Worker>
+            })
+            .collect()
+    }
+
+    #[test]
+    fn configured_virtual_nodes_change_the_ring() {
+        let workers = three_workers();
+        let request = r#"{"session_id":"0"}"#;
+        let one = ConsistentHashPolicy::with_virtual_nodes(1);
+        let many = ConsistentHashPolicy::with_virtual_nodes(VIRTUAL_NODES_PER_WORKER);
+        let from_factory = crate::policies::PolicyFactory::create_from_config(
+            &crate::config::PolicyConfig::ConsistentHash { virtual_nodes: 1 },
+            None,
+        );
+        let from_registry =
+            crate::policies::PolicyRegistry::new(crate::config::PolicyConfig::ConsistentHash {
+                virtual_nodes: 1,
+            })
+            .get_default_policy();
+
+        let one_idx = one
+            .select_worker(&workers, Some(request))
+            .expect("one-node ring");
+        assert_eq!(
+            from_factory.select_worker(&workers, Some(request)),
+            Some(one_idx)
+        );
+        assert_eq!(
+            from_registry.select_worker(&workers, Some(request)),
+            Some(one_idx)
+        );
+        assert_ne!(
+            many.select_worker(&workers, Some(request)),
+            Some(one_idx),
+            "virtual_nodes=1 and the default 160 ring selected the same worker"
+        );
     }
 }
