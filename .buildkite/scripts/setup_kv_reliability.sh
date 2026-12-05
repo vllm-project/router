@@ -15,7 +15,7 @@ mkdir -p target/ci-logs/kv-reliability
 finish() {
   local status=$?
   trap - EXIT
-  # Keep JUnit separate and archive regular diagnostic files only.
+  # Archive regular diagnostics without pytest's absolute symlinks.
   if chmod -R a+rX target/ci-logs/kv-reliability && (
     cd target/ci-logs/kv-reliability
     find . -type f -print0 |

@@ -1,4 +1,4 @@
-"""The mock reliability job must include debug cases and retain failed reports."""
+"""The mock reliability job must include debug cases and retain diagnostics."""
 
 import os
 from pathlib import Path
@@ -50,7 +50,6 @@ def test_job_propagates_failures_and_removes_old_evidence(tmp_path, failed_stage
         "The job must invoke pytest directly in its YAML command"
     )
     assert job["artifact_paths"] == [
-        "target/ci-logs/kv-reliability/junit.xml",
         "target/ci-logs/kv-reliability-diagnostics.tar.gz",
     ]
     scripts = tmp_path / ".buildkite/scripts"
@@ -78,7 +77,6 @@ if [ "$ACC_FAILURE_STAGE" = build ]; then exit 32; fi
         """
 printf 'pytest:%s\n' "$*" >> "$ACC_TRACE"
 mkdir -p target/ci-logs/kv-reliability/cases
-printf '<testsuite/>' > target/ci-logs/kv-reliability/junit.xml
 printf 'current run' > target/ci-logs/kv-reliability/cases/router.log
 chmod 600 target/ci-logs/kv-reliability/cases/router.log
 ln -s /workdir/unavailable target/ci-logs/kv-reliability/cases/current
@@ -128,7 +126,6 @@ if [ "$ACC_FAILURE_STAGE" = pytest ]; then exit 33; fi
     pytest_calls = [line for line in calls if line.startswith("pytest:")]
     if failed_stage in ("dependencies", "build"):
         assert not pytest_calls
-        assert not (evidence / "junit.xml").exists()
         assert not contents
     else:
         assert len(pytest_calls) == 1
@@ -137,10 +134,9 @@ if [ "$ACC_FAILURE_STAGE" = pytest ]; then exit 33; fi
         assert not {"-m", "-k"}.intersection(arguments), (
             "CI must include every GDB case"
         )
-        assert (evidence / "junit.xml").is_file()
+        assert not any(argument.startswith("--junitxml") for argument in arguments)
         assert (evidence / "cases/router.log").stat().st_mode & 0o044 == 0o044
         assert contents["cases/router.log"] == b"current run"
-        assert contents["junit.xml"] == b"<testsuite/>"
         assert bundle.stat().st_mode & 0o044 == 0o044
 
 

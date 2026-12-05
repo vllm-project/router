@@ -103,10 +103,8 @@ steps:
                 - |
                   source .buildkite/scripts/setup_kv_reliability.sh
                   pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v \
-                    --basetemp=target/ci-logs/kv-reliability/cases \
-                    --junitxml=target/ci-logs/kv-reliability/junit.xml
+                    --basetemp=target/ci-logs/kv-reliability/cases
         artifact_paths:
-          - "target/ci-logs/kv-reliability/junit.xml"
           - "target/ci-logs/kv-reliability-diagnostics.tar.gz"
         agents:
           queue: "medium_cpu_queue_premerge"

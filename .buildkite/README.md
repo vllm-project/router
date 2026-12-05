@@ -93,9 +93,10 @@ the 12 cases marked `requires_gdb`; no marker filter is applied. Rust test
 executables are not part of this command. The job's 60-minute limit includes
 dependency installation, application compilation, and test execution.
 
-JUnit, Router logs, observations, and debugger logs are retained under
-`target/ci-logs/kv-reliability/`. CI uploads JUnit separately and packs the
-regular diagnostic files into `target/ci-logs/kv-reliability-diagnostics.tar.gz`.
+Pytest prints test results and failures in the job log. Router logs,
+observations, and debugger logs are retained under
+`target/ci-logs/kv-reliability/`. CI packs those diagnostic files into
+`target/ci-logs/kv-reliability-diagnostics.tar.gz` without a separate XML report.
 The bundle excludes pytest's absolute `current` symlinks, so a download does
 not depend on the container's `/workdir` path. The shared setup helper clears
 the old report directory and bundle and registers an exit handler that retains

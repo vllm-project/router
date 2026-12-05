@@ -492,7 +492,4 @@ def test_16_measure_routing_during_cache_credit_suspension(acc_case):
     restored = case.completion(prompts[-1], stream=True)
     assert restored["worker"] == 0, restored
     result = {"baseline": baseline, "suspended": during, "restored": restored}
-    (case.directory / "fault-period-performance.json").write_text(
-        json.dumps(result, indent=2), encoding="utf-8"
-    )
     print(f"[acc] measured fault-period routing: {json.dumps(result)}", flush=True)
