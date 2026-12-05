@@ -34,6 +34,7 @@ from uuid import uuid4
 import httpx
 import yaml
 
+from tests.python.e2e.perf.baseline import BaselineAttempt
 from tests.python.e2e.perf.router_policy.case_loader import (
     RouterPolicyCase,
     cell_run_suffix,
@@ -635,6 +636,7 @@ def run_router_policy_cell(
     concurrency: int | None = None,
     out_dir: Path | None = None,
     run_suffix: str | None = None,
+    baseline: BaselineAttempt | None = None,
 ) -> Path:
     """Start workers, router, and AgentX replay for one case JSON."""
 
@@ -665,7 +667,7 @@ def run_router_policy_cell(
     try:
         for signum in (signal.SIGTERM, signal.SIGINT):
             previous_handlers[signum] = signal.signal(signum, interrupted)
-        _run_cell(run, replay_validator=replay_validator)
+        _run_cell(run, replay_validator=replay_validator, baseline=baseline)
     finally:
         _active = None
         for signum, handler in previous_handlers.items():
@@ -673,7 +675,12 @@ def run_router_policy_cell(
     return run.out
 
 
-def _run_cell(run: RouterPolicyStack, *, replay_validator: ReplayValidator) -> None:
+def _run_cell(
+    run: RouterPolicyStack,
+    *,
+    replay_validator: ReplayValidator,
+    baseline: BaselineAttempt | None,
+) -> None:
     case = run.case
     settle = float(os.environ.get("AGENTX_PORT_SETTLE_SEC", "2"))
     if settle > 0:
@@ -862,6 +869,7 @@ raise SystemExit(main(["vllm", *sys.argv[1:]]))
             wall_seconds=time.monotonic() - started,
             stalled=stalled,
             snapshot_errors=snapshot_errors,
+            baseline=baseline,
         )
     finally:
         cleanup(run)

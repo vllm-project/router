@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import sys
 
+from tests.python.e2e.perf.baseline import BaselineAttempt, run_with_baseline
 from tests.python.e2e.perf.l1_encode.case_loader import (
     bench_max_tokens,
     bench_timeout,
@@ -29,6 +30,7 @@ from tests.python.e2e.perf.l1_encode.check import (
     wave_id,
     write_result,
 )
+from tests.python.e2e.perf.waves import WaveSpec
 
 
 def _bind_case(case):
@@ -41,10 +43,13 @@ def _bind_case(case):
             l1_case,
             l1_output_dir,
             bench_mod,
-            hit_rate: float,
-            concurrency: int,
-            requests: int,
+            wave: WaveSpec,
         ) -> None:
+            hit_rate, concurrency, requests = (
+                wave.hit_rate,
+                wave.concurrency,
+                wave.requests,
+            )
             l1_on = l1_case.l1_on
             os.environ["ROUTER_URL"] = l1_stack.router_url
             os.environ["MODEL"] = l1_case.model
@@ -54,46 +59,60 @@ def _bind_case(case):
                 bench_max_tokens=bench_max_tokens(l1_case),
                 bench_timeout=bench_timeout(l1_case),
             )
-            try:
-                payload = bench_mod.run_prefix_kvhit_wave(
-                    settings,
-                    hit_rate=hit_rate,
-                    concurrency=concurrency,
-                    requests=requests,
-                    shape="turns",
-                    turns=l1_case.turns,
-                )
-            except SystemExit as exc:
-                raise AssertionError(
-                    f"{exc}. If the worker rejected the prompt as longer than "
-                    "max-model-len or max-num-batched-tokens, raise both above "
-                    "prompt_tokens + max_tokens. Do not set them equal to --tokens."
-                ) from None
-
             row_id = wave_id(hit_rate, concurrency, requests)
-            summary = (payload.get("wave") or {}).get("summary") or {}
-            metrics = l1_stack.l1_metrics_text()
-            artifact = write_result(l1_output_dir, row_id, payload)
-            print(
-                format_scenario_result(
-                    scenario_id=f"{case.test_name}/{row_id}",
-                    summary=summary,
-                    artifact=artifact,
-                ),
-                file=sys.stderr,
-                flush=True,
-            )
 
-            bench_mod.assert_wave_summary(payload["wave"], requests)
-            check_encode_reuse(summary, l1_on=l1_on, hit_rate=hit_rate)
-            check_l1_startup_log(l1_stack.router_log_text(), l1_on=l1_on)
-            if l1_on:
-                bad = l1_bypass_lines(metrics)
-                if bad:
-                    raise AssertionError(
-                        "L1 skipped the tree (vllm_tokenizer_l1_bypasses_total):\n"
-                        + "\n".join(bad)
+            def run(attempt: BaselineAttempt) -> None:
+                try:
+                    payload = bench_mod.run_prefix_kvhit_wave(
+                        settings,
+                        hit_rate=hit_rate,
+                        concurrency=concurrency,
+                        requests=requests,
+                        shape="turns",
+                        turns=l1_case.turns,
                     )
+                except SystemExit as exc:
+                    raise AssertionError(
+                        f"{exc}. If the worker rejected the prompt as longer than "
+                        "max-model-len or max-num-batched-tokens, raise both above "
+                        "prompt_tokens + max_tokens. Do not set them equal to --tokens."
+                    ) from None
+
+                try:
+                    summary = bench_mod.assert_wave_summary(payload["wave"], requests)
+                    check_encode_reuse(summary, l1_on=l1_on, hit_rate=hit_rate)
+                    check_l1_startup_log(l1_stack.router_log_text(), l1_on=l1_on)
+                    if l1_on:
+                        bad = l1_bypass_lines(l1_stack.l1_metrics_text())
+                        if bad:
+                            raise AssertionError(
+                                "L1 skipped the tree (vllm_tokenizer_l1_bypasses_total):\n"
+                                + "\n".join(bad)
+                            )
+                    attempt.check(payload)
+                finally:
+                    attempt.save_wave(
+                        payload,
+                        suite="l1_encode",
+                        results_dir=l1_output_dir,
+                        wave_id=row_id,
+                    )
+
+                artifact = write_result(l1_output_dir, row_id, payload)
+                print(
+                    format_scenario_result(
+                        scenario_id=f"{case.test_name}/{row_id}",
+                        summary=summary,
+                        artifact=artifact,
+                    ),
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+            config = l1_case.baseline
+            if wave.baseline is not None and l1_case.model == l1_case.baseline_model:
+                config = wave.baseline
+            run_with_baseline(config, run)
 
     _L1Test.__name__ = case.test_name
     _L1Test.__qualname__ = case.test_name
