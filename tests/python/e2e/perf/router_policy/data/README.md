@@ -65,8 +65,9 @@ The output SHA-256 is
 The extractor verifies both digests before writing the fixture. All three
 PD cases check the output digest before GPU startup, normalizing CRLF to LF
 without rewriting the file. Other content changes still fail verification.
-Publication requires one runtime session per source session and exactly 34
-requests that match the replay plan. Nightly uses the committed subset.
+Publication requires the planned sessions to match the two pinned waves, one
+runtime session per source session, and exactly 34 requests that match the
+replay plan. Nightly uses the committed subset.
 
 `TRACELAB_JSONL_URL` overrides only the merged TraceLab workload. It cannot
 replace the pinned AgentX fixture or relax the PD session/request counts.

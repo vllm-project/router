@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.python.e2e.perf.router_policy import case_loader, log_summary
+from tests.python.e2e.perf.router_policy.data.extract_agentx_ci import WINDOWS
 from tests.python.e2e.perf.router_policy.test_router_policy_scenarios import (
     validate_replay,
 )
@@ -17,6 +18,46 @@ pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 def accepted_replay(result_dir, rows, *, task_num):
     """Stub an accepted validation result to isolate summary behavior."""
     return {"errors": []}
+
+
+def _write_replay_artifacts(tmp_path, source_keys, sampled_sources):
+    sessions = [
+        {
+            "source_session_id": source,
+            "replayable": True,
+            "requests": [{"replay_kind": "request", "key": key} for key in keys],
+        }
+        for source, keys in source_keys.items()
+    ]
+    tasks = [
+        {
+            "runtime_session_id": f"task-{task}",
+            "source_session_id": source,
+            "requests": [
+                {
+                    "node_type": "request",
+                    "source_key": key,
+                    "runtime_request_id": f"task-{task}-{key}",
+                }
+                for key in source_keys[source]
+            ],
+        }
+        for task, source in enumerate(sampled_sources)
+    ]
+    (tmp_path / "replay-source-analysis.json").write_text(
+        json.dumps({"sessions": sessions}), encoding="utf-8"
+    )
+    (tmp_path / "replay-plan.json").write_text(
+        json.dumps({"tasks": tasks}), encoding="utf-8"
+    )
+    return [
+        {
+            "session_id": task["runtime_session_id"],
+            "request_id": node["runtime_request_id"],
+        }
+        for task in tasks
+        for node in task["requests"]
+    ]
 
 
 @pytest.mark.parametrize(
@@ -32,43 +73,9 @@ def test_pinned_agentx_replay_requires_each_source_session_once(
     tmp_path, sampled_sources, row_count, error
 ):
     source_keys = {f"s{s}": [f"s{s}-r{r}" for r in range(3)] for s in range(8)}
-    sessions = [
-        {
-            "source_session_id": source,
-            "replayable": True,
-            "requests": [{"replay_kind": "request", "key": key} for key in keys],
-        }
-        for source, keys in source_keys.items()
-    ]
-    tasks = [
-        {
-            "runtime_session_id": f"task-{task}",
-            "source_session_id": f"s{source}",
-            "requests": [
-                {
-                    "node_type": "request",
-                    "source_key": key,
-                    "runtime_request_id": f"task-{task}-{key}",
-                }
-                for key in source_keys[f"s{source}"]
-            ],
-        }
-        for task, source in enumerate(sampled_sources)
-    ]
-    (tmp_path / "replay-source-analysis.json").write_text(
-        json.dumps({"sessions": sessions}), encoding="utf-8"
+    rows = _write_replay_artifacts(
+        tmp_path, source_keys, [f"s{source}" for source in sampled_sources]
     )
-    (tmp_path / "replay-plan.json").write_text(
-        json.dumps({"tasks": tasks}), encoding="utf-8"
-    )
-    rows = [
-        {
-            "session_id": task["runtime_session_id"],
-            "request_id": node["runtime_request_id"],
-        }
-        for task in tasks
-        for node in task["requests"]
-    ]
     checks = validate_replay(
         tmp_path,
         rows[:row_count],
@@ -81,6 +88,34 @@ def test_pinned_agentx_replay_requires_each_source_session_once(
         assert not checks["errors"]
     else:
         assert any(error in message for message in checks["errors"])
+
+
+@pytest.mark.parametrize("combine_heavy_sessions", [False, True])
+def test_pinned_agentx_replay_checks_wave_membership(tmp_path, combine_heavy_sessions):
+    sources = [f"agentx-{source}" for source in WINDOWS]
+    expected_waves = (frozenset(sources[:8]), frozenset(sources[8:]))
+    source_keys = {
+        source: [f"r{request}" for request in range(3 if index in (0, 8) else 2)]
+        for index, source in enumerate(sources)
+    }
+    if combine_heavy_sessions:
+        sources[7], sources[8] = sources[8], sources[7]
+    rows = _write_replay_artifacts(tmp_path, source_keys, sources)
+
+    checks = validate_replay(
+        tmp_path,
+        rows,
+        task_num=16,
+        expected_inventory=(16, 34),
+        expected_waves=expected_waves,
+    )
+    assert checks["observed_requests"] == checks["distinct_request_ids"] == 34
+    if combine_heavy_sessions:
+        assert any(
+            "planned session waves differ" in error for error in checks["errors"]
+        )
+    else:
+        assert not checks["errors"]
 
 
 def test_calibration_counts_filtered_samples(tmp_path, monkeypatch):

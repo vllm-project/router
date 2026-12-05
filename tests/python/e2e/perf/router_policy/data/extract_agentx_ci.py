@@ -11,7 +11,8 @@ SOURCE_SHA256 = "e39cd2ff3eba21d4a3664be51da743ac3d2149a1933898cafc7bfeac8147eee
 TRACE_FILE = "agentx-l4-pd-decode-c8.jsonl"
 TRACE_SHA256 = "4df595c9edd1f2842d1d7af08f86e4c65bb4eb8b069ee3a0fe5bacdd07af3e68"
 MAX_MODEL_LEN = 65536
-# Zero-based (record index, subagent request indices). None retains a direct call.
+# Source sessions are ordered by their intended replay wave. Each entry lists
+# zero-based (record index, subagent request indices). None retains a direct call.
 WINDOWS = {
     "46350c0355fa3f1922abb20cf7f5724bd7cd": ((91, (34, 37)), (92, (33,))),
     "7faf6e11ec2769f1f15ea43625155f9547a8": ((164, (1, 9)),),
