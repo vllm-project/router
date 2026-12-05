@@ -800,6 +800,7 @@ pub const DEFAULT_POOL_IDLE_TIMEOUT_SECS: u64 = 2;
 
 pub struct ServerConfig {
     pub host: String,
+    pub pd_prefill_bypass: crate::routers::http::vllm_pd_router::PdPrefillBypassConfig,
     pub port: u16,
     pub router_config: RouterConfig,
     pub max_payload_size: usize,
@@ -970,6 +971,9 @@ pub fn build_app_with_wasm_middleware(
 }
 
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::routers::http::vllm_pd_router::{install_prefill_bypass, prepare_prefill_bypass};
+
+    let prefill_bypass = prepare_prefill_bypass(config.pd_prefill_bypass, &config.router_config)?;
     println!("DEBUG: Server startup function called");
 
     // Only initialize logging if not already done (for Python bindings support)
@@ -1122,10 +1126,9 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         } else {
             info!("Single router mode (enable_igw=false)");
             // Create single router with the context
-            (
-                Arc::from(RouterFactory::create_router(&app_context).await?),
-                None,
-            )
+            let router = RouterFactory::create_router(&app_context).await?;
+            install_prefill_bypass(router.as_ref(), prefill_bypass)?;
+            (Arc::from(router), None)
         };
 
     // Start health checker for all workers in the registry

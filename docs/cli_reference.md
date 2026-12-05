@@ -139,6 +139,10 @@ PD stage using an explicit power-of-two policy needs two workers for that stage.
 | `--kv-connector` | `nixl, mooncake, mooncake-v2, moriio` | `nixl` | `nixl, mooncake, mooncake-v2, moriio` | `nixl` | PD KV transfer connector: NIXL, Mooncake or MoRI-IO. MoRI-IO requires vLLM ZMQ discovery. Use `mooncake-v2` with vLLM-Ascend `MooncakeConnectorV2` in pull mode. |
 | `--pd-kv-events` | `string (repeatable)` | `[]` | `string (repeatable)` | `[]` | Static prefill or decode KV publishers as URL=ENDPOINT[,ENDPOINT...]; a source belongs to a stage whose policy is kv_aware. Endpoints follow DP-rank order; block size is 16. |
 | `--pd-pair` | `string (repeatable)` | `[]` | `string (repeatable)` | `[]` | Restrict a mixed P/D pool to transfer-compatible pairs as `PREFILL=DECODE[,DECODE...]`. |
+| `--pd-bypass-policy` | `short_suffix, busy_prefill, short_suffix_or_busy_prefill` | unset | `short_suffix, busy_prefill, short_suffix_or_busy_prefill` | unset | **P/D policy.** Select a policy to enable Prefill bypass. Omit it to leave bypass off. |
+| `--pd-bypass-d-max-tokens` | `usize` | `2048` | `integer` | `2048` | **D.** Exclusive uncached token limit for every bypass policy. |
+| `--pd-bypass-d-max-ratio` | `f64` | `0.7` | `float` | `0.7` | **D.** Exclusive limit on the uncached fraction of the prompt, in `(0, 1]`. Applies to the short-suffix check. |
+| `--pd-bypass-p-busy-ratio` | `f64` | unset | `float` | unset | **P.** Finite, non-negative threshold for active Prefill tokens divided by the worker-reported batch token budget. Required for `busy_prefill` and `short_suffix_or_busy_prefill`. |
 
 PD workers can come from static URLs, vLLM ZMQ discovery, or Kubernetes
 discovery. When `--api-key` is set, initial and periodic HTTP health probes

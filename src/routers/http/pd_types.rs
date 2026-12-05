@@ -529,6 +529,8 @@ struct AttemptInner {
 
     /// Guards every stage transition and the decode fields below, so a commit
     /// and a release cannot interleave halfway through.
+    // Acquire state before loads when an operation needs both. Admission holds
+    // only loads and runs selection before constructing the attempt.
     state: Mutex<AttemptState>,
 }
 
@@ -689,6 +691,10 @@ impl Drop for DecodeBodyGuard {
 }
 
 impl PdAttempt {
+    pub(super) fn prefill_token_charge(&self) -> Option<u64> {
+        self.0.prefill_tokens
+    }
+
     pub(super) fn attach_workers(
         &self,
         prefill_worker: Arc<dyn Worker>,
@@ -721,6 +727,25 @@ impl PdAttempt {
     pub(super) fn decode_endpoint(&self) -> Option<PdEndpoint> {
         self.0.state.lock().decode_endpoint.clone()
     }
+
+    /// Inspect both stage loads with the expected pending Decode, or before a deferred commit.
+    pub(super) fn check_decode_reservation(
+        &self,
+        reserved: Option<&PdEndpoint>,
+        check: impl FnOnce(&Loads) -> bool,
+    ) -> bool {
+        let state = self.0.state.lock();
+        let expected = if reserved.is_some() {
+            DecodeState::Pending
+        } else {
+            DecodeState::Unbound
+        };
+        state.prefill
+            && state.decode == expected
+            && state.decode_endpoint.as_ref() == reserved
+            && check(&self.0.loads.lock())
+    }
+
     pub fn finish_prefill(&self) {
         self.0.finish_prefill();
     }

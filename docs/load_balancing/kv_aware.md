@@ -174,6 +174,19 @@ For KV-aware Decode, add `--decode-policy kv_aware` and run the event setup on D
 --pd-pair 'http://p2:8000=http://d3:8000'
 ```
 
+#### Prefill bypass
+
+Add `--pd-bypass-policy short_suffix` to the Router command. Bypass requires sequential NIXL P/D,
+`--decode-policy kv_aware`, and Decode workers that report their own KV event sources
+and enforce the local prefill token limit. Eligible text requests with `n=1` can skip Prefill.
+
+| Router option | Default | What it controls |
+| --- | --- | --- |
+| `--pd-bypass-policy` | Off | `short_suffix` needs a short D suffix. `busy_prefill` needs a busy P. `short_suffix_or_busy_prefill` accepts either. |
+| `--pd-bypass-d-max-tokens` | `2048` | D's uncached token count must be below this limit for every policy. |
+| `--pd-bypass-d-max-ratio` | `0.7` | Short-suffix checks require D's uncached fraction to be below this limit. |
+| `--pd-bypass-p-busy-ratio` | Unset | P is busy above this fraction of its reported batch token budget. Required for `busy_prefill` and `short_suffix_or_busy_prefill`. |
+
 ## Layout files
 
 ### Layout template
