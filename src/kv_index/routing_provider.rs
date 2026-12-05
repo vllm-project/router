@@ -9,7 +9,9 @@ use crate::kv_index::SourceBinding;
 use crate::kv_index::{KvBlockIndexer, RoutableTarget, TierMatch};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use foldhash::fast::RandomState;
 use smallvec::SmallVec;
@@ -99,7 +101,7 @@ impl SharedPrefixLookup {
 }
 
 impl SourceBinding {
-    fn plain_attention_match(&self) -> bool {
+    pub(in crate::kv_index) fn plain_attention_match(&self) -> bool {
         self.groups.len() == 1
             && self.groups[0].kind == crate::kv_index::GroupRule::FullAttention
             && !self.partial_hash_hits
@@ -121,11 +123,11 @@ impl PlacementMatch {
         cache: &mut RequestHashCache<'_>,
     ) -> Vec<TierMatch> {
         if let Some(placement) = &mut cache.placement {
-            placement.push(PlacementEvidence {
-                snapshot: self.snapshot,
-                control: binding.control.clone(),
-                lease: binding.binding.clone(),
-            });
+            placement.push(PlacementEvidence::new(
+                self.snapshot,
+                binding.control.clone(),
+                binding.binding.clone(),
+            ));
         }
         self.hits
     }
@@ -136,6 +138,25 @@ pub(crate) struct PlacementEvidence {
     snapshot: PlacementSnapshot,
     control: Arc<StreamControl>,
     lease: Option<SourceLease>,
+    /// Only a shared source prices a rank other than its index owner.
+    pool_grant: Option<(RoutableTarget, WorkerLayoutGrant)>,
+}
+
+/// The worker's authorization to restore Store pages using its observed layout.
+/// A confirming probe supplies a new deadline only to future observations.
+#[derive(Clone)]
+pub(in crate::kv_index) struct WorkerLayoutGrant {
+    pub(in crate::kv_index) active: Arc<AtomicBool>,
+    pub(in crate::kv_index) expires_at: Option<Instant>,
+}
+
+impl WorkerLayoutGrant {
+    fn is_current(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+            && self
+                .expires_at
+                .is_none_or(|deadline| Instant::now() <= deadline)
+    }
 }
 
 pub(crate) enum PlacementPinError {
@@ -145,12 +166,56 @@ pub(crate) enum PlacementPinError {
 }
 
 impl PlacementEvidence {
+    pub(in crate::kv_index) fn new(
+        snapshot: PlacementSnapshot,
+        control: Arc<StreamControl>,
+        lease: Option<SourceLease>,
+    ) -> Self {
+        Self {
+            snapshot,
+            control,
+            lease,
+            pool_grant: None,
+        }
+    }
+
+    pub(in crate::kv_index) fn with_pool_grant(
+        mut self,
+        target: RoutableTarget,
+        grant: WorkerLayoutGrant,
+    ) -> Self {
+        self.pool_grant = Some((target, grant));
+        self
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn set_pool_target_for_test(&mut self, target: RoutableTarget) {
+        self.pool_grant = Some((
+            target,
+            WorkerLayoutGrant {
+                active: Arc::new(AtomicBool::new(true)),
+                expires_at: None,
+            },
+        ));
+    }
+
     pub(crate) fn target(&self) -> &RoutableTarget {
-        self.snapshot.version.target()
+        self.pool_grant
+            .as_ref()
+            .map_or_else(|| self.snapshot.version.target(), |(target, _)| target)
+    }
+
+    pub(crate) fn is_pool(&self) -> bool {
+        self.pool_grant.is_some()
     }
 
     pub(crate) fn is_revoked(&self) -> bool {
         !self.snapshot.is_current(&self.control, self.lease.as_ref())
+            || self
+                .pool_grant
+                .as_ref()
+                .is_some_and(|(_, grant)| !grant.is_current())
     }
 
     /// Try the source guards without waiting under the policy's selection lock.
@@ -179,6 +244,7 @@ impl PlacementEvidence {
 impl crate::policies::TieredMatchProvider for SourceBinding {
     fn shared_prefix_lookup(&self, rank: u32) -> Option<SharedPrefixLookup> {
         (rank == self.target.dp_rank
+            && self.pool_access.is_empty()
             && self.plain_attention_match()
             && self.groups[0].group_idx == 0
             && self.groups[0].block_size as usize == self.keys.block_size())
@@ -216,6 +282,7 @@ impl crate::policies::TieredMatchProvider for SourceBinding {
         dp_rank: u32,
         cache: &mut RequestHashCache<'a>,
     ) -> Vec<TierMatch> {
+        // Pool scoring requires the layout grant held by LayoutWorkerProvider.
         self.lookup_placement(tokens, block_size, lora_name, dp_rank, cache)
             .map_or_else(Vec::new, |hit| hit.publish(self, cache))
     }
@@ -299,8 +366,10 @@ impl Hash for PromptKey<'_> {
 #[derive(Default)]
 pub struct RequestHashCache<'a> {
     pub(crate) placement: Option<Vec<PlacementEvidence>>,
+    pub(crate) allow_pool: bool,
+    pub(crate) local_only: Option<Vec<TierMatch>>,
     /// Lower bound used only for the initial trust check within this routing stage.
-    pub(crate) first_trust_check: Option<std::time::Instant>,
+    pub(crate) first_trust_check: Option<Instant>,
     /// A single candidate reads its own source snapshot without collecting other ranks.
     pub(crate) single_target: bool,
     /// Built-in scoring only consumes a device prefix and its tier continuation.

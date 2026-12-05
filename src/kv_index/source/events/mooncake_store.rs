@@ -1,0 +1,837 @@
+//! Project Mooncake Master object events into the existing hash-page index.
+
+mod placement;
+
+use parking_lot::Mutex;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use super::transport::{ConnectionMonitor, ReadableSocket};
+use crate::kv_index::layout::PoolAccess;
+use crate::kv_index::request_hash::SequenceHash;
+use crate::kv_index::storage::source_transaction::StreamControl;
+use crate::kv_index::storage::IndexBatch;
+use crate::kv_index::{next_owner_incarnation, KvBlockIndexer, ResidencyOwner, StorageTier};
+
+pub(crate) struct PoolSource {
+    pub(in crate::kv_index) owner: ResidencyOwner,
+    pub(in crate::kv_index) control: Arc<StreamControl>,
+    pub(in crate::kv_index) namespace: Option<String>,
+    pub(in crate::kv_index) access: PoolAccess,
+    index: Arc<KvBlockIndexer>,
+    max_entries: usize,
+}
+
+#[derive(Default)]
+struct Projection {
+    live: bool,
+    /// Each vector entry represents one required object and its readable media.
+    chunks: HashMap<(u32, SequenceHash), Vec<u8>>,
+}
+
+const RAM: u8 = 1;
+const DISK: u8 = 2;
+const POLL: Duration = Duration::from_secs(1);
+
+#[derive(Deserialize)]
+struct StoreEvent {
+    event_type: EventType,
+    backend_id: String,
+    tenant_id: String,
+    object_key: Option<String>,
+    medium: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum EventType {
+    Stored,
+    Removed,
+    Cleared,
+}
+
+pub(crate) struct MooncakeKvEventAdapter {
+    sources: Mutex<Vec<(Arc<PoolSource>, Projection)>>,
+}
+
+impl MooncakeKvEventAdapter {
+    pub(crate) fn start(endpoint: &str, context: Arc<zmq::Context>) -> Result<Arc<Self>, String> {
+        if !endpoint.starts_with("tcp://") {
+            return Err("Mooncake event endpoint must be a tcp:// address".into());
+        }
+        let first = ConnectionMonitor::fresh_sub(&context, endpoint, "", None)
+            .map_err(|error| error.to_string())?;
+        let adapter = Arc::new(Self {
+            sources: Mutex::default(),
+        });
+        tokio::spawn(Self::subscribe(
+            Arc::downgrade(&adapter),
+            context,
+            endpoint.to_owned(),
+            first,
+        ));
+        Ok(adapter)
+    }
+
+    pub(crate) fn register(
+        self: &Arc<Self>,
+        mut access: PoolAccess,
+        index: Arc<KvBlockIndexer>,
+        namespace: Option<String>,
+        max_entries: usize,
+    ) -> Result<Arc<PoolSource>, String> {
+        if access.data_master.trim().is_empty()
+            || access.backend_id.trim().is_empty()
+            || access.tenant_id.trim().is_empty()
+            || access.groups.is_empty()
+            || max_entries == 0
+        {
+            return Err("incomplete Mooncake pool declaration".into());
+        }
+        access.groups.sort_by_key(|group| group.group_idx);
+        if access
+            .groups
+            .windows(2)
+            .any(|pair| pair[0].group_idx == pair[1].group_idx)
+        {
+            return Err("duplicate Mooncake group".into());
+        }
+        let mut prefixes = std::collections::HashSet::new();
+        for group in &mut access.groups {
+            if group.chunk_tokens == 0 || group.object_prefixes.is_empty() {
+                return Err("missing Mooncake chunk size or object prefixes".into());
+            }
+            group.object_prefixes.sort_unstable();
+            for prefix in &group.object_prefixes {
+                if !prefix.ends_with('@') || prefix.len() < 2 || !prefixes.insert(prefix.clone()) {
+                    return Err("invalid or duplicate Mooncake object prefix".into());
+                }
+            }
+        }
+
+        let mut sources = self.sources.lock();
+        for (source, _) in sources.iter() {
+            if source.access.backend_id == access.backend_id
+                && source.access.tenant_id == access.tenant_id
+            {
+                if source.access.data_master != access.data_master {
+                    return Err("one Mooncake backend/tenant maps to multiple data Masters".into());
+                }
+                if Arc::ptr_eq(&source.index, &index)
+                    && source.namespace == namespace
+                    && source.access == access
+                {
+                    return Ok(source.clone());
+                }
+            }
+        }
+        let incarnation = next_owner_incarnation();
+        let slot = u32::try_from(incarnation).map_err(|_| "Mooncake index address exhausted")?;
+        let source = Arc::new(PoolSource {
+            owner: ResidencyOwner {
+                source: "".into(),
+                dp_rank: slot,
+                incarnation,
+            },
+            control: Arc::default(),
+            namespace,
+            access,
+            index,
+            max_entries,
+        });
+        tracing::debug!(slot, "registered Mooncake pool source");
+        sources.push((source.clone(), Projection::default()));
+        Ok(source)
+    }
+
+    async fn subscribe(
+        adapter: Weak<Self>,
+        context: Arc<zmq::Context>,
+        endpoint: String,
+        first: (ReadableSocket, ConnectionMonitor),
+    ) {
+        let mut sockets = Some(first);
+        loop {
+            let (mut socket, mut monitor) = match sockets.take() {
+                Some(initial) => initial,
+                None => match ConnectionMonitor::fresh_sub(&context, &endpoint, "", None) {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not subscribe to Mooncake event publisher");
+                        if adapter.strong_count() == 0 {
+                            return;
+                        }
+                        tokio::time::sleep(POLL).await;
+                        continue;
+                    }
+                },
+            };
+            // The wire cursor covers every batch on this connection, across all tenants.
+            let mut expected = None;
+            loop {
+                if adapter.strong_count() == 0 {
+                    return;
+                }
+                let ready = tokio::select! {
+                    biased;
+                    ready = monitor.wait() => ready,
+                    ready = socket.wait() => ready,
+                    _ = tokio::time::sleep(POLL) => continue,
+                };
+                // Data can wake before a polling monitor checks for disconnects.
+                if ready.is_err()
+                    || !matches!(monitor.drain(), Ok((false, _)))
+                    || !Self::drain_live(&adapter, &socket, &mut expected)
+                {
+                    break;
+                }
+                // Bound the work per wakeup and let another subscriber or request run.
+                tokio::task::yield_now().await;
+            }
+            let Some(adapter) = adapter.upgrade() else {
+                return;
+            };
+            adapter.invalidate();
+            drop(adapter);
+            // Recreate the socket so frames queued before disconnect cannot supply a baseline.
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    fn drain_live(
+        adapter: &Weak<Self>,
+        socket: &ReadableSocket,
+        expected: &mut Option<u64>,
+    ) -> bool {
+        let Some(adapter) = adapter.upgrade() else {
+            return false;
+        };
+        for _ in 0..64 {
+            let frames = match socket.socket().recv_multipart(zmq::DONTWAIT) {
+                Ok(frames) => frames,
+                Err(zmq::Error::EAGAIN) => return true,
+                Err(_) => return false,
+            };
+            let [topic, seq, payload] = frames.as_slice() else {
+                return false;
+            };
+            let Ok(seq) = <[u8; 8]>::try_from(seq.as_slice()) else {
+                return false;
+            };
+            let seq = u64::from_be_bytes(seq);
+            if !topic.is_empty() || seq == u64::MAX {
+                return false;
+            }
+            if expected.is_some_and(|next| seq < next) {
+                return false;
+            }
+            if expected.is_some_and(|next| seq > next) {
+                adapter.invalidate();
+                tracing::warn!("Mooncake event sequence gap; waiting for a tenant clear");
+            }
+            *expected = Some(seq + 1);
+            let events = match rmp_serde::from_slice::<(
+                serde::de::IgnoredAny,
+                Vec<StoreEvent>,
+                serde::de::IgnoredAny,
+            )>(payload)
+            {
+                Ok((_, events, _)) => events,
+                Err(error) => {
+                    tracing::warn!(%error, "invalid Mooncake event batch");
+                    return false;
+                }
+            };
+            adapter.apply(seq, events);
+        }
+        true
+    }
+
+    fn invalidate(&self) {
+        for (source, projection) in self.sources.lock().iter_mut() {
+            if projection.live {
+                source.reset(None, false);
+                *projection = Projection::default();
+            }
+        }
+    }
+
+    fn apply(&self, seq: u64, events: Vec<StoreEvent>) {
+        let mut sources = self.sources.lock();
+        for (source, projection) in sources.iter_mut() {
+            let mut events = events
+                .iter()
+                .filter(|event| {
+                    event.backend_id == source.access.backend_id
+                        && event.tenant_id == source.access.tenant_id
+                })
+                .peekable();
+            if events.peek().is_none() {
+                continue;
+            }
+            let target = source.owner.target();
+            source.index.with_stream_batch(
+                &target,
+                &source.owner,
+                &source.control,
+                |state, batch| {
+                    let mut withdrawn = false;
+                    for event in events {
+                        if matches!(event.event_type, EventType::Cleared) {
+                            batch.clear_owner_exact(&source.owner);
+                            projection.chunks.clear();
+                            projection.live = true;
+                            tracing::debug!(
+                                slot = target.dp_rank,
+                                seq,
+                                "Mooncake pool received tenant clear"
+                            );
+                            state.reset(Some(seq + 1), true);
+                        } else if projection.live {
+                            match source.apply_object(projection, batch, event) {
+                                Ok(removed) => withdrawn |= removed,
+                                Err(()) => {
+                                    tracing::warn!(
+                                        "invalid Mooncake event or pool index capacity exhausted"
+                                    );
+                                    projection.chunks.clear();
+                                    projection.live = false;
+                                    batch.clear_owner_exact(&source.owner);
+                                    state.reset(None, false);
+                                }
+                            }
+                        }
+                    }
+                    if projection.live {
+                        // For this owner, record the last applied batch's successor
+                        // with its page update. Other scopes can advance the wire cursor.
+                        state.next_seq = Some(seq + 1);
+                        if withdrawn {
+                            state.bump_generation();
+                        }
+                    }
+                },
+            );
+        }
+    }
+}
+
+impl Drop for MooncakeKvEventAdapter {
+    fn drop(&mut self) {
+        self.invalidate();
+    }
+}
+
+impl PoolSource {
+    fn reset(&self, next_seq: Option<u64>, visible: bool) {
+        self.index.with_stream_batch(
+            &self.owner.target(),
+            &self.owner,
+            &self.control,
+            |state, batch| {
+                batch.clear_owner_exact(&self.owner);
+                state.reset(next_seq, visible);
+            },
+        );
+    }
+
+    fn apply_object(
+        &self,
+        projection: &mut Projection,
+        batch: &mut IndexBatch<'_>,
+        event: &StoreEvent,
+    ) -> Result<bool, ()> {
+        let key = event.object_key.as_deref().ok_or(())?;
+        let Some((group, slot, suffix)) = self.access.groups.iter().find_map(|group| {
+            group
+                .object_prefixes
+                .iter()
+                .enumerate()
+                .find_map(|(slot, prefix)| {
+                    key.strip_prefix(prefix).map(|suffix| (group, slot, suffix))
+                })
+        }) else {
+            return Ok(false);
+        };
+        let hash = decode_hash(suffix).ok_or(())?;
+        let stored = matches!(event.event_type, EventType::Stored);
+        let (stored, medium) = match event.medium.as_deref() {
+            Some("cpu") => (stored, RAM),
+            Some("disk") => (stored, DISK),
+            // The key is known. Withdraw all media for this object only.
+            medium => {
+                tracing::debug!(
+                    ?medium,
+                    group = group.group_idx,
+                    "withdrawing Mooncake object with unknown medium"
+                );
+                (false, RAM | DISK)
+            }
+        };
+        let id = (group.group_idx, hash);
+        if !projection.chunks.contains_key(&id) {
+            if !stored {
+                return Ok(false);
+            }
+            if projection.chunks.len() >= self.max_entries {
+                return Err(());
+            }
+        }
+        let media = projection
+            .chunks
+            .entry(id)
+            .or_insert_with(|| vec![0; group.object_prefixes.len()]);
+        let before = complete_tiers(media, self.access.allow_mixed_media);
+        if stored {
+            media[slot] |= medium;
+        } else {
+            media[slot] &= !medium;
+        }
+        let after = complete_tiers(media, self.access.allow_mixed_media);
+        if media.iter().all(|bits| *bits == 0) {
+            projection.chunks.remove(&id);
+        }
+        for (mask, tier) in [(RAM, StorageTier::External), (DISK, StorageTier::Disk)] {
+            match (before & mask != 0, after & mask != 0) {
+                (true, false) => batch
+                    .remove_hash_pages(&self.owner, group.group_idx, tier, &[hash], false)
+                    .map_err(|_| ())?,
+                (false, true) => batch
+                    .store_hash_pages(
+                        &self.owner,
+                        group.group_idx,
+                        tier,
+                        self.namespace.as_deref(),
+                        &[hash],
+                        false,
+                        self.max_entries,
+                    )
+                    .map_err(|_| ())?,
+                _ => {}
+            }
+        }
+        tracing::trace!(
+            group = group.group_idx,
+            before,
+            after,
+            "applied Mooncake object event"
+        );
+        Ok(before & !after != 0)
+    }
+}
+
+/// A disk-assisted chunk can contain RAM objects. The reader prices the
+/// whole continuation at the disk weight whenever any needed object is on disk.
+fn complete_tiers(media: &[u8], allow_mixed_media: bool) -> u8 {
+    if media.contains(&0) {
+        return 0;
+    }
+    let ram = media.iter().all(|bits| bits & RAM != 0);
+    let disk = if allow_mixed_media {
+        media.iter().any(|bits| bits & DISK != 0)
+    } else {
+        media.iter().all(|bits| bits & DISK != 0)
+    };
+    (if ram { RAM } else { 0 }) | (if disk { DISK } else { 0 })
+}
+
+fn decode_hash(hex: &str) -> Option<SequenceHash> {
+    let mut result = SequenceHash::default();
+    if hex.len() != result.len() * 2
+        || !hex
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    for (i, slot) in result.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(result)
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::kv_index::layout::{CacheGroup, GroupRule, PoolGroup};
+    use crate::kv_index::routing_provider::WorkerLayoutGrant;
+    use crate::kv_index::{RequestHashCache, RoutableTarget, SourceBinding};
+    use std::sync::atomic::AtomicBool;
+
+    impl SourceBinding {
+        pub(in crate::kv_index) fn with_pool_access(mut self, source: Arc<PoolSource>) -> Self {
+            assert!(self.accepts_pool(&source.access));
+            self.pool_access.push(source);
+            self
+        }
+    }
+
+    fn access(chunk_tokens: u32) -> PoolAccess {
+        PoolAccess {
+            data_master: "pool:50051".into(),
+            backend_id: "test".into(),
+            tenant_id: "tenant".into(),
+            allow_mixed_media: true,
+            groups: vec![PoolGroup {
+                group_idx: 0,
+                chunk_tokens,
+                object_prefixes: vec!["a@".into(), "b@".into()],
+            }],
+        }
+    }
+
+    fn event(kind: EventType, prefix: &str, hash: SequenceHash, medium: &str) -> StoreEvent {
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        StoreEvent {
+            event_type: kind,
+            backend_id: "test".into(),
+            tenant_id: "tenant".into(),
+            object_key: Some(format!("{prefix}@{hex}")),
+            medium: Some(medium.into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn subscriber_drains_live_store_events() {
+        let ctx = Arc::new(zmq::Context::new());
+        let publisher = ctx.socket(zmq::XPUB).unwrap();
+        publisher.set_linger(0).unwrap();
+        publisher.bind("tcp://127.0.0.1:*").unwrap();
+        let endpoint = publisher.get_last_endpoint().unwrap().unwrap();
+        let adapter = MooncakeKvEventAdapter::start(&endpoint, ctx.clone()).unwrap();
+        let index = Arc::new(KvBlockIndexer::new());
+        let mut layout = access(16);
+        layout.groups[0].object_prefixes.truncate(1);
+        let pool = adapter.register(layout, index.clone(), None, 32).unwrap();
+        let binding = crate::kv_index::source::test_support::full_binding(
+            RoutableTarget {
+                instance_id: "worker".into(),
+                dp_rank: 0,
+            },
+            16,
+        )
+        .with_shared_index(index)
+        .with_pool_access(pool);
+        const PROMPT: [u32; 17] = [7; 17];
+        let hash = binding.keys.generate_block_keys(&PROMPT)[0];
+        let key = format!(
+            "a@{}",
+            hash.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        let event = |event_type, object_key| {
+            serde_json::json!({
+                "event_type": event_type, "backend_id": "test", "tenant_id": "tenant",
+                "object_key": object_key, "medium": "cpu",
+            })
+        };
+        let send = |seq: u64, events: Vec<serde_json::Value>| {
+            let payload = rmp_serde::to_vec_named(&(0.0, events, None::<u32>)).unwrap();
+            publisher
+                .send_multipart([&b""[..], &seq.to_be_bytes(), &payload], 0)
+                .unwrap();
+        };
+        let timeout = Duration::from_secs(3);
+        tokio::time::timeout(timeout, async {
+            loop {
+                match publisher.recv_bytes(zmq::DONTWAIT) {
+                    Ok(message) => {
+                        assert_eq!(message, [1]);
+                        break;
+                    }
+                    Err(zmq::Error::EAGAIN) => tokio::time::sleep(Duration::from_millis(5)).await,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        })
+        .await
+        .expect("subscriber did not subscribe");
+
+        let wait_for_hit = async |expected| {
+            tokio::time::timeout(timeout, async {
+                loop {
+                    let mut cache = RequestHashCache::default();
+                    cache.allow_pool = true;
+                    let (hits, _) = binding.pool_matches(&PROMPT, 16, None, &mut cache);
+                    let has_hit = !hits.is_empty();
+                    if has_hit == expected {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("Store events did not update prefix coverage");
+        };
+        send(1, vec![event("cleared", None), event("stored", Some(&key))]);
+        wait_for_hit(true).await;
+        send(2, vec![event("removed", Some(&key))]);
+        wait_for_hit(false).await;
+    }
+
+    #[test]
+    fn coverage_waits_for_shards_and_chunks_and_revokes_ram_before_disk() {
+        let adapter = Arc::new(MooncakeKvEventAdapter {
+            sources: Mutex::default(),
+        });
+        let index = Arc::new(KvBlockIndexer::new());
+        let source = adapter
+            .register(access(16), index.clone(), None, 32)
+            .unwrap();
+        let binding = SourceBinding::new(
+            RoutableTarget {
+                instance_id: "worker".into(),
+                dp_rank: 0,
+            },
+            vec![CacheGroup {
+                group_idx: 0,
+                block_size: 32,
+                kind: GroupRule::FullAttention,
+            }],
+            16,
+            0,
+            32,
+        )
+        .unwrap()
+        .with_shared_index(index)
+        .with_pool_access(source.clone());
+        const PROMPT: [u32; 33] = [7; 33];
+        let keys = binding.keys.generate_block_keys(&PROMPT);
+        let grant = WorkerLayoutGrant {
+            active: Arc::new(AtomicBool::new(true)),
+            expires_at: None,
+        };
+        let query = |cache: &mut RequestHashCache<'_>| {
+            cache.allow_pool = true;
+            cache.placement = Some(Vec::new());
+            let mut hits = Vec::new();
+            let pool = binding.pool_matches(&PROMPT, 32, None, cache);
+            binding.append_pool_matches(&mut hits, pool, grant.clone(), cache);
+            hits
+        };
+
+        // A publisher may start mid-stream. No event may supply credit
+        // before the tenant becomes known-empty.
+        adapter.apply(1, vec![event(EventType::Stored, "a", keys[0], "cpu")]);
+        assert!(query(&mut RequestHashCache::default()).is_empty());
+        adapter.apply(2, vec![event(EventType::Cleared, "", [0; 32], "")]);
+        adapter.apply(
+            3,
+            vec![
+                event(EventType::Stored, "a", keys[0], "cpu"),
+                event(EventType::Stored, "b", keys[0], "cpu"),
+                event(EventType::Stored, "a", keys[1], "cpu"),
+            ],
+        );
+        assert!(query(&mut RequestHashCache::default()).is_empty());
+        adapter.apply(4, vec![event(EventType::Stored, "b", keys[1], "cpu")]);
+        let mut cache = RequestHashCache::default();
+        let hits = query(&mut cache);
+        assert!(hits
+            .iter()
+            .any(|hit| hit.tier == StorageTier::External && hit.segments == [(0, 1)]));
+        let proofs = cache.placement.take().unwrap();
+        assert_eq!(proofs.len(), 1);
+        assert!(proofs.iter().all(|proof| !proof.is_revoked()));
+        assert!(proofs
+            .iter()
+            .all(|proof| proof.target() == &binding.target && proof.is_pool()));
+
+        adapter.apply(
+            5,
+            vec![
+                event(EventType::Stored, "b", keys[1], "disk"),
+                event(EventType::Removed, "b", keys[1], "cpu"),
+                event(EventType::Removed, "b", keys[1], "cpu"),
+            ],
+        );
+        assert!(proofs.iter().all(|proof| proof.is_revoked()));
+        let mut cache = RequestHashCache::default();
+        let hits = query(&mut cache);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].tier, StorageTier::Disk);
+
+        // Unknown media revoke this object. Restoring it alone recovers the hit.
+        let proofs = cache.placement.take().unwrap();
+        adapter.apply(6, vec![event(EventType::Removed, "b", keys[1], "other")]);
+        assert!(proofs.iter().all(|proof| proof.is_revoked()));
+        assert!(query(&mut RequestHashCache::default()).is_empty());
+        adapter.apply(7, vec![event(EventType::Stored, "b", keys[1], "cpu")]);
+        let hits = query(&mut RequestHashCache::default());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].tier, StorageTier::External);
+
+        // A tail that merely touches the local prefix cannot establish a
+        // Store prefix. Keep only the second physical block in the pool.
+        const LONG_PROMPT: [u32; 65] = [7; 65];
+        let long_keys = binding.keys.generate_block_keys(&LONG_PROMPT);
+        adapter.apply(
+            8,
+            vec![
+                event(EventType::Removed, "a", keys[0], "cpu"),
+                event(EventType::Stored, "a", long_keys[2], "cpu"),
+                event(EventType::Stored, "b", long_keys[2], "cpu"),
+                event(EventType::Stored, "a", long_keys[3], "cpu"),
+                event(EventType::Stored, "b", long_keys[3], "cpu"),
+            ],
+        );
+        let mut cache = RequestHashCache::default();
+        cache.allow_pool = true;
+        assert!(binding
+            .pool_matches(&LONG_PROMPT, 32, None, &mut cache)
+            .0
+            .is_empty());
+
+        adapter.invalidate();
+        assert!(query(&mut RequestHashCache::default()).is_empty());
+        assert_eq!(source.control.generation(), 0);
+    }
+
+    #[test]
+    fn hybrid_store_match_requires_the_checkpoint_at_its_restore_boundary() {
+        use EventType::{Cleared, Removed, Stored};
+
+        let adapter = Arc::new(MooncakeKvEventAdapter {
+            sources: Mutex::default(),
+        });
+        let index = Arc::new(KvBlockIndexer::new());
+        let mut layout = access(16);
+        layout.groups.push(PoolGroup {
+            group_idx: 1,
+            chunk_tokens: 16,
+            object_prefixes: vec!["state@".into()],
+        });
+        let source = adapter.register(layout, index.clone(), None, 32).unwrap();
+        let binding = SourceBinding::new(
+            RoutableTarget {
+                instance_id: "hybrid".into(),
+                dp_rank: 0,
+            },
+            vec![
+                CacheGroup {
+                    group_idx: 0,
+                    block_size: 16,
+                    kind: GroupRule::FullAttention,
+                },
+                CacheGroup {
+                    group_idx: 1,
+                    block_size: 16,
+                    kind: GroupRule::Checkpoint,
+                },
+            ],
+            16,
+            0,
+            32,
+        )
+        .unwrap()
+        .with_shared_index(index)
+        .with_pool_access(source);
+        const PROMPT: [u32; 33] = [9; 33];
+        let hashes = binding.keys.generate_block_keys(&PROMPT);
+        let query = || {
+            let mut cache = RequestHashCache::default();
+            cache.allow_pool = true;
+            binding.pool_matches(&PROMPT, 16, None, &mut cache).0
+        };
+        adapter.apply(1, vec![event(Cleared, "", [0; 32], "")]);
+        adapter.apply(
+            2,
+            hashes
+                .iter()
+                .flat_map(|&hash| {
+                    [
+                        event(Stored, "a", hash, "cpu"),
+                        event(Stored, "b", hash, "cpu"),
+                    ]
+                })
+                .collect(),
+        );
+        assert!(query().is_empty());
+        adapter.apply(3, vec![event(Stored, "state", hashes[1], "cpu")]);
+        let hits = query();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].tier, StorageTier::External);
+        assert_eq!(hits[0].segments, [(0, 2)]);
+        adapter.apply(4, vec![event(Removed, "state", hashes[1], "cpu")]);
+        assert!(query().is_empty());
+    }
+
+    #[test]
+    fn fine_grained_store_restore_requires_contiguous_attention_and_exact_checkpoints() {
+        use EventType::{Cleared, Removed, Stored};
+
+        let adapter = Arc::new(MooncakeKvEventAdapter {
+            sources: Mutex::default(),
+        });
+        let index = Arc::new(KvBlockIndexer::new());
+        let mut layout = access(16);
+        let mut groups = vec![CacheGroup {
+            group_idx: 0,
+            block_size: 64,
+            kind: GroupRule::FullAttention,
+        }];
+        for (group_idx, prefix) in [(1, "state-a"), (2, "state-b")] {
+            layout.groups.push(PoolGroup {
+                group_idx,
+                chunk_tokens: 64,
+                object_prefixes: vec![format!("{prefix}@")],
+            });
+            groups.push(CacheGroup {
+                group_idx,
+                block_size: 64,
+                kind: GroupRule::Checkpoint,
+            });
+        }
+        let source = adapter.register(layout, index.clone(), None, 32).unwrap();
+        let mut binding = SourceBinding::new(
+            RoutableTarget {
+                instance_id: "hybrid".into(),
+                dp_rank: 0,
+            },
+            groups,
+            16,
+            0,
+            32,
+        )
+        .unwrap()
+        .with_shared_index(index)
+        .with_pool_access(source);
+
+        const PROMPT: [u32; 113] = [9; 113];
+        let hashes = binding.keys.generate_block_keys(&PROMPT);
+        let mut stored = Vec::new();
+        for &hash in &hashes {
+            stored.push(event(Stored, "a", hash, "cpu"));
+            stored.push(event(Stored, "b", hash, "cpu"));
+        }
+        for prefix in ["state-a", "state-b"] {
+            stored.push(event(Stored, prefix, hashes[3], "cpu")); // h64
+            stored.push(event(Stored, prefix, hashes[6], "cpu")); // h112
+        }
+        adapter.apply(1, vec![event(Cleared, "", [0; 32], "")]);
+        adapter.apply(2, stored);
+
+        let assert_boundary = |binding: &SourceBinding, tokens: u32| {
+            let mut cache = RequestHashCache::default();
+            cache.allow_pool = true;
+            let (hits, _) = binding.pool_matches(&PROMPT, 16, None, &mut cache);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].tier, StorageTier::External);
+            assert_eq!(hits[0].segments, [(0, tokens / 16)]);
+        };
+        assert_boundary(&binding, 64);
+        binding.partial_hash_hits = true;
+        assert_boundary(&binding, 112);
+
+        // h112 still exists, but it can't prove the missing h96 shard.
+        adapter.apply(3, vec![event(Removed, "b", hashes[5], "cpu")]);
+        assert_boundary(&binding, 64);
+        adapter.apply(4, vec![event(Stored, "b", hashes[5], "cpu")]);
+        assert_boundary(&binding, 112);
+
+        adapter.apply(5, vec![event(Removed, "state-b", hashes[6], "cpu")]);
+        assert_boundary(&binding, 64);
+    }
+}

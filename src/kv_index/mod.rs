@@ -32,7 +32,8 @@ pub use discovery::{
     CacheKey, KvEventSourceEntry, KvEventSourcesResponse, KvIndexSupervisor, WorkerKvInfo,
 };
 pub use layout::{
-    AdapterCapability, CacheCapabilities, CacheGroup, GroupCapability, GroupRule, RankCapability,
+    AdapterCapability, CacheCapabilities, CacheGroup, GroupCapability, GroupRule,
+    MooncakePoolConfig, PoolAccess, PoolGroup, RankCapability,
 };
 pub use source::binding::SourceBinding;
 pub(crate) use source::endpoints::canonical_endpoint;

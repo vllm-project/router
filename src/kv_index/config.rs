@@ -65,6 +65,7 @@ pub struct StaticKvEventSources {
 #[doc(hidden)]
 pub struct KvSourceOptions<'a> {
     pub layout: Option<&'a std::path::Path>,
+    pub mooncake_endpoint: Option<&'a str>,
     pub publishers: &'a [String],
     pub pd_publishers: &'a [String],
     pub replay: &'a [String],
@@ -113,6 +114,23 @@ impl KvSourceOptions<'_> {
         if let Some(path) = self.layout {
             apply_kv_layout_file(path, mode, &mut regular, &mut pd)?;
         }
+        // Only operator layout-file bindings get the global Store event endpoint.
+        if let Some(endpoint) = self.mooncake_endpoint {
+            if endpoint.trim().is_empty() {
+                return Err(ConfigError::ValidationFailed {
+                    reason: "--mooncake-store-events cannot be empty".to_owned(),
+                });
+            }
+            for layout in regular
+                .values_mut()
+                .filter_map(|s| s.hybrid.as_mut())
+                .chain(pd.values_mut().filter_map(|s| s.hybrid.as_mut()))
+            {
+                for pool in &mut layout.mooncake_pools {
+                    pool.endpoint = Some(endpoint.to_owned());
+                }
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         for spec in self.topics {
             let (worker, topics) = parse_event_source_spec(spec, "kv-event-topic")?;
@@ -155,6 +173,7 @@ impl KvSourceOptions<'_> {
                 .map(|(index, topic)| (pinned_rank.unwrap_or(index as u32), topic));
             let layout = layout.get_or_insert_with(|| crate::kv_index::CacheCapabilities {
                 schema_version: 1,
+                mooncake_pools: Vec::new(),
                 adapters: Vec::new(),
                 ranks: ranked
                     .clone()

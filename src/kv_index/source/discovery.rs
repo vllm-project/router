@@ -20,6 +20,7 @@ use crate::kv_index::{CacheCapabilities, GroupCapability, RankCapability};
 use crate::kv_index::{IngestionSignal, SourceId};
 
 mod lifecycle;
+mod mooncake;
 mod observer;
 mod probe;
 mod reconcile;
@@ -28,6 +29,7 @@ mod registration;
 pub(crate) use lifecycle::CONTROL_TIMEOUT;
 use lifecycle::{LayoutWorkerProvider, WorkerLifecycle};
 use metrics_meta::EngineCacheConfigs;
+use mooncake::MooncakeRegistry;
 use observer::WorkerObservation;
 use reconcile::{static_hybrid_sources_match, StaticHybridMatch};
 
@@ -246,6 +248,8 @@ pub struct KvIndexSupervisor {
     /// Static KV event sources per prefill URL. A verified static layout can
     /// still use the optional HTTP metrics probe for hash admission.
     static_pd_sources: HashMap<String, crate::config::types::PdKvEventSources>,
+    /// Operator-configured Store publishers, shared across compatible workers.
+    mooncake: MooncakeRegistry,
     /// Shared across every subscriber — one I/O thread pool, not one per task.
     ctx: Arc<zmq::Context>,
     installed: Arc<InstalledWorkers>,
@@ -286,6 +290,7 @@ impl KvIndexSupervisor {
             strict_recovery: false,
             static_sources: HashMap::new(),
             static_pd_sources: HashMap::new(),
+            mooncake: MooncakeRegistry::default(),
             ctx: Arc::new(zmq::Context::new()),
             installed: Arc::new(InstalledWorkers::default()),
             signal_tx,
@@ -1274,6 +1279,7 @@ fn synthesize_plain_full_layout(
     ranks.sort_unstable_by_key(|rank| rank.rank);
     Some(CacheCapabilities {
         schema_version: 1,
+        mooncake_pools: Vec::new(),
         adapters: Vec::new(),
         ranks,
     })

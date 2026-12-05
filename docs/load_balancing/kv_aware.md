@@ -209,6 +209,40 @@ For a manual layout, add only the fields the deployment needs.
 - `partial_hash_hits: true` when the worker can reuse prefixes at boundaries inside a cache block.
 - `hash_seed` (string) when the worker uses a custom `PYTHONHASHSEED`. Use the same value.
 
+### Mooncake Store events
+
+To opt in to shared Store credit, pass `--mooncake-store-events tcp://STORE_EVENT_HOST:5557` and add `mooncake_pools` beside `ranks` in that worker's operator-supplied layout. This declaration grants the worker Store credit. The worker's connector connects to the data Master. Router uses `data_master` to check that layouts agree on the Master for each `backend_id` and `tenant_id` pair. Router subscribes to the ZMQ endpoint from `--mooncake-store-events` and matches the event's backend and tenant. Example for a verified single-rank, single-group deployment:
+
+```json
+{
+  "http://127.0.0.1:8000": {
+    "ranks": [{
+      "rank": 0, "model": "my-model", "hash_block_size": 16,
+      "declared_groups": 1, "speculative_tokens": 0,
+      "groups": [{"kind": "full_attention", "block_size": 16}]
+    }],
+    "mooncake_pools": [{
+      "access": {
+        "data_master": "store-master:50051",
+        "backend_id": "store-a", "tenant_id": "default",
+        "groups": [{
+          "group_idx": 0, "chunk_tokens": 16,
+          "object_prefixes": ["my-model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0@"]
+        }]
+      }
+    }]
+  }
+}
+```
+
+These prefixes are examples only. Declare the exact Store key prefix for **every** object the engine needs for each group, including all required TP/PP/PCP/DCP shards, and the actual chunk size. The group list must match the verified worker layout. Each chunk size must be a multiple of the hash block size and divide its group's block size; unsupported or incomplete declarations give no shared credit. A `namespace` field names a declared LoRA adapter; omit it for the base model. Different namespaces need separate bindings and their own exact key prefixes.
+
+`partial_hash_hits` declares that a rank can reuse a prefix inside a physical cache block. For a rank with Store access, set it only after verifying the worker's native event contract and the Store connector's lookup alignment. On vLLM 0.34, verify the effective connector alignment after setting `--prefix-match-unit` to the hash block size. Router credits an interior boundary for full-attention and checkpoint groups when attention chunks are hash-sized and continuous through that boundary, and every checkpoint group has its complete state object at the same hash. Declare the checkpoint chunk size as the group's block size. Other group layouts use whole-block Store coverage.
+
+By default, a chunk's required objects must all be on the same medium to receive credit. Set `"allow_mixed_media": true` within `access` only when the connector is verified to restore a chunk whose objects are split across Store memory and disk. Such a chunk is priced at the disk tier.
+
+Use Mooncake Store Master v0.3.14 with KV event publishing and raw object keys enabled. Its stream has no replay or initial snapshot. Router therefore requires an observed Store `cleared` barrier for the configured backend and tenant before crediting new objects; disconnects and sequence gaps invalidate the Store view. Existing objects are not reconstructed. Do not clear a shared production tenant to force the barrier. Engine-reported local credit remains available when Store credit is unavailable.
+
 ### Model layout reference
 
 Expand the profile for your checkpoint and mode, then replace the object inside `ranks` in the [layout template](#layout-template). The array order defines the group IDs. Keep every group, including scratch groups. Use the block sizes from your worker's startup log and the actual group settings for your deployment.

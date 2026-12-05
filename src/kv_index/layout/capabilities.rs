@@ -13,6 +13,40 @@ pub struct CacheCapabilities {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub adapters: Vec<AdapterCapability>,
     pub ranks: Vec<RankCapability>,
+    /// Operator-supplied Store bindings. Worker-reported values are never trusted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mooncake_pools: Vec<MooncakePoolConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MooncakePoolConfig {
+    /// Router-global publisher, injected by the CLI for operator layouts.
+    #[serde(skip)]
+    pub endpoint: Option<String>,
+    /// None selects the base chain; LoRA names require an explicit declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub access: PoolAccess,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PoolAccess {
+    pub data_master: String,
+    pub backend_id: String,
+    pub tenant_id: String,
+    #[serde(default)]
+    pub allow_mixed_media: bool,
+    pub groups: Vec<PoolGroup>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PoolGroup {
+    pub group_idx: u32,
+    pub chunk_tokens: u32,
+    /// The full key prefix through the delimiter before the SHA-256 hash.
+    pub object_prefixes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

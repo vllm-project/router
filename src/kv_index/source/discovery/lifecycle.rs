@@ -17,7 +17,7 @@ use super::reconcile::{
 use super::{
     CacheKey, InstalledWorkers, KvIndexSupervisor, StartupHashReport, WorkerKvInfo, WorkerSubs,
 };
-use crate::kv_index::routing_provider::PlacementMatch;
+use crate::kv_index::routing_provider::{PlacementMatch, WorkerLayoutGrant};
 use crate::kv_index::subscriber::EventSource;
 use crate::kv_index::{
     CacheCapabilities, EventStream, EventSubscriberHandle, IngestionSignal, KvBlockIndexer,
@@ -89,9 +89,15 @@ pub(super) struct LifecycleState {
     pub(super) probe_failures: u8,
     pub(super) trusted: bool,
     pub(super) verified_at: Instant,
+    pool_grant: Arc<AtomicBool>,
 }
 
 impl LifecycleState {
+    fn revoke_layout(&mut self) -> bool {
+        self.pool_grant.store(false, Ordering::Release);
+        std::mem::replace(&mut self.trusted, false)
+    }
+
     pub(super) fn readmission_hash<'a>(
         &self,
         report: Option<&'a StartupHashReport>,
@@ -132,6 +138,7 @@ impl WorkerLifecycle {
                 probe_failures: 0,
                 trusted: true,
                 verified_at: Instant::now(),
+                pool_grant: Arc::new(AtomicBool::new(true)),
             }),
         }
     }
@@ -149,20 +156,35 @@ impl WorkerLifecycle {
     pub(super) fn read_rank<T>(
         &self,
         rank: &SourceBinding,
+        first_trust_check: Option<Instant>,
+        now: impl Fn() -> Instant,
+        query: impl FnMut() -> Option<T>,
+    ) -> Option<T> {
+        self.read_rank_inner(rank, first_trust_check, now, false, query)
+            .map(|(hits, _)| hits)
+    }
+
+    pub(super) fn read_rank_inner<T>(
+        &self,
+        rank: &SourceBinding,
         mut first_trust_check: Option<Instant>,
         now: impl Fn() -> Instant,
+        allow_cold_local: bool,
         mut query: impl FnMut() -> Option<T>,
-    ) -> Option<T> {
+    ) -> Option<(T, Option<WorkerLayoutGrant>)> {
         for _ in 0..2 {
             let generation = rank.control.generation();
-            let initial = {
+            let (initial, grant) = {
                 let state = self.state.lock();
-                if generation == 0
+                if (generation == 0 && !allow_cold_local)
                     || !self.trusted_at(&state, || first_trust_check.take().unwrap_or_else(&now))
                 {
                     return None;
                 }
-                state.verified_at
+                (
+                    state.verified_at,
+                    allow_cold_local.then(|| state.pool_grant.clone()),
+                )
             };
             let hits = query()?;
             let state = self.state.lock();
@@ -173,9 +195,16 @@ impl WorkerLifecycle {
             // The same source and the original grant must cover the observation.
             // Renewal alone cannot certify pages observed during an expiry gap.
             if rank.control.generation() == generation
+                && grant
+                    .as_ref()
+                    .is_none_or(|active| active.load(Ordering::Acquire))
                 && (!self.layout || end.saturating_duration_since(initial) <= LAYOUT_FRESHNESS)
             {
-                return Some(hits);
+                let grant = grant.map(|active| WorkerLayoutGrant {
+                    active,
+                    expires_at: self.layout.then(|| state.verified_at + LAYOUT_FRESHNESS),
+                });
+                return Some((hits, grant));
             }
         }
         None
@@ -197,9 +226,7 @@ impl WorkerLifecycle {
 
     pub(super) fn expire_if_needed(&self) -> bool {
         let mut state = self.state.lock();
-        self.layout
-            && state.verified_at.elapsed() > LAYOUT_FRESHNESS
-            && std::mem::replace(&mut state.trusted, false)
+        self.layout && state.verified_at.elapsed() > LAYOUT_FRESHNESS && state.revoke_layout()
     }
 
     pub(super) fn refresh_due(&self) -> bool {
@@ -258,7 +285,7 @@ impl WorkerLifecycle {
                 state.info = None;
                 // Keep the aliases available if replacement admission fails.
                 state.base_models = probe.worker.base_models.clone().unwrap_or_default();
-                state.trusted = false;
+                state.revoke_layout();
                 state.revision = crate::kv_index::next_owner_incarnation();
                 SourceAction::Rebuild
             }
@@ -269,7 +296,7 @@ impl WorkerLifecycle {
                 } else {
                     state.info = None;
                     state.base_models.clear();
-                    state.trusted = false;
+                    state.revoke_layout();
                     state.probe_failures = 0;
                     state.revision = crate::kv_index::next_owner_incarnation();
                     SourceAction::Stop
@@ -299,7 +326,7 @@ impl WorkerLifecycle {
         if self.active.swap(false, Ordering::AcqRel) {
             state.checked = None;
         }
-        state.trusted = false;
+        state.revoke_layout();
         // An in-flight layout probe may finish after the last rank was fenced.
         if state.hash_fence.is_active() {
             return;
@@ -313,6 +340,7 @@ impl WorkerLifecycle {
     pub(super) fn finish_layout_recovery(&self, recovered: bool) -> bool {
         let mut state = self.state.lock();
         if recovered && self.active.load(Ordering::Acquire) {
+            state.pool_grant = Arc::new(AtomicBool::new(true));
             state.trusted = true;
             return true;
         }
@@ -427,6 +455,29 @@ impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
         let Some(index) = self.indexes.get(&dp_rank) else {
             return Vec::new();
         };
+        if cache.allow_pool && !index.pool_access.is_empty() {
+            let first_trust_check = self
+                .lifecycle
+                .layout
+                .then(|| *cache.first_trust_check.get_or_insert_with(Instant::now));
+            let result = self.lifecycle.read_rank_inner(
+                index,
+                first_trust_check,
+                Instant::now,
+                true,
+                || {
+                    let local = index.lookup_placement(tokens, block_size, lora, dp_rank, cache);
+                    let pool = index.pool_matches(tokens, block_size, lora, cache);
+                    Some((local, pool))
+                },
+            );
+            let Some(((local, pool), Some(grant))) = result else {
+                return Vec::new();
+            };
+            let mut hits = local.map_or_else(Vec::new, |hit| hit.publish(index, cache));
+            index.append_pool_matches(&mut hits, pool, grant, cache);
+            return hits;
+        }
         self.lifecycle.match_rank(index, cache, |cache| {
             index.lookup_placement(tokens, block_size, lora, dp_rank, cache)
         })
@@ -616,6 +667,7 @@ impl KvIndexSupervisor {
         for (_url, subs) in workers.drain() {
             self.installed.retire_worker(subs);
         }
+        self.mooncake.clear(&self.installed);
         self.lifecycles.lock().clear();
         drop(workers);
         info!("kv_index supervisor shut down");
