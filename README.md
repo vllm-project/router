@@ -174,6 +174,10 @@ vllm-router --api-key-validation-urls https://codebase.helmholtz.cloud/api/v4/us
 
 Prometheus metrics endpoint available at `127.0.0.1:29000` by default.
 
+Request and retry metrics group custom transparent-proxy paths under
+`route="unmatched"`. Built-in inference routes such as `/v1/completions` keep
+their own labels.
+
 ```bash
 # Custom metrics configuration
 vllm-router \
