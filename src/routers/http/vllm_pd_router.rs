@@ -7,8 +7,8 @@ use super::pd_cached_tokens;
 use super::pd_program_adapter::{self, PdProgramRuntime};
 use super::pd_router::PdRouterBase;
 use super::pd_types::{
-    error_chain, PDRouterError, PdAttempt, PdEndpoint, PdPrefillInput, PdRequestContext,
-    StagePricing,
+    error_chain, BoundPrefill, PDRouterError, PdAttempt, PdEndpoint, PdPrefillInput,
+    PdRequestContext, QueuedPrefill, StagePricing,
 };
 use super::pd_warm_remote::PdWarmRemoteRuntime;
 use super::program_adapter::ProgramCompletion;
@@ -57,6 +57,7 @@ const MOONCAKE_DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
 
 struct ProgramPrefillSelection {
     permit_key: String,
+    queued: Option<QueuedPrefill>,
     worker: Arc<dyn Worker>,
     input: Option<PdPrefillInput>,
 }
@@ -1829,6 +1830,7 @@ impl VllmPDRouter {
         };
         let ProgramPrefillSelection {
             permit_key: prefill_id,
+            mut queued,
             worker: prefill_worker,
             input,
         } = selected;
@@ -1862,6 +1864,7 @@ impl VllmPDRouter {
                 &prefill_worker,
                 &decode_targets,
                 &self.pd_router.pd_load,
+                &mut queued,
                 decode_worker.clone(),
                 &cold_prices,
             )
@@ -1886,16 +1889,8 @@ impl VllmPDRouter {
                 });
             }
         }
-        let reserve_pair = || {
-            super::pd_warm_remote::with_prefill_work(&prefill_worker, cold_prices(), |local| {
-                self.pd_router.pd_load.admit_bound(
-                    prefill_worker.clone(),
-                    decode_worker.clone(),
-                    local,
-                )
-            })
-        };
         if runtime.scheduler.uses_kv_binding() && self.prefill_bypass.get().is_some() {
+            let split_estimate = queued.as_ref().map(|ticket| ticket.tokens);
             if let Some(response) = self
                 .try_program_prefill_bypass(
                     &request,
@@ -1905,7 +1900,14 @@ impl VllmPDRouter {
                     &decode_worker,
                     &completion,
                     transport,
-                    reserve_pair,
+                    || {
+                        self.pd_router.pd_load.admit_bound(
+                            prefill_worker.clone(),
+                            decode_worker.clone(),
+                            BoundPrefill::Skip,
+                            queued.take(),
+                        )
+                    },
                 )
                 .await
             {
@@ -1917,6 +1919,15 @@ impl VllmPDRouter {
                         pd_program_adapter::track_response(response, completion, streaming)
                     }
                 });
+            }
+            // A bypass attempt can release its Decode reservation and decline.
+            // Reinstate the selected P before the split fallback waits for its permit.
+            if let (None, Some(tokens)) = (&queued, split_estimate) {
+                queued = Some(
+                    self.pd_router
+                        .pd_load
+                        .queue_bound_prefill(prefill_worker.as_ref(), tokens),
+                );
             }
         }
         let permit = match runtime
@@ -1939,7 +1950,15 @@ impl VllmPDRouter {
         // Program turns bypass native selection, so charge their P and D
         // occupancy explicitly; otherwise they would be invisible to native
         // admission and to `/metrics`.
-        let attempt = reserve_pair();
+        let attempt =
+            super::pd_warm_remote::with_prefill_work(&prefill_worker, cold_prices(), |local| {
+                self.pd_router.pd_load.admit_bound(
+                    prefill_worker.clone(),
+                    decode_worker.clone(),
+                    BoundPrefill::Run(local),
+                    queued.take(),
+                )
+            });
         if let Transport::Grpc { prepared, .. } = transport {
             let response = self
                 .process_grpc_two_stage(
@@ -2108,7 +2127,6 @@ impl VllmPDRouter {
         let policy_headers = policy
             .needs_headers()
             .then(|| header_utils::to_policy_headers(headers).unwrap_or_default());
-        let validated = prices.as_ref().map(|p| p.validate(&workers));
         let context = PdRequestContext {
             worker_pairs: None,
             prefill_inputs: Some(&inputs),
@@ -2120,23 +2138,55 @@ impl VllmPDRouter {
             affinity_key: None,
             lora_name: None,
             cache_salt: None,
-            prefill_pricing: validated.as_ref().map(StagePricing::Validated),
+            prefill_pricing: None,
             decode_pricing: None,
             route: path,
             probe: false,
         };
-        let index = crate::policies::pd::select_program_prefill(
-            || self.pd_router.pd_load.snapshot(),
-            &workers,
-            policy.as_ref(),
-            &context,
-            &remote_miss,
-        );
-        let index = index.ok_or_else(|| "No feasible registered P/D pair".to_owned())?;
+        let placement = if kv.is_some() {
+            self.pd_router
+                .pd_load
+                .select_and_queue_prefill(|loads| {
+                    let validated = prices.as_ref().map(|p| p.validate(&workers));
+                    let context = PdRequestContext {
+                        prefill_pricing: validated.as_ref().map(StagePricing::Validated),
+                        ..context
+                    };
+                    let mut decision = crate::policies::pd::select_program_kv_prefill(
+                        loads,
+                        &workers,
+                        policy.as_ref(),
+                        &context,
+                        &remote_miss,
+                    )?;
+                    // Count-based fallback for another rank must not turn a known
+                    // target into a new source of unknown queued work.
+                    let worker = &workers[decision.worker_index];
+                    decision.new_prefill_tokens = context.prefill_work(worker.url()).map(|work| {
+                        remote_miss
+                            .get(&decision.endpoint)
+                            .copied()
+                            .unwrap_or(u64::MAX)
+                            .min(work.device_miss_tokens)
+                    });
+                    Some(decision)
+                })
+                .map(|(index, ticket)| (index, Some(ticket)))
+        } else if workers.is_empty() {
+            None
+        } else {
+            policy
+                .select_worker_with_headers(&workers, context.legacy_policy_input, context.headers)
+                .filter(|&index| index < workers.len())
+                .map(|index| (index, None))
+        };
+        let (index, queued) =
+            placement.ok_or_else(|| "No feasible registered P/D pair".to_owned())?;
         let (permit_key, worker) = prefill_candidates.swap_remove(index);
         let input = inputs.remove(worker.base_url());
         Ok(ProgramPrefillSelection {
             permit_key,
+            queued,
             worker,
             input,
         })

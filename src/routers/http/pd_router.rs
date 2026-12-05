@@ -2237,7 +2237,7 @@ mod tests {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod admission_tests {
-    use super::super::pd_types::{PdEndpoint, PdLoadSample, StagePricing};
+    use super::super::pd_types::{BoundPrefill, PdEndpoint, PdLoadSample, StagePricing};
     use super::*;
     use crate::core::{BasicWorker, DPAwareWorker};
     use crate::policies::pd::{select_decode_stage, select_program_kv_prefill, Stage};
@@ -2538,7 +2538,12 @@ mod admission_tests {
             ..context()
         };
         let manager = PdLoadManager::default();
-        let backlog = manager.admit_bound(p[0].clone(), d[0].clone(), Some(60));
+        let backlog = manager.admit_bound(
+            p[0].clone(),
+            d[0].clone(),
+            BoundPrefill::Run(Some(60)),
+            None,
+        );
         let choose = |remote| {
             select_program_kv_prefill(&manager.snapshot(), &p, &policy, &context, remote).unwrap()
         };
@@ -2554,7 +2559,12 @@ mod admission_tests {
         assert_eq!((warm.worker_index, warm.score), (1, Some(100.0)));
         // The decision retains its cold cost. A failed read uses the same P/D receipt.
         assert_eq!(warm.new_prefill_tokens, Some(200));
-        let turn = manager.admit_bound(p[1].clone(), d[0].clone(), Some(100));
+        let turn = manager.admit_bound(
+            p[1].clone(),
+            d[0].clone(),
+            BoundPrefill::Run(Some(100)),
+            None,
+        );
         turn.reprice_prefill(Some(200));
         turn.reprice_prefill(Some(200));
         let load = manager.snapshot()[&(Stage::Prefill, endpoints[1].clone())];
@@ -2581,7 +2591,14 @@ mod admission_tests {
         let p = pool("p", 1);
         let d = pool("d", 1);
         let key = (Stage::Prefill, PdEndpoint::for_worker(p[0].as_ref()));
-        let admit = |estimate| manager.admit_bound(p[0].clone(), d[0].clone(), estimate);
+        let admit = |estimate| {
+            manager.admit_bound(
+                p[0].clone(),
+                d[0].clone(),
+                BoundPrefill::Run(estimate),
+                None,
+            )
+        };
         let first = admit(Some(60));
         let second = admit(None);
         let check = |tokens, unknown| {
@@ -2601,6 +2618,198 @@ mod admission_tests {
         second.reprice_prefill(Some(200));
         check(10, 0);
         drop((first, second));
+        assert!(manager.snapshot().is_empty());
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    #[test]
+    fn queued_program_prefill_changes_placement_before_the_first_permit() {
+        let manager = PdLoadManager::default();
+        let p = pool("p", 2);
+        let d = pool("d", 1);
+        let tokens: Vec<u32> = (0..400).collect();
+        let policy = prefix_policy_with_blocks(&p, &tokens, 12);
+        let (inputs, prices) = token_inputs(&p, &tokens, &policy);
+        let validated = prices.validate(&p);
+        let context = PdRequestContext {
+            prefill_inputs: Some(&inputs),
+            prefill_pricing: Some(StagePricing::Validated(&validated)),
+            ..context()
+        };
+        let choose = || {
+            manager
+                .select_and_queue_prefill(|loads| {
+                    select_program_kv_prefill(loads, &p, &policy, &context, &HashMap::new())
+                })
+                .unwrap()
+        };
+        let (first, ticket) = choose();
+        assert_eq!((first, ticket.tokens), (1, Some(208)));
+        let key = (Stage::Prefill, PdEndpoint::for_worker(p[first].as_ref()));
+        let load = manager.snapshot()[&key];
+        assert_eq!(
+            (
+                load.queued_prefill_requests,
+                load.queued_prefill_tokens,
+                load.prefill_requests,
+                p[first].load()
+            ),
+            (1, 208, 0, 0)
+        );
+        assert_eq!(manager.snapshot().len(), 1);
+        let (second, cancelled) = choose();
+        assert_eq!(second, 0);
+        drop(cancelled);
+        let native = select_pd_pair(
+            &manager.snapshot(),
+            &p,
+            &d,
+            &policy,
+            &policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        assert_eq!(native.prefill.worker_index, 0);
+        let attempt = manager.admit_bound(
+            p[first].clone(),
+            d[0].clone(),
+            BoundPrefill::Run(Some(100)),
+            Some(ticket),
+        );
+        let load = manager.snapshot()[&key];
+        assert_eq!(
+            (
+                load.queued_prefill_requests,
+                load.queued_prefill_tokens,
+                load.prefill_requests,
+                load.active_prefill_tokens,
+                p[first].load()
+            ),
+            (0, 0, 1, 100, 1)
+        );
+        let (third, new_ticket) = choose();
+        assert_eq!(third, 1);
+        drop((attempt, new_ticket));
+        assert!(manager.snapshot().is_empty());
+        assert_eq!((p[first].load(), d[0].load()), (0, 0));
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    #[test]
+    fn queued_program_prefill_simultaneous_placements_observe_each_other() {
+        let p = pool("p", 2);
+        let tokens: Vec<u32> = (0..400).collect();
+        let policy = prefix_policy_with_blocks(&p, &tokens, 12);
+        let (inputs, prices) = token_inputs(&p, &tokens, &policy);
+        let start = std::sync::Barrier::new(2);
+        let manager = PdLoadManager::default();
+        let reserve = || {
+            start.wait();
+            manager
+                .select_and_queue_prefill(|loads| {
+                    let validated = prices.validate(&p);
+                    let ctx = PdRequestContext {
+                        prefill_inputs: Some(&inputs),
+                        prefill_pricing: Some(StagePricing::Validated(&validated)),
+                        ..context()
+                    };
+                    select_program_kv_prefill(loads, &p, &policy, &ctx, &HashMap::new())
+                })
+                .unwrap()
+        };
+        let (a, b) = std::thread::scope(|threads| {
+            let a = threads.spawn(reserve);
+            let b = threads.spawn(reserve);
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(a.0, b.0);
+        assert_eq!(
+            manager
+                .snapshot()
+                .values()
+                .map(|l| l.queued_prefill_tokens)
+                .sum::<u64>(),
+            608
+        );
+        drop((a, b));
+        assert!(manager.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn queued_program_prefill_waiter_cancel_and_timeout_release_only_their_own_work() {
+        let manager = PdLoadManager::default();
+        let p = pool("p", 1);
+        let key = (Stage::Prefill, PdEndpoint::for_worker(p[0].as_ref()));
+        let survivor = manager.queue_bound_prefill(p[0].as_ref(), Some(31));
+        let cancelled = manager.queue_bound_prefill(p[0].as_ref(), None);
+        let zero_work = manager.queue_bound_prefill(p[0].as_ref(), Some(0));
+        let load = manager.snapshot()[&key];
+        assert_eq!(
+            (
+                load.queued_prefill_requests,
+                load.queued_prefill_tokens,
+                load.unknown_queued_prefills
+            ),
+            (3, 31, 1)
+        );
+        let blocked = Arc::new(tokio::sync::Semaphore::new(0));
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let gate = blocked.clone();
+        let task = tokio::spawn(async move {
+            let _ticket = cancelled;
+            started.send(()).unwrap();
+            let _permit = gate.acquire().await.unwrap();
+        });
+        ready.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let result = tokio::time::timeout(std::time::Duration::from_millis(1), async {
+            let _ticket = zero_work;
+            let _permit = blocked.acquire().await.unwrap();
+        })
+        .await;
+        assert!(result.is_err());
+        let load = manager.snapshot()[&key];
+        assert_eq!(
+            (
+                load.queued_prefill_requests,
+                load.queued_prefill_tokens,
+                load.unknown_queued_prefills,
+                p[0].load()
+            ),
+            (1, 31, 0, 0)
+        );
+        drop(survivor);
+        assert!(manager.snapshot().is_empty());
+    }
+
+    #[test]
+    fn queued_program_prefill_decode_only_can_retry_on_the_same_rank() {
+        let manager = PdLoadManager::default();
+        let p = pool("p", 1);
+        let d = pool("d", 1);
+        let endpoint = PdEndpoint::for_worker(d[0].as_ref());
+        let ticket = manager.queue_bound_prefill(p[0].as_ref(), Some(64));
+        let attempt =
+            manager.admit_bound(p[0].clone(), d[0].clone(), BoundPrefill::Skip, Some(ticket));
+        assert_eq!(manager.snapshot().len(), 1);
+        assert!(attempt.check_reserved_decode(&endpoint, |_| true));
+        assert_eq!((p[0].load(), d[0].load()), (0, 1));
+        let retry = manager.queue_bound_prefill(p[0].as_ref(), Some(64));
+        attempt.restart_prefill(Some(80), Some(retry));
+        let load = manager.snapshot()[&(Stage::Prefill, PdEndpoint::for_worker(p[0].as_ref()))];
+        assert_eq!(
+            (
+                load.queued_prefill_requests,
+                load.active_prefill_tokens,
+                p[0].load(),
+                d[0].load()
+            ),
+            (0, 80, 1, 1)
+        );
+        drop(attempt);
+        assert_eq!((p[0].load(), d[0].load()), (0, 0));
         assert!(manager.snapshot().is_empty());
     }
 

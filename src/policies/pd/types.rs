@@ -31,6 +31,10 @@ pub(crate) enum Stage {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PdLoadSample {
     pub prefill_requests: usize,
+    /// Program turns assigned to this P but still waiting to dispatch.
+    pub queued_prefill_requests: usize,
+    pub queued_prefill_tokens: u64,
+    pub unknown_queued_prefills: usize,
     pub active_prefill_tokens: u64,
     pub unknown_prefill_requests: usize,
     pub pending_decode_requests: usize,
@@ -50,7 +54,7 @@ pub struct PdLoadSample {
 impl PdLoadSample {
     pub(crate) fn occupancy(self, stage: Stage) -> usize {
         match stage {
-            Stage::Prefill => self.prefill_requests,
+            Stage::Prefill => self.prefill_requests + self.queued_prefill_requests,
             Stage::Decode => self.pending_decode_requests + self.active_decode_requests,
         }
     }

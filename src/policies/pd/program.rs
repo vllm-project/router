@@ -1,9 +1,8 @@
 //! Placement decisions for capacity-first Program sessions on disaggregated workers.
-use super::{select_program_kv_prefill, Loads, PdEndpoint, PdRequestContext};
 use crate::core::Worker;
 use crate::metrics::RouterMetrics;
 use crate::policies::binding::ProgramBindingCandidate;
-use crate::policies::{kv_aware_ops, KvAwareOps, LoadBalancingPolicy};
+use crate::policies::KvAwareOps;
 use std::{collections::HashMap, future::Future, sync::Arc};
 
 /// Price only the live, admitted candidates and only when there is a choice.
@@ -50,27 +49,6 @@ pub(crate) async fn recommend_program_decode(
         .or_else(|| (0..loads.len()).min_by_key(|&i| loads[i]));
     RouterMetrics::record_prefix_routing_decision("kv_aware", "program_decode", outcome);
     picked.map(|index| eligible[index].0.target_id.clone())
-}
-
-/// A KV-aware P consumes stage load and reuse estimates. Other policies keep
-/// their regular worker counters, headers and request text.
-pub(crate) fn select_program_prefill(
-    load_snapshot: impl FnOnce() -> Loads,
-    workers: &[Arc<dyn Worker>],
-    policy: &dyn LoadBalancingPolicy,
-    context: &PdRequestContext<'_>,
-    remote_miss: &HashMap<PdEndpoint, u64>,
-) -> Option<usize> {
-    if workers.is_empty() {
-        return None;
-    }
-    if kv_aware_ops(policy).is_some() {
-        return select_program_kv_prefill(&load_snapshot(), workers, policy, context, remote_miss)
-            .map(|decision| decision.worker_index);
-    }
-    policy
-        .select_worker_with_headers(workers, context.legacy_policy_input, context.headers)
-        .filter(|index| *index < workers.len())
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]

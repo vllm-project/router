@@ -817,6 +817,7 @@ pub(super) async fn execute(
     prefill_worker: &Arc<dyn Worker>,
     targets: &[ProgramTarget],
     pd_load: &Arc<super::pd_types::PdLoadManager>,
+    queued: &mut Option<super::pd_types::QueuedPrefill>,
     decode_worker: Arc<dyn Worker>,
     cold_prices: impl Fn() -> Option<crate::policies::PdWorkPrices> + Sync,
 ) -> Option<Result<(Response, Option<PdResponseContext>), String>> {
@@ -1035,9 +1036,19 @@ pub(super) async fn execute(
     }
     let event_revision = warm_remote.revision_for(d);
     let started = Instant::now();
+    let tracks_queue = queued.is_some();
     let (attempt, priced) = with_prefill_work(prefill_worker, cold_prices(), |local| {
         (
-            pd_load.admit_bound(prefill_worker.clone(), decode_worker, local),
+            pd_load.admit_bound(
+                prefill_worker.clone(),
+                decode_worker,
+                if permit.is_some() {
+                    super::pd_types::BoundPrefill::Run(local)
+                } else {
+                    super::pd_types::BoundPrefill::Skip
+                },
+                queued.take(),
+            ),
             local.is_some(),
         )
     });
@@ -1242,6 +1253,11 @@ pub(super) async fn execute(
             warm_remote.count("local_guard_cold_retry");
             // One remote retry while the same D reservation still covers the exact work.
             // Local rejected before output; use a fresh backend attempt and P permit.
+            let retry_queue = tracks_queue.then(|| {
+                with_prefill_work(prefill_worker, cold_prices(), |local| {
+                    pd_load.queue_bound_prefill(prefill_worker.as_ref(), local)
+                })
+            });
             let permit = match runtime.reserve_prefill(&p.id, completion.dispatch()).await {
                 Ok(p) => p,
                 Err(_) => return Some(Err(error)),
@@ -1257,7 +1273,7 @@ pub(super) async fn execute(
                 return Some(Err("P epoch changed before local cold retry".into()));
             }
             with_prefill_work(prefill_worker, cold_prices(), |local| {
-                attempt.restart_prefill(local)
+                attempt.restart_prefill(local, retry_queue)
             });
             RouterMetrics::record_pd_prefill_request(p_metric);
             let value = prefill(

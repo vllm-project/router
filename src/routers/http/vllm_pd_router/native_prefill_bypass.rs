@@ -360,7 +360,7 @@ impl VllmPDRouter {
         };
         let prefill_endpoint = PdEndpoint::for_worker(pair.prefill.as_ref());
         let attempt = pair.attempt;
-        let own_prefill_tokens = attempt.prefill_token_charge();
+        let own_prefill_tokens = attempt.prefill_charge();
         // Capture the load used for the decision under the same reservation lock.
         // Publish after releasing it. A failed commit can also skip the closure entirely.
         let mut gated = None;
@@ -537,21 +537,24 @@ fn load_allows(
     decode: &PdEndpoint,
     reservation: DecodeReservation,
     estimate: PrefillEstimate,
-    own_prefill_tokens: Option<u64>,
+    (own_requests, own_prefill_tokens): (usize, Option<u64>),
 ) -> bool {
     let decode_idle = reservation.idle(decode_load(loads, decode));
     let prefill_load = feature
         .needs_prefill_load()
         .then(|| loads.get(&(Stage::Prefill, prefill.clone())))
         .flatten();
-    let other_prefills = prefill_load.and_then(|load| load.prefill_requests.checked_sub(1));
+    let prefill_load = prefill_load.copied().unwrap_or_default();
+    let other_prefills = prefill_load.prefill_requests.checked_sub(own_requests);
     // A missing charge for this request does not obscure known work from others.
-    let other_prefill_tokens = prefill_load
-        .filter(|load| load.unknown_prefill_requests == usize::from(own_prefill_tokens.is_none()))
-        .and_then(|load| {
-            load.active_prefill_tokens
-                .checked_sub(own_prefill_tokens.unwrap_or(0))
-        });
+    let other_prefill_tokens = (prefill_load.unknown_prefill_requests
+        == usize::from(own_requests != 0 && own_prefill_tokens.is_none()))
+    .then(|| {
+        prefill_load
+            .active_prefill_tokens
+            .checked_sub(own_prefill_tokens.unwrap_or(0))
+    })
+    .flatten();
     feature.allows(estimate, decode_idle, other_prefills, other_prefill_tokens)
 }
 
@@ -757,7 +760,7 @@ mod tests {
                 .admit_with(|_| select(), matches!(reservation, DecodeReservation::Held))
                 .unwrap();
             let allowed = || {
-                let own_tokens = attempt.prefill_token_charge();
+                let own_tokens = attempt.prefill_charge();
                 let check = |loads: &Loads| {
                     load_allows(
                         &bypass,
@@ -833,7 +836,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let allowed = |attempt: &PdAttempt| {
-            let own_tokens = attempt.prefill_token_charge();
+            let own_tokens = attempt.prefill_charge();
             let mut allowed = false;
             ledger.commit_decode(attempt, |loads| {
                 allowed = load_allows(

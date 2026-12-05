@@ -48,15 +48,35 @@ pub use crate::policies::pd::{
     PdEndpoint, PdLoadSample, PdPrefillInput, PdRequestContext, PdSelection, StageDecision,
 };
 
+fn rank_gauge(endpoint: &PdEndpoint) -> impl Fn(&'static str, f64) + '_ {
+    let rank = endpoint
+        .dp_rank
+        .map_or_else(|| "aggregate".to_owned(), |rank| rank.to_string());
+    move |name, value| {
+        metrics::gauge!(name, "worker" => endpoint.http_url.clone(), "rank" => rank.clone())
+            .set(value);
+    }
+}
+
 impl PdLoadSample {
+    fn publish_queue(self, endpoint: &PdEndpoint) {
+        let record = rank_gauge(endpoint);
+        record(
+            "vllm_router_pd_queued_prefill_requests",
+            self.queued_prefill_requests as f64,
+        );
+        record(
+            "vllm_router_pd_queued_prefill_tokens",
+            self.queued_prefill_tokens as f64,
+        );
+        record(
+            "vllm_router_pd_unknown_queued_prefills",
+            self.unknown_queued_prefills as f64,
+        );
+    }
+
     fn publish(self, stage: Stage, endpoint: &PdEndpoint) {
-        let rank = endpoint
-            .dp_rank
-            .map_or_else(|| "aggregate".to_owned(), |rank| rank.to_string());
-        let record = |name: &'static str, value: f64| {
-            metrics::gauge!(name, "worker" => endpoint.http_url.clone(), "rank" => rank.clone())
-                .set(value);
-        };
+        let record = rank_gauge(endpoint);
         match stage {
             Stage::Prefill => {
                 record(
@@ -99,6 +119,7 @@ impl PdLoadSample {
 
     fn idle(self) -> bool {
         self.prefill_requests == 0
+            && self.queued_prefill_requests == 0
             && self.active_prefill_tokens == 0
             && self.unknown_prefill_requests == 0
             && self.pending_decode_requests == 0
@@ -118,7 +139,93 @@ pub struct PdLoadManager {
     loads: Arc<Mutex<Loads>>,
 }
 
+/// A placement reservation owns only queued P work. Dropping an unpromoted
+/// reservation rolls it back, including on cancellation while awaiting a permit.
+pub(super) struct QueuedPrefill {
+    loads: Arc<Mutex<Loads>>,
+    endpoint: Option<PdEndpoint>,
+    pub(super) tokens: Option<u64>,
+}
+
+impl QueuedPrefill {
+    fn reserve(
+        manager: &PdLoadManager,
+        loads: &mut Loads,
+        endpoint: PdEndpoint,
+        tokens: Option<u64>,
+    ) -> Self {
+        let load = loads.entry((Stage::Prefill, endpoint.clone())).or_default();
+        load.queued_prefill_requests += 1;
+        match tokens {
+            Some(n) => load.queued_prefill_tokens += n,
+            None => load.unknown_queued_prefills += 1,
+        }
+        load.publish_queue(&endpoint);
+        Self {
+            loads: manager.loads.clone(),
+            endpoint: Some(endpoint),
+            tokens,
+        }
+    }
+
+    fn remove_locked(&mut self, loads: &mut Loads) {
+        let Some(endpoint) = self.endpoint.take() else {
+            return;
+        };
+        let key = (Stage::Prefill, endpoint);
+        let load = loads.get_mut(&key).expect("live P reservation");
+        load.queued_prefill_requests -= 1;
+        match self.tokens {
+            Some(n) => load.queued_prefill_tokens -= n,
+            None => load.unknown_queued_prefills -= 1,
+        }
+        load.publish_queue(&key.1);
+        if load.idle() {
+            loads.remove(&key);
+        }
+    }
+}
+
+impl Drop for QueuedPrefill {
+    fn drop(&mut self) {
+        if self.endpoint.is_some() {
+            let ledger = self.loads.clone();
+            self.remove_locked(&mut ledger.lock());
+        }
+    }
+}
+
+pub(super) enum BoundPrefill {
+    Run(Option<u64>),
+    Skip,
+}
+
 impl PdLoadManager {
+    pub(super) fn select_and_queue_prefill(
+        &self,
+        select: impl FnOnce(&Loads) -> Option<StageDecision>,
+    ) -> Option<(usize, QueuedPrefill)> {
+        let mut loads = self.loads.lock();
+        let choice = select(&loads)?;
+        let ticket =
+            QueuedPrefill::reserve(self, &mut loads, choice.endpoint, choice.new_prefill_tokens);
+        Some((choice.worker_index, ticket))
+    }
+
+    pub(super) fn queue_bound_prefill(
+        &self,
+        worker: &dyn Worker,
+        tokens: Option<u64>,
+    ) -> QueuedPrefill {
+        QueuedPrefill::reserve(
+            self,
+            &mut self.loads.lock(),
+            PdEndpoint::for_worker(worker),
+            tokens,
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn snapshot(&self) -> Loads {
         self.loads.lock().clone()
     }
@@ -280,19 +387,31 @@ impl PdLoadManager {
         &self,
         prefill_worker: Arc<dyn Worker>,
         decode_worker: Arc<dyn Worker>,
-        prefill_tokens: Option<u64>,
+        work: BoundPrefill,
+        mut queued: Option<QueuedPrefill>,
     ) -> PdAttempt {
+        let prefill_tokens = match work {
+            BoundPrefill::Run(tokens) => tokens,
+            BoundPrefill::Skip => None,
+        };
+        let runs_prefill = matches!(work, BoundPrefill::Run(_));
         let prefill = PdEndpoint::for_worker(prefill_worker.as_ref());
         let decode = PdEndpoint::for_worker(decode_worker.as_ref());
         {
             let mut loads = self.loads.lock();
-            let p = loads.entry((Stage::Prefill, prefill.clone())).or_default();
-            p.prefill_requests += 1;
-            match prefill_tokens {
-                Some(tokens) => p.active_prefill_tokens += tokens,
-                None => p.unknown_prefill_requests += 1,
+            if let Some(ticket) = queued.as_mut() {
+                debug_assert_eq!(ticket.endpoint.as_ref(), Some(&prefill));
+                ticket.remove_locked(&mut loads);
             }
-            p.publish(Stage::Prefill, &prefill);
+            if runs_prefill {
+                let p = loads.entry((Stage::Prefill, prefill.clone())).or_default();
+                p.prefill_requests += 1;
+                match prefill_tokens {
+                    Some(tokens) => p.active_prefill_tokens += tokens,
+                    None => p.unknown_prefill_requests += 1,
+                }
+                p.publish(Stage::Prefill, &prefill);
+            }
             let d = loads.entry((Stage::Decode, decode.clone())).or_default();
             d.pending_decode_requests += 1;
             d.unknown_decode_requests += 1;
@@ -310,7 +429,7 @@ impl PdLoadManager {
             decode_prompt_tokens: None,
 
             state: Mutex::new(AttemptState {
-                prefill: true,
+                prefill: runs_prefill,
                 prefill_tokens,
                 decode: DecodeState::Pending,
                 decode_endpoint: Some(decode),
@@ -318,7 +437,14 @@ impl PdLoadManager {
                 pending_since: Some(std::time::Instant::now()),
             }),
         }));
-        attempt.attach_workers(prefill_worker, decode_worker);
+        if runs_prefill {
+            attempt.attach_prefill_worker(prefill_worker);
+        } else {
+            // A local Decode may retry on this P. Keep the handle without
+            // charging worker load until restart_prefill actually dispatches.
+            *attempt.0.prefill_worker.lock() = Some(prefill_worker);
+        }
+        attempt.attach_decode_worker(decode_worker);
         attempt
     }
 }
@@ -518,8 +644,9 @@ impl Drop for DecodeBodyGuard {
 }
 
 impl PdAttempt {
-    pub(super) fn prefill_token_charge(&self) -> Option<u64> {
-        self.0.state.lock().prefill_tokens
+    pub(super) fn prefill_charge(&self) -> (usize, Option<u64>) {
+        let state = self.0.state.lock();
+        (usize::from(state.prefill), state.prefill_tokens)
     }
 
     pub(super) fn attach_workers(
@@ -555,10 +682,14 @@ impl PdAttempt {
         self.0.state.lock().decode_endpoint.clone()
     }
     /// A rejected LocalAppend can start one remote P leg on the same D reservation.
-    pub(super) fn restart_prefill(&self, tokens: Option<u64>) {
+    pub(super) fn restart_prefill(&self, tokens: Option<u64>, mut queued: Option<QueuedPrefill>) {
         let mut state = self.0.state.lock();
         debug_assert!(!state.prefill);
         let mut loads = self.0.loads.lock();
+        if let Some(ticket) = queued.as_mut() {
+            debug_assert_eq!(ticket.endpoint.as_ref(), Some(&self.0.prefill));
+            ticket.remove_locked(&mut loads);
+        }
         let load = loads
             .entry((Stage::Prefill, self.0.prefill.clone()))
             .or_default();
@@ -604,8 +735,7 @@ impl PdAttempt {
         check: impl FnOnce(&Loads) -> bool,
     ) -> bool {
         let state = self.0.state.lock();
-        state.prefill
-            && state.decode == DecodeState::Pending
+        state.decode == DecodeState::Pending
             && state.decode_endpoint.as_ref() == Some(decode)
             && check(&self.0.loads.lock())
     }

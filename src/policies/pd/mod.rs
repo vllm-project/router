@@ -5,7 +5,7 @@ use super::{kv_aware_ops, LoadBalancingPolicy};
 use crate::core::worker::WorkerMetadata;
 use crate::core::{CircuitBreaker, ConnectionMode, Worker, WorkerResult, WorkerType};
 use async_trait::async_trait;
-pub(crate) use program::{recommend_program_decode, select_program_prefill};
+pub(crate) use program::recommend_program_decode;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::debug;
@@ -281,7 +281,9 @@ fn select_stage(
         && selected_indices.iter().any(|&index| {
             loads
                 .get(&(stage, endpoints[index].clone()))
-                .is_some_and(|load| load.unknown_prefill_requests > 0)
+                .is_some_and(|load| {
+                    load.unknown_prefill_requests > 0 || load.unknown_queued_prefills > 0
+                })
         });
     if let (Stage::Prefill, Some(kv), false) = (stage, kv_aware_ops(policy), unknown_backlog) {
         let inputs: Option<Vec<_>> = projected
@@ -314,9 +316,10 @@ fn select_stage(
                 .map(|(&index, work)| {
                     loads
                         .get(&(stage, endpoints[index].clone()))
-                        .copied()
-                        .unwrap_or_default()
-                        .active_prefill_tokens
+                        .map_or(0, |load| {
+                            load.active_prefill_tokens
+                                .saturating_add(load.queued_prefill_tokens)
+                        })
                         .saturating_add(
                             remote_miss
                                 .and_then(|costs| costs.get(&endpoints[index]))
