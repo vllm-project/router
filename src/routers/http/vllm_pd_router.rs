@@ -1898,17 +1898,17 @@ impl VllmPDRouter {
         let policy = self.policy_registry.get_prefill_policy();
         // Discovery builds a new worker object every turn, so its local load
         // counter starts at zero. Sample the shared prefill occupancy that
-        // `admit_bound` already charges, and hand `least_load` that view.
-        // Other policies keep the worker the caller passed.
-        let sampled = (policy.name() == "least_load").then(|| {
-            let loads = self.pd_router.pd_load.prefill_loads(workers);
-            workers
-                .iter()
-                .zip(loads)
-                .map(|(worker, load)| super::pd_router::with_sampled_load(worker.clone(), load))
-                .collect::<Vec<_>>()
-        });
-        let workers = sampled.as_deref().unwrap_or(workers);
+        // `admit_bound` already charges, and hand the policy that view. Static
+        // workers already report the same count. It is a read, not a
+        // reservation: two concurrent turns can see the same load before either
+        // is charged. The unit is request count; unlike `select_stage`, Program
+        // does not rank kv_aware prefill by tokens.
+        let loads = self.pd_router.pd_load.prefill_loads(workers);
+        let projected = workers
+            .iter()
+            .zip(loads)
+            .map(|(worker, load)| super::pd_router::with_sampled_load(worker.clone(), load))
+            .collect::<Vec<_>>();
         let request_text = if policy.needs_cache_routing_key() {
             Some(crate::protocols::spec::cache_routing::for_route(
                 request, path,
@@ -1926,8 +1926,12 @@ impl VllmPDRouter {
         // the same "no feasible P" 503 as an empty pool instead of panicking the
         // request task.
         policy
-            .select_worker_with_headers(workers, request_text.as_deref(), policy_headers.as_ref())
-            .filter(|index| *index < workers.len())
+            .select_worker_with_headers(
+                &projected,
+                request_text.as_deref(),
+                policy_headers.as_ref(),
+            )
+            .filter(|index| *index < projected.len())
     }
 
     /// Recheck the bound endpoints after a capacity wait: an expired
@@ -6450,6 +6454,125 @@ mod tests {
                 );
             }
         }
+    }
+
+    async fn discovered_cache_aware_router() -> VllmPDRouter {
+        use crate::policies::{CacheAwareConfig, CacheAwarePolicy};
+
+        let ctx = Arc::new(
+            crate::server::AppContext::new(
+                crate::config::RouterConfig::default(),
+                reqwest::Client::new(),
+                64,
+                None,
+                vec![],
+            )
+            .unwrap(),
+        );
+        ctx.policy_registry
+            .set_prefill_policy(Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+                balance_abs_threshold: 32,
+                eviction_interval_secs: 0,
+                ..Default::default()
+            })));
+        let mut router = VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap();
+        router.use_discovery = true;
+        for (role, service) in [
+            ("prefill", ServiceType::Prefill),
+            ("decode", ServiceType::Decode),
+        ] {
+            for i in 0..2 {
+                router.service_registry.register_service(
+                    format!("{role}-{i}:8000"),
+                    format!("tcp://{role}-{i}:5557"),
+                    service.clone(),
+                );
+            }
+        }
+        router
+    }
+
+    // Guard for the native admission path fixed by #386.
+    #[tokio::test]
+    async fn test_discovery_admission_keeps_prefix_affinity_and_sees_load() {
+        let router = discovered_cache_aware_router().await;
+        // Token ids skip the worker /tokenize round trip.
+        let request = json!({"model": "m", "prompt": (1..=256).collect::<Vec<u32>>()});
+
+        let mut picked = std::collections::HashSet::new();
+        for _ in 0..20 {
+            let pair = router
+                .admit_discovered_pair(&request, "/v1/completions", None)
+                .await
+                .unwrap();
+            picked.insert(pair.prefill.url().to_owned());
+        }
+        assert_eq!(picked.len(), 1, "one prompt spread over {picked:?}");
+
+        let mut held = Vec::new();
+        for _ in 0..40 {
+            held.push(
+                router
+                    .admit_discovered_pair(&request, "/v1/completions", None)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let used: std::collections::HashSet<_> = held
+            .iter()
+            .map(|pair| pair.prefill.url().to_owned())
+            .collect();
+        assert_eq!(used.len(), 2, "outstanding load never spilled: {used:?}");
+        drop(held);
+        assert!(router.pd_router.pd_load.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_discovery_program_prefill_keeps_cache_affinity() {
+        let router = discovered_cache_aware_router().await;
+        let request =
+            json!({"model": "m", "prompt": "the same long shared system prompt ".repeat(8)});
+
+        let mut picked = std::collections::HashSet::new();
+        for _ in 0..20 {
+            let candidates = router.program_prefill_candidates().unwrap();
+            let (_, worker) = router
+                .select_program_prefill(&candidates, &request, "/v1/completions", None)
+                .unwrap();
+            picked.insert(worker.url().to_owned());
+        }
+        assert_eq!(picked.len(), 1, "one prompt spread over {picked:?}");
+    }
+
+    #[tokio::test]
+    async fn test_discovery_program_prefill_sees_admitted_load() {
+        let router = discovered_cache_aware_router().await;
+        let request =
+            json!({"model": "m", "prompt": "the same long shared system prompt ".repeat(8)});
+        let pick = || {
+            let candidates = router.program_prefill_candidates().unwrap();
+            router
+                .select_program_prefill(&candidates, &request, "/v1/completions", None)
+                .unwrap()
+                .1
+        };
+
+        let busy = pick();
+        let decode = router
+            .live_decode_candidates(DecodePoolSource::Discovery)
+            .remove(0);
+        let held: Vec<_> = (0..40)
+            .map(|_| {
+                router
+                    .pd_router
+                    .pd_load
+                    .admit_bound(busy.clone(), decode.clone())
+            })
+            .collect();
+        for _ in 0..20 {
+            assert_ne!(pick().url(), busy.url());
+        }
+        drop(held);
     }
 
     #[test]
