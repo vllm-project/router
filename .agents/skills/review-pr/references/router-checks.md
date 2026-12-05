@@ -2,6 +2,8 @@
 
 Select the rows reached by the changed behavior. Confirm entrypoints, supported
 combinations, and documentation in the reviewed revision.
+Use [router-serving-pipeline](../../router-serving-pipeline/SKILL.md) to trace a
+change through request admission, stage handoff, streaming, or terminal cleanup.
 
 | Change | Where to trace | What to verify |
 | --- | --- | --- |

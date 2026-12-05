@@ -9,7 +9,8 @@ Start with the operator's decision and the available run artifacts. Identify
 the primary metric, workload, and acceptable error, completion, and latency
 limits. For a regression, reproduce the gap between known good and bad
 revisions on the same workload. Use [program-ttl-tuning](../program-ttl-tuning/SKILL.md)
-for Program scheduling calibration and Progress-TTL tuning.
+for Program scheduling calibration and Progress-TTL tuning, or
+[router-benchmark-ci](../router-benchmark-ci/SKILL.md) to add a persistent case.
 
 ## Choose a benchmark
 
@@ -49,6 +50,15 @@ for Program scheduling calibration and Progress-TTL tuning.
    adoption decision, repeat independent baseline/candidate pairs on the same
    machine, alternating order when practical. Report paired deltas and spread.
    Treat a change within run-to-run variability as inconclusive.
+
+## Estimate remaining headroom
+
+For a capacity or optimization ceiling, record offered and successful request
+rates, latency budget, errors, and saturation under the matching deployment.
+Bound removable work using the stages that actually delay caller-visible output
+and account for overlap. Label the bound as an estimate and keep it separate
+from measured results. Repeat the attribution if the bottleneck moves from the
+Router to the workers or connector.
 
 ## Report what the runs support
 
