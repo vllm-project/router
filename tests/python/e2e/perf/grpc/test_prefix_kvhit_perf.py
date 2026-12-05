@@ -11,8 +11,14 @@ import sys
 
 import pytest
 
-from case_loader import perf_case_selected, perf_model_ready, use_external_router
+from case_loader import (
+    perf_case_selected,
+    perf_model,
+    perf_model_ready,
+    use_external_router,
+)
 from tests.python.e2e.perf.baseline import BaselineAttempt, run_with_baseline
+from tests.python.e2e.perf.waves import WaveSpec
 
 pytestmark = pytest.mark.e2e
 
@@ -35,10 +41,9 @@ def test_prefix_kvhit_waves(
     perf_settings,
     perf_case,
     run_idx: int,
-    hit_rate: float,
-    concurrency: int,
-    requests: int,
+    wave: WaveSpec,
 ) -> None:
+    hit_rate, concurrency, requests = wave.hit_rate, wave.concurrency, wave.requests
     tag = bench_mod.hit_rate_file_tag(hit_rate)
     wave_id = f"hit{tag}_c{concurrency}_r{requests}"
 
@@ -83,4 +88,9 @@ def test_prefix_kvhit_waves(
                 flush=True,
             )
 
-    run_with_baseline(perf_case.baseline, run)
+    config = perf_case.baseline
+    if wave.baseline is not None and (
+        not perf_case.model or perf_model() == perf_case.model
+    ):
+        config = wave.baseline
+    run_with_baseline(config, run)

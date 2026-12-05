@@ -58,8 +58,8 @@ class BaselineConfig:
             ):
                 raise ValueError(f"{label}.baseline must be a positive number or null")
             improvement = config.get("improvement_pct")
-            if not _is_finite_number(improvement) or improvement < 0:
-                raise ValueError(f"{label}.improvement_pct must be nonnegative")
+            if not _is_finite_number(improvement):
+                raise ValueError(f"{label}.improvement_pct must be a finite number")
             if direction == "lower" and improvement >= 100:
                 raise ValueError(
                     f"{label}.improvement_pct must be below 100 for 'lower'"

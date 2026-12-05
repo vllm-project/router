@@ -10,6 +10,7 @@ from tests.python.e2e.perf.baseline import (
     BaselineRegression,
     run_with_baseline,
 )
+from tests.python.e2e.perf.waves import parse_waves
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
@@ -124,7 +125,7 @@ def test_null_baseline_keeps_metric_inactive_until_filled():
         ({"baseline": ""}, "baseline"),
         ({"direction": "sideways"}, "direction"),
         ({"improvement_pct": None}, "improvement_pct"),
-        ({"improvement_pct": -1}, "improvement_pct"),
+        ({"improvement_pct": float("inf")}, "improvement_pct"),
         ({"improvement_pct": 100}, "improvement_pct"),
     ],
 )
@@ -155,3 +156,57 @@ def test_functional_failure_does_not_retry():
     with pytest.raises(AssertionError, match="request failed"):
         run_with_baseline(config, measure)
     assert attempts == [1]
+
+
+def test_explicit_waves_keep_their_own_baselines():
+    load = {"hit_rate": 0.99, "concurrency": 4, "requests": 8}
+    waves = parse_waves(
+        {
+            "waves": [
+                {
+                    **load,
+                    "baseline_metrics": {
+                        "latency": {
+                            "baseline": 100,
+                            "direction": "lower",
+                            "improvement_pct": 15,
+                        },
+                    },
+                },
+                {**load, "hit_rate": 0},
+                {**load, "concurrency": 8, "requests": 16},
+            ],
+        },
+        retry=2,
+        where="case.json",
+    )
+
+    assert [(w.hit_rate, w.concurrency, w.requests) for w in waves] == [
+        (0.99, 4, 8),
+        (0, 4, 8),
+        (0.99, 8, 16),
+    ]
+    assert waves[0].baseline is not None
+    assert waves[0].baseline.retry == 2
+    assert waves[0].baseline.metrics[0].baseline == 100
+    assert waves[1].baseline is waves[2].baseline is None
+
+
+def test_negative_improvement_allows_a_bounded_regression():
+    config = BaselineConfig.from_case(
+        {
+            "retry": 0,
+            "baseline_metrics": {
+                "latency": {
+                    "baseline": 100,
+                    "direction": "lower",
+                    "improvement_pct": -5,
+                },
+            },
+        },
+        where="case.json",
+    )
+
+    run_with_baseline(config, lambda attempt: attempt.check({"latency": 104.99}))
+    with pytest.raises(BaselineRegression, match="requires more than -5%"):
+        run_with_baseline(config, lambda attempt: attempt.check({"latency": 105}))

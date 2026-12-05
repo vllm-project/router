@@ -139,8 +139,8 @@ steps:
           - "upload-nightly-pipeline"
           - "image-build"
         command:
-          - "python -m pytest -sv tests/python/e2e/perf/grpc -k \"c16-r32 or hit99-c4 or hit99-c64\" --perf-case=rust_grpc"
           - "python -m pytest -sv tests/python/e2e/perf/grpc -k \"c16-r32 or hit99-c4 or hit99-c64\" --perf-case=python_http"
+          - "python -m pytest -sv tests/python/e2e/perf/grpc -k \"c16-r32 or hit99-c4 or hit99-c64\" --perf-case=rust_grpc"
         # Dashboard copies tests/python/e2e/results only.
         artifact_paths:
           - "tests/python/e2e/results/perf/grpc/**/*.json"

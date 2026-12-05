@@ -40,10 +40,20 @@ For example, the following router-policy configuration requires mean JCT below
 ```
 
 Each attempt must improve every configured metric by **more than** its percentage.
-For `improvement_pct: 0`, a case must improve on its baseline. `retry: 1` allows
-one extra measurement for that wave or cell. `retry: 0` checks the first attempt
-only. Existing functional checks still fail immediately. After the last attempt
-misses its targets, pytest fails the case and prints the metrics that missed.
+For `improvement_pct: 0`, a case must improve on its baseline. A negative
+percentage permits a regression of less than that magnitude. For example,
+`improvement_pct: -5` with `direction: "lower"` requires a result below 105% of
+its baseline. `retry: 1` allows one extra measurement for that wave or cell.
+`retry: 0` checks the first attempt only. Existing functional checks still fail
+immediately. After the last attempt misses its targets, pytest fails the case and
+prints the metrics that missed.
+
+For gRPC and L1 Encode, list each load separately in `bench.waves` when its
+metrics have different baselines. Set `hit_rate`, `concurrency`, `requests`, and
+`baseline_metrics` on the same entry. Each entry uses the case's model and retry
+settings. Waves without their own metrics and runs with a model override use
+the case's top-level `baseline_metrics`. The `bench.hit_rates` matrix form is
+also supported for cases that share the same load definitions across hit rates.
 
 For cases with active baseline metrics, nightly Buildkite uploads each measured attempt
 from `tests/python/e2e/run/perf/`, including failed attempts when the job fails.

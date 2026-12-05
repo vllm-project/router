@@ -30,6 +30,7 @@ from tests.python.e2e.perf.l1_encode.check import (
     wave_id,
     write_result,
 )
+from tests.python.e2e.perf.waves import WaveSpec
 
 
 def _bind_case(case):
@@ -42,10 +43,13 @@ def _bind_case(case):
             l1_case,
             l1_output_dir,
             bench_mod,
-            hit_rate: float,
-            concurrency: int,
-            requests: int,
+            wave: WaveSpec,
         ) -> None:
+            hit_rate, concurrency, requests = (
+                wave.hit_rate,
+                wave.concurrency,
+                wave.requests,
+            )
             l1_on = l1_case.l1_on
             os.environ["ROUTER_URL"] = l1_stack.router_url
             os.environ["MODEL"] = l1_case.model
@@ -105,7 +109,10 @@ def _bind_case(case):
                     flush=True,
                 )
 
-            run_with_baseline(l1_case.baseline, run)
+            config = l1_case.baseline
+            if wave.baseline is not None and l1_case.model == l1_case.baseline_model:
+                config = wave.baseline
+            run_with_baseline(config, run)
 
     _L1Test.__name__ = case.test_name
     _L1Test.__qualname__ = case.test_name

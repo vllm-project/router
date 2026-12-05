@@ -170,16 +170,6 @@ def perf_settings(perf_case, bench_mod, perf_output_dir, run_idx):
     return read
 
 
-def _wave_params(case) -> tuple[list[tuple], list[str]]:
-    values = []
-    ids = []
-    for hit_rate in case.hit_rates:
-        for wave in case.waves:
-            values.append((hit_rate, wave.concurrency, wave.requests))
-            ids.append(wave_case_id(hit_rate, wave.concurrency, wave.requests))
-    return values, ids
-
-
 def _repeat_count() -> int:
     return max(1, int(os.environ.get("RUNS", "1")))
 
@@ -189,18 +179,16 @@ def pytest_generate_tests(metafunc):
         runs = _repeat_count()
         metafunc.parametrize("run_idx", range(1, runs + 1))
 
-    if "hit_rate" not in metafunc.fixturenames:
+    if "wave" not in metafunc.fixturenames:
         return
     if metafunc.definition.name != "test_prefix_kvhit_waves":
         return
     if not perf_case_selected():
         metafunc.parametrize(
-            "hit_rate,concurrency,requests",
+            "wave",
             [
                 pytest.param(
-                    0.0,
-                    1,
-                    1,
+                    None,
                     marks=pytest.mark.skip(reason="Set --perf-case (or PERF_CASE)"),
                 )
             ],
@@ -212,11 +200,11 @@ def pytest_generate_tests(metafunc):
     if case is None or not case.waves:
         return
 
-    values, ids = _wave_params(case)
-    if not values:
-        return
     metafunc.parametrize(
-        "hit_rate,concurrency,requests",
-        values,
-        ids=ids,
+        "wave",
+        case.waves,
+        ids=[
+            wave_case_id(wave.hit_rate, wave.concurrency, wave.requests)
+            for wave in case.waves
+        ],
     )
