@@ -167,8 +167,9 @@ def test_pd_agentx_fits_all_pd_cases():
     body = trace.read_bytes().replace(b"\r\n", b"\n")
     assert hashlib.sha256(body).hexdigest() == extract_agentx_ci.TRACE_SHA256
     sessions = [json.loads(line) for line in body.splitlines()]
-    assert len(sessions) == 8
+    assert len(sessions) == 16
     assert [session["id"] for session in sessions] == list(extract_agentx_ci.WINDOWS)
+    requests_per_session = []
     requests = []
     for session in sessions:
         assert session["hash_id_scope"] == "local"
@@ -179,7 +180,7 @@ def test_pd_agentx_fits_all_pd_cases():
                 group["requests"] if group.get("type") == "subagent" else [group]
             )
         ]
-        assert len(session_requests) == 3
+        requests_per_session.append(len(session_requests))
         for request in session_requests:
             assert request.get("type") != "subagent"
             assert request["in"] > 0 and request["out"] > 1
@@ -188,18 +189,21 @@ def test_pd_agentx_fits_all_pd_cases():
                 == (request["in"] + session["block_size"] - 1) // session["block_size"]
             )
         requests.extend(session_requests)
-    assert len(requests) == 24
+    assert sorted(requests_per_session) == [2] * 14 + [3] * 2
+    assert len(requests) == 34
+    assert sum(request["in"] for request in requests) == 402624
+    assert sum(request["out"] for request in requests) == 19148
     longest = max(request["in"] + request["out"] for request in requests)
-    assert longest == 64619
+    assert longest == 62714
     for policy in ("cache_aware", "kv_aware", "round_robin"):
         case = case_loader.load_case(suite / "cases" / f"pd_disagg_{policy}.json")
         assert suite.parents[4] / case["runtime"]["trace_path"] == trace
         assert case["runtime"]["trace_type"] == "agentX"
         assert case["runtime"]["trace_sha256"] == extract_agentx_ci.TRACE_SHA256
         assert case["runtime"]["endpoint"] == "/v1/completions"
-        assert case["runtime"]["sample_seed"] == 23123
-        assert case["benchmark_params"]["task-num"] == 8
-        assert case["benchmark_params"]["max-concurrency"] == [2]
+        assert case["runtime"]["sample_seed"] == 4773
+        assert case["benchmark_params"]["task-num"] == 16
+        assert case["benchmark_params"]["max-concurrency"] == [8]
         assert case["benchmark_params"]["max_inflight"] == 2
         assert case["benchmark_params"]["task_waves"] is True
         assert case["workers"]["count"] == 4

@@ -18,5 +18,5 @@ extend-exclude = [
     "tests/rust/fixtures/tokenizer/byte_level_bpe.json",
     # Agent trace fixtures contain opaque identifiers that must stay byte-stable.
     "tests/python/e2e/perf/router_policy/data/tracelab-ci-uniform-28.jsonl",
-    "tests/python/e2e/perf/router_policy/data/agentx-l4-pd-waves-8x3.jsonl",
+    "tests/python/e2e/perf/router_policy/data/agentx-l4-pd-decode-c8.jsonl",
 ]

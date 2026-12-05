@@ -406,9 +406,9 @@ def test_replay_uses_the_matching_adapter_template(
         assert case.prefill_count == 2
         assert case.trace_sha256
         assert case.task_waves
-        assert config["replay"]["sample_seed"] == 23123
-        assert config["experiment"]["task_num"] == 8
-        assert config["experiment"]["max_concurrency"] == 2
+        assert config["replay"]["sample_seed"] == 4773
+        assert config["experiment"]["task_num"] == 16
+        assert config["experiment"]["max_concurrency"] == 8
         assert config["replay"]["max_inflight_requests"] == 2
     else:
         assert not case.task_waves
