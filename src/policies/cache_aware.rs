@@ -1449,6 +1449,32 @@ mod tests {
     }
 
     #[test]
+    fn uninitialized_model_without_routing_text_selects_and_builds_tree() {
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        });
+        let workers: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://w{i}:8000"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+
+        for text in [None, Some("")] {
+            for _ in 0..3 {
+                let idx = policy.select_worker(&workers, text).unwrap();
+                assert!(idx < workers.len());
+            }
+        }
+        assert!(policy
+            .trees
+            .contains_key(normalize_model_key(workers[0].model_id())));
+    }
+
+    #[test]
     fn literal_token_ids_prefix_keeps_cache_affinity() {
         let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
             eviction_interval_secs: 0,

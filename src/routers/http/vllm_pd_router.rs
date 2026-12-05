@@ -1898,9 +1898,13 @@ impl VllmPDRouter {
         let policy = self.policy_registry.get_prefill_policy();
         // Discovery builds a new worker object every turn, so its local load
         // counter starts at zero. Sample the shared prefill occupancy that
-        // `admit_bound` already charges, and hand the policy that view.
+        // `admit_bound` already charges, and hand the policy that view. Static
+        // workers already report the same count. It is a read, not a
+        // reservation: two concurrent turns can see the same load before either
+        // is charged. The unit is request count; unlike `select_stage`, Program
+        // does not rank kv_aware prefill by tokens.
         let loads = self.pd_router.pd_load.prefill_loads(workers);
-        let workers = workers
+        let projected = workers
             .iter()
             .zip(loads)
             .map(|(worker, load)| super::pd_router::with_sampled_load(worker.clone(), load))
@@ -1922,8 +1926,12 @@ impl VllmPDRouter {
         // the same "no feasible P" 503 as an empty pool instead of panicking the
         // request task.
         policy
-            .select_worker_with_headers(&workers, request_text.as_deref(), policy_headers.as_ref())
-            .filter(|index| *index < workers.len())
+            .select_worker_with_headers(
+                &projected,
+                request_text.as_deref(),
+                policy_headers.as_ref(),
+            )
+            .filter(|index| *index < projected.len())
     }
 
     /// Recheck the bound endpoints after a capacity wait: an expired
@@ -6484,6 +6492,7 @@ mod tests {
         router
     }
 
+    // Guard for the native admission path fixed by #386.
     #[tokio::test]
     async fn test_discovery_admission_keeps_prefix_affinity_and_sees_load() {
         let router = discovered_cache_aware_router().await;
