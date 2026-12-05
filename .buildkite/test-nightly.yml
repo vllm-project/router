@@ -14,7 +14,7 @@ steps:
   - group: "Unit Test"
     key: "nightly-tests"
     depends_on: "upload-nightly-pipeline"
-    # Skip when L1 is also uploaded. test-ready.yml runs these three jobs.
+    # Skip when L1 is also uploaded. test-ready.yml runs these CPU jobs.
     if: |
       build.branch == pipeline.default_branch ||
       !(build.pull_request.labels includes "ready")

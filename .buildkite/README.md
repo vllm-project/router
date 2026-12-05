@@ -38,9 +38,9 @@ on `release-pipeline.yml` (the `router-release` pipeline) publishes images.
 
 | File | Level | When it is uploaded | What runs |
 | --- | --- | --- | --- |
-| `test-ready.yml` | L1 ready | non-default branch labeled `ready` | Rust and Python unit/integration tests, one NVIDIA P/D completion, and one hybrid KV-aware job running Qwen3.5-4B and DeepSeek V4 tiny sequentially on 1× H100 (`ROCM_ONLY != 1` on the GPU jobs) |
+| `test-ready.yml` | L1 ready | non-default branch labeled `ready` | Rust and Python unit/integration tests, CPU mock KV reliability, one NVIDIA P/D completion, and one hybrid KV-aware job running Qwen3.5-4B and DeepSeek V4 tiny sequentially on 1× H100 (`ROCM_ONLY != 1` on the GPU jobs) |
 | `test-merge.yml` | L2 merge | default branch (except `NIGHTLY=1`), its merge queue, or any other branch labeled `merge-test` | one-mode xGMI smoke and RDMA `SMOKE_ONLY` |
-| `test-nightly.yml` | L3 nightly | default branch with `NIGHTLY=1`, or any other branch labeled `nightly-test` | Rust and Python unit/integration tests (skipped when the PR also has `ready`), full NVIDIA GSM8K (`ROCM_ONLY != 1`), gRPC prefix-KV perf on 2× H100 (`ROCM_ONLY != 1`), router_policy TraceLab merged c8 / AgentX PD c12 on 4× L4 (`ROCM_ONLY != 1`), L1 prefix-encoding perf on 1× L4 with Qwen3-0.6B (`ROCM_ONLY != 1`, 24 waves), full xGMI matrix, full RDMA |
+| `test-nightly.yml` | L3 nightly | default branch with `NIGHTLY=1`, or any other branch labeled `nightly-test` | Rust and Python unit/integration tests, full NVIDIA GSM8K (`ROCM_ONLY != 1`), gRPC prefix-KV perf on 2× H100 (`ROCM_ONLY != 1`), router_policy TraceLab merged c8 / AgentX PD c12 on 4× L4 (`ROCM_ONLY != 1`), L1 prefix-encoding perf on 1× L4 with Qwen3-0.6B (`ROCM_ONLY != 1`, 24 waves), full xGMI matrix, full RDMA |
 | `release-pipeline.yml` | release | tag / release pipeline | wheels and images only |
 
 A pull request labeled `ready` uploads `test-ready.yml`, including forks,
@@ -70,6 +70,63 @@ authorizes repositories granted to that account.
 | `mi300_rdma` | `router_rocm_mi300_2` coordinator, no Docker plugin |
 
 CPU steps keep `medium_cpu_queue_premerge` inline. Their command lives in the Docker plugin, so they do not use a preset. Dependency sets live in `ci_apt_packages.conf`, `requirements/`, and `scripts/install_packages.sh`. `rust` and `nvidia_pd` install apt packages. `router-bin` downloads the release binary and checks it. `lm-eval` installs the ROCm accuracy harness. A sourced `python` call downloads the binary and installs `.[dev]` into `/tmp/venv`. `python-wheel` uses that apt set and venv for `python -m build`.
+
+### Mock KV reliability acceptance
+
+The ready CPU group includes `KV reliability (CPU)`. The nightly pipeline
+does not schedule this acceptance suite. No extra environment switch or GPU
+is required.
+
+The YAML job command sources `scripts/setup_kv_reliability.sh`, then invokes
+pytest directly, as the other Python jobs do. The shared setup helper installs
+GDB and the Python packages in `requirements/kv-reliability.txt` through the
+`python-acc` dependency set. It builds the Router application from the same
+checkout using the existing dev profile, then installs that executable into
+the activated venv's PATH. This build retains function symbols and debug-only
+pause helpers needed by the 12 timing cases; the release build excludes them.
+It does not install the Python Router package or download the production
+release binary. The Docker plugin adds `SYS_PTRACE` for debugger attachment
+within the container.
+
+All 106 cases in `tests/python/e2e/acc` run in one pytest invocation, including
+the 12 cases marked `requires_gdb`; no marker filter is applied. Rust test
+executables are not part of this command. The job's 60-minute limit includes
+dependency installation, application compilation, and test execution.
+
+Pytest prints test results and failures in the job log. Router logs,
+observations, and debugger logs are retained under
+`target/ci-logs/kv-reliability/`. CI packs those diagnostic files into
+`target/ci-logs/kv-reliability-diagnostics.tar.gz` without a separate XML report.
+The bundle excludes pytest's absolute `current` symlinks, so a download does
+not depend on the container's `/workdir` path. The shared setup helper clears
+the old report directory and bundle and registers an exit handler that retains
+failure status from installation, compilation, and pytest. It makes artifacts
+readable by the host agent on exit. The helper owns setup and cleanup;
+pytest remains in the ready YAML command, and the helper must be sourced.
+Missing GDB, attachment permission, or required function symbols fails the job
+rather than skipping cases. The other E2E suites remain excluded from the
+general CPU Python job.
+
+The debugger helper resolves generic function definitions from GDB's own
+symbol metadata when an unqualified generic name is unavailable. A single
+source-location breakpoint covers its instances; missing or ambiguous
+definitions remain errors. The general CPU tests include 8 CI/debugger
+checks, separate from the 106 acceptance-directory cases.
+
+After an algorithm breakpoint, GDB enters the native debug CLI's pause
+helper. It uses Tokio's `block_in_place` to hand off the scheduler core,
+including queued work, before stopping at a helper marker. Metrics and KV
+events can then progress while the original request keeps its prepared
+prices. Resuming checks that control returns to the original instruction
+before continuing the request. Helper symbols are resolved before dispatch;
+missing symbols fail explicitly. The helper is compiled only with
+`debug_assertions` and is not called by normal request handling.
+
+The gRPC P/D launcher checks every DP rank's side-channel port before starting
+workers, including sockets that are bound but not listening and overlapping
+configured ranges. Its default Prefill/Decode bases are 28620/28640, below
+Linux's default ephemeral range. Five CPU unit regressions cover those port
+conflicts without requiring model engines or GPUs.
 
 ### Rust coverage artifacts
 

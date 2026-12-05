@@ -3,8 +3,9 @@
 # CPU tests have no extra if. The NVIDIA smoke skips
 # when ROCM_ONLY=1, because a skipped image-build is treated as satisfied.
 # Full GSM8K is test-nightly.yml.
-# tests/python/e2e stays ignored on the CPU pytest job. kv_aware runs on
-# the H100 step below. regular-router, embeddings, and test_pd_router.py
+# tests/python/e2e stays ignored on the general CPU pytest job. The dedicated
+# KV reliability job runs all mock acceptance cases, including GDB timing.
+# GPU kv_aware runs on the H100 step below. regular-router, embeddings, and test_pd_router.py
 # are not wired to a GPU lane in this split.
 
 env:
@@ -80,6 +81,31 @@ steps:
                 - |
                   source .buildkite/scripts/install_packages.sh python
                   pytest tests/python/ -v --ignore=tests/python/e2e -m "ready and cpu"
+        agents:
+          queue: "medium_cpu_queue_premerge"
+
+      - label: ":python: KV reliability (CPU)"
+        key: "kv-reliability-ready"
+        timeout_in_minutes: 60
+        plugins:
+          - docker#v5.11.0:
+              image: "$RUST_IMAGE"
+              workdir: /workdir
+              volumes:
+                - ".:/workdir"
+              add-caps:
+                - SYS_PTRACE
+              environment:
+                - "CARGO_INCREMENTAL=0"
+              command:
+                - bash
+                - -c
+                - |
+                  source .buildkite/scripts/setup_kv_reliability.sh
+                  pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v \
+                    --basetemp=target/ci-logs/kv-reliability/cases
+        artifact_paths:
+          - "target/ci-logs/kv-reliability-diagnostics.tar.gz"
         agents:
           queue: "medium_cpu_queue_premerge"
 
