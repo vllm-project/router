@@ -246,18 +246,11 @@ pub fn shutdown_otel() {
     }
 }
 
-/// Extract incoming W3C trace context, accepting the level-2 `03` flags.
+/// Extract inbound W3C trace context.
 ///
-/// The pinned OpenTelemetry SDK 0.27.1 rejects v00 traceparent when the
-/// entire flags byte is greater than 0x02 (also true in SDK 0.31.0).
-/// See #482. Values `00`, `01`, and `02` already work; only `03` is
-/// normalized to `01` to preserve the inbound trace identity. Other flag
-/// combinations are left for the SDK to validate rather than widened here.
-///
-/// This fixes inbound extraction only. The SDK models the sampling bit but
-/// not the level-2 random-trace-id hint, so outgoing injection with the same
-/// trace-id sends `01`, not the incoming `03`. Full level-2 propagation
-/// requires per-request hint state outside the SDK.
+/// OpenTelemetry SDK 0.27.1 rejects version `00` flags above `0x02`.
+/// Rewriting `03` to `01` preserves the upstream parent and sampled bit.
+/// Outbound propagation drops the random trace ID flag.
 pub fn extract_trace_context_http(headers: &HeaderMap) -> opentelemetry::Context {
     if !is_otel_enabled() {
         return opentelemetry::Context::current();
@@ -267,7 +260,6 @@ pub fn extract_trace_context_http(headers: &HeaderMap) -> opentelemetry::Context
         .get("traceparent")
         .and_then(|value| value.to_str().ok())
         .and_then(|traceparent| {
-            // Only canonical v00 headers are eligible for rewriting (no trailing '-').
             if traceparent.len() != 55 || !traceparent.starts_with("00-") {
                 return None;
             }

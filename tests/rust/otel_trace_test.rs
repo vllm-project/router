@@ -196,7 +196,7 @@ fn test_otel_distributed_tracing() {
     }
 
     // =====================================================================
-    // Section 2b: W3C level-2 flags must preserve the incoming trace identity
+    // Section 2b: Trace propagation with flags 03
     // =====================================================================
     {
         use axum::http::Request;
@@ -242,7 +242,7 @@ fn test_otel_distributed_tracing() {
             outgoing_parts[1], upstream_trace_id,
             "outbound traceparent: {outgoing_tp}"
         );
-        // The current SDK preserves sampling, but drops the level-2 random hint.
+        // The SDK drops the random trace ID flag.
         assert_eq!(
             outgoing_parts[3], "01",
             "outbound traceparent: {outgoing_tp}"
@@ -268,7 +268,7 @@ fn test_otel_distributed_tracing() {
     }
 
     // =====================================================================
-    // Section 2c: Normalization must not repair malformed trace-flags
+    // Section 2c: Trace flag validation
     // =====================================================================
     {
         use opentelemetry::trace::TraceContextExt;
@@ -288,12 +288,7 @@ fn test_otel_distributed_tracing() {
                 "malformed flags {flags} must not become a valid remote parent"
             );
         }
-        for (flags, sampled) in [
-            ("00", false),
-            ("01", true),
-            ("02", false),
-            ("03", true), // level-2 sampled with random-trace-id hint
-        ] {
+        for (flags, sampled) in [("00", false), ("01", true), ("02", false), ("03", true)] {
             let mut headers = HeaderMap::new();
             headers.insert(
                 "traceparent",
@@ -310,8 +305,6 @@ fn test_otel_distributed_tracing() {
             assert_eq!(parent.span_id(), SpanId::from_hex(span_id).unwrap());
             assert_eq!(parent.is_sampled(), sampled);
         }
-        // Keep reserved flags invalid to avoid diverging from neighboring
-        // services that use the same SDK and would restart the trace.
         for flags in ["09", "ff"] {
             let mut headers = HeaderMap::new();
             headers.insert(
