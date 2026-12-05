@@ -88,7 +88,7 @@ It does not install the Python Router package or download the production
 release binary. The Docker plugin adds `SYS_PTRACE` for debugger attachment
 within the container.
 
-All 104 cases in `tests/python/e2e/acc` run in one pytest invocation, including
+All 106 cases in `tests/python/e2e/acc` run in one pytest invocation, including
 the 12 cases marked `requires_gdb`; no marker filter is applied. Rust test
 executables are not part of this command. The job's 60-minute limit includes
 dependency installation, application compilation, and test execution.
@@ -111,7 +111,7 @@ The debugger helper resolves generic function definitions from GDB's own
 symbol metadata when an unqualified generic name is unavailable. A single
 source-location breakpoint covers its instances; missing or ambiguous
 definitions remain errors. The general CPU tests include 8 CI/debugger
-checks, separate from the 104 acceptance-directory cases.
+checks, separate from the 106 acceptance-directory cases.
 
 After an algorithm breakpoint, GDB enters the native debug CLI's pause
 helper. It uses Tokio's `block_in_place` to hand off the scheduler core,

@@ -3,12 +3,14 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from types import SimpleNamespace
+import urllib.request
 from unittest.mock import Mock
 
 import pytest
 import requests
 
 from tests.python.e2e.acc import runtime
+from tests.python.helpers import process
 
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
@@ -50,9 +52,22 @@ def mock_metrics_get(monkeypatch, get):
     )
 
 
-@pytest.mark.parametrize("proxy_variable", ["HTTP_PROXY", "ALL_PROXY"])
-def test_metrics_ignore_runner_proxy(metric_case, monkeypatch, proxy_variable):
+@pytest.mark.parametrize(
+    ("probe", "proxy_variable"),
+    [
+        ("metrics", "HTTP_PROXY"),
+        ("metrics", "ALL_PROXY"),
+        ("readiness", "HTTP_PROXY"),
+        ("remote-readiness", "HTTP_PROXY"),
+    ],
+)
+def test_http_probes_respect_proxy_scope(
+    metric_case, monkeypatch, probe, proxy_variable
+):
     paths = []
+    expected_path = "/metrics" if probe == "metrics" else "/health"
+    if probe == "remote-readiness":
+        expected_path = "http://router-readiness.invalid/health"
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -60,10 +75,10 @@ def test_metrics_ignore_runner_proxy(metric_case, monkeypatch, proxy_variable):
 
         def do_GET(self):
             paths.append(self.path)
-            # A proxy receives an absolute URL; a direct scrape uses /metrics.
-            direct = self.path == "/metrics"
-            body = metric_response(3).content if direct else b"unexpected proxy"
-            self.send_response(200 if direct else 503)
+            # A proxy receives an absolute URL; a direct probe uses just the path.
+            expected = self.path == expected_path
+            body = metric_response(3).content if expected else b"unexpected proxy"
+            self.send_response(200 if expected else 503)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -79,13 +94,26 @@ def test_metrics_ignore_runner_proxy(metric_case, monkeypatch, proxy_variable):
         monkeypatch.setenv(proxy_variable, endpoint)
         monkeypatch.setenv("NO_PROXY", "")
         monkeypatch.setenv("no_proxy", "")
+        monkeypatch.setattr(urllib.request, "_opener", None)
         try:
-            assert runtime.wait_for(
-                lambda: metric_case.metric("acc_load", worker="A") == 3,
-                "loopback metrics without the runner proxy",
-                timeout=1,
-            )
-            assert paths == ["/metrics"]
+            if probe == "metrics":
+                assert runtime.wait_for(
+                    lambda: metric_case.metric("acc_load", worker="A") == 3,
+                    "loopback metrics without the runner proxy",
+                    timeout=1,
+                )
+            else:
+                process.wait_http(
+                    expected_path
+                    if probe == "remote-readiness"
+                    else endpoint + expected_path,
+                    1,
+                    SimpleNamespace(poll=lambda: None),
+                    "router",
+                    prefix="acc",
+                    interval=0.01,
+                )
+            assert paths == [expected_path]
         finally:
             server.shutdown()
             thread.join(timeout=5)
