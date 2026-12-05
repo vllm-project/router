@@ -60,7 +60,11 @@ only within the audience and information-sharing scope the human authorized.
 3. Run the applicable repository checks and the regression or measurement
    that demonstrates the intended outcome. Record commands, revisions,
    environment, expected and actual results, and checks that could not run.
-4. Report intent completeness, PR necessity, bug evidence when applicable,
+4. If the contributor requests an independent review or score, give a reviewer
+   who did not author the change the target base, merge base, candidate head,
+   and validation evidence. Use [review-pr](../review-pr/SKILL.md) from a trusted
+   revision and attach its findings and any requested advisory score to that head.
+5. Report intent completeness, PR necessity, bug evidence when applicable,
    changed scope, validation, and remaining blockers. Missing human intent
    blocks implementation/submission; missing evidence must not become a pass.
 

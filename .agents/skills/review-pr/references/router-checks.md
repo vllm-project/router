@@ -26,16 +26,23 @@ combinations, and documentation in the reviewed revision.
   `streaming_tests`, `test_epd_failure_timing`, or `grpc_vs_http_e2e`. For changes
   to Python CLI flags, start with `tests/python/unit/test_arg_parser.py`. Check
   fixtures for required binaries, models, backend servers, or hardware. Inspect
-  `examples/wasm_middleware/build.sh` when a WASM test needs its component.
+  `examples/wasm_middleware/build.sh` when a WASM test needs its component. Use
+  [router-test](../../router-test/SKILL.md) to check that a new or changed test
+  is selected by the intended CI job.
 - A mock worker can prove router behavior such as placement, request forwarding,
   retries, or cleanup. A claim about physical KV transfer, backend hits, or model
   behavior needs evidence from the matching backend and topology. State exactly
   which cases the available fixture or check covers. A numerical boundary model
   can supplement source review when it is clearly identified as a model.
+- For deployment or support claims, record the tested backend version, protocol,
+  connector, topology, and hardware as applicable. Identify which check reached
+  configuration validation, worker readiness, request completion, or actual
+  transfer. Check the deployment or CLI docs against the behavior that was shown.
 - For performance claims, compare pinned base and head under matching hardware,
   worker topology, router/worker settings, input and output lengths, load,
   warmup, and repetitions. Report commands and results for the metric claimed,
   such as router CPU overhead, TTFT, tail latency, throughput, or worker load
   distribution, with the relevant error or completion counts. Use the
   [Router benchmark docs](../../../../docs/benchmarks/router_overhead.md) or the
-  relevant scenario under `tests/python/e2e/perf/`.
+  relevant scenario under `tests/python/e2e/perf/`. Use [router-perf-optimization](../../router-perf-optimization/SKILL.md)
+  when designing or diagnosing the comparison itself.
