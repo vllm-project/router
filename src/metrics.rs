@@ -40,6 +40,18 @@ pub fn init_metrics() {
         "vllm_router_mooncake_shadow_invalidations_total",
         "Publisher-wide resets of Mooncake shadow observations by reason"
     );
+    describe_gauge!(
+        "vllm_router_mooncake_shadow_capacity",
+        "Most Mooncake Store object copies the shadow view holds before it resets"
+    );
+    describe_gauge!(
+        "vllm_router_mooncake_shadow_sequence",
+        "Sequence number of the last accepted Mooncake Store batch"
+    );
+    describe_gauge!(
+        "vllm_router_mooncake_shadow_last_batch_timestamp_seconds",
+        "Publisher timestamp of the last accepted Mooncake Store batch, in Unix seconds"
+    );
     // Request metrics
     describe_counter!(
         "vllm_router_requests_total",

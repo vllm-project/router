@@ -1016,14 +1016,10 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     }
     println!("DEBUG: Prometheus metrics initialized");
 
-    // This observer runs independently of worker discovery and routing.
-    let _mooncake_shadow = std::env::var_os("VLLM_ROUTER_MOONCAKE_SHADOW_ENDPOINT")
-        .map(|endpoint| {
-            let endpoint = endpoint
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("invalid Mooncake shadow endpoint"))?;
-            crate::kv_index::mooncake::Observer::start(endpoint)
-        })
+    // This observer runs independently of worker discovery and routing. A
+    // malformed endpoint is an explicit opt-in gone wrong, so it fails startup.
+    let _mooncake_shadow = crate::kv_index::mooncake::Config::from_env()?
+        .map(crate::kv_index::mooncake::Observer::start)
         .transpose()?;
 
     info!(
