@@ -2,7 +2,12 @@
 
 Score the reviewed revision only on explicit request and after completing the
 normal review. Report blockers and the review verdict independently of the
-score. The total is advisory and carries no approval or merge decision.
+score.
+
+For AI-assisted changes, the score is required by the
+[contributor submission gate](../../precheck-pr/SKILL.md#independent-review-gate-for-ai-assisted-changes).
+The score is advisory in maintainer review. Maintainers assess merge readiness
+under the repository's review and CI requirements.
 
 ## Dimensions
 

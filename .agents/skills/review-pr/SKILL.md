@@ -63,15 +63,16 @@ findings yourself.
   review threads or dependencies, and matching-head check runs and commit statuses,
   including Buildkite when visible. Distinguish passed, pending, failed, skipped,
   approval-required, and missing or unknown checks. Confirm which revision prior
-  approvals cover.
+  approvals cover. If a successful check says its automated review was skipped,
+  record that review as skipped.
   Claim merge requirements are satisfied only when their applicability and status
   have been verified.
 - Before delivering, recheck the remote base and head or the local snapshot.
   If it changed, review the new comparison and revalidate affected evidence,
   or report which snapshot the findings cover and what remains unreviewed.
   Confirm an earlier finding still applies before raising it again.
-- When the user requests a score, read the [scoring rubric](references/review-score.md)
-  and give the advisory score after findings and validation. Keep the merge
+- When a score is requested, read the [scoring rubric](references/review-score.md)
+  and give the score after findings and validation. Keep the merge
   assessment independent of the score.
 - When asked to suggest reviewers, use the last matching rule in
   [CODEOWNERS](../../../.github/CODEOWNERS) on the pinned target branch for each
