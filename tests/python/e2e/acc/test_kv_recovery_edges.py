@@ -224,11 +224,13 @@ def test_observer_without_replay_continues_after_loss(tmp_path):
             )
 
         def invalidations():
-            response = requests.get(f"{case.url}/get_loads", timeout=5)
-            response.raise_for_status()
-            return response.json()["program_scheduling"]["warm_remote"]["counters"].get(
-                "source_invalidated", 0
-            )
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.get(f"{case.url}/get_loads", timeout=5)
+                response.raise_for_status()
+                return response.json()["program_scheduling"]["warm_remote"][
+                    "counters"
+                ].get("source_invalidated", 0)
 
         baseline = proxy.append_empty()[0]
         wait_for(lambda: observed(baseline), "observer initial live watermark")

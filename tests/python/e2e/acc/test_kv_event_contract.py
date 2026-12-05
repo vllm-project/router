@@ -173,9 +173,11 @@ def test_hash_fence_requires_replacement_instance_and_auto_readmits(contract_cas
     # A changed string from the already-fenced native instance is insufficient.
     worker.reported_hash = "sha256_cbor"
     requests_before = gateway.native_info_requests
-    response = requests.post(
-        f"{case.url}/add_worker", params={"url": gateway.url}, timeout=15
-    )
+    with requests.Session() as session:
+        session.trust_env = False
+        response = session.post(
+            f"{case.url}/add_worker", params={"url": gateway.url}, timeout=15
+        )
     assert response.status_code == 400 and "already exists" in response.text
     wait_for(
         lambda: gateway.native_info_requests > requests_before,

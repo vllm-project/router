@@ -458,9 +458,11 @@ def test_16_measure_routing_during_cache_credit_suspension(acc_case):
     case.check_b(updates=True, prompt_tokens=2049)
 
     def released():
-        response = requests.get(f"{case.url}/workers", timeout=5)
-        response.raise_for_status()
-        workers = response.json()["workers"]
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.get(f"{case.url}/workers", timeout=5)
+            response.raise_for_status()
+            workers = response.json()["workers"]
         assert len(workers) == len(case.workers), workers
         return all(worker["load"] == 0 for worker in workers)
 

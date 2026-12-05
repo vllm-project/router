@@ -721,7 +721,9 @@ class Scenario:
         last_error = None
         while (remaining := deadline - time.monotonic()) > 0:
             try:
-                response = requests.get(self.metrics_url, timeout=min(10, remaining))
+                with requests.Session() as session:
+                    session.trust_env = False
+                    response = session.get(self.metrics_url, timeout=min(10, remaining))
                 response.raise_for_status()
             except (
                 requests.ConnectionError,
