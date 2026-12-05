@@ -71,6 +71,63 @@ authorizes repositories granted to that account.
 
 CPU steps keep `medium_cpu_queue_premerge` inline. Their command lives in the Docker plugin, so they do not use a preset. Dependency sets live in `ci_apt_packages.conf`, `requirements/`, and `scripts/install_packages.sh`. `rust` and `nvidia_pd` install apt packages. `router-bin` downloads the release binary and checks it. `lm-eval` installs the ROCm accuracy harness. A sourced `python` call downloads the binary and installs `.[dev]` into `/tmp/venv`. `python-wheel` uses that apt set and venv for `python -m build`.
 
+### Optional shared AMD functional jobs
+
+Each job declares its topology and GPU count once; individual pytest cases do
+not request leases:
+
+```yaml
+# One host, two GPUs (for example xGMI or KV-aware).
+mirror_hardwares: mi300_2
+resources: {nodes: 1, gpus_per_node: 2}
+
+# A separate RDMA job: two hosts, one GPU on each.
+mirror_hardwares: mi300_rdma
+resources: {nodes: 2, gpus_per_node: 1}
+```
+
+The preset selects the runtime/queue and declares the resource backend.
+The operator inventory decides capacity and concrete GPU/NIC assignments. The
+current two-host pool accepts `nodes: 1` or `2`; `nodes` defaults to `1`.
+Only `resources` declares GPU requirements. Invalid counts and incompatible
+presets fail at upload; jobs without `resources` keep the original lane.
+Resource metadata is removed before Buildkite schema validation/upload.
+
+Declared `resources` select sharing by default. Add `exclusive: true` to reserve
+whole hosts while retaining the declared GPU requirement. Without `resources`,
+the legacy two-host exclusive lane is preserved. The RDMA preset requires two
+nodes in either mode; an omitted or single-node declaration fails at upload.
+Both modes use `router_rocm_mi300_2`. The uploader sends `AMD_CI_NODES`,
+`AMD_CI_GPU_COUNT` and `AMD_CI_EXCLUSIVE`; infra chooses the lease implementation.
+Single-host shared jobs use Docker plugin v5.14.0; paired jobs use the existing
+host/SSH RDMA harness. Container settings still follow the requested execution
+mode. Performance/NVIDIA jobs are unchanged.
+
+Enable only after qualifying the operator-installed hooks from
+[vllm-router-ci](https://github.com/andyluo7/vllm-router-ci). Single-host jobs use
+scoped render devices and private container networking. Paired admission must
+acquire both nodes before publishing a live manifest; the RDMA harness consumes
+its assigned devices, NICs, port blocks and container labels. It retains host
+networking for RDMA, but uses private IPC and no privileged containers. A partial
+allocation is released before retrying; uncertain cleanup retains claims.
+Missing hooks fail before workloads start. No allocator is installed by PR code.
+
+The Buildkite timeout includes a six-hour resource wait plus startup allowance.
+`shared_gpu_timeout_in_minutes` sets the inner test execution budget; the two
+xGMI steps keep 60 minutes even when their exclusive-lane timeout includes a
+host lease wait. This metadata is stripped before upload. Other callers default
+to their step timeout (or 60 minutes when omitted). Missing admission
+fails the step. Install both unified admission/completion hooks before rollout.
+Concurrent Router jobs also require multiple agent slots with isolated workdirs;
+the current `spawn=1` does not provide intra-Router concurrency.
+Deploy and qualify infra #12 then #11 before merging this client change. Every
+exclusive entry must reject retained shared claims. Router and SMG may then merge
+independently; no additional environment toggle is required.
+
+For rollback, set `exclusive: true` on affected jobs or revert their resource
+declaration, then drain shared runners. Keep host claim guards installed until
+all shared claims have been resolved.
+
 ### Rust coverage artifacts
 
 The Rust unit and integration jobs in `test-nightly.yml`
@@ -319,6 +376,20 @@ Builds Docker image for the router.
 - `default`: General purpose queue
 
 ### Shared host leases and timeouts
+
+Each ROCm job declares `resources: {nodes: 1, gpus_per_node: 2}` for a
+single-host workload, or `{nodes: 2, gpus_per_node: 1}` for a two-host workload.
+The hardware registry marks the supported executor with `resource_backend: rocm`;
+it does not repeat the job's node count. The uploader strips this metadata and
+emits the node count for the host hook. Jobs without resources retain two-host
+exclusive admission. `single/pair` and direct resource environment overrides
+are not additional configuration interfaces.
+
+Deploy and qualify infra #12/#11 before merging the shared client declarations.
+With `exclusive: true`, nodes determines how many **whole hosts** are locked;
+gpus_per_node does not imply GPU isolation on that path. The RDMA preset declares
+`required_nodes: 2` to reject incompatible requests in both admission modes.
+This change does not add lease fairness.
 
 The `router_rocm_mi300_2` hosts are shared. Their `pre-command` hook invokes
 `vllm-router-rocm-hold-cluster-lease` after the agent accepts the job, so lease
