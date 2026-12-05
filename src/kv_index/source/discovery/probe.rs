@@ -459,6 +459,14 @@ async fn fetch_http_layout(
         .map_err(|error| format!("kv_routing_capabilities {url}: {error}"))?;
     let status = response.status();
     if matches!(status.as_u16(), 404 | 405) {
+        // Worker does not export the layout. Log once per probe at debug
+        // (probes repeat on refresh); the caller upgrades this to warn
+        // when the engine version pins the cause.
+        debug!(
+            %url,
+            "worker does not expose /kv_routing_capabilities ({}); trying plain full-attention synthesis",
+            status
+        );
         return Ok(None);
     }
     if !status.is_success() {
