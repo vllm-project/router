@@ -34,6 +34,33 @@ def maybe_wrap_ipv6_address(address: str) -> str:
         return address
 
 
+async def _first_stream_error(prefill, decode):
+    pending = {prefill, decode}
+    error = None
+    try:
+        while pending:
+            done, pending = await asyncio.wait(
+                pending, return_when=asyncio.FIRST_COMPLETED
+            )
+            # Prefer a known HTTP error over a simultaneous transport failure, and decode on a tie.
+            for task in (decode, prefill):
+                if task in done and not task.cancelled() and task.exception() is None:
+                    if task.result().status >= 400:
+                        error = task.result()
+                        return error
+            for task in done:
+                task.result()
+        return None
+    finally:
+        for task in pending:
+            task.cancel()
+        results = await asyncio.gather(prefill, decode, return_exceptions=True)
+        if error is not None:
+            for result in results:
+                if isinstance(result, aiohttp.ClientResponse) and result is not error:
+                    result.close()
+
+
 class _WorkerStreamingResponse(StreamingResponse):
     def __init__(self, open_stream):
         super().__init__(content=())
@@ -142,28 +169,27 @@ class MiniLoadBalancer:
                     total=self.timeout
                 )  # Add timeout for request reliability
             ) as session:
-                # Create the tasks for both prefill and decode requests
-                tasks = [
-                    session.post(f"{prefill_server}/{endpoint}", json=modified_request),
-                    session.post(f"{decode_server}/{endpoint}", json=modified_request),
-                ]
-                # Wait for both responses to complete. Since this is streaming, they return immediately.
-                prefill_response, decode_response = await asyncio.gather(*tasks)
+                prefill, decode = (
+                    asyncio.create_task(
+                        session.post(f"{server}/{endpoint}", json=modified_request)
+                    )
+                    for server in (prefill_server, decode_server)
+                )
+                error = await _first_stream_error(prefill, decode)
+                if error is not None:
+                    headers = {
+                        key: error.headers[key]
+                        for key in ("Content-Type", "Retry-After")
+                        if key in error.headers
+                    }
+                    yield StreamingResponse(
+                        error.content.iter_chunked(AIOHTTP_STREAM_READ_CHUNK_SIZE),
+                        status_code=error.status,
+                        headers=headers,
+                    )
+                    return
 
-                for worker in (decode_response, prefill_response):
-                    if worker.status >= 400:
-                        headers = {
-                            key: worker.headers[key]
-                            for key in ("Content-Type", "Retry-After")
-                            if key in worker.headers
-                        }
-                        yield StreamingResponse(
-                            worker.content.iter_chunked(AIOHTTP_STREAM_READ_CHUNK_SIZE),
-                            status_code=worker.status,
-                            headers=headers,
-                        )
-                        return
-
+                prefill_response, decode_response = prefill.result(), decode.result()
                 if modified_request.get("return_logprob", False):
                     body = merge_logprobs(prefill_response, decode_response)
                 else:

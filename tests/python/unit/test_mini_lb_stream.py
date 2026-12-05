@@ -1,3 +1,6 @@
+import asyncio
+from contextlib import asynccontextmanager
+
 import httpx
 import pytest
 from aiohttp import web
@@ -9,6 +12,25 @@ from vllm_router.router_args import RouterArgs
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
 SSE = b'data: {"text":"ok"}\n\ndata: [DONE]\n\n'
+
+
+@asynccontextmanager
+async def mini_client(monkeypatch, worker):
+    app = web.Application()
+    app.router.add_post("/{role}/v1/chat/completions", worker)
+    # A cancelled handler lets the test observe the router closing its upstream connection.
+    async with TestServer(app, handler_cancellation=True) as server:
+        args = RouterArgs(
+            policy="random",
+            vllm_pd_disaggregation=True,
+            prefill_urls=[(str(server.make_url("/prefill")), 8999)],
+            decode_urls=[str(server.make_url("/decode"))],
+        )
+        monkeypatch.setattr(mini_lb, "lb", mini_lb.MiniLoadBalancer(args))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=mini_lb.app), base_url="http://router"
+        ) as client:
+            yield client
 
 
 @pytest.mark.asyncio
@@ -40,23 +62,10 @@ async def test_stream_propagates_worker_status(
             )
         return web.Response(body=SSE, content_type="text/event-stream")
 
-    app = web.Application()
-    app.router.add_post("/{role}/v1/chat/completions", worker)
-    async with TestServer(app) as server:
-        args = RouterArgs(
-            policy="random",
-            vllm_pd_disaggregation=True,
-            prefill_urls=[(str(server.make_url("/prefill")), 8999)],
-            decode_urls=[str(server.make_url("/decode"))],
+    async with mini_client(monkeypatch, worker) as client:
+        response = await client.post(
+            "/v1/chat/completions", json={"stream": True, "return_logprob": logprobs}
         )
-        monkeypatch.setattr(mini_lb, "lb", mini_lb.MiniLoadBalancer(args))
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=mini_lb.app), base_url="http://router"
-        ) as client:
-            response = await client.post(
-                "/v1/chat/completions",
-                json={"stream": True, "return_logprob": logprobs},
-            )
 
     assert response.status_code == expected
     if expected == 200:
@@ -75,3 +84,43 @@ async def test_stream_propagates_worker_status(
         assert response.json() == {
             "error": "prefill" if prefill_status != 200 else "decode"
         }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_role", ["prefill", "decode"])
+async def test_stream_error_cancels_worker_waiting_for_headers(monkeypatch, error_role):
+    waiting = asyncio.Event()
+    disconnected = asyncio.Event()
+    release = asyncio.Event()
+
+    async def worker(request):
+        if request.match_info["role"] == error_role:
+            await waiting.wait()
+            error = web.StreamResponse(
+                status=429,
+                headers={"Content-Type": "application/json", "Retry-After": "5"},
+            )
+            await error.prepare(request)
+            # Closing the peer only after forwarding the entire error body would deadlock here.
+            await disconnected.wait()
+            await error.write_eof(b'{"error":"rate limited"}')
+            return error
+        waiting.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            disconnected.set()
+            raise
+        return web.Response(body=SSE)
+
+    async with mini_client(monkeypatch, worker) as client:
+        try:
+            response = await asyncio.wait_for(
+                client.post("/v1/chat/completions", json={"stream": True}), timeout=3
+            )
+            assert response.status_code == 429
+            assert response.headers["content-type"].startswith("application/json")
+            assert response.headers["retry-after"] == "5"
+            assert response.json() == {"error": "rate limited"}
+        finally:
+            release.set()
