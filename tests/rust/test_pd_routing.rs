@@ -232,10 +232,9 @@ mod test_pd_routing {
                         };
                         let result = *decode_reply.lock().unwrap();
                         match result {
-                            // Simulate an eviction between the Router estimate and the worker's check.
-                            DecodeReply::Tagged
-                                if limit < body["prompt"].as_array().unwrap().len() as u64 =>
-                            {
+                            DecodeReply::Tagged => {
+                                // A fully evicted prompt must exceed the worker's bound.
+                                assert!(limit < body["prompt"].as_array().unwrap().len() as u64);
                                 (
                                     StatusCode::UNPROCESSABLE_ENTITY,
                                     [("x-vllm-error-code", "local_prefill_limit_exceeded")],
@@ -246,9 +245,7 @@ mod test_pd_routing {
                                 StatusCode::UNPROCESSABLE_ENTITY.into_response()
                             }
                             DecodeReply::NoResponse => std::future::pending::<Response>().await,
-                            DecodeReply::Tagged | DecodeReply::Accepted => {
-                                Json(direct_body).into_response()
-                            }
+                            DecodeReply::Accepted => Json(direct_body).into_response(),
                             DecodeReply::Live => {
                                 let chunk = stream::iter([Ok::<_, Infallible>(
                                     axum::body::Bytes::from_static(b"data: [DONE]\n\n"),

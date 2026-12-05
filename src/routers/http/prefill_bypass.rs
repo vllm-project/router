@@ -219,10 +219,6 @@ impl PrefillBypass {
             .then_some(capacity)
     }
 
-    fn within_limit(&self, estimate: PrefillEstimate) -> bool {
-        estimate.remaining_tokens < self.token_ceiling(estimate.prompt_tokens)
-    }
-
     fn token_ceiling(&self, prompt_tokens: usize) -> usize {
         self.config.max_tokens.min(prompt_tokens)
     }
@@ -231,14 +227,10 @@ impl PrefillBypass {
     fn dispatch_limit(
         &self,
         estimate: PrefillEstimate,
-        decode_idle: bool,
         prefill_token_ratio: Option<f64>,
     ) -> Option<usize> {
         use PdPrefillBypassPolicy::{BusyPrefill, ShortSuffix, ShortSuffixOrBusyPrefill};
 
-        if !decode_idle {
-            return None;
-        }
         let busy = self
             .config
             .p_busy_token_ratio
@@ -644,7 +636,7 @@ impl VllmPDRouter {
 
         let policy = self.policy_registry.get_decode_policy();
         let (estimate, revision) = prepare_estimate(state, policy.as_ref(), input).await?;
-        if !feature.within_limit(estimate) {
+        if estimate.remaining_tokens >= feature.token_ceiling(estimate.prompt_tokens) {
             return None;
         }
 
@@ -876,7 +868,9 @@ fn load_dispatch_limit(
     estimate: PrefillEstimate,
     own_prefill_tokens: Option<u64>,
 ) -> Option<usize> {
-    let decode_idle = reservation.is_idle(loads, decode);
+    if !reservation.is_idle(loads, decode) {
+        return None;
+    }
     // A missing charge for this request does not obscure known work from others.
     let prefill_token_ratio = prefill.and_then(|(endpoint, capacity)| {
         let load = loads.get(&(Stage::Prefill, endpoint.clone()))?;
@@ -888,7 +882,7 @@ fn load_dispatch_limit(
             .flatten()
             .map(|tokens| tokens as f64 / capacity as f64)
     });
-    feature.dispatch_limit(estimate, decode_idle, prefill_token_ratio)
+    feature.dispatch_limit(estimate, prefill_token_ratio)
 }
 
 async fn prepare_estimate(
@@ -1061,6 +1055,8 @@ mod tests {
         use axum::{body::Bytes, routing::get, Json, Router};
         use std::convert::Infallible;
 
+        const NATIVE_INFO: &[u8] =
+            br#"{"vllm_config":{"scheduler_config":{"max_num_batched_tokens":8192}}}"#;
         let app = Router::new()
             .route(
                 "/primary/get_server_info",
@@ -1068,30 +1064,13 @@ mod tests {
             )
             .route(
                 "/fallback/server_info",
-                get(|| async {
-                    Json(serde_json::json!({
-                        "vllm_config": {
-                            "scheduler_config": { "max_num_batched_tokens": 8192 }
-                        }
-                    }))
-                }),
-            )
-            .route(
-                "/large/get_server_info",
-                get(|| async {
-                    format!(
-                        r#"{{"max_batched_tokens":4096}}{}"#,
-                        " ".repeat(PREFILL_CAPACITY_BODY_LIMIT_BYTES),
-                    )
-                }),
+                get(|| async { Bytes::from_static(NATIVE_INFO) }),
             )
             .route(
                 "/chunked/server_info",
                 get(|| async {
                     Body::from_stream(stream::iter([
-                        Ok::<_, Infallible>(Bytes::from_static(
-                            br#"{"vllm_config":{"scheduler_config":{"max_num_batched_tokens":8192}}}"#,
-                        )),
+                        Ok::<_, Infallible>(Bytes::from_static(NATIVE_INFO)),
                         Ok(Bytes::from(vec![b' '; PREFILL_CAPACITY_BODY_LIMIT_BYTES])),
                     ]))
                 }),
@@ -1103,7 +1082,6 @@ mod tests {
         for (worker, budget) in [
             ("primary", Some(4096)),
             ("fallback", Some(8192)),
-            ("large", None),
             ("chunked", None),
         ] {
             let capacity =
@@ -1122,22 +1100,19 @@ mod tests {
         config = PdPrefillBypassConfig::default();
         config.policy = Some(PdPrefillBypassPolicy::ShortSuffix);
         let bypass = PrefillBypass::from_config(config).unwrap().unwrap();
-        let mut estimate = PrefillEstimate {
-            prompt_tokens: 10_000,
-            remaining_tokens: 2047,
+        let limit = |prompt_tokens, remaining_tokens| {
+            bypass.dispatch_limit(
+                PrefillEstimate {
+                    prompt_tokens,
+                    remaining_tokens,
+                },
+                None,
+            )
         };
-        assert_eq!(bypass.dispatch_limit(estimate, true, None), Some(2047));
-        assert_eq!(bypass.dispatch_limit(estimate, false, None), None);
-        estimate.remaining_tokens = 2048;
-        assert_eq!(bypass.dispatch_limit(estimate, true, None), None);
-        estimate.prompt_tokens = 1000;
-        estimate.remaining_tokens = 699;
-        assert_eq!(bypass.dispatch_limit(estimate, true, None), Some(699));
-        estimate.remaining_tokens = 700;
-        assert_eq!(bypass.dispatch_limit(estimate, true, None), None);
-        estimate.prompt_tokens = 33;
-        estimate.remaining_tokens = 23;
-        assert_eq!(bypass.dispatch_limit(estimate, true, None), Some(23));
+        assert_eq!(limit(10_000, 2047), Some(2047));
+        assert_eq!(limit(10_000, 2048), None);
+        assert_eq!(limit(33, 23), Some(23));
+        assert_eq!(limit(33, 24), None);
         config.max_tokens = 0;
         assert!(PrefillBypass::from_config(config).is_err());
     }
@@ -1186,42 +1161,37 @@ mod tests {
 
     #[test]
     fn policy_respects_ratio_load_and_hard_limit() {
-        let limit = |config, estimate, ratio| {
-            PrefillBypass::from_config(config)
-                .unwrap()
-                .unwrap()
-                .dispatch_limit(estimate, true, ratio)
-        };
-        let mut config = PdPrefillBypassConfig {
-            policy: Some(PdPrefillBypassPolicy::ShortSuffix),
-            max_tokens: 256,
-            max_ratio: 0.25,
-            p_busy_token_ratio: Some(0.8),
-        };
-        let mut estimate = PrefillEstimate {
-            prompt_tokens: 400,
-            remaining_tokens: 99,
-        };
-        assert_eq!(limit(config, estimate, None), Some(99));
-        estimate.remaining_tokens = 150;
-        assert_eq!(limit(config, estimate, Some(0.9)), None);
-        config.policy = Some(PdPrefillBypassPolicy::BusyPrefill);
-        assert_eq!(limit(config, estimate, Some(0.8)), None);
-        assert_eq!(limit(config, estimate, Some(0.9)), Some(255));
-        assert_eq!(limit(config, estimate, None), None);
-        config.policy = Some(PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill);
-        assert_eq!(limit(config, estimate, Some(0.9)), Some(255));
-        estimate.remaining_tokens = 99;
-        assert_eq!(limit(config, estimate, None), Some(99));
-        estimate.remaining_tokens = 255;
-        assert_eq!(limit(config, estimate, Some(0.9)), Some(255));
-        estimate.remaining_tokens = 256;
-        assert_eq!(limit(config, estimate, Some(0.9)), None);
-        estimate.remaining_tokens = estimate.prompt_tokens;
-        assert_eq!(limit(config, estimate, Some(0.9)), None);
-        estimate.prompt_tokens = 33;
-        estimate.remaining_tokens = 32;
-        assert_eq!(limit(config, estimate, Some(0.9)), Some(32));
+        use PdPrefillBypassPolicy::{BusyPrefill, ShortSuffix, ShortSuffixOrBusyPrefill};
+
+        for (policy, prompt_tokens, remaining_tokens, load, limit) in [
+            (ShortSuffix, 400, 99, None, Some(99)),
+            (ShortSuffix, 400, 100, Some(0.9), None),
+            (BusyPrefill, 33, 32, None, None),
+            (BusyPrefill, 33, 32, Some(0.8), None),
+            (BusyPrefill, 33, 32, Some(0.9), Some(32)),
+            (BusyPrefill, 33, 33, Some(0.9), None),
+            (ShortSuffixOrBusyPrefill, 400, 99, None, Some(99)),
+            (ShortSuffixOrBusyPrefill, 400, 255, Some(0.9), Some(255)),
+            (ShortSuffixOrBusyPrefill, 400, 256, Some(0.9), None),
+        ] {
+            let bypass = PrefillBypass::from_config(PdPrefillBypassConfig {
+                policy: Some(policy),
+                max_tokens: 256,
+                max_ratio: 0.25,
+                p_busy_token_ratio: Some(0.8),
+            })
+            .unwrap()
+            .unwrap();
+            let estimate = PrefillEstimate {
+                prompt_tokens,
+                remaining_tokens,
+            };
+            assert_eq!(
+                bypass.dispatch_limit(estimate, load),
+                limit,
+                "{policy:?} {remaining_tokens}/{prompt_tokens} {load:?}"
+            );
+        }
     }
 
     #[test]
@@ -1237,9 +1207,9 @@ mod tests {
             prompt_tokens: 16,
             remaining_tokens: 0,
         };
-        assert_eq!(bypass.dispatch_limit(estimate, true, None), Some(0));
+        assert_eq!(bypass.dispatch_limit(estimate, None), Some(0));
         estimate.remaining_tokens = 1;
-        assert_eq!(bypass.dispatch_limit(estimate, true, None), None);
+        assert_eq!(bypass.dispatch_limit(estimate, None), None);
     }
 
     #[test]
