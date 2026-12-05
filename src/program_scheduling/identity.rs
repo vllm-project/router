@@ -4,6 +4,7 @@
 //! `vllm_xargs.agentic_context`, then `agent_hint`, then supported framework
 //! headers. Request and trace identifiers never become Program identifiers.
 
+use super::codex_workflow::{CodexWorkflowRecord, CODEX_NATIVE_PROFILE};
 use super::ScheduleError;
 use crate::policies::{hash_key, RequestHeaders};
 use http::HeaderMap;
@@ -52,6 +53,20 @@ pub struct ProgramRequestHints {
     pub kv_retention_ttl: Option<Duration>,
 }
 
+/// Which upstream schema produced this identity.
+///
+/// Determined once at ingress from the metadata source, never from the
+/// free-form `workflow_profile_id` string. New harness = new variant.
+/// `workflow_profile_id` stays an opaque label for diagnostics and keys.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WorkflowSchema {
+    /// Canonical `vllm_xargs.agentic_context` body contract (AgentInfer).
+    #[default]
+    CanonicalAgenticContext,
+    /// Codex header contract (`x-codex-turn-metadata`).
+    CodexNative,
+}
+
 /// Stable scheduling identity for one Program generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgramIdentity {
@@ -70,7 +85,12 @@ pub struct ProgramIdentity {
     blocks_parent: bool,
     agent_role: Option<String>,
     spawn_reason: Option<String>,
+    /// Codex-native prediction key (not AgentInfer `agent_role`).
+    subagent_kind: Option<String>,
+    /// Codex-native prediction key (not AgentInfer `spawn_reason`).
+    request_kind: Option<String>,
     workflow_profile_id: Option<String>,
+    workflow_schema: WorkflowSchema,
     profile_version: Option<String>,
     step_id: Option<u64>,
     request_hints: ProgramRequestHints,
@@ -131,7 +151,10 @@ impl ProgramIdentity {
             blocks_parent: false,
             agent_role: None,
             spawn_reason: None,
+            subagent_kind: None,
+            request_kind: None,
             workflow_profile_id: None,
+            workflow_schema: WorkflowSchema::CanonicalAgenticContext,
             profile_version: None,
             step_id: None,
             request_hints: ProgramRequestHints::default(),
@@ -205,6 +228,16 @@ impl ProgramIdentity {
                             .then(|| scoped_program_id(&identity.placement_key, Some("lead")))
                     });
             identity.blocks_parent = !identity.expected_resume;
+            // Codex-native overlay: raw Codex wire values for prediction keys.
+            // Does not synthesize agentic_context or invent stage/role enums.
+            if let Some(record) = CodexWorkflowRecord::resolve(headers)? {
+                apply_codex_native_workflow(&mut identity, &record)?;
+            }
+        }
+        if identity.parent_program_id.as_deref() == Some(identity.program_id.as_str()) {
+            return Err(ScheduleError::InvalidIdentity(
+                "parent_program_id must differ from program_id".to_string(),
+            ));
         }
         if identity.blocks_parent && identity.parent_program_id.is_none() {
             return Err(ScheduleError::InvalidIdentity(match source {
@@ -245,7 +278,10 @@ impl ProgramIdentity {
             blocks_parent: false,
             agent_role: None,
             spawn_reason: None,
+            subagent_kind: None,
+            request_kind: None,
             workflow_profile_id: None,
+            workflow_schema: WorkflowSchema::CanonicalAgenticContext,
             profile_version: None,
             step_id: None,
             request_hints: ProgramRequestHints::default(),
@@ -278,6 +314,8 @@ impl ProgramIdentity {
             ("root_program_id", self.root_program_id.as_deref()),
             ("agent_role", self.agent_role.as_deref()),
             ("spawn_reason", self.spawn_reason.as_deref()),
+            ("subagent_kind", self.subagent_kind.as_deref()),
+            ("request_kind", self.request_kind.as_deref()),
             ("workflow_profile_id", self.workflow_profile_id.as_deref()),
             ("profile_version", self.profile_version.as_deref()),
             ("request_id", self.request_hints.request_id.as_deref()),
@@ -349,8 +387,20 @@ impl ProgramIdentity {
         self.spawn_reason.as_deref()
     }
 
+    pub fn subagent_kind(&self) -> Option<&str> {
+        self.subagent_kind.as_deref()
+    }
+
+    pub fn request_kind(&self) -> Option<&str> {
+        self.request_kind.as_deref()
+    }
+
     pub fn workflow_profile_id(&self) -> Option<&str> {
         self.workflow_profile_id.as_deref()
+    }
+
+    pub fn workflow_schema(&self) -> WorkflowSchema {
+        self.workflow_schema
     }
 
     pub fn profile_version(&self) -> Option<&str> {
@@ -398,6 +448,59 @@ fn consistent_hash_request_key(headers: Option<&HeaderMap>, request: Option<&Jso
     }
     let request_text = request.and_then(|request| serde_json::to_string(request).ok());
     hash_key::extract_hash_key(request_text.as_deref(), None)
+}
+
+/// Apply Codex wire facts onto an already-resolved Codex header identity.
+///
+/// Fills **Codex-native** ProgramIdentity / ReturnTimeKey columns via
+/// [`CodexWorkflowRecord::prediction_fields`] (not AgentInfer `agent_role` /
+/// `spawn_reason`):
+/// - `workflow_profile_id` = `codex-native`
+/// - `subagent_kind` / `request_kind` / `blocks_parent` / `expected_resume` / `step_id`
+/// - `parent_program_id` = `session` + turn-metadata `parent_thread_id` when present
+fn apply_codex_native_workflow(
+    identity: &mut ProgramIdentity,
+    record: &CodexWorkflowRecord,
+) -> Result<(), ScheduleError> {
+    if record.session_id.is_empty() {
+        return Ok(());
+    }
+    if identity.session_id.as_deref() != Some(record.session_id.as_str()) {
+        // Session mismatch: ignore overlay rather than corrupt identity.
+        return Ok(());
+    }
+    let fields = record.prediction_fields();
+    // Replace framework lead/subagent defaults with Codex parent_thread_id only.
+    identity.parent_program_id = match record.parent_thread_id.as_deref() {
+        Some(parent_thread) => {
+            let parent = scoped_program_id(&identity.placement_key, Some(parent_thread));
+            if parent == identity.program_id {
+                return Err(ScheduleError::InvalidIdentity(
+                    "parent_program_id must differ from program_id".to_string(),
+                ));
+            }
+            Some(parent)
+        }
+        None => None,
+    };
+    identity.root_program_id = None;
+    identity.workflow_profile_id = Some(CODEX_NATIVE_PROFILE.to_string());
+    identity.workflow_schema = WorkflowSchema::CodexNative;
+    // `profile_version` stays unset: Codex turn metadata carries no version.
+    // Codex path owns its key columns; do not stuff into AgentInfer names.
+    identity.agent_role = None;
+    identity.spawn_reason = None;
+    identity.subagent_kind = fields.subagent_kind;
+    identity.request_kind = fields.request_kind;
+    identity.blocks_parent = fields.blocks_parent;
+    identity.expected_resume = fields.expected_resume;
+    identity.step_id = fields.step_id;
+    if identity.blocks_parent && identity.parent_program_id.is_none() {
+        return Err(ScheduleError::InvalidIdentity(
+            "Codex ThreadSpawn blocks_parent requires turn-metadata parent_thread_id".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn apply_canonical_scheduling(
@@ -587,8 +690,8 @@ fn context_duration(
 mod tests {
     use super::*;
     use crate::request_identity::{
-        resolve_stable_identity, CLAUDE_AGENT_HEADER, CODEX_THREAD_HEADER, DSH_SESSION_HEADER,
-        MAX_AGENTIC_CONTEXT_BYTES,
+        resolve_stable_identity, CLAUDE_AGENT_HEADER, CODEX_THREAD_HEADER,
+        CODEX_TURN_METADATA_HEADER, DSH_SESSION_HEADER, MAX_AGENTIC_CONTEXT_BYTES,
     };
 
     #[test]
@@ -613,9 +716,17 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(identity.program_id(), "session-a:worker");
-        assert_eq!(identity.parent_program_id(), Some("session-a:lead"));
         assert_eq!(identity.placement_hash_key(), "header:session-id:session-a");
-        assert!(!identity.expected_resume());
+        // Codex-native overlay: absent optional Codex signals stay absent.
+        assert_eq!(identity.workflow_profile_id(), Some(CODEX_NATIVE_PROFILE));
+        assert_eq!(identity.agent_role(), None);
+        assert_eq!(identity.spawn_reason(), None);
+        assert_eq!(identity.subagent_kind(), None);
+        assert_eq!(identity.request_kind(), None);
+        assert!(identity.parent_program_id().is_none());
+        assert!(!identity.blocks_parent());
+        assert!(identity.expected_resume());
+        assert_eq!(identity.step_id(), None);
 
         let mut claude_headers = HeaderMap::new();
         claude_headers.insert(CLAUDE_SESSION_HEADER, "session-c".parse().unwrap());
@@ -660,6 +771,55 @@ mod tests {
         assert!(identity.expected_resume());
         assert_ne!(identity.agent_id(), Some("anon-user"));
         assert_eq!(identity.agent_id(), None);
+    }
+
+    #[test]
+    fn codex_native_child_headers_fill_codex_key_columns() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CODEX_SESSION_HEADER, "session-a".parse().unwrap());
+        headers.insert(CODEX_THREAD_HEADER, "child".parse().unwrap());
+        headers.insert(
+            CODEX_TURN_METADATA_HEADER,
+            concat!(
+                r#"{"request_kind":"turn","subagent_kind":"thread_spawn","#,
+                r#""parent_thread_id":"lead","thread_source":"subagent","#,
+                r#""agent_name":"worker","turn_trigger":"spawn_agent","#,
+                r#""window_number":7}"#
+            )
+            .parse()
+            .unwrap(),
+        );
+        let identity = ProgramIdentity::from_request(Some(&headers), None, Some("model"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(identity.program_id(), "session-a:child");
+        assert_eq!(identity.parent_program_id(), Some("session-a:lead"));
+        assert_eq!(identity.workflow_profile_id(), Some(CODEX_NATIVE_PROFILE));
+        assert_eq!(identity.profile_version(), None);
+        assert_eq!(identity.agent_role(), None);
+        assert_eq!(identity.spawn_reason(), None);
+        assert_eq!(identity.subagent_kind(), Some("thread_spawn"));
+        assert_eq!(identity.request_kind(), Some("turn"));
+        assert!(identity.blocks_parent());
+        assert!(identity.expected_resume());
+        assert_eq!(identity.step_id(), None);
+    }
+
+    #[test]
+    fn codex_rejects_equal_parent_and_child_thread() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CODEX_SESSION_HEADER, "session-a".parse().unwrap());
+        headers.insert(CODEX_THREAD_HEADER, "worker".parse().unwrap());
+        headers.insert(
+            CODEX_TURN_METADATA_HEADER,
+            r#"{"request_kind":"turn","subagent_kind":"thread_spawn","parent_thread_id":"worker"}"#
+                .parse()
+                .unwrap(),
+        );
+        assert!(matches!(
+            ProgramIdentity::from_request(Some(&headers), None, Some("model")),
+            Err(ScheduleError::InvalidIdentity(_))
+        ));
     }
 
     #[test]
