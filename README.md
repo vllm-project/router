@@ -8,12 +8,16 @@ A high-performance and light-weight request forwarding system for vLLM large sca
 ### Key Features
 
 - **Core Architecture**: Request routing framework and async processing patterns
-- **Load Balancing**: Multiple algorithms (cache-aware, power of two, consistent hashing, random, round robin)
+- **Load Balancing**: Multiple algorithms (kv-aware, cache-aware, power of two, consistent hashing, random, round robin)
 - **Program Scheduling**: Optional Program identity, RequestPool admission, Progress-TTL, and Global Queue placement for agent workloads
 - **Prefill-Decode Disaggregation**: Specialized routing for separated processing phases
 - **Service Discovery**: Kubernetes-native worker management and health monitoring
 - **Enterprise Features**: Circuit breakers, retry logic, metrics collection
 - **gRPC workers**: Route to vLLM Rust Inference workers via `grpc://` URLs
+
+## Architecture
+
+![vLLM Router runtime architecture. Clients reach the Axum HTTP API over HTTP. Inside the vLLM Router process: HTTP API (Axum :30000), Router (RouterTrait), service discovery (K8s / ZMQ), policies agent-aware and kv-aware, worker registry, and KV index. Regular, prefill, and decode worker boxes have no protocol caption. Edges: HTTP into the API, route_chat, HTTP or gRPC to regular workers, Stage 1 HTTP or gRPC to prefill workers, Stage 2 HTTP or gRPC to decode workers, and a dashed KV transfer from prefill to decode.](docs/assets/vllm-router-runtime-architecture.png)
 
 ## Quick Start
 
@@ -249,6 +253,8 @@ curl -X POST http://router:8000/v1/chat/completions \
 For detailed configuration options, hash key priorities, and usage examples, see [Load Balancing Documentation](docs/load_balancing/README.md).
 
 For the optional agent metadata contract, scheduling enablement, request-scoped hints, and engine KV-control boundary, see [Program Scheduling](docs/program_scheduling/program-scheduling.md).
+
+For agent and harness integration with workflow-conditioned return-time TTL, see [Agent integration for workflow TTL prediction](docs/program_scheduling/agent-integration.md).
 
 For Program-scoped PD scheduling (D-rank affinity, admission, bounded prefill permits) and warm remote KV reuse with automatic TTL, see [PD Program Scheduling](docs/program_scheduling/pd-program-scheduling.md).
 
