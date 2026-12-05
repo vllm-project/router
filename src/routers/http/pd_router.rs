@@ -1132,16 +1132,19 @@ impl PdRouterBase {
             .any(|worker| self.worker_registry.get_by_url(worker.url()).is_some())
     }
 
-    /// Distinct rank-stripped base URLs of a prepared server's workers.
-    pub(crate) fn prepared_base_urls(prepared: &PreparedServer) -> Vec<String> {
-        let mut bases: Vec<String> = prepared
+    /// Distinct (rank-stripped base URL, rank) targets of a prepared
+    /// server's workers.
+    pub(crate) fn prepared_worker_targets(
+        prepared: &PreparedServer,
+    ) -> Vec<(String, Option<usize>)> {
+        let mut targets: Vec<(String, Option<usize>)> = prepared
             .workers
             .iter()
-            .map(|worker| dp_utils::parse_worker_url(worker.url()).0)
+            .map(|worker| dp_utils::parse_worker_url(worker.url()))
             .collect();
-        bases.sort();
-        bases.dedup();
-        bases
+        targets.sort();
+        targets.dedup();
+        targets
     }
 
     /// Register a worker and notify the policy registry.
