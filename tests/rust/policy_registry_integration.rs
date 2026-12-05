@@ -75,6 +75,64 @@ async fn igw_kv_affinity_survives_load_changes_and_rebinds_after_registration() 
     assert_ne!(select().url(), first.url());
 }
 
+/// A worker removed through the gateway manager is forgotten by the policy,
+/// as it is through a router: a replacement registered under the same URL is
+/// scored on what the router knows about it, not the departed worker's report.
+#[tokio::test]
+async fn igw_removed_worker_is_forgotten_by_the_policy() {
+    use vllm_router_rs::config::PolicyConfig;
+
+    let config = RouterConfig {
+        enable_igw: true,
+        policy: PolicyConfig::PowerOfTwo {
+            load_check_interval_secs: 60,
+        },
+        ..Default::default()
+    };
+    let workers = Arc::new(WorkerRegistry::new());
+    let policies = Arc::new(PolicyRegistry::new_with_affinity_ttl(
+        config.policy.clone(),
+        None,
+    ));
+    let manager = RouterManager::new(
+        config,
+        reqwest::Client::new(),
+        workers.clone(),
+        policies.clone(),
+    );
+    let worker_config = |url: &str| WorkerConfigRequest {
+        url: url.into(),
+        model_id: Some("model".into()),
+        worker_type: None,
+        priority: None,
+        cost: None,
+        labels: HashMap::new(),
+        bootstrap_port: None,
+    };
+    for url in ["http://a", "http://b"] {
+        manager.add_worker(worker_config(url)).await.unwrap();
+    }
+    let policy = policies.get_policy_or_default("model");
+    assert_eq!(policy.name(), "power_of_two");
+    let a = workers.get_by_url("http://a").unwrap();
+    let b = workers.get_by_url("http://b").unwrap();
+    policy.update_worker_load(a.as_ref(), Some(100));
+    policy.update_worker_load(b.as_ref(), Some(5));
+
+    manager.remove_worker_from_registry("http://a").unwrap();
+    manager.add_worker(worker_config("http://a")).await.unwrap();
+    let replacement = workers.get_by_url("http://a").unwrap();
+    assert!(!Arc::ptr_eq(&replacement, &a));
+    let candidates = vec![replacement, b];
+    for _ in 0..50 {
+        assert_eq!(
+            policy.select_worker(&candidates, None),
+            Some(0),
+            "the replacement inherited the removed worker's report"
+        );
+    }
+}
+
 #[test]
 fn test_policy_registry_cleanup() {
     use vllm_router_rs::config::PolicyConfig;
@@ -94,11 +152,11 @@ fn test_policy_registry_cleanup() {
     assert!(registry.get_policy("model-1").is_some());
 
     // Remove first worker - policy should remain
-    registry.on_worker_removed("model-1");
+    registry.on_worker_removed("model-1", "http://a");
     assert!(registry.get_policy("model-1").is_some());
 
     // Remove second worker - policy should be cleaned up
-    registry.on_worker_removed("model-1");
+    registry.on_worker_removed("model-1", "http://b");
     assert!(registry.get_policy("model-1").is_none());
 
     println!("✓ PolicyRegistry cleanup test passed");

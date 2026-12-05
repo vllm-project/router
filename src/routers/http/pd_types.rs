@@ -69,7 +69,13 @@ pub(super) enum Stage {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PdLoadSample {
+    /// Prefill requests booked on the endpoint, sent or not yet.
     pub prefill_requests: usize,
+    /// Of `prefill_requests`, those not sent to the worker yet: waiting on an
+    /// encoder, or for a Prefill capacity slot. Their KV is not on the engine
+    /// yet, so they are waiting work the engine's own load report cannot
+    /// have counted.
+    pub pending_prefill_requests: usize,
     pub active_prefill_tokens: u64,
     pub unknown_prefill_requests: usize,
     pub pending_decode_requests: usize,
@@ -100,6 +106,10 @@ impl PdLoadSample {
                 record(
                     "vllm_router_pd_prefill_occupancy",
                     self.prefill_requests as f64,
+                );
+                record(
+                    "vllm_router_pd_pending_prefill_requests",
+                    self.pending_prefill_requests as f64,
                 );
                 record(
                     "vllm_router_pd_active_prefill_tokens",
@@ -139,6 +149,19 @@ impl PdLoadSample {
         match stage {
             Stage::Prefill => self.prefill_requests,
             Stage::Decode => self.pending_decode_requests + self.active_decode_requests,
+        }
+    }
+
+    /// Of the occupancy, the requests booked on the stage that have not been
+    /// dispatched to the worker yet: Decode requests still in their prefill,
+    /// Prefill requests still waiting on an encoder or a capacity slot.
+    /// Nothing in the worker's own load report can have counted them, so a
+    /// policy pairing that report with this count leaves them out of the
+    /// pairing.
+    pub(super) fn pending(self, stage: Stage) -> usize {
+        match stage {
+            Stage::Prefill => self.pending_prefill_requests,
+            Stage::Decode => self.pending_decode_requests,
         }
     }
 
@@ -306,6 +329,17 @@ impl PdLoadManager {
         self.loads.lock().clone()
     }
 
+    /// This router's request counts booked on one endpoint: what the stage
+    /// policies see as the worker's load between polls. The load monitor
+    /// pairs a report with them as the report arrives.
+    pub(super) fn booked(&self, stage: Stage, endpoint: &PdEndpoint) -> PdLoadSample {
+        self.loads
+            .lock()
+            .get(&(stage, endpoint.clone()))
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// The router supplies selection; this manager owns only admission and
     /// lifecycle state. No policy, worker registry, or connector lives here.
     ///
@@ -355,11 +389,14 @@ impl PdLoadManager {
         let prefill = &selection.prefill;
         let decode = &selection.decode;
         let prompt = prompt_tokens(prefill);
-        // Neither stage is charged until both selections have succeeded.
+        // Neither stage is charged until both selections have succeeded. The
+        // Prefill request is booked at once and dispatched later: through the
+        // encoder stage first, when there is one.
         let p = loads
             .entry((Stage::Prefill, prefill.endpoint.clone()))
             .or_default();
         p.prefill_requests += 1;
+        p.pending_prefill_requests += 1;
         if let Some(tokens) = prefill.new_prefill_tokens {
             p.active_prefill_tokens += tokens;
         } else {
@@ -395,7 +432,7 @@ impl PdLoadManager {
             prefill_tokens: selection.prefill.new_prefill_tokens,
             decode_prompt_tokens: prompt,
             state: Mutex::new(AttemptState {
-                prefill: true,
+                prefill: PrefillState::Booked,
                 decode: decode_state,
                 decode_endpoint,
                 affinity,
@@ -462,6 +499,7 @@ impl PdLoadManager {
             let mut loads = self.loads.lock();
             let p = loads.entry((Stage::Prefill, prefill.clone())).or_default();
             p.prefill_requests += 1;
+            p.pending_prefill_requests += 1;
             p.unknown_prefill_requests += 1;
             p.publish(Stage::Prefill, &prefill);
             let d = loads.entry((Stage::Decode, decode.clone())).or_default();
@@ -482,7 +520,7 @@ impl PdLoadManager {
             decode_prompt_tokens: None,
 
             state: Mutex::new(AttemptState {
-                prefill: true,
+                prefill: PrefillState::Booked,
                 decode: DecodeState::Pending,
                 decode_endpoint: Some(decode),
                 affinity: None,
@@ -503,9 +541,18 @@ enum DecodeState {
     Finished,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefillState {
+    /// Booked on the Prefill worker, not sent to it yet.
+    Booked,
+    /// Sent to the Prefill worker: its report may count it from now on.
+    Dispatched,
+    Finished,
+}
+
 #[derive(Debug)]
 struct AttemptState {
-    prefill: bool,
+    prefill: PrefillState,
     decode: DecodeState,
     /// Committed decode endpoint; `None` while the commitment is deferred.
     decode_endpoint: Option<PdEndpoint>,
@@ -548,15 +595,37 @@ impl AttemptInner {
 }
 
 impl AttemptInner {
+    /// The Prefill request is on its way to the worker: from now on the
+    /// worker's report may count it. Called right before the request is
+    /// sent, once per attempt; later polls pair their report with it.
+    fn begin_prefill(&self) {
+        let mut state = self.state.lock();
+        if state.prefill != PrefillState::Booked {
+            return;
+        }
+        let mut loads = self.loads.lock();
+        let load = loads
+            .get_mut(&(Stage::Prefill, self.prefill.clone()))
+            .expect("admitted prefill");
+        load.pending_prefill_requests -= 1;
+        load.publish(Stage::Prefill, &self.prefill);
+        state.prefill = PrefillState::Dispatched;
+    }
+
     fn finish_prefill(&self) {
         let mut state = self.state.lock();
-        if !state.prefill {
+        if state.prefill == PrefillState::Finished {
             return;
         }
         let mut loads = self.loads.lock();
         let key = (Stage::Prefill, self.prefill.clone());
         if let Some(load) = loads.get_mut(&key) {
             load.prefill_requests -= 1;
+            // A request that was never sent is still waiting work: it leaves
+            // that count too, and nothing the engine reported ever included it.
+            if state.prefill == PrefillState::Booked {
+                load.pending_prefill_requests -= 1;
+            }
             if let Some(tokens) = self.prefill_tokens {
                 load.active_prefill_tokens -= tokens;
             } else {
@@ -570,7 +639,7 @@ impl AttemptInner {
         if let Some(worker) = self.prefill_worker.lock().as_ref() {
             worker.decrement_load();
         }
-        state.prefill = false;
+        state.prefill = PrefillState::Finished;
     }
 
     fn begin_decode(&self) {
@@ -720,6 +789,12 @@ impl PdAttempt {
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn decode_endpoint(&self) -> Option<PdEndpoint> {
         self.0.state.lock().decode_endpoint.clone()
+    }
+    /// The Prefill request is about to be sent to its worker. Call it right
+    /// before every dispatch of the request, so the worker's load report is
+    /// never paired with a request it has not seen.
+    pub fn begin_prefill(&self) {
+        self.0.begin_prefill();
     }
     pub fn finish_prefill(&self) {
         self.0.finish_prefill();

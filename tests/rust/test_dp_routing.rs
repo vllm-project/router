@@ -1462,4 +1462,109 @@ mod dp_e2e_tests {
         prefill_worker.stop().await;
         decode_worker.stop().await;
     }
+
+    /// The regular router's monitor hands each worker's sample to the policy
+    /// with the worker it belongs to. Two workers answer `/get_load`, one with
+    /// other routers' traffic: with nothing of this router's on either, the
+    /// one reporting less must take every request. Without the samples the
+    /// two tie on the router's own counters and the choice is random.
+    #[tokio::test]
+    async fn power_of_two_reads_the_monitor_samples_in_regular_mode() {
+        use axum::{extract::State, http::Method, routing::get, routing::post, Json, Router};
+        use serde_json::{json, Value};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct Mock {
+            /// Requests taken by the worker that reports 7, and by the one that reports 0.
+            seven: AtomicUsize,
+            zero: AtomicUsize,
+            /// `/get_load` answers given, same order.
+            polls: [AtomicUsize; 2],
+            events: tokio::sync::Notify,
+        }
+
+        async fn report_seven(State(mock): State<Arc<Mock>>) -> Json<Value> {
+            mock.polls[0].fetch_add(1, Ordering::SeqCst);
+            mock.events.notify_one();
+            Json(json!({"load": 7}))
+        }
+
+        async fn report_zero(State(mock): State<Arc<Mock>>) -> Json<Value> {
+            mock.polls[1].fetch_add(1, Ordering::SeqCst);
+            mock.events.notify_one();
+            Json(json!({"load": 0}))
+        }
+
+        fn reply() -> Json<Value> {
+            Json(json!({
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }))
+        }
+
+        async fn chat_seven(State(mock): State<Arc<Mock>>) -> Json<Value> {
+            mock.seven.fetch_add(1, Ordering::SeqCst);
+            reply()
+        }
+
+        async fn chat_zero(State(mock): State<Arc<Mock>>) -> Json<Value> {
+            mock.zero.fetch_add(1, Ordering::SeqCst);
+            reply()
+        }
+
+        let mock = Arc::new(Mock::default());
+        let app = Router::new()
+            .route("/seven/health", get(|| async { "ok" }))
+            .route("/zero/health", get(|| async { "ok" }))
+            .route("/seven/get_load", get(report_seven))
+            .route("/zero/get_load", get(report_zero))
+            .route("/seven/v1/chat/completions", post(chat_seven))
+            .route("/zero/v1/chat/completions", post(chat_zero))
+            .with_state(mock.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut config =
+            make_regular_config(vec![format!("{base}/seven"), format!("{base}/zero")], 1);
+        config.policy = PolicyConfig::PowerOfTwo {
+            load_check_interval_secs: 5,
+        };
+        config.disable_retries = true;
+        config.disable_circuit_breaker = true;
+        let app_context = common::create_test_context(config);
+        let router: Arc<dyn vllm_router_rs::routers::RouterTrait> =
+            Arc::from(RouterFactory::create_router(&app_context).await.unwrap());
+
+        // Both workers answered twice, so the first round's samples are
+        // published: the monitor sleeps only after publishing every answer.
+        tokio::time::timeout(tokio::time::Duration::from_secs(10), async {
+            loop {
+                if mock.polls.iter().all(|p| p.load(Ordering::SeqCst) >= 2) {
+                    return;
+                }
+                mock.events.notified().await;
+            }
+        })
+        .await
+        .expect("the monitor never polled both workers");
+
+        let request = json!({"model": "test", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 4});
+        for _ in 0..16 {
+            let response = router
+                .route_transparent(None, "/v1/chat/completions", &Method::POST, request.clone())
+                .await;
+            assert_eq!(response.status().as_u16(), 200);
+        }
+        assert_eq!(
+            mock.seven.load(Ordering::SeqCst),
+            0,
+            "a request went to the worker reporting 7 while its peer reports 0"
+        );
+        assert_eq!(mock.zero.load(Ordering::SeqCst), 16);
+        server.abort();
+    }
 }

@@ -749,6 +749,122 @@ async fn grpc_pd_power_of_two_uses_local_prefill_load() {
     drop(held);
 }
 
+/// A P/D gauge as `PdLoadSample::publish` records it, labelled `worker` then
+/// `rank`. `None` when the series was never published.
+fn worker_gauge(name: &str, worker: &str) -> Option<f64> {
+    let prefix = format!("{name}{{worker=\"{worker}\",rank=\"aggregate\"}} ");
+    metrics()
+        .render()
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix).and_then(|n| n.parse().ok()))
+}
+
+/// A Prefill request the router has sent is dispatched work: while the worker
+/// holds it, the router's booking for it is occupancy, not a request waiting
+/// to be sent, which the worker's own load report could never have included.
+#[tokio::test]
+async fn grpc_pd_sent_prefill_is_no_longer_pending() {
+    use common::mock_vllm_rs::HoldGate;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let gate = HoldGate::hold_all();
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        hold: Some(gate.clone()),
+        finish_kv_transfer_params: Some(prefill_kv()),
+        ..Default::default()
+    })
+    .await;
+    let decode = MockVllmRsServer::spawn().await;
+    let router = Arc::new(pd_router(&prefill, &decode).await);
+    let first = {
+        let router = Arc::clone(&router);
+        tokio::spawn(async move { router.route_chat(None, &chat(false), None).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while prefill.captured().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        worker_gauge("vllm_router_pd_prefill_occupancy", &prefill.grpc_url),
+        Some(1.0)
+    );
+    assert_eq!(
+        worker_gauge("vllm_router_pd_pending_prefill_requests", &prefill.grpc_url),
+        Some(0.0),
+        "the request is on the worker, yet booked as waiting to be sent"
+    );
+
+    gate.release();
+    assert!(tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .unwrap()
+        .unwrap()
+        .status()
+        .is_success());
+    assert_eq!(
+        worker_gauge("vllm_router_pd_prefill_occupancy", &prefill.grpc_url),
+        Some(0.0)
+    );
+}
+
+/// NIXL push over gRPC sends P and D together once the first request has
+/// taught the router P's push identity. The second request's Prefill leaves
+/// in the same step as its Decode, and is booked as dispatched there.
+#[tokio::test]
+async fn grpc_pd_concurrent_sent_prefill_is_no_longer_pending() {
+    use common::mock_vllm_rs::HoldGate;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // The first Prefill goes through; the second waits at the worker.
+    let gate = HoldGate::new(1);
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        finish_kv_transfer_params: Some(push_kv()),
+        hold: Some(gate.clone()),
+        ..Default::default()
+    })
+    .await;
+    let decode = MockVllmRsServer::spawn().await;
+    let router = Arc::new(pd_router(&prefill, &decode).await);
+    router.pin_test_token_ids(vec![1, 2, 3]);
+    let response = router.route_chat(None, &chat(false), None).await;
+    assert!(response.status().is_success());
+    assert_eq!(prefill.captured().len(), 1);
+
+    let second = {
+        let router = Arc::clone(&router);
+        tokio::spawn(async move { router.route_chat(None, &chat(false), None).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while prefill.captured().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        worker_gauge("vllm_router_pd_prefill_occupancy", &prefill.grpc_url),
+        Some(1.0)
+    );
+    assert_eq!(
+        worker_gauge("vllm_router_pd_pending_prefill_requests", &prefill.grpc_url),
+        Some(0.0),
+        "the concurrent request is on the worker, yet booked as waiting to be sent"
+    );
+
+    gate.release();
+    assert!(tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .unwrap()
+        .status()
+        .is_success());
+}
+
 /// kv_aware on `grpc://` prefills scores the router's own token ids against
 /// each prefill's KV events, and sends a request to the prefill that already
 /// holds its prefix. The sources use the full-attention SHA256/CBOR contract.

@@ -112,8 +112,11 @@ impl PolicyRegistry {
         policy
     }
 
-    /// Called when a worker is removed
-    pub fn on_worker_removed(&self, model_id: &str) {
+    /// Called when a worker is removed: every policy instance forgets the
+    /// worker's URL, then the model's worker count is kept.
+    pub fn on_worker_removed(&self, model_id: &str, worker_url: &str) {
+        self.forget_worker(worker_url);
+
         let should_cleanup = {
             let mut counts = self.model_worker_counts.write().unwrap();
             if let Some(count) = counts.get_mut(model_id) {
@@ -300,6 +303,30 @@ impl PolicyRegistry {
         }
     }
 
+    /// Tell every policy instance that the worker at `worker_url` is gone.
+    ///
+    /// Like [`Self::finish_session`], this fans out to the default policy,
+    /// every per-model policy and the prefill/decode policies: the registry
+    /// does not know which instance was scoring the worker, and a policy
+    /// that keeps state per worker URL must not keep the departed worker's.
+    pub fn forget_worker(&self, worker_url: &str) {
+        self.default_policy.on_worker_removed(worker_url);
+
+        {
+            let policies = self.model_policies.read().unwrap();
+            for policy in policies.values() {
+                policy.on_worker_removed(worker_url);
+            }
+        }
+
+        if let Some(policy) = self.prefill_policy.read().unwrap().as_ref() {
+            policy.on_worker_removed(worker_url);
+        }
+        if let Some(policy) = self.decode_policy.read().unwrap().as_ref() {
+            policy.on_worker_removed(worker_url);
+        }
+    }
+
     /// Clear all policies (useful for testing). Policy rebuilds also drop
     /// every affinity binding recorded against the old policy set.
     pub fn clear(&self) {
@@ -393,14 +420,59 @@ mod tests {
         assert_eq!(registry.get_worker_counts().get("llama-3"), Some(&2));
 
         // Remove one worker - policy should remain
-        registry.on_worker_removed("llama-3");
+        registry.on_worker_removed("llama-3", "http://w1:8000");
         assert!(registry.get_policy("llama-3").is_some());
         assert_eq!(registry.get_worker_counts().get("llama-3"), Some(&1));
 
         // Remove last worker - policy should be cleaned up
-        registry.on_worker_removed("llama-3");
+        registry.on_worker_removed("llama-3", "http://w2:8000");
         assert!(registry.get_policy("llama-3").is_none());
         assert_eq!(registry.get_worker_counts().get("llama-3"), None);
+    }
+
+    /// Every policy instance that may have scored the worker forgets it when
+    /// it is removed: the default, a per-model policy, and the prefill and
+    /// decode policies. A replacement registered under the same URL is scored
+    /// on what the router knows about it, not on the departed worker's report.
+    #[test]
+    fn a_removed_worker_is_forgotten_by_every_policy() {
+        use crate::core::{BasicWorker, Worker, WorkerType};
+        let registry = PolicyRegistry::new(PolicyConfig::PowerOfTwo {
+            load_check_interval_secs: 60,
+        });
+        let url = "http://w1:8000";
+        let removed = BasicWorker::new(url.to_string(), WorkerType::Regular);
+        let peer = BasicWorker::new("http://w2:8000".to_string(), WorkerType::Regular);
+        let model_policy = registry.on_worker_added("m", Some("power_of_two"));
+        let prefill: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+        let decode: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+        registry.set_prefill_policy(Arc::clone(&prefill));
+        registry.set_decode_policy(Arc::clone(&decode));
+        let instances: Vec<Arc<dyn LoadBalancingPolicy>> =
+            vec![registry.get_default_policy(), model_policy, prefill, decode];
+        for policy in &instances {
+            policy.update_worker_load(&removed, Some(100));
+            policy.update_worker_load(&peer, Some(5));
+        }
+
+        registry.on_worker_removed("m", url);
+
+        let replacement = BasicWorker::new(url.to_string(), WorkerType::Regular);
+        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(replacement), Arc::new(peer)];
+        for policy in &instances {
+            let mut picked_replacement = 0;
+            for _ in 0..50 {
+                if policy.select_worker(&workers, None) == Some(0) {
+                    picked_replacement += 1;
+                }
+            }
+            assert_eq!(
+                picked_replacement,
+                50,
+                "{} still scores the replacement on the departed worker's report",
+                policy.name()
+            );
+        }
     }
 
     #[test]

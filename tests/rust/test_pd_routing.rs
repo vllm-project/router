@@ -89,6 +89,386 @@ mod test_pd_routing {
         (router, server)
     }
 
+    /// `power_of_two` over HTTP prefills that do not answer `/get_load` (stock
+    /// vLLM serves `/load` with `server_load`, not `/get_load` with `load`):
+    /// the poll must leave no sample, so selection runs on the router's own
+    /// in-flight counter. One prefill holds its request while the monitor
+    /// polls; the eight requests after that must all go to the idle one. The
+    /// mock reports what it saw, so the test waits for the held request and
+    /// for a poll after it instead of inferring them from timings.
+    #[tokio::test]
+    async fn pd_power_of_two_uses_local_prefill_load_when_the_load_poll_fails() {
+        use axum::{
+            extract::State,
+            http::{Method, StatusCode},
+            routing::get,
+            routing::post,
+            Json, Router,
+        };
+        use serde_json::{json, Value};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct Mock {
+            held: AtomicUsize,
+            idle: AtomicUsize,
+            probes: AtomicUsize,
+            events: tokio::sync::Notify,
+        }
+
+        async fn prefill_idle(State(mock): State<Arc<Mock>>) -> Json<Value> {
+            mock.idle.fetch_add(1, Ordering::SeqCst);
+            mock.events.notify_one();
+            Json(json!({
+                "kv_transfer_params": {"remote_engine_id": "P", "do_remote_prefill": true},
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }))
+        }
+
+        async fn prefill_held(State(mock): State<Arc<Mock>>) {
+            mock.held.fetch_add(1, Ordering::SeqCst);
+            mock.events.notify_one();
+            std::future::pending::<()>().await
+        }
+
+        /// No `/get_load` on stock vLLM: the monitor's probe gets a 404.
+        async fn probe(State(mock): State<Arc<Mock>>) -> StatusCode {
+            mock.probes.fetch_add(1, Ordering::SeqCst);
+            mock.events.notify_one();
+            StatusCode::NOT_FOUND
+        }
+
+        async fn decode() -> Json<Value> {
+            Json(json!({
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }))
+        }
+
+        /// Wait until the mock has seen what `condition` describes.
+        async fn wait_until(mock: &Arc<Mock>, condition: impl Fn(&Mock) -> bool) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if condition(mock) {
+                        return;
+                    }
+                    mock.events.notified().await;
+                }
+            })
+            .await
+            .expect("the mock never observed the expected request");
+        }
+
+        let mock = Arc::new(Mock::default());
+        let app = Router::new()
+            .route("/held/health", get(|| async { "ok" }))
+            .route("/idle/health", get(|| async { "ok" }))
+            .route("/d/health", get(|| async { "ok" }))
+            .route("/held/get_load", get(probe))
+            .route("/idle/get_load", get(probe))
+            .route("/d/get_load", get(probe))
+            .route("/held/v1/chat/completions", post(prefill_held))
+            .route("/idle/v1/chat/completions", post(prefill_idle))
+            .route("/d/v1/chat/completions", post(decode))
+            .with_state(mock.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let config = RouterConfig {
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![
+                    (format!("{base}/held"), None),
+                    (format!("{base}/idle"), None),
+                ],
+                decode_urls: vec![format!("{base}/d")],
+                prefill_policy: Some(PolicyConfig::PowerOfTwo {
+                    load_check_interval_secs: 5,
+                }),
+                decode_policy: None,
+                discovery_address: None,
+            },
+            policy: PolicyConfig::Random,
+            kv_connector: vllm_router_rs::config::KvConnector::Nixl,
+            disable_retries: true,
+            disable_circuit_breaker: true,
+            worker_startup_timeout_secs: 5,
+            // Poll interval of the P/D load monitor.
+            worker_startup_check_interval_secs: 1,
+            ..RouterConfig::default()
+        };
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let context = Arc::new(
+            vllm_router_rs::server::AppContext::new(config, client, 64, None, vec![]).unwrap(),
+        );
+        let router: Arc<dyn vllm_router_rs::routers::RouterTrait> =
+            Arc::from(RouterFactory::create_router(&context).await.unwrap());
+
+        let request = json!({"model": "test", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 4});
+
+        // One request at a time until one lands on the held prefill; the ones
+        // before it finish on the idle prefill. The mock says which one took
+        // each request.
+        let mut held = None;
+        for _ in 0..32 {
+            let held_before = mock.held.load(Ordering::SeqCst);
+            let mut pending = Box::pin(router.route_transparent(
+                None,
+                "/v1/chat/completions",
+                &Method::POST,
+                request.clone(),
+            ));
+            // The mock reports which prefill took the request while it is in
+            // flight; the held prefill never answers.
+            let taken_by_held = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    tokio::select! {
+                        response = &mut pending => {
+                            assert_eq!(response.status(), StatusCode::OK);
+                            return false;
+                        }
+                        () = mock.events.notified() => {
+                            if mock.held.load(Ordering::SeqCst) > held_before {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("no prefill took the request");
+            if taken_by_held {
+                held = Some(pending);
+                break;
+            }
+        }
+        let held = held.expect("no request reached the held prefill");
+        assert_eq!(mock.held.load(Ordering::SeqCst), 1);
+        let idle_before = mock.idle.load(Ordering::SeqCst);
+
+        // One request sits on the held prefill. Wait for the monitor's next
+        // poll, which the mock sees: a poll that records "0" for a worker that
+        // did not answer would hide that request from the next decisions.
+        let probes_before = mock.probes.load(Ordering::SeqCst);
+        wait_until(&mock, |seen| {
+            seen.probes.load(Ordering::SeqCst) > probes_before
+        })
+        .await;
+        assert_eq!(mock.held.load(Ordering::SeqCst), 1);
+
+        // One at a time, as in the gRPC twin: every request that lands on the
+        // idle prefill finishes before the next decision, so the held prefill
+        // (one request in flight) must never be the lighter one.
+        for _ in 0..8 {
+            let response = router
+                .route_transparent(None, "/v1/chat/completions", &Method::POST, request.clone())
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert_eq!(
+            mock.held.load(Ordering::SeqCst),
+            1,
+            "the held prefill was picked again although it already serves a request"
+        );
+        assert_eq!(mock.idle.load(Ordering::SeqCst), idle_before + 8);
+        drop(held);
+        server.abort();
+    }
+
+    /// Two workers of one stage answer `/get_load`: one reports other routers'
+    /// traffic, the other reports nothing. With nothing of this router's on
+    /// either, the one reporting less must take every request. Without the
+    /// samples, or if they reached the other stage's policy, the two tie on
+    /// the router's own counters and the choice is random.
+    async fn assert_samples_reach_the_stage_policy(prefill_stage: bool) {
+        use axum::{
+            extract::State,
+            http::{Method, StatusCode},
+            routing::get,
+            routing::post,
+            Json, Router,
+        };
+        use serde_json::{json, Value};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct Mock {
+            /// Requests taken by the worker that reports 7, and by the one that reports 0.
+            busy: AtomicUsize,
+            idle: AtomicUsize,
+            /// `/get_load` answers given, same order.
+            polls: [AtomicUsize; 2],
+            events: tokio::sync::Notify,
+        }
+
+        async fn report_seven(State(mock): State<Arc<Mock>>) -> Json<Value> {
+            mock.polls[0].fetch_add(1, Ordering::SeqCst);
+            mock.events.notify_one();
+            Json(json!({"load": 7}))
+        }
+
+        async fn report_zero(State(mock): State<Arc<Mock>>) -> Json<Value> {
+            mock.polls[1].fetch_add(1, Ordering::SeqCst);
+            mock.events.notify_one();
+            Json(json!({"load": 0}))
+        }
+
+        fn prefill_reply() -> Json<Value> {
+            Json(json!({
+                "kv_transfer_params": {"remote_engine_id": "P", "do_remote_prefill": true},
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }))
+        }
+
+        fn decode_reply() -> Json<Value> {
+            Json(json!({
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }))
+        }
+
+        macro_rules! take {
+            ($name:ident, $counter:ident, $reply:ident) => {
+                async fn $name(State(mock): State<Arc<Mock>>) -> Json<Value> {
+                    mock.$counter.fetch_add(1, Ordering::SeqCst);
+                    $reply()
+                }
+            };
+        }
+        take!(prefill_busy, busy, prefill_reply);
+        take!(prefill_idle, idle, prefill_reply);
+        take!(decode_busy, busy, decode_reply);
+        take!(decode_idle, idle, decode_reply);
+        async fn prefill_plain() -> Json<Value> {
+            prefill_reply()
+        }
+        async fn decode_plain() -> Json<Value> {
+            decode_reply()
+        }
+
+        let mock = Arc::new(Mock::default());
+        let (busy, idle, plain) = if prefill_stage {
+            (post(prefill_busy), post(prefill_idle), post(decode_plain))
+        } else {
+            (post(decode_busy), post(decode_idle), post(prefill_plain))
+        };
+        let app = Router::new()
+            .route("/seven/health", get(|| async { "ok" }))
+            .route("/zero/health", get(|| async { "ok" }))
+            .route("/other/health", get(|| async { "ok" }))
+            .route("/seven/get_load", get(report_seven))
+            .route("/zero/get_load", get(report_zero))
+            .route("/seven/v1/chat/completions", busy)
+            .route("/zero/v1/chat/completions", idle)
+            .route("/other/v1/chat/completions", plain)
+            .with_state(mock.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let power_of_two = || PolicyConfig::PowerOfTwo {
+            load_check_interval_secs: 5,
+        };
+        let (prefill_urls, decode_urls, prefill_policy, decode_policy) = if prefill_stage {
+            (
+                vec![
+                    (format!("{base}/seven"), None),
+                    (format!("{base}/zero"), None),
+                ],
+                vec![format!("{base}/other")],
+                Some(power_of_two()),
+                None,
+            )
+        } else {
+            (
+                vec![(format!("{base}/other"), None)],
+                vec![format!("{base}/seven"), format!("{base}/zero")],
+                None,
+                Some(power_of_two()),
+            )
+        };
+        let config = RouterConfig {
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls,
+                decode_urls,
+                prefill_policy,
+                decode_policy,
+                discovery_address: None,
+            },
+            policy: PolicyConfig::Random,
+            kv_connector: vllm_router_rs::config::KvConnector::Nixl,
+            disable_retries: true,
+            disable_circuit_breaker: true,
+            worker_startup_timeout_secs: 5,
+            // Poll interval of the P/D load monitor.
+            worker_startup_check_interval_secs: 1,
+            ..RouterConfig::default()
+        };
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let context = Arc::new(
+            vllm_router_rs::server::AppContext::new(config, client, 64, None, vec![]).unwrap(),
+        );
+        let router: Arc<dyn vllm_router_rs::routers::RouterTrait> =
+            Arc::from(RouterFactory::create_router(&context).await.unwrap());
+
+        // Both workers answered twice, so the first round's samples are
+        // published: the monitor sleeps only after publishing every answer.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if mock.polls.iter().all(|p| p.load(Ordering::SeqCst) >= 2) {
+                    return;
+                }
+                mock.events.notified().await;
+            }
+        })
+        .await
+        .expect("the monitor never polled both workers");
+
+        let request = json!({"model": "test", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 4});
+        for _ in 0..16 {
+            let response = router
+                .route_transparent(None, "/v1/chat/completions", &Method::POST, request.clone())
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert_eq!(
+            mock.busy.load(Ordering::SeqCst),
+            0,
+            "a request went to the worker reporting 7 while its peer reports 0"
+        );
+        assert_eq!(mock.idle.load(Ordering::SeqCst), 16);
+        server.abort();
+    }
+
+    /// The monitor's samples reach the policy that scores the prefill stage.
+    #[tokio::test]
+    async fn pd_load_samples_reach_the_prefill_policy() {
+        assert_samples_reach_the_stage_policy(true).await;
+    }
+
+    /// The same for the decode stage, whose deferred commitment consults the
+    /// decode policy at dispatch.
+    #[tokio::test]
+    async fn pd_load_samples_reach_the_decode_policy() {
+        assert_samples_reach_the_stage_policy(false).await;
+    }
+
     #[tokio::test]
     async fn test_pd_usage_through_sequential_and_nixl_push_router() {
         use axum::{
