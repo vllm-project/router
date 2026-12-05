@@ -166,18 +166,26 @@ async fn kv_prefetch(
             .into_response();
     }
 
-    // 与推理同一份 worker 集合 + policy 实例选路
-    let workers: Vec<Arc<dyn Worker>> = state
-        .context
-        .worker_registry
-        .get_all()
-        .into_iter()
-        .filter(|w| w.is_available())
-        .collect();
+    // PD 分离模式下预取只能落 prefill 节点:UCM 预取服务部署在 P 上,
+    // 选中 D 会向未部署 UCM 的主机发请求(连接失败/404)。
+    // 与推理的 prefill 阶段保持同一 worker 集合与 policy。
+    let is_pd = state.context.router_config.mode.is_pd_mode();
+    let workers: Vec<Arc<dyn Worker>> = if is_pd {
+        state.context.worker_registry.get_prefill_workers()
+    } else {
+        state.context.worker_registry.get_all()
+    }
+    .into_iter()
+    .filter(|w| w.is_available())
+    .collect();
     if workers.is_empty() {
         return (StatusCode::SERVICE_UNAVAILABLE, "No available workers").into_response();
     }
-    let policy = state.context.policy_registry.get_default_policy();
+    let policy = if is_pd {
+        state.context.policy_registry.get_prefill_policy()
+    } else {
+        state.context.policy_registry.get_default_policy()
+    };
     let idx = match policy.select_worker_with_headers(&workers, None, Some(&request_headers)) {
         Some(i) => i,
         None => {
