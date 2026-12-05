@@ -11,9 +11,9 @@ use vllm_router_rs::core::{
     BasicWorker, DPAwareWorker, HealthConfig, Worker, WorkerRegistry, WorkerType,
 };
 
-fn assert_health_metric(handle: &PrometheusHandle, url: &str, expected: u8) {
+fn assert_health_metric(handle: &PrometheusHandle, slot: usize, expected: u8) {
     let metrics = handle.render();
-    let expected = format!("vllm_router_worker_health{{worker=\"{url}\"}} {expected}");
+    let expected = format!("vllm_router_worker_health{{worker=\"{slot}\"}} {expected}");
     assert!(
         metrics.lines().any(|line| line == expected),
         "Missing metric: {expected}\n{metrics}"
@@ -39,8 +39,8 @@ fn registration_exports_current_health() {
         registry.register(healthy.clone());
         registry.register(unhealthy.clone());
 
-        assert_health_metric(&handle, healthy.url(), 1);
-        assert_health_metric(&handle, unhealthy.url(), 0);
+        assert_health_metric(&handle, 0, 1);
+        assert_health_metric(&handle, 1, 0);
         assert!(healthy.is_healthy());
         assert!(!unhealthy.is_healthy());
     });
@@ -61,8 +61,8 @@ fn registration_exports_each_dp_rank() {
             )));
         }
 
-        assert_health_metric(&handle, "http://worker:8000@0", 1);
-        assert_health_metric(&handle, "http://worker:8000@1", 1);
+        assert_health_metric(&handle, 0, 1);
+        assert_health_metric(&handle, 1, 1);
     });
 }
 
@@ -88,7 +88,7 @@ async fn health_probes_preserve_thresholds_and_metrics() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     let worker = Arc::new(
-        BasicWorker::new(url.clone(), WorkerType::Regular).with_health_config(HealthConfig {
+        BasicWorker::new(url, WorkerType::Regular).with_health_config(HealthConfig {
             failure_threshold: 3,
             success_threshold: 2,
             ..HealthConfig::default()
@@ -103,26 +103,26 @@ async fn health_probes_preserve_thresholds_and_metrics() {
 
     for _ in 0..3 {
         worker.check_health_async().await.unwrap();
-        assert_health_metric(&handle, &url, 1);
+        assert_health_metric(&handle, 0, 1);
     }
 
     healthy.store(false, Ordering::Relaxed);
     for _ in 0..2 {
         assert!(worker.check_health_async().await.is_err());
         assert!(worker.is_healthy());
-        assert_health_metric(&handle, &url, 1);
+        assert_health_metric(&handle, 0, 1);
     }
     assert!(worker.check_health_async().await.is_err());
     assert!(!worker.is_healthy());
-    assert_health_metric(&handle, &url, 0);
+    assert_health_metric(&handle, 0, 0);
 
     healthy.store(true, Ordering::Relaxed);
     worker.check_health_async().await.unwrap();
     assert!(!worker.is_healthy());
-    assert_health_metric(&handle, &url, 0);
+    assert_health_metric(&handle, 0, 0);
     worker.check_health_async().await.unwrap();
     assert!(worker.is_healthy());
-    assert_health_metric(&handle, &url, 1);
+    assert_health_metric(&handle, 0, 1);
 
     server.abort();
 }

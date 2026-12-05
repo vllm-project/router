@@ -5,6 +5,35 @@ The vLLM Router supports multiple load balancing policies for distributing reque
 Worker URLs may be `http(s)://` or `grpc://`. Examples below use HTTP;
 the policy is the same for `grpc://host:port`.
 
+The `worker` label on `vllm_router_worker_load` is a process-local numeric slot.
+Use `GET /list_workers` on the same Router to find the current slot for a URL.
+For example, `"worker_load_slots":{"http://worker-a:8000":0}` corresponds to
+`vllm_router_worker_load{worker="0"}`. The response also includes the existing
+`urls` list. Removing a worker resets its gauge to zero and frees the slot for
+reuse. Dashboards that filter this gauge by URL need to use the slot label;
+a slot can represent different workers over time.
+
+`vllm_router_policy_decisions_total{policy,worker}` uses the same slots. Its
+counter accumulates across slot reuse. Use the increase over a time window to
+count selections. Each successful policy choice counts once, including each
+separately selected prefill or decode stage. A provisional decode choice does
+not run a policy. A selection without a live slot uses `worker="unregistered"`.
+
+`vllm_router_processed_requests_total{worker}` also uses the registration slot.
+It counts the same policy paths as before. For example, round-robin increments
+both counters, while the single-healthy-worker shortcut in power-of-two increments
+only the decision counter. Update any URL filters on the processed counter to
+use the slot from `/list_workers`.
+
+Health, circuit breaker state, outcomes and transitions, and the HTTP
+`vllm_router_running_requests` gauge also use the slot as their `worker` label.
+Update URL-based filters on those metrics. On removal, health and breaker state
+become `NaN` until the next registration, and tracked running requests drop to
+zero. Replacing a worker at the same URL keeps its outstanding load until those
+requests finish. Only the current instance publishes status. Late breaker
+outcomes and transitions use `worker="unregistered"`. Breaker counters, like
+policy counters, accumulate across slot reuse.
+
 ## Available Policies
 
 | Policy | Best For | Session Affinity | Load Aware |

@@ -15,7 +15,6 @@ use super::hash_key;
 use super::LoadBalancingPolicy;
 use super::RequestHeaders;
 use crate::core::Worker;
-use crate::metrics::RouterMetrics;
 
 /// Number of virtual nodes per physical worker (for better load distribution)
 pub const VIRTUAL_NODES_PER_WORKER: u32 = 160;
@@ -372,8 +371,7 @@ impl LoadBalancingPolicy for ConsistentHashPolicy {
                     "CONSISTENT_HASH_DEBUG: Hash ring empty, falling back to worker: {}",
                     worker_url
                 );
-                RouterMetrics::record_processed_request(worker_url);
-                RouterMetrics::record_policy_decision(self.name(), worker_url);
+                workers[fallback_idx].record_processed_policy_decision(self.name());
                 return Some(fallback_idx);
             }
         };
@@ -414,8 +412,7 @@ impl LoadBalancingPolicy for ConsistentHashPolicy {
 
                     // Increment processed counter
                     workers[idx].increment_processed();
-                    RouterMetrics::record_processed_request(worker_url);
-                    RouterMetrics::record_policy_decision(self.name(), worker_url);
+                    workers[idx].record_processed_policy_decision(self.name());
 
                     Some(idx)
                 } else {
@@ -425,11 +422,9 @@ impl LoadBalancingPolicy for ConsistentHashPolicy {
                         workers[idx].url()
                     );
                     let fallback_idx = healthy_indices[0];
-                    let worker_url = workers[fallback_idx].url();
 
                     workers[fallback_idx].increment_processed();
-                    RouterMetrics::record_processed_request(worker_url);
-                    RouterMetrics::record_policy_decision(self.name(), worker_url);
+                    workers[fallback_idx].record_processed_policy_decision(self.name());
 
                     Some(fallback_idx)
                 }
@@ -441,11 +436,9 @@ impl LoadBalancingPolicy for ConsistentHashPolicy {
                     target_worker_url
                 );
                 let fallback_idx = healthy_indices[0];
-                let worker_url = workers[fallback_idx].url();
 
                 workers[fallback_idx].increment_processed();
-                RouterMetrics::record_processed_request(worker_url);
-                RouterMetrics::record_policy_decision(self.name(), worker_url);
+                workers[fallback_idx].record_processed_policy_decision(self.name());
 
                 Some(fallback_idx)
             }
