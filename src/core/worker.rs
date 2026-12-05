@@ -291,6 +291,24 @@ impl Default for HealthConfig {
     }
 }
 
+impl From<&crate::config::HealthCheckConfig> for HealthConfig {
+    fn from(config: &crate::config::HealthCheckConfig) -> Self {
+        Self {
+            timeout_secs: config.timeout_secs,
+            check_interval_secs: config.check_interval_secs,
+            endpoint: config.endpoint.clone(),
+            failure_threshold: config.failure_threshold,
+            success_threshold: config.success_threshold,
+        }
+    }
+}
+
+/// Append a health path to an HTTP worker URL, stripping any internal rank suffix.
+pub(crate) fn worker_health_url(worker_url: &str, endpoint: &str) -> String {
+    let base = crate::backend::strip_dp_suffix(worker_url).trim_end_matches('/');
+    format!("{base}/{}", endpoint.trim_start_matches('/'))
+}
+
 /// Metadata associated with a worker
 #[derive(Debug, Clone)]
 pub struct WorkerMetadata {
@@ -513,9 +531,8 @@ impl Worker for BasicWorker {
 
         let health_result: Result<(), String> = match &self.metadata.connection_mode {
             ConnectionMode::Http => {
-                // Perform HTTP health check
-                let url = self.normalised_url()?;
-                let health_url = format!("{}{}", url, self.metadata.health_config.endpoint);
+                let health_url =
+                    worker_health_url(self.url(), &self.metadata.health_config.endpoint);
                 let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
 
                 // Use the shared client with a custom timeout for this request
@@ -1531,18 +1548,30 @@ mod tests {
 
     #[test]
     fn test_health_config_custom() {
-        let config = HealthConfig {
+        let config = HealthConfig::from(&crate::config::HealthCheckConfig {
             timeout_secs: 10,
-            check_interval_secs: 60,
+            check_interval_secs: 41,
             endpoint: "/healthz".to_string(),
             failure_threshold: 5,
             success_threshold: 3,
-        };
+        });
         assert_eq!(config.timeout_secs, 10);
-        assert_eq!(config.check_interval_secs, 60);
+        assert_eq!(config.check_interval_secs, 41);
         assert_eq!(config.endpoint, "/healthz");
         assert_eq!(config.failure_threshold, 5);
         assert_eq!(config.success_threshold, 3);
+    }
+
+    #[test]
+    fn worker_health_url_normalizes_paths_and_dp_suffix() {
+        assert_eq!(
+            worker_health_url("http://worker@[::1]:8000/prefix/@2", "/readyz"),
+            "http://worker@[::1]:8000/prefix/readyz"
+        );
+        assert_eq!(
+            worker_health_url("http://host:8000/prefix", "readyz"),
+            "http://host:8000/prefix/readyz"
+        );
     }
 
     // Test BasicWorker
