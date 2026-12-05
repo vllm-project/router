@@ -195,7 +195,7 @@ def test_pd_agentx_fits_all_pd_cases():
     assert sum(request["out"] for request in requests) == 19148
     longest = max(request["in"] + request["out"] for request in requests)
     assert longest == 62714
-    for policy in ("cache_aware", "kv_aware", "round_robin"):
+    for policy in ("cache_aware", "kv_aware"):
         case = case_loader.load_case(suite / "cases" / f"pd_disagg_{policy}.json")
         assert suite.parents[4] / case["runtime"]["trace_path"] == trace
         assert case["runtime"]["trace_type"] == "agentX"

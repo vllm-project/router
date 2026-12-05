@@ -106,7 +106,6 @@ cells have separate output files.
 | `pd_merge_kv_aware_affinity` | `kv_aware_aff` | `pd_merged` |
 | `pd_disagg_cache_aware` | `cache_aware` | `pd_disaggregated` |
 | `pd_disagg_kv_aware` | `kv_aware` | `pd_disaggregated` |
-| `pd_disagg_round_robin` | `round_robin` | `pd_disaggregated` |
 
 Result JSON includes `scenario`, `topology`, and `router_policy`. The existing
 `arm` field also identifies the routing policy for historical consumers.
@@ -115,8 +114,8 @@ missing or invalid scenario stay in the cell directory and are not copied to
 the results directory. The routing policy is never used as a scenario fallback.
 The dashboard uses policy and topology to retain historical merged series and
 match each disaggregated policy with a disaggregated cache-aware baseline.
-The PD workload targets at least 15% lower mean JCT, mean request latency, and
-mean TTFT for `kv_aware` relative to `cache_aware`. TPOT is a diagnostic
+The dashboard compares mean JCT, mean request latency, and mean TTFT for
+`kv_aware` relative to `cache_aware` on the PD workload. TPOT is a diagnostic
 metric.
 
 A cell must have successful requests and valid TTFT, TPOT, and JCT measurements
@@ -188,7 +187,7 @@ snapshot HTTP status codes before saving metrics.
 - Merged affinity cells require a nonzero regular-router counter:
   `vllm_router_prefix_routing_decisions_total{policy="kv_aware",stage="regular",outcome="sticky_hit"}`.
   Merged routing has no separate Decode-stage affinity counter.
-- `cache_aware` and `round_robin` cells skip both checks.
+- `cache_aware` cells skip both checks.
 
 Counts and diagnostic errors are recorded in `router_policy_checks`. Missing,
 zero, or invalid required counters fail the cell before dashboard publication,
@@ -231,8 +230,8 @@ use four co-located GPUs per job.
 - `router-policy-perf-e2e` selects `pd_merge and c8` and runs the three merged
   scenarios on `l4_4`.
 - `router-policy-pd-disagg-perf-e2e` selects `pd_disagg and c8` and runs
-  `cache_aware`, `kv_aware`, and `round_robin` sequentially in one `l4_4` job.
-  The three scenarios share a 180-minute timeout and artifact upload. The
+  `cache_aware` and `kv_aware` sequentially in one `l4_4` job.
+  The two scenarios share a 180-minute timeout and artifact upload. The
   timeout remains a budget; total runtime needs measurement on the actual
   four-L4 lane. Failures in either router policy job fail the Buildkite build.
 
@@ -246,7 +245,7 @@ case uses CPU offload.
 
 The CI image supplies `agentinfer==0.2.0`, vLLM 0.30.0, NIXL, and the Rust
 router. Merged cases use `data/tracelab-ci-uniform-28.jsonl` (eight sessions,
-28 requests). The three PD cases share `data/agentx-l4-pd-decode-c8.jsonl` (16
+28 requests). The two PD cases share `data/agentx-l4-pd-decode-c8.jsonl` (16
 source sessions, 34 source requests) with `trace_type=agentX`, `/v1/completions`,
 and `gap_scale=0.002`. They pin `sample_seed=4773` and use `task_waves=true`
 to run consecutive groups of eight from the replay plan. AgentInfer's
@@ -262,7 +261,7 @@ into the cell directory as `trace.jsonl`. This override does not affect the
 pinned PD cases. Downloads replace the cell's trace atomically, and failures
 stop the cell before GPU processes start. Local pytest runs use the same setup.
 
-Run the three PD scenarios with four CUDA GPUs that can hold the model,
+Run the two PD scenarios with four CUDA GPUs that can hold the model,
 12 GiB of KV cache per GPU, and runtime overhead (for example, four L4s).
 
 ```bash

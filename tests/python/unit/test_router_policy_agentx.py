@@ -34,7 +34,6 @@ SUITE = Path(__file__).parents[1] / "e2e/perf/router_policy"
         "pd_merge_kv_aware_affinity",
         "pd_disagg_cache_aware",
         "pd_disagg_kv_aware",
-        "pd_disagg_round_robin",
     )
 )
 def worker_case(request, monkeypatch, tmp_path):
