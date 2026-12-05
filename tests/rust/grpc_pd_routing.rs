@@ -895,7 +895,6 @@ async fn grpc_pd_prefill_bypass_uses_verified_decode_kv_and_retries_typed_refusa
     router
         .configure_prefill_bypass(PdPrefillBypassConfig {
             policy: Some(PdPrefillBypassPolicy::ShortSuffix),
-            max_tokens: 8,
             ..Default::default()
         })
         .unwrap();
@@ -924,7 +923,7 @@ async fn grpc_pd_prefill_bypass_uses_verified_decode_kv_and_retries_typed_refusa
         Some(json!({
             "do_remote_prefill": false,
             "do_remote_decode": false,
-            "max_local_prefill_tokens": 7,
+            "max_local_prefill_tokens": 23,
         }))
     );
 

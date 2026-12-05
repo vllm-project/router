@@ -225,23 +225,30 @@ mod test_pd_routing {
                     let direct_body = direct_body.clone();
                     move |Json(body): Json<Value>| async move {
                         let params = body["kv_transfer_params"].clone();
-                        let direct = params.get("max_local_prefill_tokens").is_some();
+                        let limit = params["max_local_prefill_tokens"].as_u64();
                         calls.lock().unwrap().push(("D", params));
-                        if !direct {
+                        let Some(limit) = limit else {
                             return Json(json!({"choices": [{"text": "answer"}]})).into_response();
-                        }
+                        };
                         let result = *decode_reply.lock().unwrap();
                         match result {
-                            DecodeReply::Tagged => (
-                                StatusCode::UNPROCESSABLE_ENTITY,
-                                [("x-vllm-error-code", "local_prefill_limit_exceeded")],
-                            )
-                                .into_response(),
+                            // Simulate an eviction between the Router estimate and the worker's check.
+                            DecodeReply::Tagged
+                                if limit < body["prompt"].as_array().unwrap().len() as u64 =>
+                            {
+                                (
+                                    StatusCode::UNPROCESSABLE_ENTITY,
+                                    [("x-vllm-error-code", "local_prefill_limit_exceeded")],
+                                )
+                                    .into_response()
+                            }
                             DecodeReply::Untagged => {
                                 StatusCode::UNPROCESSABLE_ENTITY.into_response()
                             }
                             DecodeReply::NoResponse => std::future::pending::<Response>().await,
-                            DecodeReply::Accepted => Json(direct_body).into_response(),
+                            DecodeReply::Tagged | DecodeReply::Accepted => {
+                                Json(direct_body).into_response()
+                            }
                             DecodeReply::Live => {
                                 let chunk = stream::iter([Ok::<_, Infallible>(
                                     axum::body::Bytes::from_static(b"data: [DONE]\n\n"),
@@ -349,7 +356,11 @@ mod test_pd_routing {
         publisher.restore(&prompt[..32], 16).await;
         let request =
             json!({"model": "mock-model", "prompt": prompt, "max_tokens": 8, "stream": false});
-        let direct = json!({"do_remote_prefill": false, "do_remote_decode": false, "max_local_prefill_tokens": 2047});
+        let direct = json!({
+            "do_remote_prefill": false,
+            "do_remote_decode": false,
+            "max_local_prefill_tokens": if busy_prefill { 32 } else { 23 },
+        });
 
         HttpBypassFixture {
             app,

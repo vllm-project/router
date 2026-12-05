@@ -42,6 +42,7 @@ use crate::routers::{header_utils, RouterTrait};
 const PREFILL_CAPACITY_REFRESH: Duration = Duration::from_secs(5);
 const PREFILL_CAPACITY_MAX_AGE: Duration =
     PREFILL_CAPACITY_REFRESH.saturating_add(Duration::from_secs(1));
+const PREFILL_CAPACITY_BODY_LIMIT_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -219,40 +220,42 @@ impl PrefillBypass {
     }
 
     fn within_limit(&self, estimate: PrefillEstimate) -> bool {
-        estimate.remaining_tokens < estimate.prompt_tokens
-            && estimate.remaining_tokens < self.config.max_tokens
+        estimate.remaining_tokens < self.token_ceiling(estimate.prompt_tokens)
     }
 
-    fn transfer_params(&self) -> Value {
-        // Convert the exclusive threshold to the worker's inclusive maximum.
-        // A threshold of one only permits a full cache hit.
-        local_params(self.config.max_tokens - 1)
+    fn token_ceiling(&self, prompt_tokens: usize) -> usize {
+        self.config.max_tokens.min(prompt_tokens)
     }
 
-    /// Check the caller's verified local KV and load observed at dispatch.
-    /// Load counts exclude this request's own reservations.
-    fn allows(
+    /// Return the inclusive token limit for the worker using the dispatch-time load.
+    fn dispatch_limit(
         &self,
         estimate: PrefillEstimate,
         decode_idle: bool,
         prefill_token_ratio: Option<f64>,
-    ) -> bool {
-        if !decode_idle || !self.within_limit(estimate) {
-            return false;
+    ) -> Option<usize> {
+        use PdPrefillBypassPolicy::{BusyPrefill, ShortSuffix, ShortSuffixOrBusyPrefill};
+
+        if !decode_idle {
+            return None;
         }
-        let suffix = (estimate.remaining_tokens as f64)
-            < self.config.max_ratio * estimate.prompt_tokens as f64;
         let busy = self
             .config
             .p_busy_token_ratio
             .zip(prefill_token_ratio)
             .is_some_and(|(threshold, ratio)| ratio > threshold);
-        match self.config.policy {
-            Some(PdPrefillBypassPolicy::ShortSuffix) => suffix,
-            Some(PdPrefillBypassPolicy::BusyPrefill) => busy,
-            Some(PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill) => suffix || busy,
-            None => false,
-        }
+        let ceiling = self.token_ceiling(estimate.prompt_tokens);
+        let limit = match self.config.policy {
+            Some(BusyPrefill | ShortSuffixOrBusyPrefill) if busy => ceiling,
+            Some(ShortSuffix | ShortSuffixOrBusyPrefill) => {
+                // An integer suffix strictly below the ratio bound is below its ceiling.
+                let suffix = (self.config.max_ratio * estimate.prompt_tokens as f64).ceil();
+                ceiling.min(suffix as usize)
+            }
+            _ => return None,
+        };
+        let limit = limit.checked_sub(1)?;
+        (estimate.remaining_tokens <= limit).then_some(limit)
     }
 }
 
@@ -657,17 +660,21 @@ impl VllmPDRouter {
             .into_iter()
             .find(|worker| self.use_discovery || Arc::ptr_eq(worker, decode))?;
         let prefill_endpoint = PdEndpoint::for_worker(prefill);
-        let allows = |loads: &Loads| {
-            state.local_prefill_revision(worker.as_ref()) == Some(revision)
-                && load_allows(
-                    feature,
-                    loads,
-                    prefill_capacity().map(|capacity| (&prefill_endpoint, capacity)),
-                    &endpoint,
-                    reservation,
-                    estimate,
-                    attempt.prefill_token_charge(),
-                )
+        let mut dispatch_limit = None;
+        let mut allows = |loads: &Loads| {
+            if state.local_prefill_revision(worker.as_ref()) != Some(revision) {
+                return false;
+            }
+            dispatch_limit = load_dispatch_limit(
+                feature,
+                loads,
+                prefill_capacity().map(|capacity| (&prefill_endpoint, capacity)),
+                &endpoint,
+                reservation,
+                estimate,
+                attempt.prefill_token_charge(),
+            );
+            dispatch_limit.is_some()
         };
         if let Some(commit) = commit {
             // Only the rank whose local KV was checked can take this commitment.
@@ -685,7 +692,7 @@ impl VllmPDRouter {
         }
 
         let start = Instant::now();
-        let params = feature.transfer_params();
+        let params = local_params(dispatch_limit?);
         attempt.finish_prefill();
         attempt.begin_decode();
         let dispatch_duration;
@@ -804,26 +811,27 @@ async fn query_prefill_capacity(
         let request = get(&format!("{base}/{path}"));
         async move {
             let response = request.send().await.ok()?;
-            response
-                .status()
-                .is_success()
-                .then_some(response)?
-                .text()
+            let response = response.status().is_success().then_some(response)?;
+            match read_response_body(response, PREFILL_CAPACITY_BODY_LIMIT_BYTES)
                 .await
-                .ok()
+                .ok()?
+            {
+                ResponseBody::Buffered(body) => Some(body),
+                ResponseBody::Passthrough(_) => None,
+            }
         }
     };
     tokio::time::timeout(CONTROL_TIMEOUT, async {
         if let Some(capacity) = probe("get_server_info")
             .await
-            .and_then(|body| serde_json::from_str::<PrefillCapacity>(&body).ok())
+            .and_then(|body| serde_json::from_slice::<PrefillCapacity>(&body).ok())
             .and_then(|info| info.max_num_batched_tokens)
             .filter(|&tokens| tokens > 0)
         {
             return Some(capacity);
         }
         let body = probe("server_info?config_format=json").await?;
-        serde_json::from_str::<Value>(&body)
+        serde_json::from_slice::<Value>(&body)
             .ok()?
             .pointer("/vllm_config/scheduler_config/max_num_batched_tokens")
             .and_then(Value::as_u64)
@@ -859,7 +867,7 @@ impl DecodeReservation {
     }
 }
 
-fn load_allows(
+fn load_dispatch_limit(
     feature: &PrefillBypass,
     loads: &Loads,
     prefill: Option<(&PdEndpoint, u64)>,
@@ -867,7 +875,7 @@ fn load_allows(
     reservation: DecodeReservation,
     estimate: PrefillEstimate,
     own_prefill_tokens: Option<u64>,
-) -> bool {
+) -> Option<usize> {
     let decode_idle = reservation.is_idle(loads, decode);
     // A missing charge for this request does not obscure known work from others.
     let prefill_token_ratio = prefill.and_then(|(endpoint, capacity)| {
@@ -880,7 +888,7 @@ fn load_allows(
             .flatten()
             .map(|tokens| tokens as f64 / capacity as f64)
     });
-    feature.allows(estimate, decode_idle, prefill_token_ratio)
+    feature.dispatch_limit(estimate, decode_idle, prefill_token_ratio)
 }
 
 async fn prepare_estimate(
@@ -1050,7 +1058,8 @@ mod tests {
 
     #[tokio::test]
     async fn server_info_reads_prefill_batch_budget() {
-        use axum::{routing::get, Json, Router};
+        use axum::{body::Bytes, routing::get, Json, Router};
+        use std::convert::Infallible;
 
         let app = Router::new()
             .route(
@@ -1058,7 +1067,7 @@ mod tests {
                 get(|| async { Json(serde_json::json!({ "max_batched_tokens": 4096 })) }),
             )
             .route(
-                "/{worker}/server_info",
+                "/fallback/server_info",
                 get(|| async {
                     Json(serde_json::json!({
                         "vllm_config": {
@@ -1066,15 +1075,40 @@ mod tests {
                         }
                     }))
                 }),
+            )
+            .route(
+                "/large/get_server_info",
+                get(|| async {
+                    format!(
+                        r#"{{"max_batched_tokens":4096}}{}"#,
+                        " ".repeat(PREFILL_CAPACITY_BODY_LIMIT_BYTES),
+                    )
+                }),
+            )
+            .route(
+                "/chunked/server_info",
+                get(|| async {
+                    Body::from_stream(stream::iter([
+                        Ok::<_, Infallible>(Bytes::from_static(
+                            br#"{"vllm_config":{"scheduler_config":{"max_num_batched_tokens":8192}}}"#,
+                        )),
+                        Ok(Bytes::from(vec![b' '; PREFILL_CAPACITY_BODY_LIMIT_BYTES])),
+                    ]))
+                }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = reqwest::Client::new();
-        for (worker, budget) in [("primary", 4096), ("fallback", 8192)] {
+        for (worker, budget) in [
+            ("primary", Some(4096)),
+            ("fallback", Some(8192)),
+            ("large", None),
+            ("chunked", None),
+        ] {
             let capacity =
                 query_prefill_capacity(&format!("{base}/{worker}"), |url| client.get(url)).await;
-            assert_eq!(capacity, Some(budget), "{worker}");
+            assert_eq!(capacity, budget, "{worker}");
         }
         server.abort();
     }
@@ -1088,20 +1122,22 @@ mod tests {
         config = PdPrefillBypassConfig::default();
         config.policy = Some(PdPrefillBypassPolicy::ShortSuffix);
         let bypass = PrefillBypass::from_config(config).unwrap().unwrap();
-        assert_eq!(bypass.transfer_params()[LIMIT_FIELD], 2047);
         let mut estimate = PrefillEstimate {
             prompt_tokens: 10_000,
             remaining_tokens: 2047,
         };
-        assert!(bypass.allows(estimate, true, None));
-        assert!(!bypass.allows(estimate, false, None));
+        assert_eq!(bypass.dispatch_limit(estimate, true, None), Some(2047));
+        assert_eq!(bypass.dispatch_limit(estimate, false, None), None);
         estimate.remaining_tokens = 2048;
-        assert!(!bypass.allows(estimate, true, None));
+        assert_eq!(bypass.dispatch_limit(estimate, true, None), None);
         estimate.prompt_tokens = 1000;
         estimate.remaining_tokens = 699;
-        assert!(bypass.allows(estimate, true, None));
+        assert_eq!(bypass.dispatch_limit(estimate, true, None), Some(699));
         estimate.remaining_tokens = 700;
-        assert!(!bypass.allows(estimate, true, None));
+        assert_eq!(bypass.dispatch_limit(estimate, true, None), None);
+        estimate.prompt_tokens = 33;
+        estimate.remaining_tokens = 23;
+        assert_eq!(bypass.dispatch_limit(estimate, true, None), Some(23));
         config.max_tokens = 0;
         assert!(PrefillBypass::from_config(config).is_err());
     }
@@ -1150,11 +1186,11 @@ mod tests {
 
     #[test]
     fn policy_respects_ratio_load_and_hard_limit() {
-        let allows = |config, estimate, ratio| {
+        let limit = |config, estimate, ratio| {
             PrefillBypass::from_config(config)
                 .unwrap()
                 .unwrap()
-                .allows(estimate, true, ratio)
+                .dispatch_limit(estimate, true, ratio)
         };
         let mut config = PdPrefillBypassConfig {
             policy: Some(PdPrefillBypassPolicy::ShortSuffix),
@@ -1166,23 +1202,26 @@ mod tests {
             prompt_tokens: 400,
             remaining_tokens: 99,
         };
-        assert!(allows(config, estimate, None));
+        assert_eq!(limit(config, estimate, None), Some(99));
         estimate.remaining_tokens = 150;
-        assert!(!allows(config, estimate, Some(0.9)));
+        assert_eq!(limit(config, estimate, Some(0.9)), None);
         config.policy = Some(PdPrefillBypassPolicy::BusyPrefill);
-        assert!(!allows(config, estimate, Some(0.8)));
-        assert!(allows(config, estimate, Some(0.9)));
-        assert!(!allows(config, estimate, None));
+        assert_eq!(limit(config, estimate, Some(0.8)), None);
+        assert_eq!(limit(config, estimate, Some(0.9)), Some(255));
+        assert_eq!(limit(config, estimate, None), None);
         config.policy = Some(PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill);
-        assert!(allows(config, estimate, Some(0.9)));
+        assert_eq!(limit(config, estimate, Some(0.9)), Some(255));
         estimate.remaining_tokens = 99;
-        assert!(allows(config, estimate, None));
+        assert_eq!(limit(config, estimate, None), Some(99));
         estimate.remaining_tokens = 255;
-        assert!(allows(config, estimate, Some(0.9)));
+        assert_eq!(limit(config, estimate, Some(0.9)), Some(255));
         estimate.remaining_tokens = 256;
-        assert!(!allows(config, estimate, Some(0.9)));
+        assert_eq!(limit(config, estimate, Some(0.9)), None);
         estimate.remaining_tokens = estimate.prompt_tokens;
-        assert!(!allows(config, estimate, Some(0.9)));
+        assert_eq!(limit(config, estimate, Some(0.9)), None);
+        estimate.prompt_tokens = 33;
+        estimate.remaining_tokens = 32;
+        assert_eq!(limit(config, estimate, Some(0.9)), Some(32));
     }
 
     #[test]
@@ -1198,10 +1237,9 @@ mod tests {
             prompt_tokens: 16,
             remaining_tokens: 0,
         };
-        assert!(bypass.allows(estimate, true, None));
-        assert_eq!(bypass.transfer_params()[LIMIT_FIELD], 0);
+        assert_eq!(bypass.dispatch_limit(estimate, true, None), Some(0));
         estimate.remaining_tokens = 1;
-        assert!(!bypass.allows(estimate, true, None));
+        assert_eq!(bypass.dispatch_limit(estimate, true, None), None);
     }
 
     #[test]
@@ -1317,7 +1355,7 @@ mod tests {
             );
             let allowed = || {
                 let check = |loads: &Loads| {
-                    load_allows(
+                    load_dispatch_limit(
                         &bypass,
                         loads,
                         None,
@@ -1326,6 +1364,7 @@ mod tests {
                         estimate,
                         attempt.prefill_token_charge(),
                     )
+                    .is_some()
                 };
                 match reservation {
                     DecodeReservation::Deferred => {
@@ -1376,7 +1415,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let allowed = |attempt: &PdAttempt| {
-            load_allows(
+            load_dispatch_limit(
                 &bypass,
                 &ledger.snapshot(),
                 Some((&endpoint, 10)),
@@ -1388,6 +1427,7 @@ mod tests {
                 },
                 attempt.prefill_token_charge(),
             )
+            .is_some()
         };
 
         let attempt = admit(&ledger, &endpoint, Some(9), false);
