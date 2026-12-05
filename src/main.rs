@@ -2,6 +2,7 @@
 
 use clap::{ArgAction, Parser, ValueEnum};
 use std::collections::HashMap;
+use std::num::NonZeroU16;
 use vllm_router_rs::config::{
     CircuitBreakerConfig, ConfigError, ConfigResult, ConnectionMode, DiscoveryConfig,
     HealthCheckConfig, HistoryBackend, KvConnector, MetricsConfig, PolicyConfig,
@@ -121,6 +122,10 @@ struct CliArgs {
     /// List of worker URLs (`http(s)://` reverse-proxy, or `grpc://` Inference)
     #[arg(long, num_args = 0..)]
     worker_urls: Vec<String>,
+
+    /// Shared HTTP metrics port on gRPC worker hosts; omit to disable scraping
+    #[arg(long)]
+    grpc_worker_metrics_port: Option<NonZeroU16>,
 
     /// Load balancing policy to use. kv_aware uses stage-specific load profiles in PD mode.
     #[arg(long, default_value = "cache_aware", value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "least_load", "rendezvous_hash"])]
@@ -652,6 +657,7 @@ impl CliArgs {
                     reason: format!("Invalid --epd-config: {e}"),
                 })?,
             mode,
+            grpc_worker_metrics_port: self.grpc_worker_metrics_port,
             pd_kv_event_sources: kv_sources.pd,
             pd_worker_pairs: vllm_router_rs::config::parse_pd_worker_pairs(&self.pd_pair)?,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
@@ -882,6 +888,26 @@ mod tests {
         let args =
             CliArgs::try_parse_from(["vllm-router", "--kv-connector", "mooncake-v2"]).unwrap();
         assert_eq!(args.kv_connector, KvConnector::MooncakeV2);
+    }
+
+    #[test]
+    fn grpc_worker_metrics_port_is_opt_in_and_must_be_nonzero() {
+        assert!(CliArgs::try_parse_from(["vllm-router"])
+            .unwrap()
+            .grpc_worker_metrics_port
+            .is_none());
+        let parse =
+            |port| CliArgs::try_parse_from(["vllm-router", "--grpc-worker-metrics-port", port]);
+        assert_eq!(
+            parse("8000")
+                .unwrap()
+                .grpc_worker_metrics_port
+                .unwrap()
+                .get(),
+            8000
+        );
+        assert!(parse("0").is_err());
+        assert!(parse("65536").is_err());
     }
 
     #[test]

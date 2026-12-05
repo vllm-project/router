@@ -33,6 +33,7 @@ impl TestContext {
             mode: RoutingMode::Regular {
                 worker_urls: vec![],
             },
+            grpc_worker_metrics_port: None,
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
@@ -1584,6 +1585,7 @@ mod error_tests {
             mode: RoutingMode::Regular {
                 worker_urls: vec![],
             },
+            grpc_worker_metrics_port: None,
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
@@ -1952,6 +1954,7 @@ mod pd_mode_tests {
                 decode_policy: None,
                 discovery_address: None,
             },
+            grpc_worker_metrics_port: None,
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
@@ -2123,6 +2126,7 @@ mod request_id_tests {
             mode: RoutingMode::Regular {
                 worker_urls: vec![],
             },
+            grpc_worker_metrics_port: None,
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,

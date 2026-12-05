@@ -538,6 +538,9 @@ impl Worker for PolicyWorker {
     fn load(&self) -> usize {
         self.load
     }
+    fn load_state(&self) -> Option<&crate::core::worker::WorkerLoad> {
+        self.inner.load_state()
+    }
     fn increment_load(&self) {
         self.inner.increment_load();
     }
@@ -2831,6 +2834,74 @@ mod admission_tests {
             })
             .collect();
         (inputs, prices)
+    }
+
+    #[test]
+    fn grpc_power_of_two_uses_reported_load_in_both_pd_stages() {
+        let pool = |role, worker_type: WorkerType| -> Vec<Arc<dyn Worker>> {
+            (0..2)
+                .map(|i| {
+                    Arc::new(BasicWorker::new(
+                        format!("grpc://{role}{i}:50051"),
+                        worker_type.clone(),
+                    )) as Arc<dyn Worker>
+                })
+                .collect()
+        };
+        let prefills = pool(
+            "p",
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        );
+        let decodes = pool("d", WorkerType::Decode);
+        let epoch = Arc::new(());
+        let topology = Arc::downgrade(&epoch);
+        let expires = std::time::Instant::now() + Duration::from_secs(60);
+        for (workers, counts) in [(&prefills, [8, 0]), (&decodes, [0, 5])] {
+            for (worker, count) in workers.iter().zip(counts) {
+                worker
+                    .load_state()
+                    .unwrap()
+                    .set_reported_load(Some((count, expires)), &topology);
+            }
+        }
+        let policy = crate::policies::PowerOfTwoPolicy::new();
+        let select = |loads: &Loads| {
+            select_pd_pair(
+                loads,
+                &prefills,
+                &decodes,
+                &policy,
+                &policy,
+                &context(),
+                true,
+            )
+            .unwrap()
+        };
+        let selected = select(&Loads::new());
+        assert_eq!(selected.prefill.worker_index, 1);
+        assert_eq!(selected.decode.worker_index, 0);
+
+        let loads = Loads::from([
+            (
+                (Stage::Prefill, PdEndpoint::for_worker(prefills[1].as_ref())),
+                PdLoadSample {
+                    prefill_requests: 9,
+                    ..Default::default()
+                },
+            ),
+            (
+                (Stage::Decode, PdEndpoint::for_worker(decodes[0].as_ref())),
+                PdLoadSample {
+                    pending_decode_requests: 6,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let selected = select(&loads);
+        assert_eq!(selected.prefill.worker_index, 0);
+        assert_eq!(selected.decode.worker_index, 1);
     }
 
     #[cfg(all(feature = "cpu", feature = "ready"))]

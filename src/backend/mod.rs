@@ -25,6 +25,7 @@ pub mod frontend;
 pub mod grpc;
 pub mod health;
 pub(crate) mod l1_encode_cache;
+pub(crate) mod load_metrics;
 pub mod openai;
 pub mod outcome;
 pub mod preprocess;
