@@ -128,6 +128,7 @@ steps:
       - src/main.rs
       - src/lib.rs
       - src/server.rs
+      - src/logging.rs
       - src/middleware.rs
       - src/request_identity.rs
       # vLLM/CUDA runtime versions used by this smoke.

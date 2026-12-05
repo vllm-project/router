@@ -72,6 +72,7 @@ def _leaf_steps(steps):
         (["src/main.rs"], True),
         (["src/lib.rs"], True),
         (["src/server.rs"], True),
+        pytest.param(["src/logging.rs"], True, id="router_logging"),
         pytest.param(["src/request_identity.rs"], True, id="request_identity"),
         pytest.param(["src/protocols/spec.rs"], True, id="completion_protocol"),
         pytest.param(["src/middleware.rs"], True, id="request_id_middleware"),
