@@ -2208,8 +2208,13 @@ impl VllmPDRouter {
             Err(response) => return *response,
         };
         // Tokenize before admission so kv_aware and cache_aware score the
-        // exact ids P will prefill.
-        let prepared = match self.grpc_frontend.prepare(body.clone()).await {
+        // exact ids P will prefill. EPD renders media as markers first.
+        let prepared = if self.epd.is_some() {
+            self.grpc_frontend.prepare_with_media(body.clone()).await
+        } else {
+            self.grpc_frontend.prepare(body.clone()).await
+        };
+        let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 return (prepare_error_status(&error), error.to_string()).into_response();
@@ -2272,14 +2277,30 @@ impl VllmPDRouter {
         headers: Option<&HeaderMap>,
         request_json: Value,
         path: &str,
-        prepared: crate::backend::PreparedRequest,
+        mut prepared: crate::backend::PreparedRequest,
         workers: GrpcPdWorkers,
     ) -> Response {
         let GrpcPdWorkers {
             prefill: prefill_workers,
             decode: decode_workers,
         } = workers;
-        let router_prompts: Arc<[Vec<u32>]> = Arc::from([prepared.tokenized.token_ids.to_vec()]);
+        // Encode before admission so the pair is scored on P's expanded
+        // prompt. Mooncake pushes to P's address, so that path encodes once
+        // the pair is chosen and routes on the marker prompt.
+        if let Some(epd) = self
+            .epd
+            .as_ref()
+            .filter(|epd| !epd.encodes_after_selection())
+        {
+            if let Err(error) = epd
+                .prepare_grpc(&self.grpc_frontend, &mut prepared, "", headers)
+                .await
+            {
+                RouterMetrics::record_request_error(path, "encoder_error");
+                return error.into_response();
+            }
+        }
+        let router_prompts: Arc<[Vec<u32>]> = Arc::from([prepared.routing_token_ids().to_vec()]);
         let Some(Admission {
             selection,
             attempt,
@@ -2310,6 +2331,28 @@ impl VllmPDRouter {
             decode_worker.url(),
             self.policy_registry.get_decode_policy().name()
         );
+        let mut ec_transfers = None;
+        if let Some(epd) = &self.epd {
+            match epd
+                .prepare_grpc(
+                    &self.grpc_frontend,
+                    &mut prepared,
+                    prefill_worker.url(),
+                    headers,
+                )
+                .await
+            {
+                Ok(guard) => ec_transfers = guard,
+                Err(error) => {
+                    RouterMetrics::record_request_error(path, "encoder_error");
+                    let mut response = error.into_response();
+                    response
+                        .extensions_mut()
+                        .insert(super::epd::EncoderStageFailure);
+                    return attempt.track_response(response);
+                }
+            }
+        }
         // The gRPC handshake carries the same connector JSON as HTTP, so a
         // connector that tolerates a late decode choice gets one here too.
         let commit = attempt.decode_pending_commit().then(|| {
@@ -2329,6 +2372,7 @@ impl VllmPDRouter {
                 prefill_worker,
                 decode_worker,
                 path,
+                ec_transfers,
                 &attempt,
                 commit.as_ref(),
                 &request_json,
@@ -2770,8 +2814,9 @@ impl VllmPDRouter {
     /// HTTP path; it travels in `GenerateRequest.kv.kv_transfer_params` and
     /// comes back in `FinishInfo.kv_transfer_params`. P finishes before D
     /// starts, except in NIXL push mode once P's push identity is cached.
-    /// Admission already reserved both legs in `attempt`; a deferred
-    /// commitment replaces the decode target once Prefill returns.
+    /// Admission already reserved both legs in `attempt`. `ec_transfers`
+    /// cancels Mooncake EC pushes unless P succeeds. A deferred commitment
+    /// replaces the decode target once Prefill returns.
     #[allow(clippy::too_many_arguments)]
     async fn process_grpc_two_stage(
         &self,
@@ -2779,6 +2824,7 @@ impl VllmPDRouter {
         prefill_worker: Arc<dyn Worker>,
         decode_worker: Arc<dyn Worker>,
         path: &str,
+        mut ec_transfers: Option<super::epd::EcTransferGuard>,
         attempt: &PdAttempt,
         commit: Option<&DecodeCommitInput>,
         request: &Value,
@@ -2820,6 +2866,7 @@ impl VllmPDRouter {
                         prefill_params,
                         decode_params,
                         start_time,
+                        ec_transfers,
                         attempt,
                     )
                     .await;
@@ -2846,6 +2893,9 @@ impl VllmPDRouter {
                 return response;
             }
         };
+        if let Some(transfers) = ec_transfers.as_mut() {
+            transfers.disarm();
+        }
         // Same shape as an HTTP prefill body, so the connector helpers apply.
         let prefill_response_json = match prefill_kv {
             Some(kv) => json!({ "kv_transfer_params": kv }),
@@ -2900,7 +2950,12 @@ impl VllmPDRouter {
         attempt.begin_decode();
         let response = self
             .grpc_frontend
-            .dispatch_decode(decode_worker.url(), prepared, request_id, decode_params)
+            .dispatch_decode(
+                decode_worker.url(),
+                prepared.for_decode(),
+                request_id,
+                decode_params,
+            )
             .await;
         let decode_outcome = grpc_decode_outcome(&response);
         let response = own_grpc_decode(response, attempt);
@@ -2931,6 +2986,7 @@ impl VllmPDRouter {
         prefill_params: Value,
         decode_params: Value,
         start_time: Instant,
+        mut ec_transfers: Option<super::epd::EcTransferGuard>,
         attempt: &PdAttempt,
     ) -> Response {
         let prefill_base_url = prefill_worker.base_url().to_string();
@@ -2961,7 +3017,7 @@ impl VllmPDRouter {
                 .grpc_frontend
                 .dispatch_decode(
                     decode_worker.url(),
-                    prepared.clone(),
+                    prepared.clone().for_decode(),
                     request_id,
                     Some(decode_params),
                 )
@@ -3013,6 +3069,9 @@ impl VllmPDRouter {
                 }
             }
         };
+        if let Some(transfers) = ec_transfers.as_mut() {
+            transfers.disarm();
+        }
         if let Some(kv) = prefill_kv {
             self.maybe_cache_nixl_push_identity(
                 &prefill_base_url,
