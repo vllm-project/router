@@ -1,6 +1,7 @@
 //! Source-scoped cache updates and consistent snapshots.
 
 use super::*;
+use crate::kv_index::types::SourceRecoveryReason;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
@@ -189,7 +190,7 @@ impl IndexBatch<'_> {
         hashes: &[SequenceHash],
         incremental: bool,
         max_entries: usize,
-    ) -> Result<(), PageWriteError> {
+    ) -> Result<PageWriteOutcome, PageWriteError> {
         self.check_target(&owner.target());
         self.index.hash_pages.store(
             self.active_pages,
@@ -209,7 +210,7 @@ impl IndexBatch<'_> {
         tier: StorageTier,
         hashes: &[SequenceHash],
         incremental: bool,
-    ) -> Result<(), PageWriteError> {
+    ) -> Result<PageWriteOutcome, PageWriteError> {
         self.check_target(&owner.target());
         self.write.mark_removal();
         self.index
@@ -221,6 +222,8 @@ impl IndexBatch<'_> {
 #[derive(Default)]
 pub(crate) struct StreamControl {
     visible_generation: AtomicU64,
+    /// Diagnostic evidence for this subscription. Replay retries alone do not disprove it.
+    pub(in crate::kv_index) hash_contract_failed: std::sync::atomic::AtomicBool,
 }
 
 impl StreamControl {
@@ -237,6 +240,10 @@ pub(crate) struct StreamState {
     pub(crate) phase: StreamPhase,
     pub(crate) root_verified: bool,
     pub(crate) rejection_reported: bool,
+    // Diagnostic provenance. A contiguous suffix can be visible without a
+    // complete worker history. Incremental catch-up must preserve that fact.
+    pub(crate) observed_only: bool,
+    pub(crate) recovery_reason: SourceRecoveryReason,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -264,6 +271,8 @@ impl StreamState {
             phase: StreamPhase::Retired,
             root_verified: false,
             rejection_reported: false,
+            observed_only: false,
+            recovery_reason: SourceRecoveryReason::Registered,
         }
     }
 
@@ -273,6 +282,26 @@ impl StreamState {
 
     pub(crate) fn visible(&self) -> bool {
         self.reset_generation != 0 && self.control.generation() == self.reset_generation
+    }
+
+    pub(crate) fn recovery_label(&self) -> &'static str {
+        if self.visible() && self.next_seq.is_some_and(|seq| seq > 0) {
+            return if self.observed_only {
+                "degraded"
+            } else {
+                "exact"
+            };
+        }
+        if self.control.hash_contract_failed.load(Ordering::Relaxed)
+            || self.recovery_reason == SourceRecoveryReason::RetryExhausted
+        {
+            return "fallback";
+        }
+        if self.recovery_reason == SourceRecoveryReason::Registered {
+            "cold"
+        } else {
+            "degraded"
+        }
     }
 
     pub(crate) fn publish(&self) {
@@ -312,6 +341,9 @@ impl StreamState {
     }
 
     pub(crate) fn begin_lease(&mut self) -> u64 {
+        self.control
+            .hash_contract_failed
+            .store(false, Ordering::Relaxed);
         self.lease_id = next_generation();
         self.rejection_reported = false;
         self.lease_id

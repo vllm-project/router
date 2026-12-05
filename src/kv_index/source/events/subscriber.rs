@@ -310,6 +310,9 @@ impl Subscriber {
                         watermarks.highest_seen_replay_seq.max(Some(seq));
                     if seq != next_expected_seq {
                         if next_expected_seq != requested_start_seq || seq < requested_start_seq {
+                            if seq < next_expected_seq {
+                                RouterMetrics::record_kv_event_warning("stale_sequence", 1);
+                            }
                             warn!(%topic, seq, expected = next_expected_seq, "KV replay sequence gap");
                             return Err(ReplayError::Rejected);
                         }
@@ -380,8 +383,11 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
     let dp_rank = source.dp_rank;
     let hwm = source.hwm;
     let can_replay = subscriber.binding.is_some();
+    let metric_binding = subscriber.binding.clone();
 
-    tokio::spawn(async move {
+    let age = Arc::new(super::liveness::SourceAge::new(&source_id, dp_rank));
+    let live_age = Arc::clone(&age);
+    let run = async move {
         let mut failures = 0u32;
         loop {
             if is_shutdown(&mut shutdown_rx) || !subscriber.active() {
@@ -523,6 +529,7 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
                             !suspended,
                             &mut sub,
                             topic.as_bytes(),
+                            &live_age,
                             |frames, topic| live_events.push(frames, topic),
                         )
                         .await
@@ -677,7 +684,7 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
                         .pop(topic.as_bytes(), applied_seq_for_duplicates)
                         .map_or_else(
                             || {
-                                sub.socket().recv_multipart(zmq::DONTWAIT).map(|frames| {
+                                live_age.recv(sub.socket(), topic.as_bytes()).map(|frames| {
                                     let is_duplicate = live_events.is_replayed_duplicate(
                                         &frames,
                                         topic.as_bytes(),
@@ -727,6 +734,10 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
                                 bootstrap = false;
                                 replay_socket = None;
                                 continue 'live;
+                            }
+                            // Verified replay overlap was consumed above; zero can start a new incarnation.
+                            if seq > 0 && seq <= applied_seq {
+                                RouterMetrics::record_kv_event_warning("stale_sequence", 1);
                             }
                             // Sequence zero outside the verified replay overlap
                             // can belong to a new publisher lifetime.
@@ -871,6 +882,12 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
                 _ = tokio::time::sleep(delay) => {},
                 _ = shutdown_rx.recv() => return,
             }
+        }
+    };
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = run => {},
+            _ = age.report(metric_binding) => {},
         }
     });
 

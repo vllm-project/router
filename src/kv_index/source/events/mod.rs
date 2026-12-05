@@ -6,6 +6,7 @@ pub(crate) mod apply;
 pub(crate) mod decode;
 pub(crate) mod event_stream;
 mod live_event_buffer;
+mod liveness;
 pub mod subscriber;
 pub(crate) mod transport;
 pub(crate) mod validate;
