@@ -6,6 +6,7 @@ import asyncio
 import ipaddress
 import logging
 import random
+from contextlib import asynccontextmanager
 from http import HTTPStatus
 from urllib.parse import urlparse
 from itertools import chain
@@ -31,6 +32,17 @@ def maybe_wrap_ipv6_address(address: str) -> str:
         return f"[{address}]"
     except ValueError:
         return address
+
+
+class _WorkerStreamingResponse(StreamingResponse):
+    def __init__(self, open_stream):
+        super().__init__(content=())
+        self.open_stream = open_stream
+
+    async def stream_response(self, send):
+        # Keep upstream requests in Starlette's cancellable streaming task, including the wait for headers.
+        async with self.open_stream() as response:
+            await response.stream_response(send)
 
 
 class MiniLoadBalancer:
@@ -123,7 +135,8 @@ class MiniLoadBalancer:
     ):
         assert endpoint[0] != "/", f"Endpoint should not start with '/': {endpoint}"
 
-        async def stream_results():
+        @asynccontextmanager
+        async def open_stream():
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(
                     total=self.timeout
@@ -137,46 +150,50 @@ class MiniLoadBalancer:
                 # Wait for both responses to complete. Since this is streaming, they return immediately.
                 prefill_response, decode_response = await asyncio.gather(*tasks)
 
+                for worker in (decode_response, prefill_response):
+                    if worker.status >= 400:
+                        headers = {
+                            key: worker.headers[key]
+                            for key in ("Content-Type", "Retry-After")
+                            if key in worker.headers
+                        }
+                        yield StreamingResponse(
+                            worker.content.iter_chunked(AIOHTTP_STREAM_READ_CHUNK_SIZE),
+                            status_code=worker.status,
+                            headers=headers,
+                        )
+                        return
+
                 if modified_request.get("return_logprob", False):
-                    prefill_chunks = []
-                    async for chunk in prefill_response.content:
-                        prefill_chunks.append(chunk)
-
-                    first_prefill_chunk = (
-                        prefill_chunks[0].decode("utf-8")[5:].strip("\n")
-                    )
-                    first_prefill_chunk_json = orjson.loads(first_prefill_chunk)
-
-                    async for chunk in decode_response.content:
-                        # Note: This is inefficient
-                        # merge prefill input_token_logprobs, output_token_logprobs to decode
-                        decoded_chunk = chunk.decode("utf-8")
-                        if (
-                            decoded_chunk
-                            and decoded_chunk.startswith("data:")
-                            and "[DONE]" not in decoded_chunk
-                        ):
-                            ret_json = orjson.loads(decoded_chunk[5:].strip("\n"))
-                            ret_json["meta_info"]["input_token_logprobs"] = (
-                                first_prefill_chunk_json["meta_info"][
-                                    "input_token_logprobs"
-                                ]
-                                + ret_json["meta_info"]["input_token_logprobs"]
-                            )
-
-                            yield b"data: " + orjson.dumps(ret_json) + b"\n\n"
-                        else:
-                            yield chunk
+                    body = merge_logprobs(prefill_response, decode_response)
                 else:
-                    async for chunk in decode_response.content.iter_chunked(
+                    body = decode_response.content.iter_chunked(
                         AIOHTTP_STREAM_READ_CHUNK_SIZE
-                    ):
-                        yield chunk
+                    )
+                yield StreamingResponse(
+                    body,
+                    status_code=decode_response.status,
+                    media_type="text/event-stream",
+                )
 
-        return StreamingResponse(
-            stream_results(),
-            media_type="text/event-stream",
-        )
+        async def merge_logprobs(prefill_response, decode_response):
+            prefill_chunks = [chunk async for chunk in prefill_response.content]
+            first_prefill_chunk = prefill_chunks[0].decode("utf-8")[5:].strip("\n")
+            first_prefill_chunk_json = orjson.loads(first_prefill_chunk)
+
+            async for chunk in decode_response.content:
+                decoded_chunk = chunk.decode("utf-8")
+                if decoded_chunk.startswith("data:") and "[DONE]" not in decoded_chunk:
+                    ret_json = orjson.loads(decoded_chunk[5:].strip("\n"))
+                    ret_json["meta_info"]["input_token_logprobs"] = (
+                        first_prefill_chunk_json["meta_info"]["input_token_logprobs"]
+                        + ret_json["meta_info"]["input_token_logprobs"]
+                    )
+                    yield b"data: " + orjson.dumps(ret_json) + b"\n\n"
+                else:
+                    yield chunk
+
+        return _WorkerStreamingResponse(open_stream)
 
 
 app = FastAPI()
