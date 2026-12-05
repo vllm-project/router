@@ -137,6 +137,8 @@ PD stage using an explicit power-of-two policy needs two workers for that stage.
 | `--decode` | `string (repeatable)` | `[]` | `string (repeatable)` | `unset` | Add one decode URL per occurrence: `--decode URL`. |
 | `--vllm-discovery-address` | `string` | `unset` | `string` | `unset` | ZMQ registration address for vLLM workers, e.g. `0.0.0.0:30001`. |
 | `--kv-connector` | `nixl, mooncake, mooncake-v2, moriio` | `nixl` | `nixl, mooncake, mooncake-v2, moriio` | `nixl` | PD KV transfer connector: NIXL, Mooncake or MoRI-IO. MoRI-IO requires vLLM ZMQ discovery. Use `mooncake-v2` with vLLM-Ascend `MooncakeConnectorV2` in pull mode. |
+| `--pd-decode-commit-wait-ms` | `u64` | `0` | `integer` | `0` | Additional retry budget in milliseconds when deferred Decode selection fails after Prefill. Zero disables waiting. |
+| `--pd-held-kv-mode` | `unknown, prefill, transferred` | `unknown` | `unknown, prefill, transferred` | `unknown` | Explicit KV ownership after completed Prefill, independent of connector names. |
 | `--pd-kv-events` | `string (repeatable)` | `[]` | `string (repeatable)` | `[]` | Static prefill or decode KV publishers as URL=ENDPOINT[,ENDPOINT...]; a source belongs to a stage whose policy is kv_aware. Endpoints follow DP-rank order; block size is 16. |
 | `--pd-pair` | `string (repeatable)` | `[]` | `string (repeatable)` | `[]` | Restrict a mixed P/D pool to transfer-compatible pairs as `PREFILL=DECODE[,DECODE...]`. |
 
@@ -164,6 +166,27 @@ flag. Repeat the flag for each worker.
 
 The Rust binary consumes `--prefill` before clap parsing, so it does not appear
 in clap's option list in `--help`.
+
+When Decode selection is deferred, the retry budget starts at the first failed
+selection after Prefill. It adds to the initial selection and backend timeouts.
+Retries reuse the completed Prefill and check the live Decode pool. Cancelling
+the request stops the wait.
+
+Set `--pd-held-kv-mode` to `prefill` when Prefill retains KV blocks for a pull
+(NIXL pull, Mooncake, MoRI-IO READ), `transferred` when ownership moves to
+Decode (push/WRITE), or `unknown` for mixed or unclassified deployments.
+
+If deferred selection still finds no eligible Decode worker after Prefill,
+the router returns HTTP 503. The JSON `error.reason` is `held_kv_unreclaimable`
+for `prefill` or `unknown`, and `no_eligible_decode_worker` for `transferred`.
+KV blocks still held by Prefill expire according to the connector's policy.
+
+For abandoned attempts after Prefill, `vllm_router_pd_held_kv_total` records
+`result="unsupported"` for possible Prefill holds or `result="not_held"` in
+`transferred` mode.
+`vllm_router_pd_held_kv_wait_seconds` measures actual wait time, including
+cancelled waits, and `vllm_router_pd_decode_commit_total` counts final selection
+outcomes.
 
 ## Program scheduling
 
