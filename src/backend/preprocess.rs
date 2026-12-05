@@ -472,7 +472,7 @@ pub(crate) async fn prepare_http_token_inputs(
                         render_body,
                         headers,
                         api_key,
-                        budget,
+                        deadline,
                     )
                     .await
                     {
@@ -526,7 +526,8 @@ pub(crate) async fn prepare_http_token_inputs(
 /// Runs the `/tokenize` fallback for one worker under the shared preparation
 /// deadline. `/render` can come back unavailable on the deadline tick, and
 /// `timeout_at` polls the probes before its own timer, so each fallback request
-/// rechecks the deadline and only gets the time that is left.
+/// rechecks the deadline (in `http_input_json`) and only gets the time that is
+/// left.
 async fn http_tokenize_prompts(
     client: &reqwest::Client,
     url: &str,
@@ -537,10 +538,6 @@ async fn http_tokenize_prompts(
 ) -> Result<Vec<Vec<u32>>, &'static str> {
     let mut prompts = Vec::with_capacity(requests.len());
     for request in requests {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err("preparation_timeout");
-        }
         let tokenized = http_input_json(
             client,
             url,
@@ -548,7 +545,7 @@ async fn http_tokenize_prompts(
             request,
             headers,
             api_key,
-            remaining,
+            deadline,
         )
         .await?;
         let ids = dense_token_ids(&tokenized["tokens"])?;
@@ -571,17 +568,24 @@ async fn http_input_json(
     body: &serde_json::Value,
     headers: Option<&http::HeaderMap>,
     api_key: Option<&str>,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<serde_json::Value, &'static str> {
     let mut request = client
         .post(format!("{}{path}", base.trim_end_matches('/')))
-        .timeout(timeout)
         .json(body);
     if let Some(key) = api_key {
         request = request.bearer_auth(key);
     } else if let Some(value) = headers.and_then(|headers| headers.get("authorization")) {
         request = request.header("authorization", value);
     }
+    // `.json(body)` serializes synchronously, so read the clock only after
+    // the request is built: a large body must not let a probe start past the
+    // shared deadline, and the send only gets the time that is left.
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err("preparation_timeout");
+    }
+    let request = request.timeout(remaining);
     // The per-request timeout starts after the caller's shared deadline, but
     // both can land on the same timer tick, and `timeout_at` polls the probes
     // before its own deadline, so a request timeout here does surface.
@@ -1580,6 +1584,64 @@ mod tests {
         let result = http_tokenize_prompts(&client, &url, &requests, None, None, deadline).await;
         assert_eq!(result.err(), Some("preparation_timeout"));
         assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn render_probe_checks_the_deadline_after_building_the_request() {
+        use super::http_input_json;
+        use axum::{routing::post, Json, Router};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = Router::new().route(
+            "/w/v1/completions/render",
+            post(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Json(json!([{"token_ids":[1]}]))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/w", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        // A body large enough that serializing it takes real time.
+        let body = json!({"model":"m","prompt":"x".repeat(4 << 20)});
+
+        // The budget runs out while the body is serialized: no probe starts.
+        let deadline = tokio::time::Instant::now() + Duration::from_micros(1);
+        let result = http_input_json(
+            &client,
+            &url,
+            "/v1/completions/render",
+            &body,
+            None,
+            None,
+            deadline,
+        )
+        .await;
+        assert_eq!(result.err(), Some("preparation_timeout"));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // With time left the same probe goes out.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let result = http_input_json(
+            &client,
+            &url,
+            "/v1/completions/render",
+            &body,
+            None,
+            None,
+            deadline,
+        )
+        .await;
+        assert!(result.is_ok());
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         server.abort();
     }
