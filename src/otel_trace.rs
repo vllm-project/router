@@ -260,11 +260,15 @@ pub fn extract_trace_context_http(headers: &HeaderMap) -> opentelemetry::Context
         .get("traceparent")
         .and_then(|value| value.to_str().ok())
         .and_then(|traceparent| {
-            if traceparent.len() != 55 || !traceparent.starts_with("00-") {
-                return None;
-            }
-            let (prefix, flags) = traceparent.rsplit_once('-')?;
-            if flags != "03" {
+            let prefix = traceparent.strip_suffix("-03")?;
+            let (trace_id, parent_id) = prefix.strip_prefix("00-")?.split_once('-')?;
+            if trace_id.len() != 32
+                || parent_id.len() != 16
+                || !trace_id
+                    .bytes()
+                    .chain(parent_id.bytes())
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            {
                 return None;
             }
             let mut rewritten_headers = headers.clone();
