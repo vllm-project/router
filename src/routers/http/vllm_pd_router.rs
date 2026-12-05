@@ -7,14 +7,14 @@ use super::pd_cached_tokens;
 use super::pd_program_adapter::{self, PdProgramRuntime};
 use super::pd_router::PdRouterBase;
 use super::pd_types::{
-    error_chain, PDRouterError, PdAttempt, PdEndpoint, PdPrefillInput, PdRequestContext,
-    StagePricing,
+    error_chain, PDRouterError, PdAttempt, PdEndpoint, PdPeerControlAddress, PdPrefillInput,
+    PdPrefillPeerConfig, PdRequestContext, StagePricing,
 };
 use super::router::{hold_request_load_until_body_done, prepare_error_status, RequestLoadGuard};
 use super::usage_merge;
 use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, ServiceType};
 use crate::backend::preprocess::{ADAPTER_FIELDS, NAMED_LORA_FIELD};
-use crate::config::KvConnector;
+use crate::config::{KvConnector, PdPeerFetchConfig};
 use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerType};
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
@@ -116,6 +116,7 @@ pub struct VllmPDRouter {
     intra_node_data_parallel_size: usize,
     /// KV connector type
     kv_connector: KvConnector,
+    prefill_peer: Option<PdPrefillPeerConfig>,
     /// Startup-only bootstrap table keyed by port and transport base URL.
     /// Ranks sharing both keys use the engine IDs reported by that bootstrap.
     /// Runtime registration and per-request snapshots are tracked in #209.
@@ -1283,6 +1284,7 @@ impl VllmPDRouter {
         // One hash cache for the request and one credit decision for both stages. The two
         // renders run concurrently - they are the only network work here - and only the
         // local estimation walks the prompts in sequence.
+        let prefill_peer = self.prefill_peer_for_request(path, defer_decode);
         let (prefill_inputs, decode_inputs, prices) = match &self.pd_router.kv_state {
             Some(state) => {
                 let (stages, decode_inputs) = tokio::join!(
@@ -1296,6 +1298,7 @@ impl VllmPDRouter {
                         headers,
                         router_prompts,
                         defer_decode,
+                        prefill_peer.is_some(),
                     ),
                     self.pd_router.prepare_decode_inputs(
                         decode_workers,
@@ -1367,6 +1370,7 @@ impl VllmPDRouter {
             lora_name: request.get(NAMED_LORA_FIELD).and_then(Value::as_str),
             cache_salt,
             prefill_pricing: prefill_prices.as_ref().map(StagePricing::Prepared),
+            prefill_peer,
             decode_pricing: decode_prices.as_ref().map(StagePricing::Prepared),
             route: path,
             probe: false,
@@ -1385,6 +1389,20 @@ impl VllmPDRouter {
             attempt,
             decode_tokens: decode_cache.map(|_| decode_tokens),
             affinity_key,
+        })
+    }
+
+    fn prefill_peer_for_request(
+        &self,
+        path: &str,
+        defer_decode: bool,
+    ) -> Option<&PdPrefillPeerConfig> {
+        // Peer fetch is only configured for static HTTP NIXL. Use the same
+        // mode check as deferral: the Push fast path skips the peer-fetch hint.
+        self.prefill_peer.as_ref().filter(|config| {
+            defer_decode
+                && config.copy_credit > 0.0
+                && matches!(path, "/v1/chat/completions" | "/v1/completions")
         })
     }
 
@@ -1558,6 +1576,7 @@ impl VllmPDRouter {
             lora_name: request.get(NAMED_LORA_FIELD).and_then(Value::as_str),
             cache_salt: input.cache_salt.as_deref(),
             prefill_pricing: None,
+            prefill_peer: None,
             decode_pricing: decode_prices.as_ref().map(StagePricing::Prepared),
             route: &input.route,
             probe: false,
@@ -2483,6 +2502,30 @@ impl VllmPDRouter {
                 decode_worker.dp_rank(),
             )
             .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
+        if let Some(peer) = attempt.prefill_peer() {
+            let registered = self.pd_router.worker_registry.get_prefill_workers();
+            if registered
+                .iter()
+                .any(|worker| Arc::ptr_eq(worker, &peer.source_worker) && worker.is_available())
+            {
+                if let Some(params) = prefill_request["kv_transfer_params"].as_object_mut() {
+                    params.insert(
+                        "remote_kv_source".into(),
+                        json!({
+                            "kv_request_id": Uuid::new_v4().to_string(),
+                            "remote_host": peer.address.host,
+                            "remote_port": peer.address.port,
+                        }),
+                    );
+                    metrics::counter!("vllm_router_pd_peer_fetch_total", "outcome" => "sent")
+                        .increment(1);
+                    debug!(source = ?peer.source, target = %prefill_worker.url(), "Dispatching CPU peer prefix fetch");
+                }
+            } else {
+                metrics::counter!("vllm_router_pd_peer_fetch_total", "outcome" => "source_unavailable")
+                    .increment(1);
+            }
+        }
 
         debug!(
             "Added kv_transfer_params to prefill request for {:?} connector",
@@ -3317,6 +3360,7 @@ impl VllmPDRouter {
                 profiling_tasks: Arc::new(Mutex::new(HashMap::new())),
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                 kv_connector,
+                prefill_peer: None,
                 // No static prefills in discovery mode; this stays empty.
                 // Runtime Mooncake registration is tracked in #209.
                 mooncake_prefill_info: Arc::new(HashMap::new()),
@@ -3359,6 +3403,12 @@ impl VllmPDRouter {
             info!("VllmPDRouter created successfully with direct URLs");
 
             let prefill_workers = pd_router.worker_registry.get_prefill_workers();
+            let prefill_peer = ctx
+                .router_config
+                .pd_peer_fetch
+                .as_ref()
+                .map(|config| Self::register_prefill_peers(config, &prefill_workers))
+                .transpose()?;
             let decode_workers = pd_router.worker_registry.get_decode_workers();
             let prefill_policy = ctx.policy_registry.get_prefill_policy();
             let decode_policy = ctx.policy_registry.get_decode_policy();
@@ -3436,11 +3486,45 @@ impl VllmPDRouter {
                 profiling_tasks: Arc::new(Mutex::new(HashMap::new())),
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                 kv_connector,
+                prefill_peer,
                 mooncake_prefill_info: Arc::new(mooncake_prefill_info),
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend,
             })
         }
+    }
+
+    fn register_prefill_peers(
+        config: &PdPeerFetchConfig,
+        workers: &[Arc<dyn Worker>],
+    ) -> Result<PdPrefillPeerConfig, String> {
+        let mut sources = HashMap::new();
+        for (url, address) in &config.sources {
+            let (base, rank) = dp_utils::parse_worker_url(url);
+            let worker = workers
+                .iter()
+                .find(|worker| {
+                    worker.base_url().trim_end_matches('/') == base.trim_end_matches('/')
+                        && worker.dp_rank() == rank
+                })
+                .ok_or_else(|| format!("Unknown P2P prefill worker or rank: {url}"))?;
+            let (host, port) = PdPeerFetchConfig::control_address(address)
+                .ok_or_else(|| format!("Invalid P2P control address for {url}"))?;
+            if sources
+                .insert(
+                    PdEndpoint::for_worker(worker.as_ref()),
+                    PdPeerControlAddress { host, port },
+                )
+                .is_some()
+            {
+                return Err(format!("Duplicate P2P prefill worker: {url}"));
+            }
+        }
+        Ok(PdPrefillPeerConfig {
+            sources,
+            min_prefix_blocks: config.min_prefix_blocks,
+            copy_credit: config.copy_credit,
+        })
     }
 
     /// Add a prefill server to the router
@@ -6245,6 +6329,13 @@ mod tests {
                     })
                     .unwrap();
             }
+            if !discovered && connector == KvConnector::Nixl {
+                router.prefill_peer = Some(PdPrefillPeerConfig {
+                    sources: Default::default(),
+                    min_prefix_blocks: 1,
+                    copy_credit: 0.5,
+                });
+            }
             let router = Arc::new(router);
             if concurrent && connector == KvConnector::Nixl {
                 router.store_nixl_info(
@@ -6285,6 +6376,15 @@ mod tests {
             // nothing on the Decode pool until Prefill returns.
             let deferred = router
                 .decode_commit_can_defer(&router.pd_router.worker_registry.get_prefill_workers());
+            if !discovered && connector == KvConnector::Nixl {
+                assert_eq!(
+                    router
+                        .prefill_peer_for_request("/v1/completions", deferred)
+                        .is_some(),
+                    !concurrent,
+                    "only sequential NIXL can dispatch a peer-fetch hint",
+                );
+            }
             if deferred {
                 assert!(
                     snapshot.keys().all(|(stage, _)| *stage != Stage::Decode),
@@ -7704,6 +7804,7 @@ mod tests {
                     None,
                     None,
                     true,
+                    false,
                 )
                 .await;
             assert_eq!(inputs[&url].image.is_some(), !epd);

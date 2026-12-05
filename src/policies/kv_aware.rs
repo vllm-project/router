@@ -187,6 +187,13 @@ struct PdWorkPrice {
     input_tokens: u64,
     target: RoutableTarget,
     identity_verified: bool,
+    peer: Option<PdPrefillPeerPlacement>,
+}
+
+struct PdPrefillPeerPlacement {
+    cache_key: CacheKey,
+    host_prefix_blocks: u32,
+    local_end_block: u32,
 }
 
 impl PdWorkPrice {
@@ -200,19 +207,20 @@ impl PdWorkPrice {
 
 #[derive(Clone, Copy)]
 enum WorkStage {
-    Prefill,
+    Prefill { collect_peer: bool },
     Decode { nixl_pull: bool },
 }
 
 #[doc(hidden)]
 pub struct PdWorkPrices {
     workers: HashMap<String, PdWorkPrice>,
-    evidence: HashMap<RoutableTarget, Vec<PlacementEvidence>>,
+    evidence: HashMap<RoutableTarget, Arc<Vec<PlacementEvidence>>>,
 }
 
 pub(crate) struct ValidatedWorkPrices<'a> {
     prices: &'a PdWorkPrices,
     tokens: HashMap<String, u64>,
+    peer_pins: HashSet<&'a str>,
     _pins: Vec<SourceReadGuard<'a>>,
 }
 
@@ -224,6 +232,32 @@ impl ValidatedWorkPrices<'_> {
     pub(crate) fn prefill_work(&self, worker_url: &str) -> Option<PrefillWorkEstimate> {
         let price = self.prices.workers.get(worker_url)?;
         Some(price.prefill_estimate(*self.tokens.get(worker_url)?))
+    }
+
+    /// Costable additional CPU blocks, with the source proof rechecked before dispatch.
+    pub(crate) fn prefill_peer_delta(
+        &self,
+        destination: &str,
+        source: &str,
+    ) -> Option<(u32, u32, Arc<Vec<PlacementEvidence>>)> {
+        let source_price = self.prices.workers.get(source)?;
+        let source_placement = source_price.peer.as_ref()?;
+        let destination_price = self.prices.workers.get(destination)?;
+        let destination_placement = destination_price.peer.as_ref()?;
+        if source_placement.cache_key != destination_placement.cache_key
+            || source_price.target == destination_price.target
+            || !self.peer_pins.contains(source)
+            || (destination_placement.local_end_block > 0 && !self.peer_pins.contains(destination))
+        {
+            return None;
+        }
+        Some((
+            source_placement
+                .host_prefix_blocks
+                .saturating_sub(destination_placement.local_end_block),
+            source_placement.cache_key.block_size,
+            self.prices.evidence.get(&source_price.target)?.clone(),
+        ))
     }
 }
 
@@ -247,16 +281,27 @@ impl PdWorkPrices {
     pub(crate) fn validate(&self, workers: &[Arc<dyn Worker>]) -> ValidatedWorkPrices<'_> {
         let mut tokens = HashMap::with_capacity(workers.len());
         let mut pins = Vec::new();
+        let mut peer_pins = HashSet::new();
         for worker in workers {
-            let Some(price) = self.workers.get(worker.url()) else {
+            let Some((url, price)) = self.workers.get_key_value(worker.url()) else {
                 continue;
             };
             let mut additional = price.input_tokens;
-            if price.additional_tokens < price.input_tokens {
-                if let Some(guards) =
-                    pin_credit(self.evidence.get(&price.target).into_iter().flatten())
-                {
+            let has_peer_hit = price
+                .peer
+                .as_ref()
+                .is_some_and(|peer| peer.local_end_block > 0);
+            if price.additional_tokens < price.input_tokens || has_peer_hit {
+                if let Some(guards) = pin_credit(
+                    self.evidence
+                        .get(&price.target)
+                        .into_iter()
+                        .flat_map(|proofs| proofs.iter()),
+                ) {
                     pins.extend(guards);
+                    if has_peer_hit {
+                        peer_pins.insert(url.as_str());
+                    }
                     additional = price.additional_tokens;
                 }
             }
@@ -265,6 +310,7 @@ impl PdWorkPrices {
         ValidatedWorkPrices {
             prices: self,
             tokens,
+            peer_pins,
             _pins: pins,
         }
     }
@@ -309,6 +355,14 @@ pub trait KvAwareOps: Send + Sync {
         _hashes: &mut PromptHashes<'tokens>,
     ) -> Option<PdWorkPrices> {
         None
+    }
+    #[doc(hidden)]
+    fn prepare_prefill_prices_with_peer<'tokens>(
+        &self,
+        inputs: &[(&dyn Worker, &'tokens [Vec<u32>], bool)],
+        hashes: &mut PromptHashes<'tokens>,
+    ) -> Option<PdWorkPrices> {
+        self.prepare_prefill_prices(inputs, hashes)
     }
     /// P/D Decode pricing entry point. Carries source evidence to Decode commit.
     #[doc(hidden)]
@@ -1299,6 +1353,7 @@ impl KvAwarePolicy {
         stage: WorkStage,
     ) -> impl Iterator<Item = PdWorkPrice> + use<'work, 'tokens> {
         let nixl_pull = matches!(stage, WorkStage::Decode { nixl_pull: true });
+        let collect_peer = matches!(stage, WorkStage::Prefill { collect_peer: true });
         hashes.set_stage_targets(inputs, nixl_pull);
         let mut lookups = crate::metrics::PlacementLookups::default();
         let mut unique = hashes.hashes.single_target.then_some(true);
@@ -1319,6 +1374,22 @@ impl KvAwarePolicy {
             }
             let mut input_tokens = 0u64;
             let mut additional_tokens = 0u64;
+            // `shared_prefix` signals plain, exact-block full attention. A tier
+            // synthesized from hybrid/replay pricing is not physical CPU evidence.
+            let mut peer = binding
+                .cache_key
+                .as_ref()
+                .filter(|_| {
+                    collect_peer
+                        && identity_verified
+                        && prompts.len() == 1
+                        && binding.shared_prefix.is_some()
+                })
+                .map(|cache_key| PdPrefillPeerPlacement {
+                    cache_key: cache_key.clone(),
+                    host_prefix_blocks: 0,
+                    local_end_block: 0,
+                });
             for tokens in prompts {
                 let context = u64::try_from(tokens.len()).unwrap_or(u64::MAX);
                 input_tokens = input_tokens.saturating_add(context);
@@ -1346,11 +1417,23 @@ impl KvAwarePolicy {
                     input_tokens: tokens.len(),
                     prefill_tokens: None,
                 };
+                if let Some(peer) = &mut peer {
+                    for hit in matches.iter() {
+                        for &(start, end) in &hit.segments {
+                            // Price only blocks past every observed destination hit,
+                            // so a local block never also earns peer credit.
+                            peer.local_end_block = peer.local_end_block.max(end);
+                            if start == 0 && hit.tier == StorageTier::HostPinned {
+                                peer.host_prefix_blocks = peer.host_prefix_blocks.max(end);
+                            }
+                        }
+                    }
+                }
                 let additional = match stage {
-                    WorkStage::Prefill if !matches.is_empty() => {
+                    WorkStage::Prefill { .. } if !matches.is_empty() => {
                         request_prefill_tokens(&candidate, &params)
                     }
-                    WorkStage::Prefill => context,
+                    WorkStage::Prefill { .. } => context,
                     WorkStage::Decode { .. } => {
                         let reused = credited_tokens(&candidate, &params) as u64;
                         let reused = if nixl_pull {
@@ -1379,6 +1462,7 @@ impl KvAwarePolicy {
                 input_tokens,
                 target: binding.target.clone(),
                 identity_verified,
+                peer,
             }
         })
     }
@@ -1394,7 +1478,7 @@ impl KvAwarePolicy {
             .iter()
             .zip(self.stage_work(inputs, hashes, stage))
             .map(|((worker, _, _), price)| {
-                (price.identity_verified || matches!(stage, WorkStage::Prefill))
+                (price.identity_verified || matches!(stage, WorkStage::Prefill { .. }))
                     .then(|| (worker.url().to_owned(), price))
             })
             .collect::<Option<HashMap<_, _>>>();
@@ -1407,6 +1491,10 @@ impl KvAwarePolicy {
                 .or_default()
                 .push(proof);
         }
+        let evidence = evidence
+            .into_iter()
+            .map(|(target, proofs)| (target, Arc::new(proofs)))
+            .collect();
         Some(PdWorkPrices { workers, evidence })
     }
 
@@ -2376,9 +2464,15 @@ impl KvAwareOps for KvAwarePolicy {
         inputs: &[(&dyn Worker, &'tokens [Vec<u32>], bool)],
         hashes: &mut PromptHashes<'tokens>,
     ) -> Vec<PrefillWorkEstimate> {
-        self.stage_work(inputs, hashes, WorkStage::Prefill)
-            .map(|price| price.prefill_estimate(price.additional_tokens))
-            .collect()
+        self.stage_work(
+            inputs,
+            hashes,
+            WorkStage::Prefill {
+                collect_peer: false,
+            },
+        )
+        .map(|price| price.prefill_estimate(price.additional_tokens))
+        .collect()
     }
 
     /// Marginal Decode context: the prompt, once per request (sequences share one copy of
@@ -2410,7 +2504,21 @@ impl KvAwareOps for KvAwarePolicy {
         inputs: &[(&dyn Worker, &'tokens [Vec<u32>], bool)],
         hashes: &mut PromptHashes<'tokens>,
     ) -> Option<PdWorkPrices> {
-        self.prepare_pd_prices(inputs, hashes, WorkStage::Prefill)
+        self.prepare_pd_prices(
+            inputs,
+            hashes,
+            WorkStage::Prefill {
+                collect_peer: false,
+            },
+        )
+    }
+
+    fn prepare_prefill_prices_with_peer<'tokens>(
+        &self,
+        inputs: &[(&dyn Worker, &'tokens [Vec<u32>], bool)],
+        hashes: &mut PromptHashes<'tokens>,
+    ) -> Option<PdWorkPrices> {
+        self.prepare_pd_prices(inputs, hashes, WorkStage::Prefill { collect_peer: true })
     }
 
     fn prepare_decode_prices<'tokens>(

@@ -24,6 +24,9 @@ pub struct RouterConfig {
     /// Explicit routing pairs by Prefill base URL for a heterogeneous P/D pool.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub pd_worker_pairs: HashMap<String, Vec<String>>,
+    /// Optional prefill-to-prefill CPU prefix fetch for static HTTP P/D pools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pd_peer_fetch: Option<PdPeerFetchConfig>,
     /// Opt in to hiding KV placement until a complete authoritative recovery.
     #[serde(default)]
     pub kv_event_strict_recovery: bool,
@@ -107,6 +110,43 @@ pub struct RouterConfig {
     /// Optional Program-level admission and continuity scheduling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_scheduling: Option<ProgramSchedulingConfig>,
+}
+
+/// Options for plugging vLLM's native OffloadingConnector P2P into HTTP P/D.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PdPeerFetchConfig {
+    /// Prefill worker URL (with optional @rank) to P2P control host:port.
+    pub sources: HashMap<String, String>,
+    pub min_prefix_blocks: u32,
+    /// Fraction of a fetchable prefix credited when ranking prefill targets.
+    pub copy_credit: f64,
+}
+
+impl Default for PdPeerFetchConfig {
+    fn default() -> Self {
+        Self {
+            sources: HashMap::new(),
+            min_prefix_blocks: 16,
+            copy_credit: 0.5,
+        }
+    }
+}
+
+impl PdPeerFetchConfig {
+    pub(crate) fn control_address(address: &str) -> Option<(String, u16)> {
+        let url = url::Url::parse(&format!("tcp://{address}")).ok()?;
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || !url.path().is_empty()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return None;
+        }
+        let port = url.port().filter(|port| *port != 0)?;
+        Some((url.host_str()?.to_owned(), port))
+    }
 }
 
 fn default_profile_timeout_secs() -> u64 {
@@ -1399,6 +1439,7 @@ impl Default for RouterConfig {
             },
             pd_kv_event_sources: HashMap::new(),
             pd_worker_pairs: Default::default(),
+            pd_peer_fetch: None,
             kv_event_strict_recovery: false,
             policy: PolicyConfig::Random,
             host: "127.0.0.1".to_string(),
@@ -2295,6 +2336,7 @@ mod tests {
             },
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
+            pd_peer_fetch: None,
             kv_event_strict_recovery: false,
             policy: PolicyConfig::PowerOfTwo {
                 load_check_interval_secs: 30,
@@ -2363,6 +2405,7 @@ mod tests {
             },
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
+            pd_peer_fetch: None,
             kv_event_strict_recovery: false,
             policy: PolicyConfig::CacheAware {
                 cache_threshold: 0.9,
@@ -2432,6 +2475,7 @@ mod tests {
             },
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
+            pd_peer_fetch: None,
             kv_event_strict_recovery: false,
             policy: PolicyConfig::RoundRobin,
             host: "::1".to_string(), // IPv6
