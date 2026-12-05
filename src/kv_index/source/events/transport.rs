@@ -6,7 +6,7 @@ use std::time::Duration;
 pub(super) const IDLE_REPLAY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Bound retries while an event source or its replay endpoint is unavailable.
-pub(super) fn retry_backoff(failures: u32) -> Duration {
+pub(in crate::kv_index) fn retry_backoff(failures: u32) -> Duration {
     Duration::from_millis((100u64 << failures.min(6)).min(5_000))
 }
 

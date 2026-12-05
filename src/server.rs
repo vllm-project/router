@@ -1016,6 +1016,12 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     }
     println!("DEBUG: Prometheus metrics initialized");
 
+    // This observer runs independently of worker discovery and routing. A
+    // malformed endpoint is an explicit opt-in gone wrong, so it fails startup.
+    let _mooncake_shadow = crate::kv_index::mooncake::Config::from_env()?
+        .map(crate::kv_index::mooncake::Observer::start)
+        .transpose()?;
+
     info!(
         "Starting router on {}:{} | mode: {:?} | policy: {:?} | kv_connector: {:?} | max_payload: {}MB",
         config.host,
