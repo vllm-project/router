@@ -251,10 +251,10 @@ class RouterArgs:
             f"--{prefix}prefix-preparation-timeout-ms",
             type=int,
             default=RouterArgs.prefix_preparation_timeout_ms,
-            help="Milliseconds to wait for HTTP workers to prepare token IDs "
-            "(/render or /tokenize) for cache_aware and kv_aware (1-60000). "
-            "A worker that answers later has no tokens for the request, and "
-            "selection falls back to load.",
+            help="Deadline in milliseconds (1-60000, default 1000) shared by one "
+            "request's candidate HTTP workers to prepare token IDs (/render or "
+            "/tokenize), used by cache_aware and kv_aware. A worker that has not "
+            "answered by then has no prepared tokens for that request.",
         )
         parser.add_argument(
             f"--{prefix}kv-event-source",

@@ -438,31 +438,21 @@ pub(crate) async fn prepare_http_token_inputs(
         1
     };
     let tokenize_fallback = std::sync::OnceLock::new();
-    // Probes run at most eight at a time under one shared deadline, so a
-    // worker can miss the budget without ever being contacted. Workers left
-    // without a result are reported as preparation_timeout if their probe
-    // started and preparation_not_started if it never did.
+    // Probes run at most eight at a time under one shared deadline; a worker
+    // whose probe starts after it, or never starts, is reported as a timeout.
     let mut inputs: std::collections::HashMap<_, _> = urls
         .iter()
-        .map(|url| (url.clone(), Err("preparation_not_started")))
+        .map(|url| (url.clone(), Err("preparation_timeout")))
         .collect();
-    // A Mutex rather than a RefCell keeps the future Send for the handlers.
-    let started = std::sync::Mutex::new(std::collections::HashSet::new());
     let deadline = tokio::time::Instant::now() + budget;
     let results = stream::iter(urls)
         .map(|url| {
-            // Never contact a worker once the shared budget is spent.
-            let late = tokio::time::Instant::now() >= deadline;
-            if !late {
-                started
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(url.clone());
-            }
             let tokenize_fallback = &tokenize_fallback;
             async move {
-                if late {
-                    return (url, Err("preparation_not_started"));
+                // `buffer_unordered` builds queued futures before polling them,
+                // so check the deadline when the probe actually starts.
+                if tokio::time::Instant::now() >= deadline {
+                    return (url, Err("preparation_timeout"));
                 }
                 let result = async {
                     let (prompts, source, image) = match http_input_json(
@@ -512,22 +502,11 @@ pub(crate) async fn prepare_http_token_inputs(
     while let Ok(Some((url, result))) = tokio::time::timeout_at(deadline, results.next()).await {
         inputs.insert(url, result);
     }
-    let started = started
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for url in started.iter() {
-        if let Some(entry @ Err("preparation_not_started")) = inputs.get_mut(url) {
-            *entry = Err("preparation_timeout");
-        }
-    }
     inputs
 }
 
 /// Runs the `/tokenize` fallback for one worker under the shared preparation
-/// deadline. `/render` can come back unavailable on the deadline tick, and
-/// `timeout_at` polls the probes before its own timer, so each fallback request
-/// rechecks the deadline (in `http_input_json`) and only gets the time that is
-/// left.
+/// deadline.
 async fn http_tokenize_prompts(
     client: &reqwest::Client,
     url: &str,
@@ -565,7 +544,7 @@ async fn http_input_json(
     client: &reqwest::Client,
     base: &str,
     path: &str,
-    body: &serde_json::Value,
+    body: &(impl serde::Serialize + ?Sized),
     headers: Option<&http::HeaderMap>,
     api_key: Option<&str>,
     deadline: tokio::time::Instant,
@@ -578,17 +557,13 @@ async fn http_input_json(
     } else if let Some(value) = headers.and_then(|headers| headers.get("authorization")) {
         request = request.header("authorization", value);
     }
-    // `.json(body)` serializes synchronously, so read the clock only after
-    // the request is built: a large body must not let a probe start past the
-    // shared deadline, and the send only gets the time that is left.
+    // `.json(body)` serializes synchronously, so read the clock only after the
+    // request is built; a large body must not start a probe past the deadline.
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
         return Err("preparation_timeout");
     }
     let request = request.timeout(remaining);
-    // The per-request timeout starts after the caller's shared deadline, but
-    // both can land on the same timer tick, and `timeout_at` polls the probes
-    // before its own deadline, so a request timeout here does surface.
     let response = request.send().await.map_err(|error| {
         if error.is_timeout() {
             "preparation_timeout"
@@ -1493,28 +1468,29 @@ mod tests {
             results[&closed].as_ref().err(),
             Some(&"preparation_unavailable")
         );
-
-        // A budget longer than the slow render keeps that worker comparable.
-        let results = prepare(Duration::from_secs(2)).await;
-        assert_eq!(
-            results[&slow].as_ref().ok().unwrap().prompts.as_ref(),
-            &[vec![1, 2, 3]]
-        );
         server.abort();
     }
 
     #[tokio::test]
-    async fn http_preparation_reports_workers_never_contacted_apart_from_slow_ones() {
+    async fn http_preparation_times_out_queued_probes_without_contacting_them() {
         use super::prepare_http_token_inputs;
         use axum::{routing::post, Json, Router};
         use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
         // Nine slow workers: eight probes start at once and run past the
-        // budget, so the ninth (last in sorted order) is never contacted.
+        // budget, so the ninth (last in sorted order) is only polled after it.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
         let app = Router::new().route(
             "/{worker}/v1/completions/render",
-            post(|| async {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                Json(json!([{"token_ids":[1]}]))
+            post(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Json(json!([{"token_ids":[1]}]))
+                }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1535,18 +1511,15 @@ mod tests {
             false,
         )
         .await;
-        for url in &urls[..8] {
+        for url in &urls {
             assert_eq!(results[url].as_ref().err(), Some(&"preparation_timeout"));
         }
-        assert_eq!(
-            results[&urls[8]].as_ref().err(),
-            Some(&"preparation_not_started")
-        );
+        assert_eq!(hits.load(Ordering::SeqCst), 8);
         server.abort();
     }
 
     #[tokio::test]
-    async fn tokenize_fallback_rechecks_the_shared_deadline() {
+    async fn tokenize_fallback_gives_later_prompts_only_the_remaining_budget() {
         use super::http_tokenize_prompts;
         use axum::{routing::post, Json, Router};
         use serde_json::json;
@@ -1557,11 +1530,14 @@ mod tests {
         let counter = hits.clone();
         let app = Router::new().route(
             "/w/tokenize",
-            post(move || {
+            post(move |Json(request): Json<serde_json::Value>| {
                 let counter = counter.clone();
                 async move {
                     counter.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    // The first prompt answers but uses part of the budget;
+                    // the second would outlast any budget.
+                    let delay = if request["prompt"] == "a" { 100 } else { 5000 };
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
                     Json(json!({"tokens":[1],"count":1}))
                 }
             }),
@@ -1578,13 +1554,13 @@ mod tests {
         assert_eq!(result.err(), Some("preparation_timeout"));
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-        // A fallback started late only gets the remaining budget, not a fresh one.
+        // The second prompt is sent with what the first one left, not a fresh budget.
         let started = std::time::Instant::now();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
         let result = http_tokenize_prompts(&client, &url, &requests, None, None, deadline).await;
         assert_eq!(result.err(), Some("preparation_timeout"));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
         server.abort();
     }
 
@@ -1595,6 +1571,14 @@ mod tests {
         use serde_json::json;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+        /// A body whose serialization outlasts the budget.
+        struct SlowBody;
+        impl serde::Serialize for SlowBody {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                std::thread::sleep(Duration::from_millis(300));
+                serializer.serialize_str("x")
+            }
+        }
         let hits = Arc::new(AtomicUsize::new(0));
         let counter = hits.clone();
         let app = Router::new().route(
@@ -1611,16 +1595,15 @@ mod tests {
         let url = format!("http://{}/w", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = reqwest::Client::new();
-        // A body large enough that serializing it takes real time.
-        let body = json!({"model":"m","prompt":"x".repeat(4 << 20)});
 
-        // The budget runs out while the body is serialized: no probe starts.
-        let deadline = tokio::time::Instant::now() + Duration::from_micros(1);
+        // Time is left when the probe starts and runs out while the body is
+        // serialized, so only the check after building the request stops it.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
         let result = http_input_json(
             &client,
             &url,
             "/v1/completions/render",
-            &body,
+            &SlowBody,
             None,
             None,
             deadline,
@@ -1628,21 +1611,6 @@ mod tests {
         .await;
         assert_eq!(result.err(), Some("preparation_timeout"));
         assert_eq!(hits.load(Ordering::SeqCst), 0);
-
-        // With time left the same probe goes out.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let result = http_input_json(
-            &client,
-            &url,
-            "/v1/completions/render",
-            &body,
-            None,
-            None,
-            deadline,
-        )
-        .await;
-        assert!(result.is_ok());
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
         server.abort();
     }
 

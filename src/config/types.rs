@@ -87,10 +87,10 @@ pub struct RouterConfig {
     /// `None` disables affinity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_aware_session_affinity_ttl_secs: Option<u64>,
-    /// Time budget, in milliseconds, for asking HTTP workers to prepare a
-    /// request's token IDs (`/render`, or `/tokenize`) before cache-aware or
-    /// KV-aware selection. A worker that has not answered by then has no
-    /// tokens for that request, and the policy falls back to load.
+    /// Deadline, in milliseconds (1-60000), shared by one request's candidate
+    /// HTTP workers to prepare token IDs (`/render` or `/tokenize`) for
+    /// cache-aware and KV-aware selection. A worker that has not answered by
+    /// then has no prepared tokens for that request.
     #[serde(default = "default_prefix_preparation_timeout_ms")]
     pub prefix_preparation_timeout_ms: u64,
     /// Health check configuration

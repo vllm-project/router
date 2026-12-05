@@ -209,9 +209,10 @@ struct CliArgs {
     /// Omit to disable session affinity while keeping KV-aware routing enabled.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=31_536_000))]
     kv_aware_session_affinity_ttl_secs: Option<u64>,
-    /// Milliseconds to wait for HTTP workers to prepare token IDs (/render or
-    /// /tokenize) for cache_aware and kv_aware. A worker that answers later
-    /// has no tokens for the request, and selection falls back to load.
+    /// Deadline in milliseconds (1-60000) shared by one request's candidate
+    /// HTTP workers to prepare token IDs (/render or /tokenize), used by
+    /// cache_aware and kv_aware. A worker that has not answered by then has no
+    /// prepared tokens for that request.
     #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=60_000))]
     prefix_preparation_timeout_ms: u64,
     /// Static KV event publishers for regular kv_aware workers.
