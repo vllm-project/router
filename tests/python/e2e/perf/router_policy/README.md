@@ -1,6 +1,6 @@
 # router_policy — TraceLab and AgentX cold replay, router policy × concurrency
 
-Each **scenario JSON** under `cases/` is one routing scenario. `benchmark_params.max-concurrency` is `[8]` for merged cases and `[6]` for PD cases; pytest collects one cell per scenario, such as `pd_merge_cache_aware/c8` or `pd_disagg_cache_aware/c6`:
+Each **scenario JSON** under `cases/` is one routing scenario. `benchmark_params.max-concurrency` is `[8]` for merged and PD cases. Pytest collects one cell per scenario, such as `pd_merge_cache_aware/c8` or `pd_disagg_cache_aware/c8`.
 
 - **`runtime`** — paths **relative to vllm-router repo root** where applicable. **`MODEL`** overrides `runtime.model`. **`AGENTX_PYTHON`** (or `PYTHON`) overrides the pytest interpreter. The CI image runs `vllm-router` from `PATH` (`/usr/local/bin`) and `vllm-rs` from the installed `vllm` package.
 - **agentinfer** — install via **`pip install …whl`** (or `uv pip install …whl`) into the **same env as pytest** (no source checkout). Replay YAML is loaded from the installed package when a cell starts. Optional: `runtime.replay_config`; optional `runtime.agent_infer` for source dev.
@@ -8,11 +8,12 @@ Each **scenario JSON** under `cases/` is one routing scenario. `benchmark_params
 - **`router_params`** — policy, gRPC, penalties, balance thresholds
 - **`benchmark_params`** — `max-concurrency`, task-num, and the rest of the replay settings. pytest requires **all** replay requests to succeed and match the complete replay plan.
 
-Merged scenarios use eight replay sessions at `c8`; PD scenarios use six
-sessions at `c6`. Requests within each session are serial. These labels denote
-the configured session-concurrency limit; request concurrency is at most eight
-or six respectively and can be lower because of trace gaps and completed
-sessions. The workload includes no `c16` or `c32` cells.
+The merged cases run eight sessions, with serial requests within each session.
+The PD cases replay 16 distinct AgentX sessions in two waves. Each wave starts
+one long fan-out session and seven short serial sessions together. The second
+wave starts as soon as all eight sessions in the first wave finish. The `c`
+label sets the session-concurrency limit, and `max_inflight=2` caps requests
+per PD session.
 
 Example: [cases/pd_merge_kv_aware.json](cases/pd_merge_kv_aware.json).
 
@@ -41,7 +42,7 @@ pytest tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py -sv -
 Performance JSON and the run directory are separate. The nightly dashboard copies `tests/python/e2e/results` only.
 
 - `tests/python/e2e/results/perf/router_policy/<scenario>_<run_suffix>/c<concurrency>_t<task_num>.json` — copy of `calibration.json` when the cell is ok. One directory per scenario and session; one file per concurrency. The `concurrency` / `task_num` fields match the file name.
-- `tests/python/e2e/run/perf/router_policy/<case_id>-<run_suffix>/` — cell files. Nightly uploads the complete cell directories matched by `run/perf/router_policy/c*-*/**/*`, including replay results, logs, Prometheus snapshots, and command files. The generated replay wrapper (`replay_entry.py`, including compatibility and stagger patches) is retained beside its command and logs after cleanup and uploaded for diagnosis and reproduction. The same stdout is also printed (`[engineN]`, `[vllm-router]`, `[replay]`).
+- `tests/python/e2e/run/perf/router_policy/<case_id>-<run_suffix>/` — cell files. Nightly uploads the complete cell directories matched by `run/perf/router_policy/c*-*/**/*`, including replay results, logs, Prometheus snapshots, and command files. The generated replay wrapper (`replay_entry.py`, including compatibility and scheduling patches) is retained beside its command and logs after cleanup and uploaded for diagnosis and reproduction. The same stdout is also printed (`[engineN]`, `[vllm-router]`, `[replay]`).
 
 Workers inherit `HF_HOME`, `XDG_CACHE_HOME`, `VLLM_CACHE_ROOT`, and
 `TRITON_CACHE_DIR` from the environment. CI reuses its mounted Hugging Face
@@ -90,7 +91,7 @@ python -m pytest tests/python/unit/test_router_policy_log_summary.py -q
 ```
 
 The scenario test module and its inline validation run through the nightly
-GPU replay jobs, selecting merged c8 or disaggregated c6 cells.
+GPU replay jobs, selecting merged and disaggregated c8 cells separately.
 
 ## Results schema
 
@@ -105,7 +106,6 @@ cells have separate output files.
 | `pd_merge_kv_aware_affinity` | `kv_aware_aff` | `pd_merged` |
 | `pd_disagg_cache_aware` | `cache_aware` | `pd_disaggregated` |
 | `pd_disagg_kv_aware` | `kv_aware` | `pd_disaggregated` |
-| `pd_disagg_round_robin` | `round_robin` | `pd_disaggregated` |
 
 Result JSON includes `scenario`, `topology`, and `router_policy`. The existing
 `arm` field also identifies the routing policy for historical consumers.
@@ -114,6 +114,9 @@ missing or invalid scenario stay in the cell directory and are not copied to
 the results directory. The routing policy is never used as a scenario fallback.
 The dashboard uses policy and topology to retain historical merged series and
 match each disaggregated policy with a disaggregated cache-aware baseline.
+The dashboard compares mean JCT, mean request latency, and mean TTFT for
+`kv_aware` relative to `cache_aware` on the PD workload. TPOT is a diagnostic
+metric.
 
 A cell must have successful requests and valid TTFT, TPOT, and JCT measurements
 before it publishes a result. Every metric needs finite, nonnegative mean,
@@ -155,17 +158,17 @@ AgentInfer's `result/replay-source-analysis.json` and `result/replay-plan.json`,
 which are written before measured requests start. Each planned task must contain
 all measured request keys from its source session. The configured task count,
 runtime session IDs, and request IDs must be valid; the pinned
-cases must cover their complete source cycle. Only `request` nodes are counted;
-timing dependencies do not generate measured request rows.
+cases must cover each source session once. Only `request` nodes produce measured
+request rows.
 
 Actual rows must have nonempty, globally unique `request_id` values and exactly
 match the planned `(session_id, request_id)` pairs. Missing or extra rows, wrong
 IDs, duplicates, and missing or malformed plan/source artifacts fail the cell
 and prevent dashboard publication. Pinned workload counts are fixed independently
-of the importer, source analysis, plan, and measured rows: eight source sessions
-and 28 requests for merged TraceLab; six source sessions and 36 requests for
-disaggregated AgentX.
-Source counts and the planned complete source cycle must both match, so a
+of the importer, source analysis, plan, and measured rows. Merged TraceLab
+uses eight sessions and 28 requests. Disaggregated AgentX uses 16 source
+sessions and 34 source requests, each replayed once.
+Source counts and the planned source identities must both match, so a
 shortened import cannot pass by repeating one of its remaining sessions. An
 explicit merged TraceLab URL override is checked against its own inventory and plan. Counts and
 failure reasons are recorded in `replay_validation` in `calibration.json`.
@@ -184,7 +187,7 @@ snapshot HTTP status codes before saving metrics.
 - Merged affinity cells require a nonzero regular-router counter:
   `vllm_router_prefix_routing_decisions_total{policy="kv_aware",stage="regular",outcome="sticky_hit"}`.
   Merged routing has no separate Decode-stage affinity counter.
-- `cache_aware` and `round_robin` cells skip both checks.
+- `cache_aware` cells skip both checks.
 
 Counts and diagnostic errors are recorded in `router_policy_checks`. Missing,
 zero, or invalid required counters fail the cell before dashboard publication,
@@ -226,9 +229,9 @@ use four co-located GPUs per job.
 
 - `router-policy-perf-e2e` selects `pd_merge and c8` and runs the three merged
   scenarios on `l4_4`.
-- `router-policy-pd-disagg-perf-e2e` selects `pd_disagg and c6` and runs
-  `cache_aware`, `kv_aware`, and `round_robin` sequentially in one `l4_4` job.
-  The three scenarios share a 180-minute timeout and artifact upload. The
+- `router-policy-pd-disagg-perf-e2e` selects `pd_disagg and c8` and runs
+  `cache_aware` and `kv_aware` sequentially in one `l4_4` job.
+  The two scenarios share a 180-minute timeout and artifact upload. The
   timeout remains a budget; total runtime needs measurement on the actual
   four-L4 lane. Failures in either router policy job fail the Buildkite build.
 
@@ -242,10 +245,12 @@ case uses CPU offload.
 
 The CI image supplies `agentinfer==0.2.0`, vLLM 0.30.0, NIXL, and the Rust
 router. Merged cases use `data/tracelab-ci-uniform-28.jsonl` (eight sessions,
-28 requests). The three PD cases share `data/agentx-l4-6x6.jsonl` (six
-sessions, 36 requests) with `trace_type=agentX`, `/v1/completions`,
-and `gap_scale=0.002`. AgentInfer's `replay_agentX.yaml` supplies the matching
-token-ID replay settings. See [data provenance and reproduction](data/README.md).
+28 requests). The two PD cases share `data/agentx-l4-pd-decode-c8.jsonl` (16
+source sessions, 34 source requests) with `trace_type=agentX`, `/v1/completions`,
+and `gap_scale=0.002`. They pin `sample_seed=4773` and use `task_waves=true`
+to run consecutive groups of eight from the replay plan. AgentInfer's
+`replay_agentX.yaml` supplies the matching token-ID replay settings. See
+[data provenance and reproduction](data/README.md).
 
 The shared cell launcher calls `prepare_trace()` before starting workers.
 PD cases verify `runtime.trace_sha256` against the bundled slice. Hashing
@@ -256,17 +261,17 @@ into the cell directory as `trace.jsonl`. This override does not affect the
 pinned PD cases. Downloads replace the cell's trace atomically, and failures
 stop the cell before GPU processes start. Local pytest runs use the same setup.
 
-Run the three PD scenarios with four CUDA GPUs that can hold the model,
+Run the two PD scenarios with four CUDA GPUs that can hold the model,
 12 GiB of KV cache per GPU, and runtime overhead (for example, four L4s).
 
 ```bash
-python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py -k 'pd_disagg and c6'
+python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py -k 'pd_disagg and c8'
 ```
 
 Earlier TraceLab runs of cache-aware and KV-aware affinity passed on two L20
 GPUs with one prefill worker, one decode worker, and all 28 requests successful.
 Those runs used the vLLM native sampler because FlashInfer CUDA compilation
-failed in the test container. The [reviewer's six-round AgentX 6x6 results](https://github.com/vllm-project/router/pull/615#issuecomment-7239155931)
-cover this shorter fixture on four H20s, based on `2285609`: all 18 policy
-cells completed 36/36 requests, with total job times of 16m 32s to 18m 30s.
-These H20 results do not establish runtime on the four-L4 CI lane.
+failed in the test container. The PD slice writes `c8_t16.json` under the
+existing `pd_disagg_*` scenarios. The earlier
+[AgentX results](https://github.com/vllm-project/router/pull/615#issuecomment-7270981617)
+used `c6_t6` and represent a different workload.
