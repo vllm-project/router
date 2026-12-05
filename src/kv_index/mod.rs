@@ -2,6 +2,7 @@
 
 pub(crate) mod config;
 pub use config::apply_kv_layout_file;
+pub(crate) mod observation;
 pub mod request_hash;
 mod routing_provider;
 pub use routing_provider::TieredMatchProvider;

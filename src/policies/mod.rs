@@ -35,10 +35,10 @@ pub(crate) use kv_aware::ValidatedWorkPrices;
 pub use kv_aware::{
     cost_components, kv_aware_ops, AffinityKey, AffinityRecord, CandidateView, CostComponents,
     CostDecision, CostParams, DecodeWorkEstimate, InMemorySlotManager, KvAffinityTable, KvAwareOps,
-    KvAwarePolicy, KvRequestSlot, KvRequestTokens, KvSelectionReceipt, LoadProvider, LoadSample,
-    MultiplicativeScorer, Picker, PrefillWorkEstimate, PromptHashes, Scorer, SelectionError,
-    SlotManager, StagePick, TemperaturePicker, TieredMatchProvider, TransferCredits,
-    WorkerTokenInputs,
+    KvAwarePolicy, KvRequestSlot, KvRequestTokens, KvRoutePrediction, KvSelectionReceipt,
+    LoadProvider, LoadSample, MultiplicativeScorer, Picker, PrefillWorkEstimate, PromptHashes,
+    Scorer, SelectionError, SlotManager, StagePick, TemperaturePicker, TieredMatchProvider,
+    TransferCredits, WorkerTokenInputs,
 };
 pub use least_load::{least_by_load, LeastLoadPolicy};
 pub use power_of_two::PowerOfTwoPolicy;
