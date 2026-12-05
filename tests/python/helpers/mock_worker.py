@@ -618,8 +618,14 @@ def create_app(args: argparse.Namespace) -> FastAPI:
         kv_events.publish([kv_store(tokens, args.kv_block_size)])
         return JSONResponse({"published": 1})
 
+    @app.get("/load")
+    async def load():
+        # vLLM's contract. The router polls this for power_of_two.
+        return JSONResponse({"server_load": _inflight})
+
     @app.get("/get_load")
     async def get_load():
+        # Direct probes in the test helper still call this path.
         return JSONResponse({"load": _inflight})
 
     @app.get("/request_count")

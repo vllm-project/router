@@ -277,7 +277,7 @@ has tracing support.
 The key is the bearer token the router sends on its own requests to HTTP
 workers, including health checks; clients authenticate to the router
 separately with `--api-key-validation-urls`. It is not sent yet on
-`/flush_cache`, `/get_load`, gRPC requests, or `--enable-igw` health checks.
+`/flush_cache`, `/load`, gRPC requests, or `--enable-igw` health checks.
 
 The startup wait and `add_worker` always probe `/health`, regardless of
 `--health-check-endpoint`.

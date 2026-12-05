@@ -1369,7 +1369,7 @@ impl PdRouterBase {
 
         let load_monitor_handle =
             if prefill_policy.name() == "power_of_two" || decode_policy.name() == "power_of_two" {
-                // grpc:// workers serve no HTTP /get_load. A failed probe would
+                // grpc:// workers serve no HTTP /load. A failed probe would
                 // cache load 0 and hide their local in-flight count.
                 let monitor_urls: Vec<String> = all_urls
                     .iter()
@@ -1476,7 +1476,9 @@ impl PdRouterBase {
 
             debug!("Worker loads updated: {:?}", loads);
 
-            // Update both policies with current loads
+            // An all-zero poll is tracking disabled, not a real sample.
+            // Publish an empty map so selection keeps the local counter.
+            let loads = super::worker_load::loads_for_policy(loads);
             prefill_policy.update_loads(&loads);
             decode_policy.update_loads(&loads);
 
@@ -1494,15 +1496,19 @@ impl PdRouterBase {
 // Helper functions
 
 async fn get_worker_load(client: &Client, worker_url: &str) -> Option<isize> {
-    match client.get(format!("{}/get_load", worker_url)).send().await {
+    match client
+        .get(super::worker_load::worker_load_url(worker_url))
+        .send()
+        .await
+    {
         Ok(res) if res.status().is_success() => match res.bytes().await {
-            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                Ok(data) => data
-                    .get("load")
-                    .and_then(|v| v.as_i64())
-                    .map(|v| v as isize),
-                Err(e) => {
-                    debug!("Failed to parse load response from {}: {}", worker_url, e);
+            Ok(bytes) => match super::worker_load::parse_worker_load(&bytes) {
+                Some(load) => Some(load),
+                None => {
+                    debug!(
+                        "Failed to parse load response from {}: missing server_load",
+                        worker_url
+                    );
                     None
                 }
             },
