@@ -32,6 +32,10 @@ for Program scheduling calibration and Progress-TTL tuning, or
   load. Check requests, successes, and the actual sample count for each
   reported latency metric.
 
+Use [router-tokenizer-cache](../router-tokenizer-cache/SKILL.md) to diagnose
+encoding-cache hits or bypasses and [router-kv-aware](../router-kv-aware/SKILL.md)
+to trace event-backed placement or worker prefix reuse.
+
 ## Run a comparison
 
 1. Pin both revisions and the binaries actually served, worker and transport
