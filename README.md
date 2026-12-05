@@ -296,6 +296,9 @@ chat-completion responses.
 See [gRPC backend details](docs/backend/grpc.md) for module boundaries,
 capability limits, vLLM 0.29 launch notes, tests, and troubleshooting.
 
+See [Route compatibility](docs/backend/route_compatibility.md) for how each
+inference route, including `/v1/messages`, is handled per backend.
+
 Quick local launch:
 
 ```bash

@@ -280,8 +280,6 @@ struct TypedDispatch<'a> {
     route: &'a str,
     worker_url: &'a str,
     is_stream: bool,
-    /// A configured worker api_key replaces the client's Authorization
-    /// header, as route_transparent does. Set for `/v1/messages`.
     worker_key_overrides_auth: bool,
     completion: Option<&'a CompletionRoute>,
     load: RequestLoadGuard,
@@ -1717,8 +1715,8 @@ impl Router {
         lora_name: Option<&str>,
         cache_salt: Option<&str>,
         affinity_key: Option<&AffinityKey>,
-        excluded_workers: &[String],
         session_key: Option<&str>,
+        excluded_workers: &[String],
     ) -> Option<SelectedWorker> {
         if available.is_empty() {
             return None;
@@ -1775,8 +1773,6 @@ impl Router {
             .await
     }
 
-    /// `worker_key_overrides_auth` makes a configured worker api_key win over
-    /// the client's Authorization; set for `/v1/messages`.
     #[allow(clippy::too_many_arguments)]
     async fn route_prepared_request<T: GenerationRequest + serde::Serialize + Clone>(
         &self,
@@ -2187,8 +2183,8 @@ impl Router {
                         lora_name,
                         cache_salt,
                         affinity_key.as_ref(),
-                        &excluded_workers,
                         typed_req.session_affinity_key(),
+                        &excluded_workers,
                     )
                 };
                 let SelectedWorker { worker, kv_receipt } = match selected_worker {
@@ -8479,8 +8475,8 @@ mod tests {
                     None,
                     None,
                     None,
-                    &[],
                     None,
+                    &[],
                 )
                 .expect("Should select a worker");
             selected_urls.push(worker.worker.url().to_string());
@@ -8521,8 +8517,8 @@ mod tests {
                 None,
                 None,
                 None,
-                &[],
                 None,
+                &[],
             )
             .expect("Should select the remaining healthy worker");
 
@@ -8554,8 +8550,8 @@ mod tests {
             None,
             None,
             None,
-            &[],
             None,
+            &[],
         );
         assert!(
             result.is_none(),
@@ -8578,8 +8574,8 @@ mod tests {
                     None,
                     None,
                     None,
-                    excluded,
                     None,
+                    excluded,
                 )
                 .expect("Should select a worker")
                 .worker
@@ -8611,8 +8607,8 @@ mod tests {
                 None,
                 None,
                 None,
-                &[],
                 None,
+                &[],
             ) {
                 worker_urls_seen.insert(worker.worker.url().to_string());
             }

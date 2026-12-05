@@ -4,7 +4,8 @@
 //! `system`, `messages`, `max_tokens`, `tools`, `metadata`). Every other field
 //! is kept in a flattened map, and optional typed fields keep an explicit
 //! `null`, so the body forwarded to the worker carries the same json as the
-//! client sent. `model`, `max_tokens` and `messages` are required. The router
+//! client sent. `model`, `messages` and `max_tokens` are required, and a body
+//! that breaks a field rule below is rejected before routing. The router
 //! never translates this request to chat completions; engines that speak
 //! `/v1/messages` natively get it as is.
 
@@ -26,7 +27,7 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-/// The value of a field that was sent and is not `null`.
+/// Returns the sent value, or `None` when absent or `null`.
 fn value<T>(field: &TriState<T>) -> Option<&T> {
     field.as_ref().and_then(Option::as_ref)
 }
@@ -34,15 +35,15 @@ fn value<T>(field: &TriState<T>) -> Option<&T> {
 /// `POST /v1/messages` request body.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MessagesRequest {
-    /// Required and nonempty; invalid bodies are rejected before routing.
+    /// Nonempty.
     #[serde(deserialize_with = "nonempty_model")]
     pub model: String,
 
-    /// Required and nonempty; invalid bodies are rejected before routing.
+    /// Nonempty.
     #[serde(deserialize_with = "nonempty_messages")]
     pub messages: Vec<AnthropicMessage>,
 
-    /// Required and positive; invalid bodies are rejected before routing.
+    /// Positive.
     #[serde(deserialize_with = "positive_max_tokens")]
     pub max_tokens: u64,
 

@@ -2,7 +2,7 @@
 
 How the router handles each inference route on HTTP workers. Engine routes
 were checked against vLLM v0.32.0; re-check when the pinned version moves.
-Routing behaviour per policy is in [load_balancing](load_balancing/README.md).
+Routing behaviour per policy is in [load_balancing](../load_balancing/README.md).
 
 - **first class**: parsed into a typed request; policies see the request
   text, and retries, circuit breaker, load tracking, concurrency limit, WASM
