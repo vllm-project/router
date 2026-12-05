@@ -10,6 +10,7 @@ use super::{
     RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
 };
 use crate::config::types::PolicyConfig;
+use crate::core::{Worker, WorkerType};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -112,7 +113,74 @@ impl PolicyRegistry {
         policy
     }
 
-    /// Called when a worker is removed
+    /// Clean policy state for a successfully removed worker, then update its
+    /// consumer count. Call once with the object returned by registry removal.
+    /// Encode workers do not participate in consumer policies or accounting.
+    pub fn notify_consumer_removed(&self, removed: &dyn Worker) {
+        self.finish_consumer_removal(removed, true);
+    }
+
+    /// Finish removal after the caller has already detached the KV target.
+    pub(crate) fn notify_consumer_removed_after_kv_detach(&self, removed: &dyn Worker) {
+        self.finish_consumer_removal(removed, false);
+    }
+
+    fn finish_consumer_removal(&self, removed: &dyn Worker, detach_decode_kv: bool) {
+        if !removed.worker_type().is_consumer() {
+            return;
+        }
+        self.clear_consumer_cache_state_inner(removed, detach_decode_kv);
+        self.on_worker_removed(removed.model_id());
+    }
+
+    /// Invalidate affinity for an actual removed or replaced consumer without
+    /// changing model accounting. Same-model replacements retain their policy.
+    pub fn clear_consumer_cache_state(&self, removed: &dyn Worker) {
+        self.clear_consumer_cache_state_inner(removed, true);
+    }
+
+    fn clear_consumer_cache_state_inner(&self, removed: &dyn Worker, detach_decode_kv: bool) {
+        if !removed.worker_type().is_consumer() {
+            return;
+        }
+        if detach_decode_kv && matches!(removed.worker_type(), WorkerType::Decode) {
+            if let Some(kv) = super::kv_aware_ops(self.get_decode_policy().as_ref()) {
+                kv.unregister_worker(removed.url());
+            }
+        }
+        let model_id = removed.model_id();
+        let mut policies = Vec::new();
+        if let Some(policy) = self.get_policy(model_id) {
+            policies.push(policy);
+        }
+        // PD routing uses role-specific instances, even when their configs
+        // match the model policy. Clean the actual removed worker's role.
+        let routing_policy = match removed.worker_type() {
+            WorkerType::Prefill { .. } => Some(self.get_prefill_policy()),
+            WorkerType::Decode => Some(self.get_decode_policy()),
+            _ => None,
+        };
+        if let Some(policy) = routing_policy {
+            // Unconfigured PD policies fall back to the shared default Arc.
+            if !policies
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, &policy))
+            {
+                policies.push(policy);
+            }
+        }
+        // The last-worker notification removes the model's policy mapping,
+        // so clean both instances before updating the count.
+        for policy in policies {
+            if let Some(cache_aware) = policy.as_any().downcast_ref::<CacheAwarePolicy>() {
+                cache_aware.remove_worker_by_url(removed.url());
+                debug!("Removed worker from cache-aware tree: {}", removed.url());
+            }
+        }
+    }
+
+    /// Decrement model accounting without worker-specific cleanup.
+    /// Use `notify_consumer_removed` after removing a consumer from the registry.
     pub fn on_worker_removed(&self, model_id: &str) {
         let should_cleanup = {
             let mut counts = self.model_worker_counts.write().unwrap();

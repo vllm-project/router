@@ -43,6 +43,13 @@ impl Default for WorkerId {
 /// Type alias for the model index to reduce complexity
 type ModelIndex = Arc<DashMap<String, Arc<RwLock<Vec<Arc<dyn Worker>>>>>>;
 
+/// Result of registering a worker, including the object actually replaced.
+#[derive(Debug)]
+pub struct WorkerRegistration {
+    pub worker_id: WorkerId,
+    pub previous: Option<Arc<dyn Worker>>,
+}
+
 /// Worker registry with model-based indexing
 #[derive(Debug)]
 pub struct WorkerRegistry {
@@ -90,6 +97,13 @@ impl WorkerRegistry {
 
     /// Register a new worker
     pub fn register(&self, worker: Arc<dyn Worker>) -> WorkerId {
+        self.register_with_previous(worker).worker_id
+    }
+
+    /// Register and return the previous object for lifecycle notifications.
+    /// Replacing an object also replaces its health/load/circuit-breaker state;
+    /// callers that want to preserve that state must reuse the existing Arc.
+    pub fn register_with_previous(&self, worker: Arc<dyn Worker>) -> WorkerRegistration {
         let _mutation = self.mutation_lock.lock();
         let (worker_id, is_new) = if let Some(existing_id) = self.url_to_id.get(worker.url()) {
             // Worker with this URL already exists, update it
@@ -156,7 +170,10 @@ impl WorkerRegistry {
 
         self.notify_worker_state_change();
 
-        worker_id
+        WorkerRegistration {
+            worker_id,
+            previous,
+        }
     }
 
     /// Publish the replacement while holding the affected model pools' write locks.
@@ -250,12 +267,25 @@ impl WorkerRegistry {
 
     /// Remove a worker by URL
     pub fn remove_by_url(&self, url: &str) -> Option<Arc<dyn Worker>> {
+        self.remove_by_url_if(url, |_| true)
+    }
+
+    /// Remove a worker by URL only if it still matches the predicate.
+    ///
+    /// The predicate runs while holding the mutation lock, so the checked
+    /// worker cannot be replaced between validation and removal.
+    /// It must not call back into the registry or block on other operations.
+    pub fn remove_by_url_if<F>(&self, url: &str, predicate: F) -> Option<Arc<dyn Worker>>
+    where
+        F: FnOnce(&dyn Worker) -> bool,
+    {
         let _mutation = self.mutation_lock.lock();
-        if let Some((_, worker_id)) = self.url_to_id.remove(url) {
-            self.remove_locked(&worker_id)
-        } else {
-            None
+        let worker_id = self.url_to_id.get(url).map(|id| id.clone())?;
+        let worker = self.get(&worker_id)?;
+        if !predicate(worker.as_ref()) {
+            return None;
         }
+        self.remove_locked(&worker_id)
     }
 
     /// Get a worker by ID
@@ -331,6 +361,38 @@ impl WorkerRegistry {
     /// Get all decode workers
     pub fn get_decode_workers(&self) -> Vec<Arc<dyn Worker>> {
         self.get_by_type(&WorkerType::Decode)
+    }
+
+    /// Regular inference candidates.
+    pub fn get_regular_workers(&self, model_id: Option<&str>) -> Vec<Arc<dyn Worker>> {
+        match model_id {
+            Some(model) => {
+                self.get_workers_filtered(Some(model), Some(WorkerType::Regular), None, false)
+            }
+            // The role index preserves registration order for static pools.
+            None => self.get_by_type(&WorkerType::Regular),
+        }
+    }
+
+    /// Inference consumers across routers; management views still use get_all.
+    pub fn get_consumer_workers(&self, model_id: Option<&str>) -> Vec<Arc<dyn Worker>> {
+        self.get_workers_filtered(model_id, None, None, false)
+            .into_iter()
+            .filter(|worker| worker.worker_type().is_consumer())
+            .collect()
+    }
+
+    /// P/D candidates, including prefill workers with any bootstrap port.
+    pub fn get_pd_workers(&self) -> Vec<Arc<dyn Worker>> {
+        self.get_consumer_workers(None)
+            .into_iter()
+            .filter(|worker| {
+                matches!(
+                    worker.worker_type(),
+                    WorkerType::Prefill { .. } | WorkerType::Decode
+                )
+            })
+            .collect()
     }
 
     /// Get all workers by connection mode
@@ -597,6 +659,88 @@ mod tests {
         assert!(registry.get_by_connection(&ConnectionMode::Grpc).is_empty());
     }
 
+    fn registry_worker(
+        url: &str,
+        model: &str,
+        role: WorkerType,
+        mode: ConnectionMode,
+    ) -> Arc<dyn Worker> {
+        Arc::new(
+            crate::core::BasicWorker::with_connection_mode(url.to_string(), role, mode)
+                .with_labels(HashMap::from([("model_id".to_string(), model.to_string())])),
+        )
+    }
+
+    #[test]
+    fn register_with_previous_reports_replacement_and_keeps_each_index_current() {
+        let registry = WorkerRegistry::new();
+        let url = "http://replacement:8000";
+        let old = registry_worker(url, "old-model", WorkerType::Regular, ConnectionMode::Http);
+        let id = registry.register(old.clone());
+        let current = registry_worker(
+            url,
+            "new-model",
+            WorkerType::Prefill {
+                bootstrap_port: Some(9000),
+            },
+            ConnectionMode::Grpc,
+        );
+
+        let registration = registry.register_with_previous(current.clone());
+        assert_eq!(registration.worker_id, id);
+        assert!(registration
+            .previous
+            .as_ref()
+            .is_some_and(|previous| Arc::ptr_eq(previous, &old)));
+
+        assert!(Arc::ptr_eq(&registry.get(&id).unwrap(), &current));
+        assert!(Arc::ptr_eq(&registry.get_by_url(url).unwrap(), &current));
+        for indexed in [
+            registry.get_all(),
+            registry.get_by_model("new-model"),
+            registry.get_by_model_fast("new-model"),
+            registry.get_by_type(&WorkerType::Prefill {
+                bootstrap_port: Some(9000),
+            }),
+            registry.get_by_connection(&ConnectionMode::Grpc),
+        ] {
+            assert_eq!(indexed.len(), 1);
+            assert!(Arc::ptr_eq(&indexed[0], &current));
+        }
+        assert!(!registry.has_model("old-model"));
+        assert!(registry.get_by_type(&WorkerType::Regular).is_empty());
+        assert!(registry.get_by_connection(&ConnectionMode::Http).is_empty());
+    }
+
+    #[test]
+    fn replaying_registration_reports_no_replaced_object_and_no_duplicate_entries() {
+        let registry = WorkerRegistry::new();
+        let worker = registry_worker(
+            "http://replay:8000",
+            "model",
+            WorkerType::Regular,
+            ConnectionMode::Http,
+        );
+        let id = registry.register(worker.clone());
+
+        let registration = registry.register_with_previous(worker.clone());
+        assert_eq!(registration.worker_id, id);
+        assert!(registration
+            .previous
+            .as_ref()
+            .is_some_and(|previous| Arc::ptr_eq(previous, &worker)));
+        for indexed in [
+            registry.get_all(),
+            registry.get_by_model("model"),
+            registry.get_by_model_fast("model"),
+            registry.get_by_type(&WorkerType::Regular),
+            registry.get_by_connection(&ConnectionMode::Http),
+        ] {
+            assert_eq!(indexed.len(), 1);
+            assert!(Arc::ptr_eq(&indexed[0], &worker));
+        }
+    }
+
     fn assert_load_sample(handle: &metrics_exporter_prometheus::PrometheusHandle, load: usize) {
         let sample = handle
             .render()
@@ -609,6 +753,99 @@ mod tests {
                 "vllm_router_worker_load{{worker=\"http://lifecycle:8000\"}} {load}"
             ))
         );
+    }
+
+    #[test]
+    fn conditional_removal_preserves_replacement_and_indices_on_role_mismatch() {
+        let registry = WorkerRegistry::new();
+        let url = "http://worker";
+        let id = registry.register(registry_worker(
+            url,
+            "prefill-model",
+            WorkerType::Prefill {
+                bootstrap_port: Some(1234),
+            },
+            ConnectionMode::Grpc,
+        ));
+        let decoder = registry_worker(
+            url,
+            "decode-model",
+            WorkerType::Decode,
+            ConnectionMode::Http,
+        );
+        assert_eq!(registry.register(decoder.clone()), id);
+        let revision = registry.revision();
+
+        let removed = registry.remove_by_url_if(url, |worker| {
+            matches!(worker.worker_type(), WorkerType::Prefill { .. })
+        });
+        assert!(removed.is_none());
+        assert_eq!(registry.revision(), revision);
+        assert!(Arc::ptr_eq(&registry.get(&id).unwrap(), &decoder));
+        assert!(Arc::ptr_eq(&registry.get_by_url(url).unwrap(), &decoder));
+        for workers in [
+            registry.get_all(),
+            registry.get_by_model("decode-model"),
+            registry.get_by_model_fast("decode-model"),
+            registry.get_by_type(&WorkerType::Decode),
+            registry.get_by_connection(&ConnectionMode::Http),
+        ] {
+            assert_eq!(workers.len(), 1);
+            assert!(Arc::ptr_eq(&workers[0], &decoder));
+        }
+
+        assert!(Arc::ptr_eq(
+            &registry
+                .remove_by_url_if(url, |worker| worker.worker_type() == WorkerType::Decode)
+                .unwrap(),
+            &decoder,
+        ));
+        assert!(registry.revision() > revision);
+        assert!(registry.get_all().is_empty());
+        assert!(registry.get_by_type(&WorkerType::Decode).is_empty());
+        assert!(registry.get_by_connection(&ConnectionMode::Http).is_empty());
+        assert!(!registry.has_model("decode-model"));
+    }
+
+    #[test]
+    fn conditional_removal_checks_current_role_during_concurrent_replacement() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let writer_registry = registry.clone();
+        let writer_barrier = barrier.clone();
+        let writer = std::thread::spawn(move || {
+            writer_barrier.wait();
+            for _ in 0..500 {
+                for role in [
+                    WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                    WorkerType::Decode,
+                ] {
+                    writer_registry.register(registry_worker(
+                        "http://worker",
+                        "model",
+                        role,
+                        ConnectionMode::Http,
+                    ));
+                }
+            }
+        });
+        barrier.wait();
+        for _ in 0..1000 {
+            if let Some(removed) = registry.remove_by_url_if("http://worker", |worker| {
+                matches!(worker.worker_type(), WorkerType::Prefill { .. })
+            }) {
+                assert!(matches!(removed.worker_type(), WorkerType::Prefill { .. }));
+            }
+        }
+        writer.join().unwrap();
+        assert_eq!(
+            registry.get_by_url("http://worker").unwrap().worker_type(),
+            WorkerType::Decode
+        );
+        assert_eq!(registry.get_by_type(&WorkerType::Decode).len(), 1);
+        assert_eq!(registry.get_by_model_fast("model").len(), 1);
     }
 
     #[test]

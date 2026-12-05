@@ -52,6 +52,14 @@ pub struct RouterManager {
     /// Policy registry for managing model-to-policy mappings
     policy_registry: Arc<crate::policies::PolicyRegistry>,
 
+    /// Keep management API topology changes and policy notifications in order.
+    /// Never held during backend discovery or across an await.
+    worker_mutation: parking_lot::Mutex<()>,
+
+    /// One-shot scheduling point after registry publication, before invalidation.
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    pub(crate) after_worker_registration: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+
     /// All routers managed by this manager
     /// RouterId examples: "http-regular", "http-pd"
     routers: Arc<DashMap<RouterId, Arc<dyn RouterTrait>>>,
@@ -78,6 +86,9 @@ impl RouterManager {
         Self {
             worker_registry,
             policy_registry,
+            worker_mutation: parking_lot::Mutex::new(()),
+            #[cfg(all(test, feature = "cpu", feature = "ready"))]
+            after_worker_registration: parking_lot::Mutex::new(None),
             routers: Arc::new(DashMap::new()),
             default_router: Arc::new(std::sync::RwLock::new(None)),
             client,
@@ -267,14 +278,52 @@ impl RouterManager {
             ),
         };
 
-        // Register worker
         let worker_arc: Arc<dyn Worker> = Arc::from(worker);
-        let worker_id = self.worker_registry.register(worker_arc.clone());
 
-        // Notify PolicyRegistry about the new worker
-        // Extract policy hint from labels if provided
-        let policy_hint = labels.get("policy").map(|s| s.as_str());
-        let policy = self.policy_registry.on_worker_added(&model_id, policy_hint);
+        // Serialize the registry update and its policy notification. Discovery
+        // below can await, so release the mutation guard before it runs.
+        let (worker_id, policy) = {
+            let _mutation = self.worker_mutation.lock();
+            let registration = self
+                .worker_registry
+                .register_with_previous(worker_arc.clone());
+
+            #[cfg(all(test, feature = "cpu", feature = "ready"))]
+            {
+                let callback = self.after_worker_registration.lock().take();
+                if let Some(callback) = callback {
+                    callback();
+                }
+            }
+
+            if let Some(previous) = registration.previous.as_ref() {
+                self.invalidate_child_worker_state(previous.as_ref());
+                self.policy_registry
+                    .clear_consumer_cache_state(previous.as_ref());
+            }
+
+            // Notify PolicyRegistry about the new worker
+            // Extract policy hint from labels if provided
+            let policy_hint = labels.get("policy").map(|s| s.as_str());
+            // This API creates consumers. A replaced Encode worker never counted
+            // toward consumer policies, even when it shares the new model ID.
+            let policy = match registration
+                .previous
+                .filter(|previous| previous.worker_type().is_consumer())
+            {
+                Some(previous) if previous.model_id() == model_id => {
+                    self.policy_registry.get_policy_or_default(&model_id)
+                }
+                previous => {
+                    if let Some(previous) = previous {
+                        self.policy_registry.on_worker_removed(previous.model_id());
+                    }
+                    self.policy_registry.on_worker_added(&model_id, policy_hint)
+                }
+            };
+            (registration.worker_id, policy)
+        };
+
         if worker_arc.worker_type() == WorkerType::Regular {
             let regular = self
                 .routers
@@ -338,12 +387,20 @@ impl RouterManager {
         })
     }
 
+    fn invalidate_child_worker_state(&self, worker: &dyn Worker) {
+        for router in self.routers.iter() {
+            router.value().invalidate_worker_state(worker);
+        }
+    }
+
     /// Remove a worker from the registry
     pub fn remove_worker_from_registry(
         &self,
         url: &str,
     ) -> Result<WorkerApiResponse, WorkerErrorResponse> {
+        let _mutation = self.worker_mutation.lock();
         if let Some(worker) = self.worker_registry.remove_by_url(url) {
+            self.invalidate_child_worker_state(worker.as_ref());
             if worker.worker_type() == WorkerType::Regular {
                 let regular = self
                     .routers
@@ -363,7 +420,9 @@ impl RouterManager {
                     );
                 }
             }
-            self.policy_registry.on_worker_removed(worker.model_id());
+            // Notify for the object actually removed, not an earlier lookup.
+            self.policy_registry
+                .notify_consumer_removed(worker.as_ref());
             info!(
                 "Removed worker with URL {} for model {}",
                 url,
@@ -1089,6 +1148,42 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn manager_readiness_preserves_registered_router_contract() {
+        let config = RouterConfig {
+            enable_igw: true,
+            ..Default::default()
+        };
+        let context = Arc::new(
+            crate::server::AppContext::new(
+                config.clone(),
+                reqwest::Client::new(),
+                64,
+                None,
+                vec![],
+            )
+            .unwrap(),
+        );
+        let manager = RouterManager::new(
+            config,
+            context.client.clone(),
+            context.worker_registry.clone(),
+            context.policy_registry.clone(),
+        );
+        assert_eq!(
+            manager.readiness().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let router = crate::routers::RouterFactory::create_regular_router(&[], &context)
+            .await
+            .unwrap();
+        assert_eq!(router.readiness().status(), StatusCode::SERVICE_UNAVAILABLE);
+        manager.register_router(RouterId::new("http-regular".into()), Arc::from(router));
+        // Keep IGW's existing registration-based readiness; Phase 1 does not
+        // introduce child-health readiness semantics for non-EPD deployments.
+        assert_eq!(manager.readiness().status(), StatusCode::OK);
     }
 
     fn manager_with_models(models: &[&str]) -> RouterManager {
