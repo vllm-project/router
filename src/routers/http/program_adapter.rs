@@ -272,6 +272,14 @@ impl SseUsageStripper {
     }
 }
 
+/// The joined `data:` payload of one SSE event is an Anthropic `message_stop`.
+fn is_message_stop(data: &[u8]) -> bool {
+    let data = data.trim_ascii();
+    data.windows(12).any(|window| window == b"message_stop")
+        && serde_json::from_slice::<Value>(data)
+            .is_ok_and(|value| value.get("type").and_then(Value::as_str) == Some("message_stop"))
+}
+
 fn sse_data(line: &[u8]) -> Option<&[u8]> {
     Some(line.strip_prefix(b"data:")?.trim_ascii())
 }
@@ -392,8 +400,6 @@ struct ProgramUsageAccumulator {
     /// an SSE client discards an unterminated event at EOF, so it must not
     /// settle an Anthropic round as successful.
     saw_message_stop: bool,
-    /// The current, not yet terminated event carries `message_stop`.
-    event_message_stop: bool,
     /// `data:` field values of the current SSE event, joined with `\n` as an
     /// SSE client does. Each `data:` line is still read on its own as it
     /// arrives; an event with several `data:` lines is read again, joined, at
@@ -476,22 +482,16 @@ impl ProgramUsageAccumulator {
         if lines > 1 {
             self.observe_sse_data(&data);
         }
-        self.saw_message_stop |= terminated && std::mem::take(&mut self.event_message_stop);
-        self.event_message_stop = false;
+        // `message_stop` is read only from the complete, joined payload: a
+        // client decodes the event as a whole, so one `data:` field that parses
+        // on its own does not make an undecodable event terminal.
+        self.saw_message_stop |= terminated && lines > 0 && is_message_stop(&data);
     }
 
     fn observe_sse_data(&mut self, data: &[u8]) {
         let data = data.trim_ascii();
         if data == b"[DONE]" {
             self.saw_done = true;
-            return;
-        }
-        if data.windows(12).any(|window| window == b"message_stop")
-            && serde_json::from_slice::<Value>(data).is_ok_and(|value| {
-                value.get("type").and_then(Value::as_str) == Some("message_stop")
-            })
-        {
-            self.event_message_stop = true;
             return;
         }
         // Ordinary deltas without usage or error metadata need no JSON decode.
@@ -703,6 +703,24 @@ mod tests {
         accumulator.observe_sse_chunk(b": keepalive\ndata: \"completion_tokens\":3}}\n\n");
         assert_eq!(accumulator.observation.prompt_tokens, Some(12));
         assert_eq!(accumulator.observation.completion_tokens, Some(3));
+
+        // One field parses as `message_stop` on its own, but the joined
+        // payload is not JSON, so the client cannot decode a terminal event.
+        for body in [
+            &b"event: message_stop\ndata: {\"type\":\"message_stop\"}\ndata: }\n\n"[..],
+            &b"data: {\"type\":\"message_stop\"}\r\ndata: {\"type\":\"message_stop\"}\r\n\r\n"[..],
+        ] {
+            let mut accumulator = ProgramUsageAccumulator::default();
+            accumulator.observe_sse_chunk(body);
+            accumulator.finish_sse();
+            assert!(!accumulator.saw_message_stop);
+        }
+        // A single-field `message_stop` still settles once terminated.
+        let mut accumulator = ProgramUsageAccumulator::default();
+        accumulator.observe_sse_chunk(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n");
+        assert!(!accumulator.saw_message_stop);
+        accumulator.observe_sse_chunk(b"\n");
+        assert!(accumulator.saw_message_stop);
 
         // Fragments of two different events are not joined into a marker.
         let mut accumulator = ProgramUsageAccumulator::default();
@@ -950,6 +968,17 @@ mod tests {
         unterminated.observe_sse_chunk(&stop[..stop.len() - 1]);
         unterminated.finish_http_stream(true, StreamEnd::AnthropicMessageStop);
         assert!(!unterminated.finished_success());
+
+        // A `message_stop` field joined with a stray field is not valid JSON;
+        // the client cannot decode a terminal event, so the round is truncated.
+        let (_, undecodable) = settlement_fixture("undecodable anthropic").await;
+        undecodable.observe_sse_chunk(start);
+        undecodable.observe_sse_chunk(delta);
+        undecodable.observe_sse_chunk(
+            b"event: message_stop\ndata: {\"type\":\"message_stop\"}\ndata: }\n\n",
+        );
+        undecodable.finish_http_stream(true, StreamEnd::AnthropicMessageStop);
+        assert!(!undecodable.finished_success());
     }
 
     #[tokio::test]
