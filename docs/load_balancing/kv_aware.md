@@ -621,50 +621,28 @@ Start Router with `RUST_LOG=info,vllm_router_rs::kv_index=debug`. The Bash examp
 
 ## Reading KV prediction metrics
 
-For HTTP workers, the predicted and actual cached-token histograms count the
-same attempts. For full attention, the prediction counts the device prefix plus
-the longest indexed continuation that touches its end, counting overlapping
-tokens once. Hybrid layouts use the prefix reported by their restore rules.
-The prediction estimates vLLM's total local and external cached tokens.
-Transfer discounts apply only to routing costs. Positive predictions enter
-observation only when the placement evidence remains valid at admission. Use the outcomes counter to check how much
-traffic contributed to the comparison.
+The `vllm_router_kv_predicted_cached_tokens` and `vllm_router_kv_actual_cached_tokens` histograms count the same HTTP attempts.
+The prediction estimates total local and external reuse from the device prefix plus its longest indexed continuation, counting overlap once.
+Hybrid layouts use their restore rules. Positive predictions require valid placement evidence at admission. Transfer discounts affect only routing cost.
 
-Streaming clients should set `stream_options.include_usage=true` and the engine
-must return cached-token details. A completed stream without those details
-counts as `missing_usage`. The Router forwards the client's stream options.
-Multi-prompt comparisons require aggregate usage. Regular HTTP Program requests
-can be compared when the bound target is the selected worker handling the
-request. If attribution is uncertain the outcome is `pd_usage_not_comparable`.
+Set `stream_options.include_usage=true` for streaming and use an engine that reports total cached tokens.
+SSE samples count only after a clean EOF without an error or abort. Multi-prompt requests need aggregate usage, which the current contract does not provide.
 
-Native HTTP P/D admission can carry a verified single-prompt total-prefix
-prediction for the selected prefill worker and rank. The Router compares it
-with the cached-token count in the merged JSON response or rewritten SSE usage
-after reconciliation with the same attempt's prefill report. Missing prefill
-usage never falls back to decode usage. Opaque responses do not supply accuracy
-samples. Program-bound P/D paths that bypass KV prediction and gRPC workers do
-not supply these pairs. The metric assumes the backend reports total cached tokens. A local-only
-backend counter has different semantics.
+For native HTTP P/D, the prediction and actual count belong to the selected Prefill worker and rank. The comparison uses that attempt's Prefill usage reconciled into the response.
+Regular HTTP Program requests need a prediction for the bound worker. Opaque responses, Program-bound P/D paths that bypass prediction, and gRPC produce no pairs.
 
-JSON and SSE share the same attempt receipt; a failed dispatch, cancellation,
-or response observation can finalize it only once. Multi-prompt predictions
-carry no aggregate cached-token count and cannot enter the accuracy histograms.
-Conflicting SSE counts are `invalid_usage`, rather than a last-value-wins sample.
-A usage frame contributes an accuracy pair only after a clean stream EOF.
-An SSE error envelope discards the provisional count even if the HTTP body
-ends cleanly. The `stream_error` outcome also covers upstream body failures
-and downstream client cancellations before EOF.
+Use `vllm_router_kv_route_outcomes_total` to see which attempts contributed to the histograms and why others did not.
 
-Ordinary transparent non-streaming responses forward each chunk immediately and
-retain at most 1 MiB for observation. Larger bodies are returned intact and
-record `oversized_json`; the observation buffer is released when exceeded.
-Program-tracked and typed JSON responses retain their existing complete-body
-buffering, with the same 1 MiB observation budget. SSE uses
-one framer with the same 1 MiB budget for both ordinary observation and P/D
-reconciliation. Ordinary observation forwards original fragments immediately;
-P/D reconciliation buffers one frame to merge usage. Oversized or incomplete
-frames do not contribute accuracy samples. Transport chunks and serialized
-P/D frames occupy additional memory beyond the framing accumulator.
+| Outcome reason | Meaning |
+| --- | --- |
+| `none` | A prediction and a comparable cached-token count were recorded. |
+| `missing_usage`, `multi_prompt_usage_not_aggregate` | Cached-token details or a comparable aggregate count were unavailable. |
+| `pd_usage_not_comparable` | The response usage could not be reconciled or attributed to the selected Prefill worker and rank. |
+| `stream_error` | An SSE error or aborted choice, an upstream body failure, or a client cancellation before EOF. |
+| `invalid_usage`, `malformed_usage`, `malformed_json` | Cached counts were invalid or conflicting, or the usage frame or JSON body could not be parsed. |
+| `oversized_json`, `oversized_sse_frame`, `incomplete_sse_frame` | The response or frame exceeded the observation limit, or the stream ended mid-frame. |
+| `request_error`, `response_error`, `attempt_cancelled` | Dispatch failed, handling the response failed, or the attempt was dropped before recording a result. |
+| `request_rejected`, `backend_error` | The HTTP response reported a client error or another unsuccessful status. |
 
 ## Router options
 

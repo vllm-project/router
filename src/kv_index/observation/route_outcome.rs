@@ -9,7 +9,7 @@ const CACHED_TOKEN_ABSOLUTE_ERROR: &str = "vllm_router_kv_cached_token_absolute_
 pub(crate) fn describe_metrics() {
     describe_counter!(
         ROUTE_OUTCOMES,
-        "KV-aware route predictions correlated with backend cache observations; SSE stream_error includes in-band error envelopes, upstream body failures and downstream cancellations before EOF"
+        "KV-aware route predictions correlated with backend cache observations. SSE stream_error includes error envelopes, aborted choices, upstream body failures, and client cancellations before EOF"
     );
     describe_histogram!(
         PREDICTED_CACHED_TOKENS,

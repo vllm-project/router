@@ -4185,7 +4185,7 @@ impl RouterTrait for Router {
 mod tests {
     use super::*;
     use crate::backend::outcome::EngineUsage;
-    use crate::policies::KvRoutePrediction;
+    use crate::kv_index::KvRoutePrediction;
     use crate::routers::http::program_adapter::MAX_SSE_LINE_BYTES;
     use std::collections::HashMap;
 

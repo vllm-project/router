@@ -4702,7 +4702,7 @@ mod tests {
 
     #[tokio::test]
     async fn merged_pd_observation_compares_prefill_usage_for_json_and_sse() {
-        use crate::policies::KvRoutePrediction;
+        use crate::kv_index::KvRoutePrediction;
         let decode =
             json!({"usage":{"prompt_tokens":96,"prompt_tokens_details":{"cached_tokens":0}}});
         let event = format!("data: {decode}\n\ndata: [DONE]\n\n");
@@ -5095,7 +5095,7 @@ mod tests {
 
     #[tokio::test]
     async fn pd_sse_passthrough_invalidates_earlier_usage() {
-        use crate::policies::KvRoutePrediction;
+        use crate::kv_index::KvRoutePrediction;
         let usage =
             r#"data: {"usage":{"prompt_tokens":33,"prompt_tokens_details":{"cached_tokens":0}}}"#;
         let oversized = format!(

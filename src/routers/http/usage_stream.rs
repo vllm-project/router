@@ -100,9 +100,10 @@ fn rewrite_frame(
 ) -> Option<Bytes> {
     let observe_errors = observation.is_some();
     if !frame.contains(&b'\\')
-        && !frame
-            .windows(7)
-            .any(|window| window == b"\"usage\"" || (observe_errors && window == b"\"error\""))
+        && !frame.windows(7).any(|window| {
+            window == b"\"usage\""
+                || (observe_errors && matches!(window, b"\"error\"" | b"\"abort\""))
+        })
     {
         return None;
     }
@@ -126,12 +127,21 @@ fn rewrite_frame(
         }
         return None;
     };
-    if let Some(obs) = observation
-        .as_deref_mut()
-        .filter(|_| is_error_envelope(&json))
-    {
-        obs.reject(UnavailableReason::StreamError);
-        return None;
+    if let Some(obs) = observation.as_deref_mut() {
+        if is_error_envelope(&json) {
+            obs.reject(UnavailableReason::StreamError);
+            return None;
+        }
+        let aborted = json["choices"].as_array().is_some_and(|choices| {
+            choices
+                .iter()
+                .any(|choice| choice["finish_reason"].as_str() == Some("abort"))
+        });
+        if aborted {
+            obs.reject(UnavailableReason::StreamError);
+            // Reconcile the usage as usual, but skip observing this frame.
+            observation = None;
+        }
     }
     usage_merge::usage_object(&json)?;
     let UsageMode::Reconcile { cached, prefill } = mode else {
@@ -1297,6 +1307,86 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sse_aborted_choice_excludes_later_usage_without_changing_bytes() {
+        use crate::kv_index::observation::test_helpers::{has_outcome, prediction, render};
+        use futures_util::FutureExt;
+
+        for (choice, aborted) in [
+            (r#"{"choices":[{"finish_reason":"stop"}]}"#, false),
+            (
+                r#"{"choices":[{"finish_reason":"stop"},{"finish_reason":"abort"}]}"#,
+                true,
+            ),
+            (r#"{"choices":[{"finish_reason":"ab\u006frt"}]}"#, true),
+        ] {
+            let input = Bytes::from(format!(
+                "data: {choice}\r\n\r\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens_details\":{{\"cached_tokens\":32}}}}}}\n\ndata: [DONE]\n\n"
+            ));
+            for mode in [
+                UsageMode::Keep,
+                UsageMode::Reconcile {
+                    cached: Some(32),
+                    prefill: None,
+                },
+            ] {
+                let metrics = render(|| {
+                    let output = sse_stream_with_mode(
+                        chunks(&input, 5),
+                        mode,
+                        MAX_USAGE_BYTES,
+                        Some(SseUsageObservation::new(
+                            KvRouteAttempt::new(prediction()),
+                            StatusCode::OK,
+                        )),
+                    )
+                    .try_collect::<Vec<_>>()
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(output.concat(), input.as_ref(), "{choice}");
+                });
+                let (status, reason) = if aborted {
+                    ("unavailable", "stream_error")
+                } else {
+                    ("observed", "none")
+                };
+                assert!(has_outcome(&metrics, status, reason), "{choice}: {metrics}");
+                for metric in [
+                    "vllm_router_kv_predicted_cached_tokens_count",
+                    "vllm_router_kv_actual_cached_tokens_count",
+                    "vllm_router_kv_cached_token_absolute_error_count",
+                ] {
+                    assert_eq!(metrics.contains(metric), !aborted, "{choice}: {metrics}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sse_abort_with_usage_still_reconciles_the_frame() {
+        use crate::kv_index::observation::test_helpers::{has_outcome, prediction, render};
+
+        let input = b"data: {\"choices\":[{\"finish_reason\":\"abort\"}],\"usage\":{\"prompt_tokens_details\":{\"cached_tokens\":8}}}\n\n";
+        let mode = UsageMode::Reconcile {
+            cached: Some(32),
+            prefill: None,
+        };
+        let expected = rewrite_frame(input, &mode, None, MAX_USAGE_BYTES).unwrap();
+        let metrics = render(|| {
+            let mut observation =
+                SseUsageObservation::new(KvRouteAttempt::new(prediction()), StatusCode::OK);
+            let output = rewrite_frame(input, &mode, Some(&mut observation), MAX_USAGE_BYTES);
+            assert_eq!(output, Some(expected));
+            observation.finish(true);
+        });
+        assert!(
+            has_outcome(&metrics, "unavailable", "stream_error"),
+            "{metrics}"
+        );
+        assert!(!metrics.contains("vllm_router_kv_actual_cached_tokens_count"));
     }
 
     #[test]

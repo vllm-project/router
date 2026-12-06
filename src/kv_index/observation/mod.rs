@@ -1,8 +1,9 @@
 //! Exactly-once observation of KV route predictions.
 
-use crate::policies::KvRoutePrediction;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+use super::KvRoutePrediction;
 
 pub(crate) mod route_outcome;
 
@@ -70,8 +71,8 @@ pub(crate) enum UnavailableReason {
     IncompleteSseFrame,
     InvalidUsage,
     MalformedUsage,
-    /// SSE did not reach a clean EOF: either the upstream body failed or the
-    /// downstream client cancelled. Both use the `stream_error` metric label.
+    /// SSE reported an error or aborted choice, the upstream body failed,
+    /// or the client cancelled before EOF.
     StreamError,
     PdUsageNotComparable,
 }
