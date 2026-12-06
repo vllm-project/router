@@ -1006,22 +1006,20 @@ impl VllmPDRouter {
         );
     }
 
-    /// Drop a removed prefill's cached Mooncake bootstrap info. A
-    /// rank-pinned worker (`base@1`) owns only its own rank, so eviction
-    /// removes just that rank's engine ID from the `(base_url,
-    /// bootstrap_port)` bucket; a bare URL owns every rank. The bucket
-    /// itself survives while any registered prefill still owns it, so a
-    /// live sibling keeps its metadata.
+    /// Drop a removed prefill's cached Mooncake bootstrap info. The removed
+    /// worker is already out of the registry when this runs, so retention is
+    /// decided by live ownership: a replacement that published fresh
+    /// metadata between the unregister and this eviction is a live owner
+    /// and keeps its IDs.
     ///
     /// The table's write lock is taken before the survivor snapshot: it is
     /// the registration lifecycle guard shared with `add_prefill_server`,
     /// so the snapshot and the removals observe one registry-plus-metadata
     /// state and cannot race a concurrent replacement's install + publish.
     fn evict_mooncake_info(&self, worker_url: &str) {
-        let (base_url, dp_rank) = dp_utils::parse_worker_url(worker_url);
+        let (base_url, _) = dp_utils::parse_worker_url(worker_url);
         let mut table = self.mooncake_prefill_info.write().unwrap();
-        Self::remove_mooncake_ranks(&mut table, &base_url, dp_rank);
-        self.retain_owned_mooncake_buckets(&mut table, &base_url);
+        self.retain_live_mooncake_registrations(&mut table, &base_url);
     }
 
     /// Remove a worker's ranks from every bucket of `base_url`: a
@@ -1050,35 +1048,52 @@ impl VllmPDRouter {
         });
     }
 
-    /// Drop `(base_url, bootstrap_port)` buckets no registered prefill
-    /// worker still owns. Callers must hold the table's write lock (the
-    /// publication lifecycle guard) so the survivor snapshot matches the
-    /// state they act on; the entry cannot outlive its live owners.
-    fn retain_owned_mooncake_buckets(&self, table: &mut MooncakePrefillTable, base_url: &str) {
-        let survivors: Vec<(String, u16)> = self
+    /// Retain only the bootstrap IDs that live registered prefill workers
+    /// still own: a rank-pinned worker owns its own rank, a bare URL owns
+    /// every rank at its `(base_url, bootstrap_port)`. The removed worker is
+    /// already out of the registry when this runs, so a replacement that
+    /// published fresh metadata between the unregister and this eviction is
+    /// a live owner and keeps its IDs. Callers must hold the table's write
+    /// lock (the publication lifecycle guard).
+    fn retain_live_mooncake_registrations(&self, table: &mut MooncakePrefillTable, base_url: &str) {
+        let live: Vec<(u16, Option<usize>)> = self
             .pd_router
             .worker_registry
             .get_prefill_workers()
             .iter()
+            .filter(|worker| worker.base_url() == base_url)
             .filter_map(|worker| {
                 let WorkerType::Prefill { bootstrap_port } = worker.worker_type() else {
                     return None;
                 };
                 Some((
-                    worker.base_url().to_string(),
                     bootstrap_port.unwrap_or(MOONCAKE_DEFAULT_BOOTSTRAP_PORT),
+                    worker.dp_rank(),
                 ))
             })
             .collect();
         for (port, per_url) in table.iter_mut() {
-            let still_served = survivors
+            let Some(info) = per_url.get_mut(base_url) else {
+                continue;
+            };
+            if live
                 .iter()
-                .any(|(base, survivor_port)| base == base_url && *survivor_port == *port);
-            if !still_served {
-                per_url.remove(base_url);
+                .any(|(live_port, rank)| *live_port == *port && rank.is_none())
+            {
+                continue;
             }
+            let live_ranks: Vec<usize> = live
+                .iter()
+                .filter(|(live_port, _)| *live_port == *port)
+                .filter_map(|(_, rank)| *rank)
+                .collect();
+            info.dp_engine_ids
+                .retain(|rank, _| live_ranks.contains(rank));
         }
-        table.retain(|_, per_url| !per_url.is_empty());
+        table.retain(|_, per_url| {
+            per_url.retain(|_, info| !info.dp_engine_ids.is_empty());
+            !per_url.is_empty()
+        });
     }
 
     /// Generate vLLM-specific request ID with prefill/decode addressing
@@ -3564,7 +3579,7 @@ impl VllmPDRouter {
                     if let Some(rank) = rank {
                         Self::remove_mooncake_ranks(&mut table, &base, Some(rank));
                     }
-                    self.retain_owned_mooncake_buckets(&mut table, &base);
+                    self.retain_live_mooncake_registrations(&mut table, &base);
                 }
             }
             None => {}
@@ -4453,6 +4468,33 @@ mod tests {
         (port, failing)
     }
 
+    /// A bootstrap server reporting two DP ranks whose engine IDs switch
+    /// from `engine-*` to `fresh-*` once the flag is set, so a test can tell
+    /// a replacement's fresh registration from the retired one.
+    async fn spawn_switchable_mooncake_bootstrap_dp2() -> (u16, Arc<std::sync::atomic::AtomicBool>)
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fresh = Arc::new(AtomicBool::new(false));
+        let flag = fresh.clone();
+        let url = spawn_test_server(axum::Router::new().route(
+            "/query",
+            axum::routing::get(move || {
+                let flag = flag.clone();
+                async move {
+                    let body = if flag.load(Ordering::SeqCst) {
+                        r#"{"0": {"engine_id": "fresh-0"}, "1": {"engine_id": "fresh-1"}}"#
+                    } else {
+                        r#"{"0": {"engine_id": "engine-0"}, "1": {"engine_id": "engine-1"}}"#
+                    };
+                    (axum::http::StatusCode::OK, body.to_string())
+                }
+            }),
+        ))
+        .await;
+        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        (port, fresh)
+    }
+
     /// A flippable bootstrap server reporting two DP ranks, so tests can
     /// pin per-rank retention within one shared bucket.
     async fn spawn_flippable_mooncake_bootstrap_dp2() -> (u16, Arc<std::sync::atomic::AtomicBool>) {
@@ -5063,6 +5105,56 @@ mod tests {
                 .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
                 .map(|(_, engine)| engine),
             Some("engine-0".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn mooncake_successful_readd_between_unregister_and_eviction() {
+        // Review follow-up: eviction stripped the removed worker's rank
+        // unconditionally, so a replacement that published fresh bootstrap
+        // IDs between the registry removal and the eviction had them
+        // deleted by the stale eviction. Eviction now retains only ranks
+        // owned by live registered workers.
+        let worker_url = spawn_mock_prefill_worker_dp2().await;
+        let rank0 = format!("{worker_url}@0");
+        let rank1 = format!("{worker_url}@1");
+        let (bootstrap_port, fresh) = spawn_switchable_mooncake_bootstrap_dp2().await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+        router
+            .add_prefill_server(rank0.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        router
+            .add_prefill_server(rank1.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+
+        // The removal path drops the worker from the registry first...
+        router.pd_router.worker_registry.remove_by_url(&rank1);
+        // ...the replacement's pod comes up with new engine IDs and
+        // publishes fresh metadata before the removal's eviction runs...
+        fresh.store(true, std::sync::atomic::Ordering::SeqCst);
+        router
+            .add_prefill_server(rank1.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        // ...and only then does the old removal's eviction acquire the lock.
+        router.evict_mooncake_info(&rank1);
+
+        assert_eq!(
+            router
+                .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
+                .map(|(_, engine)| engine),
+            Some("fresh-0".to_string())
+        );
+        assert_eq!(
+            router
+                .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
+                .map(|(_, engine)| engine),
+            Some("fresh-1".to_string()),
+            "the stale eviction must not delete the live replacement's IDs"
         );
     }
 
