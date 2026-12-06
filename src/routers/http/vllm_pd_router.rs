@@ -2902,7 +2902,11 @@ impl VllmPDRouter {
             .in_current_span(),
         );
 
-        let (finished_prefill, mut kv_guard) = match p_collection_task.await {
+        let p_collection_result = p_collection_task.await;
+        // The whole P body has been consumed (or never started): release P
+        // admission capacity before awaiting profiler teardown.
+        drop(prefill_permit);
+        let (finished_prefill, mut kv_guard) = match p_collection_result {
             Ok((res, guard)) => {
                 attempt.finish_prefill();
                 self.stop_profiling(&prefill_base_url).await;
@@ -2916,7 +2920,6 @@ impl VllmPDRouter {
                 });
             }
         };
-        drop(prefill_permit);
         drop(cancel_tx);
         let (status, content_type, prefill_bytes) = finished_prefill.inspect_err(|_| {
             RouterMetrics::record_pd_prefill_error(&prefill_base_url);
@@ -9563,5 +9566,101 @@ mod tests {
 
         attempt.finish_decode();
         assert_eq!(decode.load(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_prefill_permit_released_before_stop_profiling() {
+        use axum::{routing::post, Json, Router};
+        use tokio::sync::{Notify, Semaphore};
+
+        let stop_profile_entered = Arc::new(Notify::new());
+        let stop_profile_release = Arc::new(Notify::new());
+        let entered = stop_profile_entered.clone();
+        let release = stop_profile_release.clone();
+
+        let prefill_url = spawn_test_server(
+            Router::new()
+                .route("/start_profile", post(|| async { "ok" }))
+                .route(
+                    "/stop_profile",
+                    post(move || {
+                        let entered = entered.clone();
+                        let release = release.clone();
+                        async move {
+                            entered.notify_one();
+                            release.notified().await;
+                            "ok"
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/responses",
+                    post(|| async { Json(json!({"kv_transfer_params": {}})) }),
+                ),
+        )
+        .await;
+        let decode_url = spawn_test_server(
+            Router::new()
+                .route("/start_profile", post(|| async { "ok" }))
+                .route("/stop_profile", post(|| async { "ok" }))
+                .route(
+                    "/v1/responses",
+                    post(|| async { Json(json!({"output": []})) }),
+                ),
+        )
+        .await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.enable_profiling = true;
+        let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            prefill_url,
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+        let load_manager = PdLoadManager::default();
+        let attempt = load_manager.admit_bound(prefill.clone(), decode.clone());
+
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let req_router = Arc::new(router);
+
+        let task = tokio::spawn(async move {
+            req_router
+                .process_vllm_two_stage_request(
+                    json!({"model": "test", "input": "hi", "stream": false}),
+                    prefill,
+                    decode,
+                    "/v1/responses",
+                    None,
+                    attempt,
+                    Some(permit),
+                    None,
+                )
+                .await
+        });
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stop_profile_entered.notified(),
+        )
+        .await
+        .expect("stop_profiling was not called after prefill");
+
+        // Even while stop_profiling() is stalled on the network, prefill_permit must
+        // already be released so another admission can acquire it immediately.
+        assert!(
+            sem.try_acquire().is_ok(),
+            "prefill_permit must be released before awaiting stop_profiling"
+        );
+
+        stop_profile_release.notify_one();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }

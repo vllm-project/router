@@ -917,11 +917,13 @@ mod test_pd_routing {
             json!({"choices": [{"text": "answer"}]}).into()
         }
 
+        type RejectionState = (
+            Arc<tokio::sync::Mutex<Vec<Value>>>,
+            Arc<tokio::sync::Notify>,
+        );
+
         async fn reject_handler(
-            State((rejections, notified)): State<(
-                Arc<tokio::sync::Mutex<Vec<Value>>>,
-                Arc<tokio::sync::Notify>,
-            )>,
+            State((rejections, notified)): State<RejectionState>,
             Json(body): Json<Value>,
         ) -> StatusCode {
             rejections.lock().await.push(body);
@@ -1605,11 +1607,13 @@ mod test_pd_routing {
                 .unwrap()
         }
 
+        type RejectionState = (
+            Arc<tokio::sync::Mutex<Vec<Value>>>,
+            Arc<tokio::sync::Notify>,
+        );
+
         async fn reject_handler(
-            State((rejections, notified)): State<(
-                Arc<tokio::sync::Mutex<Vec<Value>>>,
-                Arc<tokio::sync::Notify>,
-            )>,
+            State((rejections, notified)): State<RejectionState>,
             Json(body): Json<Value>,
         ) -> StatusCode {
             rejections.lock().await.push(body);
