@@ -65,13 +65,12 @@ impl GrpcLoadMonitor {
                 let Some((url, state)) = schedule
                     .iter_mut()
                     .filter(|(url, state)| !state.in_flight && endpoints.contains_key(*url))
-                    .min_by_key(|(_, state)| state.priority(now))
+                    .min_by_key(|(_, state)| state.priority(now, self.interval))
                 else {
                     break;
                 };
                 if state.next_due > now {
-                    // No fresh report is eligible yet, and the remaining work is ordered by
-                    // due time. Wake for the earliest due endpoint rather than the next tick.
+                    // Nothing is due. Wake for the next endpoint rather than the next tick.
                     wake_at = Some(state.next_due);
                     break;
                 }
@@ -169,13 +168,16 @@ struct ScrapeSchedule {
 }
 
 impl ScrapeSchedule {
-    fn priority(&self, now: Instant) -> (u8, Instant) {
+    fn priority(&self, now: Instant, interval: Duration) -> (u8, Instant) {
         if self.next_due > now {
-            (2, self.next_due)
+            (3, self.next_due)
+        } else if now.duration_since(self.next_due) >= interval {
+            // Once overdue by a full interval, stop letting fresh reports cut in line.
+            (0, self.next_due)
         } else if let Some(expiry) = self.expires_at.filter(|expiry| *expiry > now) {
-            (0, expiry)
+            (1, expiry)
         } else {
-            (1, self.next_due)
+            (2, self.next_due)
         }
     }
 }
@@ -275,6 +277,64 @@ mod tests {
         worker.load_state().unwrap().reported_load(Instant::now())
     }
 
+    #[test]
+    fn overdue_new_and_expired_endpoints_get_slots_under_sustained_load() {
+        let start = Instant::now();
+        let slot_period = Duration::from_millis(10);
+        let interval = slot_period * 10;
+        let mut warm: Vec<_> = (0..12)
+            .map(|i| ScrapeSchedule {
+                next_due: start - interval / 2 + slot_period * i,
+                expires_at: Some(start + interval / 2 + slot_period * i),
+                in_flight: false,
+            })
+            .collect();
+        let mut cold = [
+            ScrapeSchedule {
+                next_due: start + slot_period,
+                expires_at: Some(start + slot_period),
+                in_flight: false,
+            },
+            ScrapeSchedule {
+                next_due: start,
+                expires_at: None,
+                in_flight: false,
+            },
+            ScrapeSchedule {
+                next_due: start + slot_period * 4,
+                expires_at: None,
+                in_flight: false,
+            },
+        ];
+        let cold_count = cold.len();
+        let mut cold_admissions = Vec::new();
+
+        // Model one slot opening at each step. Warm endpoints refresh often enough to
+        // contend at every slot, even as new and expired endpoints wait.
+        for slot in (0..20).filter(|&slot| slot != 10) {
+            let now = start + slot_period * slot;
+            assert!(warm.iter().any(|state| {
+                state.next_due <= now && state.expires_at.is_some_and(|expiry| expiry > now)
+            }));
+            let (index, state) = cold
+                .iter_mut()
+                .chain(warm.iter_mut())
+                .enumerate()
+                .min_by_key(|(_, state)| state.priority(now, interval))
+                .unwrap();
+            if index < cold_count {
+                cold_admissions.push((index, now - state.next_due));
+            }
+            state.next_due = now + interval;
+            state.expires_at = Some(now + interval * 2);
+        }
+
+        // Both first contenders are overdue at step 11; the oldest wins despite being
+        // second in iteration order. The last contender wins right at the threshold.
+        let waited = interval + slot_period;
+        assert_eq!(cold_admissions, [(1, waited), (0, waited), (2, interval)]);
+    }
+
     #[derive(Default)]
     struct SlowProbeGate {
         armed: AtomicBool,
@@ -285,24 +345,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fast_worker_stays_fresh_while_slow_workers_are_queued() {
-        const SLOW_WORKERS: usize = 64;
+    async fn fast_worker_stays_fresh_while_a_slow_scrape_is_in_flight() {
+        // Keep a slow request in flight across the fast refresh without deliberately
+        // creating an overdue backlog. The separate fairness test covers that case.
+        const SLOW_WORKERS: usize = 26;
         let interval = Duration::from_millis(350);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let port = NonZeroU16::new(addr.port()).unwrap();
         let grpc_port = if port.get() == 50051 { 50052 } else { 50051 };
-        let slow_started = Arc::new(AtomicUsize::new(0));
         let gate = Arc::new(SlowProbeGate::default());
         let app = Router::new().route(
             "/metrics",
             get({
-                let slow_started = slow_started.clone();
                 let fast_count = Arc::new(AtomicUsize::new(0));
                 let gate = gate.clone();
                 move |headers: HeaderMap| {
                     let fast_count = fast_count.clone();
-                    let slow_started = slow_started.clone();
                     let gate = gate.clone();
                     async move {
                         if headers["host"].as_bytes().starts_with(b"fast.test:") {
@@ -317,7 +376,6 @@ mod tests {
                                 format!("vllm:num_requests_running {count}\nvllm:num_requests_waiting 0\n"),
                             )
                         } else {
-                            slow_started.fetch_add(1, Ordering::Relaxed);
                             if gate.armed.swap(false, Ordering::Relaxed) {
                                 gate.started_at.set(Instant::now()).unwrap();
                                 gate.release.notified().await;
@@ -391,8 +449,6 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            assert!((MAX_CONCURRENT_SCRAPES..SLOW_WORKERS)
-                .contains(&slow_started.load(Ordering::Relaxed)));
             gate.release.notify_one();
         })
         .await;
