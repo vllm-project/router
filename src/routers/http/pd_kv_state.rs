@@ -1283,6 +1283,66 @@ mod kv_input_tests {
     }
 
     #[tokio::test]
+    async fn dp_removal_preserves_later_rank_replaced_during_cleanup() {
+        use crate::core::DPAwareWorker;
+        use crate::routers::http::pd_router::tests::create_test_pd_router;
+
+        let url = "http://decode:8000";
+        let mut router = create_test_pd_router();
+        router
+            .policy_registry
+            .set_decode_policy(Arc::new(KvAwarePolicy::default()));
+        let mut state = PdKvState::new(router.client.clone());
+        state.registry = Some(router.worker_registry.clone());
+        let state = Arc::new(state);
+        router.kv_state = Some(state.clone());
+
+        let worker = |rank| -> Arc<dyn Worker> {
+            Arc::new(DPAwareWorker::new(url.into(), rank, 2, WorkerType::Decode))
+        };
+        let ranks = [worker(0), worker(1)];
+        for rank in &ranks {
+            router
+                .policy_registry
+                .on_worker_added(rank.model_id(), None);
+            router.worker_registry.register(rank.clone());
+        }
+
+        // Prevent the first retirement from finishing KV cleanup so the second
+        // rank is still in the registry but has already been snapshotted.
+        let targets = state.targets.lock().await;
+        let mut removal = std::pin::pin!(router.remove_decode_server(url));
+        assert!(futures::poll!(&mut removal).is_pending());
+        let live = router.worker_registry.get_all();
+        assert_eq!(live.len(), 1);
+        let later_rank = &live[0]; // Registry iteration is not ordered by rank.
+        assert!(ranks.iter().any(|rank| Arc::ptr_eq(rank, later_rank)));
+        let replacement = worker(later_rank.dp_rank().unwrap());
+        let registration = router
+            .worker_registry
+            .register_with_previous(replacement.clone());
+        assert!(Arc::ptr_eq(&registration.previous.unwrap(), later_rank));
+        drop(targets);
+
+        let result = removal.await.unwrap();
+        let remaining = router.worker_registry.get_all();
+        assert_eq!(
+            remaining.len(),
+            1,
+            "the stale snapshot removed the replacement"
+        );
+        assert!(Arc::ptr_eq(&remaining[0], &replacement));
+        assert_eq!(
+            result,
+            format!("Successfully removed 1 decode server(s) for {url}")
+        );
+        assert_eq!(
+            router.policy_registry.get_worker_counts(),
+            HashMap::from([(replacement.model_id().to_owned(), 1)])
+        );
+    }
+
+    #[tokio::test]
     async fn worker_removal_does_not_wait_for_source_discovery() {
         for replace in [false, true] {
             check_worker_removal_during_probe(replace).await;

@@ -1201,9 +1201,10 @@ impl PdRouterBase {
         }
     }
 
-    /// Remove all DP-expanded workers for a bare URL by prefix match.
+    /// Remove the snapshotted DP-expanded registrations for a bare URL.
     /// When a bare URL like "http://host:8000" was expanded into
-    /// "http://host:8000@0", "@1", ..., "@N-1", this removes matching roles.
+    /// "http://host:8000@0", "@1", ..., "@N-1", this removes matching roles
+    /// without retiring replacements registered while cleanup is in progress.
     async fn remove_dp_expanded_workers(
         &self,
         url: &str,
@@ -1218,9 +1219,11 @@ impl PdRouterBase {
         let mut removed_count = 0;
         for w in all_workers.iter() {
             if w.url().starts_with(&prefix) && matches_pd_worker_role(w.as_ref(), stage) {
+                // Cleanup of an earlier rank can yield. Compare the allocation
+                // (not the trait-object vtable) under the registry mutation lock.
                 if let Some(removed) = self
                     .worker_registry
-                    .remove_by_url_if(w.url(), |worker| matches_pd_worker_role(worker, stage))
+                    .remove_by_url_if(w.url(), |worker| std::ptr::addr_eq(worker, w.as_ref()))
                 {
                     self.finish_pd_worker_removal(&removed).await;
                     removed_count += 1;
