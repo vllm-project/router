@@ -284,6 +284,25 @@ pub struct PdLoadManager {
 }
 
 impl PdLoadManager {
+    /// Prefill request counts for these workers, copied under the admission lock.
+    ///
+    /// Program prefill calls this before policy selection. Discovery rebuilds
+    /// the worker object every turn, so the object-local counter is not the
+    /// in-flight signal.
+    pub(super) fn prefill_loads(&self, workers: &[Arc<dyn Worker>]) -> Vec<usize> {
+        let loads = self.loads.lock();
+        workers
+            .iter()
+            .map(|worker| {
+                loads
+                    .get(&(Stage::Prefill, PdEndpoint::for_worker(worker.as_ref())))
+                    .copied()
+                    .unwrap_or_default()
+                    .occupancy(Stage::Prefill)
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn snapshot(&self) -> Loads {

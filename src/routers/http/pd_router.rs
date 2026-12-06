@@ -507,6 +507,13 @@ fn select_stage(
     })
 }
 
+/// Worker whose [`Worker::load`] reports a sampled occupancy instead of the
+/// object-local counter. Program prefill uses this because discovery rebuilds
+/// the worker on every turn.
+pub(super) fn with_sampled_load(inner: Arc<dyn Worker>, load: usize) -> Arc<dyn Worker> {
+    Arc::new(PolicyWorker { inner, load })
+}
+
 /// Selection-only view: load is an immutable sample from the admission lock.
 /// Worker identity, availability, metadata and policy inputs are preserved.
 #[derive(Debug)]
