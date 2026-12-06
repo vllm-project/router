@@ -1283,6 +1283,141 @@ mod kv_input_tests {
     }
 
     #[tokio::test]
+    async fn pd_removal_preserves_same_url_cache_aware_replacement() {
+        use crate::config::PolicyConfig;
+        use crate::policies::{CacheAwareCandidate, CacheAwarePolicy};
+        use crate::routers::http::pd_router::tests::create_test_pd_router;
+        use axum::{routing::get, Router};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route("/health", get(|| async { "ok" })),
+            )
+            .await
+            .unwrap();
+        });
+        for (prefill, dp_size) in [(true, 1), (false, 1), (true, 2), (false, 2)] {
+            let mut router = create_test_pd_router();
+            router.dp_size = dp_size;
+            router.policy_registry = Arc::new(crate::policies::PolicyRegistry::new(
+                PolicyConfig::CacheAware {
+                    cache_threshold: 0.3,
+                    balance_abs_threshold: 32,
+                    balance_rel_threshold: 1.5,
+                    eviction_interval_secs: 0,
+                    max_tree_size: 1024,
+                },
+            ));
+            // The selected role's KV policy is what makes removal yield; its
+            // independent model policy still tracks cache-aware affinity.
+            let kv = Arc::new(KvAwarePolicy::default());
+            if prefill {
+                router.policy_registry.set_prefill_policy(kv);
+            } else {
+                router.policy_registry.set_decode_policy(kv);
+            }
+            let state = Arc::new(PdKvState::new(router.client.clone()));
+            router.kv_state = Some(state.clone());
+            let add = || async {
+                if prefill {
+                    router.add_prefill_server(url.clone(), None).await
+                } else {
+                    router.add_decode_server(url.clone()).await
+                }
+                .unwrap();
+            };
+            add().await;
+            let registered = router.worker_registry.get_all();
+            let model = registered[0].model_id();
+            let policy = router.policy_registry.get_policy(model).unwrap();
+            let cache = policy.as_any().downcast_ref::<CacheAwarePolicy>().unwrap();
+            for worker in &registered {
+                cache.commit_placement("adapter", "retired prefix", worker.url());
+            }
+
+            let targets = state.targets.lock().await;
+            let mut removal = std::pin::pin!(async {
+                if prefill {
+                    router.remove_prefill_server(&url).await
+                } else {
+                    router.remove_decode_server(&url).await
+                }
+            });
+            assert!(futures::poll!(&mut removal).is_pending());
+            // For DP, re-add just the removed rank through the management API;
+            // add_*_server rejects a base URL when the other rank is still live.
+            let retired = registered
+                .iter()
+                .find(|worker| router.worker_registry.get_by_url(worker.url()).is_none())
+                .unwrap();
+            let manager = crate::routers::router_manager::RouterManager::new(
+                crate::config::RouterConfig::default(),
+                router.client.clone(),
+                router.worker_registry.clone(),
+                router.policy_registry.clone(),
+            );
+            if dp_size == 1 {
+                add().await;
+            } else {
+                manager
+                    .add_worker(crate::protocols::worker_spec::WorkerConfigRequest {
+                        url: retired.url().into(),
+                        model_id: Some(model.into()),
+                        worker_type: Some(if prefill { "prefill" } else { "decode" }.into()),
+                        bootstrap_port: None,
+                        priority: None,
+                        cost: None,
+                        labels: HashMap::new(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            let replacement = router.worker_registry.get_by_url(retired.url()).unwrap();
+            assert!(!Arc::ptr_eq(&replacement, retired));
+            let match_rate = |prompt| {
+                cache
+                    .evaluate_initial_placement(
+                        "adapter",
+                        prompt,
+                        &[CacheAwareCandidate {
+                            target_id: retired.url(),
+                            kv_pressure: 0.0,
+                        }],
+                    )
+                    .unwrap()
+                    .match_rate
+            };
+            let retired_match = match_rate("retired prefix");
+            cache.commit_placement("adapter", "fresh prefix", replacement.url());
+
+            drop(targets);
+            removal.await.unwrap();
+            assert_eq!(
+                match_rate("fresh prefix"),
+                1.0,
+                "old cleanup erased the replacement's prefix"
+            );
+            assert_eq!(
+                retired_match, 0.0,
+                "the replacement saw retired cache affinity"
+            );
+            assert!(cache.has_worker(replacement.as_ref()));
+            assert!(Arc::ptr_eq(
+                &replacement,
+                &router.worker_registry.get_by_url(retired.url()).unwrap()
+            ));
+            assert_eq!(
+                router.policy_registry.get_worker_counts().get(model),
+                Some(&1)
+            );
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn dp_removal_preserves_later_rank_replaced_during_cleanup() {
         use crate::core::DPAwareWorker;
         use crate::routers::http::pd_router::tests::create_test_pd_router;

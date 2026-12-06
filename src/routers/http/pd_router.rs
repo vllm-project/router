@@ -1120,18 +1120,34 @@ impl PdRouterBase {
 
     /// Register a worker and notify the policy registry.
     fn register_and_notify(&self, worker_arc: Arc<dyn Worker>) {
-        self.worker_registry.register(worker_arc.clone());
-        let model_id = worker_arc.model_id();
-        let policy = self.policy_registry.on_worker_added(model_id, None);
-        if policy.name() == "cache_aware" {
-            if let Some(cache_aware) = policy
-                .as_any()
-                .downcast_ref::<crate::policies::CacheAwarePolicy>()
-            {
-                let model_workers = self.worker_registry.get_by_model_fast(model_id);
-                cache_aware.init_workers(&model_workers);
-            }
-        }
+        self.worker_registry
+            .register_with_notification(worker_arc, |worker, previous| {
+                self.policy_registry
+                    .notify_consumer_registered(worker, previous, None);
+            });
+    }
+
+    fn remove_and_notify(
+        &self,
+        url: &str,
+        predicate: impl FnOnce(&dyn Worker) -> bool,
+    ) -> Option<Arc<dyn Worker>> {
+        self.worker_registry
+            .remove_by_url_if_with_notification(url, predicate, |removed| {
+                if self.kv_state.is_none() {
+                    let policy = match removed.worker_type() {
+                        WorkerType::Prefill { .. } => {
+                            Some(self.policy_registry.get_prefill_policy())
+                        }
+                        WorkerType::Decode => Some(self.policy_registry.get_decode_policy()),
+                        _ => None,
+                    };
+                    if let Some(kv) = policy.as_deref().and_then(kv_aware_ops) {
+                        kv.unregister_worker(removed.url());
+                    }
+                }
+                self.policy_registry.notify_consumer_removed(removed);
+            })
     }
 
     async fn finish_pd_worker_removal(&self, removed: &Arc<dyn Worker>) {
@@ -1140,24 +1156,12 @@ impl PdRouterBase {
             WorkerType::Prefill { .. } => self.policy_registry.get_prefill_policy(),
             _ => unreachable!("PD removal requires a Prefill or Decode worker"),
         };
-        if let Some(kv) = kv_aware_ops(policy.as_ref()) {
-            match self.kv_state.as_ref() {
-                Some(state) => {
-                    #[cfg(all(test, feature = "cpu", feature = "ready"))]
-                    state.pause_removal_for_test(true).await;
-                    state.unregister_worker(removed, kv).await;
-                    #[cfg(all(test, feature = "cpu", feature = "ready"))]
-                    state.pause_removal_for_test(false).await;
-                }
-                None => kv.unregister_worker(removed.url()),
-            }
-            // Refresh may already have attached a replacement at this URL.
-            // The removal notification must not detach that binding again.
-            self.policy_registry
-                .notify_consumer_removed_after_kv_detach(removed.as_ref());
-        } else {
-            self.policy_registry
-                .notify_consumer_removed(removed.as_ref());
+        if let (Some(kv), Some(state)) = (kv_aware_ops(policy.as_ref()), self.kv_state.as_ref()) {
+            #[cfg(all(test, feature = "cpu", feature = "ready"))]
+            state.pause_removal_for_test(true).await;
+            state.unregister_worker(removed, kv).await;
+            #[cfg(all(test, feature = "cpu", feature = "ready"))]
+            state.pause_removal_for_test(false).await;
         }
     }
 
@@ -1168,9 +1172,8 @@ impl PdRouterBase {
         }
 
         // Exact URL match (with @rank or dp_size==1)
-        if let Some(removed) = self
-            .worker_registry
-            .remove_by_url_if(url, |worker| matches_pd_worker_role(worker, Stage::Prefill))
+        if let Some(removed) =
+            self.remove_and_notify(url, |worker| matches_pd_worker_role(worker, Stage::Prefill))
         {
             self.finish_pd_worker_removal(&removed).await;
             info!("Removed prefill server: {}", url);
@@ -1187,9 +1190,8 @@ impl PdRouterBase {
             return self.remove_dp_expanded_workers(url, Stage::Decode).await;
         }
 
-        if let Some(removed) = self
-            .worker_registry
-            .remove_by_url_if(url, |worker| matches_pd_worker_role(worker, Stage::Decode))
+        if let Some(removed) =
+            self.remove_and_notify(url, |worker| matches_pd_worker_role(worker, Stage::Decode))
         {
             self.finish_pd_worker_removal(&removed).await;
             info!("Removed decode server: {}", url);
@@ -1221,9 +1223,8 @@ impl PdRouterBase {
             if w.url().starts_with(&prefix) && matches_pd_worker_role(w.as_ref(), stage) {
                 // Cleanup of an earlier rank can yield. Compare the allocation
                 // (not the trait-object vtable) under the registry mutation lock.
-                if let Some(removed) = self
-                    .worker_registry
-                    .remove_by_url_if(w.url(), |worker| std::ptr::addr_eq(worker, w.as_ref()))
+                if let Some(removed) =
+                    self.remove_and_notify(w.url(), |worker| std::ptr::addr_eq(worker, w.as_ref()))
                 {
                     self.finish_pd_worker_removal(&removed).await;
                     removed_count += 1;
@@ -1303,7 +1304,11 @@ impl PdRouterBase {
                 Some(&health_config),
                 ctx.router_config.api_key.as_deref(),
             )? {
-                ctx.worker_registry.register(worker);
+                ctx.worker_registry
+                    .register_with_notification(worker, |worker, previous| {
+                        ctx.policy_registry
+                            .notify_consumer_registered(worker, previous, None);
+                    });
             }
         }
 
@@ -1507,9 +1512,14 @@ impl PdRouterBase {
 
     pub fn remove_worker(&self, worker_url: &str) {
         // Remove from registry
-        if let Some(worker) = self.worker_registry.remove_by_url(worker_url) {
-            self.policy_registry
-                .notify_consumer_removed(worker.as_ref());
+        if let Some(worker) = self.worker_registry.remove_by_url_if_with_notification(
+            worker_url,
+            |_| true,
+            |removed| {
+                self.policy_registry.detach_decode_kv(removed);
+                self.policy_registry.notify_consumer_removed(removed);
+            },
+        ) {
             match worker.worker_type() {
                 WorkerType::Prefill { .. } => {
                     info!("Removed prefill worker: {}", worker_url);

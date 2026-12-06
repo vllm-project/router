@@ -104,6 +104,16 @@ impl WorkerRegistry {
     /// Replacing an object also replaces its health/load/circuit-breaker state;
     /// callers that want to preserve that state must reuse the existing Arc.
     pub fn register_with_previous(&self, worker: Arc<dyn Worker>) -> WorkerRegistration {
+        self.register_with_notification(worker, |_, _| ()).0
+    }
+
+    /// Update synchronous policy state before publishing the new worker, while
+    /// holding the topology mutation lock. The callback must not mutate the registry.
+    pub(crate) fn register_with_notification<T>(
+        &self,
+        worker: Arc<dyn Worker>,
+        notify: impl FnOnce(&dyn Worker, Option<&dyn Worker>) -> T,
+    ) -> (WorkerRegistration, T) {
         let _mutation = self.mutation_lock.lock();
         let (worker_id, is_new) = if let Some(existing_id) = self.url_to_id.get(worker.url()) {
             // Worker with this URL already exists, update it
@@ -119,6 +129,7 @@ impl WorkerRegistry {
         }
 
         let previous = self.get(&worker_id);
+        let notification = notify(worker.as_ref(), previous.as_deref());
         let worker_type = worker.worker_type();
         let connection_mode = worker.connection_mode();
         let mut replaces_same_type = false;
@@ -170,10 +181,13 @@ impl WorkerRegistry {
 
         self.notify_worker_state_change();
 
-        WorkerRegistration {
-            worker_id,
-            previous,
-        }
+        (
+            WorkerRegistration {
+                worker_id,
+                previous,
+            },
+            notification,
+        )
     }
 
     /// Publish the replacement while holding the affected model pools' write locks.
@@ -279,13 +293,26 @@ impl WorkerRegistry {
     where
         F: FnOnce(&dyn Worker) -> bool,
     {
+        self.remove_by_url_if_with_notification(url, predicate, |_| ())
+    }
+
+    /// Like `remove_by_url_if`, but also retire synchronous policy state before
+    /// another registration can take the URL. The callback must not mutate the registry.
+    pub(crate) fn remove_by_url_if_with_notification(
+        &self,
+        url: &str,
+        predicate: impl FnOnce(&dyn Worker) -> bool,
+        notify: impl FnOnce(&dyn Worker),
+    ) -> Option<Arc<dyn Worker>> {
         let _mutation = self.mutation_lock.lock();
         let worker_id = self.url_to_id.get(url).map(|id| id.clone())?;
         let worker = self.get(&worker_id)?;
         if !predicate(worker.as_ref()) {
             return None;
         }
-        self.remove_locked(&worker_id)
+        let removed = self.remove_locked(&worker_id)?;
+        notify(removed.as_ref());
+        Some(removed)
     }
 
     /// Get a worker by ID

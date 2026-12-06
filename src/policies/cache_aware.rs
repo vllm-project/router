@@ -211,6 +211,13 @@ impl CacheAwarePolicy {
         tree.insert("", worker.url());
     }
 
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    pub(crate) fn has_worker(&self, worker: &dyn Worker) -> bool {
+        self.trees
+            .get(normalize_model_key(worker.model_id()))
+            .is_some_and(|tree| tree.get_tenant_char_count().contains_key(worker.url()))
+    }
+
     /// Add a worker by URL and model (for backward compatibility)
     pub fn add_worker_by_url(&self, url: &str, model_id: &str) {
         let tree = self

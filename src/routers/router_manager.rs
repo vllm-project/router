@@ -284,9 +284,17 @@ impl RouterManager {
         // below can await, so release the mutation guard before it runs.
         let (worker_id, policy) = {
             let _mutation = self.worker_mutation.lock();
-            let registration = self
-                .worker_registry
-                .register_with_previous(worker_arc.clone());
+            let policy_hint = labels.get("policy").map(String::as_str);
+            let (registration, policy) = self.worker_registry.register_with_notification(
+                worker_arc.clone(),
+                |worker, previous| {
+                    if let Some(previous) = previous {
+                        self.policy_registry.detach_decode_kv(previous);
+                    }
+                    self.policy_registry
+                        .notify_consumer_registered(worker, previous, policy_hint)
+                },
+            );
 
             #[cfg(all(test, feature = "cpu", feature = "ready"))]
             {
@@ -298,29 +306,7 @@ impl RouterManager {
 
             if let Some(previous) = registration.previous.as_ref() {
                 self.invalidate_child_worker_state(previous.as_ref());
-                self.policy_registry
-                    .clear_consumer_cache_state(previous.as_ref());
             }
-
-            // Notify PolicyRegistry about the new worker
-            // Extract policy hint from labels if provided
-            let policy_hint = labels.get("policy").map(|s| s.as_str());
-            // This API creates consumers. A replaced Encode worker never counted
-            // toward consumer policies, even when it shares the new model ID.
-            let policy = match registration
-                .previous
-                .filter(|previous| previous.worker_type().is_consumer())
-            {
-                Some(previous) if previous.model_id() == model_id => {
-                    self.policy_registry.get_policy_or_default(&model_id)
-                }
-                previous => {
-                    if let Some(previous) = previous {
-                        self.policy_registry.on_worker_removed(previous.model_id());
-                    }
-                    self.policy_registry.on_worker_added(&model_id, policy_hint)
-                }
-            };
             (registration.worker_id, policy)
         };
 
@@ -399,7 +385,20 @@ impl RouterManager {
         url: &str,
     ) -> Result<WorkerApiResponse, WorkerErrorResponse> {
         let _mutation = self.worker_mutation.lock();
-        if let Some(worker) = self.worker_registry.remove_by_url(url) {
+        if let Some(worker) = self.worker_registry.remove_by_url_if_with_notification(
+            url,
+            |_| true,
+            |removed| {
+                if removed.worker_type() == WorkerType::Regular {
+                    crate::routers::router::Router::unregister_kv_target(
+                        &self.policy_registry,
+                        removed,
+                    );
+                }
+                self.policy_registry.detach_decode_kv(removed);
+                self.policy_registry.notify_consumer_removed(removed);
+            },
+        ) {
             self.invalidate_child_worker_state(worker.as_ref());
             if worker.worker_type() == WorkerType::Regular {
                 let regular = self
@@ -412,17 +411,9 @@ impl RouterManager {
                         .downcast_ref::<crate::routers::router::Router>()
                 });
                 if let Some(router) = regular {
-                    router.remove_kv_workers(std::slice::from_ref(&worker));
-                } else {
-                    crate::routers::router::Router::unregister_kv_target(
-                        &self.policy_registry,
-                        worker.as_ref(),
-                    );
+                    router.retire_kv_source(std::slice::from_ref(&worker));
                 }
             }
-            // Notify for the object actually removed, not an earlier lookup.
-            self.policy_registry
-                .notify_consumer_removed(worker.as_ref());
             info!(
                 "Removed worker with URL {} for model {}",
                 url,
@@ -1086,6 +1077,79 @@ mod tests {
     use crate::core::BasicWorker;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn same_model_replacement_reseeds_cache_aware_model_and_role_trees() {
+        use crate::policies::{
+            CacheAwareCandidate, CacheAwarePolicy, PolicyFactory, PolicyRegistry,
+        };
+
+        let config = PolicyConfig::CacheAware {
+            cache_threshold: 0.3,
+            balance_abs_threshold: 32,
+            balance_rel_threshold: 1.5,
+            eviction_interval_secs: 0,
+            max_tree_size: 1024,
+        };
+        let workers = Arc::new(WorkerRegistry::new());
+        let policies = Arc::new(PolicyRegistry::new(config.clone()));
+        let role_policy = PolicyFactory::create_from_config(&config, None);
+        policies.set_prefill_policy(role_policy.clone());
+        let manager = RouterManager::new(
+            RouterConfig::default(),
+            reqwest::Client::new(),
+            workers.clone(),
+            policies.clone(),
+        );
+        let url = "http://worker:8000";
+        let request = || WorkerConfigRequest {
+            url: url.into(),
+            model_id: Some("model".into()),
+            worker_type: Some("prefill".into()),
+            bootstrap_port: None,
+            priority: None,
+            cost: None,
+            labels: HashMap::from([("policy".into(), "cache_aware".into())]),
+        };
+        manager.add_worker(request()).await.unwrap();
+        let previous = workers.get_by_url(url).unwrap();
+        let model_policy = policies.get_policy("model").unwrap();
+        assert!(!Arc::ptr_eq(&model_policy, &role_policy));
+        let caches = [&model_policy, &role_policy]
+            .map(|policy| policy.as_any().downcast_ref::<CacheAwarePolicy>().unwrap());
+        // A request may have used an adapter name rather than the advertised model.
+        for cache in caches {
+            cache.add_worker(previous.as_ref());
+            cache.commit_placement("adapter", "old prefix", url);
+        }
+
+        manager.add_worker(request()).await.unwrap();
+        let replacement = workers.get_by_url(url).unwrap();
+        assert!(!Arc::ptr_eq(&previous, &replacement));
+        assert!(Arc::ptr_eq(
+            &model_policy,
+            &policies.get_policy("model").unwrap()
+        ));
+        assert_eq!(policies.get_worker_counts().get("model"), Some(&1));
+        for cache in caches {
+            assert!(cache.has_worker(replacement.as_ref()));
+            assert_eq!(
+                cache
+                    .evaluate_initial_placement(
+                        "adapter",
+                        "old prefix",
+                        &[CacheAwareCandidate {
+                            target_id: url,
+                            kv_pressure: 0.0
+                        }],
+                    )
+                    .unwrap()
+                    .match_rate,
+                0.0,
+                "the replacement must not inherit the retired backend's cache history",
+            );
+        }
+    }
 
     #[tokio::test]
     async fn alias_probe_only_runs_when_kv_policy_can_use_it() {

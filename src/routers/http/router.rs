@@ -553,7 +553,13 @@ impl Router {
                         .with_worker_api_key(worker_api_key.clone()),
                 )
             };
-            ctx.worker_registry.register(worker_arc.clone());
+            ctx.worker_registry.register_with_notification(
+                worker_arc.clone(),
+                |worker, previous| {
+                    ctx.policy_registry
+                        .notify_consumer_registered(worker, previous, None);
+                },
+            );
 
             if let Some(kv_aware) = kv_aware_ops(default_policy.as_ref()) {
                 let provider = kv_index_supervisor.as_ref().and_then(|supervisor| {
@@ -566,22 +572,6 @@ impl Router {
                         .map(|(info, _)| info),
                     provider,
                 );
-            }
-
-            // Notify PolicyRegistry about the new worker
-            let model_id = worker_arc.model_id();
-            let policy = ctx.policy_registry.on_worker_added(model_id, None);
-
-            // If this is a cache-aware policy and it's the first worker for this model,
-            // initialize it with the worker
-            if policy.needs_cache_routing_key() {
-                if let Some(cache_aware) = policy
-                    .as_any()
-                    .downcast_ref::<crate::policies::CacheAwarePolicy>()
-                {
-                    let worker_dyn: Arc<dyn Worker> = worker_arc.clone();
-                    cache_aware.init_workers(std::slice::from_ref(&worker_dyn));
-                }
             }
         }
 
@@ -869,7 +859,7 @@ impl Router {
         }
     }
 
-    pub(crate) fn remove_kv_workers(&self, removed: &[Arc<dyn Worker>]) {
+    pub(crate) fn retire_kv_source(&self, removed: &[Arc<dyn Worker>]) {
         let Some(first) = removed.first() else { return };
         let base = first.base_url();
         // A manager may remove one target while another rank still uses the
@@ -883,9 +873,6 @@ impl Router {
             if let Some(supervisor) = &self.kv_index_supervisor {
                 supervisor.on_worker_removed(base);
             }
-        }
-        for worker in removed {
-            Self::unregister_kv_target(&self.policy_registry, worker.as_ref());
         }
     }
 
@@ -2886,24 +2873,8 @@ impl Router {
                             .with_worker_api_key(worker_api_key.clone());
 
                             let worker_arc: Arc<dyn Worker> = Arc::new(new_worker);
-                            self.worker_registry.register(worker_arc.clone());
+                            self.register_and_notify(worker_arc.clone());
                             self.register_kv_target(worker_arc.as_ref(), kv_info.as_ref());
-
-                            // Notify PolicyRegistry about the new worker
-                            let model_id = worker_arc.model_id();
-                            let policy = self.policy_registry.on_worker_added(model_id, None);
-
-                            // If this is a cache-aware policy, update it with all workers for this model
-                            if policy.needs_cache_routing_key() {
-                                if let Some(cache_aware) = policy
-                                    .as_any()
-                                    .downcast_ref::<crate::policies::CacheAwarePolicy>(
-                                ) {
-                                    let model_workers =
-                                        self.worker_registry.get_by_model_fast(model_id);
-                                    cache_aware.init_workers(&model_workers);
-                                }
-                            }
 
                             worker_added = true;
                         }
@@ -2946,28 +2917,11 @@ impl Router {
                                 .with_worker_api_key(worker_api_key.clone());
 
                         let worker_arc = Arc::new(new_worker);
-                        self.worker_registry.register(worker_arc.clone());
+                        self.register_and_notify(worker_arc.clone());
                         self.register_kv_target(
                             worker_arc.as_ref(),
                             kv_info.as_ref().map(|(info, _)| info),
                         );
-
-                        // Notify PolicyRegistry about the new worker
-                        let model_id = worker_arc.model_id();
-                        let policy = self.policy_registry.on_worker_added(model_id, None);
-
-                        // If this is a cache-aware policy, add this worker to it
-                        if policy.needs_cache_routing_key() {
-                            if let Some(cache_aware) = policy
-                                .as_any()
-                                .downcast_ref::<crate::policies::CacheAwarePolicy>(
-                            ) {
-                                // Get all workers for this model
-                                let model_workers =
-                                    self.worker_registry.get_by_model_fast(model_id);
-                                cache_aware.init_workers(&model_workers);
-                            }
-                        }
                     }
 
                     RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
@@ -2992,6 +2946,26 @@ impl Router {
         }
     }
 
+    fn register_and_notify(&self, worker: Arc<dyn Worker>) {
+        self.worker_registry
+            .register_with_notification(worker, |worker, previous| {
+                self.policy_registry
+                    .notify_consumer_registered(worker, previous, None);
+            });
+    }
+
+    fn remove_and_notify(&self, url: &str) -> Option<Arc<dyn Worker>> {
+        self.worker_registry.remove_by_url_if_with_notification(
+            url,
+            |_| true,
+            |removed| {
+                Self::unregister_kv_target(&self.policy_registry, removed);
+                self.policy_registry.detach_decode_kv(removed);
+                self.policy_registry.notify_consumer_removed(removed);
+            },
+        )
+    }
+
     pub fn remove_worker(&self, worker_url: &str) {
         if self.intra_node_data_parallel_size > 1 {
             // remove dp-aware workers in a prefix-matching fashion
@@ -3005,7 +2979,7 @@ impl Router {
                 if w.worker_type().is_consumer() && w.url().starts_with(&worker_url_prefix) {
                     let removed_url = w.url().to_string();
 
-                    if let Some(removed) = self.worker_registry.remove_by_url(&removed_url) {
+                    if let Some(removed) = self.remove_and_notify(&removed_url) {
                         self.frontend.remove_worker(&removed_url);
                         info!("Removed worker: {}", removed_url);
                         removed_workers.push(removed);
@@ -3016,23 +2990,15 @@ impl Router {
             }
 
             RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
-            self.remove_kv_workers(&removed_workers);
-            for removed in &removed_workers {
-                self.policy_registry
-                    .notify_consumer_removed(removed.as_ref());
-            }
-        } else {
-            if let Some(removed_worker) = self.worker_registry.remove_by_url(worker_url) {
-                self.frontend.remove_worker(worker_url);
-                info!("Removed worker: {}", worker_url);
+            self.retire_kv_source(&removed_workers);
+        } else if let Some(removed_worker) = self.remove_and_notify(worker_url) {
+            self.frontend.remove_worker(worker_url);
+            info!("Removed worker: {}", worker_url);
 
-                RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
-                self.remove_kv_workers(std::slice::from_ref(&removed_worker));
-                self.policy_registry
-                    .notify_consumer_removed(removed_worker.as_ref());
-            } else {
-                warn!("Worker {} not found, skipping removal", worker_url);
-            }
+            RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
+            self.retire_kv_source(std::slice::from_ref(&removed_worker));
+        } else {
+            warn!("Worker {} not found, skipping removal", worker_url);
         }
     }
 

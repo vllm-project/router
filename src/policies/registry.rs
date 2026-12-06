@@ -113,68 +113,73 @@ impl PolicyRegistry {
         policy
     }
 
-    /// Clean policy state for a successfully removed worker, then update its
-    /// consumer count. Call once with the object returned by registry removal.
-    /// Encode workers do not participate in consumer policies or accounting.
-    pub fn notify_consumer_removed(&self, removed: &dyn Worker) {
-        self.finish_consumer_removal(removed, true);
-    }
-
-    /// Finish removal after the caller has already detached the KV target.
-    pub(crate) fn notify_consumer_removed_after_kv_detach(&self, removed: &dyn Worker) {
-        self.finish_consumer_removal(removed, false);
-    }
-
-    fn finish_consumer_removal(&self, removed: &dyn Worker, detach_decode_kv: bool) {
-        if !removed.worker_type().is_consumer() {
-            return;
+    /// Update consumer policies while the worker registry serializes topology
+    /// changes. Replacing a worker invalidates old affinity, even for the same
+    /// model and role: the new backend can have a cold cache.
+    pub(crate) fn notify_consumer_registered(
+        &self,
+        worker: &dyn Worker,
+        previous: Option<&dyn Worker>,
+        policy_hint: Option<&str>,
+    ) -> Arc<dyn LoadBalancingPolicy> {
+        let previous = previous.filter(|worker| worker.worker_type().is_consumer());
+        if let Some(previous) = previous {
+            self.update_cache_aware_state(previous, false);
         }
-        self.clear_consumer_cache_state_inner(removed, detach_decode_kv);
-        self.on_worker_removed(removed.model_id());
-    }
-
-    /// Invalidate affinity for an actual removed or replaced consumer without
-    /// changing model accounting. Same-model replacements retain their policy.
-    pub fn clear_consumer_cache_state(&self, removed: &dyn Worker) {
-        self.clear_consumer_cache_state_inner(removed, true);
-    }
-
-    fn clear_consumer_cache_state_inner(&self, removed: &dyn Worker, detach_decode_kv: bool) {
-        if !removed.worker_type().is_consumer() {
-            return;
-        }
-        if detach_decode_kv && matches!(removed.worker_type(), WorkerType::Decode) {
-            if let Some(kv) = super::kv_aware_ops(self.get_decode_policy().as_ref()) {
-                kv.unregister_worker(removed.url());
+        let model_id = worker.model_id();
+        let policy = match previous {
+            Some(previous) if previous.model_id() == model_id => {
+                self.get_policy_or_default(model_id)
             }
-        }
-        let model_id = removed.model_id();
-        let mut policies = Vec::new();
-        if let Some(policy) = self.get_policy(model_id) {
-            policies.push(policy);
-        }
-        // PD routing uses role-specific instances, even when their configs
-        // match the model policy. Clean the actual removed worker's role.
-        let routing_policy = match removed.worker_type() {
-            WorkerType::Prefill { .. } => Some(self.get_prefill_policy()),
-            WorkerType::Decode => Some(self.get_decode_policy()),
-            _ => None,
+            previous => {
+                if let Some(previous) = previous {
+                    self.on_worker_removed(previous.model_id());
+                }
+                self.on_worker_added(model_id, policy_hint)
+            }
         };
-        if let Some(policy) = routing_policy {
-            // Unconfigured PD policies fall back to the shared default Arc.
-            if !policies
-                .iter()
-                .any(|existing| Arc::ptr_eq(existing, &policy))
-            {
-                policies.push(policy);
+        self.update_cache_aware_state(worker, true);
+        policy
+    }
+
+    /// Retire cache-aware state and model accounting in the synchronous
+    /// registry removal, before the URL can be reused or KV cleanup can await.
+    pub(crate) fn notify_consumer_removed(&self, removed: &dyn Worker) {
+        if removed.worker_type().is_consumer() {
+            self.update_cache_aware_state(removed, false);
+            self.on_worker_removed(removed.model_id());
+        }
+    }
+
+    /// Synchronous plumbing for callers with no registration-aware PD KV state.
+    pub(crate) fn detach_decode_kv(&self, worker: &dyn Worker) {
+        if matches!(worker.worker_type(), WorkerType::Decode) {
+            if let Some(kv) = super::kv_aware_ops(self.get_decode_policy().as_ref()) {
+                kv.unregister_worker(worker.url());
             }
         }
-        // The last-worker notification removes the model's policy mapping,
-        // so clean both instances before updating the count.
-        for policy in policies {
+    }
+
+    fn update_cache_aware_state(&self, worker: &dyn Worker, add: bool) {
+        let model_policy = self.get_policy_or_default(worker.model_id());
+        // PD routing uses role-specific instances, even when their configs
+        // match the model policy. Unconfigured roles share the default Arc.
+        let routing_policy = match worker.worker_type() {
+            WorkerType::Prefill { .. } => self.get_prefill_policy(),
+            WorkerType::Decode => self.get_decode_policy(),
+            WorkerType::Regular => self.get_default_policy(),
+        };
+        let distinct_routing_policy =
+            (!Arc::ptr_eq(&routing_policy, &model_policy)).then_some(routing_policy);
+        for policy in std::iter::once(model_policy).chain(distinct_routing_policy) {
             if let Some(cache_aware) = policy.as_any().downcast_ref::<CacheAwarePolicy>() {
-                cache_aware.remove_worker_by_url(removed.url());
-                debug!("Removed worker from cache-aware tree: {}", removed.url());
+                if add {
+                    cache_aware.add_worker(worker);
+                } else {
+                    // PD affinity can live under request model/adapter names
+                    // that do not match the worker's advertised model.
+                    cache_aware.remove_worker_by_url(worker.url());
+                }
             }
         }
     }
