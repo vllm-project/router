@@ -494,7 +494,7 @@ pub(crate) async fn prepare_http_token_inputs(
                     })
                 }
                 .await;
-                (url, result)
+                (url, settle_at_deadline(result, deadline))
             }
         })
         .buffer_unordered(8);
@@ -503,6 +503,20 @@ pub(crate) async fn prepare_http_token_inputs(
         inputs.insert(url, result);
     }
     inputs
+}
+
+/// Reports a probe that finishes at or after the shared deadline as a timeout.
+/// A body can arrive just before expiry and JSON decoding and normalization can
+/// then run past it in the same poll; `timeout_at` accepts a ready result, so
+/// without this check a late probe could still earn cache credit.
+fn settle_at_deadline<T>(
+    result: Result<T, &'static str>,
+    deadline: tokio::time::Instant,
+) -> Result<T, &'static str> {
+    match result {
+        Ok(_) if tokio::time::Instant::now() >= deadline => Err("preparation_timeout"),
+        other => other,
+    }
 }
 
 /// Runs the `/tokenize` fallback for one worker under the shared preparation
@@ -1562,6 +1576,30 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert!(started.elapsed() < Duration::from_secs(2));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_finished_after_the_deadline_is_a_timeout() {
+        use super::settle_at_deadline;
+        use std::time::Duration;
+        let now = tokio::time::Instant::now();
+        let later = now + Duration::from_secs(60);
+        // Prepared before the cutoff: kept as is, errors included.
+        assert_eq!(settle_at_deadline(Ok::<u32, _>(7), later), Ok(7));
+        assert_eq!(
+            settle_at_deadline(Err::<u32, _>("preparation_rejected"), later),
+            Err("preparation_rejected")
+        );
+        // Decoding or normalization ran past the cutoff: the ready tokens are
+        // dropped instead of earning cache credit; other errors keep their reason.
+        assert_eq!(
+            settle_at_deadline(Ok::<u32, _>(7), now),
+            Err("preparation_timeout")
+        );
+        assert_eq!(
+            settle_at_deadline(Err::<u32, _>("invalid_preparation_response"), now),
+            Err("invalid_preparation_response")
+        );
     }
 
     #[tokio::test]
