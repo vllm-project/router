@@ -2915,6 +2915,25 @@ impl VllmPDRouter {
         // are rejected and released promptly if the downstream client cancels during Prefill.
         let p_collection_task = tokio::spawn(
             async move {
+                if matches!(
+                    cancel_rx.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+                ) {
+                    debug!(
+                        "Downstream disconnected before prefill dispatch for {}",
+                        request_id_for_p_rejection
+                    );
+                    attempt_for_p_task.finish_prefill();
+                    return (
+                        Err(PDRouterError::NetworkError {
+                            message: format!(
+                                "Prefill request to {prefill_base_for_p_rejection} cancelled before dispatch"
+                            ),
+                        }),
+                        None,
+                    );
+                }
+
                 let prefill_response = otel_http::send_client_request(
                     prefill_request_builder.json(&prefill_request),
                     headers_owned.as_ref(),
@@ -10389,5 +10408,94 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_cancellation_before_prefill_task_first_poll_skips_dispatch() {
+        use axum::{routing::post, Json, Router};
+        use futures_util::task::noop_waker_ref;
+        use std::future::Future;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Context;
+        use tokio::sync::Semaphore;
+
+        let prefill_calls = Arc::new(AtomicUsize::new(0));
+        let prefill_calls_clone = prefill_calls.clone();
+        let reject_calls = Arc::new(AtomicUsize::new(0));
+        let reject_calls_clone = reject_calls.clone();
+
+        let prefill_url = spawn_test_server(Router::new().route(
+            "/v1/responses",
+            post(move || {
+                let calls = prefill_calls_clone.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"kv_transfer_params": {"do_remote_prefill": true}}))
+                }
+            }),
+        ))
+        .await;
+        let decode_url = spawn_test_server(
+            Router::new()
+                .route(
+                    "/v1/responses",
+                    post(|| async { Json(json!({"output": []})) }),
+                )
+                .route(
+                    "/v1/kv_transfer/reject",
+                    post(move || {
+                        let calls = reject_calls_clone.clone();
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::ACCEPTED
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let router = test_vllm_pd_router().await;
+        let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            prefill_url,
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+        let load_manager = PdLoadManager::default();
+        let attempt = load_manager.admit_bound(prefill.clone(), decode.clone());
+
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.clone().acquire_owned().await.unwrap();
+
+        {
+            let mut fut = std::pin::pin!(router.process_vllm_two_stage_request(
+                json!({"model": "test", "input": "hi", "stream": false}),
+                prefill.clone(),
+                decode.clone(),
+                "/v1/responses",
+                None,
+                attempt,
+                Some(permit),
+                None,
+            ));
+            let mut cx = Context::from_waker(noop_waker_ref());
+            // First poll advances through tokio::spawn(p_collection_task) and suspends on its
+            // JoinHandle before the spawned task gets its first runtime poll.
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+        } // fut dropped here before p_collection_task is polled for the first time
+
+        // Let the spawned p_collection_task run on the runtime.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert_eq!(
+            prefill_calls.load(Ordering::SeqCst),
+            0,
+            "Prefill POST must not be dispatched when caller cancels before p_collection_task first poll"
+        );
+        assert_eq!(reject_calls.load(Ordering::SeqCst), 0);
+        assert!(sem.try_acquire().is_ok());
+        assert!(load_manager.snapshot().is_empty());
     }
 }
