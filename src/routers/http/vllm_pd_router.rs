@@ -1042,27 +1042,6 @@ impl VllmPDRouter {
         );
     }
 
-    /// A bare URL evicts every rank; a `@rank` URL evicts only that rank.
-    fn evict_nixl_info(&self, worker_url: &str) {
-        let (base_url, dp_rank) = dp_utils::parse_worker_url(worker_url);
-        let mut info = self.nixl_prefill_info.write().unwrap();
-        match dp_rank {
-            Some(rank) => {
-                if let Some(per_rank) = info.get_mut(&base_url) {
-                    per_rank.remove(&rank);
-                    if per_rank.is_empty() {
-                        info.remove(&base_url);
-                    }
-                }
-            }
-            None => {
-                info.remove(&base_url);
-            }
-        }
-        drop(info);
-        self.after_nixl_eviction();
-    }
-
     /// Evict only the identities the read path would now reject.
     ///
     /// An entry is kept only while its owner is the worker instance currently
@@ -3634,7 +3613,8 @@ impl VllmPDRouter {
         url: String,
         bootstrap_port: Option<u16>,
     ) -> Result<String, PDRouterError> {
-        self.evict_nixl_info(&url);
+        // Direct identities are already fenced by their registered owner.
+        // An add attempt must not invalidate a still-serving registration.
         self.pd_router.add_prefill_server(url, bootstrap_port).await
     }
 
@@ -3663,8 +3643,9 @@ impl VllmPDRouter {
         // another role.
         if result.is_ok() || !self.has_worker_for_removal_target(url) {
             self.evict_nixl_info_stale(url);
-            self.grpc_frontend.remove_worker(url);
         }
+        self.grpc_frontend
+            .remove_worker_if_unused(self.worker_registry(), url);
         result
     }
 
@@ -3672,9 +3653,8 @@ impl VllmPDRouter {
     /// Delegates to the underlying PdRouterBase
     pub async fn remove_decode_server(&self, url: &str) -> Result<String, PDRouterError> {
         let result = self.pd_router.remove_decode_server(url).await;
-        if result.is_ok() || !self.has_worker_for_removal_target(url) {
-            self.grpc_frontend.remove_worker(url);
-        }
+        self.grpc_frontend
+            .remove_worker_if_unused(self.worker_registry(), url);
         result
     }
 
@@ -4208,6 +4188,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grpc_removal_preserves_a_replacement_and_shared_rank_channel() {
+        let base = "grpc://127.0.0.1:50051";
+        for prefill in [false, true] {
+            for expanded in [false, true] {
+                let mut router = test_vllm_pd_router().await;
+                let role = if prefill {
+                    WorkerType::Prefill {
+                        bootstrap_port: None,
+                    }
+                } else {
+                    WorkerType::Decode
+                };
+                let policy = Arc::new(crate::policies::KvAwarePolicy::default());
+                if prefill {
+                    router.policy_registry.set_prefill_policy(policy);
+                } else {
+                    router.policy_registry.set_decode_policy(policy);
+                }
+                let (state, paused, resume) =
+                    super::super::pd_kv_state::PdKvState::pause_before_detach_for_test(
+                        router.http_client.clone(),
+                    );
+                router.pd_router.kv_state = Some(state);
+                let worker = |rank| -> Arc<dyn Worker> {
+                    if expanded {
+                        Arc::new(crate::core::DPAwareWorker::new(
+                            base.into(),
+                            rank,
+                            2,
+                            role.clone(),
+                        ))
+                    } else {
+                        Arc::new(BasicWorker::new(base.into(), role.clone()))
+                    }
+                };
+                router.worker_registry().register(worker(0));
+                if expanded {
+                    router.worker_registry().register(worker(1));
+                    // All ranks use the same cached channel, even when an
+                    // exact rank deletion is issued without a replacement.
+                    router.grpc_frontend.seed_test_channel(base);
+                }
+                async fn remove(
+                    router: &VllmPDRouter,
+                    prefill: bool,
+                    url: &str,
+                ) -> Result<String, PDRouterError> {
+                    if prefill {
+                        router.remove_prefill_server(url).await
+                    } else {
+                        router.remove_decode_server(url).await
+                    }
+                }
+                if expanded {
+                    let url = format!("{base}@0");
+                    let mut removal = std::pin::pin!(remove(&router, prefill, &url));
+                    assert!(futures::poll!(&mut removal).is_pending());
+                    paused.notified().await;
+                    resume.notify_one();
+                    removal.await.unwrap();
+                    assert!(router.grpc_frontend.has_test_channel(base));
+                    router.worker_registry().register(worker(0));
+                }
+
+                let mut removal = std::pin::pin!(remove(&router, prefill, base));
+                assert!(futures::poll!(&mut removal).is_pending());
+                paused.notified().await;
+                let rank = if expanded {
+                    router.worker_registry().get_all()[0].dp_rank().unwrap()
+                } else {
+                    0
+                };
+                let replacement = worker(rank);
+                router.worker_registry().register(replacement.clone());
+                router.grpc_frontend.seed_test_channel(replacement.url());
+                resume.notify_one();
+                removal.await.unwrap();
+                assert!(Arc::ptr_eq(
+                    &router
+                        .worker_registry()
+                        .get_by_url(replacement.url())
+                        .unwrap(),
+                    &replacement
+                ));
+                assert!(router.grpc_frontend.has_test_channel(base));
+
+                let mut last = std::pin::pin!(remove(&router, prefill, replacement.url()));
+                assert!(futures::poll!(&mut last).is_pending());
+                paused.notified().await;
+                resume.notify_one();
+                last.await.unwrap();
+                assert!(!router.grpc_frontend.has_test_channel(base));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_prefill_add_keeps_nixl_push_identity_and_decode_commit() {
+        for size in [1, 2] {
+            let app = axum::Router::new().route("/health", axum::routing::get(|| async { "ok" }));
+            let base = spawn_test_server(app).await;
+            let mut router = test_vllm_pd_router().await;
+            router.kv_connector = KvConnector::Nixl;
+            router.pd_router.dp_size = size;
+            router.add_prefill_server(base.clone(), None).await.unwrap();
+            let workers = router.worker_registry().get_prefill_workers();
+            assert_eq!(workers.len(), size);
+            for worker in &workers {
+                router.store_nixl_info(
+                    &base,
+                    worker.dp_rank(),
+                    IgwNixlFixture::identity(worker.dp_rank().unwrap_or(0)),
+                    Some(worker),
+                );
+            }
+            assert!(!router.decode_commit_can_defer(&workers));
+            assert!(matches!(
+                router.add_prefill_server(base.clone(), None).await,
+                Err(PDRouterError::WorkerAlreadyExists { .. })
+            ));
+            for worker in &workers {
+                assert_eq!(
+                    router.get_nixl_push_identity_for_worker(worker),
+                    Some(IgwNixlFixture::identity(worker.dp_rank().unwrap_or(0)))
+                );
+            }
+            assert!(!router.decode_commit_can_defer(&workers));
+        }
+    }
+
+    #[tokio::test]
     async fn nixl_identity_generation_rejects_both_directions_of_cross_instance_reuse() {
         let router = test_vllm_pd_router().await;
         let url = "http://prefill:8000";
@@ -4322,7 +4433,12 @@ mod tests {
             router.get_nixl_push_identity_for_worker(&current),
             Some(IgwNixlFixture::identity(2))
         );
-        router.evict_nixl_info(current.url());
+        router
+            .worker_registry()
+            .remove_by_url(current.url())
+            .unwrap();
+        router.evict_nixl_info_stale(current.url());
+        assert!(router.get_nixl_info(base, Some(0)).is_none());
         assert_eq!(
             router.get_nixl_push_identity_for_worker(&survivor),
             Some(IgwNixlFixture::identity(1))

@@ -42,8 +42,8 @@ impl TargetRegistration {
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 struct DetachGate {
     before_detach: bool,
-    paused: tokio::sync::Notify,
-    resume: tokio::sync::Notify,
+    paused: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
 }
 
 pub(super) struct PdKvState {
@@ -129,6 +129,24 @@ impl PdKvState {
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) async fn lock_bindings_for_test(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.credit_gate.lock().await
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    pub(super) fn pause_before_detach_for_test(
+        client: reqwest::Client,
+    ) -> (
+        Arc<Self>,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        let mut state = Self::new(client);
+        let gate = Arc::new(DetachGate {
+            before_detach: true,
+            paused: Arc::new(tokio::sync::Notify::new()),
+            resume: Arc::new(tokio::sync::Notify::new()),
+        });
+        state.detach_gate = Some(gate.clone());
+        (Arc::new(state), gate.paused.clone(), gate.resume.clone())
     }
 
     /// Pause removal on either side of the KV detach, outside `targets`.
@@ -1198,8 +1216,8 @@ mod kv_input_tests {
             router.policy_registry.set_decode_policy(policy.clone());
             let gate = Arc::new(DetachGate {
                 before_detach,
-                paused: tokio::sync::Notify::new(),
-                resume: tokio::sync::Notify::new(),
+                paused: Default::default(),
+                resume: Default::default(),
             });
             let mut state = PdKvState::new_with_statics(
                 router.client.clone(),

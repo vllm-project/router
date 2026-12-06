@@ -114,7 +114,61 @@ impl WorkerRegistry {
         worker: Arc<dyn Worker>,
         notify: impl FnOnce(&dyn Worker, Option<&dyn Worker>) -> T,
     ) -> (WorkerRegistration, T) {
+        self.with_topology_lock(|| self.register_locked(worker, notify))
+    }
+
+    /// Run synchronous lifecycle work without allowing registration/removal to
+    /// interleave. The callback may read the registry but must not mutate it.
+    pub(crate) fn with_topology_lock<T>(&self, f: impl FnOnce() -> T) -> T {
         let _mutation = self.mutation_lock.lock();
+        f()
+    }
+
+    /// Commit delayed work only for the registration that initiated it.
+    pub(crate) fn with_current_worker<T>(
+        &self,
+        worker: &Arc<dyn Worker>,
+        f: impl FnOnce(&dyn Worker) -> T,
+    ) -> Option<T> {
+        self.with_topology_lock(|| {
+            self.get_by_url(worker.url())
+                .filter(|current| Arc::ptr_eq(current, worker))
+                .map(|current| f(current.as_ref()))
+        })
+    }
+
+    /// Register still-vacant URLs from one add operation. In particular, all
+    /// accepted DP ranks can consume the same discovery under one lock.
+    pub(crate) fn register_vacant_workers(
+        &self,
+        workers: Vec<Arc<dyn Worker>>,
+        allow_partial: bool,
+        mut notify: impl FnMut(&dyn Worker),
+    ) -> usize {
+        self.with_topology_lock(|| {
+            if !allow_partial
+                && workers
+                    .iter()
+                    .any(|worker| self.get_by_url(worker.url()).is_some())
+            {
+                return 0;
+            }
+            let mut count = 0;
+            for worker in workers {
+                if self.get_by_url(worker.url()).is_none() {
+                    self.register_locked(worker, |worker, _| notify(worker));
+                    count += 1;
+                }
+            }
+            count
+        })
+    }
+
+    fn register_locked<T>(
+        &self,
+        worker: Arc<dyn Worker>,
+        notify: impl FnOnce(&dyn Worker, Option<&dyn Worker>) -> T,
+    ) -> (WorkerRegistration, T) {
         let (worker_id, is_new) = if let Some(existing_id) = self.url_to_id.get(worker.url()) {
             // Worker with this URL already exists, update it
             (existing_id.clone(), false)

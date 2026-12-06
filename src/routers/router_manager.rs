@@ -289,10 +289,30 @@ impl RouterManager {
                 worker_arc.clone(),
                 |worker, previous| {
                     if let Some(previous) = previous {
+                        if previous.worker_type() == WorkerType::Regular {
+                            crate::routers::router::Router::unregister_kv_target(
+                                &self.policy_registry,
+                                previous,
+                            );
+                        }
                         self.policy_registry.detach_decode_kv(previous);
                     }
-                    self.policy_registry
-                        .notify_consumer_registered(worker, previous, policy_hint)
+                    let policy = self.policy_registry.notify_consumer_registered(
+                        worker,
+                        previous,
+                        policy_hint,
+                    );
+                    if worker.worker_type() == WorkerType::Regular {
+                        // Publish a load-only binding with this registration.
+                        // This is also the final binding without a Regular Router.
+                        crate::routers::router::Router::attach_kv_provider(
+                            &self.policy_registry,
+                            worker,
+                            None,
+                            None,
+                        );
+                    }
+                    policy
                 },
             );
 
@@ -320,27 +340,8 @@ impl RouterManager {
                     .as_any()
                     .downcast_ref::<crate::routers::router::Router>()
             }) {
-                let info = router.discover_kv_worker(worker_arc.base_url()).await;
-                if self
-                    .worker_registry
-                    .get_by_url(worker_arc.url())
-                    .is_some_and(|current| Arc::ptr_eq(&current, &worker_arc))
-                {
-                    router.register_kv_target(
-                        worker_arc.as_ref(),
-                        info.as_ref().map(|(info, _)| info),
-                    );
-                }
-            } else {
-                if let Some(kv) = kv_aware_ops(policy.as_ref()) {
-                    kv.register_worker(worker_arc.as_ref(), None, None);
-                }
-                let default = self.policy_registry.get_default_policy();
-                if !Arc::ptr_eq(&policy, &default) {
-                    if let Some(kv) = kv_aware_ops(default.as_ref()) {
-                        kv.register_worker(worker_arc.as_ref(), None, None);
-                    }
-                }
+                let pending = router.discover_kv_worker(worker_arc.base_url()).await;
+                router.finish_kv_registration(&worker_arc, pending);
             }
         }
 
@@ -1149,6 +1150,57 @@ mod tests {
                 "the replacement must not inherit the retired backend's cache history",
             );
         }
+    }
+
+    #[tokio::test]
+    async fn manager_fallback_replaces_the_kv_binding_before_publication_returns() {
+        use crate::policies::{kv_aware_policy, PolicyRegistry};
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::KvAware {
+            router_temperature: 0.0,
+            kv_penalty_host: 0.8,
+            kv_penalty_external: 0.6,
+            kv_penalty_disk: 0.3,
+            static_kv_event_sources: Default::default(),
+        }));
+        let manager = RouterManager::new(
+            RouterConfig::default(),
+            reqwest::Client::new(),
+            registry.clone(),
+            policies.clone(),
+        );
+        let url = "http://worker:8000";
+        let request = || {
+            serde_json::from_value::<WorkerConfigRequest>(serde_json::json!({
+                "url": url, "model_id": "model", "labels": {"served_model_aliases": ""},
+            }))
+            .unwrap()
+        };
+        manager.add_worker(request()).await.unwrap();
+        let previous = registry.get_by_url(url).unwrap();
+        let default = policies.get_default_policy();
+        kv_aware_ops(default.as_ref()).unwrap().register_worker(
+            previous.as_ref(),
+            Some(&crate::kv_index::WorkerKvInfo {
+                instance_id: "retired".into(),
+                ..Default::default()
+            }),
+            None,
+        );
+        *manager.after_worker_registration.lock() = Some(Box::new(move || {
+            let current = registry.get_by_url(url).unwrap();
+            assert!(!Arc::ptr_eq(&current, &previous));
+            let policy = kv_aware_policy(default.as_ref()).unwrap();
+            assert_eq!(
+                policy
+                    .target_for_worker(current.as_ref())
+                    .instance_id
+                    .as_ref(),
+                url
+            );
+        }));
+        manager.add_worker(request()).await.unwrap();
     }
 
     #[tokio::test]

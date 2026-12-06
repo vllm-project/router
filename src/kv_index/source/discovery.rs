@@ -162,6 +162,19 @@ pub struct WorkerKvInfo {
     pub cache_key: Option<CacheKey>,
 }
 
+/// A probe result that has not installed subscribers or changed policy state.
+pub(crate) struct PendingWorkerDiscovery {
+    discovery: WorkerDiscovery,
+    observed: Option<Arc<AtomicBool>>,
+    lifecycle: Option<Arc<WorkerLifecycle>>,
+}
+
+impl PendingWorkerDiscovery {
+    pub(crate) fn base_models(&self) -> Option<HashSet<String>> {
+        self.discovery.base_models.clone()
+    }
+}
+
 pub(crate) struct WorkerDiscovery {
     pub(crate) server_info: Result<ServerInfo, String>,
     pub(crate) sources: Result<KvEventSourcesResponse, SourcesUnavailable>,
@@ -457,20 +470,73 @@ impl KvIndexSupervisor {
                 .await
                 .map(|info| (info, None));
         }
-        // Check the observed owner again after discovery before changing its bindings.
+        self.lifecycle_for_worker(worker_url);
+        let pending = self.probe_worker_registration(worker_url).await;
+        let models = pending.base_models();
+        Ok((
+            self.install_worker_registration(worker_url, pending)?,
+            models,
+        ))
+    }
+
+    /// Probe without installing a source. Callers that own a worker registry
+    /// can defer installation until they have verified the target registration.
+    pub(crate) async fn probe_worker_registration(
+        &self,
+        worker_url: &str,
+    ) -> PendingWorkerDiscovery {
         let (observed, lifecycle) = {
             let workers = self.installed.workers.lock();
             let owner = workers.get(worker_url).map(|worker| worker.active.clone());
-            let lifecycle = self.lifecycle_for_worker(worker_url);
+            let lifecycle = self.lifecycles.lock().get(worker_url).cloned();
             (owner, lifecycle)
         };
         let mut discovery = self.discover(worker_url).await;
-        let models = discovery.base_models.clone();
-        let fenced = lifecycle.state.lock().hash_fence.is_active();
-        let report = self
+        let fenced = lifecycle
+            .as_ref()
+            .is_some_and(|lifecycle| lifecycle.state.lock().hash_fence.is_active());
+        discovery.native_startup = self
             .probe_startup_hash(worker_url, &mut discovery, fenced)
             .await;
-        discovery.native_startup = report.clone();
+        PendingWorkerDiscovery {
+            discovery,
+            observed,
+            lifecycle,
+        }
+    }
+
+    pub(crate) fn install_worker_registration(
+        &self,
+        worker_url: &str,
+        pending: PendingWorkerDiscovery,
+    ) -> Result<WorkerKvInfo, String> {
+        let PendingWorkerDiscovery {
+            discovery,
+            observed,
+            lifecycle,
+        } = pending;
+        let lifecycle = match lifecycle {
+            Some(lifecycle) => lifecycle,
+            None => {
+                // The probe must not create a control record for a worker that
+                // never registers. Create it at commit, but do not adopt one
+                // that another registration published while the probe awaited.
+                let mut lifecycles = self.lifecycles.lock();
+                match lifecycles.entry(worker_url.to_owned()) {
+                    std::collections::hash_map::Entry::Occupied(_) => {
+                        return Err("KV worker was registered while discovery was pending".into());
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => entry
+                        .insert(Arc::new(WorkerLifecycle::new(
+                            Arc::new(AtomicBool::new(false)),
+                            false,
+                            None,
+                        )))
+                        .clone(),
+                }
+            }
+        };
+        let report = discovery.native_startup.clone();
         let hashes = observed
             .as_ref()
             .and_then(|_| discovery.engine_cache_configs.clone());
@@ -489,7 +555,7 @@ impl KvIndexSupervisor {
                 self.fence_failed_registration(worker_url, &lifecycle, &hashes, report.as_ref());
             }
         }
-        Ok((installation?, models))
+        installation
     }
 
     /// Discover worker metadata and available hashes for a new registration.

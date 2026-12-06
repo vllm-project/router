@@ -1098,27 +1098,22 @@ impl PdRouterBase {
         )
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
 
-        if workers
-            .iter()
-            .any(|worker| self.worker_registry.get_by_url(worker.url()).is_some())
-        {
+        let added = self
+            .worker_registry
+            .register_vacant_workers(workers, false, |worker| {
+                self.policy_registry
+                    .notify_consumer_registered(worker, None, None);
+            });
+        if added == 0 {
             return Err(PDRouterError::WorkerAlreadyExists { url });
         }
-
-        info!(
-            "Added {} server {} as {} worker(s)",
-            role,
-            url,
-            workers.len()
-        );
-        for worker in workers {
-            self.register_and_notify(worker);
-        }
+        info!("Added {} server {} as {} worker(s)", role, url, added);
 
         Ok(format!("Successfully added {} server: {}", role, url))
     }
 
-    /// Register a worker and notify the policy registry.
+    /// Register a replacement and notify the policy registry in lifecycle tests.
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
     fn register_and_notify(&self, worker_arc: Arc<dyn Worker>) {
         self.worker_registry
             .register_with_notification(worker_arc, |worker, previous| {
