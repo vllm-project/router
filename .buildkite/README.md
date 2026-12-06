@@ -94,12 +94,13 @@ executables are not part of this command. The job's 60-minute limit includes
 dependency installation, application compilation, and test execution.
 
 Pytest prints test results and failures in the job log. Router logs,
-observations, and debugger logs are retained under
-`target/ci-logs/kv-reliability/`. CI packs those diagnostic files into
-`target/ci-logs/kv-reliability-diagnostics.tar.gz` without a separate XML report.
-The bundle excludes pytest's absolute `current` symlinks, so a download does
-not depend on the container's `/workdir` path. The shared setup helper clears
-the old report directory and bundle and registers an exit handler that retains
+observations, and debugger logs are retained under `/tmp/kv-reliability/`
+in the container. A dedicated bind mount exposes them on the host at
+`/tmp/kv-reliability/<build-id>/`, where the agent uploads individual files.
+The build ID separates concurrent builds. There is no archive or separate
+XML report. The exit handler removes pytest's absolute `current` symlinks
+before upload. The shared setup helper clears old report contents without
+removing the mount point and registers an exit handler that retains
 failure status from installation, compilation, and pytest. It makes artifacts
 readable by the host agent on exit. The helper owns setup and cleanup;
 pytest remains in the ready YAML command, and the helper must be sourced.

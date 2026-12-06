@@ -7,20 +7,16 @@ fi
 
 set -euo pipefail
 
-# Do not upload reports left by an earlier attempt if setup fails.
-rm -rf -- target/ci-logs/kv-reliability
-rm -f -- target/ci-logs/kv-reliability-diagnostics.tar.gz
-mkdir -p target/ci-logs/kv-reliability
+# Clear stale reports while keeping the bind-mounted directory itself.
+mkdir -p /tmp/kv-reliability
+find /tmp/kv-reliability -mindepth 1 -delete
 
 finish() {
   local status=$?
   trap - EXIT
-  # Archive regular diagnostics without pytest's absolute symlinks.
-  if chmod -R a+rX target/ci-logs/kv-reliability && (
-    cd target/ci-logs/kv-reliability
-    find . -type f -print0 |
-      tar --null --no-recursion -czf ../kv-reliability-diagnostics.tar.gz -T -
-  ) && chmod a+r target/ci-logs/kv-reliability-diagnostics.tar.gz; then
+  # Upload diagnostics directly without pytest's absolute symlinks.
+  if find /tmp/kv-reliability -type l -delete &&
+    chmod -R a+rX /tmp/kv-reliability; then
     exit "${status}"
   fi
   if ((status == 0)); then

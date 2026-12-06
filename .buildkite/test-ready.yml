@@ -93,6 +93,7 @@ steps:
               workdir: /workdir
               volumes:
                 - ".:/workdir"
+                - "/tmp/kv-reliability/$BUILDKITE_BUILD_ID:/tmp/kv-reliability"
               add-caps:
                 - SYS_PTRACE
               environment:
@@ -103,9 +104,9 @@ steps:
                 - |
                   source .buildkite/scripts/setup_kv_reliability.sh
                   pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v \
-                    --basetemp=target/ci-logs/kv-reliability/cases
+                    --basetemp=/tmp/kv-reliability/cases
         artifact_paths:
-          - "target/ci-logs/kv-reliability-diagnostics.tar.gz"
+          - "/tmp/kv-reliability/$BUILDKITE_BUILD_ID/**/*"
         agents:
           queue: "medium_cpu_queue_premerge"
 

@@ -5,7 +5,6 @@ from pathlib import Path
 import queue
 import shutil
 import subprocess
-import tarfile
 from unittest.mock import Mock
 
 import pytest
@@ -33,6 +32,7 @@ def bash_executable():
 @pytest.mark.parametrize("failed_stage", [None, "dependencies", "build", "pytest"])
 def test_job_propagates_failures_and_removes_old_evidence(tmp_path, failed_stage):
     bash = bash_executable()
+    evidence = tmp_path / "kv-reliability"
     config = yaml.safe_load(
         (ROOT / ".buildkite" / "test-ready.yml").read_text(encoding="utf-8")
     )
@@ -44,19 +44,25 @@ def test_job_propagates_failures_and_removes_old_evidence(tmp_path, failed_stage
     )
     docker = job["plugins"][0]["docker#v5.11.0"]
     assert "SYS_PTRACE" in docker["add-caps"]
+    assert (
+        "/tmp/kv-reliability/$BUILDKITE_BUILD_ID:/tmp/kv-reliability"
+        in docker["volumes"]
+    )
     assert docker["command"][:2] == ["bash", "-c"]
     script = docker["command"][2]
     assert any(line.lstrip().startswith("pytest ") for line in script.splitlines()), (
         "The job must invoke pytest directly in its YAML command"
     )
     assert job["artifact_paths"] == [
-        "target/ci-logs/kv-reliability-diagnostics.tar.gz",
+        "/tmp/kv-reliability/$BUILDKITE_BUILD_ID/**/*",
     ]
+    assert "--basetemp=/tmp/kv-reliability/cases" in script
+    script = script.replace("/tmp/kv-reliability", str(evidence))
     scripts = tmp_path / ".buildkite/scripts"
     scripts.mkdir(parents=True)
-    shutil.copyfile(
-        ROOT / ".buildkite/scripts/setup_kv_reliability.sh",
-        scripts / "setup_kv_reliability.sh",
+    setup = (ROOT / ".buildkite/scripts/setup_kv_reliability.sh").read_text()
+    (scripts / "setup_kv_reliability.sh").write_text(
+        setup.replace("/tmp/kv-reliability", str(evidence))
     )
     (scripts / "install_packages.sh").write_text(
         'printf "dependencies:%s\\n" "$1" >> "$ACC_TRACE"\n'
@@ -76,25 +82,30 @@ if [ "$ACC_FAILURE_STAGE" = build ]; then exit 32; fi
         commands / "pytest",
         """
 printf 'pytest:%s\n' "$*" >> "$ACC_TRACE"
-mkdir -p target/ci-logs/kv-reliability/cases
-printf 'current run' > target/ci-logs/kv-reliability/cases/router.log
-chmod 600 target/ci-logs/kv-reliability/cases/router.log
-ln -s /workdir/unavailable target/ci-logs/kv-reliability/cases/current
+mkdir -p "$ACC_ARTIFACT_DIR/cases"
+printf 'current run' > "$ACC_ARTIFACT_DIR/cases/router.log"
+chmod 600 "$ACC_ARTIFACT_DIR/cases/router.log"
+ln -s /workdir/unavailable "$ACC_ARTIFACT_DIR/cases/current"
+ln -s "$ACC_EXTERNAL_DIR" "$ACC_ARTIFACT_DIR/cases/external"
 if [ "$ACC_FAILURE_STAGE" = pytest ]; then exit 33; fi
 """,
     )
-    evidence = tmp_path / "target/ci-logs/kv-reliability"
     evidence.mkdir(parents=True)
     stale = evidence / "old-success.log"
     stale.write_text("previous run")
-    bundle = tmp_path / "target/ci-logs/kv-reliability-diagnostics.tar.gz"
-    bundle.write_text("old archive")
+    outside = tmp_path / "external"
+    outside.mkdir()
+    outside_log = outside / "private.log"
+    outside_log.write_text("outside the diagnostic directory")
+    outside_log.chmod(0o600)
     trace = tmp_path / "commands.log"
     environment = dict(os.environ)
     environment.update(
         PATH=str(commands) + os.pathsep + environment["PATH"],
         ACC_TRACE=str(trace),
         ACC_FAILURE_STAGE=failed_stage or "none",
+        ACC_EXTERNAL_DIR=str(outside),
+        ACC_ARTIFACT_DIR=str(evidence),
     )
     command = [bash, *docker["command"][1:]]
     result = subprocess.run(
@@ -109,14 +120,17 @@ if [ "$ACC_FAILURE_STAGE" = pytest ]; then exit 33; fi
         result.returncode
         == {None: 0, "dependencies": 31, "build": 32, "pytest": 33}[failed_stage]
     ), result.stderr
-    assert not stale.exists()
-    with tarfile.open(bundle) as archive:
-        members = archive.getmembers()
-        assert all(member.isfile() for member in members)
-        contents = {
-            member.name.removeprefix("./"): archive.extractfile(member).read()
-            for member in members
-        }
+    assert evidence.is_dir() and not stale.exists()
+    paths = list(evidence.rglob("*"))
+    assert not any(path.is_symlink() for path in paths)
+    contents = {
+        path.relative_to(evidence).as_posix(): path.read_bytes()
+        for path in paths
+        if path.is_file()
+    }
+    assert outside_log.read_text() == "outside the diagnostic directory"
+    assert outside_log.stat().st_mode & 0o077 == 0
+    assert not list(evidence.rglob("*.tar.gz"))
     assert "old-success.log" not in contents
     calls = trace.read_text().splitlines()
     assert calls[0] == "dependencies:python-acc"
@@ -137,7 +151,7 @@ if [ "$ACC_FAILURE_STAGE" = pytest ]; then exit 33; fi
         assert not any(argument.startswith("--junitxml") for argument in arguments)
         assert (evidence / "cases/router.log").stat().st_mode & 0o044 == 0o044
         assert contents["cases/router.log"] == b"current run"
-        assert bundle.stat().st_mode & 0o044 == 0o044
+        assert set(contents) == {"cases/router.log"}
 
 
 def test_dependency_mode_installs_gdb_and_only_mock_python_requirements(tmp_path):
