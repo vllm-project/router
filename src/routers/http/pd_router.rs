@@ -767,6 +767,19 @@ impl PdRouterBase {
         targets
     }
 
+    /// DP ranks a prepared server's workers will serve: rank-pinned workers
+    /// contribute their own rank, bare workers rank 0.
+    pub(crate) fn prepared_dp_ranks(prepared: &PreparedServer) -> Vec<usize> {
+        let mut ranks: Vec<usize> = prepared
+            .workers
+            .iter()
+            .map(|worker| dp_utils::parse_worker_url(worker.url()).1.unwrap_or(0))
+            .collect();
+        ranks.sort_unstable();
+        ranks.dedup();
+        ranks
+    }
+
     /// Register a worker and notify the policy registry.
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
     #[cfg_attr(coverage_nightly, coverage(off))]
