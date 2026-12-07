@@ -26,7 +26,9 @@ use crate::kv_index::routing_provider::RequestHashCache;
 use crate::kv_index::{PlacementEvidence, RoutableTarget, TierMatch, TieredMatchProvider};
 
 pub mod breaker;
+pub mod conductor;
 
+pub use conductor::Runtime as ConductorRuntime;
 
 /// Request facts a provider needs to answer. Providers derive their own lookup
 /// keys from these; nothing here is router-internal.

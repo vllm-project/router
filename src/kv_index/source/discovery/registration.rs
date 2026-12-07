@@ -353,6 +353,64 @@ impl KvIndexSupervisor {
             );
             return Ok(info);
         }
+        // External placement index owns residency: publish this worker's event
+        // endpoints and cache identity, but spawn no subscriber and record no
+        // residency. Without this the router ingests a second, unused copy of the
+        // stream -- and that copy's root-proof gate rejects entire batches whenever
+        // the connector publishes hybrid layout metadata.
+        if self
+            .external_placement_only
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let mut live_sources = Vec::with_capacity(event_sources.len());
+            let mut replay_endpoints = Vec::new();
+            let mut ranks = Vec::with_capacity(event_sources.len());
+            for ev in &event_sources {
+                live_sources.push(LiveSource {
+                    publisher: ev.pub_endpoint.clone(),
+                    topic: ev.topic.clone(),
+                    rank: ev.dp_rank,
+                    lease: crate::kv_index::source::binding::SourceLease::new(active.clone()),
+                });
+                replay_endpoints.extend(ev.replay_endpoint.clone());
+                ranks.push(ev.dp_rank);
+            }
+            let published = ranks.len();
+            let indexer = self.installed.acquire_identity(&key);
+            let provider = Arc::new(LayoutWorkerProvider {
+                indexes: HashMap::default(),
+                lifecycle: lifecycle.clone(),
+            });
+            workers.insert(
+                worker_url.to_string(),
+                WorkerSubs {
+                    active,
+                    key: key.clone(),
+                    source_id,
+                    worker_origin,
+                    replay_endpoints,
+                    live_sources,
+                    ranks: ranks.clone(),
+                    indexer,
+                    provider,
+                    handles: Vec::new(),
+                },
+            );
+            let info = WorkerKvInfo {
+                instance_id,
+                block_size: Some(block_size),
+                ranks,
+                cache_key: Some(key),
+            };
+            self.publish_registration(worker_url, lifecycle, &info, discovery.base_models);
+            self.check_block_size(worker_url, Some(block_size));
+            info!(
+                worker_url,
+                endpoints = published,
+                "kv_index: external placement index owns residency; endpoints published without local subscription"
+            );
+            return Ok(info);
+        }
         let indexer = self.installed.acquire_identity(&key);
         let mut ranks = Vec::with_capacity(event_sources.len());
         let mut handles = Vec::with_capacity(event_sources.len());
