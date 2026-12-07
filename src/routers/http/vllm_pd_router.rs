@@ -1896,6 +1896,19 @@ impl VllmPDRouter {
             return None;
         }
         let policy = self.policy_registry.get_prefill_policy();
+        // Discovery builds a new worker object every turn, so its local load
+        // counter starts at zero. Sample the shared prefill occupancy that
+        // `admit_bound` already charges, and hand `least_load` that view.
+        // Other policies keep the worker the caller passed.
+        let sampled = (policy.name() == "least_load").then(|| {
+            let loads = self.pd_router.pd_load.prefill_loads(workers);
+            workers
+                .iter()
+                .zip(loads)
+                .map(|(worker, load)| super::pd_router::with_sampled_load(worker.clone(), load))
+                .collect::<Vec<_>>()
+        });
+        let workers = sampled.as_deref().unwrap_or(workers);
         let request_text = if policy.needs_cache_routing_key() {
             Some(crate::protocols::spec::cache_routing::for_route(
                 request, path,
@@ -4015,6 +4028,42 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn program_prefill_least_load_uses_shared_occupancy() {
+        let router = test_vllm_pd_router().await;
+        router
+            .policy_registry
+            .set_prefill_policy(Arc::new(crate::policies::LeastLoadPolicy::new()));
+        let request = json!({"model": "m", "prompt": "hello"});
+        let fresh = |url: &str| -> Arc<dyn Worker> {
+            Arc::new(BasicWorker::new(
+                url.to_string(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ))
+        };
+        let first = [fresh("http://p0:8000"), fresh("http://p1:8000")];
+        let busy = 0;
+        let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://d0:8000".to_string(),
+            WorkerType::Decode,
+        ));
+        // A new object with the same URL has a zero local counter. The shared
+        // ledger is what the next turn has to see.
+        let _in_flight = router
+            .pd_router
+            .pd_load
+            .admit_bound(fresh(first[busy].url()), decode);
+        let second = [fresh("http://p0:8000"), fresh("http://p1:8000")];
+        assert_eq!(second[0].load(), 0);
+        assert_eq!(second[1].load(), 0);
+        let picked = router
+            .select_program_prefill_index(&second, &request, "/v1/completions", None)
+            .unwrap();
+        assert_ne!(picked, busy);
+    }
 
     fn mooncake_test_router() -> VllmPDRouter {
         // Only construction needs a runtime; metadata access below must not.
