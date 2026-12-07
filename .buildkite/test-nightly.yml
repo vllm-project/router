@@ -147,12 +147,20 @@ steps:
         depends_on:
           - "upload-nightly-pipeline"
           - "image-build"
-        command:
-          - "python -m pytest -sv tests/python/e2e/perf/grpc -k \"c16-r32 or hit99-c4 or hit99-c64\" --perf-case=rust_grpc"
-          - "python -m pytest -sv tests/python/e2e/perf/grpc -k \"c16-r32 or hit99-c4 or hit99-c64\" --perf-case=python_http"
+        command: |
+          python_http_status=0
+          rust_grpc_status=0
+          python -m pytest -sv tests/python/e2e/perf/grpc -k "c16-r32 or hit99-c4 or hit99-c64" --perf-case=python_http || python_http_status=$$?
+          python -m pytest -sv tests/python/e2e/perf/grpc -k "c16-r32 or hit99-c4 or hit99-c64" --perf-case=rust_grpc || rust_grpc_status=$$?
+          echo "Performance suite exit statuses: python_http=$$python_http_status rust_grpc=$$rust_grpc_status"
+          if [ "$$python_http_status" -ne 0 ]; then
+            exit "$$python_http_status"
+          fi
+          exit "$$rust_grpc_status"
         # Dashboard copies tests/python/e2e/results only.
         artifact_paths:
           - "tests/python/e2e/results/perf/grpc/**/*.json"
+          - "tests/python/e2e/run/perf/grpc/**/attempt-*.json"
 
       # ============================================================================
       # L3 router_policy replay — merged TraceLab c8 and disaggregated AgentX c12.
@@ -214,6 +222,7 @@ steps:
         # Dashboard copies tests/python/e2e/results only.
         artifact_paths:
           - "tests/python/e2e/results/perf/l1_encode/**/*.json"
+          - "tests/python/e2e/run/perf/l1_encode/**/attempt-*.json"
 
   - group: "AMD Test"
     key: "pd-disagg-moriio-tests"
