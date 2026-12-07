@@ -1152,6 +1152,10 @@ pub enum PolicyConfig {
         /// endpoint does not expose /kv_event_sources.
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         static_kv_event_sources: Box<HashMap<String, StaticKvEventSources>>,
+        /// Placement-index backend and its document (`--kv-index-config`).
+        /// Boxed because this variant is already the largest policy payload.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kv_index: Option<Box<crate::kv_index::KvIndexConfig>>,
     },
 
     #[serde(rename = "power_of_two")]
@@ -1667,6 +1671,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.4,
                 static_kv_event_sources: Default::default(),
+                kv_index: None,
             },
         );
         config.pd_kv_event_sources.insert(
@@ -1676,6 +1681,7 @@ mod tests {
                 replay_endpoints: Some(vec!["tcp://prefill:5558".to_string()]),
                 block_size: 32,
                 model: Some("m".to_string()),
+                dp_rank: None,
                 hybrid: None,
             },
         );

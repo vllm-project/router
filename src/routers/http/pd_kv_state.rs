@@ -939,6 +939,7 @@ mod kv_input_tests {
                 block_size: 16,
                 model: Some(model.into()),
                 hybrid: Some(serde_json::from_value(self.layout(model)).unwrap()),
+                dp_rank: None,
             }
         }
 

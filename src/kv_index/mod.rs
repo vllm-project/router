@@ -1,7 +1,14 @@
 //! Multi-tier KV cache placement index, fed by engine events.
 
-pub(crate) mod config;
+pub mod config;
+pub mod index_port;
+pub mod provider;
 pub use config::apply_kv_layout_file;
+pub use config::backend::{
+    CircuitBreakerSettings, ConductorBackendConfig, ConductorHashSettings, ConductorTimeouts,
+    KvIndexBackend, KvIndexConfig,
+};
+pub use index_port::{ExternalPlacementIndex, PublisherKind, SourceRegistration};
 pub mod request_hash;
 mod routing_provider;
 pub use routing_provider::TieredMatchProvider;

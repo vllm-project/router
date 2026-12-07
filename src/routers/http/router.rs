@@ -4199,7 +4199,8 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
-            },
+            
+                kv_index: None,},
             worker_startup_timeout_secs: 5,
             ..Default::default()
         };
@@ -4412,7 +4413,8 @@ mod tests {
                     }}))
                     .unwrap(),
                 ),
-            },
+            
+                kv_index: None,},
             worker_startup_timeout_secs: 5,
             ..Default::default()
         };
@@ -4645,7 +4647,8 @@ mod tests {
                     kv_penalty_external: 0.6,
                     kv_penalty_disk: 0.3,
                     static_kv_event_sources: Default::default(),
-                },
+                
+                kv_index: None,},
                 worker_startup_timeout_secs: 5,
                 worker_startup_check_interval_secs: 1,
                 ..Default::default()
@@ -5119,6 +5122,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                kv_index: None,
             },
             worker_startup_timeout_secs: 5,
             ..Default::default()
@@ -5374,7 +5378,8 @@ mod tests {
                     kv_penalty_external: 0.6,
                     kv_penalty_disk: 0.3,
                     static_kv_event_sources: Default::default(),
-                }
+                
+                kv_index: None,}
             }));
             router.policy_registry.on_worker_added(
                 "qwen3",
@@ -6270,7 +6275,8 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
-            }));
+            
+                kv_index: None,}));
         router
     }
 
@@ -7020,7 +7026,8 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
-            }));
+            
+                kv_index: None,}));
         let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
             "messages": [{"role": "user", "content": "hello"}]
         }))
@@ -7067,7 +7074,8 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
-            }));
+            
+                kv_index: None,}));
 
         let request = serde_json::json!({"messages": []});
         let dispatch = tokio::spawn(async move {
@@ -7879,7 +7887,8 @@ mod tests {
                     kv_penalty_external: 0.6,
                     kv_penalty_disk: 0.3,
                     static_kv_event_sources: Default::default(),
-                }));
+                
+                kv_index: None,}));
             let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
                 "messages": [{"role": "user", "content": "hello"}], "stream": streaming,
             }))
@@ -7945,7 +7954,8 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
-            }));
+            
+                kv_index: None,}));
         router.retry_config.max_retries = 0;
         let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
             "messages": [{"role": "user", "content": "hello"}],

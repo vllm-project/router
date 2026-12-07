@@ -88,6 +88,30 @@ pub fn init_metrics() {
         "vllm_router_kv_placement_lookups_total",
         "KV-aware placement lookups and reasons for skipping them"
     );
+    describe_histogram!(
+        "vllm_router_conductor_query_seconds",
+        "Latency of one external placement-index query"
+    );
+    describe_counter!(
+        "vllm_router_conductor_query_errors_total",
+        "External placement-index query failures by reason"
+    );
+    describe_counter!(
+        "vllm_router_conductor_query_skipped_total",
+        "External placement-index queries skipped before the network, by reason"
+    );
+    describe_counter!(
+        "vllm_router_conductor_registrations_total",
+        "External placement-index registration outcomes"
+    );
+    describe_gauge!(
+        "vllm_router_conductor_registered_sources",
+        "Sources this router currently holds registered with the external index"
+    );
+    describe_gauge!(
+        "vllm_router_conductor_breaker_open",
+        "Whether the external placement-index circuit breaker is open"
+    );
     describe_counter!(
         "vllm_router_kv_source_recovery_events_total",
         "KV event source recovery events by mode and reason"
@@ -700,6 +724,34 @@ impl RouterMetrics {
         counter!("vllm_router_kv_replay_outcomes_total",
             "outcome" => outcome)
         .increment(1);
+    }
+
+    /// One external placement-index query: latency always, error count when it
+    /// did not answer usefully. `reason` is a bounded label (`ok`, `timeout`,
+    /// `unavailable`, `rejected`, `decode`), never a free-form string.
+    pub fn record_conductor_query(elapsed: std::time::Duration, reason: &'static str) {
+        histogram!("vllm_router_conductor_query_seconds").record(elapsed.as_secs_f64());
+        if reason != "ok" {
+            counter!("vllm_router_conductor_query_errors_total", "reason" => reason).increment(1);
+        }
+    }
+
+    /// A query that never reached the network: no context, no tokens, breaker
+    /// open. Distinct from an error, because nothing was attempted.
+    pub fn record_conductor_query_skipped(reason: &'static str) {
+        counter!("vllm_router_conductor_query_skipped_total", "reason" => reason).increment(1);
+    }
+
+    pub fn record_conductor_registration(outcome: &'static str) {
+        counter!("vllm_router_conductor_registrations_total", "outcome" => outcome).increment(1);
+    }
+
+    pub fn set_conductor_registered_sources(count: usize) {
+        gauge!("vllm_router_conductor_registered_sources").set(count as f64);
+    }
+
+    pub fn set_conductor_breaker_open(open: bool) {
+        gauge!("vllm_router_conductor_breaker_open").set(if open { 1.0 } else { 0.0 });
     }
 
     pub fn record_kv_routing_input(transport: &'static str, result: &'static str) {
