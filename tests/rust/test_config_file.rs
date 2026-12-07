@@ -293,3 +293,137 @@ discovery:
     assert_eq!(explicit_sd.port, 8000);
     assert_eq!(explicit_sd.check_interval_secs, 120);
 }
+
+#[test]
+fn rejects_unknown_keys_at_top_level_and_nested_sections() {
+    let yaml_cases = [
+        (
+            "top-level port typo",
+            "mode:\n  type: regular\n  worker_urls:\n    - http://127.0.0.1:8000\nportt: 8080\n",
+            "portt",
+        ),
+        (
+            "nested retry typo",
+            "mode:\n  type: regular\n  worker_urls:\n    - http://127.0.0.1:8000\nretry:\n  max_retires: 3\n",
+            "retry.max_retires",
+        ),
+        (
+            "nested circuit_breaker typo",
+            "mode:\n  type: regular\n  worker_urls:\n    - http://127.0.0.1:8000\ncircuit_breaker:\n  fail_threshold: 5\n",
+            "circuit_breaker.fail_threshold",
+        ),
+        (
+            "nested discovery typo",
+            "mode:\n  type: regular\n  worker_urls: []\ndiscovery:\n  enabled: true\n  bogus_field: 1\n",
+            "discovery.bogus_field",
+        ),
+        (
+            "nested tagged mode typo",
+            "mode:\n  type: regular\n  worker_url:\n    - http://127.0.0.1:8000\n",
+            "worker_url",
+        ),
+        (
+            "nested tagged policy typo",
+            "mode:\n  type: regular\n  worker_urls:\n    - http://127.0.0.1:8000\npolicy:\n  type: cache_aware\n  cache_threshld: 0.7\n",
+            "cache_threshld",
+        ),
+        (
+            "unit tagged policy extra key",
+            "mode:\n  type: regular\n  worker_urls:\n    - http://127.0.0.1:8000\npolicy:\n  type: random\n  extra_key: true\n",
+            "extra_key",
+        ),
+        (
+            "unit tagged connection_mode extra key",
+            "mode:\n  type: regular\n  worker_urls:\n    - http://127.0.0.1:8000\nconnection_mode:\n  type: http\n  extra_conn: true\n",
+            "extra_conn",
+        ),
+        (
+            "nested pd prefill_policy typo",
+            "mode:\n  type: vllm_prefill_decode\n  prefill_urls:\n    - [\"http://127.0.0.1:8100\", 9000]\n  decode_urls:\n    - http://127.0.0.1:8200\n  prefill_policy:\n    type: kv_aware\n    router_temprature: 0.5\n",
+            "router_temprature",
+        ),
+        (
+            "nested static_kv_event_sources typo",
+            "mode:\n  type: regular\n  worker_urls:\n    - http://127.0.0.1:8000\npolicy:\n  type: kv_aware\n  static_kv_event_sources:\n    \"http://127.0.0.1:8000\":\n      endpoints:\n        - tcp://127.0.0.1:5557\n      block_size: 16\n      model: qwen3\n      block_sze: 32\n",
+            "block_sze",
+        ),
+        (
+            "nested program_scheduling typo",
+            "mode:\n  type: regular\n  worker_urls:\n    - http://127.0.0.1:8000\nprogram_scheduling:\n  decode_bufer_tokens: 100\n",
+            "program_scheduling.decode_bufer_tokens",
+        ),
+        (
+            "deeply nested prediction_profile typo",
+            "mode:\n  type: regular\n  worker_urls:\n    - http://127.0.0.1:8000\nprogram_scheduling:\n  prediction_profile:\n    max_keyss: 10\n",
+            "program_scheduling.prediction_profile.max_keyss",
+        ),
+    ];
+
+    for (label, content, expected_field) in yaml_cases {
+        let mut yaml_file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+        writeln!(yaml_file, "{content}").unwrap();
+
+        for (mode_name, result) in [
+            ("from_file", RouterConfig::from_file(yaml_file.path())),
+            (
+                "from_file_with_cli_defaults",
+                RouterConfig::from_file_with_cli_defaults(yaml_file.path()),
+            ),
+        ] {
+            let err = match result {
+                Ok(_) => panic!("{label} ({mode_name}) should reject unknown key"),
+                Err(err) => err.to_string(),
+            };
+            assert!(
+                err.contains("unknown field") && err.contains(expected_field),
+                "{label} ({mode_name}): unexpected error: {err}"
+            );
+        }
+    }
+
+    let json_cases = [
+        (
+            "json top-level typo",
+            r#"{"mode": {"type": "regular", "worker_urls": ["http://127.0.0.1:8000"]}, "portt": 8080}"#,
+            "portt",
+        ),
+        (
+            "json nested retry typo",
+            r#"{"mode": {"type": "regular", "worker_urls": ["http://127.0.0.1:8000"]}, "retry": {"max_retires": 3}}"#,
+            "retry.max_retires",
+        ),
+        (
+            "json nested policy typo",
+            r#"{"mode": {"type": "regular", "worker_urls": ["http://127.0.0.1:8000"]}, "policy": {"type": "power_of_two", "load_check_interval_sec": 5}}"#,
+            "load_check_interval_sec",
+        ),
+    ];
+
+    for (label, content, expected_field) in json_cases {
+        let mut json_file = tempfile::Builder::new().suffix(".json").tempfile().unwrap();
+        writeln!(json_file, "{content}").unwrap();
+        let mut no_ext_file = NamedTempFile::new().unwrap();
+        writeln!(no_ext_file, "{content}").unwrap();
+
+        for path in [json_file.path(), no_ext_file.path()] {
+            let err = match RouterConfig::from_file_with_cli_defaults(path) {
+                Ok(_) => panic!("{label} should reject unknown key"),
+                Err(err) => err.to_string(),
+            };
+            assert!(
+                err.contains("unknown field") && err.contains(expected_field),
+                "{label}: unexpected error: {err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn library_serde_deserialization_retains_unknown_field_compatibility() {
+    let parsed: RouterConfig = serde_json::from_str(
+        r#"{"mode": {"type": "regular", "worker_urls": ["http://127.0.0.1:8000"]}, "portt": 8080, "retry": {"max_retires": 3}}"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.port, 3001);
+    assert_eq!(parsed.retry.max_retries, 5);
+}

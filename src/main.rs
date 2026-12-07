@@ -939,19 +939,17 @@ impl CliArgs {
             return Ok(());
         }
 
-        if matches!(config.mode, RoutingMode::OpenAI { .. })
-            && has_cli("backend")
-            && !matches!(self.backend, Backend::Openai)
-        {
-            let worker_urls = if has_cli("worker_urls") {
-                self.worker_urls.clone()
-            } else if let RoutingMode::OpenAI { worker_urls } = &config.mode {
-                worker_urls.clone()
-            } else {
-                Vec::new()
-            };
-            config.mode = RoutingMode::Regular { worker_urls };
-            return Ok(());
+        if has_cli("backend") && !matches!(self.backend, Backend::Openai) {
+            config.enable_igw = false;
+            if let RoutingMode::OpenAI { worker_urls } = &config.mode {
+                let worker_urls = if has_cli("worker_urls") {
+                    self.worker_urls.clone()
+                } else {
+                    worker_urls.clone()
+                };
+                config.mode = RoutingMode::Regular { worker_urls };
+                return Ok(());
+            }
         }
 
         if has_cli("worker_urls") {
@@ -985,6 +983,15 @@ impl CliArgs {
             return Ok(());
         }
 
+        let existing_regular = match &config.policy {
+            PolicyConfig::KvAware {
+                static_kv_event_sources,
+                ..
+            } => (**static_kv_event_sources).clone(),
+            _ => HashMap::new(),
+        };
+        let existing_pd = config.pd_kv_event_sources.clone();
+
         let kv_sources = vllm_router_rs::config::KvSourceOptions {
             layout: self.kv_hybrid_layout.as_deref(),
             publishers: &self.kv_event_source,
@@ -994,11 +1001,19 @@ impl CliArgs {
             block_size: self.kv_event_block_size,
             model: self.kv_event_model.as_deref(),
         }
-        .load(&config.mode)?;
+        .apply_to(
+            &config.mode,
+            existing_regular,
+            existing_pd,
+            has_cli("kv_event_block_size").then_some(self.kv_event_block_size),
+            if has_cli("kv_event_model") {
+                self.kv_event_model.as_deref()
+            } else {
+                None
+            },
+        )?;
 
-        if !kv_sources.pd.is_empty() {
-            config.pd_kv_event_sources = kv_sources.pd;
-        }
+        config.pd_kv_event_sources = kv_sources.pd;
         if !kv_sources.regular.is_empty() {
             if let PolicyConfig::KvAware {
                 static_kv_event_sources,
@@ -1875,7 +1890,7 @@ policy:
         )
         .unwrap();
 
-        for backend in ["vllm", "trtllm"] {
+        for backend in ["vllm", "trtllm", "anthropic"] {
             let matches = CliArgs::command()
                 .try_get_matches_from([
                     "vllm-router",
@@ -1888,6 +1903,7 @@ policy:
             let cli_args = CliArgs::from_arg_matches(&matches).unwrap();
             let cfg = cli_args.resolve_router_config(&matches, vec![]).unwrap();
             cfg.validate().unwrap();
+            assert!(!cfg.enable_igw);
 
             match cfg.mode {
                 RoutingMode::Regular { worker_urls } => {
@@ -2510,6 +2526,271 @@ mode:
                 cache_threshold, ..
             } => assert!((cache_threshold - 0.7).abs() < f32::EPSILON),
             other => panic!("expected cache_aware policy, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_kv_event_overrides_apply_to_config_file_regular_sources() {
+        use std::io::Write;
+        let worker = "http://127.0.0.1:8000";
+        let mut file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+        writeln!(
+            file,
+            r#"
+mode:
+  type: regular
+  worker_urls:
+    - {worker}
+policy:
+  type: kv_aware
+  static_kv_event_sources:
+    "{worker}":
+      endpoints:
+        - tcp://127.0.0.1:5557
+      block_size: 32
+      model: qwen3
+"#
+        )
+        .unwrap();
+
+        // Topic override alone should apply to the file-defined publisher and keep its block_size/model.
+        let topic_matches = CliArgs::command()
+            .try_get_matches_from([
+                "vllm-router",
+                "--config",
+                file.path().to_str().unwrap(),
+                "--kv-event-topic",
+                "http://127.0.0.1:8000=boot-1",
+            ])
+            .unwrap();
+        let topic_args = CliArgs::from_arg_matches(&topic_matches).unwrap();
+        let topic_cfg = topic_args
+            .resolve_router_config(&topic_matches, vec![])
+            .unwrap();
+        topic_cfg.validate().unwrap();
+
+        let PolicyConfig::KvAware {
+            static_kv_event_sources,
+            ..
+        } = &topic_cfg.policy
+        else {
+            panic!("expected kv_aware policy");
+        };
+        let source = &static_kv_event_sources[worker];
+        assert_eq!(source.block_size, 32);
+        assert_eq!(source.model, "qwen3");
+        let layout = source.hybrid.as_ref().expect("topic should create layout");
+        assert_eq!(layout.ranks[0].publisher_topic.as_deref(), Some("boot-1"));
+        assert_eq!(layout.ranks[0].model, "qwen3");
+        assert_eq!(layout.ranks[0].groups[0].block_size, 32);
+
+        // Block-size, model, replay, and topic overrides together should all update the resolved source.
+        let all_matches = CliArgs::command()
+            .try_get_matches_from([
+                "vllm-router",
+                "--config",
+                file.path().to_str().unwrap(),
+                "--kv-event-block-size",
+                "64",
+                "--kv-event-model",
+                "llama3",
+                "--kv-event-replay-source",
+                "http://127.0.0.1:8000=tcp://127.0.0.1:5558",
+                "--kv-event-topic",
+                "http://127.0.0.1:8000=boot-2",
+            ])
+            .unwrap();
+        let all_args = CliArgs::from_arg_matches(&all_matches).unwrap();
+        let all_cfg = all_args
+            .resolve_router_config(&all_matches, vec![])
+            .unwrap();
+        all_cfg.validate().unwrap();
+
+        let PolicyConfig::KvAware {
+            static_kv_event_sources,
+            ..
+        } = &all_cfg.policy
+        else {
+            panic!("expected kv_aware policy");
+        };
+        let source = &static_kv_event_sources[worker];
+        assert_eq!(source.block_size, 64);
+        assert_eq!(source.model, "llama3");
+        assert_eq!(
+            source.replay_endpoints.as_deref(),
+            Some(&["tcp://127.0.0.1:5558".to_string()][..])
+        );
+        let layout = source.hybrid.as_ref().expect("topic should create layout");
+        assert_eq!(layout.ranks[0].publisher_topic.as_deref(), Some("boot-2"));
+        assert_eq!(layout.ranks[0].model, "llama3");
+        assert_eq!(layout.ranks[0].groups[0].block_size, 64);
+    }
+
+    #[test]
+    fn cli_kv_event_overrides_apply_to_config_file_pd_sources() {
+        use std::io::Write;
+        let prefill = "http://127.0.0.1:8100";
+        let mut file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+        writeln!(
+            file,
+            r#"
+mode:
+  type: vllm_prefill_decode
+  prefill_urls:
+    - ["{prefill}", 9000]
+  decode_urls:
+    - http://127.0.0.1:8200
+policy:
+  type: kv_aware
+pd_kv_event_sources:
+  "{prefill}":
+    endpoints:
+      - tcp://127.0.0.1:5557
+    replay_endpoints:
+      - tcp://127.0.0.1:5558
+    block_size: 16
+    model: qwen3
+"#
+        )
+        .unwrap();
+
+        let matches = CliArgs::command()
+            .try_get_matches_from([
+                "vllm-router",
+                "--config",
+                file.path().to_str().unwrap(),
+                "--kv-event-block-size",
+                "32",
+                "--kv-event-model",
+                "qwen3-pd",
+                "--kv-event-replay-source",
+                "http://127.0.0.1:8100=tcp://127.0.0.1:6558",
+                "--kv-event-topic",
+                "http://127.0.0.1:8100=pd-boot-1",
+            ])
+            .unwrap();
+        let args = CliArgs::from_arg_matches(&matches).unwrap();
+        let cfg = args.resolve_router_config(&matches, vec![]).unwrap();
+        cfg.validate().unwrap();
+
+        let source = &cfg.pd_kv_event_sources[prefill];
+        assert_eq!(source.block_size, 32);
+        assert_eq!(source.model.as_deref(), Some("qwen3-pd"));
+        assert_eq!(
+            source.replay_endpoints.as_deref(),
+            Some(&["tcp://127.0.0.1:6558".to_string()][..])
+        );
+        let layout = source.hybrid.as_ref().expect("topic should create layout");
+        assert_eq!(
+            layout.ranks[0].publisher_topic.as_deref(),
+            Some("pd-boot-1")
+        );
+        assert_eq!(layout.ranks[0].model, "qwen3-pd");
+        assert_eq!(layout.ranks[0].groups[0].block_size, 32);
+    }
+
+    #[test]
+    fn cli_kv_event_overrides_reject_missing_static_publishers() {
+        use std::io::Write;
+        let mut regular_file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+        writeln!(
+            regular_file,
+            r#"
+mode:
+  type: regular
+  worker_urls:
+    - http://127.0.0.1:8000
+policy:
+  type: kv_aware
+"#
+        )
+        .unwrap();
+
+        let mut pd_file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+        writeln!(
+            pd_file,
+            r#"
+mode:
+  type: vllm_prefill_decode
+  prefill_urls:
+    - ["http://127.0.0.1:8100", 9000]
+  decode_urls:
+    - http://127.0.0.1:8200
+policy:
+  type: kv_aware
+"#
+        )
+        .unwrap();
+
+        for (path, worker) in [
+            (regular_file.path(), "http://127.0.0.1:8000"),
+            (pd_file.path(), "http://127.0.0.1:8100"),
+        ] {
+            let topic = format!("{worker}=boot-1");
+            let replay = format!("{worker}=tcp://127.0.0.1:5558");
+            for (flag, value) in [
+                ("--kv-event-topic", topic.as_str()),
+                ("--kv-event-block-size", "32"),
+                ("--kv-event-model", "qwen3"),
+                ("--kv-event-replay-source", replay.as_str()),
+            ] {
+                let matches = CliArgs::command()
+                    .try_get_matches_from([
+                        "vllm-router",
+                        "--config",
+                        path.to_str().unwrap(),
+                        flag,
+                        value,
+                    ])
+                    .unwrap();
+                let args = CliArgs::from_arg_matches(&matches).unwrap();
+                let err = match args.resolve_router_config(&matches, vec![]) {
+                    Ok(_) => panic!("{flag} without a static publisher should error"),
+                    Err(err) => err.to_string(),
+                };
+                assert!(
+                    err.contains("requires a static event publisher"),
+                    "{flag}: unexpected error: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cli_config_rejects_unknown_top_level_and_nested_keys() {
+        use std::io::Write;
+        for (label, content, expected_field) in [
+            (
+                "top-level typo",
+                "mode:\n  type: regular\n  worker_urls:\n    - http://127.0.0.1:8000\nportt: 8080\n",
+                "portt",
+            ),
+            (
+                "nested retry typo",
+                "mode:\n  type: regular\n  worker_urls:\n    - http://127.0.0.1:8000\nretry:\n  max_retires: 3\n",
+                "retry.max_retires",
+            ),
+            (
+                "nested policy typo",
+                "mode:\n  type: regular\n  worker_urls:\n    - http://127.0.0.1:8000\npolicy:\n  type: cache_aware\n  cache_threshld: 0.7\n",
+                "cache_threshld",
+            ),
+        ] {
+            let mut file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+            writeln!(file, "{content}").unwrap();
+
+            let matches = CliArgs::command()
+                .try_get_matches_from(["vllm-router", "--config", file.path().to_str().unwrap()])
+                .unwrap();
+            let args = CliArgs::from_arg_matches(&matches).unwrap();
+            let err = match args.resolve_router_config(&matches, vec![]) {
+                Ok(_) => panic!("{label} should be rejected"),
+                Err(err) => err.to_string(),
+            };
+            assert!(
+                err.contains("unknown field") && err.contains(expected_field),
+                "{label}: unexpected error: {err}"
+            );
         }
     }
 }
