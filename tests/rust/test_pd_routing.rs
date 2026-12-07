@@ -798,6 +798,7 @@ mod test_pd_routing {
                 mode,
                 pd_kv_event_sources: Default::default(),
                 pd_worker_pairs: Default::default(),
+                pd_peer_fetch: None,
                 kv_event_strict_recovery: false,
                 policy,
                 host: "127.0.0.1".to_string(),
