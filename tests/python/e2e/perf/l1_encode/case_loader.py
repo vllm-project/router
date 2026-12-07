@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from tests.python.e2e.perf.baseline import BaselineConfig
+from tests.python.e2e.perf.l1_encode.check import wave_id
 from tests.python.e2e.perf.waves import WaveSpec, parse_waves
 
 CASES_DIR = Path(__file__).resolve().parent / "cases"
@@ -184,7 +185,9 @@ def _parse_case(item: dict[str, Any], case_path: Path, index: int) -> L1Case:
         bench_max_tokens=int(bench.get("max_tokens", 64)),
         bench_timeout=float(bench.get("timeout", 1800)),
         turns=int(bench.get("turns", 8)),
-        waves=parse_waves(bench, retry=baseline.retry, where=where),
+        waves=parse_waves(
+            bench, retry=baseline.retry, where=where, artifact_id=wave_id
+        ),
         test_name=test_name,
         l1_on=_parse_l1_mode(router.get("l1"), where=where),
         baseline=baseline,

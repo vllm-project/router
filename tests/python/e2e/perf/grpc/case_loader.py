@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from benches.backend.bench_prefix_kvhit import wave_result_id
 from tests.python.e2e.perf.baseline import BaselineConfig
 from tests.python.e2e.perf.waves import WaveSpec, parse_waves
 
@@ -160,7 +161,9 @@ def load_case_file(path: Path) -> BackendCaseFile:
     baseline = BaselineConfig.from_case(data, where=path)
     return BackendCaseFile(
         backend=backend,
-        waves=parse_waves(bench, retry=baseline.retry, where=path),
+        waves=parse_waves(
+            bench, retry=baseline.retry, where=path, artifact_id=wave_result_id
+        ),
         path=path,
         stack=_parse_stack(env, router, worker, backend),
         worker_cli=_parse_worker_cli(worker, path=path),

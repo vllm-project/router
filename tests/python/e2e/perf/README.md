@@ -26,12 +26,18 @@ settings. A positive value enables comparison for that metric.
 | `l1_encode` | `wave.summary.encode_ms.avg`, `wave.summary.frontend_ms.avg` | ms |
 | `router_policy` | `jct_s.mean`, `latency_s.mean` | s |
 
+The fixed Rust gRPC baselines come from the dashboard's historical **Python HTTP**
+reference means for Qwen3.8-27B. The L1 On baselines come from the **L1 Off**
+reference means for Qwen3-0.6B. The dashboard analysis used matching loads from
+the October 30 through November 28, 2026 window. The configured percentages
+compare each candidate with its reference backend or mode for that load.
+
 For example, the following router-policy configuration requires mean JCT below
 `9.5` seconds and mean latency below `0.9` seconds in the same replay.
 
 ```json
 {
-  "retry": 1,
+  "retry": 2,
   "baseline_metrics": {
     "jct_s.mean": {"baseline": 10, "direction": "lower", "improvement_pct": 5},
     "latency_s.mean": {"baseline": 1, "direction": "lower", "improvement_pct": 10}
@@ -43,20 +49,22 @@ Each attempt must improve every configured metric by **more than** its percentag
 For `improvement_pct: 0`, a case must improve on its baseline. A negative
 percentage permits a regression of less than that magnitude. For example,
 `improvement_pct: -5` with `direction: "lower"` requires a result below 105% of
-its baseline. `retry: 1` allows one extra measurement for that wave or cell.
+its baseline. `retry: 2` allows up to three measurements in total.
 `retry: 0` checks the first attempt only. Existing functional checks still fail
 immediately. After the last attempt misses its targets, pytest fails the case and
 prints the metrics that missed.
 
 For gRPC and L1 Encode, list each load separately in `bench.waves` when its
 metrics have different baselines. Set `hit_rate`, `concurrency`, `requests`, and
-`baseline_metrics` on the same entry. Each entry uses the case's model and retry
-settings. Waves without their own metrics and runs with a model override use
-the case's top-level `baseline_metrics`. The `bench.hit_rates` matrix form is
-also supported for cases that share the same load definitions across hit rates.
+`baseline_metrics` on the same entry. Wave baselines apply to runs that match
+the case's model, input token count, and maximum output tokens, with warmup on.
+Other runs use the case-level baseline settings, if any, and save their results
+under `run/perf/` for diagnosis. Passing measurements with matching workloads
+also enter the dashboard directory. The `bench.hit_rates` matrix form supports
+cases that share the same load definitions across hit rates.
 
-For cases with active baseline metrics, nightly Buildkite uploads each measured attempt
-from `tests/python/e2e/run/perf/`, including failed attempts when the job fails.
+Nightly Buildkite uploads measured attempts with active baselines, failed
+measurements, and diagnostic runs from `tests/python/e2e/run/perf/`.
 The comparison report records the baseline, actual value, required improvement,
 actual improvement, and pass status for each metric. The gRPC and L1 suites write
 `attempt-<number>.json` for each wave. Router-policy attempts keep `calibration.json`,

@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from benches.backend.bench_prefix_kvhit import wave_result_id
 from tests.python.e2e.perf import baseline
 from tests.python.e2e.perf.baseline import (
     BaselineConfig,
@@ -50,12 +51,10 @@ def test_all_metrics_must_exceed_their_targets_in_one_attempt(
                 "latency": 94,
                 "cache": {"hit_rate": 0.61 if passes_on_retry else 0.6},
             }
-        try:
+        with attempt.archive_wave(
+            result, suite="grpc", results_dir=output / "case", wave_id="wave"
+        ):
             attempt.check(result)
-        finally:
-            attempt.save_wave(
-                result, suite="grpc", results_dir=output / "case", wave_id="wave"
-            )
         return result
 
     if passes_on_retry:
@@ -127,6 +126,7 @@ def test_null_baseline_keeps_metric_inactive_until_filled():
         ({"improvement_pct": None}, "improvement_pct"),
         ({"improvement_pct": float("inf")}, "improvement_pct"),
         ({"improvement_pct": 100}, "improvement_pct"),
+        ({"direction": "higher", "improvement_pct": -101}, "improvement_pct"),
     ],
 )
 def test_invalid_metric_settings(overrides, field):
@@ -179,6 +179,7 @@ def test_explicit_waves_keep_their_own_baselines():
         },
         retry=2,
         where="case.json",
+        artifact_id=wave_result_id,
     )
 
     assert [(w.hit_rate, w.concurrency, w.requests) for w in waves] == [
@@ -210,3 +211,23 @@ def test_negative_improvement_allows_a_bounded_regression():
     run_with_baseline(config, lambda attempt: attempt.check({"latency": 104.99}))
     with pytest.raises(BaselineRegression, match="requires more than -5%"):
         run_with_baseline(config, lambda attempt: attempt.check({"latency": 105}))
+
+
+def test_higher_metric_at_minus_100_percent_still_rejects_zero():
+    config = BaselineConfig.from_case(
+        {
+            "retry": 0,
+            "baseline_metrics": {
+                "throughput": {
+                    "baseline": 100,
+                    "direction": "higher",
+                    "improvement_pct": -100,
+                },
+            },
+        },
+        where="case.json",
+    )
+
+    run_with_baseline(config, lambda attempt: attempt.check({"throughput": 1}))
+    with pytest.raises(BaselineRegression, match="requires more than -100%"):
+        run_with_baseline(config, lambda attempt: attempt.check({"throughput": 0}))

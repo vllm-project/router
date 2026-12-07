@@ -8,16 +8,20 @@ from __future__ import annotations
 
 import os
 import sys
+from dataclasses import replace
 
 import pytest
 
-from case_loader import (
+from tests.python.e2e.perf.baseline import (
+    BaselineAttempt,
+    matches_baseline_workload,
+    run_with_baseline,
+)
+from tests.python.e2e.perf.grpc.case_loader import (
     perf_case_selected,
-    perf_model,
     perf_model_ready,
     use_external_router,
 )
-from tests.python.e2e.perf.baseline import BaselineAttempt, run_with_baseline
 from tests.python.e2e.perf.waves import WaveSpec
 
 pytestmark = pytest.mark.e2e
@@ -44,28 +48,32 @@ def test_prefix_kvhit_waves(
     wave: WaveSpec,
 ) -> None:
     hit_rate, concurrency, requests = wave.hit_rate, wave.concurrency, wave.requests
-    tag = bench_mod.hit_rate_file_tag(hit_rate)
-    wave_id = f"hit{tag}_c{concurrency}_r{requests}"
+    wave_id = bench_mod.wave_result_id(hit_rate, concurrency, requests)
+    comparable = matches_baseline_workload(
+        perf_settings,
+        model=perf_case.model,
+        tokens=perf_case.bench_tokens,
+        max_tokens=perf_case.bench_max_tokens,
+    )
 
     def run(attempt: BaselineAttempt) -> None:
-        with perf_stack():
-            settings = perf_settings()
+        with perf_stack() as router_url:
+            settings = {**perf_settings, "router_url": router_url}
             payload = bench_mod.run_prefix_kvhit_wave(
                 settings,
                 hit_rate=hit_rate,
                 concurrency=concurrency,
                 requests=requests,
             )
-            try:
+            with attempt.archive_wave(
+                payload,
+                suite="grpc",
+                results_dir=settings["output_dir"],
+                wave_id=wave_id,
+                diagnostic_only=not comparable,
+            ):
                 bench_mod.assert_wave_summary(payload["wave"], requests)
                 attempt.check(payload)
-            finally:
-                attempt.save_wave(
-                    payload,
-                    suite="grpc",
-                    results_dir=settings["output_dir"],
-                    wave_id=wave_id,
-                )
         bench_mod.print_wave_summary(
             payload["wave"],
             backend=perf_case.backend,
@@ -74,6 +82,8 @@ def test_prefix_kvhit_waves(
             concurrency=concurrency,
             requests=requests,
         )
+        if not comparable:
+            return
         result_path = bench_mod.maybe_write_result(
             settings,
             hit_rate=hit_rate,
@@ -89,8 +99,9 @@ def test_prefix_kvhit_waves(
             )
 
     config = perf_case.baseline
-    if wave.baseline is not None and (
-        not perf_case.model or perf_model() == perf_case.model
-    ):
+    if wave.baseline is not None and comparable:
         config = wave.baseline
+    if use_external_router():
+        # A retry would reuse the caches warmed by the previous attempt.
+        config = replace(config, retry=0)
     run_with_baseline(config, run)

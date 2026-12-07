@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,11 @@ def _hit_rate(raw: Any) -> float:
 
 
 def parse_waves(
-    bench: dict[str, Any], *, retry: int, where: str | Path
+    bench: dict[str, Any],
+    *,
+    retry: int,
+    where: str | Path,
+    artifact_id: Callable[[float, int, int], str],
 ) -> tuple[WaveSpec, ...]:
     raw_waves = bench.get("waves")
     if not isinstance(raw_waves, list) or not raw_waves:
@@ -44,6 +49,7 @@ def parse_waves(
         raw_waves = [{**wave, "hit_rate": rate} for rate in rates for wave in raw_waves]
 
     waves = []
+    seen_ids: set[str] = set()
     for index, wave in enumerate(raw_waves):
         label = f"{where}: bench.waves[{index}]"
         try:
@@ -56,6 +62,10 @@ def parse_waves(
             ) from exc
         if concurrency < 1 or requests < 1:
             raise ValueError(f"{label}: concurrency and requests must be positive")
+        result_id = artifact_id(hit_rate, concurrency, requests)
+        if result_id in seen_ids:
+            raise ValueError(f"{label}: duplicate wave artifact ID {result_id!r}")
+        seen_ids.add(result_id)
         baseline = None
         if "baseline_metrics" in wave:
             baseline = BaselineConfig.from_case({**wave, "retry": retry}, where=label)

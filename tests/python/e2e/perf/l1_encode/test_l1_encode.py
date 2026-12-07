@@ -15,7 +15,11 @@ from __future__ import annotations
 import os
 import sys
 
-from tests.python.e2e.perf.baseline import BaselineAttempt, run_with_baseline
+from tests.python.e2e.perf.baseline import (
+    BaselineAttempt,
+    matches_baseline_workload,
+    run_with_baseline,
+)
 from tests.python.e2e.perf.l1_encode.case_loader import (
     bench_max_tokens,
     bench_timeout,
@@ -60,8 +64,17 @@ def _bind_case(case):
                 bench_timeout=bench_timeout(l1_case),
             )
             row_id = wave_id(hit_rate, concurrency, requests)
+            comparable = matches_baseline_workload(
+                settings,
+                model=l1_case.baseline_model,
+                tokens=l1_case.bench_tokens,
+                max_tokens=l1_case.bench_max_tokens,
+            )
 
             def run(attempt: BaselineAttempt) -> None:
+                if attempt.number > 1 or (attempt.metrics and not settings["warmup"]):
+                    l1_stack.stop()
+                    l1_stack.start()
                 try:
                     payload = bench_mod.run_prefix_kvhit_wave(
                         settings,
@@ -78,7 +91,13 @@ def _bind_case(case):
                         "prompt_tokens + max_tokens. Do not set them equal to --tokens."
                     ) from None
 
-                try:
+                with attempt.archive_wave(
+                    payload,
+                    suite="l1_encode",
+                    results_dir=l1_output_dir,
+                    wave_id=row_id,
+                    diagnostic_only=not comparable,
+                ):
                     summary = bench_mod.assert_wave_summary(payload["wave"], requests)
                     check_encode_reuse(summary, l1_on=l1_on, hit_rate=hit_rate)
                     check_l1_startup_log(l1_stack.router_log_text(), l1_on=l1_on)
@@ -90,15 +109,10 @@ def _bind_case(case):
                                 + "\n".join(bad)
                             )
                     attempt.check(payload)
-                finally:
-                    attempt.save_wave(
-                        payload,
-                        suite="l1_encode",
-                        results_dir=l1_output_dir,
-                        wave_id=row_id,
-                    )
 
-                artifact = write_result(l1_output_dir, row_id, payload)
+                artifact = (
+                    write_result(l1_output_dir, row_id, payload) if comparable else None
+                )
                 print(
                     format_scenario_result(
                         scenario_id=f"{case.test_name}/{row_id}",
@@ -110,7 +124,7 @@ def _bind_case(case):
                 )
 
             config = l1_case.baseline
-            if wave.baseline is not None and l1_case.model == l1_case.baseline_model:
+            if wave.baseline is not None and comparable:
                 config = wave.baseline
             run_with_baseline(config, run)
 

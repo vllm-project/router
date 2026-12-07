@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import math
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -64,9 +65,24 @@ class BaselineConfig:
                 raise ValueError(
                     f"{label}.improvement_pct must be below 100 for 'lower'"
                 )
+            if direction == "higher" and improvement < -100:
+                raise ValueError(
+                    f"{label}.improvement_pct must be at least -100 for 'higher'"
+                )
             if baseline is not None:
                 metrics.append(MetricBaseline(metric, baseline, direction, improvement))
         return cls(retry, tuple(metrics))
+
+
+def matches_baseline_workload(
+    settings: dict[str, Any], *, model: str | None, tokens: int, max_tokens: int
+) -> bool:
+    return (
+        (model is None or settings["model"] == model)
+        and settings["tokens"] == tokens
+        and settings["max_tokens"] == max_tokens
+        and settings["warmup"]
+    )
 
 
 def _metric_value(result: dict[str, Any], path: str) -> float | None:
@@ -137,22 +153,31 @@ class BaselineAttempt:
         if failures:
             raise BaselineRegression(self.number, self.max_attempts, failures)
 
-    def save_wave(
+    @contextmanager
+    def archive_wave(
         self,
         result: dict[str, Any],
         *,
         suite: str,
         results_dir: str | Path,
         wave_id: str,
-    ) -> None:
-        """Archive the measured wave outside the dashboard result directory."""
-        if not self.metrics:
-            return
-        relative_dir = Path(results_dir).relative_to(get_perf_results_dir(suite))
-        directory = get_perf_run_dir(suite) / relative_dir / wave_id
-        directory.mkdir(parents=True, exist_ok=True)
-        path = directory / f"attempt-{self.number}.json"
-        path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+        diagnostic_only: bool = False,
+    ) -> Iterator[None]:
+        """Retain gated attempts, failed measurements, and diagnostic-only runs."""
+        passed = False
+        try:
+            yield
+            passed = True
+        finally:
+            if self.metrics or not passed or diagnostic_only:
+                relative_dir = Path(results_dir).relative_to(
+                    get_perf_results_dir(suite)
+                )
+                directory = get_perf_run_dir(suite) / relative_dir / wave_id
+                directory.mkdir(parents=True, exist_ok=True)
+                path = directory / f"attempt-{self.number}.json"
+                path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+                print(f"[perf] wrote attempt: {path}", file=sys.stderr, flush=True)
 
 
 def run_with_baseline(config: BaselineConfig, run: Callable[[BaselineAttempt], T]) -> T:
