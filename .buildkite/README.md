@@ -83,7 +83,10 @@ CPU steps keep `medium_cpu_queue_premerge` inline. Their command lives in the Do
 ### Mock KV reliability acceptance
 
 The existing `Python Tests` jobs in ready and nightly run both the general
-CPU Python tests and mock KV reliability acceptance. On a PR labeled `ready`,
+CPU Python tests and mock KV reliability acceptance sequentially in one job.
+The general tests keep their serial execution because some use fixed ports.
+Reliability acceptance uses four worker processes (`-n 4`).
+On a PR labeled `ready`,
 the nightly CPU group is skipped to avoid a duplicate run. Scheduled nightly
 builds on the default branch run the suite through that group. No extra
 environment switch or GPU is required.
@@ -100,8 +103,10 @@ excludes them. The debug executable is installed after the general tests.
 The Docker plugin adds `SYS_PTRACE` for debugger attachment within the
 container. Both pytest invocations remain directly in the YAML command.
 
-All 106 cases in `tests/python/e2e/acc` run in one pytest invocation, including
-the 12 cases marked `requires_gdb`; no marker filter is applied. Rust test
+All 106 cases in `tests/python/e2e/acc` run in one pytest invocation with four
+worker processes, including the 12 `requires_gdb` cases. Each worker
+has independent temporary directories, Router processes, ports, and debugger
+attachments; no marker filter is applied. Rust test
 executables are not part of this command. The job's 15-minute limit includes
 dependency installation, the general tests, application compilation, and
 acceptance test execution.

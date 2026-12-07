@@ -198,6 +198,7 @@ if [ "$ACC_FAILURE_STAGE" = pytest ]; then exit 33; fi
         assert not {"-m", "-k"}.intersection(arguments), (
             "CI must include every GDB case"
         )
+        assert arguments[arguments.index("-n") + 1] == "4"
         assert not any(argument.startswith("--junitxml") for argument in arguments)
         assert (evidence / "cases/router.log").stat().st_mode & 0o044 == 0o044
         assert contents["cases/router.log"] == b"current run"
