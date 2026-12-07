@@ -233,6 +233,7 @@ class RouterPolicyCase:
     trace_path: Path
     trace_type: str
     trace_sha256: str
+    sample_seed: int
     endpoint: str
     replay_config: Path
     agent_infer: Path | None
@@ -247,6 +248,7 @@ class RouterPolicyCase:
     stall_secs: int
     idle_secs: int
     task_stagger: float
+    task_waves: bool
     per_worker: dict[str, Any]
     router: dict[str, Any]
 
@@ -315,6 +317,10 @@ def load_router_policy_case(
         or int((workers.get("per_worker") or {}).get("cpu_kv_bytes", 0))
     ):
         raise ValueError(f"{case_id}: PD requires gRPC and GPU KV transfer")
+    task_stagger = float(bench.get("task_stagger", 0))
+    task_waves = bool(bench.get("task_waves", False))
+    if task_waves and task_stagger > 0:
+        raise ValueError(f"{case_id}: task_waves and task_stagger cannot be combined")
     return RouterPolicyCase(
         path=case_file,
         id=case_id,
@@ -328,6 +334,7 @@ def load_router_policy_case(
         trace_path=Path(runtime["trace_path"]),
         trace_type=trace_type,
         trace_sha256=str(runtime.get("trace_sha256") or ""),
+        sample_seed=int(runtime.get("sample_seed", 0)),
         endpoint=str(
             runtime.get("endpoint")
             or ("/v1/completions" if trace_type == "agentX" else "/v1/chat/completions")
@@ -346,7 +353,8 @@ def load_router_policy_case(
         max_inflight=int(bench.get("max_inflight", 1)),
         stall_secs=int(bench.get("stall_secs", 900)),
         idle_secs=int(bench.get("idle_secs", 120)),
-        task_stagger=float(bench.get("task_stagger", 0)),
+        task_stagger=task_stagger,
+        task_waves=task_waves,
         per_worker=dict(workers.get("per_worker") or {}),
         router=router,
     )

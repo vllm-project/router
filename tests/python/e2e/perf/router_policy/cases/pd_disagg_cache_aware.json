@@ -7,19 +7,20 @@
   "retry": 2,
   "runtime": {
     "model": "Qwen/Qwen3-4B-Instruct-2507",
-    "trace_path": "tests/python/e2e/perf/router_policy/data/agentx-l4-6x6.jsonl",
+    "trace_path": "tests/python/e2e/perf/router_policy/data/agentx-l4-pd-decode-c8.jsonl",
     "trace_type": "agentX",
-    "trace_sha256": "2a56b5de298c07542d82026b85b5f3fdebc838df070c80d534802c9cec1e6bee",
+    "trace_sha256": "4df595c9edd1f2842d1d7af08f86e4c65bb4eb8b069ee3a0fe5bacdd07af3e68",
+    "sample_seed": 4773,
     "endpoint": "/v1/completions"
   },
   "benchmark_params": {
-    "task-num": 6,
+    "task-num": 16,
     "max-concurrency": [
-      6
+      8
     ],
     "gap_scale": 0.002,
-    "max_inflight": 1,
-    "task_stagger": 0
+    "max_inflight": 2,
+    "task_waves": true
   },
   "workers": {
     "count": 4,
