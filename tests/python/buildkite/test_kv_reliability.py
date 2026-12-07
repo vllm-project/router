@@ -1,4 +1,4 @@
-"""The mock reliability job must include debug cases and retain diagnostics."""
+"""CPU Python jobs must retain diagnostics and include all mock debug cases."""
 
 import os
 from pathlib import Path
@@ -29,20 +29,32 @@ def bash_executable():
     return bash
 
 
-@pytest.mark.parametrize("failed_stage", [None, "dependencies", "build", "pytest"])
-def test_job_propagates_failures_and_removes_old_evidence(tmp_path, failed_stage):
+@pytest.mark.parametrize("pipeline", ["test-ready.yml", "test-nightly.yml"])
+@pytest.mark.parametrize(
+    "failed_stage",
+    [None, "python_dependencies", "unit_tests", "dependencies", "build", "pytest"],
+)
+def test_job_propagates_failures_and_removes_old_evidence(
+    tmp_path, failed_stage, pipeline
+):
     bash = bash_executable()
     evidence = tmp_path / "kv-reliability"
     config = yaml.safe_load(
-        (ROOT / ".buildkite" / "test-ready.yml").read_text(encoding="utf-8")
+        (ROOT / ".buildkite" / pipeline).read_text(encoding="utf-8")
     )
     job = next(
         step
         for group in config["steps"]
         for step in group.get("steps", [])
-        if step.get("key") == "kv-reliability-ready"
+        if step.get("label") == ":python: Python Tests"
     )
+    assert not any(
+        step.get("key") == "kv-reliability-ready"
+        for group in config["steps"]
+        for step in group.get("steps", [])
+    ), "Mock reliability must run inside the existing Python job"
     docker = job["plugins"][0]["docker#v5.11.0"]
+    assert docker["mount-buildkite-agent"] is True
     assert "SYS_PTRACE" in docker["add-caps"]
     assert (
         "/tmp/kv-reliability/$BUILDKITE_BUILD_ID:/tmp/kv-reliability"
@@ -53,9 +65,11 @@ def test_job_propagates_failures_and_removes_old_evidence(tmp_path, failed_stage
     assert any(line.lstrip().startswith("pytest ") for line in script.splitlines()), (
         "The job must invoke pytest directly in its YAML command"
     )
-    assert job["artifact_paths"] == [
-        "/tmp/kv-reliability/$BUILDKITE_BUILD_ID/**/*",
-    ]
+    coverage = pipeline == "test-nightly.yml"
+    assert job["artifact_paths"] == (
+        (["coverage.xml"] if coverage else [])
+        + ["/tmp/kv-reliability/$BUILDKITE_BUILD_ID/**/*"]
+    )
     assert "--basetemp=/tmp/kv-reliability/cases" in script
     script = script.replace("/tmp/kv-reliability", str(evidence))
     scripts = tmp_path / ".buildkite/scripts"
@@ -66,7 +80,8 @@ def test_job_propagates_failures_and_removes_old_evidence(tmp_path, failed_stage
     )
     (scripts / "install_packages.sh").write_text(
         'printf "dependencies:%s\\n" "$1" >> "$ACC_TRACE"\n'
-        'if [ "$ACC_FAILURE_STAGE" = dependencies ]; then return 31; fi\n'
+        'if [ "$1:$ACC_FAILURE_STAGE" = python:python_dependencies ]; then return 30; fi\n'
+        'if [ "$1:$ACC_FAILURE_STAGE" = python-acc:dependencies ]; then return 31; fi\n'
     )
     commands = tmp_path / "commands"
     commands.mkdir()
@@ -82,6 +97,13 @@ if [ "$ACC_FAILURE_STAGE" = build ]; then exit 32; fi
         commands / "pytest",
         """
 printf 'pytest:%s\n' "$*" >> "$ACC_TRACE"
+if [[ "$*" == *--ignore=tests/python/e2e* ]]; then
+  if [[ "$*" == *--cov=vllm_router* ]]; then
+    printf '<coverage />' > coverage.xml
+  fi
+  if [ "$ACC_FAILURE_STAGE" = unit_tests ]; then exit 34; fi
+  exit 0
+fi
 mkdir -p "$ACC_ARTIFACT_DIR/cases"
 printf 'current run' > "$ACC_ARTIFACT_DIR/cases/router.log"
 chmod 600 "$ACC_ARTIFACT_DIR/cases/router.log"
@@ -118,7 +140,14 @@ if [ "$ACC_FAILURE_STAGE" = pytest ]; then exit 33; fi
     )
     assert (
         result.returncode
-        == {None: 0, "dependencies": 31, "build": 32, "pytest": 33}[failed_stage]
+        == {
+            None: 0,
+            "python_dependencies": 30,
+            "unit_tests": 34,
+            "dependencies": 31,
+            "build": 32,
+            "pytest": 33,
+        }[failed_stage]
     ), result.stderr
     assert evidence.is_dir() and not stale.exists()
     paths = list(evidence.rglob("*"))
@@ -133,16 +162,37 @@ if [ "$ACC_FAILURE_STAGE" = pytest ]; then exit 33; fi
     assert not list(evidence.rglob("*.tar.gz"))
     assert "old-success.log" not in contents
     calls = trace.read_text().splitlines()
-    assert calls[0] == "dependencies:python-acc"
-    assert [line for line in calls if line.startswith("cargo:")] == (
-        [] if failed_stage == "dependencies" else ["cargo:build --bin vllm-router"]
+    assert calls[0] == "dependencies:python"
+    unit_calls = [
+        line for line in calls if line.startswith("pytest:") and "--ignore=" in line
+    ]
+    if failed_stage == "python_dependencies":
+        assert not unit_calls
+    else:
+        assert len(unit_calls) == 1
+        expected = "pytest:tests/python/ -v --ignore=tests/python/e2e -m ready and cpu"
+        if coverage:
+            expected += " --cov=vllm_router --cov-report=xml --cov-report=term"
+        assert unit_calls[0] == expected
+    assert (tmp_path / "coverage.xml").exists() == (
+        coverage and failed_stage != "python_dependencies"
     )
-    pytest_calls = [line for line in calls if line.startswith("pytest:")]
-    if failed_stage in ("dependencies", "build"):
+    if failed_stage not in ("python_dependencies", "unit_tests"):
+        assert calls.index(unit_calls[0]) < calls.index("dependencies:python-acc")
+    assert [line for line in calls if line.startswith("cargo:")] == (
+        []
+        if failed_stage in ("python_dependencies", "unit_tests", "dependencies")
+        else ["cargo:build --bin vllm-router"]
+    )
+    pytest_calls = [
+        line for line in calls if line.startswith("pytest:") and "--ignore=" not in line
+    ]
+    if failed_stage in ("python_dependencies", "unit_tests", "dependencies", "build"):
         assert not pytest_calls
         assert not contents
     else:
         assert len(pytest_calls) == 1
+        assert calls.index(unit_calls[0]) < calls.index(pytest_calls[0])
         arguments = pytest_calls[0].split()
         assert "tests/python/e2e/acc" in arguments
         assert not {"-m", "-k"}.intersection(arguments), (

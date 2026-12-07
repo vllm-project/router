@@ -62,12 +62,16 @@ steps:
           queue: "medium_cpu_queue_premerge"
 
       - label: ":python: Python Tests"
+        timeout_in_minutes: 15
         plugins:
           - docker#v5.11.0:
               image: "$RUST_IMAGE"
               workdir: /workdir
               volumes:
                 - ".:/workdir"
+                - "/tmp/kv-reliability/$BUILDKITE_BUILD_ID:/tmp/kv-reliability"
+              add-caps:
+                - SYS_PTRACE
               environment:
                 - "CARGO_INCREMENTAL=0"
                 - "RUST_BACKTRACE=1"
@@ -76,10 +80,15 @@ steps:
                 - bash
                 - -c
                 - |
+                  source .buildkite/scripts/setup_kv_reliability.sh
                   source .buildkite/scripts/install_packages.sh python
                   pytest tests/python/ -v --ignore=tests/python/e2e -m "ready and cpu" --cov=vllm_router --cov-report=xml --cov-report=term
+                  prepare_kv_reliability
+                  pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v \
+                    --basetemp=/tmp/kv-reliability/cases
         artifact_paths:
           - "coverage.xml"
+          - "/tmp/kv-reliability/$BUILDKITE_BUILD_ID/**/*"
         agents:
           queue: "medium_cpu_queue_premerge"
 
