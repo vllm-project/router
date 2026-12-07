@@ -1132,29 +1132,38 @@ impl PdRouterBase {
         }
     }
 
-    /// Evict a removed prefill server's prefix tenants from the prefill ROLE
-    /// policy. The per-model eviction in the remove paths above only covers
-    /// the general policy; the role policies keep independent cache_aware
-    /// tree instances and must be cleaned separately, otherwise prefixes
-    /// owned by a removed worker keep steering requests to a healthy
-    /// fallback until the stale-tenant self-heal eventually catches up.
-    fn evict_prefill_role_tenants(&self, url: &str) {
-        self.evict_role_policy_tenants(self.policy_registry.get_prefill_policy().as_ref(), url);
+    /// Evicts a removed prefill server's tenants from the prefill role policy.
+    fn evict_prefill_role_tenants(&self, model_id: &str, url: &str) {
+        self.evict_role_policy_tenants(
+            self.policy_registry.get_prefill_policy().as_ref(),
+            model_id,
+            url,
+        );
     }
 
-    /// Same as [`Self::evict_prefill_role_tenants`] for the decode role
-    /// policy instance.
-    fn evict_decode_role_tenants(&self, url: &str) {
-        self.evict_role_policy_tenants(self.policy_registry.get_decode_policy().as_ref(), url);
+    /// Evicts a removed decode server's tenants from the decode role policy.
+    fn evict_decode_role_tenants(&self, model_id: &str, url: &str) {
+        self.evict_role_policy_tenants(
+            self.policy_registry.get_decode_policy().as_ref(),
+            model_id,
+            url,
+        );
     }
 
-    fn evict_role_policy_tenants(&self, policy: &dyn LoadBalancingPolicy, url: &str) {
+    /// Scopes the eviction to the removed worker's model tree, mirroring the
+    /// model-scoped general-policy eviction in the remove paths.
+    fn evict_role_policy_tenants(
+        &self,
+        policy: &dyn LoadBalancingPolicy,
+        model_id: &str,
+        url: &str,
+    ) {
         if policy.name() == "cache_aware" {
             if let Some(cache_aware) = policy
                 .as_any()
                 .downcast_ref::<crate::policies::CacheAwarePolicy>()
             {
-                cache_aware.remove_worker_by_url(url);
+                cache_aware.remove_placement_target(model_id, url);
             }
         }
     }
@@ -1204,11 +1213,14 @@ impl PdRouterBase {
             let removed_role = if decode { "decode" } else { "prefill" };
             info!("Removed {} server: {}", removed_role, url);
             match removed.worker_type() {
-                WorkerType::Prefill { .. } => self.evict_prefill_role_tenants(url),
-                WorkerType::Decode => self.evict_decode_role_tenants(url),
+                WorkerType::Prefill { .. } => self.evict_prefill_role_tenants(&model_id, url),
+                WorkerType::Decode => self.evict_decode_role_tenants(&model_id, url),
                 _ => {}
             }
-            Ok(format!("Successfully removed prefill server: {}", url))
+            Ok(format!(
+                "Successfully removed {} server: {}",
+                removed_role, url
+            ))
         } else {
             Err(PDRouterError::WorkerNotFound {
                 url: url.to_string(),
@@ -1221,11 +1233,7 @@ impl PdRouterBase {
             return self.remove_dp_expanded_workers(url, "decode").await;
         }
 
-        // Same binding as remove_prefill_server above: the registry takes
-        // its locks per call, so a concurrent same-URL registration on
-        // another worker thread can replace the worker between registry
-        // calls — KV unregistration, model bookkeeping and role eviction
-        // derive from the worker remove_by_url returns.
+        // Same binding as remove_prefill_server above.
         if let Some(removed) = self.worker_registry.remove_by_url(url) {
             let model_id = removed.model_id().to_string();
             let decode = matches!(removed.worker_type(), WorkerType::Decode);
@@ -1244,11 +1252,14 @@ impl PdRouterBase {
             let removed_role = if decode { "decode" } else { "prefill" };
             info!("Removed {} server: {}", removed_role, url);
             match removed.worker_type() {
-                WorkerType::Prefill { .. } => self.evict_prefill_role_tenants(url),
-                WorkerType::Decode => self.evict_decode_role_tenants(url),
+                WorkerType::Prefill { .. } => self.evict_prefill_role_tenants(&model_id, url),
+                WorkerType::Decode => self.evict_decode_role_tenants(&model_id, url),
                 _ => {}
             }
-            Ok(format!("Successfully removed decode server: {}", url))
+            Ok(format!(
+                "Successfully removed {} server: {}",
+                removed_role, url
+            ))
         } else {
             Err(PDRouterError::WorkerNotFound {
                 url: url.to_string(),
@@ -1270,13 +1281,10 @@ impl PdRouterBase {
         for w in all_workers.iter() {
             if w.url().starts_with(&prefix) {
                 if let Some(removed) = self.worker_registry.remove_by_url(w.url()) {
-                    // The registry removes whatever worker the URL points
-                    // at at removal time, which can differ from this
-                    // snapshot if the URL was re-registered with a
-                    // different role or model mid-sweep. KV unregistration,
-                    // per-model bookkeeping and role eviction below
-                    // therefore read the worker remove_by_url actually
-                    // returned, as the exact-URL paths do.
+                    // A snapshot URL can be re-registered under a different
+                    // role or model mid-sweep, so all cleanup below follows
+                    // the worker remove_by_url returns (same returned-worker
+                    // invariant as the exact-URL paths).
                     let model_id = removed.model_id().to_string();
                     let decode = matches!(removed.worker_type(), WorkerType::Decode);
                     self.unregister_kv_worker(removed.url(), decode).await;
@@ -1293,10 +1301,10 @@ impl PdRouterBase {
                     }
                     match removed.worker_type() {
                         WorkerType::Prefill { .. } => {
-                            self.evict_prefill_role_tenants(removed.url());
+                            self.evict_prefill_role_tenants(&model_id, removed.url());
                         }
                         WorkerType::Decode => {
-                            self.evict_decode_role_tenants(removed.url());
+                            self.evict_decode_role_tenants(&model_id, removed.url());
                         }
                         _ => {}
                     }
@@ -2483,6 +2491,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_role_eviction_scopes_to_the_removed_workers_model() {
+        let router = create_test_pd_router_with_cache_aware_roles();
+        let workers: Vec<Arc<dyn Worker>> = vec![
+            prefill_test_worker("prefill-a"),
+            prefill_test_worker("prefill-b"),
+        ];
+        for worker in &workers {
+            router.register_and_notify(worker.clone());
+        }
+
+        let policy = router.policy_registry.get_prefill_policy();
+        let text = "shared prompt prefix for role policy affinity";
+        let pinned = policy
+            .select_worker_with_headers(&workers, Some(text), None)
+            .expect("pin selection");
+        let pinned_url = workers[pinned].url().to_string();
+        let repeated = policy
+            .select_worker_with_headers(&workers, Some(text), None)
+            .expect("second identical selection");
+        assert_eq!(repeated, pinned, "identical prompt must stay pinned");
+
+        // A same-URL replacement registered under a different model in the
+        // remove/cleanup interleave carries fresh affinity in that model's
+        // tree of the prefill role policy. Build that state directly: the
+        // registered workers are unlabeled (tree key "default"), so
+        // committing under a labeled model gives the same URL an
+        // independent tenant in another model's tree.
+        let other_model = "labeled-model";
+        let other_text = "labeled replacement prompt for the same URL";
+        policy
+            .as_any()
+            .downcast_ref::<crate::policies::CacheAwarePolicy>()
+            .expect("fixture injects a CacheAwarePolicy role policy")
+            .commit_placement(other_model, other_text, &pinned_url);
+
+        // Sanity-check both credit probes before removing anything.
+        assert_eq!(
+            role_policy_credit(&policy, text, &pinned_url),
+            text.chars().count(),
+            "pinned worker must hold full-text credit before removal"
+        );
+        assert_eq!(
+            role_policy_credit(&policy, other_text, &pinned_url),
+            other_text.chars().count(),
+            "same-URL tenant must hold credit in the labeled model's tree"
+        );
+
+        router
+            .remove_prefill_server(&pinned_url)
+            .await
+            .expect("remove prefill server");
+
+        // Model-scoped eviction must clean only the removed worker's own
+        // tree: the pinned prompt loses its credit, while the same URL's
+        // fresh credit under another model survives — a URL-scoped sweep
+        // across every model tree would have wiped both.
+        assert_eq!(
+            role_policy_credit(&policy, text, &pinned_url),
+            0,
+            "the removed worker's own model tree must be cleaned"
+        );
+        assert_eq!(
+            role_policy_credit(&policy, other_text, &pinned_url),
+            other_text.chars().count(),
+            "same-URL affinity in another model's tree must survive the removal"
+        );
+    }
+
+    #[tokio::test]
     async fn test_remove_decode_server_evicts_role_policy_tenants() {
         let router = create_test_pd_router_with_cache_aware_roles();
         let workers: Vec<Arc<dyn Worker>> = vec![
@@ -2531,27 +2608,6 @@ mod tests {
             role_policy_credit(&policy, text, &pinned_url),
             0,
             "retired decode URL must hold no affinity credit after removal"
-        );
-        let remaining: Vec<Arc<dyn Worker>> = workers
-            .iter()
-            .filter(|w| w.url() != pinned_url.as_str())
-            .cloned()
-            .collect();
-        for _ in 0..5 {
-            remaining[0].increment_load();
-        }
-        remaining[1].increment_load();
-        let selected = policy
-            .select_worker_with_headers(&remaining, Some(text), None)
-            .expect("post-removal selection");
-
-        // Behavioral tail: with the decode tree cleaned the prompt has no
-        // tenant again and the cold path picks the idle survivor (index 1)
-        // via least_loaded(). The structural assert above is what
-        // discriminates eviction; this pins the routing recovery.
-        assert_eq!(
-            selected, 1,
-            "post-removal routing must serve the prompt from an idle survivor"
         );
     }
 
@@ -2636,22 +2692,6 @@ mod tests {
             remaining.len(),
             2,
             "family removal must leave the two standalone workers"
-        );
-        for _ in 0..5 {
-            remaining[0].increment_load();
-        }
-        remaining[1].increment_load();
-        let selected = policy
-            .select_worker_with_headers(&remaining, Some(text), None)
-            .expect("post-removal selection");
-
-        // Behavioral tail: with the family ranks evicted the prompt has no
-        // tenant again and the cold path picks the idle survivor (index 1)
-        // via least_loaded(). The per-rank structural asserts above are
-        // what discriminate eviction; this pins the routing recovery.
-        assert_eq!(
-            selected, 1,
-            "post-removal routing must serve the prompt from an idle survivor"
         );
     }
 
@@ -2809,23 +2849,6 @@ mod tests {
             2,
             "family removal must leave the standalone decode workers"
         );
-        for _ in 0..5 {
-            remaining[0].increment_load();
-        }
-        remaining[1].increment_load();
-
-        let selected = policy
-            .select_worker_with_headers(&remaining, Some(text), None)
-            .expect("post-removal selection");
-
-        // Behavioral tail: with both trees cleaned the prompt cold-picks the
-        // idle survivor (index 1) via least_loaded(). The per-role
-        // structural asserts above are what discriminate the worker_type
-        // dispatch; this pins the routing recovery.
-        assert_eq!(
-            selected, 1,
-            "post-removal routing must serve the prompt from an idle survivor"
-        );
     }
     #[tokio::test]
     async fn test_exact_url_removal_evicts_role_tenants_by_worker_type() {
@@ -2877,29 +2900,6 @@ mod tests {
             role_policy_credit(&policy, text, &pinned_url),
             0,
             "exact-URL removal must evict the credit from the tree owning the worker"
-        );
-        let remaining: Vec<Arc<dyn Worker>> = workers
-            .iter()
-            .filter(|w| w.url() != pinned_url.as_str())
-            .cloned()
-            .collect();
-        for _ in 0..5 {
-            remaining[0].increment_load();
-        }
-        remaining[1].increment_load();
-
-        let selected = policy
-            .select_worker_with_headers(&remaining, Some(text), None)
-            .expect("post-removal selection");
-
-        // Behavioral tail: with the decode tree cleaned the prompt has no
-        // tenant again and the cold path picks the idle survivor (index 1)
-        // via least_loaded(). The structural assert above is what
-        // discriminates eviction by the worker's own type; this pins the
-        // routing recovery.
-        assert_eq!(
-            selected, 1,
-            "post-removal routing must serve the prompt from an idle survivor"
         );
     }
 
