@@ -40,7 +40,7 @@ use uuid::Uuid;
 type ProgramPrefillCandidate = (String, Arc<dyn Worker>);
 type MooncakePrefillTable = HashMap<u16, HashMap<String, MooncakePrefillInfo>>;
 
-const MOONCAKE_DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
+pub(crate) const MOONCAKE_DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
 const MOONCAKE_STATIC_BOOTSTRAP_MAX_RETRIES: usize = 30;
 const MOONCAKE_DYNAMIC_BOOTSTRAP_MAX_RETRIES: usize = 4;
 const MOONCAKE_BOOTSTRAP_INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
@@ -119,6 +119,7 @@ pub struct VllmPDRouter {
     /// KV connector type
     kv_connector: KvConnector,
     /// Mooncake bootstrap table keyed by port and transport base URL; never held across an await.
+    /// Writes also serialize metadata installation/worker publication with eviction.
     mooncake_prefill_info: RwLock<MooncakePrefillTable>,
     /// NIXL push identity per prefill base_url and dp_rank; never held across an await.
     nixl_prefill_info: RwLock<HashMap<String, HashMap<usize, Value>>>,
@@ -3358,6 +3359,10 @@ impl VllmPDRouter {
             return;
         }
         let (base_url, _) = dp_utils::parse_worker_url(url);
+        let mut table = self
+            .mooncake_prefill_info
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let remaining_ports: std::collections::HashSet<u16> = self
             .pd_router
             .worker_registry
@@ -3371,10 +3376,6 @@ impl VllmPDRouter {
                 _ => None,
             })
             .collect();
-        let mut table = self
-            .mooncake_prefill_info
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
         for (port, entries) in table.iter_mut() {
             if !remaining_ports.contains(port) {
                 entries.remove(&base_url);
@@ -3383,16 +3384,12 @@ impl VllmPDRouter {
         table.retain(|_, entries| !entries.is_empty());
     }
 
-    fn restore_mooncake_info(
-        &self,
+    fn restore_mooncake_info_locked(
+        table: &mut MooncakePrefillTable,
         port: u16,
         base_url: String,
         previous: Option<MooncakePrefillInfo>,
     ) {
-        let mut table = self
-            .mooncake_prefill_info
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
         match previous {
             Some(prev) => {
                 table.entry(port).or_default().insert(base_url, prev);
@@ -3448,30 +3445,31 @@ impl VllmPDRouter {
 
         // Synchronous commit phase with zero `.await` points so cancellation during /query,
         // /health, or DP discovery cannot leave orphan Mooncake metadata or evicted NIXL state.
-        let mooncake_rollback = if let Some((port, base_url, info)) = pending_mooncake {
+        // Holding `mooncake_prefill_info.write()` across metadata installation and worker
+        // publication serializes commits with `evict_mooncake_info`, preventing a stale removal
+        // from deleting a concurrently re-added worker's live entry.
+        let result = if let Some((port, base_url, info)) = pending_mooncake {
+            let mut table = self
+                .mooncake_prefill_info
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             if self.pd_router.has_any_registered_worker(&workers) {
                 return Err(PDRouterError::WorkerAlreadyExists { url });
             }
-            let previous = {
-                let mut table = self
-                    .mooncake_prefill_info
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                table
-                    .entry(port)
-                    .or_default()
-                    .insert(base_url.clone(), info)
-            };
-            Some((port, base_url, previous))
+            let previous = table
+                .entry(port)
+                .or_default()
+                .insert(base_url.clone(), info);
+            let commit_result = self.pd_router.commit_prefill_workers(&url, workers);
+            if commit_result.is_err() {
+                Self::restore_mooncake_info_locked(&mut table, port, base_url, previous);
+            }
+            commit_result
         } else {
-            None
+            self.pd_router.commit_prefill_workers(&url, workers)
         };
-
-        let result = self.pd_router.commit_prefill_workers(&url, workers);
         if result.is_ok() {
             self.evict_nixl_info(&url);
-        } else if let Some((port, base_url, previous)) = mooncake_rollback {
-            self.restore_mooncake_info(port, base_url, previous);
         }
         result
     }
@@ -5041,6 +5039,208 @@ mod tests {
             elapsed < std::time::Duration::from_secs(2),
             "per-attempt timeout should bound 2 stalled attempts well below client timeout, elapsed={elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn evict_mooncake_info_rechecks_live_workers_under_table_lock() {
+        let prefill_url = spawn_test_server(
+            axum::Router::new()
+                .route("/health", axum::routing::get(|| async { StatusCode::OK }))
+                .fallback(|| async { StatusCode::NOT_FOUND }),
+        )
+        .await;
+        let bootstrap_url = spawn_test_server(
+            axum::Router::new()
+                .route(
+                    "/query",
+                    axum::routing::get(|| async {
+                        axum::Json(json!({
+                            "0": {"engine_id": "dyn-eng-live"},
+                        }))
+                    }),
+                )
+                .fallback(|| async { StatusCode::NOT_FOUND }),
+        )
+        .await;
+        let bootstrap_port = url::Url::parse(&bootstrap_url).unwrap().port().unwrap();
+
+        let config = crate::config::RouterConfig {
+            kv_connector: KvConnector::Mooncake,
+            policy: crate::config::PolicyConfig::RoundRobin,
+            worker_startup_timeout_secs: 1,
+            worker_startup_check_interval_secs: 1,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
+                .unwrap(),
+        );
+        let router = Arc::new(VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap());
+
+        router
+            .add_prefill_server(prefill_url.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+
+        let removed = router
+            .pd_router
+            .worker_registry
+            .remove_by_url(&prefill_url)
+            .expect("prefill worker should be registered");
+
+        let router_for_sync = Arc::clone(&router);
+        let url_for_sync = prefill_url.clone();
+        tokio::task::spawn_blocking(move || {
+            let table_gate = router_for_sync
+                .mooncake_prefill_info
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let started = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let evict_router = Arc::clone(&router_for_sync);
+                let evict_url = url_for_sync.clone();
+                let started_ref = &started;
+                scope.spawn(move || {
+                    started_ref.wait();
+                    evict_router.evict_mooncake_info(&evict_url);
+                });
+                started.wait();
+                // Allow eviction to reach the table write lock before the concurrent re-add
+                // publishes the live worker into the registry.
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                router_for_sync.pd_router.worker_registry.register(removed);
+                drop(table_gate);
+            });
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            router.get_mooncake_info(&prefill_url, Some(bootstrap_port), Some(0)),
+            Some((bootstrap_url, "dyn-eng-live".to_string())),
+            "evict_mooncake_info must inspect live workers after acquiring the table write lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_remove_and_readd_prefill_server_preserves_live_mooncake_metadata() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let generation = Arc::new(AtomicUsize::new(0));
+        let gen_handler = Arc::clone(&generation);
+        let arm_health_notify = Arc::new(AtomicBool::new(false));
+        let arm_health_notify_srv = Arc::clone(&arm_health_notify);
+        let health_entered = Arc::new(tokio::sync::Notify::new());
+        let health_entered_srv = Arc::clone(&health_entered);
+
+        let prefill_url = spawn_test_server(
+            axum::Router::new()
+                .route(
+                    "/health",
+                    axum::routing::get(move || {
+                        let arm_health_notify_srv = Arc::clone(&arm_health_notify_srv);
+                        let health_entered_srv = Arc::clone(&health_entered_srv);
+                        async move {
+                            if arm_health_notify_srv.swap(false, Ordering::SeqCst) {
+                                health_entered_srv.notify_one();
+                            }
+                            StatusCode::OK
+                        }
+                    }),
+                )
+                .fallback(|| async { StatusCode::NOT_FOUND }),
+        )
+        .await;
+        let bootstrap_url = spawn_test_server(
+            axum::Router::new()
+                .route(
+                    "/query",
+                    axum::routing::get(move || {
+                        let gen_handler = Arc::clone(&gen_handler);
+                        async move {
+                            let idx = gen_handler.load(Ordering::SeqCst);
+                            axum::Json(json!({
+                                "0": {"engine_id": format!("dyn-eng-gen-{idx}")},
+                            }))
+                        }
+                    }),
+                )
+                .fallback(|| async { StatusCode::NOT_FOUND }),
+        )
+        .await;
+        let bootstrap_port = url::Url::parse(&bootstrap_url).unwrap().port().unwrap();
+
+        let config = crate::config::RouterConfig {
+            kv_connector: KvConnector::Mooncake,
+            policy: crate::config::PolicyConfig::RoundRobin,
+            worker_startup_timeout_secs: 2,
+            worker_startup_check_interval_secs: 1,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
+                .unwrap(),
+        );
+        let router = Arc::new(VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap());
+
+        router
+            .add_prefill_server(prefill_url.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+
+        for round in 1..=12 {
+            generation.store(round, Ordering::SeqCst);
+            arm_health_notify.store(true, Ordering::SeqCst);
+            let add_router = Arc::clone(&router);
+            let add_url = prefill_url.clone();
+            let add_task = tokio::spawn(async move {
+                add_router
+                    .add_prefill_server(add_url, Some(bootstrap_port))
+                    .await
+            });
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), health_entered.notified())
+                .await
+                .expect("re-add did not reach /health");
+            let remove_res = router.remove_prefill_server(&prefill_url).await;
+            let add_res = add_task.await.unwrap();
+
+            assert!(
+                remove_res.is_ok(),
+                "round {round}: remove_prefill_server failed: {remove_res:?}"
+            );
+            match add_res {
+                Ok(_) => {
+                    assert_eq!(
+                        router.worker_registry().get_prefill_workers().len(),
+                        1,
+                        "round {round}: re-added worker must remain registered"
+                    );
+                    assert_eq!(
+                        router.get_mooncake_info(&prefill_url, Some(bootstrap_port), Some(0)),
+                        Some((bootstrap_url.clone(), format!("dyn-eng-gen-{round}"))),
+                        "round {round}: live worker must keep its Mooncake metadata after concurrent remove"
+                    );
+                }
+                Err(PDRouterError::WorkerAlreadyExists { .. }) => {
+                    assert!(
+                        router.worker_registry().get_prefill_workers().is_empty(),
+                        "round {round}: removed worker must be absent when re-add raced ahead of removal"
+                    );
+                    assert!(
+                        router
+                            .get_mooncake_info(&prefill_url, Some(bootstrap_port), Some(0))
+                            .is_none(),
+                        "round {round}: removed worker metadata must be evicted"
+                    );
+                    router
+                        .add_prefill_server(prefill_url.clone(), Some(bootstrap_port))
+                        .await
+                        .unwrap();
+                }
+                Err(err) => panic!("round {round}: unexpected add_prefill_server error: {err:?}"),
+            }
+        }
     }
 
     #[tokio::test]

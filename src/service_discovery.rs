@@ -1,3 +1,4 @@
+use crate::routers::http::vllm_pd_router::MOONCAKE_DEFAULT_BOOTSTRAP_PORT;
 use crate::routers::RouterTrait;
 
 use futures::{StreamExt, TryStreamExt};
@@ -127,6 +128,12 @@ impl PendingPodRetries {
         })
     }
 
+    fn has_pending(&self, pod_key: &str) -> bool {
+        self.tasks
+            .lock()
+            .is_ok_and(|tasks| tasks.contains_key(pod_key))
+    }
+
     fn finish_if_current(&self, pod_key: &str, gen: u64) {
         if let Ok(mut tasks) = self.tasks.lock() {
             if tasks
@@ -196,9 +203,10 @@ pub enum PodType {
 }
 
 /// Bookkeeping entry stored in the per-pod tracking map.
-/// Retains the *registration-time* URL and PD role so that removal is exact
-/// even when the pod's IP or labels have changed since it was first added.
-#[derive(Debug, Clone)]
+/// Retains the *registration-time* URL, PD role, UID, and effective Mooncake
+/// bootstrap port so that removal and in-place reconciliation stay exact even
+/// when the pod's IP, labels, or bootstrap-port annotation change after registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct TrackedPod {
     /// The worker URL that was registered in the router (`http://<ip>:<port>`).
     worker_url: String,
@@ -206,6 +214,9 @@ struct TrackedPod {
     pod_type: Option<PodType>,
     /// The Kubernetes pod UID at registration time.
     uid: Option<String>,
+    /// Effective Mooncake bootstrap port for PD prefill pods at registration time
+    /// (`Some(port.unwrap_or(MOONCAKE_DEFAULT_BOOTSTRAP_PORT))` for PD prefill, `None` otherwise).
+    bootstrap_port: Option<u16>,
 }
 
 /// Represents a Kubernetes pod's information used for worker management
@@ -358,6 +369,23 @@ impl PodInfo {
     pub fn pod_key(&self) -> String {
         Self::pod_key_from_meta(Some(&self.namespace), Some(&self.name))
     }
+
+    /// Effective Mooncake bootstrap port included in tracked pod identity.
+    ///
+    /// Normalizes absent and explicit default ports for PD prefill pods to the same
+    /// effective port (`MOONCAKE_DEFAULT_BOOTSTRAP_PORT`) so adding or removing a
+    /// redundant default annotation does not churn workers, while changing the
+    /// effective port in place reconciles the stale registration.
+    fn effective_bootstrap_port(&self, pd_mode: bool) -> Option<u16> {
+        if pd_mode && matches!(self.pod_type, Some(PodType::Prefill)) {
+            Some(
+                self.bootstrap_port
+                    .unwrap_or(MOONCAKE_DEFAULT_BOOTSTRAP_PORT),
+            )
+        } else {
+            None
+        }
+    }
 }
 
 pub async fn start_service_discovery(
@@ -446,18 +474,27 @@ pub async fn start_service_discovery(
             // Clone Arcs for the closures
             let config_clone = Arc::clone(&config_arc);
             let tracked_pods_clone = Arc::clone(&tracked_pods);
+            let pending_retries = Arc::new(PendingPodRetries::default());
+            let pending_retries_filter = Arc::clone(&pending_retries);
 
-            // Stream firewall: only allow pods that match the selector or are currently tracked
+            // Stream firewall: only allow pods that match the selector, are currently
+            // tracked, or have a pending retry task
             let filtered_stream = watcher_stream.filter_map(move |obj_res| {
                 let config_inner = Arc::clone(&config_clone);
                 let tracked_pods_inner = Arc::clone(&tracked_pods_clone);
+                let pending_retries_inner = Arc::clone(&pending_retries_filter);
 
                 async move {
                     match obj_res {
                         Ok(pod) => {
                             let is_allowed = tracked_pods_inner.lock().is_ok_and(|tracked| {
                                 PodInfo::should_allow_event(&pod, &config_inner, &tracked)
-                            });
+                            }) || pending_retries_inner.has_pending(
+                                &PodInfo::pod_key_from_meta(
+                                    pod.metadata.namespace.as_deref(),
+                                    pod.metadata.name.as_deref(),
+                                ),
+                            );
 
                             if is_allowed {
                                 Some(Ok(pod))
@@ -474,7 +511,6 @@ pub async fn start_service_discovery(
             let tracked_pods_clone2 = Arc::clone(&tracked_pods);
             let router_clone = Arc::clone(&router);
             let config_clone2 = Arc::clone(&config_arc);
-            let pending_retries = Arc::new(PendingPodRetries::default());
             let pending_retries_clone = Arc::clone(&pending_retries);
 
             let watch_result = filtered_stream
@@ -555,9 +591,7 @@ pub async fn start_service_discovery(
 struct TrackedPodReservationGuard<'a> {
     tracked_pods: &'a Arc<Mutex<HashMap<String, TrackedPod>>>,
     pod_key: String,
-    worker_url: String,
-    pod_type: Option<PodType>,
-    uid: Option<String>,
+    expected: TrackedPod,
     committed: bool,
 }
 
@@ -573,11 +607,9 @@ impl Drop for TrackedPodReservationGuard<'_> {
             return;
         }
         if let Ok(mut tracker) = self.tracked_pods.lock() {
-            let matches_reservation = tracker.get(&self.pod_key).is_some_and(|entry| {
-                entry.worker_url == self.worker_url
-                    && entry.pod_type == self.pod_type
-                    && entry.uid == self.uid
-            });
+            let matches_reservation = tracker
+                .get(&self.pod_key)
+                .is_some_and(|entry| *entry == self.expected);
             if matches_reservation {
                 tracker.remove(&self.pod_key);
             }
@@ -594,6 +626,12 @@ async fn try_add_pod_once(
 ) -> Result<(), String> {
     let worker_url = pod_info.worker_url(port);
     let pod_key = pod_info.pod_key();
+    let desired = TrackedPod {
+        worker_url: worker_url.clone(),
+        pod_type: pod_info.pod_type.clone(),
+        uid: pod_info.uid.clone(),
+        bootstrap_port: pod_info.effective_bootstrap_port(pd_mode),
+    };
 
     // Atomic check-and-insert/reconcile to prevent race conditions
     let (should_add, stale_registration) = {
@@ -608,28 +646,22 @@ async fn try_add_pod_once(
         match tracker.entry(pod_key.clone()) {
             std::collections::hash_map::Entry::Occupied(mut occ) => {
                 let existing = occ.get();
-                let is_same = existing.worker_url == worker_url
-                    && existing.pod_type == pod_info.pod_type
-                    && (pod_info.uid.is_none() || existing.uid == pod_info.uid);
+                let is_same = existing.worker_url == desired.worker_url
+                    && existing.pod_type == desired.pod_type
+                    && existing.bootstrap_port == desired.bootstrap_port
+                    && (desired.uid.is_none() || existing.uid == desired.uid);
 
                 if is_same {
                     (false, None) // Exact duplicate: safe no-op
                 } else {
-                    // Stale registration: pod was replaced (new IP or UID) or PD role flipped!
-                    let old = occ.insert(TrackedPod {
-                        worker_url: worker_url.clone(),
-                        pod_type: pod_info.pod_type.clone(),
-                        uid: pod_info.uid.clone(),
-                    });
+                    // Stale registration: pod was replaced (new IP or UID), PD role flipped,
+                    // or effective Mooncake bootstrap port changed in place.
+                    let old = occ.insert(desired.clone());
                     (true, Some(old))
                 }
             }
             std::collections::hash_map::Entry::Vacant(vac) => {
-                vac.insert(TrackedPod {
-                    worker_url: worker_url.clone(),
-                    pod_type: pod_info.pod_type.clone(),
-                    uid: pod_info.uid.clone(),
-                });
+                vac.insert(desired.clone());
                 (true, None)
             }
         }
@@ -645,16 +677,14 @@ async fn try_add_pod_once(
     let reservation_guard = TrackedPodReservationGuard {
         tracked_pods,
         pod_key,
-        worker_url: worker_url.clone(),
-        pod_type: pod_info.pod_type.clone(),
-        uid: pod_info.uid.clone(),
+        expected: desired,
         committed: false,
     };
 
     if let Some(stale) = stale_registration {
         info!(
-            "Reconciling stale pod registration for {}: evicting old URL {} (role: {:?})",
-            pod_info.name, stale.worker_url, stale.pod_type
+            "Reconciling stale pod registration for {}: evicting old URL {} (role: {:?}, bootstrap_port: {:?})",
+            pod_info.name, stale.worker_url, stale.pod_type, stale.bootstrap_port
         );
         remove_worker_from_router(&stale.worker_url, stale.pod_type, router, pd_mode).await;
     }
@@ -1509,6 +1539,7 @@ mod tests {
                     worker_url: pod_info.worker_url(port),
                     pod_type: pod_info.pod_type.clone(),
                     uid: None,
+                    bootstrap_port: None,
                 },
             );
         }
@@ -1650,6 +1681,7 @@ mod tests {
                     worker_url: pod_info.worker_url(port),
                     pod_type: pod_info.pod_type.clone(),
                     uid: None,
+                    bootstrap_port: None,
                 },
             );
         }
@@ -1693,6 +1725,7 @@ mod tests {
                 worker_url: pod_info.worker_url(port),
                 pod_type: pod_info.pod_type.clone(),
                 uid: None,
+                bootstrap_port: None,
             },
         );
 
@@ -1739,6 +1772,7 @@ mod tests {
                 worker_url: pod_info.worker_url(port),
                 pod_type: pod_info.pod_type.clone(),
                 uid: None,
+                bootstrap_port: None,
             },
         );
 
@@ -1817,6 +1851,7 @@ mod tests {
                 worker_url: live_pod.worker_url(port),
                 pod_type: live_pod.pod_type.clone(),
                 uid: None,
+                bootstrap_port: None,
             },
         );
 
@@ -1863,6 +1898,7 @@ mod tests {
                 worker_url: "http://1.0.0.1:8000".to_string(),
                 pod_type: None,
                 uid: None,
+                bootstrap_port: None,
             },
         );
 
@@ -1932,6 +1968,7 @@ mod tests {
                 worker_url: "http://10.0.1.1:8000".to_string(),
                 pod_type: Some(PodType::Prefill),
                 uid: None,
+                bootstrap_port: Some(MOONCAKE_DEFAULT_BOOTSTRAP_PORT),
             },
         );
 
@@ -1991,6 +2028,7 @@ mod tests {
                     worker_url: pod_a.worker_url(port),
                     pod_type: pod_a.pod_type.clone(),
                     uid: None,
+                    bootstrap_port: None,
                 },
             );
         }
@@ -2256,6 +2294,7 @@ mod tests {
                     worker_url: original_pod.worker_url(port),
                     pod_type: original_pod.pod_type.clone(),
                     uid: None,
+                    bootstrap_port: None,
                 },
             );
         }
@@ -2362,6 +2401,7 @@ mod tests {
                 worker_url: healthy_pod.worker_url(port),
                 pod_type: None,
                 uid: None,
+                bootstrap_port: None,
             },
         );
         assert!(tracked_pods.lock().unwrap().contains_key(&pod_key));
@@ -2385,6 +2425,7 @@ mod tests {
                 worker_url: healthy_pod.worker_url(port),
                 pod_type: None,
                 uid: None,
+                bootstrap_port: None,
             },
         );
         assert!(tracked_pods.lock().unwrap().contains_key(&pod_key));
@@ -2588,6 +2629,7 @@ mod tests {
                         worker_url: p.worker_url(port),
                         pod_type: None,
                         uid: None,
+                        bootstrap_port: None,
                     },
                 );
             }
@@ -2662,6 +2704,7 @@ mod tests {
                 worker_url: pod.worker_url(port),
                 pod_type: None,
                 uid: None,
+                bootstrap_port: None,
             },
         );
         assert!(tracked_pods.lock().unwrap().contains_key(&pod.pod_key()));
@@ -2714,6 +2757,7 @@ mod tests {
                 worker_url: ipv6_pod.worker_url(port),
                 pod_type: None,
                 uid: None,
+                bootstrap_port: None,
             },
         );
         assert!(tracked_pods
@@ -2767,6 +2811,7 @@ mod tests {
                 worker_url: original_url.clone(),
                 pod_type: None,
                 uid: None,
+                bootstrap_port: None,
             },
         );
 
@@ -2875,6 +2920,7 @@ mod tests {
                 worker_url: pod_info.worker_url(port),
                 pod_type: None,
                 uid: None,
+                bootstrap_port: None,
             },
         );
         assert!(tracked_pods
@@ -2978,6 +3024,7 @@ mod tests {
                 worker_url: old_url.clone(),
                 pod_type: None,
                 uid: Some("uid-111".to_string()),
+                bootstrap_port: None,
             },
         );
         router.remove_worker(&old_url); // ensure router state clean
@@ -3040,6 +3087,7 @@ mod tests {
                 worker_url: worker_url.clone(),
                 pod_type: Some(PodType::Prefill),
                 uid: Some("uid-pd-1".to_string()),
+                bootstrap_port: Some(MOONCAKE_DEFAULT_BOOTSTRAP_PORT),
             },
         );
 
@@ -3429,6 +3477,333 @@ mod tests {
         assert!(
             weak_retries.upgrade().is_none(),
             "PendingPodRetries Arc should drop cleanly with no task reference cycle"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prefill_bootstrap_port_annotation_change_reconciles_registration() {
+        use crate::config::{KvConnector, PolicyConfig, RouterConfig};
+        use crate::core::WorkerType;
+        use crate::routers::http::vllm_pd_router::VllmPDRouter;
+        use crate::server::AppContext;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let prefill_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let prefill_port = prefill_listener.local_addr().unwrap().port();
+        let prefill_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = prefill_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: text/plain\r\n\r\nOK";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let bootstrap_a_queries = Arc::new(AtomicUsize::new(0));
+        let bootstrap_a_queries_srv = Arc::clone(&bootstrap_a_queries);
+        let bootstrap_a_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bootstrap_port_a = bootstrap_a_listener.local_addr().unwrap().port();
+        let bootstrap_a_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = bootstrap_a_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                bootstrap_a_queries_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                let body = r#"{"0":{"engine_id":"boot-port-a-0"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let bootstrap_b_queries = Arc::new(AtomicUsize::new(0));
+        let bootstrap_b_queries_srv = Arc::clone(&bootstrap_b_queries);
+        let bootstrap_b_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bootstrap_port_b = bootstrap_b_listener.local_addr().unwrap().port();
+        let bootstrap_b_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = bootstrap_b_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                bootstrap_b_queries_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                let body = r#"{"0":{"engine_id":"boot-port-b-0"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let router_config = RouterConfig {
+            kv_connector: KvConnector::Mooncake,
+            policy: PolicyConfig::RoundRobin,
+            worker_startup_timeout_secs: 1,
+            worker_startup_check_interval_secs: 1,
+            ..Default::default()
+        };
+        let app_context = Arc::new(
+            AppContext::new(router_config, reqwest::Client::new(), 64, None, Vec::new()).unwrap(),
+        );
+        let pd_router = Arc::new(
+            VllmPDRouter::new(vec![], vec![], None, &app_context)
+                .await
+                .unwrap(),
+        );
+        let router_trait: Arc<dyn RouterTrait> = Arc::clone(&pd_router) as Arc<dyn RouterTrait>;
+        let tracked_pods = Arc::new(Mutex::new(HashMap::new()));
+
+        let mut prefill_pod = PodInfo {
+            name: "prefill-port-update".into(),
+            namespace: "default".into(),
+            uid: Some("uid-port-update".to_string()),
+            ip: "127.0.0.1".parse().unwrap(),
+            status: "Running".into(),
+            is_ready: true,
+            pod_type: Some(PodType::Prefill),
+            bootstrap_port: Some(bootstrap_port_a),
+        };
+        let pod_key = prefill_pod.pod_key();
+        let worker_url = prefill_pod.worker_url(prefill_port);
+
+        // 1. Register with initial bootstrap_port_a.
+        handle_pod_event(
+            &prefill_pod,
+            Arc::clone(&tracked_pods),
+            Arc::clone(&router_trait),
+            prefill_port,
+            true,
+            true,
+        )
+        .await;
+
+        let workers = pd_router.worker_registry().get_prefill_workers();
+        assert_eq!(workers.len(), 1);
+        assert_eq!(
+            workers[0].worker_type(),
+            WorkerType::Prefill {
+                bootstrap_port: Some(bootstrap_port_a),
+            }
+        );
+        assert_eq!(
+            pd_router.get_mooncake_info(&worker_url, Some(bootstrap_port_a), Some(0)),
+            Some((
+                format!("http://127.0.0.1:{bootstrap_port_a}"),
+                "boot-port-a-0".to_string(),
+            ))
+        );
+        assert_eq!(
+            tracked_pods
+                .lock()
+                .unwrap()
+                .get(&pod_key)
+                .and_then(|t| t.bootstrap_port),
+            Some(bootstrap_port_a)
+        );
+        assert_eq!(bootstrap_a_queries.load(AtomicOrdering::SeqCst), 1);
+
+        // 2. Duplicate event with unchanged effective bootstrap port is a no-op.
+        handle_pod_event(
+            &prefill_pod,
+            Arc::clone(&tracked_pods),
+            Arc::clone(&router_trait),
+            prefill_port,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(bootstrap_a_queries.load(AtomicOrdering::SeqCst), 1);
+
+        // 3. In-place bootstrap-port annotation correction with same URL, role, and UID
+        // must evict stale port A registration and re-register with port B.
+        prefill_pod.bootstrap_port = Some(bootstrap_port_b);
+        handle_pod_event(
+            &prefill_pod,
+            Arc::clone(&tracked_pods),
+            Arc::clone(&router_trait),
+            prefill_port,
+            true,
+            true,
+        )
+        .await;
+
+        let workers = pd_router.worker_registry().get_prefill_workers();
+        assert_eq!(workers.len(), 1);
+        assert_eq!(
+            workers[0].worker_type(),
+            WorkerType::Prefill {
+                bootstrap_port: Some(bootstrap_port_b),
+            }
+        );
+        assert!(
+            pd_router
+                .get_mooncake_info(&worker_url, Some(bootstrap_port_a), Some(0))
+                .is_none(),
+            "stale bootstrap port metadata must be evicted on in-place port update"
+        );
+        assert_eq!(
+            pd_router.get_mooncake_info(&worker_url, Some(bootstrap_port_b), Some(0)),
+            Some((
+                format!("http://127.0.0.1:{bootstrap_port_b}"),
+                "boot-port-b-0".to_string(),
+            ))
+        );
+        assert_eq!(bootstrap_b_queries.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(
+            tracked_pods
+                .lock()
+                .unwrap()
+                .get(&pod_key)
+                .and_then(|t| t.bootstrap_port),
+            Some(bootstrap_port_b)
+        );
+
+        prefill_task.abort();
+        bootstrap_a_task.abort();
+        bootstrap_b_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_prefill_effective_bootstrap_port_normalization_and_reservation_guard() {
+        let default_port = MOONCAKE_DEFAULT_BOOTSTRAP_PORT;
+        let base_pod = PodInfo {
+            name: "prefill-norm".into(),
+            namespace: "default".into(),
+            uid: Some("uid-norm".to_string()),
+            ip: "10.0.1.8".parse().unwrap(),
+            status: "Running".into(),
+            is_ready: true,
+            pod_type: Some(PodType::Prefill),
+            bootstrap_port: None,
+        };
+
+        assert_eq!(base_pod.effective_bootstrap_port(true), Some(default_port));
+        assert_eq!(base_pod.effective_bootstrap_port(false), None);
+        let explicit_default = PodInfo {
+            bootstrap_port: Some(default_port),
+            ..base_pod.clone()
+        };
+        assert_eq!(
+            explicit_default.effective_bootstrap_port(true),
+            Some(default_port)
+        );
+        let decode_pod = PodInfo {
+            pod_type: Some(PodType::Decode),
+            bootstrap_port: Some(9001),
+            ..base_pod.clone()
+        };
+        assert_eq!(decode_pod.effective_bootstrap_port(true), None);
+
+        let router = create_test_router().await;
+        let tracked_pods = Arc::new(Mutex::new(HashMap::new()));
+        let port = 8000u16;
+        let pod_key = base_pod.pod_key();
+        let worker_url = base_pod.worker_url(port);
+
+        tracked_pods.lock().unwrap().insert(
+            pod_key.clone(),
+            TrackedPod {
+                worker_url: worker_url.clone(),
+                pod_type: Some(PodType::Prefill),
+                uid: Some("uid-norm".to_string()),
+                bootstrap_port: Some(default_port),
+            },
+        );
+
+        // Absent annotation and explicit default port resolve to the same effective port
+        // and must be treated as a no-op (attempting an add against create_test_router
+        // in PD mode would fail and drop the tracking entry).
+        handle_pod_event(
+            &base_pod,
+            Arc::clone(&tracked_pods),
+            Arc::clone(&router),
+            port,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(
+            tracked_pods
+                .lock()
+                .unwrap()
+                .get(&pod_key)
+                .and_then(|t| t.bootstrap_port),
+            Some(default_port),
+            "absent annotation matching effective default port must not churn registration"
+        );
+
+        // Changing to a non-default effective port must trigger stale reconciliation.
+        let custom_port_pod = PodInfo {
+            bootstrap_port: Some(default_port + 1),
+            ..base_pod.clone()
+        };
+        handle_pod_event(
+            &custom_port_pod,
+            Arc::clone(&tracked_pods),
+            Arc::clone(&router),
+            port,
+            true,
+            true,
+        )
+        .await;
+        assert!(
+            !tracked_pods.lock().unwrap().contains_key(&pod_key),
+            "changing effective bootstrap port must trigger stale eviction and re-add attempt"
+        );
+
+        // Reservation guard drop must match bootstrap_port so an aborted older attempt
+        // cannot remove a newer effective port's reservation.
+        tracked_pods.lock().unwrap().insert(
+            pod_key.clone(),
+            TrackedPod {
+                worker_url: worker_url.clone(),
+                pod_type: Some(PodType::Prefill),
+                uid: Some("uid-norm".to_string()),
+                bootstrap_port: Some(9002),
+            },
+        );
+        {
+            let _stale_guard = TrackedPodReservationGuard {
+                tracked_pods: &tracked_pods,
+                pod_key: pod_key.clone(),
+                expected: TrackedPod {
+                    worker_url: worker_url.clone(),
+                    pod_type: Some(PodType::Prefill),
+                    uid: Some("uid-norm".to_string()),
+                    bootstrap_port: Some(9001),
+                },
+                committed: false,
+            };
+        }
+        assert_eq!(
+            tracked_pods
+                .lock()
+                .unwrap()
+                .get(&pod_key)
+                .and_then(|t| t.bootstrap_port),
+            Some(9002),
+            "stale reservation guard with old bootstrap_port must not delete newer entry"
+        );
+        {
+            let _matching_guard = TrackedPodReservationGuard {
+                tracked_pods: &tracked_pods,
+                pod_key: pod_key.clone(),
+                expected: TrackedPod {
+                    worker_url,
+                    pod_type: Some(PodType::Prefill),
+                    uid: Some("uid-norm".to_string()),
+                    bootstrap_port: Some(9002),
+                },
+                committed: false,
+            };
+        }
+        assert!(
+            !tracked_pods.lock().unwrap().contains_key(&pod_key),
+            "matching reservation guard drop must clean up its own entry"
         );
     }
 }
