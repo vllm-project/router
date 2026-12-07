@@ -24,7 +24,23 @@ from tests.python.e2e.perf.router_policy.case_loader import (
     load_router_policy_case,
     prepare_trace,
 )
+from tests.python.e2e.perf.router_policy.data.extract_agentx_ci import (
+    TRACE_FILE as AGENTX_TRACE_FILE,
+    WINDOWS,
+)
 from tests.python.e2e.perf.router_policy.stack_launcher import run_router_policy_cell
+
+_AGENTX_WAVE_SIZE = 8
+_AGENTX_SOURCES = tuple(f"agentx-{source}" for source in WINDOWS)
+_AGENTX_WAVES = tuple(
+    frozenset(_AGENTX_SOURCES[start : start + _AGENTX_WAVE_SIZE])
+    for start in range(0, len(_AGENTX_SOURCES), _AGENTX_WAVE_SIZE)
+)
+# The first pinned source in each wave starts with the priming request.
+_AGENTX_PRIMING_KEYS = {
+    source: f"{source}-00000000-00000000"
+    for source in _AGENTX_SOURCES[::_AGENTX_WAVE_SIZE]
+}
 
 
 def _identity(value: Any, label: str) -> str:
@@ -53,7 +69,10 @@ def _requests(value: Any, kind_field: str) -> list[dict[str, Any]]:
 
 
 def _expected_requests(
-    result_dir: Path, task_num: int, expected_inventory: tuple[int, int] | None
+    result_dir: Path,
+    task_num: int,
+    expected_inventory: tuple[int, int] | None,
+    expected_waves: tuple[frozenset[str], ...],
 ) -> set[tuple[str, str]]:
     # AgentInfer writes both artifacts before sending any measured requests.
     # Source keys prevent a truncated plan from defining a smaller expected load.
@@ -112,6 +131,19 @@ def _expected_requests(
             raise ValueError(
                 f"planned request coverage differs from source session {source_id}"
             )
+        if expected_waves and (prime := _AGENTX_PRIMING_KEYS.get(source_id)):
+            if len(nodes) != 3 or prime not in keys:
+                raise ValueError(
+                    f"planned AgentX fork differs in {source_id}: expected a prime and two branches"
+                )
+            for node, key in zip(nodes, keys, strict=True):
+                parent = None if key == prime else prime
+                if node.get("send_after") != parent or node.get(
+                    "context_after"
+                ) not in (None, parent):
+                    raise ValueError(
+                        f"planned AgentX fork differs in {source_id}: unexpected dependency for {key}"
+                    )
         for node in nodes:
             request_id = _identity(node.get("runtime_request_id"), "planned request ID")
             if request_id in request_ids:
@@ -123,6 +155,14 @@ def _expected_requests(
         sampled_sources
     ) != Counter(sources.keys()):
         raise ValueError("planned sessions do not cover the complete source cycle")
+    if expected_waves:
+        width = len(expected_waves[0])
+        actual_waves = tuple(
+            frozenset(sampled_sources[start : start + width])
+            for start in range(0, len(sampled_sources), width)
+        )
+        if actual_waves != expected_waves:
+            raise ValueError("planned session waves differ from the pinned workload")
     if expected_inventory is not None and len(expected) != expected_inventory[1]:
         raise ValueError(
             f"planned request count mismatch: expected {expected_inventory[1]}, got {len(expected)}"
@@ -136,8 +176,9 @@ def validate_replay(
     *,
     task_num: int,
     expected_inventory: tuple[int, int] | None,
+    expected_waves: tuple[frozenset[str], ...] = (),
 ) -> dict[str, Any]:
-    """Fail closed on incomplete, duplicate, or misidentified measured requests."""
+    """Validate request identities and the pinned AgentX execution plan."""
     errors: list[str] = []
     checks: dict[str, Any] = {
         "expected_source_sessions": expected_inventory[0]
@@ -175,7 +216,9 @@ def validate_replay(
     if duplicates:
         errors.append(f"duplicate request IDs in {duplicates} extra rows")
     try:
-        expected = _expected_requests(result_dir, task_num, expected_inventory)
+        expected = _expected_requests(
+            result_dir, task_num, expected_inventory, expected_waves
+        )
     except (OSError, ValueError, KeyError, TypeError) as exc:
         errors.append(f"invalid replay plan/source inventory: {exc}")
         return checks
@@ -195,11 +238,19 @@ def _run_cell(case_file: Path, concurrency: int) -> Path:
     config = case_at_concurrency(load_case(case_file), concurrency)
     baseline_config = BaselineConfig.from_case(config, where=case_file)
     case = load_router_policy_case(case_file.resolve(), concurrency=concurrency)
+    trace_file = case.trace_path.name
     # Independent fixture facts: a truncated import/plan cannot redefine them.
     expected_inventory: tuple[int, int] | None = {
         "tracelab-ci-uniform-28.jsonl": (8, 28),
-        "agentx-l4-6x6.jsonl": (6, 36),
-    }[case.trace_path.name]
+        AGENTX_TRACE_FILE: (16, 34),
+    }[trace_file]
+    expected_waves = ()
+    if trace_file == AGENTX_TRACE_FILE:
+        if case.concurrency != _AGENTX_WAVE_SIZE or not case.task_waves:
+            raise ValueError("pinned AgentX replay requires eight-session task waves")
+        if case.max_inflight != 2:
+            raise ValueError("pinned AgentX replay requires max_inflight=2")
+        expected_waves = _AGENTX_WAVES
     if (
         case.trace_type == "tracelab"
         and not case.trace_sha256
@@ -225,7 +276,9 @@ def _run_cell(case_file: Path, concurrency: int) -> Path:
         return run_router_policy_cell(
             case,
             replay_validator=partial(
-                validate_replay, expected_inventory=expected_inventory
+                validate_replay,
+                expected_inventory=expected_inventory,
+                expected_waves=expected_waves,
             ),
             out_dir=out / f"attempt-{attempt.number}" if attempt.metrics else out,
             run_suffix=run_suffix,

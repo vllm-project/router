@@ -7,8 +7,8 @@ Flow:
   4. Wait until router passes HTTP /health.
   5. Run agentinfer replay bench against the router.
 
-Merged cases use the TraceLab 8-session / 28-request subset; disaggregated
-cases use the context-capped AgentX 6-session / 36-request subset.
+Merged cases use the TraceLab 8-session / 28-request subset.
+Disaggregated cases replay 16 AgentX sessions in two eight-session waves.
 Replay executes the selected plan and writes
 ``result/requests.jsonl`` (per-request TTFT/latency — analysis output, not the bench input).
 
@@ -78,6 +78,7 @@ class RouterPolicyStack:
     replay_stream: RunningProc | None = None
     port_holders: list[socket.socket | None] = field(default_factory=list)
     kv_port_holders: list[socket.socket | None] = field(default_factory=list)
+    handshake_port_holders: list[socket.socket | None] = field(default_factory=list)
     nixl_port_holders: list[socket.socket | None] = field(default_factory=list)
     did_cleanup: bool = False
 
@@ -109,6 +110,7 @@ def open_cell(case: RouterPolicyCase, *, out_dir: Path | None) -> RouterPolicySt
         "VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES": "0",
         "RUST_LOG": os.environ.get("RUST_LOG", "info"),
         "AGENTX_TASK_STAGGER": str(case.task_stagger),
+        "AGENTX_TASK_WAVES": str(int(case.task_waves)),
     }
     if py_prefix:
         env["PATH"] = os.pathsep.join(
@@ -178,6 +180,7 @@ def cleanup(run: RouterPolicyStack) -> None:
     run.stack.clear()
     release_all_port_holders(run.port_holders)
     release_all_port_holders(run.kv_port_holders)
+    release_all_port_holders(run.handshake_port_holders)
     release_all_port_holders(run.nixl_port_holders)
 
 
@@ -187,16 +190,16 @@ def interrupted(*_):
     raise SystemExit(130)
 
 
-# Outside the usual ephemeral range, so vLLM's own bind(0) calls during
-# model load do not take the KV event ports after we close the holders.
-_KV_PORT_FIRST = 25100
-_KV_PORT_LAST = 25299
+# Outside the usual ephemeral range, so bind(0) during model load does not
+# take the worker's KV event or handshake ports after releasing the holders.
+_WORKER_PORT_FIRST = 25100
+_WORKER_PORT_LAST = 25299
 
 
-def _reserve_kv_port(holders: list[socket.socket | None]) -> int:
+def _reserve_worker_port(holders: list[socket.socket | None]) -> int:
     """Bind one free port in ``25100-25299`` and keep the socket in ``holders``."""
 
-    for port in range(_KV_PORT_FIRST, _KV_PORT_LAST + 1):
+    for port in range(_WORKER_PORT_FIRST, _WORKER_PORT_LAST + 1):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             sock.bind(("127.0.0.1", port))
@@ -205,7 +208,9 @@ def _reserve_kv_port(holders: list[socket.socket | None]) -> int:
             continue
         holders.append(sock)
         return port
-    raise RuntimeError(f"no free KV event port in {_KV_PORT_FIRST}-{_KV_PORT_LAST}")
+    raise RuntimeError(
+        f"no free worker port in {_WORKER_PORT_FIRST}-{_WORKER_PORT_LAST}"
+    )
 
 
 def _release_kv_port_holders(run: RouterPolicyStack, worker: int) -> None:
@@ -223,7 +228,7 @@ def _release_kv_port_holders(run: RouterPolicyStack, worker: int) -> None:
 
 
 def allocate_ports(run: RouterPolicyStack) -> None:
-    """Reserve HTTP, gRPC, router, and KV event ports.
+    """Reserve HTTP, gRPC, router, KV event, and engine handshake ports.
 
     This vLLM build echoes ``kv_events_config`` unchanged. ``tcp://*:0``
     therefore comes back from ``GetKvEventSources`` as port 0, which the
@@ -233,6 +238,7 @@ def allocate_ports(run: RouterPolicyStack) -> None:
 
     release_all_port_holders(run.port_holders)
     release_all_port_holders(run.kv_port_holders)
+    release_all_port_holders(run.handshake_port_holders)
     release_all_port_holders(run.nixl_port_holders)
     holders: list[socket.socket | None] = []
     kv_holders: list[socket.socket | None] = []
@@ -251,10 +257,14 @@ def allocate_ports(run: RouterPolicyStack) -> None:
     kv_pub: list[int] = []
     kv_replay: list[int] = []
     for _ in range(n):
-        kv_pub.append(_reserve_kv_port(kv_holders))
-        kv_replay.append(_reserve_kv_port(kv_holders))
+        kv_pub.append(_reserve_worker_port(kv_holders))
+        kv_replay.append(_reserve_worker_port(kv_holders))
     alloc["kv_pub"] = kv_pub
     alloc["kv_replay"] = kv_replay
+    # Parallel vLLM frontends can pick the same temporary port before binding it.
+    alloc["handshake"] = [
+        _reserve_worker_port(run.handshake_port_holders) for _ in range(n)
+    ]
     run.port_holders = holders
     run.kv_port_holders = kv_holders
     run.ports = alloc
@@ -314,6 +324,7 @@ def engine_command(run: RouterPolicyStack, i: int):
         host="127.0.0.1",
         port=ports["http"][i],
         grpc_port=ports["grpc"][i],
+        handshake_port=ports["handshake"][i],
         language_model_only=True,
         enable_prompt_tokens_details=True,
         reasoning_parser="none",
@@ -346,6 +357,8 @@ def start_workers(run: RouterPolicyStack, *, timeout: float = 1800) -> None:
             Path(str(worker_log) + ".command.json").write_text(
                 json.dumps(worker_cmd, indent=2), encoding="utf-8"
             )
+            run.handshake_port_holders[i].close()
+            run.handshake_port_holders[i] = None
             worker = launch_worker(
                 worker_cmd,
                 label=f"engine{i}",
@@ -442,7 +455,7 @@ def runtime_config(run: RouterPolicyStack):
         "trace_same_agent_gap_offset_seconds": 0.0,
         "interval_mode": "trace",
         "max_inflight_requests": case.max_inflight,
-        "sample_seed": 0,
+        "sample_seed": case.sample_seed,
         "request_timeout_seconds": 3600,
     }
     if case.trace_type == "tracelab":
@@ -693,7 +706,19 @@ async def _validate_against_worker_http(self, plan, warmup_tokens):
 ReplayTransport.validate_tracelab_context = _validate_against_worker_http
 
 _delay = float(os.environ.get("AGENTX_TASK_STAGGER", "0") or 0)
-if _delay > 0:
+if os.environ.get("AGENTX_TASK_WAVES") == "1":
+    async def execute(self):
+        width = self.config.experiment.max_concurrency
+        tasks = self.plan.tasks
+        results = []
+        for start in range(0, len(tasks), width):
+            wave = tasks[start : start + width]
+            results.extend(await asyncio.gather(*(self._execute_task(task) for task in wave)))
+        return tuple(results)
+
+    ReplayExecutor.execute = execute
+    print("Replay uses session waves", flush=True)
+elif _delay > 0:
     async def execute(self):
         semaphore = asyncio.Semaphore(self.config.experiment.max_concurrency)
 
