@@ -4,17 +4,25 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from collections import Counter
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any
 
-
+from tests.python.e2e.perf.baseline import (
+    BaselineAttempt,
+    BaselineConfig,
+    run_with_baseline,
+)
 from tests.python.e2e.perf.router_policy.case_loader import (
     case_at_concurrency,
     cell_output_dir,
     cell_run_suffix,
     load_case,
+    load_router_policy_case,
+    prepare_trace,
 )
 from tests.python.e2e.perf.router_policy.stack_launcher import run_router_policy_cell
 
@@ -184,30 +192,47 @@ def validate_replay(
 
 
 def _run_cell(case_file: Path, concurrency: int) -> Path:
-    case = case_at_concurrency(load_case(case_file), concurrency)
-    trace_type = case["runtime"].get("trace_type", "tracelab")
+    config = case_at_concurrency(load_case(case_file), concurrency)
+    baseline_config = BaselineConfig.from_case(config, where=case_file)
+    case = load_router_policy_case(case_file.resolve(), concurrency=concurrency)
     # Independent fixture facts: a truncated import/plan cannot redefine them.
     expected_inventory: tuple[int, int] | None = {
         "tracelab-ci-uniform-28.jsonl": (8, 28),
         "agentx-l4-6x6.jsonl": (6, 36),
-    }[Path(case["runtime"]["trace_path"]).name]
+    }[case.trace_path.name]
     if (
-        trace_type == "tracelab"
-        and not case["runtime"].get("trace_sha256")
+        case.trace_type == "tracelab"
+        and not case.trace_sha256
         and os.environ.get("TRACELAB_JSONL_URL", "").strip()
     ):
         expected_inventory = None
     run_suffix = cell_run_suffix()
-    out = cell_output_dir(case, run_suffix=run_suffix)
-    return run_router_policy_cell(
-        case_file,
-        replay_validator=partial(
-            validate_replay, expected_inventory=expected_inventory
+    out = cell_output_dir(config, run_suffix=run_suffix)
+    if baseline_config.metrics:
+        out.mkdir(parents=True, exist_ok=True)
+        out = Path(tempfile.mkdtemp(prefix="execution-", dir=out))
+    case = replace(
+        case,
+        trace_path=prepare_trace(
+            case.trace_path,
+            out_dir=out,
+            trace_type=case.trace_type,
+            expected_sha256=case.trace_sha256,
         ),
-        concurrency=concurrency,
-        out_dir=out,
-        run_suffix=run_suffix,
     )
+
+    def run(attempt: BaselineAttempt) -> Path:
+        return run_router_policy_cell(
+            case,
+            replay_validator=partial(
+                validate_replay, expected_inventory=expected_inventory
+            ),
+            out_dir=out / f"attempt-{attempt.number}" if attempt.metrics else out,
+            run_suffix=run_suffix,
+            baseline=attempt,
+        )
+
+    return run_with_baseline(baseline_config, run)
 
 
 def test_router_policy_replay_cell(case_file: Path, concurrency: int):

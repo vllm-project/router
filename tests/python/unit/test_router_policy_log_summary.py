@@ -1,11 +1,17 @@
 """CPU checks for the public calibration and publication APIs."""
 
 import json
+import shutil
 import sys
 from types import SimpleNamespace
 
 import pytest
 
+from tests.python.e2e.perf.baseline import (
+    BaselineConfig,
+    BaselineRegression,
+    run_with_baseline,
+)
 from tests.python.e2e.perf.router_policy import case_loader, log_summary
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
@@ -168,6 +174,76 @@ def calibration_run(tmp_path, monkeypatch):
         worker_count=0,
     )
     return SimpleNamespace(case=case, out=tmp_path)
+
+
+@pytest.mark.parametrize("passes_on_retry", [True, False])
+def test_baseline_retry_only_publishes_a_passing_calibration(
+    calibration_run, passes_on_retry
+):
+    run = calibration_run
+    config = BaselineConfig.from_case(
+        {
+            "retry": 1,
+            "baseline_metrics": {
+                "ttft_s.p50": {
+                    "baseline": 1,
+                    "direction": "lower",
+                    "improvement_pct": 10,
+                },
+            },
+        },
+        where="case.json",
+    )
+    published = case_loader.router_policy_result_path(
+        run.case.scenario, run.case.concurrency, run.case.task_num, "unit_test"
+    )
+    attempts = []
+
+    def measure(attempt):
+        assert not published.exists()
+        attempts.append(attempt.number)
+        ttft = 0.89 if passes_on_retry and attempt.number == 2 else 0.9
+        out = run.out / f"attempt-{attempt.number}"
+        result = out / "result"
+        shutil.copytree(run.out / "result", result)
+        shutil.copytree(run.out / "after", out / "after")
+        (result / "requests.jsonl").write_text(
+            json.dumps(
+                dict(
+                    status="success",
+                    ttft_seconds=ttft,
+                    latency_seconds=2,
+                    output_tokens=3,
+                )
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        log_summary.write_calibration(
+            SimpleNamespace(case=run.case, out=out),
+            replay_validator=accepted_replay,
+            result_dir=result,
+            replay_rc=0,
+            wall_seconds=1,
+            stalled=False,
+            baseline=attempt,
+        )
+
+    if passes_on_retry:
+        run_with_baseline(config, measure)
+        stats = json.loads(published.read_text(encoding="utf-8"))
+        assert stats["ttft_s"]["p50"] == 0.89
+        assert stats["baseline_comparison"]["passed"] is True
+    else:
+        with pytest.raises(BaselineRegression, match="requires more than 10%"):
+            run_with_baseline(config, measure)
+        assert not published.exists()
+    assert attempts == [1, 2]
+    for number in attempts:
+        calibration = run.out / f"attempt-{number}" / "calibration.json"
+        stats = json.loads(calibration.read_text(encoding="utf-8"))
+        assert stats["ok"] is (passes_on_retry and number == 2)
+        assert stats["baseline_comparison"]["attempt"] == number
 
 
 @pytest.mark.parametrize("prefill_count", [0, 2], ids=["pd_merge", "pd_disagg"])

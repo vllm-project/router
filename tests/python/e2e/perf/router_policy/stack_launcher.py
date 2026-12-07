@@ -26,7 +26,7 @@ import signal
 import socket
 import subprocess
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -34,11 +34,10 @@ from uuid import uuid4
 import httpx
 import yaml
 
+from tests.python.e2e.perf.baseline import BaselineAttempt
 from tests.python.e2e.perf.router_policy.case_loader import (
     RouterPolicyCase,
     cell_run_suffix,
-    load_router_policy_case,
-    prepare_trace,
 )
 from tests.python.e2e.perf.binaries import preflight_router_bin
 from tests.python.e2e.perf.router_policy.log_summary import (
@@ -629,43 +628,27 @@ def snapshot(run: RouterPolicyStack, dest: Path, *, strict: bool = True) -> list
 
 
 def run_router_policy_cell(
-    case_file: Path,
+    case: RouterPolicyCase,
     *,
     replay_validator: ReplayValidator,
-    concurrency: int | None = None,
     out_dir: Path | None = None,
     run_suffix: str | None = None,
+    baseline: BaselineAttempt | None = None,
 ) -> Path:
-    """Start workers, router, and AgentX replay for one case JSON."""
+    """Start workers, router, and AgentX replay for one prepared case."""
 
     global _active
-    case_path = case_file.resolve()
-    os.environ["AGENTX_CASE_FILE"] = str(case_path)
+    os.environ["AGENTX_CASE_FILE"] = str(case.path.resolve())
     if run_suffix is None:
         run_suffix = cell_run_suffix()
     os.environ["AGENTX_RUN_SUFFIX"] = run_suffix
-    case = load_router_policy_case(case_path, concurrency=concurrency)
-    trace_dir = (
-        out_dir
-        if out_dir is not None
-        else case.perf_work_root / f"{case.id}-{run_suffix}"
-    )
-    case = replace(
-        case,
-        trace_path=prepare_trace(
-            case.trace_path,
-            out_dir=trace_dir,
-            trace_type=case.trace_type,
-            expected_sha256=case.trace_sha256,
-        ),
-    )
     run = open_cell(case, out_dir=out_dir)
     _active = run
     previous_handlers = {}
     try:
         for signum in (signal.SIGTERM, signal.SIGINT):
             previous_handlers[signum] = signal.signal(signum, interrupted)
-        _run_cell(run, replay_validator=replay_validator)
+        _run_cell(run, replay_validator=replay_validator, baseline=baseline)
     finally:
         _active = None
         for signum, handler in previous_handlers.items():
@@ -673,7 +656,12 @@ def run_router_policy_cell(
     return run.out
 
 
-def _run_cell(run: RouterPolicyStack, *, replay_validator: ReplayValidator) -> None:
+def _run_cell(
+    run: RouterPolicyStack,
+    *,
+    replay_validator: ReplayValidator,
+    baseline: BaselineAttempt | None,
+) -> None:
     case = run.case
     settle = float(os.environ.get("AGENTX_PORT_SETTLE_SEC", "2"))
     if settle > 0:
@@ -862,6 +850,7 @@ raise SystemExit(main(["vllm", *sys.argv[1:]]))
             wall_seconds=time.monotonic() - started,
             stalled=stalled,
             snapshot_errors=snapshot_errors,
+            baseline=baseline,
         )
     finally:
         cleanup(run)

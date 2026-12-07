@@ -411,6 +411,7 @@ def read_perf_settings(
     bench_tokens: int | None = None,
     bench_max_tokens: int | None = None,
     bench_timeout: float | None = None,
+    router_url: str | None = None,
 ) -> dict[str, Any]:
     """Merge case JSON bench fields with PERF_* / ROUTER_URL env (pytest perf)."""
     model = os.environ["MODEL"]
@@ -424,7 +425,7 @@ def read_perf_settings(
     default_max = bench_max_tokens if bench_max_tokens is not None else 64
     default_timeout = bench_timeout if bench_timeout is not None else 1800.0
     return {
-        "router_url": os.environ["ROUTER_URL"],
+        "router_url": os.environ["ROUTER_URL"] if router_url is None else router_url,
         "model": model,
         "model_dir": os.environ.get("MODEL_DIR", model),
         "tokens": tokens,
@@ -606,6 +607,10 @@ def hit_rate_file_tag(hit_rate: float) -> str:
     return str(hit_rate).replace(".", "")
 
 
+def wave_result_id(hit_rate: float, concurrency: int, requests: int) -> str:
+    return f"hit{hit_rate_file_tag(hit_rate)}_c{concurrency}_r{requests}"
+
+
 def maybe_write_result(
     settings: dict[str, Any],
     *,
@@ -621,8 +626,7 @@ def maybe_write_result(
     if not out_dir.is_absolute():
         out_dir = Path.cwd() / out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
-    name = f"hit{hit_rate_file_tag(hit_rate)}_c{concurrency}_r{requests}.json"
-    path = out_dir / name
+    path = out_dir / f"{wave_result_id(hit_rate, concurrency, requests)}.json"
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return path
 

@@ -49,6 +49,10 @@ model cache through `HF_HOME`; unset variables use each library's defaults.
 
 `<run_suffix>` is local time `YYYYMMDD_HHMMSS` (same format as grpc and l1_encode) unless you set **`AGENTX_RUN_SUFFIX`** (same suffix for all cells in one matrix, e.g. `export AGENTX_RUN_SUFFIX=20251029_171300`). The run directory is generated automatically from the case ID and run suffix.
 
+With an active baseline, each execution writes its attempts under a new
+`execution-<id>/` directory within the cell directory. A rerun with the same
+suffix gets its own attempt files and retains the earlier execution's artifacts.
+
 Prometheus snapshots are saved under `before/`, `after/`, and `metrics/<elapsed_seconds>/` (approximately every 60 seconds during replay). They are uploaded with the cell directory for diagnosis. Replay logging uses the shared process stdout tee; cleanup joins the reader thread before closing the log.
 
 Before replay, the cell runner **removes `result/`** if it already exists. The cell **fails if replay exit code ≠ 0**.
@@ -136,7 +140,8 @@ at least TTFT. Zero timings are valid. `latency_coverage` records `expected` and
 records the affected metrics in `incomplete_latency_metrics`, and prevents
 dashboard publication. The console diagnostic includes each actual/expected
 count; `calibration.json` retains the available samples for diagnosis. These
-are measurement-completeness checks with no performance thresholds.
+are measurement-completeness checks. See [baseline comparison](../README.md#baseline-comparison)
+for the optional performance checks and retry settings.
 Every applicable failure reason is printed as a separate `DIAGNOSTIC` line,
 including replay, measurement, completeness, KV-index, and final-snapshot errors.
 These checks apply to both merged and disaggregated cells. A replay with all
@@ -189,9 +194,8 @@ snapshot HTTP status codes before saving metrics.
 Counts and diagnostic errors are recorded in `router_policy_checks`. Missing,
 zero, or invalid required counters fail the cell before dashboard publication,
 even if every request succeeded. Index failures point to KV event subscriptions
-and the engine's `sha256_cbor` discovery contract (see #493). These are functional
-activity checks, with no latency thresholds or baseline comparisons. No extra
-replay requests or metric scrapes are added.
+and the engine's `sha256_cbor` discovery contract (see #493). The activity checks
+use the existing replay and metrics snapshots.
 
 The `prefill` block reports interval metrics computed once in
 `write_calibration()` from the existing `before/` and `after/` Prometheus
@@ -211,8 +215,8 @@ Counter label series are summed within each worker. The `local_cache_hit` and
 The counter definitions follow [vLLM 0.30.0](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/v1/metrics/stats.py).
 An aggregate is `null` if any contributing worker is unavailable. Zero counters
 stay zero; a hit rate with no queries or skew with no new tokens is `null`.
-These fields are report-only and do not add performance thresholds or affect
-the existing latency-validation gate. The result publisher copies the same
+These fields are report-only by default. A case can use `baseline_metrics` to
+set a required improvement on an aggregate. The result publisher copies the same
 `calibration.json`, including this block, without recomputing any metrics.
 
 The historical `cache_hit_rate` field remains the cumulative, all-worker cache
@@ -247,14 +251,16 @@ sessions, 36 requests) with `trace_type=agentX`, `/v1/completions`,
 and `gap_scale=0.002`. AgentInfer's `replay_agentX.yaml` supplies the matching
 token-ID replay settings. See [data provenance and reproduction](data/README.md).
 
-The shared cell launcher calls `prepare_trace()` before starting workers.
+The pytest runner prepares the trace once per cell before starting workers.
 PD cases verify `runtime.trace_sha256` against the bundled slice. Hashing
 normalizes CRLF to LF without rewriting the trace; other content changes still
 fail the digest check. Unpinned
 merged cases check the local file or download optional `TRACELAB_JSONL_URL`
-into the cell directory as `trace.jsonl`. This override does not affect the
-pinned PD cases. Downloads replace the cell's trace atomically, and failures
-stop the cell before GPU processes start. Local pytest runs use the same setup.
+as `trace.jsonl` beside the attempt directories, or directly in the cell
+directory for runs without active baselines. Every attempt reuses that file.
+Pinned PD cases always use the verified local trace. Downloads replace the
+cell's trace atomically, and failures stop the cell before GPU processes start.
+Local pytest runs use the same setup.
 
 Run the three PD scenarios with four CUDA GPUs that can hold the model,
 12 GiB of KV cache per GPU, and runtime overhead (for example, four L4s).
