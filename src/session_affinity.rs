@@ -3,10 +3,13 @@
 //! The module stores the worker for a session key. It calls the policy only
 //! when that pin is missing, expired, or the worker is gone. `kv_aware`,
 //! `sticky_least_loaded`, and the key-owner policies do not use it.
+//!
+//! A pin belongs to one worker registration. A worker removed and added again
+//! at the same URL is a new instance: its old pins neither match nor count.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::core::Worker;
@@ -20,21 +23,34 @@ pub enum AffinityOutcome {
     RetryBypass,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct SessionCounts<'a> {
-    counts: &'a HashMap<String, usize>,
+/// Live pins per worker registration, copied for one first pick.
+#[derive(Debug, Default)]
+pub struct SessionCounts {
+    counts: HashMap<usize, usize>,
 }
 
-impl<'a> SessionCounts<'a> {
-    pub fn get(self, url: &str) -> usize {
-        self.counts.get(url).copied().unwrap_or(0)
+impl SessionCounts {
+    pub fn get(&self, worker: &dyn Worker) -> usize {
+        self.counts.get(&instance(worker)).copied().unwrap_or(0)
     }
+}
+
+/// Address of one registered worker instance. Every pin holds a `Weak` to its
+/// worker, so a counted address is not reused by another worker.
+fn instance(worker: &dyn Worker) -> usize {
+    worker as *const dyn Worker as *const () as usize
 }
 
 #[derive(Debug)]
 struct Pin {
-    url: String,
+    worker: Weak<dyn Worker>,
     last_access: Instant,
+}
+
+impl Pin {
+    fn instance(&self) -> usize {
+        Weak::as_ptr(&self.worker) as *const () as usize
+    }
 }
 
 /// Per-key lock. `finish_session` sets `aborted` and takes the binder out of
@@ -51,7 +67,8 @@ struct Binder {
 #[derive(Debug, Default)]
 struct SessionStore {
     pins: HashMap<String, Pin>,
-    counts: HashMap<String, usize>,
+    /// Worker instance to its number of pins.
+    counts: HashMap<usize, usize>,
     /// One lock per key so two first requests for that key cannot both bind.
     binders: HashMap<String, Arc<Binder>>,
     /// Soonest deadline first. A sticky hit moves one entry; it does not scan pins.
@@ -177,12 +194,12 @@ impl SessionAffinity {
         )
     }
 
-    pub fn active_sessions(&self, url: &str) -> usize {
+    pub fn active_sessions(&self, worker: &dyn Worker) -> usize {
         self.store
             .lock()
             .unwrap()
             .counts
-            .get(url)
+            .get(&instance(worker))
             .copied()
             .unwrap_or(0)
     }
@@ -202,7 +219,7 @@ impl SessionAffinity {
                 store
                     .expiry
                     .remove(&(deadline(pin.last_access, self.ttl), key.clone()));
-                decrement(&mut store.counts, &pin.url);
+                decrement(&mut store.counts, pin.instance());
                 released += 1;
             }
             store.reindex(&key);
@@ -210,21 +227,23 @@ impl SessionAffinity {
         released
     }
 
+    /// Route one request. `first_pick` is the policy; it runs only when there
+    /// is no usable pin, outside the store lock. It gets live pin counts only
+    /// on a keyed request and only when `wants_session_counts`; otherwise it
+    /// ranks by its own signal.
     pub fn route<F>(
         &self,
         key: Option<&str>,
         workers: &[Arc<dyn Worker>],
         excluded: &[String],
-        rank_by_sessions: bool,
+        wants_session_counts: bool,
         first_pick: F,
     ) -> Option<(usize, AffinityOutcome)>
     where
-        F: FnOnce(SessionCounts<'_>) -> Option<usize>,
+        F: FnOnce(Option<&SessionCounts>) -> Option<usize>,
     {
         if !self.enabled {
-            let idx = first_pick(SessionCounts {
-                counts: &HashMap::new(),
-            })?;
+            let idx = first_pick(None)?;
             return Some((idx, AffinityOutcome::NoSession));
         }
         let Some(key) = key.filter(|key| !key.is_empty()) else {
@@ -232,14 +251,7 @@ impl SessionAffinity {
                 let mut store = self.store.lock().unwrap();
                 evict_expired(&mut store, self.ttl, Instant::now());
             }
-            // An unkeyed request never takes a pin. Only least_load reads a
-            // load here, and that load is the worker's in-flight count.
-            let loads = if rank_by_sessions {
-                worker_loads(workers)
-            } else {
-                HashMap::new()
-            };
-            let idx = first_pick(SessionCounts { counts: &loads })?;
+            let idx = first_pick(None)?;
             return Some((idx, AffinityOutcome::NoSession));
         };
 
@@ -251,42 +263,38 @@ impl SessionAffinity {
         let _bind = binder.lock.lock().unwrap();
 
         let now = Instant::now();
-        {
+        let (counts, had_pin) = {
             let mut store = self.store.lock().unwrap();
             evict_expired(&mut store, self.ttl, now);
-            if let Some(url) = live_url(&store, key, workers) {
-                if excluded.iter().any(|item| item == &url) {
-                    let counts = if rank_by_sessions {
-                        store.counts.clone()
-                    } else {
-                        HashMap::new()
-                    };
+            // finish_session ended this key while the request waited for the
+            // binder. A later request may already hold a new pin for it.
+            if binder.aborted.load(Ordering::Acquire) {
+                drop(store);
+                drop(_bind);
+                self.drop_unused_binder(key, binder);
+                let idx = first_pick(None)?;
+                return Some((idx, AffinityOutcome::NoSession));
+            }
+            let snapshot = |store: &SessionStore| {
+                wants_session_counts.then(|| SessionCounts {
+                    counts: store.counts.clone(),
+                })
+            };
+            if let Some(idx) = live_pin(&store, key, workers) {
+                if excluded.iter().any(|item| item == workers[idx].url()) {
+                    let counts = snapshot(&store);
                     drop(store);
-                    let idx = first_pick(SessionCounts { counts: &counts })?;
+                    let idx = first_pick(counts.as_ref())?;
                     return Some((idx, AffinityOutcome::RetryBypass));
                 }
-                if let Some(idx) = workers.iter().position(|worker| worker.url() == url) {
-                    touch(&mut store, key, self.ttl, now);
-                    return Some((idx, AffinityOutcome::StickyHit));
-                }
+                touch(&mut store, key, self.ttl, now);
+                return Some((idx, AffinityOutcome::StickyHit));
             }
-        }
+            (snapshot(&store), store.pins.contains_key(key))
+        };
 
-        let (counts, had_pin) = {
-            let store = self.store.lock().unwrap();
-            let counts = if rank_by_sessions {
-                store.counts.clone()
-            } else {
-                HashMap::new()
-            };
-            (counts, store.pins.contains_key(key))
-        };
-        let Some(idx) = first_pick(SessionCounts { counts: &counts }) else {
-            drop(_bind);
-            self.drop_unused_binder(key, binder);
-            return None;
-        };
-        let Some(url) = workers.get(idx).map(|worker| worker.url().to_string()) else {
+        let picked = first_pick(counts.as_ref());
+        let Some((idx, worker)) = picked.and_then(|idx| workers.get(idx).map(|w| (idx, w))) else {
             drop(_bind);
             self.drop_unused_binder(key, binder);
             return None;
@@ -294,7 +302,7 @@ impl SessionAffinity {
         // The abort flag and the insert share this lock. finish_session can
         // return while first_pick is still running; the request keeps this
         // worker, and the pin is not put back for the rest of the TTL.
-        if !self.store(&binder, key, &url, Instant::now()) {
+        if !self.insert_pin(&binder, key, worker, Instant::now()) {
             drop(_bind);
             self.drop_unused_binder(key, binder);
             return Some((idx, AffinityOutcome::NoSession));
@@ -310,7 +318,13 @@ impl SessionAffinity {
     }
 
     /// Returns false when `finish_session` already aborted this binder.
-    fn store(&self, binder: &Binder, key: &str, url: &str, now: Instant) -> bool {
+    fn insert_pin(
+        &self,
+        binder: &Binder,
+        key: &str,
+        worker: &Arc<dyn Worker>,
+        now: Instant,
+    ) -> bool {
         let mut store = self.store.lock().unwrap();
         if binder.aborted.load(Ordering::Acquire) {
             return false;
@@ -320,19 +334,19 @@ impl SessionAffinity {
                 .expiry
                 .remove(&(deadline(previous, self.ttl), key.to_string()));
         }
-        if let Some(previous) = store.pins.insert(
+        let current = instance(worker.as_ref());
+        let previous = store.pins.insert(
             key.to_string(),
             Pin {
-                url: url.to_string(),
+                worker: Arc::downgrade(worker),
                 last_access: now,
             },
-        ) {
-            if previous.url != url {
-                decrement(&mut store.counts, &previous.url);
-                *store.counts.entry(url.to_string()).or_insert(0) += 1;
+        );
+        if previous.as_ref().map(Pin::instance) != Some(current) {
+            if let Some(previous) = &previous {
+                decrement(&mut store.counts, previous.instance());
             }
-        } else {
-            *store.counts.entry(url.to_string()).or_insert(0) += 1;
+            *store.counts.entry(current).or_insert(0) += 1;
         }
         store
             .expiry
@@ -349,19 +363,12 @@ impl SessionAffinity {
     }
 }
 
-fn worker_loads(workers: &[Arc<dyn Worker>]) -> HashMap<String, usize> {
-    workers
-        .iter()
-        .map(|worker| (worker.url().to_string(), worker.load()))
-        .collect()
-}
-
-fn live_url(store: &SessionStore, key: &str, workers: &[Arc<dyn Worker>]) -> Option<String> {
+/// Index of the pinned registration among the candidates, if it is usable.
+fn live_pin(store: &SessionStore, key: &str, workers: &[Arc<dyn Worker>]) -> Option<usize> {
     let pin = store.pins.get(key)?;
-    let live = workers
-        .iter()
-        .any(|worker| worker.url() == pin.url && worker.is_healthy() && worker.is_available());
-    live.then(|| pin.url.clone())
+    workers.iter().position(|worker| {
+        instance(worker.as_ref()) == pin.instance() && worker.is_healthy() && worker.is_available()
+    })
 }
 
 fn deadline(last_access: Instant, ttl: Duration) -> Instant {
@@ -395,7 +402,7 @@ fn evict_expired(store: &mut SessionStore, ttl: Duration, now: Instant) {
             continue;
         }
         let pin = store.pins.remove(&key).expect("pin present");
-        decrement(&mut store.counts, &pin.url);
+        decrement(&mut store.counts, pin.instance());
         store.release_idle_binder(&key);
     }
 }
@@ -408,11 +415,11 @@ fn identity_of(pin: &str) -> String {
     unescape_segment(id)
 }
 
-fn decrement(counts: &mut HashMap<String, usize>, url: &str) {
-    if let Some(count) = counts.get_mut(url) {
+fn decrement(counts: &mut HashMap<usize, usize>, worker: usize) {
+    if let Some(count) = counts.get_mut(&worker) {
         *count = count.saturating_sub(1);
         if *count == 0 {
-            counts.remove(url);
+            counts.remove(&worker);
         }
     }
 }
@@ -449,7 +456,7 @@ mod tests {
         let affinity = SessionAffinity::hard(7200);
         let workers = pool(&["http://w0:8000", "http://w1:8000"]);
         let calls = AtomicUsize::new(0);
-        let pick = |_: SessionCounts<'_>| {
+        let pick = |_: Option<&SessionCounts>| {
             calls.fetch_add(1, Ordering::SeqCst);
             Some(1)
         };
@@ -464,7 +471,7 @@ mod tests {
             .unwrap();
         assert_eq!((second, outcome), (1, AffinityOutcome::StickyHit));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(affinity.active_sessions("http://w1:8000"), 1);
+        assert_eq!(affinity.active_sessions(workers[1].as_ref()), 1);
     }
 
     #[test]
@@ -491,9 +498,10 @@ mod tests {
             .unwrap();
         let (idx, _) = affinity
             .route(Some("b"), &workers, &[], true, |counts| {
+                let counts = counts.expect("a keyed miss sees pin counts");
                 let loads = vec![
-                    (0, counts.get("http://w0:8000")),
-                    (1, counts.get("http://w1:8000")),
+                    (0, counts.get(workers[0].as_ref())),
+                    (1, counts.get(workers[1].as_ref())),
                 ];
                 crate::policies::least_by_load(&loads)
             })
@@ -534,7 +542,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(affinity.finish_session("task-1"), 2);
-        assert_eq!(affinity.active_sessions("http://w0:8000"), 1);
+        assert_eq!(affinity.active_sessions(workers[0].as_ref()), 1);
         let (_idx, outcome) = affinity
             .route(Some("task-10"), &workers, &[], false, |_| {
                 panic!("task-10 was released")
@@ -576,12 +584,12 @@ mod tests {
             .unwrap();
         let (idx, _) = affinity
             .route(Some("b"), &workers, &[], true, |counts| {
-                assert_eq!(counts.get("http://w0:8000"), 0);
+                assert_eq!(counts.unwrap().get(workers[0].as_ref()), 0);
                 Some(1)
             })
             .unwrap();
         assert_eq!(idx, 1);
-        assert_eq!(affinity.active_sessions("http://w0:8000"), 0);
+        assert_eq!(affinity.active_sessions(workers[0].as_ref()), 0);
         let store = affinity.store.lock().unwrap();
         assert!(!store.binders.contains_key("a"));
         assert!(store.binders.contains_key("b"));
@@ -602,33 +610,25 @@ mod tests {
             .unwrap();
         assert_eq!((idx, outcome), (1, AffinityOutcome::Bind));
         assert_eq!(affinity.finish_session("task-1"), 2);
-        assert_eq!(affinity.active_sessions("http://w0:8000"), 0);
+        assert_eq!(affinity.active_sessions(workers[0].as_ref()), 0);
     }
 
     #[test]
-    fn unkeyed_request_uses_worker_load_not_pin_count() {
+    fn unkeyed_request_ranks_by_the_policy_signal() {
         let affinity = SessionAffinity::hard(7200);
         let workers = pool(&["http://w0:8000", "http://w1:8000"]);
-        for _ in 0..4 {
-            workers[1].increment_load();
-        }
         affinity
             .route(Some("chat"), &workers, &[], false, |_| Some(0))
             .unwrap();
         let (idx, outcome) = affinity
             .route(None, &workers, &[], true, |counts| {
-                let loads = vec![
-                    (0, counts.get("http://w0:8000")),
-                    (1, counts.get("http://w1:8000")),
-                ];
-                assert_eq!(loads[0].1, 0);
-                assert_eq!(loads[1].1, 4);
-                crate::policies::least_by_load(&loads)
+                assert!(counts.is_none());
+                Some(1)
             })
             .unwrap();
-        assert_eq!((idx, outcome), (0, AffinityOutcome::NoSession));
-        assert_eq!(affinity.active_sessions("http://w0:8000"), 1);
-        assert_eq!(affinity.active_sessions("http://w1:8000"), 0);
+        assert_eq!((idx, outcome), (1, AffinityOutcome::NoSession));
+        assert_eq!(affinity.active_sessions(workers[0].as_ref()), 1);
+        assert_eq!(affinity.active_sessions(workers[1].as_ref()), 0);
     }
 
     #[test]
@@ -650,9 +650,9 @@ mod tests {
         release.send(()).unwrap();
         let (idx, outcome) = placed.join().unwrap().unwrap();
         assert_eq!((idx, outcome), (0, AffinityOutcome::NoSession));
-        assert_eq!(affinity.active_sessions("http://w0:8000"), 0);
         {
             let store = affinity.store.lock().unwrap();
+            assert!(store.counts.is_empty());
             assert!(store.pins.is_empty());
             assert!(store.binders.is_empty());
         }
@@ -695,7 +695,8 @@ mod tests {
             .unwrap();
         assert_eq!((idx, outcome), (0, AffinityOutcome::StickyHit));
         assert_eq!(
-            affinity.active_sessions("http://w0:8000") + affinity.active_sessions("http://w1:8000"),
+            affinity.active_sessions(workers[0].as_ref())
+                + affinity.active_sessions(workers[1].as_ref()),
             200
         );
         assert_eq!(affinity.store.lock().unwrap().expiry.len(), 200);
@@ -726,7 +727,7 @@ mod tests {
             .route(Some(&other), &both, &[], false, |_| Some(1))
             .unwrap();
         assert_eq!(affinity.finish_session("task-1"), 2);
-        assert_eq!(affinity.active_sessions("http://w1:8000"), 1);
+        assert_eq!(affinity.active_sessions(both[1].as_ref()), 1);
         assert_eq!(affinity.finish_session("task-10"), 1);
     }
 
@@ -774,28 +775,25 @@ mod tests {
         assert_eq!(affinity.finish_session("ses"), 0);
         assert_eq!(affinity.finish_session("ses|sion"), 1);
         assert_eq!(affinity.finish_session("100%"), 1);
-        assert_eq!(affinity.active_sessions("http://w0:8000"), 0);
+        assert_eq!(affinity.active_sessions(workers[0].as_ref()), 0);
     }
 
     #[test]
-    fn picks_that_ignore_counts_do_not_allocate_them() {
+    fn picks_that_ignore_counts_do_not_get_them() {
         let affinity = SessionAffinity::hard(7200);
         let workers = pool(&["http://w0:8000", "http://w1:8000"]);
-        for _ in 0..4 {
-            workers[1].increment_load();
-        }
         affinity
             .route(Some("a"), &workers, &[], false, |_| Some(0))
             .unwrap();
         affinity
             .route(Some("b"), &workers, &[], false, |counts| {
-                assert_eq!(counts.get("http://w0:8000"), 0);
+                assert!(counts.is_none());
                 Some(1)
             })
             .unwrap();
         let (idx, outcome) = affinity
             .route(None, &workers, &[], false, |counts| {
-                assert_eq!(counts.get("http://w1:8000"), 0);
+                assert!(counts.is_none());
                 Some(0)
             })
             .unwrap();
@@ -833,7 +831,7 @@ mod tests {
         assert_eq!(affinity.finish_session("task-1:lead"), 4);
         assert_eq!(affinity.finish_session("task-1"), 2);
         assert_eq!(affinity.finish_session("task-1"), 0);
-        assert_eq!(affinity.active_sessions("http://w0:8000"), 1008);
+        assert_eq!(affinity.active_sessions(workers[0].as_ref()), 1008);
         assert_index_matches(&affinity);
         let store = affinity.store.lock().unwrap();
         for id in ["task-10", "task-1;x", "task-1-a", "task-"] {
@@ -889,8 +887,8 @@ mod tests {
         release.send(()).unwrap();
         let (idx, outcome) = finished.join().unwrap().unwrap();
         assert_eq!((idx, outcome), (0, AffinityOutcome::NoSession));
-        assert_eq!(affinity.active_sessions("http://w0:8000"), 0);
-        assert_eq!(affinity.active_sessions("http://w1:8000"), 1);
+        assert_eq!(affinity.active_sessions(workers[1].as_ref()), 1);
+        assert_eq!(affinity.store.lock().unwrap().counts.len(), 1);
         assert_index_matches(&affinity);
         let (idx, outcome) = affinity
             .route(Some("task-1"), &workers, &[], false, |_| {
@@ -898,5 +896,83 @@ mod tests {
             })
             .unwrap();
         assert_eq!((idx, outcome), (1, AffinityOutcome::StickyHit));
+    }
+
+    #[test]
+    fn a_worker_replaced_at_the_same_url_does_not_inherit_its_pins() {
+        let affinity = SessionAffinity::hard(7200);
+        let old = pool(&["http://w0:8000", "http://w1:8000"]);
+        affinity
+            .route(Some("a"), &old, &[], false, |_| Some(0))
+            .unwrap();
+        affinity
+            .route(Some("b"), &old, &[], false, |_| Some(0))
+            .unwrap();
+        let replaced = vec![pool(&["http://w0:8000"]).remove(0), Arc::clone(&old[1])];
+        assert_eq!(affinity.active_sessions(replaced[0].as_ref()), 0);
+        let (idx, outcome) = affinity
+            .route(Some("c"), &replaced, &[], true, |counts| {
+                assert_eq!(counts.unwrap().get(replaced[0].as_ref()), 0);
+                Some(1)
+            })
+            .unwrap();
+        assert_eq!((idx, outcome), (1, AffinityOutcome::Bind));
+        let (idx, outcome) = affinity
+            .route(Some("a"), &replaced, &[], false, |_| Some(0))
+            .unwrap();
+        assert_eq!((idx, outcome), (0, AffinityOutcome::Rebind));
+        assert_eq!(affinity.active_sessions(replaced[0].as_ref()), 1);
+        assert_eq!(affinity.active_sessions(old[0].as_ref()), 1);
+        assert_eq!(affinity.finish_session("b"), 1);
+        assert_eq!(affinity.active_sessions(old[0].as_ref()), 0);
+        assert_index_matches(&affinity);
+    }
+
+    #[test]
+    fn a_request_waiting_through_finish_does_not_touch_the_next_pin() {
+        let affinity = Arc::new(SessionAffinity::hard(7200));
+        let workers = pool(&["http://w0:8000", "http://w1:8000"]);
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let (running, pool_a) = (Arc::clone(&affinity), workers.clone());
+        let picking = std::thread::spawn(move || {
+            running.route(Some("task-1"), &pool_a, &[], false, |_| {
+                entered.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Some(0)
+            })
+        });
+        entered_rx.recv().unwrap();
+        let (waiting, pool_b) = (Arc::clone(&affinity), workers.clone());
+        let waiter = std::thread::spawn(move || {
+            waiting.route(Some("task-1"), &pool_b, &[], false, |_| Some(0))
+        });
+        // The map, the running pick, and the waiter each hold this binder.
+        while Arc::strong_count(&affinity.store.lock().unwrap().binders["task-1"]) < 3 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        affinity.finish_session("task-1");
+        let (idx, outcome) = affinity
+            .route(Some("task-1"), &workers, &[], false, |_| Some(1))
+            .unwrap();
+        assert_eq!((idx, outcome), (1, AffinityOutcome::Bind));
+        let bound_at = affinity.store.lock().unwrap().pins["task-1"].last_access;
+        std::thread::sleep(Duration::from_millis(20));
+        release.send(()).unwrap();
+        assert_eq!(
+            picking.join().unwrap().unwrap(),
+            (0, AffinityOutcome::NoSession)
+        );
+        assert_eq!(
+            waiter.join().unwrap().unwrap(),
+            (0, AffinityOutcome::NoSession)
+        );
+        assert_eq!(
+            affinity.store.lock().unwrap().pins["task-1"].last_access,
+            bound_at
+        );
+        assert_eq!(affinity.active_sessions(workers[1].as_ref()), 1);
+        assert_eq!(affinity.active_sessions(workers[0].as_ref()), 0);
+        assert_index_matches(&affinity);
     }
 }

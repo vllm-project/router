@@ -217,8 +217,9 @@ struct CliArgs {
     #[arg(long, default_value = "off", value_parser = ["off", "hard"])]
     session_affinity: String,
 
-    /// Idle seconds before a hard session pin is forgotten.
-    #[arg(long, default_value_t = 7200, value_parser = clap::value_parser!(u64).range(1..=31_536_000))]
+    /// Idle seconds before a hard session pin is forgotten. Bounded to
+    /// 1..=31536000 by config validation, only when `--session-affinity hard`.
+    #[arg(long, default_value_t = 7200)]
     session_affinity_ttl_secs: u64,
     /// Static KV event publishers for regular kv_aware workers.
     #[arg(long = "kv-event-source", action = ArgAction::Append, value_name = "WORKER_URL=ENDPOINT[,ENDPOINT...]")]
@@ -1030,6 +1031,29 @@ mod tests {
         assert_eq!(args.prefill_policy.as_deref(), Some("kv_aware"));
         assert_eq!(args.decode_policy.as_deref(), Some("kv_aware"));
         assert_eq!(args.kv_aware_session_affinity_ttl_secs, Some(1800));
+    }
+
+    #[test]
+    fn session_affinity_ttl_is_bounded_only_in_hard_mode() {
+        let config = |mode: &str, ttl: &str| {
+            CliArgs::try_parse_from([
+                "vllm-router",
+                "--worker-urls",
+                "http://127.0.0.1:8000",
+                "--session-affinity",
+                mode,
+                "--session-affinity-ttl-secs",
+                ttl,
+            ])
+            .unwrap()
+            .to_router_config(vec![])
+            .unwrap()
+        };
+        config("off", "0").validate().unwrap();
+        config("off", "31536001").validate().unwrap();
+        config("hard", "31536000").validate().unwrap();
+        assert!(config("hard", "0").validate().is_err());
+        assert!(config("hard", "31536001").validate().is_err());
     }
 
     #[test]
