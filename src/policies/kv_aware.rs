@@ -2536,8 +2536,31 @@ impl KvAwareOps for KvAwarePolicy {
             additional_tokens.push(additional);
             loads.push(occupancy.saturating_add(usize::try_from(additional).unwrap_or(usize::MAX)));
         }
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            // The Decode decision in one line: the marginal context the index
+            // predicts for each candidate, plus the projected load the ranking
+            // uses. Compare `additional` with the engine's own
+            // `num_tokens - num_computed_tokens` to audit the estimate.
+            let candidates: Vec<_> = workers
+                .iter()
+                .enumerate()
+                .map(|(index, worker)| {
+                    let occupancy = worker.load();
+                    (worker.url(), occupancy, loads[index] - occupancy, loads[index])
+                })
+                .collect();
+            tracing::debug!(
+                candidates = ?candidates,
+                "decode context prices (url, occupancy, additional, projected)"
+            );
+        }
         let Some(session) = session.filter(|_| self.session_affinity_enabled()) else {
             let index = self.pick_decode(&loads, &additional_tokens)?;
+            tracing::debug!(
+                chosen = workers.get(index).map(|worker| worker.url()),
+                additional = additional_tokens.get(index).copied(),
+                "decode pick"
+            );
             return Some(StagePick {
                 index,
                 outcome: "no_session",

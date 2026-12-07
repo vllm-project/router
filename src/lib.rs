@@ -237,9 +237,17 @@ fn attach_kv_index(
             static_kv_event_sources,
             kv_index: Some(Box::new(kv_index)),
         }),
-        _ => Err(config::ConfigError::ValidationFailed {
-            reason: "kv_index_config requires the kv_aware policy".to_string(),
-        }),
+        // A placement index only matters to a policy that reads placement.
+        // Selecting another policy is a legitimate way to A/B plain load
+        // balancing, so say what was ignored instead of refusing to start.
+        other => {
+            tracing::warn!(
+                policy = ?other,
+                "kv-index-config is set but no stage policy is kv_aware; \
+                 running on the in-process index"
+            );
+            Ok(other)
+        }
     }
 }
 

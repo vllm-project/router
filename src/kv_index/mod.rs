@@ -9,6 +9,7 @@ pub use config::backend::{
     KvIndexBackend, KvIndexConfig,
 };
 pub use index_port::{ExternalPlacementIndex, PublisherKind, SourceRegistration};
+pub use provider::ConductorRuntime;
 pub mod request_hash;
 mod routing_provider;
 pub use routing_provider::TieredMatchProvider;

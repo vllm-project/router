@@ -93,35 +93,6 @@ pub struct ConductorBackendConfig {
     /// `None` disables the breaker around `/query`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub circuit_breaker: Option<CircuitBreakerSettings>,
-    /// Shared-pool event sources (Mooncake Store masters).
-    ///
-    /// A pool's residency is published by the Store master, not by a vLLM
-    /// worker, so the router cannot discover it. Leaving this empty is a valid
-    /// deployment: routing still works on engine-local tiers, but a
-    /// `cpu_share` hit never earns credit because the Conductor never learns
-    /// what the pool holds.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub shared_sources: Vec<SharedSourceConfig>,
-}
-
-/// One shared-pool publisher the router registers with the Conductor.
-///
-/// The context must match the engines that wrote the keys: the Conductor files
-/// these events under `(tenant, model, block_size)`, and an event that lands in
-/// a context no query reads is silently invisible.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SharedSourceConfig {
-    /// `tcp://host:port` the Store master publishes KV events on
-    /// (`--kv_events_bind_endpoint` on the master).
-    pub endpoint: String,
-    /// Model name shared with the engines.
-    pub model: String,
-    /// Engine block size shared with the engines.
-    pub block_size: u32,
-    /// Optional ROUTER replay endpoint the master exposes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replay_endpoint: Option<String>,
 }
 
 /// Request-path and control-path budgets, kept separate because a `/register`
@@ -297,32 +268,6 @@ impl ConductorBackendConfig {
         if let Some(hash) = &self.hash {
             hash.validate()?;
         }
-        {
-            let mut endpoints = std::collections::HashSet::new();
-            for shared in &self.shared_sources {
-                if shared.endpoint.trim().is_empty() {
-                    return Err("conductor.shared_sources[].endpoint must not be empty".to_string());
-                }
-                if !endpoints.insert(shared.endpoint.as_str()) {
-                    return Err(format!(
-                        "conductor.shared_sources lists endpoint {:?} twice",
-                        shared.endpoint
-                    ));
-                }
-                if shared.model.trim().is_empty() {
-                    return Err(format!(
-                        "conductor.shared_sources {:?} needs the model the pool's keys belong to",
-                        shared.endpoint
-                    ));
-                }
-                if shared.block_size == 0 {
-                    return Err(format!(
-                        "conductor.shared_sources {:?} needs the engines' block_size",
-                        shared.endpoint
-                    ));
-                }
-            }
-        }
         if let Some(breaker) = &self.circuit_breaker {
             if breaker.max_failures == 0 {
                 return Err(
@@ -427,7 +372,6 @@ mod tests {
                 evidence_ttl_ms: default_evidence_ttl_ms(),
                 hash: None,
                 circuit_breaker: None,
-                shared_sources: Vec::new(),
             }),
         }
     }
@@ -549,54 +493,6 @@ mod tests {
         conductor.timeouts_ms.register = 1000;
         conductor.evidence_ttl_ms = 1000;
         assert!(config.validate().is_err());
-    }
-
-    /// A shared-pool master without a context is worse than absent: its events
-    /// would be filed under a context no query reads, so routing would keep
-    /// missing the pool with no error anywhere.
-    #[test]
-    fn shared_sources_need_a_complete_context() {
-        let with = |shared: Vec<SharedSourceConfig>| {
-            let mut config = minimal(KvIndexBackend::Conductor);
-            config.conductor.as_mut().unwrap().shared_sources = shared;
-            config
-        };
-        let good = SharedSourceConfig {
-            endpoint: "tcp://store:9100".to_string(),
-            model: "m".to_string(),
-            block_size: 16,
-            replay_endpoint: None,
-        };
-        assert!(with(vec![good.clone()]).validate().is_ok());
-
-        for (label, source) in [
-            (
-                "empty endpoint",
-                SharedSourceConfig {
-                    endpoint: String::new(),
-                    ..good.clone()
-                },
-            ),
-            (
-                "empty model",
-                SharedSourceConfig {
-                    model: String::new(),
-                    ..good.clone()
-                },
-            ),
-            (
-                "zero block",
-                SharedSourceConfig {
-                    block_size: 0,
-                    ..good.clone()
-                },
-            ),
-        ] {
-            let error = with(vec![source]).validate().unwrap_err();
-            assert!(error.contains("shared_sources"), "{label}: {error}");
-        }
-        let error = with(vec![good.clone(), good]).validate().unwrap_err();
-        assert!(error.contains("twice"), "{error}");
     }
 
     /// The document round-trips, so `--kv-index-config` can be emitted by a
