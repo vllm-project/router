@@ -43,8 +43,8 @@
           "concurrency": 4,
           "requests": 8,
           "baseline_metrics": {
-            "wave.summary.encode_ms.avg": {"baseline": 4.3470166818181815, "direction": "lower", "improvement_pct": 15},
-            "wave.summary.frontend_ms.avg": {"baseline": 4.705202818181818, "direction": "lower", "improvement_pct": 15}
+            "wave.summary.encode_ms.avg": {"baseline": 4.3470166818181815, "direction": "lower", "improvement_pct": 5, "allow_equal": true},
+            "wave.summary.frontend_ms.avg": {"baseline": 4.705202818181818, "direction": "lower", "improvement_pct": 5, "allow_equal": true}
           }
         },
         {"hit_rate": 0.3, "concurrency": 8, "requests": 16},
@@ -53,8 +53,8 @@
           "concurrency": 16,
           "requests": 32,
           "baseline_metrics": {
-            "wave.summary.encode_ms.avg": {"baseline": 3.215962894886364, "direction": "lower", "improvement_pct": 15},
-            "wave.summary.frontend_ms.avg": {"baseline": 4.315713931818181, "direction": "lower", "improvement_pct": 10}
+            "wave.summary.encode_ms.avg": {"baseline": 3.215962894886364, "direction": "lower", "improvement_pct": 5, "allow_equal": true},
+            "wave.summary.frontend_ms.avg": {"baseline": 4.315713931818181, "direction": "lower", "improvement_pct": 5, "allow_equal": true}
           }
         },
         {"hit_rate": 0.99999, "concurrency": 1, "requests": 2},

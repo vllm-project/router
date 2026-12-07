@@ -75,8 +75,9 @@ Hit rates `0`, `0.30`, and `0.99999`. Concurrency `1`, `4`, `8`, and `16` (reque
 
 Pytest asserts the reuse band and request completion. Configured L1 On waves also
 check mean Encode and Frontend against the fixed historical L1 Off reference for
-the matching workload. L1 Off must report `encode_reuse` 0. The On arm must log
-`L1 enabled`. `L1 disabled for this model` fails the On arm.
+the matching workload. At hit rate 0.30 and concurrency 4 or 16, both means must
+be at least 5% below their references. L1 Off must report `encode_reuse` 0. The
+On arm must log `L1 enabled`. `L1 disabled for this model` fails the On arm.
 
 After the prompt is rendered, read `prompt_tokens` in the summary. If the worker rejects the prompt, raise `--max-model-len` and `--max-num-batched-tokens` in `cases/qwen3_16k.json`. Do not set them to 16384. Drop `--default-chat-template-kwargs` if this checkpoint's template does not use `enable_thinking`. A text Qwen does not need `--language-model-only`; set `L1_LANGUAGE_MODEL_ONLY=1` only for a VL checkpoint.
 

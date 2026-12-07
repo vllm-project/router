@@ -27,6 +27,7 @@ class MetricBaseline:
     baseline: float
     direction: str
     improvement_pct: float
+    allow_equal: bool = False
 
 
 @dataclass(frozen=True)
@@ -69,8 +70,15 @@ class BaselineConfig:
                 raise ValueError(
                     f"{label}.improvement_pct must be at least -100 for 'higher'"
                 )
+            allow_equal = config.get("allow_equal", False)
+            if type(allow_equal) is not bool:
+                raise ValueError(f"{label}.allow_equal must be a boolean")
             if baseline is not None:
-                metrics.append(MetricBaseline(metric, baseline, direction, improvement))
+                metrics.append(
+                    MetricBaseline(
+                        metric, baseline, direction, improvement, allow_equal
+                    )
+                )
         return cls(retry, tuple(metrics))
 
 
@@ -133,17 +141,22 @@ class BaselineAttempt:
                 if metric.direction == "lower":
                     delta = -delta
                 improvement = delta * 100 / reference
-                passed = improvement > Decimal(str(metric.improvement_pct))
+                target = Decimal(str(metric.improvement_pct))
+                passed = improvement > target or (
+                    metric.allow_equal and improvement == target
+                )
                 if not passed:
+                    comparison = "at least" if metric.allow_equal else "more than"
                     failures.append(
                         f"{metric.path}={actual:g} (baseline {metric.baseline:g}) "
-                        f"improved by {improvement:.6g}%, requires more than "
+                        f"improved by {improvement:.6g}%, requires {comparison} "
                         f"{metric.improvement_pct:g}%"
                     )
             comparisons[metric.path] = {
                 "baseline": metric.baseline,
                 "direction": metric.direction,
                 "required_improvement_pct": metric.improvement_pct,
+                "allow_equal": metric.allow_equal,
                 "actual": actual,
                 "actual_improvement_pct": None
                 if improvement is None
