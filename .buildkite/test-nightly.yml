@@ -16,7 +16,7 @@ steps:
           AGENTX_CELL_GAP_SEC: "${AGENTX_CELL_GAP_SEC:-15}"
           AGENTX_PORT_SETTLE_SEC: "${AGENTX_PORT_SETTLE_SEC:-5}"
         command: |
-          source .buildkite/scripts/setup_router_policy_model.sh
+          . .buildkite/scripts/setup_router_policy_model.sh
           python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py -k 'pd_merge and c8'
         # Performance JSON for the dashboard, plus the cell files used to diagnose a run.
         artifact_paths:
