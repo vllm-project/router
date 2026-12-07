@@ -1114,6 +1114,7 @@ impl PdRouterBase {
 
     /// Register a replacement and notify the policy registry in lifecycle tests.
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn register_and_notify(&self, worker_arc: Arc<dyn Worker>) {
         self.worker_registry
             .register_with_notification(worker_arc, |worker, previous| {

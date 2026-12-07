@@ -212,6 +212,7 @@ impl CacheAwarePolicy {
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn has_worker(&self, worker: &dyn Worker) -> bool {
         self.trees
             .get(normalize_model_key(worker.model_id()))

@@ -352,11 +352,13 @@ impl EngineFrontend {
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn seed_test_channel(&self, worker_url: &str) {
         self.grpc.seed_test_channel(worker_url);
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn has_test_channel(&self, worker_url: &str) -> bool {
         self.grpc.has_test_channel(worker_url)
     }

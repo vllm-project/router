@@ -132,6 +132,7 @@ impl PdKvState {
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn pause_before_detach_for_test(
         client: reqwest::Client,
     ) -> (

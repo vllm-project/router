@@ -266,6 +266,7 @@ impl GrpcEngineBackend {
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn seed_test_channel(&self, worker_url: &str) {
         let uri = grpc_connect_uri(worker_url).unwrap();
         let channel = Channel::from_shared(uri.clone()).unwrap().connect_lazy();
@@ -273,6 +274,7 @@ impl GrpcEngineBackend {
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn has_test_channel(&self, worker_url: &str) -> bool {
         self.clients
             .contains_key(&grpc_connect_uri(worker_url).unwrap())
