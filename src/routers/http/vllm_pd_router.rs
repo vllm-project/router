@@ -511,17 +511,22 @@ impl VllmPDRouter {
             bootstrap_addr,
             MOONCAKE_STARTUP_BOOTSTRAP_RETRIES,
             None,
+            &[],
         )
         .await
     }
 
     /// `query_mooncake_bootstrap` with an explicit retry budget and per-request
-    /// timeout, for callers that must not block for the startup budget.
+    /// timeout, for callers that must not block for the startup budget. A 200
+    /// response missing any of `expected_dp_ranks` is a retryable failure, so
+    /// a mid-startup bootstrap server cannot publish a worker with unusable
+    /// metadata for the ranks it did not report.
     async fn query_mooncake_bootstrap_with_retries(
         client: &reqwest::Client,
         bootstrap_addr: &str,
         max_retries: u32,
         request_timeout: Option<Duration>,
+        expected_dp_ranks: &[usize],
     ) -> Result<HashMap<usize, String>, String> {
         let url = format!("{}/query", bootstrap_addr);
         let mut backoff_secs = 1u64;
@@ -569,6 +574,28 @@ impl VllmPDRouter {
                                 .to_string();
                             dp_engine_ids.insert(dp_rank, engine_id);
                         }
+                    }
+                    let missing: Vec<String> = expected_dp_ranks
+                        .iter()
+                        .filter(|rank| !dp_engine_ids.contains_key(*rank))
+                        .map(|rank| rank.to_string())
+                        .collect();
+                    if !missing.is_empty() {
+                        if attempt == max_retries {
+                            return Err(format!(
+                                "Mooncake bootstrap query to {} still missing dp rank(s) {} after {} attempts",
+                                url,
+                                missing.join(", "),
+                                max_retries
+                            ));
+                        }
+                        warn!(
+                            "Mooncake bootstrap query attempt {}/{} to {} missing dp rank(s) {}, retrying in {}s",
+                            attempt, max_retries, url, missing.join(", "), backoff_secs
+                        );
+                        tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                        backoff_secs = (backoff_secs * 2).min(10);
+                        continue;
                     }
                     info!(
                         "Queried Mooncake bootstrap at {}: {} dp ranks found",
@@ -956,13 +983,15 @@ impl VllmPDRouter {
     }
 
     /// Query a dynamically added prefill's Mooncake bootstrap server,
-    /// mirroring the static `--prefill` initialization path. Lock-free: the
-    /// retried query is slow and must not run under the metadata table's
-    /// write lock.
+    /// mirroring the static `--prefill` initialization path. The response
+    /// must cover every rank in `expected_dp_ranks`; a partial response is
+    /// retried and never installed. Lock-free: the retried query is slow
+    /// and must not run under the metadata table's write lock.
     async fn query_mooncake_registration(
         &self,
         url: &str,
         bootstrap_port: Option<u16>,
+        expected_dp_ranks: &[usize],
     ) -> Result<MooncakeRegistration, String> {
         let bootstrap_port = bootstrap_port.unwrap_or(MOONCAKE_DEFAULT_BOOTSTRAP_PORT);
         let (base_url, bootstrap_addr) = Self::mooncake_prefill_target(url, bootstrap_port)?;
@@ -971,6 +1000,7 @@ impl VllmPDRouter {
             &bootstrap_addr,
             MOONCAKE_RUNTIME_BOOTSTRAP_RETRIES,
             Some(MOONCAKE_RUNTIME_BOOTSTRAP_TIMEOUT),
+            expected_dp_ranks,
         )
         .await?;
         Ok(MooncakeRegistration {
@@ -3535,10 +3565,16 @@ impl VllmPDRouter {
         // A prefill without bootstrap info cannot supply those params, but
         // health remains the membership gate: a failed query keeps the
         // worker with a loud error.
+        // The bootstrap response must cover every rank this server will
+        // publish; a partial response is retried, not installed.
+        let expected_dp_ranks = PdRouterBase::prepared_dp_ranks(&prepared);
         let registration = if matches!(self.kv_connector, KvConnector::Mooncake) {
             // Query without holding the table lock: the retried bootstrap
             // query is slow and must not block metadata readers.
-            match self.query_mooncake_registration(&url, bootstrap_port).await {
+            match self
+                .query_mooncake_registration(&url, bootstrap_port, &expected_dp_ranks)
+                .await
+            {
                 Ok(registration) => Some(registration),
                 Err(e) => {
                     error!(
@@ -4468,6 +4504,33 @@ mod tests {
         (port, failing)
     }
 
+    /// A bootstrap server whose first `partial_count` queries return
+    /// `partial` and later queries return `complete`, plus a counter of
+    /// served queries, so tests can pin retry-on-partial behavior.
+    async fn spawn_sequenced_mooncake_bootstrap(
+        partial: &'static str,
+        partial_count: usize,
+        complete: &'static str,
+    ) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let served = Arc::new(AtomicUsize::new(0));
+        let counter = served.clone();
+        let url = spawn_test_server(axum::Router::new().route(
+            "/query",
+            axum::routing::get(move || {
+                let counter = counter.clone();
+                async move {
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    let body = if n < partial_count { partial } else { complete };
+                    (axum::http::StatusCode::OK, body.to_string())
+                }
+            }),
+        ))
+        .await;
+        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        (port, served)
+    }
+
     /// A bootstrap server reporting two DP ranks whose engine IDs switch
     /// from `engine-*` to `fresh-*` once the flag is set, so a test can tell
     /// a replacement's fresh registration from the retired one.
@@ -5159,6 +5222,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mooncake_partial_bootstrap_response_retried_until_complete() {
+        // Review follow-up: a 200 response reporting only some of the
+        // prepared DP ranks counted as success, so the router skipped its
+        // remaining retries and published the worker without usable
+        // metadata for the missing ranks. A partial response is now a
+        // retryable failure.
+        let worker_url = spawn_mock_prefill_worker_dp2().await;
+        let rank1 = format!("{worker_url}@1");
+        let (bootstrap_port, served) = spawn_sequenced_mooncake_bootstrap(
+            r#"{"0": {"engine_id": "engine-0"}}"#,
+            1,
+            r#"{"0": {"engine_id": "engine-0"}, "1": {"engine_id": "engine-1"}}"#,
+        )
+        .await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+        router
+            .add_prefill_server(rank1, Some(bootstrap_port))
+            .await
+            .unwrap();
+
+        assert!(
+            served.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "a partial response must be retried, not installed"
+        );
+        assert_eq!(
+            router
+                .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
+                .map(|(_, engine)| engine),
+            Some("engine-1".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn mooncake_empty_bootstrap_response_retries_then_fails_open() {
+        // Review follow-up: a 200 with an empty rank map also counted as
+        // success and skipped the retries; it now consumes the retry budget
+        // and, if it never completes, is treated like a failed query: the
+        // worker still joins fail-open with no metadata.
+        let worker_url = spawn_mock_prefill_worker().await;
+        let (bootstrap_port, served) =
+            spawn_sequenced_mooncake_bootstrap("{}", usize::MAX, "{}").await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+        router
+            .add_prefill_server(worker_url.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            served.load(std::sync::atomic::Ordering::SeqCst),
+            MOONCAKE_RUNTIME_BOOTSTRAP_RETRIES as usize,
+            "an empty response must consume the retry budget"
+        );
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), None)
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn mooncake_runtime_bootstrap_query_is_bounded() {
         // A bootstrap socket that accepts but never responds must not hold
         // the query for the shared client's request timeout (30 minutes by
@@ -5184,6 +5309,7 @@ mod tests {
             &bootstrap_addr,
             1,
             Some(Duration::from_secs(1)),
+            &[],
         )
         .await;
         let elapsed = started.elapsed();
