@@ -4130,16 +4130,26 @@ mod tests {
         }
     }
 
-    async fn completion_response_fixture() -> CompletionResponseFixture {
+    struct CompletionBackend {
+        worker: Arc<dyn Worker>,
+        responses: tokio::sync::mpsc::UnboundedSender<Response>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    // A controllable HTTP backend shared by raw-completion and recovery tests.
+    // Responses are queued for serial requests; concurrent requests would need
+    // per-request reply channels instead of this shared response queue.
+    async fn completion_backend<T: Send + 'static>(
+        metadata: impl FnOnce(&str) -> axum::Router,
+        captured: tokio::sync::mpsc::UnboundedSender<T>,
+        capture: impl Fn(bytes::Bytes) -> T + Clone + Send + Sync + 'static,
+    ) -> CompletionBackend {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
-            format!("http://{}", listener.local_addr().unwrap()),
-            WorkerType::Regular,
-        ));
-        let (captured, requests) = tokio::sync::mpsc::unbounded_channel();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular));
         let (responses, pending) = tokio::sync::mpsc::unbounded_channel::<Response>();
         let pending = Arc::new(tokio::sync::Mutex::new(pending));
-        let app = axum::Router::new()
+        let app = metadata(&url)
             .route(
                 "/v1/completions/render",
                 axum::routing::post(|| async { StatusCode::SERVICE_UNAVAILABLE }),
@@ -4147,23 +4157,35 @@ mod tests {
             .route(
                 "/v1/completions",
                 axum::routing::post(move |body: bytes::Bytes| {
-                    let (captured, pending) = (captured.clone(), pending.clone());
+                    let (captured, pending, capture) =
+                        (captured.clone(), pending.clone(), capture.clone());
                     async move {
-                        captured.send(body).unwrap();
+                        assert!(captured.send(capture(body)).is_ok());
                         pending.lock().await.recv().await.unwrap()
                     }
                 }),
             );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        CompletionBackend {
+            worker,
+            responses,
+            server,
+        }
+    }
+
+    async fn completion_response_fixture() -> CompletionResponseFixture {
+        let (captured, requests) = tokio::sync::mpsc::unbounded_channel();
+        let backend =
+            completion_backend(|_| axum::Router::new(), captured, std::convert::identity).await;
         let mut router = create_test_kv_router();
-        router.worker_registry.register(worker.clone());
+        router.worker_registry.register(backend.worker.clone());
         router.retry_config.max_retries = 0;
         CompletionResponseFixture {
             router: Arc::new(router),
-            worker,
+            worker: backend.worker,
             requests,
-            responses,
-            server,
+            responses: backend.responses,
+            server: backend.server,
         }
     }
 
@@ -4265,6 +4287,10 @@ mod tests {
             let socket = |kind| {
                 let socket = context.socket(kind).unwrap();
                 socket.set_linger(0).unwrap();
+                if kind == zmq::XPUB {
+                    // See replacement subscriptions even while the old pipe is closing.
+                    socket.set_xpub_verbose(true).unwrap();
+                }
                 socket.bind("tcp://127.0.0.1:*").unwrap();
                 socket
             };
@@ -4284,6 +4310,12 @@ mod tests {
         }
 
         async fn replay_request(&self, start: u64) -> Vec<Vec<u8>> {
+            let (received_start, request) = self.recv_replay_request().await;
+            assert_eq!(received_start, start);
+            request
+        }
+
+        async fn recv_replay_request(&self) -> (u64, Vec<Vec<u8>>) {
             let request = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     match self.replay.recv_multipart(zmq::DONTWAIT) {
@@ -4297,8 +4329,10 @@ mod tests {
             })
             .await
             .unwrap();
-            assert_eq!(request.last().unwrap(), &start.to_be_bytes());
-            request
+            assert_eq!(request.len(), 3);
+            assert!(request[1].is_empty());
+            let start = u64::from_be_bytes(request[2].as_slice().try_into().unwrap());
+            (start, request)
         }
 
         fn reply(&self, request: &[Vec<u8>], topic: &str, frames: &[(i64, &[u8])]) {
@@ -4318,17 +4352,18 @@ mod tests {
             }
         }
 
-        async fn bootstrap(&self, topic: &str) {
-            let mut subscription = None;
-            wait_for_kv(|| {
-                subscription = self.live.recv_bytes(zmq::DONTWAIT).ok();
-                subscription.is_some()
+        async fn subscribed(&self, topic: &str) {
+            let expected = [b"\x01".as_slice(), topic.as_bytes()].concat();
+            wait_for_kv(|| match self.live.recv_bytes(zmq::DONTWAIT) {
+                Ok(subscription) => subscription == expected,
+                Err(zmq::Error::EAGAIN) => false,
+                Err(error) => panic!("KV subscription: {error}"),
             })
             .await;
-            assert_eq!(
-                subscription.unwrap(),
-                [b"\x01".as_slice(), topic.as_bytes()].concat()
-            );
+        }
+
+        async fn bootstrap(&self, topic: &str) {
+            self.subscribed(topic).await;
             let request = self.replay_request(0).await;
             self.reply(&request, topic, &[]);
         }
@@ -5269,6 +5304,354 @@ mod tests {
         supervisor.shutdown();
         server.abort();
     }
+
+    const RECOVERY_TOPIC: &str = "kv/completion-recovery";
+
+    // A real supervisor and HTTP consumer: replay requests and ingestion signals
+    // fence processing while the response channel holds actual backend reservations.
+    struct RecoveryCompletionFixture {
+        router: Arc<Router>,
+        workers: Vec<Arc<dyn Worker>>,
+        signals: tokio::sync::mpsc::Receiver<crate::kv_index::IngestionSignal>,
+        requests: tokio::sync::mpsc::UnboundedReceiver<(usize, bytes::Bytes)>,
+        backends: Vec<CompletionBackend>,
+    }
+
+    impl Drop for RecoveryCompletionFixture {
+        fn drop(&mut self) {
+            self.router.kv_index_supervisor.as_ref().unwrap().shutdown();
+            for backend in &self.backends {
+                backend.server.abort();
+            }
+        }
+    }
+
+    impl RecoveryCompletionFixture {
+        async fn new() -> (NativePublisher, NativePublisher, Self) {
+            let mut router = create_test_kv_router();
+            router.retry_config.max_retries = 0;
+            let (mut supervisor, signals) =
+                crate::kv_index::KvIndexSupervisor::new_http_full_attention(Client::new());
+            supervisor.set_strict_recovery(true);
+            router.kv_index_supervisor = Some(Arc::new(supervisor));
+            let (captured, requests) = tokio::sync::mpsc::unbounded_channel();
+            let a = NativePublisher::new();
+            let b = NativePublisher::new();
+            let mut fixture = Self {
+                router: Arc::new(router),
+                workers: Vec::new(),
+                signals,
+                requests,
+                backends: Vec::new(),
+            };
+            // Only A is deliberately gapped; B remains the healthy control.
+            fixture.seed_worker(&a, 100, captured.clone()).await;
+            Self::with_healthy_replay(&a, &[1], fixture.seed_worker(&b, 500, captured)).await;
+            (a, b, fixture)
+        }
+
+        async fn seed_worker(
+            &mut self,
+            publisher: &NativePublisher,
+            first: u32,
+            captured: tokio::sync::mpsc::UnboundedSender<(usize, bytes::Bytes)>,
+        ) {
+            use axum::routing::get;
+
+            let index = self.workers.len();
+            let sources = publisher.sources(0, RECOVERY_TOPIC);
+            let backend = completion_backend(
+                move |url| {
+                    let info = serde_json::json!({
+                        "model_id": "qwen3", "instance_id": url, "kv_block_size": 16
+                    });
+                    axum::Router::new()
+                        .route("/get_server_info", get(move || async move { Json(info) }))
+                        .route(
+                            "/kv_event_sources",
+                            get(move || async move { Json(sources) }),
+                        )
+                        .route(
+                            "/kv_routing_capabilities",
+                            get(|| async {
+                                Json(plain_native_layout("qwen3", 0, 16, RECOVERY_TOPIC))
+                            }),
+                        )
+                },
+                captured,
+                move |body| (index, body),
+            )
+            .await;
+            self.workers.push(backend.worker.clone());
+            self.backends.push(backend);
+            let worker = &self.workers[index];
+            self.router.worker_registry.register(worker.clone());
+            let supervisor = self.router.kv_index_supervisor.as_ref().unwrap();
+            let info = supervisor.on_worker_added(worker.url()).await.unwrap();
+            let policy = self.router.policy_registry.get_default_policy();
+            kv_aware_ops(policy.as_ref()).unwrap().register_worker(
+                worker.as_ref(),
+                Some(&info),
+                supervisor.match_provider_for_worker(worker.url()),
+            );
+            publisher.bootstrap(RECOVERY_TOPIC).await;
+            publisher.send(RECOVERY_TOPIC, 0, &Self::store_payload(first));
+            // Bootstrap can retry cursor zero before the live seed is processed.
+            Self::with_healthy_replay(publisher, &[0, 1], self.wait_for_prefix(index, first)).await;
+        }
+
+        fn store_payload(first: u32) -> Vec<u8> {
+            use crate::kv_index::source::test_support::full_store;
+
+            Self::payload(&[crate::kv_index::KVEvent::BlockStored(full_store(
+                &(first..first + 32).collect::<Vec<_>>(),
+                16,
+                None,
+            ))])
+        }
+
+        fn payload(events: &[crate::kv_index::KVEvent]) -> Vec<u8> {
+            crate::kv_index::source::test_support::event_payload(1.0, events, Some(0))
+        }
+
+        fn reply_suffix(publisher: &NativePublisher, request: &[Vec<u8>]) {
+            publisher.reply(
+                request,
+                RECOVERY_TOPIC,
+                &[(3, &Self::payload(&[])), (4, &Self::store_payload(300))],
+            );
+        }
+
+        async fn with_healthy_replay(
+            publisher: &NativePublisher,
+            allowed_starts: &[u64],
+            scenario: impl std::future::Future<Output = ()>,
+        ) {
+            tokio::pin!(scenario);
+            loop {
+                tokio::select! {
+                    () = &mut scenario => break,
+                    (start, request) = publisher.recv_replay_request() => {
+                        assert!(allowed_starts.contains(&start), "unexpected replay cursor {start}");
+                        publisher.reply(&request, RECOVERY_TOPIC, &[]);
+                    }
+                }
+            }
+        }
+
+        fn prefix_matches(&self, worker: usize, first: u32) -> Vec<crate::kv_index::TierMatch> {
+            let policy = self.router.policy_registry.get_default_policy();
+            let kv = kv_aware_policy(policy.as_ref()).unwrap();
+            let target = kv.target_for_worker(self.workers[worker].as_ref());
+            let mut hits = self
+                .router
+                .kv_index_supervisor
+                .as_ref()
+                .unwrap()
+                .match_provider_for_worker(self.workers[worker].url())
+                .unwrap()
+                .matches(&(first..first + 33).collect::<Vec<_>>(), 16, None, 0);
+            hits.retain(|hit| hit.target == target);
+            hits
+        }
+
+        fn assert_prefix(&self, worker: usize, first: u32, present: bool) {
+            let own = self.prefix_matches(worker, first);
+            if present {
+                assert_eq!(own.len(), 1);
+                assert_eq!(own[0].tier, crate::kv_index::StorageTier::Device);
+                assert_eq!(own[0].target.dp_rank, 0);
+                assert_eq!(own[0].segments, vec![(0, 2)]);
+            } else {
+                assert!(own.is_empty(), "unexpected prefix: {own:?}");
+            }
+        }
+
+        async fn wait_for_prefix(&self, worker: usize, first: u32) {
+            wait_for_kv(|| !self.prefix_matches(worker, first).is_empty()).await;
+            self.assert_prefix(worker, first, true);
+        }
+
+        async fn request_a(&mut self, first: u32, expected_tokens: u64) {
+            let policy = self.router.policy_registry.get_default_policy();
+            let kv = kv_aware_policy(policy.as_ref()).unwrap();
+            let manager = kv.slot_manager().unwrap();
+            let a = kv.target_for_worker(self.workers[0].as_ref());
+            let b = kv.target_for_worker(self.workers[1].as_ref());
+            let background = crate::policies::LoadSample {
+                active_prefill_tokens: 100,
+                active_requests: 1,
+            };
+            manager.begin_prefill(&b, 100);
+            self.workers[1].increment_load();
+            let raw = bytes::Bytes::from(format!(
+                " {{ \"model\":\"qwen3\", \"prompt\":{} }} ",
+                serde_json::to_string(&(first..first + 33).collect::<Vec<_>>()).unwrap()
+            ));
+            let request = Arc::new(serde_json::from_slice(&raw).unwrap());
+            let router = self.router.clone();
+            let dispatch = tokio::spawn({
+                let raw = raw.clone();
+                async move { router.route_completion_raw(None, request, raw, None).await }
+            });
+            let (backend, body) =
+                tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let during = manager.sample(&a);
+            let b_during = manager.sample(&b);
+            let loads = (self.workers[0].load(), self.workers[1].load());
+            self.backends[backend]
+                .responses
+                .send(
+                    Json(serde_json::json!({"choices":[{"text":"ok","finish_reason":"stop"}]}))
+                        .into_response(),
+                )
+                .unwrap();
+            let response = tokio::time::timeout(Duration::from_secs(5), dispatch)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let after = manager.sample(&a);
+            let b_after = manager.sample(&b);
+            manager.begin_decode(&b, &b, 100);
+            manager.free(&b);
+            self.workers[1].decrement_load();
+
+            assert_eq!(backend, 0, "A remains a legal candidate");
+            assert_eq!(body, raw);
+            assert_eq!(loads, (1, 1));
+            assert_eq!(b_during, background);
+            assert_eq!(b_after, background);
+            assert_eq!(manager.sample(&b), crate::policies::LoadSample::default());
+            assert_eq!(after, crate::policies::LoadSample::default());
+            assert_eq!((self.workers[0].load(), self.workers[1].load()), (0, 0));
+            assert_eq!(
+                during,
+                crate::policies::LoadSample {
+                    active_prefill_tokens: expected_tokens,
+                    active_requests: 1
+                }
+            );
+        }
+
+        async fn seeded_then_failed_replay(&mut self, publisher: &NativePublisher) -> Vec<Vec<u8>> {
+            use crate::kv_index::IngestionSignal;
+
+            Self::with_healthy_replay(publisher, &[1], self.request_a(100, 1)).await;
+            let seq2 = Self::store_payload(200);
+            publisher.send(RECOVERY_TOPIC, 2, &seq2);
+            let request = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let request = publisher.replay_request(1).await;
+                    // The subscriber emits Gap before requesting gap replay. An
+                    // idle reconcile can ask for the same cursor before that.
+                    if std::iter::from_fn(|| self.signals.try_recv().ok()).any(|signal| {
+                        matches!(signal, IngestionSignal::Gap { source, from_seq: 1, to_seq: 1 }
+                            if source.as_ref() == self.workers[0].url())
+                    }) {
+                        break request;
+                    }
+                    publisher.reply(&request, RECOVERY_TOPIC, &[]);
+                }
+            })
+            .await
+            .expect("A did not request replay of its gap");
+            // Both cursor-zero retries must arrive before replay's 5s inactivity
+            // timeout could produce the same cursor without processing the suffix.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            let retry = tokio::time::timeout_at(deadline, async {
+                // The retained frame is identical to live; missing seq 1 prevents recovery.
+                publisher.reply(&request, RECOVERY_TOPIC, &[(2, &seq2)]);
+                let retry = publisher.replay_request(0).await;
+                self.assert_prefix(0, 100, false);
+                self.assert_prefix(0, 200, false);
+                self.request_a(200, 33).await;
+                self.assert_prefix(1, 500, true);
+                Self::reply_suffix(publisher, &retry);
+                publisher.replay_request(0).await
+            })
+            .await
+            .expect("A did not reject both replay replies before inactivity could explain a retry");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "A's replay barrier arrived after the deadline"
+            );
+            retry
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_failed_replay_then_suffix_replay_keeps_full_cost() {
+        let (a, b, mut fixture) = RecoveryCompletionFixture::new().await;
+        RecoveryCompletionFixture::with_healthy_replay(&b, &[1], async {
+            fixture.seeded_then_failed_replay(&a).await;
+            fixture.request_a(300, 33).await;
+            fixture.assert_prefix(0, 300, false);
+            fixture.assert_prefix(1, 500, true);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn completion_validated_clear_restores_only_new_prefix_credit() {
+        use crate::kv_index::{IngestionSignal, KVEvent};
+
+        let (a, b, mut fixture) = RecoveryCompletionFixture::new().await;
+        RecoveryCompletionFixture::with_healthy_replay(&b, &[1], async {
+            let retry = fixture.seeded_then_failed_replay(&a).await;
+            RecoveryCompletionFixture::reply_suffix(&a, &retry);
+            // Strict recovery consumes a live Clear only on the replacement SUB.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    tokio::select! {
+                        () = a.subscribed(RECOVERY_TOPIC) => break,
+                        retry = a.replay_request(0) => RecoveryCompletionFixture::reply_suffix(&a, &retry),
+                    }
+                }
+            })
+            .await
+            .expect("A did not replace its subscription after replay failures");
+            a.send(
+                RECOVERY_TOPIC,
+                5,
+                &RecoveryCompletionFixture::payload(&[KVEvent::AllBlocksCleared(
+                    Default::default(),
+                )]),
+            );
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(signal) = fixture.signals.recv().await {
+                    if matches!(signal, IngestionSignal::Invalidated {
+                        source, dp_rank: 0, reason: "engine cleared KV cache"
+                    } if source.as_ref() == fixture.workers[0].url())
+                    {
+                        return;
+                    }
+                }
+                panic!("ingestion signal channel closed");
+            })
+            .await
+            .expect("A did not apply the live Clear");
+            fixture.assert_prefix(0, 100, false);
+            fixture.assert_prefix(0, 200, false);
+            fixture.assert_prefix(0, 300, false);
+            RecoveryCompletionFixture::with_healthy_replay(&a, &[6, 7], async {
+                fixture.request_a(200, 33).await;
+                fixture.assert_prefix(0, 300, false);
+                a.send(RECOVERY_TOPIC, 6, &RecoveryCompletionFixture::store_payload(300));
+                fixture.wait_for_prefix(0, 300).await;
+                fixture.request_a(300, 1).await;
+            }).await;
+            fixture.assert_prefix(0, 100, false);
+            fixture.assert_prefix(0, 200, false);
+            fixture.assert_prefix(1, 500, true);
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn completion_non_kv_drops_unused_raw_before_backend_wait() {
         struct RawOwner {
