@@ -129,3 +129,36 @@ def test_command_list_keeps_step_env_and_runtime_hf_token_export(upload_pipeline
     assert expanded["command"] == [upload_pipeline.CUDA_HF_TOKEN_EXPORT, *commands]
     assert expanded["env"] == env
     assert source["command"] == commands
+
+
+@pytest.mark.parametrize(
+    ("name", "cards"),
+    [("l4_1", 1), ("l4_2", 2), ("l4_4", 4), ("h100_1", 1), ("h100_2", 2)],
+)
+def test_isolated_cuda_jobs_use_scoped_hf_token(name, cards, upload_pipeline):
+    chip = name.split("_", 1)[0]
+    step = upload_pipeline.expand_steps(
+        [{"mirror_hardwares": name, "commands": ["pytest tests/example"]}],
+        upload_pipeline.load_presets(),
+    )[0]
+    assert step["commands"][0] == upload_pipeline.CUDA_HF_TOKEN_EXPORT
+    pod = step["plugins"][0]["kubernetes"]["podSpec"]
+    assert pod["serviceAccountName"] == f"{chip}-job"
+    assert pod["automountServiceAccountToken"] is False
+    assert pod["hostNetwork"] is False
+    assert pod["nodeSelector"] == {"vllm.ai/ci-pool": f"{chip}-isolated"}
+    assert all("emptyDir" in volume for volume in pod["volumes"])
+    command = pod["containers"][0]
+    assert command["resources"]["limits"]["nvidia.com/gpu"] == cards
+    assert command["securityContext"]["allowPrivilegeEscalation"] is False
+    assert command["securityContext"]["capabilities"]["drop"] == ["ALL"]
+    assert [
+        item for item in command["env"] if "secretKeyRef" in item.get("valueFrom", {})
+    ] == [
+        {
+            "name": "VLLM_CI_HF_TOKEN",
+            "valueFrom": {
+                "secretKeyRef": {"name": "hf-readonly-token", "key": "token"}
+            },
+        }
+    ]
