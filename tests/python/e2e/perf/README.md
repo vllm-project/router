@@ -57,7 +57,9 @@ prints the metrics that missed.
 For gRPC and L1 Encode, list each load separately in `bench.waves` when its
 metrics have different baselines. Set `hit_rate`, `concurrency`, `requests`, and
 `baseline_metrics` on the same entry. Wave baselines apply to runs that match
-the case's model, input token count, and maximum output tokens, with warmup on.
+the case's model, tokenizer, input token count, and maximum output tokens, with
+warmup on. The reference tokenizer defaults to the case's model. gRPC cases
+can also specify a reference tokenizer with the case's existing `model_dir` field.
 Other runs use the case-level baseline settings, if any, and save their results
 under `run/perf/` for diagnosis. Passing measurements with matching workloads
 also enter the dashboard directory. The `bench.hit_rates` matrix form supports

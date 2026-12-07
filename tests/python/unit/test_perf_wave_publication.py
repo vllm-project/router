@@ -25,7 +25,13 @@ def perf_environment(tmp_path, monkeypatch):
     monkeypatch.setattr(path, "_E2E_DIR", tmp_path)
     monkeypatch.setenv("ROUTER_URL", ROUTER_URL)
     monkeypatch.setenv("MODEL", "")
-    for name in ("PERF_TOKENS", "PERF_MAX_TOKENS", "PERF_WARMUP", "PERF_EXTERNAL"):
+    for name in (
+        "MODEL_DIR",
+        "PERF_TOKENS",
+        "PERF_MAX_TOKENS",
+        "PERF_WARMUP",
+        "PERF_EXTERNAL",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -100,8 +106,16 @@ def test_case_loader_rejects_duplicate_wave_artifacts(
         {"PERF_MAX_TOKENS": "32"},
         {"PERF_WARMUP": "0"},
         {"MODEL": "custom-model"},
+        {"MODEL_DIR": "other-tokenizer"},
     ],
-    ids=["nightly", "short-smoke", "output-length", "no-warmup", "other-model"],
+    ids=[
+        "nightly",
+        "short-smoke",
+        "output-length",
+        "no-warmup",
+        "other-model",
+        "other-tokenizer",
+    ],
 )
 def test_grpc_fixed_baseline_and_publication_require_matching_workload(
     monkeypatch, overrides
@@ -201,6 +215,29 @@ def test_l1_functional_failure_archives_measurement_with_no_active_baseline(
 
     archive = next(path.get_perf_run_dir("l1_encode").rglob("attempt-1.json"))
     assert json.loads(archive.read_text(encoding="utf-8")) == payload
+    assert not list(output_dir.glob("*.json"))
+
+
+def test_l1_tokenizer_override_keeps_measurement_out_of_dashboard(monkeypatch):
+    case = l1_cases.load_cases()[0]
+    wave = next(w for w in case.waves if w.hit_rate == 0.30 and w.concurrency == 4)
+    monkeypatch.setenv("MODEL_DIR", "other-tokenizer")
+    output_dir = path.get_perf_results_dir("l1_encode") / "on"
+    output_dir.mkdir(parents=True)
+    payload = _wave_result(wave.requests)
+    monkeypatch.setattr(bench, "run_prefix_kvhit_wave", lambda *args, **kwargs: payload)
+    stack = SimpleNamespace(
+        router_url=ROUTER_URL,
+        router_log_text=lambda: "L1 enabled",
+        l1_metrics_text=lambda: "",
+    )
+
+    l1_test._bind_case(case)().test_l1_encode(stack, case, output_dir, bench, wave)
+
+    archive = next(path.get_perf_run_dir("l1_encode").rglob("attempt-1.json"))
+    assert json.loads(archive.read_text(encoding="utf-8")) == _wave_result(
+        wave.requests
+    )
     assert not list(output_dir.glob("*.json"))
 
 

@@ -247,14 +247,15 @@ sessions, 36 requests) with `trace_type=agentX`, `/v1/completions`,
 and `gap_scale=0.002`. AgentInfer's `replay_agentX.yaml` supplies the matching
 token-ID replay settings. See [data provenance and reproduction](data/README.md).
 
-The shared cell launcher calls `prepare_trace()` before starting workers.
+The pytest runner prepares the trace once per cell before starting workers.
 PD cases verify `runtime.trace_sha256` against the bundled slice. Hashing
 normalizes CRLF to LF without rewriting the trace; other content changes still
 fail the digest check. Unpinned
 merged cases check the local file or download optional `TRACELAB_JSONL_URL`
-into the cell directory as `trace.jsonl`. This override does not affect the
-pinned PD cases. Downloads replace the cell's trace atomically, and failures
-stop the cell before GPU processes start. Local pytest runs use the same setup.
+into the cell directory as `trace.jsonl`. Every attempt reuses that file.
+Pinned PD cases always use the verified local trace. Downloads replace the
+cell's trace atomically, and failures stop the cell before GPU processes start.
+Local pytest runs use the same setup.
 
 Run the three PD scenarios with four CUDA GPUs that can hold the model,
 12 GiB of KV cache per GPU, and runtime overhead (for example, four L4s).

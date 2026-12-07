@@ -108,9 +108,9 @@ Let **G** = rust gRPC, **R** = rust HTTP, **P** = python HTTP. Compare `wave.sum
 3. **hit_rate 99%:** G **e2e** must not regress vs P; G **ttft** should be ≥ **20% better** than P
    (`ttft_G <= 0.8 * ttft_P`).
 
-Pytest applies fixed per-wave baseline targets when the model, input token count,
-maximum output tokens, and warmup match the case. The targets for Rust gRPC use
-historical Python HTTP reference means. The short smoke above runs the functional
+Pytest applies fixed per-wave baseline targets when the model, tokenizer, input
+token count, maximum output tokens, and warmup match the case. The targets for
+Rust gRPC use historical Python HTTP reference means. The short smoke above runs the functional
 checks and saves its measurements under `tests/python/e2e/run/perf/grpc/`.
 See [baseline comparison](../README.md#baseline-comparison).
 

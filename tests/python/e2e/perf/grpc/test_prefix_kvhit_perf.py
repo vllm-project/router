@@ -52,6 +52,7 @@ def test_prefix_kvhit_waves(
     comparable = matches_baseline_workload(
         perf_settings,
         model=perf_case.model,
+        model_dir=perf_case.model_dir,
         tokens=perf_case.bench_tokens,
         max_tokens=perf_case.bench_max_tokens,
     )

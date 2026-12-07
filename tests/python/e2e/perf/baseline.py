@@ -75,10 +75,16 @@ class BaselineConfig:
 
 
 def matches_baseline_workload(
-    settings: dict[str, Any], *, model: str | None, tokens: int, max_tokens: int
+    settings: dict[str, Any],
+    *,
+    model: str | None,
+    tokens: int,
+    max_tokens: int,
+    model_dir: str | None = None,
 ) -> bool:
     return (
         (model is None or settings["model"] == model)
+        and settings["model_dir"] == (model_dir or model or settings["model"])
         and settings["tokens"] == tokens
         and settings["max_tokens"] == max_tokens
         and settings["warmup"]

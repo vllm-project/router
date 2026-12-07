@@ -4,11 +4,15 @@ import hashlib
 import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.error import HTTPError
 
 import pytest
 
-from tests.python.e2e.perf.router_policy import case_loader
+from tests.python.e2e.perf.router_policy import case_loader, stack_launcher
+from tests.python.e2e.perf.router_policy import (
+    test_router_policy_scenarios as scenarios,
+)
 from tests.python.e2e.perf.router_policy.data import extract_agentx_ci
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
@@ -40,6 +44,48 @@ def test_trace_override_is_saved_with_the_cell(tmp_path, monkeypatch):
     assert result == tmp_path / "run" / "trace.jsonl"
     assert result.read_bytes() == b"downloaded trace\n"
     assert trace.read_bytes() == b"original trace\n"
+
+
+def test_retries_reuse_the_first_trace_download(tmp_path, monkeypatch):
+    source_case = (
+        Path(case_loader.__file__).with_name("cases") / "pd_merge_kv_aware.json"
+    )
+    config = json.loads(source_case.read_text(encoding="utf-8"))
+    config["baseline_metrics"]["jct_s.mean"]["baseline"] = 1
+    config["runtime"]["replay_config"] = str(tmp_path / "replay.yml")
+    case_file = tmp_path / source_case.name
+    case_file.write_text(json.dumps(config), encoding="utf-8")
+    work_dir = tmp_path / "run"
+    url = "https://example.test/trace.jsonl"
+    monkeypatch.setenv("TRACELAB_JSONL_URL", url)
+    monkeypatch.delenv("AGENTX_CASE_FILE", raising=False)
+    monkeypatch.setenv("AGENTX_RUN_SUFFIX", "test")
+    monkeypatch.setattr(case_loader, "PERF_RUN_DIR", work_dir)
+    monkeypatch.setattr(case_loader, "_vllm_rs_bin", lambda: "vllm-rs")
+    downloads = []
+    traces = []
+
+    def download(source, *, timeout):
+        downloads.append(source)
+        return io.BytesIO(f"trace download {len(downloads)}\n".encode())
+
+    def measure(run, *, replay_validator, baseline):
+        traces.append(run.case.trace_path.read_bytes())
+        baseline.check({"jct_s": {"mean": 0.5 if baseline.number == 3 else 2}})
+
+    monkeypatch.setattr(case_loader, "urlopen", download)
+    monkeypatch.setattr(
+        stack_launcher,
+        "open_cell",
+        lambda case, *, out_dir: SimpleNamespace(case=case, out=out_dir),
+    )
+    monkeypatch.setattr(stack_launcher, "_run_cell", measure)
+
+    result_dir = scenarios._run_cell(case_file, concurrency=8)
+
+    assert downloads == [url]
+    assert traces == [b"trace download 1\n"] * 3
+    assert (result_dir.parent / "trace.jsonl").read_bytes() == traces[0]
 
 
 def test_failed_download_preserves_the_previous_trace(tmp_path, monkeypatch):
