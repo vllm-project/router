@@ -105,13 +105,13 @@ async fn generate(
     Json(r): Json<Value>,
 ) -> axum::response::Response {
     s.calls.lock().unwrap().push(r.clone());
+    if r.pointer("/kv_transfer_params/pd_probe_only") == Some(&json!(true)) {
+        return Json(json!({"choices":[],"usage":{"prompt_tokens":r["prompt"].as_array().unwrap().len(),"completion_tokens":0},"kv_transfer_params":{"pd_probe":true,"pd_instance_epoch":s.epoch.load(Ordering::SeqCst).to_string(),"pd_feedback":{"local_cached_tokens":6}}})).into_response();
+    }
     let gate = s.prefill_gate.lock().unwrap().take();
     if let Some((entered, release)) = gate {
         entered.notify_one();
         release.notified().await;
-    }
-    if r.pointer("/kv_transfer_params/pd_probe_only") == Some(&json!(true)) {
-        return Json(json!({"choices":[],"usage":{"prompt_tokens":r["prompt"].as_array().unwrap().len(),"completion_tokens":0},"kv_transfer_params":{"pd_probe":true,"pd_instance_epoch":s.epoch.load(Ordering::SeqCst).to_string(),"pd_feedback":{"local_cached_tokens":6}}})).into_response();
     }
     let reject = s.reject_status.load(Ordering::SeqCst);
     if reject != 0 {
@@ -2014,5 +2014,335 @@ async fn local_append_cold_retry_aborts_when_decode_circuit_breaker_opens_during
         d_calls_before,
         "unavailable decode worker received a cold-fallback Decode HTTP request"
     );
+    wait_for_worker_load(d_worker.as_ref(), 0, false).await;
+}
+
+async fn warm_remote_counter(router: &VllmPDRouter, key: &str) -> Option<u64> {
+    let response = router.get_worker_loads().await;
+    let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    value
+        .pointer("/program_scheduling/warm_remote/counters")
+        .and_then(|counters| counters.get(key))
+        .and_then(Value::as_u64)
+}
+
+async fn wait_for_warm_counter(router: &VllmPDRouter, key: &str, expected: u64) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if warm_remote_counter(router, key).await.unwrap_or(0) >= expected {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for warm-remote counter");
+}
+
+async fn run_warm_read_cold_retry_prefill_race(remove_worker: bool) {
+    let p = engine(true, true, false).await;
+    let d = engine(false, false, false).await;
+    let policy = RecordingPrefill::pinned_first(true, false, true);
+    let (r, registry) = router_with_registry_and_policy(&[&p], &d, policy, false, json!({})).await;
+    let r = Arc::new(r);
+    let p_worker = registry
+        .get_by_url(&p.url)
+        .expect("prefill worker registered");
+    let d_worker = registry
+        .get_by_url(&d.url)
+        .expect("decode worker registered");
+    let rev_before = registry.revision();
+
+    assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
+    assert_eq!(p.state.calls.lock().unwrap().len(), 1);
+    assert_eq!(d.state.calls.lock().unwrap().len(), 1);
+    wait_for_worker_load(p_worker.as_ref(), 0, false).await;
+    wait_for_worker_load(d_worker.as_ref(), 0, false).await;
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *p.state.prefill_gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+
+    let r_req = Arc::clone(&r);
+    let req = tokio::spawn(async move { call(&r_req, next_prompt(), false).await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("timed out waiting for warm prefill dispatch");
+
+    {
+        let calls = p.state.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1]
+            .pointer("/kv_transfer_params/remote_request_id")
+            .is_some());
+    }
+
+    if remove_worker {
+        assert!(registry.remove_by_url(&p.url).is_some());
+    } else {
+        p_worker.circuit_breaker().force_open();
+        assert!(!p_worker.is_available());
+        assert_eq!(registry.revision(), rev_before);
+    }
+
+    release.notify_one();
+    let (status, body) = req.await.unwrap();
+    let body_text = String::from_utf8_lossy(&body);
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "expected 503 when bound prefill became unavailable during warm read, got: {body_text}"
+    );
+    assert!(
+        body_text.contains("P worker unavailable before dispatch"),
+        "expected unavailable prefill error, got: {body_text}"
+    );
+    assert_eq!(
+        p.state.calls.lock().unwrap().len(),
+        2,
+        "unavailable prefill worker received a cold-retry Prefill HTTP request"
+    );
+    assert_eq!(
+        d.state.calls.lock().unwrap().len(),
+        1,
+        "decode worker should not receive a turn after aborted warm-read cold retry"
+    );
+    assert!(warm_remote_counter(&r, "warm_read_cold_retry")
+        .await
+        .is_none());
+    wait_for_worker_load(p_worker.as_ref(), 0, false).await;
+    wait_for_worker_load(d_worker.as_ref(), 0, false).await;
+}
+
+#[tokio::test]
+async fn warm_read_cold_retry_aborts_when_prefill_circuit_breaker_opens_during_warm_prefill() {
+    run_warm_read_cold_retry_prefill_race(false).await;
+}
+
+#[tokio::test]
+async fn warm_read_cold_retry_aborts_when_prefill_is_removed_during_warm_prefill() {
+    run_warm_read_cold_retry_prefill_race(true).await;
+}
+
+#[tokio::test]
+async fn local_append_cold_retry_aborts_when_prefill_circuit_breaker_opens_during_local_attempt() {
+    let p = engine(true, false, false).await;
+    let d = engine(false, false, false).await;
+    let policy = RecordingPrefill::pinned_first(true, false, true);
+    let (r, registry) = router_with_registry_and_policy(&[&p], &d, policy, true, json!({})).await;
+    let r = Arc::new(r);
+    let p_worker = registry
+        .get_by_url(&p.url)
+        .expect("prefill worker registered");
+    let d_worker = registry
+        .get_by_url(&d.url)
+        .expect("decode worker registered");
+    let rev_before = registry.revision();
+
+    assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
+    assert_eq!(p.state.calls.lock().unwrap().len(), 1);
+    assert_eq!(p.state.capability_probes.load(Ordering::SeqCst), 1);
+    wait_for_worker_load(p_worker.as_ref(), 0, false).await;
+    wait_for_worker_load(d_worker.as_ref(), 0, false).await;
+
+    d.state.fail_local.store(true, Ordering::SeqCst);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *d.state.prefill_gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+
+    let r_req = Arc::clone(&r);
+    let req = tokio::spawn(async move { call(&r_req, next_prompt(), false).await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("timed out waiting for LocalAppend decode attempt");
+
+    assert!(d
+        .state
+        .calls
+        .lock()
+        .unwrap()
+        .last()
+        .and_then(|call| call.pointer("/kv_transfer_params/pd_local_max_miss_tokens"))
+        .is_some());
+    p_worker.circuit_breaker().force_open();
+    assert!(!p_worker.is_available());
+    assert_eq!(registry.revision(), rev_before);
+
+    release.notify_one();
+    let (status, body) = req.await.unwrap();
+    let body_text = String::from_utf8_lossy(&body);
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "expected 503 when prefill circuit breaker opened during local attempt, got: {body_text}"
+    );
+    assert!(
+        body_text.contains("P worker unavailable before dispatch"),
+        "expected unavailable prefill error, got: {body_text}"
+    );
+    assert_eq!(
+        p.state.calls.lock().unwrap().len(),
+        1,
+        "unavailable prefill worker received a local cold-retry Prefill HTTP request"
+    );
+    assert_eq!(p.state.capability_probes.load(Ordering::SeqCst), 1);
+    assert!(warm_remote_counter(&r, "local_guard_cold_retry")
+        .await
+        .is_none());
+    wait_for_worker_load(p_worker.as_ref(), 0, false).await;
+    wait_for_worker_load(d_worker.as_ref(), 0, false).await;
+}
+
+#[tokio::test]
+async fn local_append_cold_retry_aborts_when_prefill_circuit_breaker_opens_during_capacity_wait() {
+    let p = engine(true, false, false).await;
+    let d = engine(false, false, false).await;
+    let policy = RecordingPrefill::pinned_first(true, false, true);
+    let (r, registry) = router_with_registry_and_policy(
+        &[&p],
+        &d,
+        policy,
+        true,
+        json!({"max_prefill_requests_per_target": 1}),
+    )
+    .await;
+    let r = Arc::new(r);
+    let p_worker = registry
+        .get_by_url(&p.url)
+        .expect("prefill worker registered");
+    let d_worker = registry
+        .get_by_url(&d.url)
+        .expect("decode worker registered");
+    let rev_before = registry.revision();
+
+    assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
+    assert_eq!(p.state.calls.lock().unwrap().len(), 1);
+    assert_eq!(p.state.capability_probes.load(Ordering::SeqCst), 1);
+    wait_for_worker_load(p_worker.as_ref(), 0, false).await;
+    wait_for_worker_load(d_worker.as_ref(), 0, false).await;
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *p.state.prefill_gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+
+    let r_hold = Arc::clone(&r);
+    let req_hold = tokio::spawn(async move {
+        send_completion(
+            &r_hold,
+            None,
+            completion_body("local-cb-hold", &[20, 21, 22], true, false),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("timed out waiting for holding request to enter prefill gate");
+    assert_eq!(p.state.calls.lock().unwrap().len(), 2);
+    assert_eq!(p_worker.load(), 1);
+
+    d.state.fail_local.store(true, Ordering::SeqCst);
+    let r_local = Arc::clone(&r);
+    let req_local = tokio::spawn(async move { call(&r_local, next_prompt(), false).await });
+    wait_for_warm_counter(&r, "local_guard_cold_retry", 1).await;
+    // Allow req_local to park on reserve_prefill before tripping p's circuit breaker.
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+    p_worker.circuit_breaker().force_open();
+    assert!(!p_worker.is_available());
+    assert_eq!(registry.revision(), rev_before);
+
+    release.notify_one();
+    let (hold_status, _, hold_body) = req_hold.await.unwrap();
+    assert_eq!(
+        hold_status,
+        StatusCode::OK,
+        "holding request failed: {}",
+        String::from_utf8_lossy(&hold_body)
+    );
+    let (status, body) = req_local.await.unwrap();
+    let body_text = String::from_utf8_lossy(&body);
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "expected 503 when prefill circuit breaker opened during local cold-retry wait, got: {body_text}"
+    );
+    assert!(
+        body_text.contains("P worker unavailable before dispatch"),
+        "expected unavailable prefill error, got: {body_text}"
+    );
+    assert_eq!(
+        p.state.calls.lock().unwrap().len(),
+        2,
+        "unavailable prefill worker received a local cold-retry Prefill HTTP request"
+    );
+    assert_eq!(p.state.capability_probes.load(Ordering::SeqCst), 1);
+    wait_for_worker_load(p_worker.as_ref(), 0, false).await;
+    wait_for_worker_load(d_worker.as_ref(), 0, false).await;
+}
+
+#[tokio::test]
+async fn local_append_cold_retry_aborts_when_prefill_circuit_breaker_opens_during_capability_probe()
+{
+    let p = engine(true, false, false).await;
+    let d = engine(false, false, false).await;
+    let policy = RecordingPrefill::pinned_first(true, false, true);
+    let (r, registry) = router_with_registry_and_policy(
+        &[&p],
+        &d,
+        policy,
+        true,
+        json!({"capability_cache_seconds": 0.0}),
+    )
+    .await;
+    let p_worker = registry
+        .get_by_url(&p.url)
+        .expect("prefill worker registered");
+    let d_worker = registry
+        .get_by_url(&d.url)
+        .expect("decode worker registered");
+    let rev_before = registry.revision();
+
+    assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
+    assert_eq!(p.state.calls.lock().unwrap().len(), 1);
+    wait_for_worker_load(p_worker.as_ref(), 0, false).await;
+    wait_for_worker_load(d_worker.as_ref(), 0, false).await;
+    let probes_after_turn1 = p.state.capability_probes.load(Ordering::SeqCst);
+
+    d.state.fail_local.store(true, Ordering::SeqCst);
+    let probe_count = Arc::new(AtomicUsize::new(0));
+    let p_worker_hook = Arc::clone(&p_worker);
+    *p.state.on_capability_probe.lock().unwrap() = Some(Arc::new(move || {
+        // Probe 0 is turn 2's initial identify; probe 1 is the LocalAppend cold-retry identify.
+        if probe_count.fetch_add(1, Ordering::SeqCst) == 1 {
+            p_worker_hook.circuit_breaker().force_open();
+        }
+        None
+    }));
+
+    let (status, body) = call(&r, next_prompt(), false).await;
+    let body_text = String::from_utf8_lossy(&body);
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "expected 503 when prefill circuit breaker opened during local cold-retry probe, got: {body_text}"
+    );
+    assert!(
+        body_text.contains("P worker unavailable before dispatch"),
+        "expected unavailable prefill error, got: {body_text}"
+    );
+    assert_eq!(
+        p.state.capability_probes.load(Ordering::SeqCst),
+        probes_after_turn1 + 2
+    );
+    assert_eq!(
+        p.state.calls.lock().unwrap().len(),
+        1,
+        "unavailable prefill worker received a local cold-retry Prefill HTTP request"
+    );
+    assert_eq!(registry.revision(), rev_before);
+    wait_for_worker_load(p_worker.as_ref(), 0, false).await;
     wait_for_worker_load(d_worker.as_ref(), 0, false).await;
 }

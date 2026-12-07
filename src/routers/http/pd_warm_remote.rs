@@ -660,6 +660,19 @@ fn decode_target_is_live(
     )
 }
 
+fn ensure_prefill_target_live(
+    runtime: &PdProgramRuntime,
+    warm_remote: &PdWarmRemoteRuntime,
+    p: &ProgramTarget,
+    prefill_worker: &Arc<dyn Worker>,
+) -> Result<(), String> {
+    if prefill_target_is_live(runtime, &p.id, prefill_worker) {
+        return Ok(());
+    }
+    warm_remote.invalidate_target(&p.base_url, p.dp_rank);
+    Err("P worker unavailable before dispatch".into())
+}
+
 fn ensure_decode_target_live(
     runtime: &PdProgramRuntime,
     warm_remote: &PdWarmRemoteRuntime,
@@ -986,7 +999,14 @@ pub(super) async fn execute(
                     Ok(_) => false,
                 };
             if retry_cold {
+                ensure_prefill_target_live(runtime, &warm_remote, p, prefill_worker)?;
                 ensure_decode_target_live(runtime, &warm_remote, d, &decode_worker)?;
+                if runtime.worker_registry.revision() != topology_revision {
+                    warm_remote.invalidate_target(&p.base_url, p.dp_rank);
+                    return Err(ExecuteError::Failed(
+                        "P epoch changed before cold retry".into(),
+                    ));
+                }
                 dispatch = completion
                     .restart_pd_attempt()
                     .ok_or("Cold retry resource recheck failed")?;
@@ -1129,8 +1149,15 @@ pub(super) async fn execute(
         }
         Err(ExecuteError::Failed(error)) if route == PdPath::LocalAppend => {
             drop(local_permit);
+            if let Err(err) = ensure_prefill_target_live(runtime, &warm_remote, p, prefill_worker) {
+                return Some(Err(err));
+            }
             if let Err(err) = ensure_decode_target_live(runtime, &warm_remote, d, &decode_worker) {
                 return Some(Err(err));
+            }
+            if runtime.worker_registry.revision() != topology_revision {
+                warm_remote.invalidate_target(&p.base_url, p.dp_rank);
+                return Some(Err("P epoch changed before local cold retry".into()));
             }
             dispatch = match completion.restart_pd_attempt() {
                 Some(d) => d,
@@ -1140,21 +1167,43 @@ pub(super) async fn execute(
             // One remote retry while the same D reservation still covers the exact work.
             // Local rejected before output; use a fresh backend attempt and P permit.
             let permit = match runtime.reserve_prefill(&p.id).await {
-                Ok(p) => p,
-                Err(_) => return Some(Err(error)),
+                Ok(permit) => permit,
+                Err(_) => {
+                    if let Err(err) =
+                        ensure_prefill_target_live(runtime, &warm_remote, p, prefill_worker)
+                    {
+                        return Some(Err(err));
+                    }
+                    return Some(Err(error));
+                }
             };
+            if let Err(err) = ensure_prefill_target_live(runtime, &warm_remote, p, prefill_worker) {
+                return Some(Err(err));
+            }
+            if let Err(err) = ensure_decode_target_live(runtime, &warm_remote, d, &decode_worker) {
+                return Some(Err(err));
+            }
+            if runtime.worker_registry.revision() != topology_revision {
+                warm_remote.invalidate_target(&p.base_url, p.dp_rank);
+                return Some(Err("P epoch changed before local cold retry".into()));
+            }
+            let current_pe = warm_remote
+                .identify(client, p, headers, topology_revision)
+                .await;
+            if let Err(err) = ensure_prefill_target_live(runtime, &warm_remote, p, prefill_worker) {
+                return Some(Err(err));
+            }
             if let Err(err) = ensure_decode_target_live(runtime, &warm_remote, d, &decode_worker) {
                 return Some(Err(err));
             }
             if runtime.worker_registry.revision() != topology_revision
-                || warm_remote
-                    .identify(client, p, headers, topology_revision)
-                    .await
-                    .as_ref()
-                    .ok()
-                    != Some(&pe)
+                || current_pe.as_ref().ok() != Some(&pe)
             {
-                return Some(Err("P epoch changed before local cold retry".into()));
+                warm_remote.invalidate_target(&p.base_url, p.dp_rank);
+                return Some(Err(match current_pe {
+                    Err(err) => err,
+                    Ok(_) => "P epoch changed before local cold retry".into(),
+                }));
             }
             RouterMetrics::record_pd_prefill_request(p_metric);
             let value = prefill(
