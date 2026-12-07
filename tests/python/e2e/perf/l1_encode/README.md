@@ -86,6 +86,10 @@ After the prompt is rendered, read `prompt_tokens` in the summary. If the worker
 
 Passing, comparable waves write one JSON object per file under `tests/python/e2e/results/perf/l1_encode/l1on_<timestamp>/hit<rate>_c<concurrency>_r<requests>.json` (or `l1off_<timestamp>/`). The timestamp is `YYYYMMDD_HHMMSS`. Baseline attempts, functional failures with measurements, and workload overrides are archived under `tests/python/e2e/run/perf/l1_encode/`. The nightly dashboard copies `tests/python/e2e/results` only. See [baseline comparison](../README.md#baseline-comparison) for the performance checks and retry settings.
 
+With L1 on, setting `VLLM_ROUTER_L1_VERIFY` to `1` or `true` adds a full encode
+to the measured workload. These runs execute the functional checks and
+save their measurements only under `tests/python/e2e/run/perf/l1_encode/`.
+
 `PERF_TOKENS`, `PERF_MAX_TOKENS`, and `PERF_TIMEOUT` override the case JSON for both the worker preflight and the wave. The worker flags still have to cover `tokens + max_tokens + template`.
 
 ## Ports

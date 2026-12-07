@@ -22,8 +22,10 @@ one shared stack.
 
 `PERF_STACK_STOP_SLEEP` (default `3`) seconds after teardown before the next launch.
 With `PERF_EXTERNAL=1`, bring up the stack before running pytest. Each wave runs
-once against that stack. An active baseline still checks the measurement and
-fails the wave if it misses a target.
+once against that stack and saves its measurement under `run/perf/grpc/`.
+Set `PERF_EXTERNAL_BASELINE=1` after confirming the external backend and worker
+configuration match the case. This enables baseline comparison and dashboard
+publication for matching workloads. The wave still runs once.
 
 Wave-level **warmup** (`PERF_WARMUP=1`, default) still runs miss/hit requests after
 each cold stack is up, before the concurrent wave.

@@ -49,6 +49,10 @@ model cache through `HF_HOME`; unset variables use each library's defaults.
 
 `<run_suffix>` is local time `YYYYMMDD_HHMMSS` (same format as grpc and l1_encode) unless you set **`AGENTX_RUN_SUFFIX`** (same suffix for all cells in one matrix, e.g. `export AGENTX_RUN_SUFFIX=20251029_171300`). The run directory is generated automatically from the case ID and run suffix.
 
+With an active baseline, each execution writes its attempts under a new
+`execution-<id>/` directory within the cell directory. A rerun with the same
+suffix gets its own attempt files and retains the earlier execution's artifacts.
+
 Prometheus snapshots are saved under `before/`, `after/`, and `metrics/<elapsed_seconds>/` (approximately every 60 seconds during replay). They are uploaded with the cell directory for diagnosis. Replay logging uses the shared process stdout tee; cleanup joins the reader thread before closing the log.
 
 Before replay, the cell runner **removes `result/`** if it already exists. The cell **fails if replay exit code ≠ 0**.
@@ -252,7 +256,8 @@ PD cases verify `runtime.trace_sha256` against the bundled slice. Hashing
 normalizes CRLF to LF without rewriting the trace; other content changes still
 fail the digest check. Unpinned
 merged cases check the local file or download optional `TRACELAB_JSONL_URL`
-into the cell directory as `trace.jsonl`. Every attempt reuses that file.
+as `trace.jsonl` beside the attempt directories, or directly in the cell
+directory for runs without active baselines. Every attempt reuses that file.
 Pinned PD cases always use the verified local trace. Downloads replace the
 cell's trace atomically, and failures stop the cell before GPU processes start.
 Local pytest runs use the same setup.

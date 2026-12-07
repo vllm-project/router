@@ -49,7 +49,11 @@ def test_prefix_kvhit_waves(
 ) -> None:
     hit_rate, concurrency, requests = wave.hit_rate, wave.concurrency, wave.requests
     wave_id = bench_mod.wave_result_id(hit_rate, concurrency, requests)
-    comparable = matches_baseline_workload(
+    external = use_external_router()
+    external_diagnostic = external and os.environ.get(
+        "PERF_EXTERNAL_BASELINE", ""
+    ).lower() not in ("1", "true", "yes")
+    comparable = not external_diagnostic and matches_baseline_workload(
         perf_settings,
         model=perf_case.model,
         model_dir=perf_case.model_dir,
@@ -102,7 +106,9 @@ def test_prefix_kvhit_waves(
     config = perf_case.baseline
     if wave.baseline is not None and comparable:
         config = wave.baseline
-    if use_external_router():
+    if external:
         # A retry would reuse the caches warmed by the previous attempt.
-        config = replace(config, retry=0)
+        config = replace(
+            config, retry=0, metrics=() if external_diagnostic else config.metrics
+        )
     run_with_baseline(config, run)

@@ -17,6 +17,7 @@ import sys
 
 from tests.python.e2e.perf.baseline import (
     BaselineAttempt,
+    BaselineConfig,
     matches_baseline_workload,
     run_with_baseline,
 )
@@ -64,7 +65,11 @@ def _bind_case(case):
                 bench_timeout=bench_timeout(l1_case),
             )
             row_id = wave_id(hit_rate, concurrency, requests)
-            comparable = matches_baseline_workload(
+            verifying_l1 = l1_on and os.environ.get("VLLM_ROUTER_L1_VERIFY") in (
+                "1",
+                "true",
+            )
+            comparable = not verifying_l1 and matches_baseline_workload(
                 settings,
                 model=l1_case.baseline_model,
                 tokens=l1_case.bench_tokens,
@@ -74,7 +79,7 @@ def _bind_case(case):
             def run(attempt: BaselineAttempt) -> None:
                 if attempt.number > 1 or (attempt.metrics and not settings["warmup"]):
                     l1_stack.stop()
-                    l1_stack.start()
+                l1_stack.start()
                 try:
                     payload = bench_mod.run_prefix_kvhit_wave(
                         settings,
@@ -124,7 +129,9 @@ def _bind_case(case):
                 )
 
             config = l1_case.baseline
-            if wave.baseline is not None and comparable:
+            if verifying_l1:
+                config = BaselineConfig(retry=0, metrics=())
+            elif wave.baseline is not None and comparable:
                 config = wave.baseline
             run_with_baseline(config, run)
 

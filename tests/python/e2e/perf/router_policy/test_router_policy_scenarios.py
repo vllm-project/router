@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from collections import Counter
 from dataclasses import replace
 from functools import partial
@@ -207,6 +208,9 @@ def _run_cell(case_file: Path, concurrency: int) -> Path:
         expected_inventory = None
     run_suffix = cell_run_suffix()
     out = cell_output_dir(config, run_suffix=run_suffix)
+    if baseline_config.metrics:
+        out.mkdir(parents=True, exist_ok=True)
+        out = Path(tempfile.mkdtemp(prefix="execution-", dir=out))
     case = replace(
         case,
         trace_path=prepare_trace(

@@ -70,7 +70,7 @@ measurements, and diagnostic runs from `tests/python/e2e/run/perf/`.
 The comparison report records the baseline, actual value, required improvement,
 actual improvement, and pass status for each metric. The gRPC and L1 suites write
 `attempt-<number>.json` for each wave. Router-policy attempts keep `calibration.json`,
-replay files, and logs in their `attempt-<number>/` directories. The first passing
+replay files, and logs under `execution-<id>/attempt-<number>/`. The first passing
 attempt writes the dashboard JSON under `tests/python/e2e/results/perf/`.
 
 ## grpc

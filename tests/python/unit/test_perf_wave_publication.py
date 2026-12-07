@@ -14,6 +14,7 @@ from tests.python.e2e.perf.grpc import case_loader as grpc_cases
 from tests.python.e2e.perf.grpc import test_prefix_kvhit_perf as grpc_test
 from tests.python.e2e.perf.l1_encode import case_loader as l1_cases
 from tests.python.e2e.perf.l1_encode import test_l1_encode as l1_test
+from tests.python.e2e.perf.l1_encode.stack_launcher import L1Stack
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
@@ -31,6 +32,8 @@ def perf_environment(tmp_path, monkeypatch):
         "PERF_MAX_TOKENS",
         "PERF_WARMUP",
         "PERF_EXTERNAL",
+        "PERF_EXTERNAL_BASELINE",
+        "VLLM_ROUTER_L1_VERIFY",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -99,14 +102,16 @@ def test_case_loader_rejects_duplicate_wave_artifacts(
 
 
 @pytest.mark.parametrize(
-    "overrides",
+    "overrides,comparable",
     [
-        {},
-        {"PERF_TOKENS": "4096", "PERF_WARMUP": "0"},
-        {"PERF_MAX_TOKENS": "32"},
-        {"PERF_WARMUP": "0"},
-        {"MODEL": "custom-model"},
-        {"MODEL_DIR": "other-tokenizer"},
+        ({}, True),
+        ({"PERF_TOKENS": "4096", "PERF_WARMUP": "0"}, False),
+        ({"PERF_MAX_TOKENS": "32"}, False),
+        ({"PERF_WARMUP": "0"}, False),
+        ({"MODEL": "custom-model"}, False),
+        ({"MODEL_DIR": "other-tokenizer"}, False),
+        ({"PERF_EXTERNAL": "1"}, False),
+        ({"PERF_EXTERNAL": "1", "PERF_EXTERNAL_BASELINE": "1"}, True),
     ],
     ids=[
         "nightly",
@@ -115,10 +120,12 @@ def test_case_loader_rejects_duplicate_wave_artifacts(
         "no-warmup",
         "other-model",
         "other-tokenizer",
+        "external-diagnostic",
+        "external-baseline",
     ],
 )
 def test_grpc_fixed_baseline_and_publication_require_matching_workload(
-    monkeypatch, overrides
+    monkeypatch, overrides, comparable
 ):
     case = grpc_cases.load_case_file(grpc_cases.CASES_DIR / "rust_grpc.json")
     assert case.model
@@ -143,7 +150,6 @@ def test_grpc_fixed_baseline_and_publication_require_matching_workload(
     )
 
     assert calls == [ROUTER_URL]
-    comparable = not overrides
     assert bool(list(output_dir.glob("*.json"))) is comparable
     archive = next(path.get_perf_run_dir("grpc").rglob("attempt-1.json"))
     result = json.loads(archive.read_text(encoding="utf-8"))
@@ -163,6 +169,8 @@ def test_grpc_only_retries_when_it_can_start_a_fresh_stack(
     assert case.model and wave.baseline is not None and wave.baseline.retry == 2
     monkeypatch.setenv("MODEL", case.model)
     monkeypatch.setenv("PERF_EXTERNAL", "1" if external else "0")
+    if external:
+        monkeypatch.setenv("PERF_EXTERNAL_BASELINE", "1")
     settings = bench.read_perf_settings(
         bench_tokens=case.bench_tokens, bench_max_tokens=case.bench_max_tokens
     )
@@ -208,7 +216,9 @@ def test_l1_functional_failure_archives_measurement_with_no_active_baseline(
     output_dir.mkdir(parents=True)
     payload = _wave_result(wave.requests)
     monkeypatch.setattr(bench, "run_prefix_kvhit_wave", lambda *args, **kwargs: payload)
-    stack = SimpleNamespace(router_url=ROUTER_URL, router_log_text=lambda: "")
+    stack = SimpleNamespace(
+        router_url=ROUTER_URL, start=lambda: None, router_log_text=lambda: ""
+    )
 
     with pytest.raises(AssertionError, match="L1 off encode_reuse"):
         l1_test._bind_case(case)().test_l1_encode(stack, case, output_dir, bench, wave)
@@ -218,16 +228,29 @@ def test_l1_functional_failure_archives_measurement_with_no_active_baseline(
     assert not list(output_dir.glob("*.json"))
 
 
-def test_l1_tokenizer_override_keeps_measurement_out_of_dashboard(monkeypatch):
+@pytest.mark.parametrize(
+    "setting,value,comparable",
+    [
+        ("MODEL_DIR", "other-tokenizer", False),
+        ("VLLM_ROUTER_L1_VERIFY", "1", False),
+        ("VLLM_ROUTER_L1_VERIFY", "true", False),
+        ("VLLM_ROUTER_L1_VERIFY", "0", True),
+    ],
+    ids=["other-tokenizer", "verify-1", "verify-true", "verify-off"],
+)
+def test_l1_publication_requires_comparable_workload(
+    monkeypatch, setting, value, comparable
+):
     case = l1_cases.load_cases()[0]
     wave = next(w for w in case.waves if w.hit_rate == 0.30 and w.concurrency == 4)
-    monkeypatch.setenv("MODEL_DIR", "other-tokenizer")
+    monkeypatch.setenv(setting, value)
     output_dir = path.get_perf_results_dir("l1_encode") / "on"
     output_dir.mkdir(parents=True)
     payload = _wave_result(wave.requests)
     monkeypatch.setattr(bench, "run_prefix_kvhit_wave", lambda *args, **kwargs: payload)
     stack = SimpleNamespace(
         router_url=ROUTER_URL,
+        start=lambda: None,
         router_log_text=lambda: "L1 enabled",
         l1_metrics_text=lambda: "",
     )
@@ -235,10 +258,10 @@ def test_l1_tokenizer_override_keeps_measurement_out_of_dashboard(monkeypatch):
     l1_test._bind_case(case)().test_l1_encode(stack, case, output_dir, bench, wave)
 
     archive = next(path.get_perf_run_dir("l1_encode").rglob("attempt-1.json"))
-    assert json.loads(archive.read_text(encoding="utf-8")) == _wave_result(
-        wave.requests
-    )
-    assert not list(output_dir.glob("*.json"))
+    archived = json.loads(archive.read_text(encoding="utf-8"))
+    assert archived["wave"] == payload["wave"]
+    assert ("baseline_comparison" in archived) is comparable
+    assert bool(list(output_dir.glob("*.json"))) is comparable
 
 
 @pytest.mark.parametrize("warmup", [True, False], ids=["nightly", "cold-baseline"])
@@ -265,10 +288,15 @@ def test_l1_retry_starts_fresh_stack(monkeypatch, warmup):
     output_dir = path.get_perf_results_dir("l1_encode") / "on"
     output_dir.mkdir(parents=True)
     events = []
+
+    def start():
+        if events and events[-1] == "stop":
+            events.append("start")
+
     stack = SimpleNamespace(
         router_url=ROUTER_URL,
         stop=lambda: events.append("stop"),
-        start=lambda: events.append("start"),
+        start=start,
         router_log_text=lambda: "L1 enabled",
         l1_metrics_text=lambda: "",
     )
@@ -290,3 +318,38 @@ def test_l1_retry_starts_fresh_stack(monkeypatch, warmup):
     ]
     assert [comparison["passed"] for comparison in comparisons] == [False, True]
     assert bool(list(output_dir.glob("*.json"))) is warmup
+
+
+def test_l1_next_wave_recovers_after_retry_start_fails(monkeypatch):
+    case = l1_cases.load_cases()[0]
+    waves = [w for w in case.waves if w.hit_rate == 0.30 and w.concurrency in (4, 16)]
+    output_dir = path.get_perf_results_dir("l1_encode") / "on"
+    output_dir.mkdir(parents=True)
+    stack = L1Stack(case, case.model)
+    launches = []
+    proc = SimpleNamespace(alive=lambda: True, stop=lambda: None)
+
+    def launch(l1_on):
+        launches.append(l1_on)
+        if len(launches) == 2:
+            raise TimeoutError("retry startup timed out")
+        stack._worker = stack._router = proc
+
+    def measure(_settings, *, requests, **kwargs):
+        if stack._router is None:
+            raise ConnectionError("shared router is stopped")
+        return _wave_result(requests, encode_ms=20 if len(launches) == 1 else 1)
+
+    monkeypatch.setattr(stack, "_launch", launch)
+    monkeypatch.setattr(stack, "router_log_text", lambda: "L1 enabled")
+    monkeypatch.setattr(stack, "l1_metrics_text", lambda: "")
+    monkeypatch.setattr(bench, "run_prefix_kvhit_wave", measure)
+    stack.start()
+    test = l1_test._bind_case(case)().test_l1_encode
+
+    with pytest.raises(TimeoutError, match="retry startup timed out"):
+        test(stack, case, output_dir, bench, waves[0])
+    test(stack, case, output_dir, bench, waves[1])
+
+    assert len(launches) == 3
+    assert [p.name for p in output_dir.glob("*.json")] == ["hit0.30_c16_r32.json"]

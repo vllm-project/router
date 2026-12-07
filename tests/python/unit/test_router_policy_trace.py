@@ -46,7 +46,7 @@ def test_trace_override_is_saved_with_the_cell(tmp_path, monkeypatch):
     assert trace.read_bytes() == b"original trace\n"
 
 
-def test_retries_reuse_the_first_trace_download(tmp_path, monkeypatch):
+def test_retries_share_a_trace_and_reruns_get_separate_artifacts(tmp_path, monkeypatch):
     source_case = (
         Path(case_loader.__file__).with_name("cases") / "pd_merge_kv_aware.json"
     )
@@ -71,7 +71,10 @@ def test_retries_reuse_the_first_trace_download(tmp_path, monkeypatch):
 
     def measure(run, *, replay_validator, baseline):
         traces.append(run.case.trace_path.read_bytes())
-        baseline.check({"jct_s": {"mean": 0.5 if baseline.number == 3 else 2}})
+        run.out.mkdir(parents=True, exist_ok=True)
+        (run.out / "calibration.json").write_bytes(traces[-1])
+        passed = baseline.number == 3 or len(downloads) == 2
+        baseline.check({"jct_s": {"mean": 0.5 if passed else 2}})
 
     monkeypatch.setattr(case_loader, "urlopen", download)
     monkeypatch.setattr(
@@ -86,6 +89,17 @@ def test_retries_reuse_the_first_trace_download(tmp_path, monkeypatch):
     assert downloads == [url]
     assert traces == [b"trace download 1\n"] * 3
     assert (result_dir.parent / "trace.jsonl").read_bytes() == traces[0]
+
+    rerun_dir = scenarios._run_cell(case_file, concurrency=8)
+
+    assert downloads == [url, url]
+    assert rerun_dir.name == "attempt-1"
+    assert rerun_dir.parent != result_dir.parent
+    assert list(rerun_dir.parent.glob("attempt-*")) == [rerun_dir]
+    assert (
+        result_dir.parent / "attempt-2" / "calibration.json"
+    ).read_bytes() == traces[0]
+    assert (rerun_dir / "calibration.json").read_bytes() == b"trace download 2\n"
 
 
 def test_failed_download_preserves_the_previous_trace(tmp_path, monkeypatch):
