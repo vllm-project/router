@@ -49,6 +49,15 @@ to `merge-test` and merge-queue L2 uploads. Default-branch push L2 uploads
 remain enabled.
 `test-merge.yml` has no per-job `if`. In `test-ready.yml` and `test-nightly.yml`, a job whose gate is narrower than the upload keeps its own `if`.
 
+The ready uploader can omit jobs with `source_file_dependencies` when no
+changed path matches. Entries are exact file paths or directory prefixes ending
+in `/`. The single-H100 hybrid KV-aware smoke matches the KV index, routing
+policies, worker and backend code, Router configuration and entry points, the
+vLLM/CUDA runtime defined in `docker/Dockerfile.ci`, and the hybrid test harness.
+Changes limited to Buildkite configuration or scripts, `.cargo/`, `Cargo.toml`,
+`Cargo.lock`, `pytest.ini`, standalone Rust integration tests, or Python unit
+tests skip this H100 job. An empty or unresolved PR diff keeps all jobs eligible.
+
 GPU machine presets are in [`ci_mirror_hardwares.yml`](ci_mirror_hardwares.yml).
 A step names one with `mirror_hardwares`. `scripts/upload_pipeline.py` expands
 that name into `agents` and `plugins` before Buildkite upload. H100 and L4
@@ -123,6 +132,7 @@ the current `spawn=1` does not provide intra-Router concurrency.
 Deploy and qualify infra #12 then #11 before merging this client change. Every
 exclusive entry must reject retained shared claims. Router and SMG may then merge
 independently; no additional environment toggle is required.
+Infra #12 alone supports exclusive admission; it does not enable shared callers.
 
 For rollback, set `exclusive: true` on affected jobs or revert their resource
 declaration, then drain shared runners. Keep host claim guards installed until

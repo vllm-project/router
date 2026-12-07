@@ -19,7 +19,9 @@ SPEC = importlib.util.spec_from_file_location(
     "pipeline_uploader", ROOT / ".buildkite/scripts/upload_pipeline.py"
 )
 uploader = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(uploader)
+with pytest.MonkeyPatch.context() as patch:
+    patch.syspath_prepend(str(ROOT / ".buildkite/scripts"))
+    SPEC.loader.exec_module(uploader)
 
 
 def leaves(steps):
@@ -32,6 +34,23 @@ def leaves(steps):
 
 
 class SharedGpuPipelineTest(unittest.TestCase):
+    def test_changed_file_filter_preserves_resources_and_prunes_empty_groups(self):
+        step = {
+            "mirror_hardwares": "mi300_2",
+            "resources": {"nodes": 1, "gpus_per_node": 2},
+            "source_file_dependencies": ["src/"],
+            "command": "echo job",
+        }
+        groups = [{"group": "AMD", "steps": [step]}]
+        presets = uploader.load_presets()
+        self.assertEqual(uploader.expand_steps(groups, presets, ["docs/readme.md"]), [])
+        selected = uploader.expand_steps(groups, presets, ["src/router.rs"])
+        job = selected[0]["steps"][0]
+        self.assertEqual(job["env"]["AMD_CI_GPU_COUNT"], "2")
+        self.assertEqual(job["env"]["AMD_CI_EXCLUSIVE"], "false")
+        self.assertNotIn("source_file_dependencies", job)
+        self.assertNotIn("resources", job)
+
     def test_exclusive_resources_do_not_require_a_shared_queue(self):
         presets = uploader.load_presets()
         preset = presets["mi300_2"]
