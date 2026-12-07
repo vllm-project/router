@@ -102,6 +102,27 @@ def test_retries_share_a_trace_and_reruns_get_separate_artifacts(tmp_path, monke
     assert (rerun_dir / "calibration.json").read_bytes() == b"trace download 2\n"
 
 
+def test_pinned_agentx_rejects_serial_fork_replay(tmp_path, monkeypatch):
+    source_case = (
+        Path(case_loader.__file__).with_name("cases") / "pd_disagg_kv_aware.json"
+    )
+    config = json.loads(source_case.read_text(encoding="utf-8"))
+    config["benchmark_params"]["max_inflight"] = 1
+    config["runtime"]["replay_config"] = str(tmp_path / "replay.yml")
+    case_file = tmp_path / source_case.name
+    case_file.write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.delenv("AGENTX_CASE_FILE", raising=False)
+    monkeypatch.setattr(case_loader, "_vllm_rs_bin", lambda: "vllm-rs")
+    monkeypatch.setattr(
+        scenarios,
+        "prepare_trace",
+        lambda *args, **kwargs: pytest.fail("invalid replay reached trace preparation"),
+    )
+
+    with pytest.raises(ValueError, match="max_inflight=2"):
+        scenarios._run_cell(case_file, concurrency=8)
+
+
 def test_failed_download_preserves_the_previous_trace(tmp_path, monkeypatch):
     monkeypatch.setenv("TRACELAB_JSONL_URL", "https://example.test/trace.jsonl")
     out = tmp_path / "run"
@@ -227,31 +248,45 @@ def test_pd_agentx_fits_all_pd_cases():
     body = trace.read_bytes().replace(b"\r\n", b"\n")
     assert hashlib.sha256(body).hexdigest() == extract_agentx_ci.TRACE_SHA256
     sessions = [json.loads(line) for line in body.splitlines()]
-    assert len(sessions) == len({session["id"] for session in sessions}) == 6
+    assert len(sessions) == 16
+    assert [session["id"] for session in sessions] == list(extract_agentx_ci.WINDOWS)
+    requests_per_session = []
     requests = []
     for session in sessions:
         assert session["hash_id_scope"] == "local"
-        assert len(session["requests"]) == 6
-        for request in session["requests"]:
+        session_requests = [
+            request
+            for group in session["requests"]
+            for request in (
+                group["requests"] if group.get("type") == "subagent" else [group]
+            )
+        ]
+        requests_per_session.append(len(session_requests))
+        for request in session_requests:
             assert request.get("type") != "subagent"
             assert request["in"] > 0 and request["out"] > 1
             assert (
                 len(request["hash_ids"])
                 == (request["in"] + session["block_size"] - 1) // session["block_size"]
             )
-            requests.append(request)
-    assert len(requests) == 36
+        requests.extend(session_requests)
+    assert sorted(requests_per_session) == [2] * 14 + [3] * 2
+    assert len(requests) == 34
+    assert sum(request["in"] for request in requests) == 402624
+    assert sum(request["out"] for request in requests) == 19148
     longest = max(request["in"] + request["out"] for request in requests)
-    assert longest == 58174
-    for policy in ("cache_aware", "kv_aware", "round_robin"):
+    assert longest == 62714
+    for policy in ("cache_aware", "kv_aware"):
         case = case_loader.load_case(suite / "cases" / f"pd_disagg_{policy}.json")
         assert suite.parents[4] / case["runtime"]["trace_path"] == trace
         assert case["runtime"]["trace_type"] == "agentX"
         assert case["runtime"]["trace_sha256"] == extract_agentx_ci.TRACE_SHA256
         assert case["runtime"]["endpoint"] == "/v1/completions"
-        assert case["benchmark_params"]["task-num"] == 6
-        assert case["benchmark_params"]["max-concurrency"] == [6]
-        assert case["benchmark_params"]["max_inflight"] == 1
+        assert case["runtime"]["sample_seed"] == 4773
+        assert case["benchmark_params"]["task-num"] == 16
+        assert case["benchmark_params"]["max-concurrency"] == [8]
+        assert case["benchmark_params"]["max_inflight"] == 2
+        assert case["benchmark_params"]["task_waves"] is True
         assert case["workers"]["count"] == 4
         assert case["workers"]["prefill_count"] == 2
         worker = case["workers"]["per_worker"]
