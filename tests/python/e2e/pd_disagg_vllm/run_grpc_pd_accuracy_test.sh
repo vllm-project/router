@@ -170,7 +170,10 @@ with ExitStack() as probes:
     for port in sys.argv[1:]:
         sock = probes.enter_context(socket.socket())
         try:
-            sock.bind(("127.0.0.1", int(port)))
+            port_number = int(port)
+            if not 1 <= port_number <= 65535:
+                raise ValueError("expected a port in 1..65535")
+            sock.bind(("127.0.0.1", port_number))
             sock.listen(1)
         except (OSError, OverflowError, ValueError) as error:
             sys.exit(f"port {port} is unavailable: {error}")

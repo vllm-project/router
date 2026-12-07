@@ -48,9 +48,12 @@ def executable(path, body):
         "prefill_rank1_bound",
         "decode_rank1_bound",
         "overlapping_ranges",
+        "zero_port",
+        "negative_port",
+        "out_of_range_port",
     ],
 )
-def test_unavailable_rank_port_fails_before_launch(tmp_path, fault):
+def test_unavailable_port_fails_before_launch(tmp_path, fault):
     bash = os.environ.get("TEST_BASH") or shutil.which("bash")
     if not bash or sys.platform != "linux":
         pytest.skip("the GPU launcher runs under Linux bash")
@@ -98,18 +101,24 @@ def test_unavailable_rank_port_fails_before_launch(tmp_path, fault):
             sock.bind(("127.0.0.1", 0))
             environment[name] = str(sock.getsockname()[1])
             service_probes.append(sock)
-        if fault == "overlapping_ranges":
+        invalid_port = {
+            "zero_port": 0,
+            "negative_port": -1,
+            "out_of_range_port": 65536,
+        }.get(fault)
+        if invalid_port is not None:
+            environment["ROUTER_PORT"] = str(invalid_port)
+            occupied = None
+            conflict = invalid_port
+        elif fault == "overlapping_ranges":
             environment["DECODE_SIDE_PORT"] = environment["PREFILL_SIDE_PORT"]
             occupied = None
+            conflict = prefill[0].getsockname()[1]
         else:
             occupied = (prefill if fault.startswith("prefill") else decode)[1]
             if fault.endswith("listener"):
                 occupied.listen()
-        conflict = (
-            occupied.getsockname()[1]
-            if occupied is not None
-            else prefill[0].getsockname()[1]
-        )
+            conflict = occupied.getsockname()[1]
         # Release the probes, retaining only the conflicting socket while the
         # actual launcher runs. The no-listen variant also defeats TCP probes.
         for sock in (*prefill, *decode, *service_probes):
@@ -131,4 +140,8 @@ def test_unavailable_rank_port_fails_before_launch(tmp_path, fault):
         )
     assert result.returncode != 0, result.stdout
     assert f"port {conflict}" in result.stderr, result.stderr
-    assert not trace.exists(), "a worker started before all rank ports were checked"
+    if invalid_port is not None:
+        assert "expected a port in 1..65535" in result.stderr, result.stderr
+    assert not trace.exists(), (
+        "a worker started before all configured ports were checked"
+    )
