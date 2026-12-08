@@ -22,7 +22,7 @@ Implementation: `src/program_scheduling/codex_workflow.rs` + overlay in
 | `subagent_kind` | metadata `subagent_kind` only (not `x-openai-subagent`, not `agent_name`, not `thread_source`) |
 | `request_kind` | `request_kind`, or compaction.reason/phase when `request_kind=compaction` (not `turn_trigger`) |
 | `blocks_parent` | `true` iff `parent_thread_id` present **and** metadata `subagent_kind=thread_spawn` |
-| `expected_resume` | `true` when `request_kind` is absent or `turn`; `false` for Codex non-Turn kinds `prewarm` / `compaction` / `memory` |
+| `expected_resume` | `true` for absent / `turn` / `prewarm` / `compaction`; `false` only for detached `memory` |
 | `step_id` / `step_bucket` | unset (scheduler auto-increments; not `window_number`) |
 
 AgentInfer continues to use `agent_role` / `spawn_reason`. Codex leaves those
@@ -30,9 +30,10 @@ unset and fills `subagent_kind` / `request_kind` instead.
 
 ## Codex wire ingress
 
-Single ingress: the `x-codex-turn-metadata` payload
-([`CodexResponsesMetadata`](https://github.com/openai/codex/blob/main/codex-rs/core/src/responses_metadata.rs))
-plus the session gate `session-id` only.
+Single ingress: both `session-id` and a non-empty `x-codex-turn-metadata`
+payload
+([`CodexResponsesMetadata`](https://github.com/openai/codex/blob/main/codex-rs/core/src/responses_metadata.rs)).
+A bare `session-id` alone does not select `codex-native`.
 There is no `vllm_xargs.codex_workflow` body mirror, no `x-openai-subagent`
 fallback, and no `x-codex-parent-thread-id` header fallback.
 

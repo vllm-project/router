@@ -462,9 +462,6 @@ fn apply_codex_native_workflow(
     identity: &mut ProgramIdentity,
     record: &CodexWorkflowRecord,
 ) -> Result<(), ScheduleError> {
-    if record.session_id.is_empty() {
-        return Ok(());
-    }
     if identity.session_id.as_deref() != Some(record.session_id.as_str()) {
         // Session mismatch: ignore overlay rather than corrupt identity.
         return Ok(());
@@ -717,15 +714,19 @@ mod tests {
             .unwrap();
         assert_eq!(identity.program_id(), "session-a:worker");
         assert_eq!(identity.placement_hash_key(), "header:session-id:session-a");
-        // Codex-native overlay: absent optional Codex signals stay absent.
-        assert_eq!(identity.workflow_profile_id(), Some(CODEX_NATIVE_PROFILE));
-        assert_eq!(identity.agent_role(), None);
+        // Bare session-id/thread-id: framework defaults, no Codex-native overlay.
+        assert_eq!(identity.workflow_profile_id(), None);
+        assert_eq!(
+            identity.workflow_schema(),
+            WorkflowSchema::CanonicalAgenticContext
+        );
+        assert_eq!(identity.agent_role(), Some("subagent"));
         assert_eq!(identity.spawn_reason(), None);
         assert_eq!(identity.subagent_kind(), None);
         assert_eq!(identity.request_kind(), None);
-        assert!(identity.parent_program_id().is_none());
-        assert!(!identity.blocks_parent());
-        assert!(identity.expected_resume());
+        assert_eq!(identity.parent_program_id(), Some("session-a:lead"));
+        assert!(identity.blocks_parent());
+        assert!(!identity.expected_resume());
         assert_eq!(identity.step_id(), None);
 
         let mut claude_headers = HeaderMap::new();
@@ -795,6 +796,7 @@ mod tests {
         assert_eq!(identity.program_id(), "session-a:child");
         assert_eq!(identity.parent_program_id(), Some("session-a:lead"));
         assert_eq!(identity.workflow_profile_id(), Some(CODEX_NATIVE_PROFILE));
+        assert_eq!(identity.workflow_schema(), WorkflowSchema::CodexNative);
         assert_eq!(identity.profile_version(), None);
         assert_eq!(identity.agent_role(), None);
         assert_eq!(identity.spawn_reason(), None);
@@ -803,6 +805,37 @@ mod tests {
         assert!(identity.blocks_parent());
         assert!(identity.expected_resume());
         assert_eq!(identity.step_id(), None);
+    }
+
+    #[test]
+    fn codex_compaction_keeps_expected_resume_memory_does_not() {
+        let mut compaction = HeaderMap::new();
+        compaction.insert(CODEX_SESSION_HEADER, "session-a".parse().unwrap());
+        compaction.insert(CODEX_THREAD_HEADER, "lead".parse().unwrap());
+        compaction.insert(
+            CODEX_TURN_METADATA_HEADER,
+            r#"{"request_kind":"compaction","subagent_kind":"compact"}"#
+                .parse()
+                .unwrap(),
+        );
+        let identity = ProgramIdentity::from_request(Some(&compaction), None, Some("model"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(identity.workflow_schema(), WorkflowSchema::CodexNative);
+        assert!(identity.expected_resume());
+
+        let mut memory = HeaderMap::new();
+        memory.insert(CODEX_SESSION_HEADER, "session-a".parse().unwrap());
+        memory.insert(CODEX_THREAD_HEADER, "lead".parse().unwrap());
+        memory.insert(
+            CODEX_TURN_METADATA_HEADER,
+            r#"{"request_kind":"memory"}"#.parse().unwrap(),
+        );
+        let identity = ProgramIdentity::from_request(Some(&memory), None, Some("model"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(identity.workflow_schema(), WorkflowSchema::CodexNative);
+        assert!(!identity.expected_resume());
     }
 
     #[test]

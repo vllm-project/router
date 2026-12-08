@@ -256,4 +256,33 @@ mod tests {
             && k.subagent_kind.is_none()
             && k.model_pool.is_none()));
     }
+
+    #[test]
+    fn canonical_profile_named_codex_native_uses_agentinfer_columns() {
+        let mut decision = ProgramDecisionState::new(
+            "session".into(),
+            "hash".into(),
+            None,
+            ContextTokens::estimated(1),
+            Instant::now(),
+        );
+        decision.workflow_profile_id = Some(CODEX_NATIVE_PROFILE.to_string());
+        decision.workflow_schema = WorkflowSchema::CanonicalAgenticContext;
+        decision.agent_role = Some("subagent".into());
+        decision.spawn_reason = Some("explore".into());
+        decision.expected_resume = true;
+        decision.step_id = 0;
+        let config = PredictionProfileConfig {
+            step_bucket_size: 1,
+            ..PredictionProfileConfig::default()
+        };
+        let keys = keys_for_decision(&decision, "pool", &config);
+        assert_eq!(keys[0].agent_role.as_deref(), Some("subagent"));
+        assert_eq!(keys[0].spawn_reason.as_deref(), Some("explore"));
+        assert!(keys[0].subagent_kind.is_none());
+        assert!(keys[0].request_kind.is_none());
+        assert!(keys.iter().any(|k| k.spawn_reason.is_none()
+            && k.agent_role.as_deref() == Some("subagent")
+            && k.workflow_profile_id.as_deref() == Some(CODEX_NATIVE_PROFILE)));
+    }
 }

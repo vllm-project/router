@@ -52,19 +52,25 @@ pub(crate) struct CodexPredictionFields {
     pub request_kind: Option<String>,
     /// -> `blocks_parent`. Only a ThreadSpawn child with `parent_thread_id`.
     pub blocks_parent: bool,
-    /// -> `expected_resume`. Non-Turn kinds do not resume by default.
+    /// -> `expected_resume`. Only detached `memory` turns default to false.
     pub expected_resume: bool,
     /// -> `step_id` / `step_bucket`. Always unset; the scheduler owns steps.
     pub step_id: Option<u64>,
 }
 
 impl CodexWorkflowRecord {
-    /// Resolve the single Codex ingress: turn metadata only.
+    /// Resolve Codex-native overlay facts.
+    ///
+    /// Requires both `session-id` and non-empty `x-codex-turn-metadata`. A bare
+    /// `session-id` alone must not select the Codex-native identity class.
     pub(crate) fn resolve(headers: Option<&HeaderMap>) -> Result<Option<Self>, IdentityError> {
         let Some(headers) = headers else {
             return Ok(None);
         };
         let Some(session_id) = read_nonempty_header(headers, CODEX_SESSION_HEADER)? else {
+            return Ok(None);
+        };
+        let Some(turn_metadata) = read_nonempty_header(headers, CODEX_TURN_METADATA_HEADER)? else {
             return Ok(None);
         };
         let mut record = CodexWorkflowRecord {
@@ -75,9 +81,7 @@ impl CodexWorkflowRecord {
             compaction_phase: None,
             compaction_reason: None,
         };
-        if let Some(turn_metadata) = read_nonempty_header(headers, CODEX_TURN_METADATA_HEADER)? {
-            apply_turn_metadata_json(&mut record, &turn_metadata);
-        }
+        apply_turn_metadata_json(&mut record, &turn_metadata);
         Ok(Some(record))
     }
 
@@ -92,9 +96,11 @@ impl CodexWorkflowRecord {
             self.request_kind.clone()
         };
         let blocks_parent = self.is_thread_spawn_child();
+        // Only detached memory turns should terminate / record no_return.
+        // Compaction and prewarm continue on the same thread Program.
         let expected_resume = match self.request_kind.as_deref() {
-            Some("prewarm" | "compaction" | "memory") => false,
-            Some("turn") | None => true,
+            Some("memory") => false,
+            Some("turn" | "prewarm" | "compaction") | None => true,
             Some(_) => true,
         };
         CodexPredictionFields {
@@ -174,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn header_only_aliases_do_not_fill_prediction_fields() {
+    fn header_only_aliases_without_turn_metadata_do_not_resolve() {
         let mut headers = HeaderMap::new();
         headers.insert(CODEX_SESSION_HEADER, "s1".parse().unwrap());
         headers.insert(
@@ -189,18 +195,13 @@ mod tests {
             http::HeaderName::from_static("version"),
             "0.169.0".parse().unwrap(),
         );
-        let record = CodexWorkflowRecord::resolve(Some(&headers))
+        assert!(CodexWorkflowRecord::resolve(Some(&headers))
             .unwrap()
-            .unwrap();
-        assert!(record.subagent_kind.is_none());
-        assert!(record.parent_thread_id.is_none());
-        let fields = record.prediction_fields();
-        assert!(fields.subagent_kind.is_none());
-        assert!(!fields.blocks_parent);
+            .is_none());
     }
 
     #[test]
-    fn compaction_kind_disables_resume_and_uses_compaction_stage() {
+    fn compaction_kind_keeps_resume_and_uses_compaction_stage() {
         let mut headers = HeaderMap::new();
         headers.insert(CODEX_SESSION_HEADER, "s1".parse().unwrap());
         headers.insert(
@@ -218,24 +219,36 @@ mod tests {
         let fields = record.prediction_fields();
         assert_eq!(fields.subagent_kind.as_deref(), Some("compact"));
         assert_eq!(fields.request_kind.as_deref(), Some("context_limit"));
-        assert!(!fields.expected_resume);
+        assert!(fields.expected_resume);
         assert!(!fields.blocks_parent);
         assert!(fields.step_id.is_none());
     }
 
     #[test]
-    fn main_thread_without_optional_metadata_stays_sparse_but_valid() {
+    fn memory_kind_disables_resume() {
         let mut headers = HeaderMap::new();
         headers.insert(CODEX_SESSION_HEADER, "s1".parse().unwrap());
-        let record = CodexWorkflowRecord::resolve(Some(&headers))
+        headers.insert(
+            CODEX_TURN_METADATA_HEADER,
+            r#"{"request_kind":"memory","subagent_kind":"memory_consolidation"}"#
+                .parse()
+                .unwrap(),
+        );
+        let fields = CodexWorkflowRecord::resolve(Some(&headers))
             .unwrap()
-            .unwrap();
-        let fields = record.prediction_fields();
-        assert!(fields.subagent_kind.is_none());
-        assert!(fields.request_kind.is_none());
-        assert!(!fields.blocks_parent);
-        assert!(fields.expected_resume);
-        assert!(fields.step_id.is_none());
+            .unwrap()
+            .prediction_fields();
+        assert_eq!(fields.request_kind.as_deref(), Some("memory"));
+        assert!(!fields.expected_resume);
+    }
+
+    #[test]
+    fn bare_session_id_without_turn_metadata_does_not_resolve() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CODEX_SESSION_HEADER, "s1".parse().unwrap());
+        assert!(CodexWorkflowRecord::resolve(Some(&headers))
+            .unwrap()
+            .is_none());
     }
 
     #[test]

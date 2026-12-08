@@ -18,7 +18,6 @@ pub(crate) const CLAUDE_AGENT_HEADER: &str = "x-claude-code-agent-id";
 pub(crate) const CLAUDE_PARENT_AGENT_HEADER: &str = "x-claude-code-parent-agent-id";
 pub(crate) const CODEX_SESSION_HEADER: &str = "session-id";
 pub(crate) const CODEX_THREAD_HEADER: &str = "thread-id";
-pub(crate) const CODEX_PARENT_THREAD_HEADER: &str = "x-codex-parent-thread-id";
 pub(crate) const CODEX_TURN_METADATA_HEADER: &str = "x-codex-turn-metadata";
 pub(crate) const DSH_SESSION_HEADER: &str = "x-deepseek-harness-session-id";
 pub(crate) const GENERIC_SESSION_HEADER: &str = "x-session-id";
@@ -330,11 +329,9 @@ pub(crate) fn framework_identity_headers(
             Some(CLAUDE_AGENT_HEADER),
             Some(CLAUDE_PARENT_AGENT_HEADER),
         ),
-        (
-            CODEX_SESSION_HEADER,
-            Some(CODEX_THREAD_HEADER),
-            Some(CODEX_PARENT_THREAD_HEADER),
-        ),
+        // Parent lineage comes from turn-metadata `parent_thread_id`, not a
+        // shared affinity header (avoids unused reads / silent affinity drops).
+        (CODEX_SESSION_HEADER, Some(CODEX_THREAD_HEADER), None),
         (DSH_SESSION_HEADER, None, None),
         (GENERIC_SESSION_HEADER, None, None),
     ] {
