@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from tests.python.e2e.perf.baseline import BaselineAttempt, BaselineRegression
 from tests.python.e2e.perf.router_policy.case_loader import (
     cell_run_suffix,
     router_policy_result_path,
@@ -151,8 +152,7 @@ def print_failure_diagnostics(run: RouterPolicyStack, *, hint: str = "") -> None
     print("\n--- cell summary (worker/router streams stopped) ---", flush=True)
     if hint:
         print(f"DIAGNOSTIC {hint}", flush=True)
-    extras = _write_results_summary_from_calibration(out)
-    print_artifacts(out, workers, extras=extras)
+    print_artifacts(out, workers)
 
 
 def sum_metric(path, name):
@@ -479,6 +479,7 @@ def write_calibration(
     wall_seconds: float,
     stalled: bool,
     snapshot_errors: list[str] | None = None,
+    baseline: BaselineAttempt | None = None,
 ) -> None:
     """Write calibration.json from the replay rows, then print the summary."""
 
@@ -612,7 +613,19 @@ def write_calibration(
             "task_num": case.task_num,
         },
     )
-    (run.out / "calibration.json").write_text(json.dumps(stats, indent=2))
+    calibration = run.out / "calibration.json"
+    regression = None
+    if stats["ok"] and baseline is not None:
+        try:
+            baseline.check(stats)
+        except BaselineRegression as exc:
+            regression = exc
+            stats["ok"] = False
+            stats["baseline_regressions"] = exc.failures
+    calibration.write_text(json.dumps(stats, indent=2), encoding="utf-8")
+    if regression is not None:
+        print_failure_diagnostics(run, hint=str(regression))
+        raise regression
     emit_run_summary(
         run,
         stats,

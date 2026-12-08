@@ -4,9 +4,8 @@
 //! P/D admission replaces that with the shared occupancy sample before calling
 //! this policy. Program prefill does the same from `pd_load`, because a
 //! discovery turn builds a fresh worker and its local counter would otherwise
-//! stay at zero. When the session affinity module is on, that module passes
-//! its own active-session counts into [`least_by_load`] instead of calling
-//! this policy.
+//! stay at zero. When the session affinity module places a new session, it
+//! passes its active-session counts through `select_by_loads` instead.
 //!
 //! Equal loads pick one of the tied workers at random, the same way
 //! `cache_aware` breaks its load ties. The request text is not read.
@@ -37,7 +36,19 @@ impl LoadBalancingPolicy for LeastLoadPolicy {
             .into_iter()
             .map(|idx| (idx, workers[idx].load()))
             .collect();
-        let idx = least_by_load(&loads)?;
+        self.select_by_loads(workers, &loads)
+    }
+
+    fn ranks_by_load(&self) -> bool {
+        true
+    }
+
+    fn select_by_loads(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        loads: &[(usize, usize)],
+    ) -> Option<usize> {
+        let idx = least_by_load(loads)?;
         let worker = workers[idx].url();
         RouterMetrics::record_processed_request(worker);
         RouterMetrics::record_policy_decision(self.name(), worker);
