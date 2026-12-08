@@ -9,27 +9,54 @@ const RUNNING: &str = "vllm:num_requests_running";
 const WAITING: &str = "vllm:num_requests_waiting";
 const MAX_SCRAPE_BYTES: usize = 4 * 1024 * 1024;
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ScrapeError {
+    #[error("request timed out")]
+    Timeout,
+    #[error("HTTP request or response body could not be read")]
+    Request,
+    #[error("HTTP status {0}")]
+    Status(reqwest::StatusCode),
+    #[error("response exceeds the 4 MiB limit")]
+    Oversized,
+    #[error("malformed worker metrics response")]
+    InvalidMetrics,
+}
+
+impl From<reqwest::Error> for ScrapeError {
+    fn from(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else {
+            Self::Request
+        }
+    }
+}
+
 pub(crate) async fn scrape(
     client: &reqwest::Client,
     url: &Url,
     timeout: Duration,
-) -> Option<EngineLoads> {
-    let mut response = client.get(url.clone()).timeout(timeout).send().await.ok()?;
-    if !response.status().is_success()
-        || response
-            .content_length()
-            .is_some_and(|length| length > MAX_SCRAPE_BYTES as u64)
+) -> Result<EngineLoads, ScrapeError> {
+    let mut response = client.get(url.clone()).timeout(timeout).send().await?;
+    if !response.status().is_success() {
+        return Err(ScrapeError::Status(response.status()));
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_SCRAPE_BYTES as u64)
     {
-        return None;
+        return Err(ScrapeError::Oversized);
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
+    while let Some(chunk) = response.chunk().await? {
         if chunk.len() > MAX_SCRAPE_BYTES - body.len() {
-            return None;
+            return Err(ScrapeError::Oversized);
         }
         body.extend_from_slice(&chunk);
     }
-    parse_loads(std::str::from_utf8(&body).ok()?)
+    let text = std::str::from_utf8(&body).map_err(|_| ScrapeError::InvalidMetrics)?;
+    parse_loads(text).ok_or(ScrapeError::InvalidMetrics)
 }
 
 pub(crate) struct EngineLoads {
@@ -248,17 +275,20 @@ vllm:num_requests_waiting{engine="1",model_name="m"} 10e-1
             .await
             .unwrap();
         assert_eq!(loads.load_for(None), Some(8));
-        assert!(scrape(&client, &endpoint.join("failed").unwrap(), timeout)
-            .await
-            .is_none());
+        assert!(matches!(
+            scrape(&client, &endpoint.join("failed").unwrap(), timeout).await,
+            Err(ScrapeError::Status(StatusCode::SERVICE_UNAVAILABLE))
+        ));
         let stalled = endpoint.join("stalled").unwrap();
-        assert!(tokio::time::timeout(
-            timeout,
-            scrape(&client, &stalled, Duration::from_millis(25))
-        )
-        .await
-        .expect("the scrape timeout should end the request")
-        .is_none());
+        assert!(matches!(
+            tokio::time::timeout(
+                timeout,
+                scrape(&client, &stalled, Duration::from_millis(25))
+            )
+            .await
+            .expect("the scrape timeout should end the request"),
+            Err(ScrapeError::Timeout)
+        ));
         server.abort();
     }
 
@@ -301,9 +331,10 @@ vllm:num_requests_waiting{engine="1",model_name="m"} 10e-1
             .unwrap();
         assert_eq!(exact.load_for(None), Some(8));
         for path in ["oversized", "stream/1"] {
-            assert!(scrape(&client, &endpoint.join(path).unwrap(), timeout)
-                .await
-                .is_none());
+            assert!(matches!(
+                scrape(&client, &endpoint.join(path).unwrap(), timeout).await,
+                Err(ScrapeError::Oversized)
+            ));
         }
         server.abort();
     }

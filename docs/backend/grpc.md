@@ -95,7 +95,12 @@ or the configured metrics port is a gRPC port on that host.
 Adding, replacing, or removing a gRPC worker invalidates reports for that
 host until the next successful scrape.
 
-The router polls in the background at the worker startup check interval.
+The router polls each endpoint in the background at the worker startup check
+interval. Each scrape has a timeout of one polling interval or 1 second,
+whichever is shorter. Responses larger than 4 MiB are rejected. A successful
+sample is valid for two polling intervals from the start of its scrape.
+Consecutive scrape failures produce a rate-limited warning with the endpoint
+and the reason.
 
 Worker liveness on `grpc://` uses `grpc.health.v1` Check with an empty service
 name. `--health-check-endpoint` only applies to HTTP workers. The router runs

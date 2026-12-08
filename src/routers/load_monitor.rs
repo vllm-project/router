@@ -62,10 +62,7 @@ impl GrpcLoadMonitor {
             let mut wake_at = None;
             while scrapes.len() < MAX_CONCURRENT_SCRAPES {
                 let now = Instant::now();
-                let Some((url, state)) = schedule
-                    .iter_mut()
-                    .filter(|(url, state)| !state.in_flight && endpoints.contains_key(*url))
-                    .min_by_key(|(_, state)| state.priority(now, self.interval))
+                let Some((url, state)) = next_scrape(&mut schedule, &endpoints, now, self.interval)
                 else {
                     break;
                 };
@@ -103,6 +100,7 @@ impl GrpcLoadMonitor {
                         ) {
                             state.expires_at = None;
                             state.next_due = now;
+                            state.failures = ScrapeFailures::default();
                         }
                         state.in_flight || current.contains_key(url)
                     });
@@ -112,6 +110,7 @@ impl GrpcLoadMonitor {
                                 next_due: now,
                                 expires_at: None,
                                 in_flight: false,
+                                failures: ScrapeFailures::default(),
                             });
                         }
                     }
@@ -121,9 +120,19 @@ impl GrpcLoadMonitor {
                     if let Some(group) = endpoints.get(&url) {
                         let state = schedule.get_mut(&url).expect("in-flight scrape is tracked");
                         state.in_flight = false;
-                        // Failed scrapes do not change the last report or its deadline.
-                        if let Some(loads) = loads.filter(|_| group.topology.ptr_eq(&topology)) {
-                            state.expires_at = group.publish(Some(&loads), expires_at);
+                        if group.topology.ptr_eq(&topology) && topology.strong_count() != 0 {
+                            match loads {
+                                Ok(loads) => {
+                                    state.failures.previous_failed = false;
+                                    state.expires_at = group.publish(Some(&loads), expires_at);
+                                }
+                                Err(error) => {
+                                    // Leave the last report and its deadline untouched.
+                                    if state.failures.should_warn(Instant::now()) {
+                                        tracing::warn!(endpoint = %url, %error, "Repeated gRPC worker metrics scrape failures");
+                                    }
+                                }
+                            }
                         }
                     } else {
                         schedule.remove(&url);
@@ -161,10 +170,45 @@ impl GrpcLoadMonitor {
     }
 }
 
+fn next_scrape<'a>(
+    schedule: &'a mut HashMap<Url, ScrapeSchedule>,
+    endpoints: &HashMap<Url, EndpointWorkers>,
+    now: Instant,
+    interval: Duration,
+) -> Option<(&'a Url, &'a mut ScrapeSchedule)> {
+    schedule
+        .iter_mut()
+        .filter(|(url, state)| !state.in_flight && endpoints.contains_key(*url))
+        .min_by_key(|(_, state)| state.priority(now, interval))
+}
+
+#[derive(Default)]
+struct ScrapeFailures {
+    previous_failed: bool,
+    last_warning: Option<Instant>,
+}
+
+impl ScrapeFailures {
+    fn should_warn(&mut self, now: Instant) -> bool {
+        let consecutive = std::mem::replace(&mut self.previous_failed, true);
+        if consecutive
+            && self
+                .last_warning
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60))
+        {
+            self.last_warning = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct ScrapeSchedule {
     next_due: Instant,
     expires_at: Option<Instant>,
     in_flight: bool,
+    failures: ScrapeFailures,
 }
 
 impl ScrapeSchedule {
@@ -278,6 +322,65 @@ mod tests {
     }
 
     #[test]
+    fn next_slot_prefers_a_fresh_report_over_an_older_cold_endpoint() {
+        let interval = Duration::from_secs(1);
+        let now = Instant::now();
+        let monitor = GrpcLoadMonitor::new(NonZeroU16::new(8000).unwrap(), interval).unwrap();
+        let registry = WorkerRegistry::new();
+        for host in ["cold.test", "warm.test"] {
+            registry.register(Arc::new(BasicWorker::new(
+                format!("grpc://{host}:50051"),
+                WorkerType::Regular,
+            )));
+        }
+        let endpoints = monitor.endpoint_groups(&registry, &power_of_two());
+        let cold = Url::parse("http://cold.test:8000/metrics").unwrap();
+        let warm = Url::parse("http://warm.test:8000/metrics").unwrap();
+        let mut schedule = HashMap::from([
+            (
+                cold.clone(),
+                ScrapeSchedule {
+                    next_due: now - interval / 2,
+                    expires_at: None,
+                    in_flight: false,
+                    failures: ScrapeFailures::default(),
+                },
+            ),
+            (
+                warm.clone(),
+                ScrapeSchedule {
+                    next_due: now,
+                    expires_at: Some(now + interval),
+                    in_flight: false,
+                    failures: ScrapeFailures::default(),
+                },
+            ),
+        ]);
+
+        let (selected, state) = next_scrape(&mut schedule, &endpoints, now, interval).unwrap();
+        assert_eq!(selected, &warm);
+        state.in_flight = true;
+        let (selected, _) = next_scrape(&mut schedule, &endpoints, now, interval).unwrap();
+        assert_eq!(selected, &cold);
+    }
+
+    #[test]
+    fn scrape_failure_warnings_require_a_streak_and_respect_the_cooldown() {
+        let mut failures = ScrapeFailures::default();
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        assert!(!failures.should_warn(start));
+        assert!(failures.should_warn(start + second));
+        assert!(!failures.should_warn(start + second * 60));
+        assert!(failures.should_warn(start + second * 61));
+
+        // A successful scrape breaks the streak; one isolated failure is not enough.
+        failures.previous_failed = false;
+        assert!(!failures.should_warn(start + second * 121));
+        assert!(failures.should_warn(start + second * 122));
+    }
+
+    #[test]
     fn overdue_new_and_expired_endpoints_get_slots_under_sustained_load() {
         let start = Instant::now();
         let slot_period = Duration::from_millis(10);
@@ -287,6 +390,7 @@ mod tests {
                 next_due: start - interval / 2 + slot_period * i,
                 expires_at: Some(start + interval / 2 + slot_period * i),
                 in_flight: false,
+                failures: ScrapeFailures::default(),
             })
             .collect();
         let mut cold = [
@@ -294,16 +398,19 @@ mod tests {
                 next_due: start + slot_period,
                 expires_at: Some(start + slot_period),
                 in_flight: false,
+                failures: ScrapeFailures::default(),
             },
             ScrapeSchedule {
                 next_due: start,
                 expires_at: None,
                 in_flight: false,
+                failures: ScrapeFailures::default(),
             },
             ScrapeSchedule {
                 next_due: start + slot_period * 4,
                 expires_at: None,
                 in_flight: false,
+                failures: ScrapeFailures::default(),
             },
         ];
         let cold_count = cold.len();
@@ -616,10 +723,13 @@ mod tests {
             "/metrics",
             get({
                 let (started, release, probes) = (started.clone(), release.clone(), probes.clone());
-                move || {
+                move |headers: HeaderMap| {
                     let (started, release, probes) =
                         (started.clone(), release.clone(), probes.clone());
                     async move {
+                        if headers["host"].as_bytes().starts_with(b"other.test:") {
+                            return "vllm:num_requests_running 7\nvllm:num_requests_waiting 0\n";
+                        }
                         if probes.fetch_add(1, Ordering::Relaxed) == 1 {
                             started.notify_one();
                             release.notified().await;
@@ -630,10 +740,16 @@ mod tests {
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = NonZeroU16::new(listener.local_addr().unwrap().port()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = NonZeroU16::new(addr.port()).unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let interval = Duration::from_millis(200);
-        let monitor = GrpcLoadMonitor::new(port, interval).unwrap();
+        let mut monitor = GrpcLoadMonitor::new(port, interval).unwrap();
+        monitor.client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("other.test", addr)
+            .build()
+            .unwrap();
         let policies = power_of_two();
         policies.set_prefill_policy(Arc::new(RandomPolicy::new()));
         let registry = WorkerRegistry::new();
@@ -645,17 +761,8 @@ mod tests {
             WorkerType::Regular,
         ));
         registry.register(first.clone());
-        let other_listener = tokio::net::TcpListener::bind(("::1", port.get()))
-            .await
-            .unwrap();
-        let other_app = Router::new().route(
-            "/metrics",
-            get(|| async { "vllm:num_requests_running 7\nvllm:num_requests_waiting 0\n" }),
-        );
-        let other_server =
-            tokio::spawn(async move { axum::serve(other_listener, other_app).await.unwrap() });
         let other = Arc::new(BasicWorker::new(
-            format!("grpc://[::1]:{}", grpc_ports.next().unwrap()),
+            format!("grpc://other.test:{}", grpc_ports.next().unwrap()),
             WorkerType::Regular,
         ));
         registry.register(other.clone());
@@ -690,7 +797,6 @@ mod tests {
             assert_eq!(other_report(), Some(7));
         })
         .await;
-        other_server.abort();
         server.abort();
     }
 }
