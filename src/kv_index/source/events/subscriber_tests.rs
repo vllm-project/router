@@ -239,6 +239,62 @@ async fn emit_drops_when_full_and_records_loss() {
     assert!(crate::kv_index::signal_loss_epoch() > before);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn sustained_live_burst_lets_other_tasks_run() {
+    const FRAMES: usize = 1024;
+    let ctx = Arc::new(zmq::Context::new());
+    let publisher = ctx.socket(zmq::XPUB).unwrap();
+    publisher.set_linger(0).unwrap();
+    publisher.set_sndhwm(FRAMES as i32).unwrap();
+    // Inproc sends land in the subscriber's queue without an I/O thread.
+    let endpoint = "inproc://live-burst-fairness";
+    publisher.bind(endpoint).unwrap();
+    let source = EventSource {
+        source: Arc::from("burst"),
+        dp_rank: 0,
+        pub_endpoint: endpoint.into(),
+        replay_endpoint: None,
+        topic: "kv".into(),
+        hwm: Some(FRAMES as i32),
+    };
+    let (tx, mut signals) = mpsc::channel(FRAMES);
+    let _handle = spawn_observer(source, ctx.clone(), tx);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while publisher.recv_multipart(zmq::DONTWAIT).is_err() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("observer did not subscribe");
+
+    // Every clear emits one signal, so the other task wakes on the first frame.
+    let other = tokio::spawn(async move {
+        let (mut seen, mut turns) = (0, 0);
+        while seen < FRAMES {
+            let received = signals.recv_many(&mut Vec::new(), FRAMES).await;
+            assert_ne!(received, 0, "observer stopped during the burst");
+            seen += received;
+            turns += 1;
+        }
+        turns
+    });
+    // No await while sending: the whole burst is ready before the observer runs.
+    let clear = batch_payload(&[KVEvent::AllBlocksCleared(Default::default())]);
+    for seq in 0..FRAMES as i64 {
+        publisher
+            .send_multipart([b"kv".as_slice(), &seq.to_be_bytes(), &clear], 0)
+            .unwrap();
+    }
+    let turns = tokio::time::timeout(Duration::from_secs(5), other)
+        .await
+        .expect("burst was not fully received")
+        .unwrap();
+    assert!(
+        turns > 1,
+        "the burst ran to completion before another task got a turn"
+    );
+}
+
 #[tokio::test]
 async fn full_attention_live_store_remove_and_clear_update_credit() {
     let tcp = TcpReplay::new();

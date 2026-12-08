@@ -812,9 +812,9 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
                             check_live_duplicates = false;
                             live_events.clear_fingerprints(topic.as_bytes());
                             debug!(source = %source_id, rank = dp_rank, seq, "kv_index live sequence advanced");
-                            // A sustained publisher starves EAGAIN; yield so this task
-                            // can't monopolize the runtime worker.
-                            tokio::task::yield_now().await;
+                            // A sustained publisher starves EAGAIN; spend coop budget so
+                            // this task can't monopolize the runtime worker.
+                            tokio::task::coop::consume_budget().await;
                         }
                         Err(zmq::Error::EAGAIN) => {
                             tokio::select! {
