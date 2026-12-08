@@ -65,7 +65,9 @@ or implied by `echo` + `logprobs`, onto `prompt_logprobs` + candidates, with
 `-1` selecting all candidates per prompt position), and
 the reply rebuilds OpenAI `logprobs` per sequence (`tokens`,
 `token_logprobs`, `top_logprobs`, `text_offset`, `-inf` clamped to `-9999`,
-first prompt position `null`). An explicit `prompt_logprobs` stands alone
+first prompt position `null`). Under a `logprob_token_ids` selection, a
+sampled token outside the selection is omitted from `top_logprobs` (its
+scalar logprob is still reported). An explicit `prompt_logprobs` stands alone
 on the non-streaming path, matching vLLM: the prompt entries go to the
 separate `choices[].prompt_logprobs` field, echo or not, in vLLM's array
 shape — one entry per prompt position, `null` first, then a map from
@@ -79,7 +81,8 @@ Streaming still requires `logprobs` and `echo`, and rejects an explicit
 value above 0 (or `-1`) with 400, following vLLM;
 only 0 is allowed there, asking for the sampled token per prompt
 position with no extra candidates. `logprobs` is
-0–20; vLLM's `-1` (all tokens) is not a valid value here — the field is
+0–20; the 20 cap is a router limit (vLLM's is `--max-logprobs`, default 20,
+set on the server). vLLM's `-1` (all tokens) is not a valid value here — the field is
 an unsigned count, so `-1` fails request parsing with 400. `echo` prefixes the prompt text and shifts
 `text_offset`; `echo` + `max_tokens: 0` answers with the prompt only, the one
 token the engine had to generate being dropped. Known difference from vLLM
