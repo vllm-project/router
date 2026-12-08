@@ -16,12 +16,16 @@ Repeat with `--perf-case=rust_http` and `python_http` (**3 backends × 8 waves =
 
 ### Cold start (default)
 
-Each parametrized **wave** gets its own **`perf_stack`**: worker and router are
-**stopped after the test** and **launched again** before the next wave (fresh model
-load and empty prefix KV). Expect **much longer** total time than one shared stack.
+Pytest loads a fresh worker and router with empty prefix KV caches for each
+measurement attempt, including retries. Expect **much longer** total time than
+one shared stack.
 
 `PERF_STACK_STOP_SLEEP` (default `3`) seconds after teardown before the next launch.
-`PERF_EXTERNAL=1` skips pytest launch; cold start is then your responsibility.
+With `PERF_EXTERNAL=1`, bring up the stack before running pytest. Each wave runs
+once against that stack and saves its measurement under `run/perf/grpc/`.
+Set `PERF_EXTERNAL_BASELINE=1` after confirming the external backend and worker
+configuration match the case. This enables baseline comparison and dashboard
+publication for matching workloads. The wave still runs once.
 
 Wave-level **warmup** (`PERF_WARMUP=1`, default) still runs miss/hit requests after
 each cold stack is up, before the concurrent wave.
@@ -106,8 +110,11 @@ Let **G** = rust gRPC, **R** = rust HTTP, **P** = python HTTP. Compare `wave.sum
 3. **hit_rate 99%:** G **e2e** must not regress vs P; G **ttft** should be ≥ **20% better** than P
    (`ttft_G <= 0.8 * ttft_P`).
 
-Pytest only asserts each wave completes with valid latency stats; it does **not** auto-check
-cross-backend SLOs.
+Pytest applies fixed per-wave baseline targets when the model, tokenizer, input
+token count, maximum output tokens, and warmup match the case. The targets for
+Rust gRPC use historical Python HTTP reference means. The short smoke above runs the functional
+checks and saves its measurements under `tests/python/e2e/run/perf/grpc/`.
+See [baseline comparison](../README.md#baseline-comparison).
 
 ## Case JSON
 
@@ -116,13 +123,15 @@ cross-backend SLOs.
 | `env` | host **127.0.0.1** |
 | `router` | port **16002**, Prometheus **29002/29001/29003** |
 | `worker` | HTTP **18002**, gRPC **15002** on `rust_grpc`, required `cli` (Qwen3.8-27B example: TP=2, **`--max-num-seqs 128`**, prefix caching) |
-| `bench` | **tokens 131072**, **max_tokens 64**, **timeout 1800**, `hit_rates` **0** and **0.99**, `waves` are concurrency and requests only. Warmup via `PERF_WARMUP` |
+| `bench` | **tokens 131072**, **max_tokens 64**, **timeout 1800**, and waves at hit rates **0** and **0.99**. Each explicit wave can specify its own baseline metrics. Warmup via `PERF_WARMUP`. |
 
 Override bench via env: `PERF_TOKENS`, `PERF_MAX_TOKENS`, `PERF_TIMEOUT`.
 
 Each wave prints a **`perf summary`** block to stderr after the test (use `-sv`).
-Set `PERF_QUIET=1` to disable terminal summary. Wave JSON is written under
-`tests/python/e2e/results/perf/grpc/` for every run.
+Set `PERF_QUIET=1` to disable terminal summary. Passing, comparable waves write
+dashboard JSON under `tests/python/e2e/results/perf/grpc/`. Baseline attempts,
+functional failures with measurements, and workload overrides are archived under
+`tests/python/e2e/run/perf/grpc/`.
 
 `RUNS` repeats every hit-rate/concurrency/request-count combination (default: 1).
 For example, `RUNS=3 pytest tests/python/e2e/perf/grpc --perf-case=rust_grpc -sv`
@@ -165,14 +174,15 @@ benches/backend/bench_prefix_kvhit.py   # HTTP bench + pytest helpers
 
 ## CI
 
-Buildkite step **`:python: grpc perf test case`** (`key: grpc-perf-e2e` in
+Buildkite step **`:bar_chart: Perf · gRPC Prefix KV Test`** (`key: grpc-perf-e2e` in
 `.buildkite/test-nightly.yml`, L3 **nightly**): **`mithril-h100-pool`** (preset
 `h100_2`). The job pulls the router CI image and does not build in-job.
 `vllm-router` is on `PATH` (`/usr/local/bin/vllm-router`); the step does not set
-`ROUTER_BIN`. `VLLM_CI_HF_TOKEN` comes from the `h100_2` pod secret, and
-`upload_pipeline.py` exports it as `HF_TOKEN` before the step command. The step sets
-`MODEL=Qwen/Qwen3.8-27B`, `PERF_STACK_TIMEOUT=1800`, and
-`PERF_WORKER_STARTUP_TIMEOUT=1800`. Step timeout **90 min**, then:
+`ROUTER_BIN`. `VLLM_CI_HF_TOKEN` comes from `hf-readonly-token/token` on the
+isolated `h100_2` pod, and `upload_pipeline.py` exports it as `HF_TOKEN` before
+the step command. Both case
+JSON files set `model` to `Qwen/Qwen3.8-27B`. Stack and worker startup timeouts
+use the default **1800s**. Step timeout **90 min**, then:
 
 `python -m pytest -sv tests/python/e2e/perf/grpc -k c16-r32 --perf-case=rust_grpc`
 

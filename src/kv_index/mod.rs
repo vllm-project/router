@@ -2,10 +2,11 @@
 
 pub(crate) mod config;
 pub use config::apply_kv_layout_file;
+pub(crate) mod observation;
 pub mod request_hash;
 mod routing_provider;
-pub(crate) use routing_provider::PromptKey;
 pub use routing_provider::TieredMatchProvider;
+pub(crate) use routing_provider::{PlacementEvidence, PlacementPinError, PromptKey};
 #[doc(hidden)]
 pub use routing_provider::{RequestHashCache, SharedPrefixLookup};
 pub(crate) mod source;
@@ -25,6 +26,7 @@ pub(crate) fn next_owner_incarnation() -> u64 {
 
 pub(crate) mod layout;
 pub mod storage;
+pub(crate) use storage::SourceReadGuard;
 pub mod types;
 
 pub use discovery::{
@@ -41,7 +43,9 @@ pub use source::events::event_stream::{
 };
 pub use source::SourceError;
 pub use storage::KvBlockIndexer;
-pub use types::{ResidencyOwner, RoutableTarget, SourceId, StorageTier, TierMatch};
+pub use types::{
+    KvRoutePrediction, ResidencyOwner, RoutableTarget, SourceId, StorageTier, TierMatch,
+};
 pub use wire::{AllBlocksCleared, BlockRemoved, BlockStored, KVEvent, KVEventBatch};
 
 // Out-of-band loss fence: advisory queue overflow can never leave warm state trusted.
