@@ -710,7 +710,17 @@ async fn grpc_completions_stream_echo_carries_prompt_token_ids() {
 /// reply and vLLM HTTP.
 #[tokio::test]
 async fn grpc_completions_stream_carries_prompt_token_ids_without_echo() {
-    let (_grpc, app) = completion_app(MockVllmRs::default()).await;
+    // Two frames, so the later-chunk assertion below is real: with the
+    // default one-frame mock `choice_chunks[1..]` is empty and `.all()`
+    // on it is vacuously true.
+    let (_grpc, app) = completion_app(MockVllmRs {
+        frames: Some(vec![
+            ("hello ".to_string(), vec![7, 8]),
+            ("from worker".to_string(), vec![9]),
+        ]),
+        ..Default::default()
+    })
+    .await;
 
     let response = post_completion(
         app,
@@ -742,6 +752,7 @@ async fn grpc_completions_stream_carries_prompt_token_ids_without_echo() {
     let (streamed_text, streamed_ids) = streamed(&choice_chunks);
     assert_eq!(streamed_text, "hello from worker", "{text}");
     assert_eq!(streamed_ids, vec![7, 8, 9], "{text}");
+    assert_eq!(choice_chunks.len(), 2, "{text}");
     assert_eq!(
         choice_chunks[0]["choices"][0]["prompt_token_ids"],
         json!([1, 2, 3]),
