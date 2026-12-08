@@ -34,7 +34,6 @@ SUITE = Path(__file__).parents[1] / "e2e/perf/router_policy"
         "pd_merge_kv_aware_affinity",
         "pd_disagg_cache_aware",
         "pd_disagg_kv_aware",
-        "pd_disagg_round_robin",
     )
 )
 def worker_case(request, monkeypatch, tmp_path):
@@ -63,14 +62,19 @@ def test_router_policy_workers_use_portable_kv_hashes(worker_case):
             ("grpc", 32000),
             ("kv_pub", 33000),
             ("kv_replay", 34000),
+            ("handshake", 35000),
         )
     }
     run = SimpleNamespace(case=worker_case, ports=ports)
     topics = []
     for i in range(count):
         argv = engine_command(run, i)
+        frontend = argv[: argv.index("--")]
         engine = argv[argv.index("--") + 1 :]
-        assert "--prefix-caching-hash-algo" not in argv[: argv.index("--")]
+        assert frontend[frontend.index("--handshake-port") + 1] == str(
+            ports["handshake"][i]
+        )
+        assert "--prefix-caching-hash-algo" not in frontend
         assert engine[engine.index("--prefix-caching-hash-algo") + 1] == "sha256_cbor"
         assert "--enable-prefix-caching" in engine
         events = json.loads(engine[engine.index("--kv-events-config") + 1])
@@ -172,7 +176,7 @@ def test_case_prepares_a_local_model_before_worker_start(
     monkeypatch.setenv("AGENTX_RUN_SUFFIX", "")
     monkeypatch.setattr(case_loader.time, "sleep", lambda _: None)
 
-    def check_worker_start(run, *, replay_validator):
+    def check_worker_start(run, *, replay_validator, baseline):
         try:
             assert shard.is_file()
             assert calls == expected_calls
@@ -184,6 +188,7 @@ def test_case_prepares_a_local_model_before_worker_start(
                     ("grpc", 32000),
                     ("kv_pub", 33000),
                     ("kv_replay", 34000),
+                    ("handshake", 35000),
                 )
             }
             for worker in range(run.case.worker_count):
@@ -195,7 +200,9 @@ def test_case_prepares_a_local_model_before_worker_start(
 
     monkeypatch.setattr(stack_launcher, "_run_cell", check_worker_start)
     out = tmp_path / "cell"
-    case = SUITE / "cases/pd_merge_cache_aware.json"
+    case = case_loader.load_router_policy_case(
+        SUITE / "cases/pd_merge_cache_aware.json"
+    )
     if source == "incomplete":
         with pytest.raises(FileNotFoundError, match=shard.name):
             stack_launcher.run_router_policy_cell(
@@ -220,6 +227,9 @@ def test_router_policy_worker_env_keeps_full_block_hashes(
     run = open_cell(worker_case, out_dir=tmp_path)
     try:
         assert run.env["VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES"] == "0"
+        assert run.env["AGENTX_TASK_WAVES"] == (
+            "1" if worker_case.prefill_count else "0"
+        )
     finally:
         run.clients.close()
 
@@ -289,7 +299,13 @@ def worker_startup(worker_case, tmp_path, monkeypatch):
 def test_worker_startup_launches_all_gpus_before_waiting(worker_startup, monkeypatch):
     run, processes, health_checks = worker_startup
     monkeypatch.setenv("UCX_TLS", "tcp,self")
+    handshake_ports = run.ports["handshake"]
+    assert len(set(handshake_ports)) == run.case.worker_count
+    assert [holder.getsockname()[1] for holder in run.handshake_port_holders] == (
+        handshake_ports
+    )
     start_workers(run)
+    assert all(holder is None for holder in run.handshake_port_holders)
     assert health_checks == [
         f"http://127.0.0.1:{port}/health" for port in run.ports["http"]
     ]
@@ -308,6 +324,7 @@ def test_worker_startup_timeout_cleans_up_every_started_process(worker_startup):
     assert not run.stack
     assert not run.port_holders
     assert not run.kv_port_holders
+    assert not run.handshake_port_holders
     assert not run.nixl_port_holders
 
 
@@ -506,11 +523,16 @@ def test_replay_uses_the_matching_adapter_template(
     config = yaml.safe_load(runtime_config(run).read_text(encoding="utf-8"))
     assert config["replay"]["trace_type"] == trace_type
     assert config["backend"]["endpoint"] == endpoint
-    assert config["replay"]["sample_seed"] == 0
-    assert config["replay"]["max_inflight_requests"] == 1
     assert config["replay"]["trace_same_agent_gap_scale"] == case.gap_scale
     if scenario.startswith("pd_disagg_"):
         assert case.prefill_count == 2
         assert case.trace_sha256
-        assert config["experiment"]["task_num"] == 6
-        assert config["experiment"]["max_concurrency"] == 6
+        assert case.task_waves
+        assert config["replay"]["sample_seed"] == 4773
+        assert config["experiment"]["task_num"] == 16
+        assert config["experiment"]["max_concurrency"] == 8
+        assert config["replay"]["max_inflight_requests"] == 2
+    else:
+        assert not case.task_waves
+        assert config["replay"]["sample_seed"] == 0
+        assert config["replay"]["max_inflight_requests"] == 1
