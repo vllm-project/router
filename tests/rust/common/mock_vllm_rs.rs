@@ -93,6 +93,10 @@ pub struct MockVllmRs {
     pub aborts: Arc<Mutex<Vec<String>>>,
     /// After `hold_after` recorded requests, wait until [`HoldGate::release`].
     pub hold: Option<HoldGate>,
+    /// Hold the output frames until [`HoldGate::release`], after the
+    /// leading `PromptInfo` was sent. Lets a test read what the router
+    /// emits from the prompt info alone, before any output exists.
+    pub hold_frames: Option<HoldGate>,
     pub kv_block_size: u32,
 }
 
@@ -160,6 +164,7 @@ impl Default for MockVllmRs {
             aborted_finishes_remaining: Arc::new(AtomicUsize::new(0)),
             aborts: Arc::new(Mutex::new(Vec::new())),
             hold: None,
+            hold_frames: None,
             kv_block_size: 0,
         }
     }
@@ -383,6 +388,7 @@ impl Inference for MockVllmRs {
         let frame_logprobs = self.frame_logprobs.clone();
         let emit_prompt_logprobs = self.emit_prompt_logprobs;
         let prompt_info_after_first_frame = self.prompt_info_after_first_frame;
+        let hold_frames = self.hold_frames.clone();
         let fail_stream = self
             .stream_failures_remaining
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
@@ -423,6 +429,9 @@ impl Inference for MockVllmRs {
             };
             if !prompt_info_after_first_frame {
                 let _ = tx.send(Ok(prompt_info())).await;
+            }
+            if let Some(hold_frames) = &hold_frames {
+                hold_frames.wait().await;
             }
             if fail_stream {
                 let _ = tx.send(Err(Status::internal("decode failed"))).await;

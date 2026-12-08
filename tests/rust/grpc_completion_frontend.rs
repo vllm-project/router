@@ -1137,6 +1137,121 @@ async fn grpc_completion_stream_token_ids_carry_prompt_ids_without_echo() {
 }
 
 #[tokio::test]
+async fn grpc_chat_stream_opens_with_role_chunk_on_prompt_info_only_first_message() {
+    use axum::body::BodyDataStream;
+    use common::mock_vllm_rs::{HoldGate, MockVllmRs};
+    use futures_util::StreamExt;
+    use std::time::Duration;
+    use vllm_router_rs::config::{PolicyConfig, RouterConfig};
+    use vllm_router_rs::protocols::spec::ChatCompletionRequest;
+    use vllm_router_rs::routers::http::router::Router;
+
+    // The mock sends a prompt-info-only message, then holds the output
+    // frames until the gate opens. The role chunk must arrive while the
+    // frames are still held: it is what unblocks a client gated on the
+    // first chunk (the KV-aware routing test's mock worker yields
+    // PromptInfo before the output gate opens for the same reason).
+    // Reading the whole body would not prove that: a router that waited
+    // for the first output frame and then emitted a separate role chunk
+    // first would still pass.
+    let gate = HoldGate::hold_all();
+    let state = MockVllmRs {
+        frames: Some(vec![
+            ("Hello ".to_string(), vec![7, 8]),
+            ("world".to_string(), vec![9]),
+        ]),
+        hold_frames: Some(gate.clone()),
+        ..Default::default()
+    };
+    let model = fixture::model_fixture();
+    let worker = common::mock_vllm_rs::MockVllmRsServer::spawn_with_state(state).await;
+    let config = RouterConfig {
+        policy: PolicyConfig::KvAware {
+            router_temperature: 0.0,
+            kv_penalty_host: 0.8,
+            kv_penalty_external: 0.6,
+            kv_penalty_disk: 0.3,
+            static_kv_event_sources: Default::default(),
+        },
+        disable_circuit_breaker: true,
+        ..Default::default()
+    };
+    let context = common::create_test_context(config);
+    let router = Router::new(vec![worker.grpc_url.clone()], &context)
+        .await
+        .unwrap();
+
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": model.path().to_str().unwrap(),
+        "messages": [{"role": "user", "content": "Count to 3"}],
+        "stream": true,
+        "max_tokens": 20,
+    }))
+    .unwrap();
+    let response = router
+        .route_typed_request(None, &request, "/v1/chat/completions", None)
+        .await;
+    assert!(response.status().is_success());
+    let mut body: BodyDataStream = response.into_body().into_data_stream();
+
+    // One SSE event, read with the frames still held: the role chunk, and
+    // nothing else, must already be here. A router that waits for the
+    // first output frame times out instead.
+    let mut first = String::new();
+    while !first.contains("\n\n") {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await
+            .expect("role chunk must arrive before any output frame")
+            .expect("stream ended before the role chunk")
+            .expect("body error");
+        first.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    let first: serde_json::Value = first
+        .split("\n\n")
+        .filter_map(|frame| frame.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).unwrap())
+        .next()
+        .expect("first event is an SSE data frame");
+    let first = &first["choices"][0];
+    assert_eq!(first["delta"]["role"], "assistant");
+    assert!(first["delta"]["content"].is_null(), "{first}");
+    assert!(first["finish_reason"].is_null(), "{first}");
+
+    gate.release();
+    let mut rest = String::new();
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), body.next())
+        .await
+        .expect("body must end")
+    {
+        rest.push_str(&String::from_utf8_lossy(&chunk.expect("body error")));
+    }
+    assert!(rest.trim_end().ends_with("data: [DONE]"), "{rest}");
+    let chunks: Vec<serde_json::Value> = rest
+        .split("\n\n")
+        .filter_map(|frame| frame.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    // Chat decodes content from the token ids (worker frame text is only
+    // used when the request needs stop trimming), so the frames' text is
+    // not what lands here — but each frame still yields exactly one
+    // content chunk, the last carrying `stop`.
+    assert_eq!(chunks.len(), 2, "{rest}");
+    for chunk in &chunks {
+        assert!(
+            chunk["choices"][0]["delta"]["content"].is_string(),
+            "{chunk}"
+        );
+        // The role must appear exactly once, on the opening chunk: if the
+        // prompt-info branch failed to clear `first`, the first content
+        // chunk would repeat `role: "assistant"`.
+        assert!(chunk["choices"][0]["delta"]["role"].is_null(), "{chunk}");
+    }
+    assert!(chunks[0]["choices"][0]["finish_reason"].is_null(), "{rest}");
+    assert_eq!(chunks[1]["choices"][0]["finish_reason"], "stop");
+}
+#[tokio::test]
 async fn grpc_completion_logprobs_echo_streams_monotonic_offsets_as_token_ids() {
     use axum::body::to_bytes;
     use common::mock_vllm_rs::{FrameLogprobs, MockVllmRs};
