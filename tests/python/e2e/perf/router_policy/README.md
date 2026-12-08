@@ -43,9 +43,13 @@ Performance JSON and the run directory are separate. The nightly dashboard copie
 - `tests/python/e2e/results/perf/router_policy/<scenario>_<run_suffix>/c<concurrency>_t<task_num>.json` — copy of `calibration.json` when the cell is ok. One directory per scenario and session; one file per concurrency. The `concurrency` / `task_num` fields match the file name.
 - `tests/python/e2e/run/perf/router_policy/<case_id>-<run_suffix>/` — cell files. Nightly uploads the complete cell directories matched by `run/perf/router_policy/c*-*/**/*`, including replay results, logs, Prometheus snapshots, and command files. The generated replay wrapper (`replay_entry.py`, including compatibility and stagger patches) is retained beside its command and logs after cleanup and uploaded for diagnosis and reproduction. The same stdout is also printed (`[engineN]`, `[vllm-router]`, `[replay]`).
 
-Workers inherit `HF_HOME`, `XDG_CACHE_HOME`, `VLLM_CACHE_ROOT`, and
-`TRITON_CACHE_DIR` from the environment. CI reuses its mounted Hugging Face
-model cache through `HF_HOME`; unset variables use each library's defaults.
+Before starting workers, the pytest process checks the configured local model
+directory or looks for a complete snapshot in the Hugging Face cache. On a
+cache miss, it downloads the snapshot and checks the required files before
+launching the workers and Router with its local path. Later cells reuse the
+cached snapshot. Workers advertise the configured model name to replay clients.
+CI points `HF_HOME` at its mounted model cache. Workers also inherit
+`XDG_CACHE_HOME`, `VLLM_CACHE_ROOT`, and `TRITON_CACHE_DIR`.
 
 `<run_suffix>` is local time `YYYYMMDD_HHMMSS` (same format as grpc and l1_encode) unless you set **`AGENTX_RUN_SUFFIX`** (same suffix for all cells in one matrix, e.g. `export AGENTX_RUN_SUFFIX=20251029_171300`). The run directory is generated automatically from the case ID and run suffix.
 

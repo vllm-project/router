@@ -1,11 +1,12 @@
 """Launch workers, the router, and replay for one router_policy cell.
 
 Flow:
-  1. Start vLLM workers (engines).
-  2. Wait until every worker passes HTTP /health.
-  3. Start vllm-router (worker URLs + routing policy for this cell).
-  4. Wait until router passes HTTP /health.
-  5. Run agentinfer replay bench against the router.
+  1. Prepare the local model snapshot.
+  2. Start vLLM workers (engines).
+  3. Wait until every worker passes HTTP /health.
+  4. Start vllm-router (worker URLs + routing policy for this cell).
+  5. Wait until router passes HTTP /health.
+  6. Run agentinfer replay bench against the router.
 
 Merged cases use the TraceLab 8-session / 28-request subset; disaggregated
 cases use the context-capped AgentX 6-session / 36-request subset.
@@ -38,6 +39,7 @@ from tests.python.e2e.perf.router_policy.case_loader import (
     RouterPolicyCase,
     cell_run_suffix,
     load_router_policy_case,
+    prepare_model,
     prepare_trace,
 )
 from tests.python.e2e.perf.binaries import preflight_router_bin
@@ -659,6 +661,9 @@ def run_router_policy_cell(
             expected_sha256=case.trace_sha256,
         ),
     )
+    model = prepare_model(case.model)
+    print(f"[router_policy] Using local model snapshot {model}", flush=True)
+    case = replace(case, model=str(model))
     run = open_cell(case, out_dir=out_dir)
     _active = run
     previous_handlers = {}
