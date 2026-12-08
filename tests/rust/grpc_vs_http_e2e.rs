@@ -68,6 +68,7 @@ fn test_config(worker_urls: Vec<String>) -> RouterConfig {
         kv_aware_session_affinity_ttl_secs: None,
         session_affinity: vllm_router_rs::config::SessionAffinityMode::Off,
         session_affinity_ttl_secs: 7200,
+        prefix_preparation_timeout_ms: 1000,
         health_check: vllm_router_rs::config::HealthCheckConfig::default(),
         enable_igw: false,
         connection_mode: ConnectionMode::Http,
