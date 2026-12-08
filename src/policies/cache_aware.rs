@@ -263,6 +263,29 @@ impl CacheAwarePolicy {
         self.select_prepared(workers, prepared.as_ref(), stage)
     }
 
+    /// Record a prompt on a worker that was chosen without a cache decision,
+    /// such as a session pin. Inserts the keys `select_prepared` would insert.
+    pub fn record_prompt(
+        &self,
+        worker: &Arc<dyn Worker>,
+        tokens: KvRequestTokens<'_>,
+        model_id: Option<&str>,
+        lora_name: Option<&str>,
+        cache_salt: Option<&str>,
+    ) {
+        let workers = std::slice::from_ref(worker);
+        let Some(prepared) =
+            self.prepare_selection(workers, tokens, model_id, lora_name, cache_salt)
+        else {
+            return;
+        };
+        if let Some((keys, _)) = prepared.candidates.get(worker.url()) {
+            for key in keys {
+                prepared.tree.insert(key, worker.url());
+            }
+        }
+    }
+
     pub(crate) fn prepare_selection(
         &self,
         workers: &[Arc<dyn Worker>],

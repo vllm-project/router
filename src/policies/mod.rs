@@ -137,6 +137,23 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         Some((prefill_idx, decode_idx))
     }
 
+    /// Whether this policy can rank workers by a load the caller supplies,
+    /// through [`Self::select_by_loads`]. The session pin uses this to place a
+    /// new session by live pin counts.
+    fn ranks_by_load(&self) -> bool {
+        false
+    }
+
+    /// Pick from `(worker index, load)` pairs the caller built from healthy,
+    /// allowed workers. Called only when [`Self::ranks_by_load`] is true.
+    fn select_by_loads(
+        &self,
+        _workers: &[Arc<dyn Worker>],
+        _loads: &[(usize, usize)],
+    ) -> Option<usize> {
+        None
+    }
+
     /// Update policy state after request completion
     ///
     /// This is called when a request completes (successfully or not) to allow
