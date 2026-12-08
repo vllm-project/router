@@ -9,6 +9,19 @@ use crate::program_scheduling::{
     ProgramResumeOrder, ProgramSchedulingEnableKey, TokenCountMode,
 };
 
+/// Hard session pin in front of `--policy`. `off` is the current behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionAffinityMode {
+    #[default]
+    Off,
+    Hard,
+}
+
+fn default_session_affinity_ttl_secs() -> u64 {
+    7200
+}
+
 /// Main router configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouterConfig {
@@ -87,6 +100,12 @@ pub struct RouterConfig {
     /// `None` disables affinity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_aware_session_affinity_ttl_secs: Option<u64>,
+    /// Hard pin in front of a stateless `--policy`. Off leaves current launch lines unchanged.
+    #[serde(default)]
+    pub session_affinity: SessionAffinityMode,
+    /// Idle seconds for [`SessionAffinityMode::Hard`]. Ignored while the mode is off.
+    #[serde(default = "default_session_affinity_ttl_secs")]
+    pub session_affinity_ttl_secs: u64,
     /// Deadline, in milliseconds (1-60000), shared by one request's candidate
     /// HTTP workers to prepare token IDs (`/render` or `/tokenize`) for
     /// cache-aware and KV-aware selection. A worker that has not answered by
@@ -1186,6 +1205,10 @@ pub enum PolicyConfig {
     #[serde(rename = "sticky_least_loaded")]
     StickyLeastLoaded,
 
+    /// Fewest in-flight requests. Does not pin a session.
+    #[serde(rename = "least_load")]
+    LeastLoad,
+
     #[serde(rename = "rendezvous_hash")]
     RendezvousHash,
 }
@@ -1200,6 +1223,7 @@ impl PolicyConfig {
             PolicyConfig::PowerOfTwo { .. } => "power_of_two",
             PolicyConfig::ConsistentHash { .. } => "consistent_hash",
             PolicyConfig::StickyLeastLoaded => "sticky_least_loaded",
+            PolicyConfig::LeastLoad => "least_load",
             PolicyConfig::RendezvousHash => "rendezvous_hash",
         }
     }
@@ -1432,6 +1456,8 @@ impl Default for RouterConfig {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            session_affinity: SessionAffinityMode::Off,
+            session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
@@ -2340,6 +2366,8 @@ mod tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            session_affinity: SessionAffinityMode::Off,
+            session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
@@ -2413,6 +2441,8 @@ mod tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            session_affinity: SessionAffinityMode::Off,
+            session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
@@ -2482,6 +2512,8 @@ mod tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            session_affinity: SessionAffinityMode::Off,
+            session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,

@@ -16,6 +16,15 @@ impl ConfigValidator {
                 });
             }
         }
+        if config.session_affinity == SessionAffinityMode::Hard
+            && !(1..=31_536_000).contains(&config.session_affinity_ttl_secs)
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "session_affinity_ttl_secs".to_string(),
+                value: config.session_affinity_ttl_secs.to_string(),
+                reason: "Must be between 1 and 31536000 seconds".to_string(),
+            });
+        }
         if !(1..=60_000).contains(&config.prefix_preparation_timeout_ms) {
             return Err(ConfigError::InvalidValue {
                 field: "prefix_preparation_timeout_ms".to_string(),
@@ -515,6 +524,9 @@ impl ConfigValidator {
             PolicyConfig::StickyLeastLoaded => {
                 // Session expiration is sourced from the environment; no
                 // structured config to validate here.
+            }
+            PolicyConfig::LeastLoad => {
+                // In-flight load is read from the worker. No extra config.
             }
             PolicyConfig::RendezvousHash => {
                 // No specific validation needed
@@ -1018,6 +1030,15 @@ mod tests {
 
         for ttl in [0, 31_536_001] {
             config.kv_aware_session_affinity_ttl_secs = Some(ttl);
+            assert!(ConfigValidator::validate(&config).is_err());
+        }
+
+        config.kv_aware_session_affinity_ttl_secs = None;
+        config.session_affinity = SessionAffinityMode::Hard;
+        config.session_affinity_ttl_secs = 7200;
+        assert!(ConfigValidator::validate(&config).is_ok());
+        for ttl in [0, 31_536_001] {
+            config.session_affinity_ttl_secs = ttl;
             assert!(ConfigValidator::validate(&config).is_err());
         }
     }
