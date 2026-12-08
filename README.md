@@ -278,7 +278,9 @@ curl http://localhost:30000/workers \
 be positive and `dp_rank` must be in `0..dp_size`. Use the engine's rank
 numbering and total DP group size; the declared rank must already be
 addressable through the endpoint. The API does not discover or create ranks.
-Prefill and decode endpoints can have independent DP sizes and ranks.
+Prefill and decode endpoints can register independent DP sizes and ranks for
+HTTP routing. KV transfer across different DP groups depends on whether the
+connector uses the registered metadata for its handoff.
 
 The response and `GET /workers` expose `url` as the logical identity
 `http://worker:8000@1`, plus `base_url`, `dp_rank`, and `dp_size`. Network
