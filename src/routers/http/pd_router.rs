@@ -1071,18 +1071,43 @@ impl PdRouterBase {
         self.add_server(url, "decode", WorkerType::Decode).await
     }
 
-    async fn add_server(
+    /// Run health check, DP discovery, worker construction, and duplicate validation
+    /// without mutating `worker_registry`, so future cancellation leaves no partial state.
+    pub(super) async fn prepare_prefill_server(
         &self,
-        url: String,
-        role: &str,
-        worker_type: WorkerType,
-    ) -> Result<String, PDRouterError> {
-        // Wait for the new server to be healthy
-        self.wait_for_server_health(&url).await?;
+        url: &str,
+        bootstrap_port: Option<u16>,
+    ) -> Result<Vec<Arc<dyn Worker>>, PDRouterError> {
+        self.prepare_server(url, WorkerType::Prefill { bootstrap_port })
+            .await
+    }
 
-        let dp_size = dp_utils::discover_dp_size(&self.client, &url, self.dp_size).await;
+    /// Register prepared prefill workers synchronously with no `.await` points.
+    pub(super) fn commit_prefill_workers(
+        &self,
+        url: &str,
+        workers: Vec<Arc<dyn Worker>>,
+    ) -> Result<String, PDRouterError> {
+        self.commit_server(url, "prefill", workers)
+    }
+
+    pub(super) fn has_any_registered_worker(&self, workers: &[Arc<dyn Worker>]) -> bool {
+        workers
+            .iter()
+            .any(|worker| self.worker_registry.get_by_url(worker.url()).is_some())
+    }
+
+    async fn prepare_server(
+        &self,
+        url: &str,
+        worker_type: WorkerType,
+    ) -> Result<Vec<Arc<dyn Worker>>, PDRouterError> {
+        // Wait for the new server to be healthy
+        self.wait_for_server_health(url).await?;
+
+        let dp_size = dp_utils::discover_dp_size(&self.client, url, self.dp_size).await;
         let workers = build_dp_workers(
-            &url,
+            url,
             dp_size,
             worker_type,
             &self.circuit_breaker_config,
@@ -1091,11 +1116,25 @@ impl PdRouterBase {
         )
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
 
-        if workers
-            .iter()
-            .any(|worker| self.worker_registry.get_by_url(worker.url()).is_some())
-        {
-            return Err(PDRouterError::WorkerAlreadyExists { url });
+        if self.has_any_registered_worker(&workers) {
+            return Err(PDRouterError::WorkerAlreadyExists {
+                url: url.to_string(),
+            });
+        }
+
+        Ok(workers)
+    }
+
+    fn commit_server(
+        &self,
+        url: &str,
+        role: &str,
+        workers: Vec<Arc<dyn Worker>>,
+    ) -> Result<String, PDRouterError> {
+        if self.has_any_registered_worker(&workers) {
+            return Err(PDRouterError::WorkerAlreadyExists {
+                url: url.to_string(),
+            });
         }
 
         info!(
@@ -1109,6 +1148,16 @@ impl PdRouterBase {
         }
 
         Ok(format!("Successfully added {} server: {}", role, url))
+    }
+
+    async fn add_server(
+        &self,
+        url: String,
+        role: &str,
+        worker_type: WorkerType,
+    ) -> Result<String, PDRouterError> {
+        let workers = self.prepare_server(&url, worker_type).await?;
+        self.commit_server(&url, role, workers)
     }
 
     /// Register a worker and notify the policy registry.
