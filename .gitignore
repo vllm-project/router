@@ -61,3 +61,6 @@ share/python-wheels/
 *.egg
 MANIFEST
 uv.lock
+
+# MacOS
+.DS_Store

@@ -10,6 +10,7 @@ use crate::kv_index::{KvBlockIndexer, RoutableTarget, TierMatch};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use foldhash::fast::RandomState;
 use smallvec::SmallVec;
@@ -122,9 +123,12 @@ impl PlacementMatch {
     ) -> Vec<TierMatch> {
         if let Some(placement) = &mut cache.placement {
             placement.push(PlacementEvidence {
-                snapshot: self.snapshot,
-                control: binding.control.clone(),
-                lease: binding.binding.clone(),
+                target: self.snapshot.version.target().clone(),
+                kind: EvidenceKind::Local {
+                    snapshot: self.snapshot,
+                    control: binding.control.clone(),
+                    lease: binding.binding.clone(),
+                },
             });
         }
         self.hits
@@ -132,10 +136,37 @@ impl PlacementMatch {
 }
 
 /// Trust evidence for a hit, carried to the routing commit boundary.
+///
+/// Two kinds of proof exist. A local source pins the snapshot it read, so the
+/// commit can re-check it under a read guard. An external index (Conductor)
+/// owns no local snapshot, stream control or lease; its proof is the freshness
+/// of the answer it just returned, credited for a bounded window.
+///
+/// Credit is never granted without one of these: a provider that reports hits
+/// but no proof is scored as a miss and its workers stay eligible. The kind is
+/// private so the snapshot types never leak past this module.
 pub(crate) struct PlacementEvidence {
-    snapshot: PlacementSnapshot,
-    control: Arc<StreamControl>,
-    lease: Option<SourceLease>,
+    target: RoutableTarget,
+    kind: EvidenceKind,
+}
+
+enum EvidenceKind {
+    Local {
+        snapshot: PlacementSnapshot,
+        control: Arc<StreamControl>,
+        lease: Option<SourceLease>,
+    },
+    /// Constructed by external providers (`publish_external`). The conductor
+    /// adapter is the first caller; until it lands this variant is only
+    /// reachable from tests.
+    #[allow(dead_code)]
+    External {
+        /// Which provider answered, for per-provider diagnostics.
+        #[allow(dead_code)]
+        provider: Arc<str>,
+        observed_at: Instant,
+        ttl: Duration,
+    },
 }
 
 pub(crate) enum PlacementPinError {
@@ -145,31 +176,75 @@ pub(crate) enum PlacementPinError {
 }
 
 impl PlacementEvidence {
+    /// Register the hits of one external lookup as fresh, bounded proof.
+    ///
+    /// Providers call this from `matches_with_cache` when the cache expects
+    /// evidence. It is a no-op for lookups that carry no evidence (pure scoring
+    /// passes), so a provider can call it unconditionally.
+    #[allow(dead_code)]
+    pub(crate) fn publish_external(
+        hits: &[TierMatch],
+        provider: &Arc<str>,
+        ttl: Duration,
+        cache: &mut RequestHashCache<'_>,
+    ) {
+        let Some(placement) = &mut cache.placement else {
+            return;
+        };
+        let observed_at = Instant::now();
+        for hit in hits {
+            placement.push(Self {
+                target: hit.target.clone(),
+                kind: EvidenceKind::External {
+                    provider: provider.clone(),
+                    observed_at,
+                    ttl,
+                },
+            });
+        }
+    }
+
     pub(crate) fn target(&self) -> &RoutableTarget {
-        self.snapshot.version.target()
+        &self.target
     }
 
     pub(crate) fn is_revoked(&self) -> bool {
-        !self.snapshot.is_current(&self.control, self.lease.as_ref())
+        match &self.kind {
+            EvidenceKind::Local {
+                snapshot,
+                control,
+                lease,
+            } => !snapshot.is_current(control, lease.as_ref()),
+            EvidenceKind::External {
+                observed_at, ttl, ..
+            } => observed_at.elapsed() > *ttl,
+        }
     }
 
     /// Try the source guards without waiting under the policy's selection lock.
+    ///
+    /// Only local proofs are pinned; an external proof is validated by its own
+    /// freshness and contributes no guard. Any proof at all satisfies the
+    /// "there was something to trust" check, so a purely external lookup is not
+    /// reported as missing.
     pub(crate) fn try_pin_all<'a>(
         evidence: impl Iterator<Item = &'a Self>,
     ) -> Result<SmallVec<[SourceReadGuard<'a>; 1]>, PlacementPinError> {
         let mut pins = SmallVec::new();
+        let mut proofs = 0usize;
         for proof in evidence {
-            let guard = proof
-                .snapshot
-                .version
-                .try_read()
-                .ok_or(PlacementPinError::Busy)?;
-            if proof.is_revoked() {
+            proofs += 1;
+            if let EvidenceKind::Local { snapshot, .. } = &proof.kind {
+                let guard = snapshot.version.try_read().ok_or(PlacementPinError::Busy)?;
+                if proof.is_revoked() {
+                    return Err(PlacementPinError::Revoked);
+                }
+                pins.push(guard);
+            } else if proof.is_revoked() {
                 return Err(PlacementPinError::Revoked);
             }
-            pins.push(guard);
         }
-        if pins.is_empty() {
+        if proofs == 0 {
             return Err(PlacementPinError::Missing);
         }
         Ok(pins)

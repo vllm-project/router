@@ -973,9 +973,17 @@ pub trait Picker: Send + Sync + std::fmt::Debug {
     fn pick(&self, costs: &[f64]) -> Option<usize>;
 }
 
-/// Device prefix plus one external continuation, matching vLLM's two-segment
-/// reuse rule. The return value is in tokens and can be fractional because a
-/// transfer penalty is a credit ratio.
+/// Device prefix plus a chain of continuation tiers.
+///
+/// vLLM's own reuse is two-segment (device + one external tier), but an
+/// external placement index reports cumulative ceilings, so a single target can
+/// continue through host, shared pool and disk. Walk forward from the device
+/// boundary, and at each position take the best-crediting covering segment,
+/// then repeat. With one continuation segment this reproduces the two-segment
+/// rule exactly; with several it can only credit more, never less.
+///
+/// The return value is in tokens and can be fractional because a transfer
+/// penalty is a credit ratio.
 fn credited_tokens(candidate: &CandidateView<'_>, params: &CostParams) -> f64 {
     let device_blocks = crate::kv_index::layout::full_attention_prefix(
         candidate
@@ -996,22 +1004,43 @@ fn credited_tokens(candidate: &CandidateView<'_>, params: &CostParams) -> f64 {
             .min(u32::MAX as usize) as u32,
     );
 
-    let mut best_continuation = 0.0_f64;
-    for hit in candidate
-        .matches
-        .iter()
-        .filter(|hit| hit.tier != StorageTier::Device)
-    {
-        for &(start, end) in &hit.segments {
-            if start <= device_blocks && device_blocks < end {
-                let blocks = end - device_blocks;
-                let credit = params.transfer_credits.for_tier(hit.tier);
-                best_continuation = best_continuation.max(f64::from(blocks) * credit);
+    let mut credited_continuation = 0.0_f64;
+    let mut position = device_blocks;
+    loop {
+        // Highest-credit segment covering `position`; the longer cover breaks a
+        // credit tie so a walk can make progress past a short equal segment.
+        // Per block this is exactly "credit at the best tier that covers it".
+        let mut best: Option<(u32, f64)> = None;
+        for hit in candidate
+            .matches
+            .iter()
+            .filter(|hit| hit.tier != StorageTier::Device)
+        {
+            for &(start, end) in &hit.segments {
+                if start <= position && position < end {
+                    let credit = params.transfer_credits.for_tier(hit.tier);
+                    let better = match best {
+                        None => true,
+                        Some((best_end, best_credit)) => {
+                            credit > best_credit || (credit == best_credit && end > best_end)
+                        }
+                    };
+                    if better {
+                        best = Some((end, credit));
+                    }
+                }
             }
+        }
+        match best {
+            Some((end, credit)) => {
+                credited_continuation += f64::from(end - position) * credit;
+                position = end;
+            }
+            None => break,
         }
     }
 
-    let credited_blocks = f64::from(device_blocks) + best_continuation;
+    let credited_blocks = f64::from(device_blocks) + credited_continuation;
     // External reuse may have a different alignment, but it cannot eliminate
     // the last-token logits work either.
     (credited_blocks * f64::from(params.block_size))
@@ -2507,8 +2536,31 @@ impl KvAwareOps for KvAwarePolicy {
             additional_tokens.push(additional);
             loads.push(occupancy.saturating_add(usize::try_from(additional).unwrap_or(usize::MAX)));
         }
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            // The Decode decision in one line: the marginal context the index
+            // predicts for each candidate, plus the projected load the ranking
+            // uses. Compare `additional` with the engine's own
+            // `num_tokens - num_computed_tokens` to audit the estimate.
+            let candidates: Vec<_> = workers
+                .iter()
+                .enumerate()
+                .map(|(index, worker)| {
+                    let occupancy = worker.load();
+                    (worker.url(), occupancy, loads[index] - occupancy, loads[index])
+                })
+                .collect();
+            tracing::debug!(
+                candidates = ?candidates,
+                "decode context prices (url, occupancy, additional, projected)"
+            );
+        }
         let Some(session) = session.filter(|_| self.session_affinity_enabled()) else {
             let index = self.pick_decode(&loads, &additional_tokens)?;
+            tracing::debug!(
+                chosen = workers.get(index).map(|worker| worker.url()),
+                additional = additional_tokens.get(index).copied(),
+                "decode pick"
+            );
             return Some(StagePick {
                 index,
                 outcome: "no_session",
@@ -3086,6 +3138,267 @@ mod tests {
         }
     }
 
+    /// A provider that reports hits the way Conductor does: it answers from an
+    /// external index and registers each answer as fresh, bounded proof rather
+    /// than pinning a local snapshot it does not own.
+    struct ExternalEvidenceProvider {
+        hits: Vec<TierMatch>,
+        ttl: std::time::Duration,
+        queries: AtomicUsize,
+    }
+
+    impl TieredMatchProvider for ExternalEvidenceProvider {
+        fn matches(&self, _: &[u32], _: u32, _: Option<&str>, _: u32) -> Vec<TierMatch> {
+            self.queries.fetch_add(1, Ordering::Relaxed);
+            self.hits.clone()
+        }
+
+        fn matches_with_cache<'a>(
+            &self,
+            tokens: &'a [u32],
+            block_size: u32,
+            lora_name: Option<&str>,
+            dp_rank: u32,
+            cache: &mut RequestHashCache<'a>,
+        ) -> Vec<TierMatch> {
+            let hits = self.matches(tokens, block_size, lora_name, dp_rank);
+            crate::kv_index::PlacementEvidence::publish_external(
+                &hits,
+                &Arc::from("conductor-test"),
+                self.ttl,
+                cache,
+            );
+            hits
+        }
+    }
+
+    /// Spec 02-test-plan.md TC-010a: an external index's hit carries credit
+    /// when the provider registers proof for it, even though no local snapshot,
+    /// stream control or lease exists. This is the shape Conductor takes.
+    #[test]
+    fn external_provider_hits_earn_credit_with_fresh_evidence() {
+        let policy = KvAwarePolicy::default();
+        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(BasicWorker::new(
+            "http://conductor".into(),
+            WorkerType::Regular,
+        ))];
+        let provider = Arc::new(ExternalEvidenceProvider {
+            hits: vec![tier_match(
+                &target(workers[0].url(), 0),
+                StorageTier::Device,
+                &[(0, 4)],
+            )],
+            ttl: std::time::Duration::from_secs(1),
+            queries: AtomicUsize::new(0),
+        });
+        policy.register_target_with_cache_identity(
+            workers[0].url(),
+            target(workers[0].url(), 0),
+            CacheKey {
+                model: Arc::from("model"),
+                block_size: 16,
+            },
+            provider.clone() as Arc<dyn TieredMatchProvider>,
+        );
+        let ids: Vec<u32> = (0..65).collect();
+        let receipt = policy
+            .select_worker_with_qualified_inputs(
+                &workers,
+                QualifiedKvInput {
+                    tokens: KvRequestTokens::Shared(Some(&ids)),
+                    eligibility: None,
+                },
+                None,
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        let prefill = receipt.new_prefill_tokens;
+        release_receipt(&workers, &receipt);
+        assert_eq!(
+            prefill, 1,
+            "four cached blocks must remove 64 tokens of work"
+        );
+    }
+
+    /// Spec 02-test-plan.md TC-010b: credit requires proof. A provider that
+    /// reports hits without registering any is scored as a miss, and the
+    /// candidate stays eligible (it is not removed from the pool).
+    ///
+    /// This is why the framework does not synthesise proof on a provider's
+    /// behalf: an index that cannot say how fresh its answer is must not be
+    /// trusted with the reservation.
+    #[test]
+    fn external_provider_hits_without_evidence_are_scored_as_misses() {
+        let policy = KvAwarePolicy::default();
+        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(BasicWorker::new(
+            "http://external".into(),
+            WorkerType::Regular,
+        ))];
+        let provider = Arc::new(PlacementTestProvider {
+            hits: vec![tier_match(
+                &target(workers[0].url(), 0),
+                StorageTier::Device,
+                &[(0, 4)],
+            )],
+            hybrid: false,
+            queries: AtomicUsize::new(0),
+        });
+        policy.register_target_with_cache_identity(
+            workers[0].url(),
+            target(workers[0].url(), 0),
+            CacheKey {
+                model: Arc::from("model"),
+                block_size: 16,
+            },
+            // A provider that reports hits but registers no proof.
+            provider.clone() as Arc<dyn TieredMatchProvider>,
+        );
+        // 65 tokens; the provider claims the first four sixteen-token blocks.
+        let ids: Vec<u32> = (0..65).collect();
+        let receipt = policy
+            .select_worker_with_qualified_inputs(
+                &workers,
+                QualifiedKvInput {
+                    tokens: KvRequestTokens::Shared(Some(&ids)),
+                    eligibility: None,
+                },
+                None,
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        let prefill = receipt.new_prefill_tokens;
+        release_receipt(&workers, &receipt);
+        assert_eq!(
+            prefill, 65,
+            "without proof the hit is a miss, so the whole prompt is priced"
+        );
+    }
+
+    /// Spec 02-test-plan.md TC-013 / contract C11: an external hit's proof
+    /// expires after the provider's TTL. The P/D path prices at admission and
+    /// commits at dispatch, so a slow prefill can outlive the evidence; when it
+    /// does, the candidate must fall back to its full prompt rather than spend
+    /// a credit nobody can still vouch for.
+    #[test]
+    fn stale_external_prices_fall_back_to_the_full_prompt() {
+        fn price(prefill: &KvAwarePolicy, worker: &Arc<dyn Worker>, ids: &[u32]) -> u64 {
+            let mut hashes = PromptHashes::new();
+            let prompts = [ids.to_vec()];
+            let prices = prefill
+                .prepare_prefill_prices(&[(worker.as_ref(), &prompts, true)], &mut hashes)
+                .expect("kv_aware prices");
+            let validated = prices.validate(std::slice::from_ref(worker));
+            *validated.tokens().get(worker.url()).expect("priced")
+        }
+
+        let ids: Vec<u32> = (0..65).collect();
+        for (ttl, expected) in [
+            (std::time::Duration::from_secs(30), 1_u64),
+            (std::time::Duration::from_millis(1), 65_u64),
+        ] {
+            let policy = KvAwarePolicy::default();
+            let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(BasicWorker::new(
+                "http://external".into(),
+                WorkerType::Regular,
+            ))];
+            let provider = Arc::new(ExternalEvidenceProvider {
+                hits: vec![tier_match(
+                    &target(workers[0].url(), 0),
+                    StorageTier::Device,
+                    &[(0, 4)],
+                )],
+                ttl,
+                queries: AtomicUsize::new(0),
+            });
+            policy.register_target_with_cache_identity(
+                workers[0].url(),
+                target(workers[0].url(), 0),
+                CacheKey {
+                    model: Arc::from("model"),
+                    block_size: 16,
+                },
+                provider as Arc<dyn TieredMatchProvider>,
+            );
+            if ttl < std::time::Duration::from_secs(1) {
+                // Price first, then let the proof age out, then commit: this is
+                // exactly the admission -> dispatch gap.
+                let mut hashes = PromptHashes::new();
+                let prompts = [ids.clone()];
+                let prices = policy
+                    .prepare_prefill_prices(&[(workers[0].as_ref(), &prompts, true)], &mut hashes)
+                    .expect("kv_aware prices");
+                std::thread::sleep(ttl + std::time::Duration::from_millis(5));
+                let validated = prices.validate(std::slice::from_ref(&workers[0]));
+                assert_eq!(
+                    *validated.tokens().get(workers[0].url()).expect("priced"),
+                    expected,
+                    "expired proof must not credit the hit"
+                );
+            } else {
+                assert_eq!(price(&policy, &workers[0], &ids), expected);
+            }
+        }
+    }
+
+    /// Spec 02-test-plan.md TC-011: one shared provider instance must answer a
+    /// whole request with a single lookup, not one lookup per candidate. This
+    /// already holds (`MatchScope::Shared`) and is a regression guard for the
+    /// Conductor wiring, which relies on it to avoid N network calls.
+    #[test]
+    fn a_shared_external_provider_is_queried_once_per_request() {
+        let policy = KvAwarePolicy::default();
+        let urls = ["http://ex-a", "http://ex-b", "http://ex-c"];
+        let workers: Vec<Arc<dyn Worker>> = urls
+            .iter()
+            .map(|url| {
+                Arc::new(BasicWorker::new((*url).into(), WorkerType::Regular)) as Arc<dyn Worker>
+            })
+            .collect();
+        let provider = Arc::new(PlacementTestProvider {
+            hits: urls
+                .iter()
+                .map(|url| tier_match(&target(url, 0), StorageTier::Device, &[(0, 4)]))
+                .collect(),
+            hybrid: false,
+            queries: AtomicUsize::new(0),
+        });
+        for url in urls {
+            policy.register_target_with_cache_identity(
+                url,
+                target(url, 0),
+                CacheKey {
+                    model: Arc::from("model"),
+                    block_size: 16,
+                },
+                provider.clone() as Arc<dyn TieredMatchProvider>,
+            );
+        }
+        let ids: Vec<u32> = (0..65).collect();
+        let receipt = policy
+            .select_worker_with_qualified_inputs(
+                &workers,
+                QualifiedKvInput {
+                    tokens: KvRequestTokens::Shared(Some(&ids)),
+                    eligibility: None,
+                },
+                None,
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        release_receipt(&workers, &receipt);
+        assert_eq!(
+            provider.queries.load(Ordering::Relaxed),
+            1,
+            "a dense provider must be queried once for the whole candidate set"
+        );
+    }
+
     #[test]
     fn placement_metrics_count_actual_misses_and_unavailable_lookups() {
         for (hybrid, keyed, label, per_lookup) in [
@@ -3419,8 +3732,15 @@ mod tests {
         assert!(!slots.slots.contains_key(&active));
     }
 
+    /// Overlapping continuation segments: each block is credited at the best
+    /// tier covering it, so the walk leaves host where disk starts charging
+    /// less. RFC #414 §2 accepts this direction — with several overlapping
+    /// segments local scoring can only credit *more*, never less.
+    ///
+    /// Before the chained walk this credited 112 tokens (5 device + 4 host at
+    /// .5), dropping the disk tail past the single best segment.
     #[test]
-    fn two_segment_credit_uses_device_and_one_continuation() {
+    fn chained_credit_credits_each_continuation_block_at_its_best_tier() {
         let t = target("w", 0);
         let matches = vec![
             tier_match(&t, StorageTier::Device, &[(0, 5)]),
@@ -3445,14 +3765,44 @@ mod tests {
             },
             ..CostParams::default()
         };
-        // 5 device blocks + 4 * .5 host blocks = 112 credited tokens.
+        // 5 device blocks + 4 * .5 host + 1 * .3 disk = 7.3 blocks = 116.8
+        // tokens, leaving ceil(160 - 116.8) = 44 prefill tokens.
         assert_eq!(
             cost_components(&candidate, &params),
             CostComponents {
-                ptoken: 55,
+                ptoken: 51,
                 batchsize: 3
             }
         );
+    }
+
+    /// TC-006: a lone continuation segment must credit exactly what the old
+    /// two-segment rule did, so vLLM-only deployments see no change.
+    #[test]
+    fn a_single_continuation_segment_keeps_the_two_segment_result() {
+        let t = target("w", 0);
+        let matches = vec![
+            tier_match(&t, StorageTier::Device, &[(0, 5)]),
+            tier_match(&t, StorageTier::HostPinned, &[(5, 9)]),
+        ];
+        let candidate = CandidateView {
+            target: &t,
+            matches: &matches,
+            load: LoadSample::default(),
+            prefill_tokens: None,
+            input_tokens: 160,
+        };
+        let params = CostParams {
+            block_size: 16,
+            transfer_credits: TransferCredits {
+                host_pinned: 0.5,
+                ..TransferCredits::default()
+            },
+            ..CostParams::default()
+        };
+        // 5 device + 4 * .5 host = 7 blocks = 112 tokens.
+        assert_eq!(credited_tokens(&candidate, &params), 112.0);
+        assert_eq!(request_prefill_tokens(&candidate, &params), 48);
     }
 
     #[test]
@@ -3546,6 +3896,53 @@ mod tests {
             input_tokens: 48,
         };
         assert_eq!(request_prefill_tokens(&candidate, &params), 1);
+    }
+
+    /// RFC #414 §2: credit a *chain* of continuation tiers, not one segment.
+    ///
+    /// This is the shape Conductor returns in a deployment that has a shared
+    /// KV pool: the engine holds four device blocks, host holds the next four,
+    /// and the pool continues to sixteen. Today's rule only credits the single
+    /// best segment that touches the device boundary, so everything past the
+    /// first continuation is priced as uncached work and the pool tier never
+    /// pays off.
+    ///
+    /// Note the host segment is required to make this fail: a lone
+    /// `External(4, 16)` already satisfies `start <= device_blocks < end`, so
+    /// a single continuation cannot distinguish the two rules. Conductor's
+    /// cumulative ceilings always produce several segments, and this test uses
+    /// three.
+    ///
+    /// Chained: 4*1.0 + 4*0.8 + 8*0.6 = 12 blocks = 192 tokens, leaving
+    /// ceil(257 - 192) = 65 prefill tokens. Today: 4 + 4*0.8 = 7.2 blocks =
+    /// 115.2 tokens, leaving 142.
+    #[test]
+    fn chain_credits_pool_tier_beyond_the_device_boundary() {
+        let t = target("pool", 0);
+        let params = CostParams {
+            block_size: 16,
+            transfer_credits: TransferCredits {
+                device: 1.0,
+                host_pinned: 0.8,
+                external: 0.6,
+                disk: 0.3,
+            },
+            router_temperature: 0.0,
+        };
+        let hits = [
+            tier_match(&t, StorageTier::Device, &[(0, 4)]),
+            tier_match(&t, StorageTier::HostPinned, &[(4, 8)]),
+            tier_match(&t, StorageTier::External, &[(8, 16)]),
+        ];
+        let candidate = CandidateView {
+            target: &t,
+            matches: &hits,
+            load: LoadSample::default(),
+            prefill_tokens: None,
+            // 16 blocks of 16 tokens, plus the mandatory last-token recompute.
+            input_tokens: 257,
+        };
+        assert_eq!(request_prefill_tokens(&candidate, &params), 65);
     }
 
     #[test]

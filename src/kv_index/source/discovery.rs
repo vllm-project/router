@@ -246,6 +246,11 @@ pub struct KvIndexSupervisor {
     /// Static KV event sources per prefill URL. A verified static layout can
     /// still use the optional HTTP metrics probe for hash admission.
     static_pd_sources: HashMap<String, crate::config::types::PdKvEventSources>,
+    /// Conductor-only mode: publish event endpoints and cache identity, but never
+    /// build a local residency index. The external placement index is then the sole
+    /// source of placement facts (see `spec/01-contract.md`: the router must not
+    /// build a local event index in `conductor-only` mode).
+    external_placement_only: std::sync::atomic::AtomicBool,
     /// Shared across every subscriber — one I/O thread pool, not one per task.
     ctx: Arc<zmq::Context>,
     installed: Arc<InstalledWorkers>,
@@ -284,6 +289,7 @@ impl KvIndexSupervisor {
             http_pd: false,
             pd_connector: None,
             strict_recovery: false,
+            external_placement_only: std::sync::atomic::AtomicBool::new(false),
             static_sources: HashMap::new(),
             static_pd_sources: HashMap::new(),
             ctx: Arc::new(zmq::Context::new()),
@@ -295,6 +301,16 @@ impl KvIndexSupervisor {
             first_block_size: Mutex::new(None),
         };
         (supervisor, signal_rx)
+    }
+
+    /// Switched on when the router delegates placement to an external index.
+    ///
+    /// In that deployment the local index would be a second, unused copy of the
+    /// same stream: registration still publishes endpoints and the cache identity,
+    /// but no subscriber is spawned and no residency is recorded.
+    pub(crate) fn set_external_placement_only(&self, on: bool) {
+        self.external_placement_only
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) fn new_http_full_attention(
@@ -339,6 +355,42 @@ impl KvIndexSupervisor {
             .filter(|(_, w)| &w.source_id == source)
             .map(|(url, _)| url.clone())
             .collect()
+    }
+
+    /// Event endpoints discovered for a worker URL, as `(live, replay)`.
+    ///
+    /// Registering a worker with an external placement index needs the
+    /// connectable publisher addresses. Discovery is where they normally come
+    /// from, so this is the source of truth for registration; a deployment that
+    /// relies on `--kv-event-source` as well would otherwise be the only one
+    /// able to register at all.
+    ///
+    /// Returns `None` when this worker has no discovered publisher, which is the
+    /// case for an HTTP worker without the control endpoint, for an observer-mode
+    /// deployment, and before the first successful discovery.
+    pub fn worker_event_endpoints(
+        &self,
+        worker_url: &str,
+    ) -> Option<(Vec<String>, Option<Vec<String>>)> {
+        if self.observers.is_some() {
+            return None;
+        }
+        let workers = self.installed.workers.lock();
+        let worker = workers.get(worker_url)?;
+        let live: Vec<String> = worker
+            .live_sources
+            .iter()
+            .map(|source| source.publisher.clone())
+            .collect();
+        if live.is_empty() {
+            return None;
+        }
+        let replay = if worker.replay_endpoints.is_empty() {
+            None
+        } else {
+            Some(worker.replay_endpoints.clone())
+        };
+        Some((live, replay))
     }
 
     pub(crate) fn set_api_key(&mut self, api_key: Option<String>) {
@@ -510,7 +562,15 @@ impl KvIndexSupervisor {
                 .get(worker_url)
                 .filter(|config| config.hybrid.is_some() || !config.endpoints.is_empty())
                 .map(|config| {
-                    static_worker_discovery(worker_url, &pd_static_source(worker_url, config))
+                    {
+                        // The declared rank travels as a `@rank` suffix so the
+                        // shared discovery path can read it back.
+                        let ranked = match config.dp_rank {
+                            Some(rank) => format!("{worker_url}@{rank}"),
+                            None => worker_url.to_owned(),
+                        };
+                        static_worker_discovery(&ranked, &pd_static_source(worker_url, config))
+                    }
                 })
         } else {
             self.resolved_static_source(worker_url)
@@ -991,11 +1051,13 @@ pub(crate) fn split_worker_rank(worker_url: &str) -> (&str, Option<u32>) {
 
 fn static_worker_discovery(worker_url: &str, config: &StaticKvEventSources) -> WorkerDiscovery {
     let model = config.model.trim().to_owned();
-    let (_, rank_suffix) = split_worker_rank(worker_url);
+    // `URL@RANK` carries the engine DP rank; the identity must stay the bare
+    // base URL or the router's target and the placement index would disagree.
+    let (worker_base, rank_suffix) = split_worker_rank(worker_url);
     let server_info = ServerInfo {
         // Model/block size are declarations; the registry URL is not a boot ID.
         model_id: Some(model.clone()),
-        instance_id: Some(worker_url.to_owned()),
+        instance_id: Some(worker_base.to_owned()),
         kv_block_size: Some(config.block_size),
         ..Default::default()
     };

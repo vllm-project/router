@@ -748,9 +748,34 @@ impl VllmPDRouter {
             }
             KvConnector::MooncakeV2 => prefill_response_json?.get("kv_transfer_params").cloned(),
             KvConnector::Nixl => {
+                // The `?` below returns None silently, which makes the decode leg
+                // look like an ordinary request to the engine: it then never
+                // enters WAITING_FOR_REMOTE_KVS and never caches the received
+                // blocks. Log which branch produced what.
+                tracing::info!(
+                    prefill_url,
+                    has_response = prefill_response_json.is_some(),
+                    has_kvt = prefill_response_json
+                        .map(|json| json.get("kv_transfer_params").is_some())
+                        .unwrap_or(false),
+                    "pd decode params: resolving from prefill response"
+                );
                 if let Some(json) = prefill_response_json {
-                    let kvt = json.get("kv_transfer_params")?;
+                    let Some(kvt) = json.get("kv_transfer_params") else {
+                        tracing::warn!(
+                            prefill_url,
+                            "pd decode params: prefill response carried no kv_transfer_params; \
+                             the decode engine will treat this as a plain request"
+                        );
+                        return None;
+                    };
                     if !Self::is_nixl_push_mode(kvt) {
+                        tracing::info!(
+                            prefill_url,
+                            do_remote_prefill =
+                                kvt.get("do_remote_prefill").is_some_and(|v| v.is_boolean()),
+                            "pd decode params: forwarding prefill params verbatim"
+                        );
                         return Some(kvt.clone());
                     }
                 }
@@ -799,20 +824,18 @@ impl VllmPDRouter {
         let valid_port = params["remote_port"]
             .as_u64()
             .is_some_and(|port| (1..=u64::from(u16::MAX)).contains(&port));
-        // Decode only renews a lease when Prefill supplies remote blocks.
-        let valid_lease = groups
-            .iter()
-            .all(|group| group.as_array().is_some_and(Vec::is_empty))
-            || params["remote_kv_lease_duration"]
-                .as_u64()
-                .is_some_and(|seconds| seconds >= 6);
 
+        // Mooncake V2 is a push connector: Prefill writes the blocks straight
+        // into Decode's KV cache and no lease is negotiated, so
+        // `remote_kv_lease_duration` is not part of this handoff. It belongs to
+        // the pull-style handoff upstream added for prefix reuse (#517), and
+        // requiring it here rejects every MooncakeConnectorV2 Prefill response.
+        // The transport identity and block map below are the whole contract.
         params["do_remote_prefill"].as_bool() == Some(true)
             && valid_groups
             && has_peer_identity
             && valid_port
             && params["remote_num_prompt_tokens"].is_u64()
-            && valid_lease
     }
 
     /// Build kv_transfer_params for the decode request (Mooncake only).
@@ -4580,6 +4603,7 @@ mod tests {
                 false,
                 true,
                 true,
+                None,
             )
             .await,
         );
@@ -5815,6 +5839,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                kv_index: None,
             },
             kv_aware_session_affinity_ttl_secs: Some(1800),
             ..Default::default()
@@ -6209,6 +6234,7 @@ mod tests {
                     kv_penalty_external: 0.6,
                     kv_penalty_disk: 0.3,
                     static_kv_event_sources: Default::default(),
+                    kv_index: None,
                 },
                 worker_startup_timeout_secs: 5,
                 ..RouterConfig::default()
@@ -6547,6 +6573,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                kv_index: None,
             },
             worker_startup_timeout_secs: 5,
             ..RouterConfig::default()
@@ -6671,6 +6698,7 @@ mod tests {
                     kv_penalty_external: 0.6,
                     kv_penalty_disk: 0.3,
                     static_kv_event_sources: Default::default(),
+                    kv_index: None,
                 }),
                 discovery_address: None,
             },
@@ -6682,6 +6710,7 @@ mod tests {
                     replay_endpoints: None,
                     block_size: 16,
                     model: Some("m".to_owned()),
+                    dp_rank: None,
                     hybrid: None,
                 },
             )]),
@@ -6796,6 +6825,7 @@ mod tests {
                     kv_penalty_external: 0.6,
                     kv_penalty_disk: 0.3,
                     static_kv_event_sources: Default::default(),
+                    kv_index: None,
                 }),
                 discovery_address: None,
             },
@@ -6807,6 +6837,7 @@ mod tests {
                     replay_endpoints: None,
                     block_size: 16,
                     model: Some("m".to_owned()),
+                    dp_rank: None,
                     hybrid: None,
                 },
             )]),
@@ -7533,7 +7564,6 @@ mod tests {
             ("remote_port", json!(0)),
             ("remote_port", json!(65536)),
             ("remote_num_prompt_tokens", json!(-1)),
-            ("remote_kv_lease_duration", json!(5)),
         ] {
             let mut invalid = response.clone();
             invalid["kv_transfer_params"][field] = Value::Null;
@@ -7543,6 +7573,24 @@ mod tests {
                 router.missing_mooncake_v2_handoff(&invalid),
                 "invalid {field}: {}",
                 invalid["kv_transfer_params"][field]
+            );
+        }
+
+        // MooncakeConnectorV2 pushes the blocks, so the handoff carries no
+        // lease: a live block map must be accepted with the field absent, and a
+        // short or missing lease must never be the reason to reject a Prefill.
+        let mut no_lease = response.clone();
+        no_lease["kv_transfer_params"]
+            .as_object_mut()
+            .unwrap()
+            .remove("remote_kv_lease_duration");
+        assert!(!router.missing_mooncake_v2_handoff(&no_lease));
+        for lease in [Value::Null, json!(0), json!(5)] {
+            let mut leased = response.clone();
+            leased["kv_transfer_params"]["remote_kv_lease_duration"] = lease.clone();
+            assert!(
+                !router.missing_mooncake_v2_handoff(&leased),
+                "lease {lease} must not gate the V2 handoff"
             );
         }
 

@@ -137,6 +137,7 @@ pub fn apply_kv_layout_file(
                     replay_endpoints: None,
                     block_size: 16,
                     model: None,
+                    dp_rank: None,
                     hybrid: None,
                 });
             if let Some(size) = block_size {

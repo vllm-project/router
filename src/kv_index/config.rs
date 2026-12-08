@@ -3,6 +3,8 @@
 use crate::config::{ConfigError, ConfigResult, PolicyConfig, RouterConfig, RoutingMode};
 use serde::{Deserialize, Serialize};
 
+pub mod backend;
+
 mod layout_file;
 pub use layout_file::apply_kv_layout_file;
 
@@ -28,6 +30,12 @@ pub struct PdKvEventSources {
     /// served-model check then relies on `/v1/models`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Engine data-parallel rank this worker serves, when the URL alone does not
+    /// say it. Externally load-balanced P/D gives every engine its own URL, so
+    /// the endpoint index is always 0; without this the placement index and the
+    /// router would disagree about `(instance, rank)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dp_rank: Option<u32>,
     /// Router-managed cache layout for this prefill or decode worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hybrid: Option<crate::kv_index::CacheCapabilities>,
@@ -248,15 +256,26 @@ pub fn parse_pd_kv_events(
 ) -> ConfigResult<std::collections::HashMap<String, PdKvEventSources>> {
     let mut sources = std::collections::HashMap::new();
     for spec in specs {
-        let (url, endpoints) = parse_event_source_spec(spec, "pd-kv-events")?;
+        let (raw_url, endpoints) = parse_event_source_spec(spec, "pd-kv-events")?;
+        // `URL@RANK` names the engine DP rank explicitly. The map key stays the
+        // bare base URL so lookups by `worker.base_url()` still find the entry.
+        let (url, dp_rank) = crate::kv_index::source::discovery::split_worker_rank(raw_url);
+        if url.is_empty() {
+            return Err(ConfigError::ValidationFailed {
+                reason: format!("--pd-kv-events worker URL '{raw_url}' has an empty base"),
+            });
+        }
         if sources
             .insert(
                 url.to_owned(),
                 PdKvEventSources {
                     endpoints,
                     replay_endpoints: None,
+                    // Overridden by KvSourceOptions from --kv-event-block-size /
+                    // --kv-event-model once the whole option set is known.
                     block_size: 16,
                     model: None,
+                    dp_rank,
                     hybrid: None,
                 },
             )

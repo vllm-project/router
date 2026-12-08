@@ -33,6 +33,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::HashMap,
+    io::IsTerminal,
     net::SocketAddr,
     sync::atomic::{AtomicBool, Ordering},
     sync::Arc,
@@ -992,7 +993,11 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
                     .unwrap_or(Level::INFO),
                 json_format: false,
                 log_dir: config.log_dir.clone(),
-                colorize: true,
+                // Colour only a real terminal. Writing escape sequences into a
+                // redirected log file makes `tail`/`grep` output unreadable and
+                // breaks line-oriented tooling.
+                colorize: std::io::stdout().is_terminal()
+                    && std::env::var_os("NO_COLOR").is_none(),
                 log_file_name: "vllm-router".to_string(),
                 log_targets: None,
             },
@@ -1477,6 +1482,7 @@ mod tests {
                 kv_penalty_external: 0.05,
                 kv_penalty_disk: 0.01,
                 static_kv_event_sources: Default::default(),
+                kv_index: None,
             },
             ..Default::default()
         };

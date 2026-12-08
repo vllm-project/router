@@ -310,6 +310,14 @@ pub struct Router {
     _worker_loads: Arc<tokio::sync::watch::Receiver<HashMap<String, isize>>>,
     _load_monitor_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     kv_index_supervisor: Option<Arc<crate::kv_index::KvIndexSupervisor>>,
+    /// External placement index, when `--kv-index-config` selects `conductor`.
+    /// Its provider replaces the per-worker local one; registration is driven
+    /// from the same handle.
+    conductor: Option<Arc<crate::kv_index::ConductorRuntime>>,
+    /// `base_url -> instance_id` for every source this router registered with
+    /// the external index, so a worker removal unregisters the right instance.
+    conductor_instances: Mutex<HashMap<String, String>>,
+    _conductor_reconcile: Option<tokio::task::JoinHandle<()>>,
     kv_reconcile_handle: Option<tokio::task::JoinHandle<()>>,
     program_scheduler: Option<Arc<ProgramScheduler>>,
     _program_observation_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
@@ -387,6 +395,141 @@ impl Drop for Router {
         if let Some(task) = &self.kv_reconcile_handle {
             task.abort();
         }
+        if let Some(task) = &self._conductor_reconcile {
+            task.abort();
+        }
+    }
+}
+
+/// Build the external placement index selected by `--kv-index-config`.
+///
+/// `None` means the document selects `local` (the default). An incomplete
+/// document is logged and ignored rather than fatal: an unusable index must
+/// degrade to load-only scoring, never block startup (invariant I1).
+pub(super) fn conductor_runtime(
+    config: &crate::config::RouterConfig,
+) -> Option<Arc<crate::kv_index::ConductorRuntime>> {
+    use crate::kv_index::provider::breaker::BreakerConfig;
+    use crate::kv_index::provider::conductor::{ConductorConfig, HashProfile, Runtime};
+    use crate::kv_index::{KvIndexBackend, KvIndexConfig};
+
+    let document: &KvIndexConfig = match &config.policy {
+        crate::config::PolicyConfig::KvAware { kv_index, .. } => match kv_index.as_deref() {
+            Some(document) => document,
+            None => {
+                info!("no kv-index-config document: running on the in-process index");
+                return None;
+            }
+        },
+        _ => {
+            info!("no kv_aware stage policy: running on the in-process index");
+            return None;
+        }
+    };
+    if document.backend != KvIndexBackend::Conductor {
+        info!(
+            backend = document.backend.as_str(),
+            "running on the in-process index"
+        );
+        return None;
+    }
+    let Some(conductor) = document.conductor.as_ref() else {
+        warn!(
+            "kv-index-backend is conductor but the document carries no conductor block; \
+             falling back to the in-process index"
+        );
+        return None;
+    };
+    if conductor.url.trim().is_empty() {
+        warn!(
+            "conductor.url is empty; falling back to the in-process index"
+        );
+        return None;
+    }
+    // The digest recipe is the engine's; the Conductor hashes its side with the
+    // same string we send here, so a mismatch shows up as zero hits, not an error.
+    let algorithm = conductor
+        .hash
+        .as_ref()
+        .map(|hash| hash.algorithm.clone())
+        .unwrap_or_else(|| "sha256_cbor".to_string());
+    let Some(seed) = conductor
+        .hash
+        .as_ref()
+        .and_then(|hash| hash.python_hash_seed.clone())
+    else {
+        warn!(
+            "kv_index backend=conductor needs conductor.hash.python_hash_seed (the engines' \
+             PYTHONHASHSEED); the external index stays disabled and workers score on load only"
+        );
+        return None;
+    };
+    let breaker = match conductor.circuit_breaker {
+        Some(settings) => BreakerConfig {
+            max_failures: settings.max_failures,
+            cooldown: std::time::Duration::from_millis(settings.cooldown_ms),
+            half_open_max: settings.half_open_max,
+        },
+        // `null` disables the breaker: keep it closed for any realistic run
+        // rather than special-casing an absent config downstream.
+        None => BreakerConfig {
+            max_failures: u32::MAX,
+            cooldown: std::time::Duration::ZERO,
+            half_open_max: 1,
+        },
+    };
+    let tenant_id = if conductor.tenant_id.is_empty() {
+        "default".to_string()
+    } else {
+        conductor.tenant_id.clone()
+    };
+    match Runtime::start(
+        &conductor.url,
+        ConductorConfig {
+            tenant_id,
+            hash: HashProfile::vllm_v1_with(seed, algorithm),
+            evidence_ttl: std::time::Duration::from_millis(conductor.evidence_ttl_ms),
+            breaker,
+        },
+        std::time::Duration::from_secs(conductor.heartbeat_secs),
+    ) {
+        Ok(runtime) => {
+            // Whoever owns registrations differs by deployment: the router may
+            // send them itself, the Conductor may be configured with its own
+            // `kvevent_instance` list, or an operator may drive them. So ask the
+            // Conductor what it actually indexes instead of reading our own
+            // ledger — an empty ledger is normal when the Conductor was told
+            // directly, and only an empty index means placement cannot work.
+            let by_router = runtime.placement.registered().len();
+            let indexed = match runtime.placement.services() {
+                Ok(entries) => entries.len(),
+                Err(error) => {
+                    debug!(%error, "cannot list Conductor services at startup");
+                    by_router
+                }
+            };
+            if indexed == 0 {
+                warn!(
+                    url = %conductor.url,
+                    register = conductor.register,
+                    "Conductor indexes no worker yet; placement stays empty until one is \
+                     registered (send --pd-kv-events from the router, or list the \
+                     workers in the Conductor's own kvevent_instance)"
+                );
+            } else {
+                info!(
+                    url = %conductor.url,
+                    indexed,
+                    registered_by_router = by_router,
+                    "external Conductor placement enabled"
+                );
+            }
+            Some(Arc::new(runtime))
+        }
+        Err(error) => {
+            warn!(%error, "conductor placement stays disabled; workers score on load only");
+            None
+        }
     }
 }
 
@@ -403,19 +546,31 @@ impl Router {
         // All-http or all-grpc. Mixed schemes fail here (not a silent fallback).
         let pool_kind = crate::backend::classify_worker_urls(&worker_urls)?;
         let default_policy = ctx.policy_registry.get_default_policy();
+        // Static declarations are read here because both the local supervisor
+        // and the Conductor registration need the same resolved endpoints.
+        let static_kv_sources = match &ctx.router_config.policy {
+            crate::config::PolicyConfig::KvAware {
+                static_kv_event_sources,
+                ..
+            } => static_kv_event_sources.as_ref().clone(),
+            _ => HashMap::new(),
+        };
         let pending_kv_supervisor = if kv_aware_ops(default_policy.as_ref()).is_some() {
             let (mut supervisor, signals) =
                 crate::kv_index::KvIndexSupervisor::new_http_full_attention(ctx.client.clone());
             supervisor.set_api_key(ctx.router_config.api_key.clone());
             supervisor.set_strict_recovery(ctx.router_config.kv_event_strict_recovery);
-            let static_sources = match &ctx.router_config.policy {
-                crate::config::PolicyConfig::KvAware {
-                    static_kv_event_sources,
-                    ..
-                } => static_kv_event_sources.as_ref().clone(),
-                _ => HashMap::new(),
-            };
-            let supervisor = supervisor.with_static_sources(static_sources);
+            let supervisor = supervisor.with_static_sources(static_kv_sources.clone());
+            // conductor-only: the external index owns placement facts, so this
+            // supervisor must publish endpoints and cache identity only -- it is
+            // switched off before any worker is registered below.
+            if conductor_runtime(&ctx.router_config).is_some() {
+                supervisor.set_external_placement_only(true);
+                info!(
+                    "kv_index: conductor-only mode -- local residency index disabled, \
+                     endpoints still published for Conductor registration"
+                );
+            }
             Some((supervisor, signals))
         } else {
             None
@@ -511,6 +666,74 @@ impl Router {
         } else {
             None
         };
+        // External placement index. Construction is offline, so an unreachable
+        // Conductor still starts the router: its queries degrade to misses.
+        let conductor = conductor_runtime(&ctx.router_config);
+        let mut conductor_instances: HashMap<String, String> = HashMap::new();
+        if let Some(runtime) = &conductor {
+            for (url, (info, _models)) in &kv_worker_info {
+                // Registration follows whatever event-source information the
+                // router actually has. Discovery is the normal case: the worker
+                // reported its publishers, so it is registered without any
+                // operator-supplied `--kv-event-source`. A static declaration is
+                // only a fallback for workers that cannot report, such as stock
+                // HTTP vLLM 0.30.0.
+                let discovered = kv_index_supervisor
+                    .as_ref()
+                    .and_then(|supervisor| supervisor.worker_event_endpoints(url));
+                let (endpoints, replay_endpoints) = match discovered {
+                    Some((endpoints, replay)) => (endpoints, replay),
+                    None => match static_kv_sources.get(url) {
+                        Some(source) if !source.endpoints.is_empty() => {
+                            (source.endpoints.clone(), source.replay_endpoints.clone())
+                        }
+                        _ => {
+                            warn!(
+                                worker_url = url,
+                                "conductor mode needs this worker's event endpoints, but discovery \
+                                 reported none and no --kv-event-source is configured; it will not \
+                                 be registered and cannot earn placement credit"
+                            );
+                            continue;
+                        }
+                    },
+                };
+                let failures =
+                    runtime.register_worker(info, &endpoints, replay_endpoints.as_ref());
+                if failures.is_empty() {
+                    // Only remember the instance once at least one rank landed,
+                    // so removal does not unregister something never registered.
+                    conductor_instances.insert(url.clone(), info.instance_id.clone());
+                }
+                for error in failures {
+                    warn!(%error, "conductor registration failed");
+                }
+            }
+        }
+        // Failover replay: a Conductor restart forgets every dynamic
+        // registration and nothing else would notice.
+        let conductor_reconcile = conductor.as_ref().and_then(|runtime| {
+            if runtime.reconcile_interval.is_zero() {
+                return None;
+            }
+            let runtime = runtime.clone();
+            Some(tokio::spawn(async move {
+                let mut interval = tokio::time::interval(runtime.reconcile_interval);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval.tick().await; // the first tick fires immediately
+                loop {
+                    interval.tick().await;
+                    match runtime.placement.reconcile() {
+                        Ok(0) => {}
+                        Ok(restored) => warn!(
+                            restored,
+                            "conductor reconciliation re-registered forgotten sources"
+                        ),
+                        Err(error) => warn!(%error, "conductor reconciliation failed"),
+                    }
+                }
+            }))
+        });
         for url in &worker_urls {
             let (base_url, dp_rank) = dp_utils::parse_worker_url(url);
             // KV-aware placement distinguishes base aliases from adapter names.
@@ -556,9 +779,21 @@ impl Router {
             ctx.worker_registry.register(worker_arc.clone());
 
             if let Some(kv_aware) = kv_aware_ops(default_policy.as_ref()) {
-                let provider = kv_index_supervisor.as_ref().and_then(|supervisor| {
-                    supervisor.match_provider_for_worker(worker_arc.base_url())
-                });
+                // A configured external index wins over the per-worker local
+                // one: the two answer from different facts and must not be
+                // mixed. This is the initial-registration path; the dynamic
+                // one goes through `register_kv_target`.
+                let provider = match &conductor {
+                    Some(runtime) => Some(runtime.provider.clone()),
+                    None => kv_index_supervisor.as_ref().and_then(|supervisor| {
+                        supervisor.match_provider_for_worker(worker_arc.base_url())
+                    }),
+                };
+                info!(
+                    worker = worker_arc.url(),
+                    external_provider = provider.is_some(),
+                    "kv target registration (initial)"
+                );
                 kv_aware.register_worker(
                     worker_arc.as_ref(),
                     kv_worker_info
@@ -803,6 +1038,9 @@ impl Router {
             _worker_loads: worker_loads,
             _load_monitor_handle: load_monitor_handle,
             kv_index_supervisor,
+            conductor,
+            conductor_instances: Mutex::new(conductor_instances),
+            _conductor_reconcile: conductor_reconcile,
             kv_reconcile_handle,
             program_scheduler,
             _program_observation_handle: program_observation_handle,
@@ -844,10 +1082,29 @@ impl Router {
         worker: &dyn Worker,
         info: Option<&crate::kv_index::WorkerKvInfo>,
     ) {
-        let provider = self
-            .kv_index_supervisor
-            .as_ref()
-            .and_then(|supervisor| supervisor.match_provider_for_worker(worker.base_url()));
+        // A configured external index wins over the per-worker local one: the
+        // two answer from different facts and must not be mixed.
+        let provider = match &self.conductor {
+            Some(conductor) => Some(conductor.provider.clone()),
+            None => self
+                .kv_index_supervisor
+                .as_ref()
+                .and_then(|supervisor| supervisor.match_provider_for_worker(worker.base_url())),
+        };
+        info!(
+            worker = worker.url(),
+            conductor = self.conductor.is_some(),
+            external_provider = provider.is_some(),
+            "kv target registration"
+        );
+        if self.conductor.is_some() {
+            if let Some(info) = info {
+                self.conductor_instances
+                    .lock()
+                    .entry(worker.base_url().to_owned())
+                    .or_insert_with(|| info.instance_id.clone());
+            }
+        }
         Self::attach_kv_provider(&self.policy_registry, worker, info, provider);
     }
 
@@ -882,6 +1139,16 @@ impl Router {
         {
             if let Some(supervisor) = &self.kv_index_supervisor {
                 supervisor.on_worker_removed(base);
+            }
+            // The external index has no lease: an unregistered source stays in
+            // its table forever and keeps crediting a target that is gone.
+            if let Some(conductor) = &self.conductor {
+                let instance = self.conductor_instances.lock().remove(base);
+                if let Some(instance) = instance {
+                    for error in conductor.placement.unregister_instance(&instance) {
+                        warn!(%error, instance, "conductor unregister failed");
+                    }
+                }
             }
         }
         for worker in removed {
@@ -4199,6 +4466,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                kv_index: None,
             },
             worker_startup_timeout_secs: 5,
             ..Default::default()
@@ -4412,6 +4680,7 @@ mod tests {
                     }}))
                     .unwrap(),
                 ),
+                kv_index: None,
             },
             worker_startup_timeout_secs: 5,
             ..Default::default()
@@ -4645,6 +4914,7 @@ mod tests {
                     kv_penalty_external: 0.6,
                     kv_penalty_disk: 0.3,
                     static_kv_event_sources: Default::default(),
+                    kv_index: None,
                 },
                 worker_startup_timeout_secs: 5,
                 worker_startup_check_interval_secs: 1,
@@ -5119,6 +5389,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                kv_index: None,
             },
             worker_startup_timeout_secs: 5,
             ..Default::default()
@@ -5374,6 +5645,7 @@ mod tests {
                     kv_penalty_external: 0.6,
                     kv_penalty_disk: 0.3,
                     static_kv_event_sources: Default::default(),
+                    kv_index: None,
                 }
             }));
             router.policy_registry.on_worker_added(
@@ -6270,6 +6542,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                kv_index: None,
             }));
         router
     }
@@ -6394,6 +6667,83 @@ mod tests {
         assert_eq!(snapshot.ranks[0].programs[0].context_tokens, 177);
     }
 
+    /// Contract C9 at the router level: once the last regular target of a base
+    /// URL is gone, the instance must be unregistered from the external index.
+    /// Conductor has no lease, so a source left behind keeps crediting a dead
+    /// target — this is the only thing that removes it.
+    #[tokio::test]
+    async fn removing_the_last_target_unregisters_the_instance() {
+        use crate::kv_index::provider::breaker::BreakerConfig;
+        use crate::kv_index::provider::conductor::transport::{ScriptedTransport, TransportError};
+        use crate::kv_index::provider::conductor::{
+            build, ConductorConfig, HashProfile, PublisherKind, Runtime, SourceRegistration,
+        };
+
+        let mut transport_responses: Vec<Result<Vec<u8>, TransportError>> = Vec::new();
+        // register + unregister both answer with a small msgpack map.
+        for _ in 0..2 {
+            let mut body = Vec::new();
+            rmpv::encode::write_value(
+                &mut body,
+                &rmpv::Value::Map(vec![(rmpv::Value::from("status"), rmpv::Value::from("ok"))]),
+            )
+            .unwrap();
+            transport_responses.push(Ok(body));
+        }
+        let transport = ScriptedTransport::new(transport_responses);
+        let (placement, provider) = build(
+            transport.clone(),
+            ConductorConfig {
+                tenant_id: "default".to_string(),
+                hash: HashProfile::vllm_v1("0"),
+                evidence_ttl: std::time::Duration::from_millis(50),
+                breaker: BreakerConfig::default(),
+            },
+        );
+        placement
+            .register(&SourceRegistration {
+                instance_id: "inst-a".to_string(),
+                model: "m".to_string(),
+                block_size: 16,
+                dp_rank: 0,
+                endpoint: "tcp://127.0.0.1:5557".to_string(),
+                replay_endpoint: None,
+                publisher: PublisherKind::Vllm,
+            })
+            .expect("register");
+
+        let mut router = create_test_regular_router();
+        router.conductor = Some(Arc::new(Runtime {
+            placement,
+            provider,
+            reconcile_interval: std::time::Duration::ZERO,
+        }));
+        router
+            .conductor_instances
+            .lock()
+            .insert("http://gone:8080".to_string(), "inst-a".to_string());
+
+        // The manager removes the target from the registry first; this call is
+        // the follow-up that retires the source.
+        let removed: Vec<Arc<dyn Worker>> = vec![Arc::new(BasicWorker::new(
+            "http://gone:8080".to_string(),
+            WorkerType::Regular,
+        ))];
+        router.remove_kv_workers(&removed);
+
+        let paths: Vec<String> = transport
+            .requests()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["/register".to_string(), "/unregister".to_string()],
+            "the instance must be unregistered exactly once"
+        );
+        assert!(router.conductor_instances.lock().is_empty());
+    }
+
     fn create_test_regular_router() -> Router {
         // Create registries
         let worker_registry = Arc::new(WorkerRegistry::new());
@@ -6430,6 +6780,9 @@ mod tests {
             _program_observation_handle: None,
             program_targets_cache: Mutex::new(HashMap::new()),
             program_token_estimator: Arc::new(MomentumTokenEstimator::default()),
+            conductor: None,
+            conductor_instances: Mutex::new(HashMap::new()),
+            _conductor_reconcile: None,
         }
     }
 
@@ -6465,6 +6818,9 @@ mod tests {
             _program_observation_handle: None,
             program_targets_cache: Mutex::new(HashMap::new()),
             program_token_estimator: Arc::new(MomentumTokenEstimator::default()),
+            conductor: None,
+            conductor_instances: Mutex::new(HashMap::new()),
+            _conductor_reconcile: None,
         }
     }
 
@@ -7020,6 +7376,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                kv_index: None,
             }));
         let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
             "messages": [{"role": "user", "content": "hello"}]
@@ -7067,6 +7424,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                kv_index: None,
             }));
 
         let request = serde_json::json!({"messages": []});
@@ -7879,6 +8237,7 @@ mod tests {
                     kv_penalty_external: 0.6,
                     kv_penalty_disk: 0.3,
                     static_kv_event_sources: Default::default(),
+                    kv_index: None,
                 }));
             let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
                 "messages": [{"role": "user", "content": "hello"}], "stream": streaming,
@@ -7945,6 +8304,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                kv_index: None,
             }));
         router.retry_config.max_retries = 0;
         let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
@@ -8119,6 +8479,9 @@ mod tests {
             _program_observation_handle: None,
             program_targets_cache: Mutex::new(HashMap::new()),
             program_token_estimator: Arc::new(MomentumTokenEstimator::default()),
+            conductor: None,
+            conductor_instances: Mutex::new(HashMap::new()),
+            _conductor_reconcile: None,
         }
     }
 

@@ -1420,6 +1420,7 @@ impl PdRouterBase {
                     ctx.router_config.kv_event_strict_recovery,
                     ctx.router_config.program_scheduling.is_none(),
                     ctx.router_config.epd.is_none(),
+                    super::router::conductor_runtime(&ctx.router_config),
                 )
                 .await,
             )

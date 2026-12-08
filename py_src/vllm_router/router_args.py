@@ -37,6 +37,8 @@ class RouterArgs:
     kv_event_model: Optional[str] = None
     kv_event_strict_recovery: bool = False
     kv_hybrid_layout: Optional[str] = None
+    kv_index_config: Optional[str] = None
+    kv_index_backend: Optional[str] = None
     kv_event_topic: List[str] = dataclasses.field(default_factory=list)
     pd_pair: List[str] = dataclasses.field(default_factory=list)
     worker_startup_timeout_secs: int = 600
@@ -219,6 +221,22 @@ class RouterArgs:
             type=float,
             default=RouterArgs.router_temperature,
             help="Softmax temperature for kv_aware in regular mode (0 selects minimum cost)",
+        )
+        parser.add_argument(
+            f"--{prefix}kv-index-config",
+            type=str,
+            default=RouterArgs.kv_index_config,
+            help="JSON document selecting the kv_aware placement index: "
+            "{backend: local|conductor, conductor: {url, hash, timeouts_ms, ...}}. "
+            "Adding a second external index means a new document, not new flags.",
+        )
+        parser.add_argument(
+            f"--{prefix}kv-index-backend",
+            type=str,
+            default=RouterArgs.kv_index_backend,
+            choices=["local", "conductor"],
+            help="Override the document's backend without rewriting the file, "
+            "so an A/B run can share one document.",
         )
         parser.add_argument(
             f"--{prefix}kv-penalty-host",
