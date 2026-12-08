@@ -14,9 +14,10 @@ find /tmp/kv-reliability -mindepth 1 -delete
 finish() {
   local status=$?
   trap - EXIT
-  # Upload diagnostics directly without pytest's absolute symlinks.
+  # Return container-created files to the host owner for upload and cleanup.
   if find /tmp/kv-reliability -type l -delete &&
-    chmod -R a+rX /tmp/kv-reliability; then
+    chown -R --reference=/tmp/kv-reliability /tmp/kv-reliability &&
+    chmod -R u+rwX,go+rX /tmp/kv-reliability; then
     exit "${status}"
   fi
   if ((status == 0)); then

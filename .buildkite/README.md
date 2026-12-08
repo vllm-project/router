@@ -110,12 +110,19 @@ when the Python job sets `KV_RELIABILITY_ARTIFACTS=1`. There is no shared root-o
 at `/tmp/kv-reliability/` in the container. Each invocation uses a different
 subdirectory (`release`, `timing`, or `gdb`) so later phases retain earlier
 artifacts. Automatic uploads run on the host agent, so `artifact_paths` uses
-the host path including the build ID. Nightly also retains `coverage.xml`.
-There is no archive or extra XML report for reliability acceptance.
+the host path including the build ID. Each reliability phase writes its own
+`junit.xml` alongside the diagnostics, including when tests fail. Nightly also
+retains `coverage.xml`. Reports are uploaded as individual files.
+
+After upload succeeds, the agent's `post-artifact` hook removes only this
+build's directory. It leaves other builds alone. Build IDs are validated
+before deletion, and cleanup failures emit a warning without replacing the
+test result. An upload failure leaves the directory available for inspection.
 
 The sourced setup helper clears stale diagnostics once, removes pytest's
-absolute symlinks before upload, makes files readable by the host agent,
-and preserves failures from dependencies, compilation, and every pytest
+absolute symlinks before upload, restores ownership from the host-created
+mount directory, grants the agent read/write access for cleanup, and preserves
+failures from dependencies, compilation, and every pytest
 phase. Missing GDB, attachment permission, or required symbols fails the
 job rather than skipping cases. General Python tests still exclude E2E.
 PyYAML is already supplied by the `dev` extras used for the general tests.

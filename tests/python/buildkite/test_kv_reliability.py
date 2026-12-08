@@ -7,6 +7,7 @@ import shlex
 import shutil
 import subprocess
 from unittest.mock import Mock
+import xml.etree.ElementTree as ET
 
 import pytest
 import yaml
@@ -125,6 +126,13 @@ case "$*" in
   *) exit 98 ;;
 esac
 printf 'router:%s:%s\n' "$phase" "$ROUTER_BIN" >> "$ACC_TRACE"
+report=""
+for argument in "$@"; do
+  case "$argument" in --junitxml=*) report="${argument#--junitxml=}" ;; esac
+done
+if [ -z "$report" ]; then exit 97; fi
+mkdir -p "$(dirname "$report")"
+printf '<testsuite name="%s" />' "$phase" > "$report"
 mkdir -p "$ACC_ARTIFACT_DIR/$phase"
 printf 'current run' > "$ACC_ARTIFACT_DIR/$phase/router.log"
 chmod 600 "$ACC_ARTIFACT_DIR/$phase/router.log"
@@ -228,12 +236,18 @@ if [ "$ACC_FAILURE_STAGE:$phase" = gdb_tests:gdb ]; then exit 36; fi
         assert ("-n" in args) == (index == 0)
         if index == 0:
             assert args[args.index("-n") + 1] == "4"
-        assert f"--basetemp={evidence / ['release', 'timing', 'gdb'][index]}" in args, (
-            f"Observed pytest arguments: {args!r}"
-        )
+        phase_dir = evidence / ["release", "timing", "gdb"][index]
+        assert f"--basetemp={phase_dir}" in args, f"Observed pytest arguments: {args!r}"
+        assert f"--junitxml={phase_dir / 'junit.xml'}" in args
     expected_phases = ["release", "timing", "gdb"][:count]
-    assert set(contents) == {f"{phase}/router.log" for phase in expected_phases}
-    assert all(body == b"current run" for body in contents.values())
+    assert set(contents) == {
+        f"{phase}/{filename}"
+        for phase in expected_phases
+        for filename in ("router.log", "junit.xml")
+    }
+    for phase in expected_phases:
+        assert contents[f"{phase}/router.log"] == b"current run"
+        assert ET.fromstring(contents[f"{phase}/junit.xml"]).get("name") == phase
     assert all(path.stat().st_mode & 0o044 == 0o044 for path in paths if path.is_file())
     assert [line for line in calls if line.startswith("router:")] == [
         f"router:{phase}:{tmp_path / 'target' / ('debug' if phase == 'gdb' else 'release') / 'vllm-router'}"
@@ -285,6 +299,76 @@ def test_agent_hook_creates_host_artifacts_before_docker(
     )
     if enabled == "1" and build_id is not None:
         assert Path(f"{host}-{build_id}").stat().st_uid == tmp_path.stat().st_uid
+
+
+@pytest.mark.parametrize(
+    "enabled,build_id,expected",
+    [
+        (None, None, 0),
+        ("1", "test-build", 0),
+        ("1", None, 1),
+        ("1", "../other-build", 1),
+    ],
+)
+def test_post_artifact_removes_only_current_build(
+    tmp_path, enabled, build_id, expected
+):
+    prefix = tmp_path / "kv-reliability"
+    current = Path(f"{prefix}-test-build")
+    other = Path(f"{prefix}-other-build")
+    outside = tmp_path / "outside"
+    for directory in [current, other, outside]:
+        directory.mkdir()
+        (directory / "report.xml").write_text("retained")
+    (current / "outside").symlink_to(outside, target_is_directory=True)
+    script = (
+        (ROOT / ".buildkite/hooks/post-artifact")
+        .read_text()
+        .replace("/tmp/kv-reliability", str(prefix))
+    )
+    environment = dict(os.environ)
+    for name in ["KV_RELIABILITY_ARTIFACTS", "BUILDKITE_BUILD_ID"]:
+        environment.pop(name, None)
+    if enabled is not None:
+        environment["KV_RELIABILITY_ARTIFACTS"] = enabled
+    if build_id is not None:
+        environment["BUILDKITE_BUILD_ID"] = build_id
+    result = subprocess.run(
+        [bash_executable(), "-c", script],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == expected, result.stderr
+    assert current.exists() == (enabled != "1" or build_id != "test-build")
+    assert (other / "report.xml").read_text() == "retained"
+    assert (outside / "report.xml").read_text() == "retained"
+
+
+def test_post_artifact_cleanup_failure_keeps_job_result(tmp_path):
+    commands = tmp_path / "commands"
+    write_command(commands / "rm", "exit 37\n")
+    script = (
+        (ROOT / ".buildkite/hooks/post-artifact")
+        .read_text()
+        .replace("/tmp/kv-reliability", str(tmp_path / "kv-reliability"))
+    )
+    environment = dict(
+        os.environ,
+        KV_RELIABILITY_ARTIFACTS="1",
+        BUILDKITE_BUILD_ID="test-build",
+        PATH=str(commands) + os.pathsep + os.environ["PATH"],
+    )
+    result = subprocess.run(
+        [bash_executable(), "-c", script],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Warning: could not remove" in result.stderr
 
 
 def test_dependency_mode_installs_gdb_and_only_mock_python_requirements(tmp_path):
