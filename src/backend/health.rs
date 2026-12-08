@@ -11,11 +11,16 @@ use tonic_health::pb::health_client::HealthClient;
 use tonic_health::pb::HealthCheckRequest;
 use url::{Position, Url};
 
-use super::detect::grpc_connect_uri;
+use super::detect::{grpc_connect_uri, is_grpc_url, strip_dp_suffix};
 
 /// Keep only the scheme, host, port and path in health diagnostics.
 pub(crate) fn health_diagnostic_target(raw_url: &str) -> String {
-    match Url::parse(raw_url) {
+    let url = if is_grpc_url(raw_url) {
+        strip_dp_suffix(raw_url)
+    } else {
+        raw_url
+    };
+    match Url::parse(url) {
         Ok(url) if url.has_host() => format!(
             "{}://{}",
             url.scheme(),
@@ -68,4 +73,22 @@ pub(crate) async fn check_grpc_health_within(
                 health_diagnostic_target(worker_url)
             ))
         })
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::health_diagnostic_target;
+
+    #[test]
+    fn health_diagnostic_target_preserves_grpc_worker_address() {
+        assert_eq!(
+            health_diagnostic_target("grpc://[::1]:50051@2"),
+            "grpc://[::1]:50051"
+        );
+        assert_eq!(
+            health_diagnostic_target("http://probe-user:probe-password@[::1]:8000/ready@2"),
+            "http://[::1]:8000/ready@2"
+        );
+    }
 }

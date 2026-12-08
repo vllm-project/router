@@ -3010,7 +3010,9 @@ impl Router {
             if budget.remaining().is_zero() {
                 let message = format!(
                     "Timeout {}s waiting for worker {} to become healthy (last health check: {}). Please set --router-worker-startup-timeout-secs (vllm_router.launch_server) or --worker-startup-timeout-secs (vllm_worker.router) to a larger value",
-                    self.worker_startup_timeout_secs, worker_url, last_health_error
+                    self.worker_startup_timeout_secs,
+                    health_diagnostic_target(crate::backend::strip_dp_suffix(worker_url)),
+                    last_health_error
                 );
                 error!("{}", message);
                 return Err(message);
@@ -3022,14 +3024,15 @@ impl Router {
                 check_grpc_health_within(worker_url, budget.probe(Duration::from_secs(2))).await
             } else {
                 let health_url = worker_health_url(worker_url, &self.health_config.endpoint);
+                let target = || health_diagnostic_target(&health_url);
                 match worker_get(&client, &health_url, self.api_key.as_deref())
                     .timeout(budget.probe(health_timeout))
                     .send()
                     .await
                 {
                     Ok(res) if res.status().is_success() => Ok(()),
-                    Ok(res) => Err(format!("HTTP health status {}", res.status())),
-                    Err(error) => Err(error.to_string()),
+                    Ok(res) => Err(format!("HTTP health {}: status {}", target(), res.status())),
+                    Err(error) => Err(format!("HTTP health {}: {}", target(), error.without_url())),
                 }
             };
 
@@ -9188,7 +9191,7 @@ mod tests {
         assert_eq!(pick("b", &fresh), pinned);
     }
 
-    /// Helper: start a minimal mock server that responds 200 on /health.
+    /// Start a mock server that responds 200 on the given path.
     async fn start_healthy_mock_server(path: &str) -> (String, tokio::task::JoinHandle<()>) {
         use axum::{routing::get, Router as AxumRouter};
         use tokio::net::TcpListener;
@@ -10474,15 +10477,22 @@ mod tests {
             worker_startup_check_interval_secs: 30,
             health_check: HealthCheckConfig {
                 timeout_secs: 30,
+                endpoint: "/readyz?probe_token=private".to_string(),
                 ..Default::default()
             },
             ..Default::default()
         };
         let (router, _ctx) = start_router(config, vec![]).await;
-        tokio::time::timeout(limit, router.add_worker(&silent_url))
+        let credentialed_url =
+            silent_url.replacen("http://", "http://probe-user:probe-password@", 1);
+        let error = tokio::time::timeout(limit, router.add_worker(&credentialed_url))
             .await
             .expect("add_worker outlived the startup timeout")
             .unwrap_err();
+        assert!(error.contains(&format!("{silent_url}/readyz")), "{error}");
+        assert!(!error.contains("probe-user"), "{error}");
+        assert!(!error.contains("probe-password"), "{error}");
+        assert!(!error.contains("probe_token"), "{error}");
 
         silent_server.abort();
     }
