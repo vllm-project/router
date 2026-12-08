@@ -34,6 +34,8 @@ impl TestContext {
                 worker_urls: vec![],
             },
             pd_kv_event_sources: Default::default(),
+            pd_worker_pairs: Default::default(),
+            kv_event_strict_recovery: false,
             policy: PolicyConfig::Random,
             prefill_policy: None,
             decode_policy: None,
@@ -61,6 +63,8 @@ impl TestContext {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            session_affinity: vllm_router_rs::config::SessionAffinityMode::Off,
+            session_affinity_ttl_secs: 7200,
             health_check: vllm_router_rs::config::HealthCheckConfig::default(),
             enable_igw: false,
             connection_mode: ConnectionMode::Http,
@@ -527,10 +531,12 @@ mod generation_tests {
             .is_some());
 
         let diagnostics = ctx.router.scheduling_diagnostics().unwrap();
+        // The legacy key stays for compatibility; the new key is authoritative.
         assert_eq!(
             diagnostics["ranks"][0]["programs"][0]["estimated_context_tokens"],
             10
         );
+        assert_eq!(diagnostics["ranks"][0]["programs"][0]["context_tokens"], 10);
         assert_eq!(diagnostics["ranks"][0]["programs"][0]["state"], "paused");
         ctx.shutdown().await;
     }
@@ -1583,6 +1589,8 @@ mod error_tests {
                 worker_urls: vec![],
             },
             pd_kv_event_sources: Default::default(),
+            pd_worker_pairs: Default::default(),
+            kv_event_strict_recovery: false,
             policy: PolicyConfig::Random,
             prefill_policy: None,
             decode_policy: None,
@@ -1610,6 +1618,8 @@ mod error_tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            session_affinity: vllm_router_rs::config::SessionAffinityMode::Off,
+            session_affinity_ttl_secs: 7200,
             health_check: vllm_router_rs::config::HealthCheckConfig::default(),
             enable_igw: false,
             connection_mode: ConnectionMode::Http,
@@ -1951,6 +1961,8 @@ mod pd_mode_tests {
                 discovery_address: None,
             },
             pd_kv_event_sources: Default::default(),
+            pd_worker_pairs: Default::default(),
+            kv_event_strict_recovery: false,
             policy: PolicyConfig::Random,
             prefill_policy: None,
             decode_policy: None,
@@ -1978,6 +1990,8 @@ mod pd_mode_tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            session_affinity: vllm_router_rs::config::SessionAffinityMode::Off,
+            session_affinity_ttl_secs: 7200,
             health_check: vllm_router_rs::config::HealthCheckConfig::default(),
             enable_igw: false,
             connection_mode: ConnectionMode::Http,
@@ -2122,6 +2136,8 @@ mod request_id_tests {
                 worker_urls: vec![],
             },
             pd_kv_event_sources: Default::default(),
+            pd_worker_pairs: Default::default(),
+            kv_event_strict_recovery: false,
             policy: PolicyConfig::Random,
             prefill_policy: None,
             decode_policy: None,
@@ -2149,6 +2165,8 @@ mod request_id_tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            session_affinity: vllm_router_rs::config::SessionAffinityMode::Off,
+            session_affinity_ttl_secs: 7200,
             health_check: vllm_router_rs::config::HealthCheckConfig::default(),
             enable_igw: false,
             connection_mode: ConnectionMode::Http,

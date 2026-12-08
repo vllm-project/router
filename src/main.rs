@@ -1,8 +1,10 @@
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+
 use clap::{ArgAction, Parser, ValueEnum};
 use std::collections::HashMap;
 use vllm_router_rs::config::{
     CircuitBreakerConfig, ConfigError, ConfigResult, ConnectionMode, DiscoveryConfig,
-    HealthCheckConfig, HistoryBackend, KvConnector, MetricsConfig, PdKvEventSources, PolicyConfig,
+    HealthCheckConfig, HistoryBackend, KvConnector, MetricsConfig, PolicyConfig,
     ProgramSchedulingConfig, RetryConfig, RouterConfig, RoutingMode, TraceConfig,
 };
 use vllm_router_rs::metrics::PrometheusConfig;
@@ -10,6 +12,7 @@ use vllm_router_rs::server::{self, ServerConfig};
 use vllm_router_rs::service_discovery::ServiceDiscoveryConfig;
 
 type PrefillArgs = (String, Option<u16>);
+
 fn split_prefill_args_from_others(
     args: impl IntoIterator<Item = String>,
 ) -> Result<(Vec<PrefillArgs>, Vec<String>), String> {
@@ -120,16 +123,17 @@ struct CliArgs {
     worker_urls: Vec<String>,
 
     /// Load balancing policy to use. kv_aware uses stage-specific load profiles in PD mode.
-    #[arg(long, default_value = "cache_aware", value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "rendezvous_hash"])]
+    #[arg(long, default_value = "cache_aware", value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "least_load", "rendezvous_hash"])]
     policy: String,
 
     /// Enable Program-level scheduling independently of the request-level
-    /// load-balancing policy.
+    /// load-balancing policy. Defaults to verified exact counts with estimation fallback.
     #[arg(long, default_value_t = false)]
     enable_program_scheduling: bool,
 
     /// Optional JSON object overriding Program-level scheduling defaults.
-    /// Requires --enable-program-scheduling.
+    /// Requires --enable-program-scheduling. Use {"token_count_mode":"estimated"}
+    /// for compatible byte-estimated counts; HTTP text tokenization is opt-in.
     #[arg(long)]
     program_scheduling_config_json: Option<String>,
 
@@ -146,24 +150,26 @@ struct CliArgs {
     #[arg(long, action = ArgAction::Append)]
     decode: Vec<String>,
 
-    /// Statically configured KV event sources as
-    /// "PREFILL_URL=ZMQ_PUB_ENDPOINT[,ENDPOINT...]"; the Nth endpoint is DP
-    /// rank N. Can be specified multiple times, once per prefill worker.
-    /// Replay endpoints, block size, and model are only configurable via the
-    /// YAML/JSON config file.
+    /// Restrict a Prefill worker to its compatible Decode workers in a mixed P/D pool.
+    #[arg(long = "pd-pair", action = ArgAction::Append, value_name = "PREFILL=DECODE[,DECODE...]")]
+    pd_pair: Vec<String>,
+
+    /// Static KV event publishers for KV-aware prefill or decode workers.
+    /// Specify "URL=ZMQ_PUB_ENDPOINT[,ENDPOINT...]" once per worker in DP-rank
+    /// order. Block size defaults to 16.
+    /// Use the shared KV event replay, block size and model options for static sources.
     #[arg(
         long = "pd-kv-events",
         action = ArgAction::Append,
         value_name = "URL=ENDPOINT[,ENDPOINT...]"
     )]
     pd_kv_events: Vec<String>,
-
     /// Specific policy for prefill nodes in PD mode. kv_aware uses the prefill load profile.
-    #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "rendezvous_hash"])]
+    #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "least_load", "rendezvous_hash"])]
     prefill_policy: Option<String>,
 
     /// Specific policy for decode nodes in PD mode (defaults to --policy).
-    #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "rendezvous_hash"])]
+    #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "least_load", "rendezvous_hash"])]
     decode_policy: Option<String>,
 
     /// Timeout in seconds for worker startup
@@ -203,18 +209,39 @@ struct CliArgs {
     /// Omit to disable session affinity while keeping KV-aware routing enabled.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=31_536_000))]
     kv_aware_session_affinity_ttl_secs: Option<u64>,
+
+    /// Pin a session to the worker that served it. `off` leaves every current
+    /// launch line unchanged. `hard` never moves a pin because of load.
+    /// `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and
+    /// `rendezvous_hash` keep their own placement.
+    #[arg(long, default_value = "off", value_parser = ["off", "hard"])]
+    session_affinity: String,
+
+    /// Idle seconds before a hard session pin is forgotten. Bounded to
+    /// 1..=31536000 by config validation, only when `--session-affinity hard`.
+    #[arg(long, default_value_t = 7200)]
+    session_affinity_ttl_secs: u64,
     /// Static KV event publishers for regular kv_aware workers.
     #[arg(long = "kv-event-source", action = ArgAction::Append, value_name = "WORKER_URL=ENDPOINT[,ENDPOINT...]")]
     kv_event_source: Vec<String>,
     /// Optional ZMQ replay endpoints, one per DP rank, keyed by worker URL.
     #[arg(long = "kv-event-replay-source", action = ArgAction::Append, value_name = "WORKER_URL=ENDPOINT[,ENDPOINT...]")]
     kv_event_replay_source: Vec<String>,
+    /// Topics for static KV event publishers in DP-rank order.
+    #[arg(long, action = ArgAction::Append, value_name = "WORKER_URL=TOPIC[,TOPIC...]")]
+    kv_event_topic: Vec<String>,
     /// KV cache block size for static event publishers.
     #[arg(long, default_value_t = 16)]
     kv_event_block_size: u32,
     /// Shared model identity for workers using static event publishers.
     #[arg(long)]
     kv_event_model: Option<String>,
+    /// Require complete KV event recovery or a worker KV clear to restore placement credit.
+    #[arg(long, default_value_t = false)]
+    kv_event_strict_recovery: bool,
+    /// KV cache layouts for colocated or P/D workers, keyed by worker URL.
+    #[arg(long)]
+    kv_hybrid_layout: Option<std::path::PathBuf>,
     /// Transfer credit for host-resident KV blocks.
     #[arg(long, default_value_t = 0.8)]
     kv_penalty_host: f64,
@@ -418,7 +445,7 @@ struct CliArgs {
     #[arg(long, default_value_t = false)]
     profile: bool,
 
-    /// KV connector type for PD disaggregation (nixl or mooncake)
+    /// KV connector type for PD disaggregation
     #[arg(long, value_enum, default_value_t = KvConnector::Nixl)]
     kv_connector: KvConnector,
 }
@@ -463,12 +490,17 @@ impl CliArgs {
                 virtual_nodes: 160, // Default value
             },
             "sticky_least_loaded" => PolicyConfig::StickyLeastLoaded,
+            "least_load" => PolicyConfig::LeastLoad,
             "rendezvous_hash" => PolicyConfig::RendezvousHash,
             _ => PolicyConfig::RoundRobin, // Fallback
         }
     }
 
-    fn parse_pd_kv_events(specs: &[String]) -> ConfigResult<HashMap<String, PdKvEventSources>> {
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn parse_pd_kv_events(
+        specs: &[String],
+    ) -> ConfigResult<HashMap<String, vllm_router_rs::config::PdKvEventSources>> {
         vllm_router_rs::config::parse_pd_kv_events(specs)
     }
 
@@ -477,12 +509,6 @@ impl CliArgs {
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
     ) -> ConfigResult<RouterConfig> {
-        let static_kv_event_sources = vllm_router_rs::config::parse_static_kv_event_sources(
-            &self.kv_event_source,
-            &self.kv_event_replay_source,
-            self.kv_event_block_size,
-            self.kv_event_model.as_deref(),
-        )?;
         // Determine routing mode
         let mode = if self.enable_igw {
             // IGW mode - routing mode is not used in IGW, but we need to provide a placeholder
@@ -561,6 +587,17 @@ impl CliArgs {
             }
         };
 
+        let kv_sources = vllm_router_rs::config::KvSourceOptions {
+            layout: self.kv_hybrid_layout.as_deref(),
+            publishers: &self.kv_event_source,
+            pd_publishers: &self.pd_kv_events,
+            replay: &self.kv_event_replay_source,
+            topics: &self.kv_event_topic,
+            block_size: self.kv_event_block_size,
+            model: self.kv_event_model.as_deref(),
+        }
+        .load(&mode)?;
+
         // Main policy
         let mut policy = self.parse_policy(&self.policy);
         if let PolicyConfig::KvAware {
@@ -568,10 +605,10 @@ impl CliArgs {
             ..
         } = &mut policy
         {
-            **configured = static_kv_event_sources;
-        } else if !static_kv_event_sources.is_empty() {
+            **configured = kv_sources.regular;
+        } else if !kv_sources.regular.is_empty() {
             return Err(ConfigError::IncompatibleConfig {
-                reason: "--kv-event-source requires --policy kv_aware in regular mode".to_string(),
+                reason: "--kv-event-source and --kv-hybrid-layout require --policy kv_aware in regular mode".to_string(),
             });
         }
 
@@ -616,8 +653,6 @@ impl CliArgs {
             self.program_scheduling_config_json.as_deref(),
         )?;
 
-        let pd_kv_event_sources = Self::parse_pd_kv_events(&self.pd_kv_events)?;
-
         // Build RouterConfig
         Ok(RouterConfig {
             epd: self
@@ -629,7 +664,9 @@ impl CliArgs {
                     reason: format!("Invalid --epd-config: {e}"),
                 })?,
             mode,
-            pd_kv_event_sources,
+            pd_kv_event_sources: kv_sources.pd,
+            pd_worker_pairs: vllm_router_rs::config::parse_pd_worker_pairs(&self.pd_pair)?,
+            kv_event_strict_recovery: self.kv_event_strict_recovery,
             policy,
             prefill_policy: self.prefill_policy.as_ref().map(|p| self.parse_policy(p)),
             decode_policy: self.decode_policy.as_ref().map(|p| self.parse_policy(p)),
@@ -672,6 +709,11 @@ impl CliArgs {
             disable_retries: self.disable_retries,
             disable_circuit_breaker: self.disable_circuit_breaker,
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
+            session_affinity: match self.session_affinity.as_str() {
+                "hard" => vllm_router_rs::config::SessionAffinityMode::Hard,
+                _ => vllm_router_rs::config::SessionAffinityMode::Off,
+            },
+            session_affinity_ttl_secs: self.session_affinity_ttl_secs,
             health_check: HealthCheckConfig {
                 failure_threshold: self.health_failure_threshold,
                 success_threshold: self.health_success_threshold,
@@ -850,8 +892,131 @@ Provide --worker-urls or PD flags as usual.",
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_accepts_mooncake_v2() {
+        let args =
+            CliArgs::try_parse_from(["vllm-router", "--kv-connector", "mooncake-v2"]).unwrap();
+        assert_eq!(args.kv_connector, KvConnector::MooncakeV2);
+    }
+
+    #[test]
+    fn documented_kv_layout_examples_pass_cli_validation() {
+        let guide = include_str!("../docs/load_balancing/kv_aware.md").replace("\r\n", "\n");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layout.json");
+        let worker = "http://127.0.0.1:8000";
+        let example = guide
+            .split("\n```json\n")
+            .skip(1)
+            .map(|block| block.split_once("\n```").expect("unclosed JSON example").0)
+            .find(|example| {
+                serde_json::from_str::<serde_json::Value>(example)
+                    .expect("invalid JSON example")
+                    .get(worker)
+                    .is_some_and(|layout| layout.get("ranks").is_some())
+            })
+            .expect("missing worker layout example");
+        std::fs::write(&path, example).unwrap();
+        for pd in [false, true] {
+            let mut cli = vec![
+                "vllm-router",
+                "--policy",
+                "kv_aware",
+                "--kv-hybrid-layout",
+                path.to_str().unwrap(),
+            ];
+            let prefill = if pd {
+                cli.extend([
+                    "--vllm-pd-disaggregation",
+                    "--decode",
+                    "http://127.0.0.1:8001",
+                ]);
+                vec![(worker.to_owned(), None)]
+            } else {
+                cli.extend(["--worker-urls", worker]);
+                Vec::new()
+            };
+            let config = CliArgs::try_parse_from(cli)
+                .unwrap()
+                .to_router_config(prefill)
+                .unwrap();
+            config.validate().unwrap_or_else(|error| {
+                panic!("invalid worker layout example: {error}\n{example}")
+            });
+            assert!(config.pd_worker_pairs.is_empty());
+        }
+        let args = CliArgs::try_parse_from([
+            "vllm-router",
+            "--vllm-pd-disaggregation",
+            "--prefill-policy",
+            "kv_aware",
+            "--decode",
+            "http://127.0.0.1:8001",
+            "--pd-pair",
+            "http://127.0.0.1:8000=http://127.0.0.1:8001",
+        ])
+        .unwrap();
+        let config = args
+            .to_router_config(vec![(worker.to_owned(), None)])
+            .unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.pd_worker_pairs[worker], ["http://127.0.0.1:8001"]);
+        assert!(config.pd_kv_event_sources.is_empty());
+    }
+
+    #[test]
+    fn static_event_options_admit_plain_attention_without_layout() {
+        let worker = "http://127.0.0.1:8000";
+        for pd in [false, true] {
+            let mut cli = vec![
+                "vllm-router",
+                "--policy",
+                "kv_aware",
+                "--kv-event-topic",
+                "http://127.0.0.1:8000=boot-1",
+                "--kv-event-replay-source",
+                "http://127.0.0.1:8000=tcp://127.0.0.1:5558",
+                "--kv-event-model",
+                "qwen3",
+            ];
+            let prefill = if pd {
+                cli.extend([
+                    "--vllm-pd-disaggregation",
+                    "--decode",
+                    "http://127.0.0.1:8001",
+                    "--pd-kv-events",
+                ]);
+                vec![(worker.to_owned(), None)]
+            } else {
+                cli.extend(["--worker-urls", worker, "--kv-event-source"]);
+                Vec::new()
+            };
+            cli.push("http://127.0.0.1:8000=tcp://127.0.0.1:5557");
+            let config = CliArgs::try_parse_from(cli)
+                .unwrap()
+                .to_router_config(prefill)
+                .unwrap();
+            config.validate().unwrap();
+            let layout = if pd {
+                config.pd_kv_event_sources[worker].hybrid.as_ref().unwrap()
+            } else {
+                let PolicyConfig::KvAware {
+                    static_kv_event_sources,
+                    ..
+                } = &config.policy
+                else {
+                    unreachable!()
+                };
+                static_kv_event_sources[worker].hybrid.as_ref().unwrap()
+            };
+            assert_eq!(layout.ranks[0].publisher_topic.as_deref(), Some("boot-1"));
+            assert_eq!(layout.ranks[0].groups[0].block_size, 16);
+        }
+    }
 
     #[test]
     fn parses_pd_kv_aware_with_affinity_ttl() {
@@ -868,6 +1033,29 @@ mod tests {
         assert_eq!(args.prefill_policy.as_deref(), Some("kv_aware"));
         assert_eq!(args.decode_policy.as_deref(), Some("kv_aware"));
         assert_eq!(args.kv_aware_session_affinity_ttl_secs, Some(1800));
+    }
+
+    #[test]
+    fn session_affinity_ttl_is_bounded_only_in_hard_mode() {
+        let config = |mode: &str, ttl: &str| {
+            CliArgs::try_parse_from([
+                "vllm-router",
+                "--worker-urls",
+                "http://127.0.0.1:8000",
+                "--session-affinity",
+                mode,
+                "--session-affinity-ttl-secs",
+                ttl,
+            ])
+            .unwrap()
+            .to_router_config(vec![])
+            .unwrap()
+        };
+        config("off", "0").validate().unwrap();
+        config("off", "31536001").validate().unwrap();
+        config("hard", "31536000").validate().unwrap();
+        assert!(config("hard", "0").validate().is_err());
+        assert!(config("hard", "31536001").validate().is_err());
     }
 
     #[test]

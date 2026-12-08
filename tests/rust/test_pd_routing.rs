@@ -797,6 +797,8 @@ mod test_pd_routing {
             let config = RouterConfig {
                 mode,
                 pd_kv_event_sources: Default::default(),
+                pd_worker_pairs: Default::default(),
+                kv_event_strict_recovery: false,
                 policy,
                 prefill_policy: None,
                 decode_policy: None,
@@ -823,6 +825,8 @@ mod test_pd_routing {
                 disable_retries: false,
                 disable_circuit_breaker: false,
                 kv_aware_session_affinity_ttl_secs: None,
+                session_affinity: vllm_router_rs::config::SessionAffinityMode::Off,
+                session_affinity_ttl_secs: 7200,
                 health_check: vllm_router_rs::config::HealthCheckConfig::default(),
                 program_scheduling: None,
                 enable_igw: false,

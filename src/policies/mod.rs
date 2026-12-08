@@ -4,6 +4,7 @@
 //! across both regular and prefill-decode (PD) routing modes.
 
 use crate::core::{Worker, WorkerLoadGuard};
+use rand::Rng;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -13,6 +14,7 @@ mod consistent_hash;
 mod factory;
 pub(crate) mod hash_key;
 mod kv_aware;
+mod least_load;
 mod power_of_two;
 mod random;
 mod registry;
@@ -27,13 +29,18 @@ pub use consistent_hash::VIRTUAL_NODES_PER_WORKER;
 pub use factory::PolicyFactory;
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 pub(crate) use kv_aware::kv_aware_policy;
+#[doc(hidden)]
+pub use kv_aware::PdWorkPrices;
+pub(crate) use kv_aware::ValidatedWorkPrices;
 pub use kv_aware::{
     cost_components, kv_aware_ops, AffinityKey, AffinityRecord, CandidateView, CostComponents,
-    CostDecision, CostParams, InMemorySlotManager, KvAffinityTable, KvAwareOps, KvAwarePolicy,
-    KvRequestSlot, KvRequestTokens, KvSelectionReceipt, LoadProvider, LoadSample,
-    MultiplicativeScorer, Picker, PrefillWorkEstimate, Scorer, SelectionError, SlotManager,
-    StagePick, TemperaturePicker, TieredMatchProvider, TransferCredits, WorkerTokenInputs,
+    CostDecision, CostParams, DecodeWorkEstimate, InMemorySlotManager, KvAffinityTable, KvAwareOps,
+    KvAwarePolicy, KvRequestSlot, KvRequestTokens, KvSelectionReceipt, LoadProvider, LoadSample,
+    MultiplicativeScorer, Picker, PrefillWorkEstimate, PromptHashes, Scorer, SelectionError,
+    SlotManager, StagePick, TemperaturePicker, TieredMatchProvider, TransferCredits,
+    WorkerTokenInputs,
 };
+pub use least_load::{least_by_load, LeastLoadPolicy};
 pub use power_of_two::PowerOfTwoPolicy;
 pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
@@ -128,6 +135,23 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
             self.select_worker_with_headers(prefill_workers, request_text, headers)?;
         let decode_idx = self.select_worker_with_headers(decode_workers, request_text, headers)?;
         Some((prefill_idx, decode_idx))
+    }
+
+    /// Whether this policy can rank workers by a load the caller supplies,
+    /// through [`Self::select_by_loads`]. The session pin uses this to place a
+    /// new session by live pin counts.
+    fn ranks_by_load(&self) -> bool {
+        false
+    }
+
+    /// Pick from `(worker index, load)` pairs the caller built from healthy,
+    /// allowed workers. Called only when [`Self::ranks_by_load`] is true.
+    fn select_by_loads(
+        &self,
+        _workers: &[Arc<dyn Worker>],
+        _loads: &[(usize, usize)],
+    ) -> Option<usize> {
+        None
     }
 
     /// Update policy state after request completion
@@ -277,7 +301,21 @@ pub(crate) fn normalize_model_key(model_id: &str) -> &str {
     }
 }
 
+/// Picks uniformly among tied candidates.
+///
+/// Equal scores carry no ranking evidence. Keeping the first candidate would
+/// encode slice order as a preference: with an idle pool every cold request of
+/// the same length has one cost, and all of them would land on the same worker.
+pub(crate) fn pick_tied(candidates: &[usize]) -> Option<usize> {
+    match candidates {
+        [] => None,
+        [only] => Some(*only),
+        _ => Some(candidates[rand::rng().random_range(0..candidates.len())]),
+    }
+}
+
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::core::{BasicWorker, WorkerType};
