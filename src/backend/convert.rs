@@ -697,6 +697,16 @@ pub fn prepare_grpc_completion_prompts(
             return Err("logprobs must be between 0 and 20".to_string());
         }
     }
+    // vLLM rejects this combination: with `echo` and `max_tokens: 0` no
+    // output token is generated, so there is nothing to select logprobs
+    // for. (`logprob_token_ids` without `logprobs` already 400s above.)
+    if logprob_token_ids.is_some() && request.echo && request.max_tokens == Some(0) {
+        return Err(
+            "logprob_token_ids is not supported when echo is true and max_tokens is 0 \
+            because no output tokens are generated"
+                .to_string(),
+        );
+    }
     ensure_supported_other(
         request
             .other
@@ -1393,6 +1403,21 @@ mod tests {
         assert!(
             ids_without_logprobs.contains("requires logprobs"),
             "{ids_without_logprobs}"
+        );
+
+        // vLLM rejects the selection with `echo` + `max_tokens: 0`: no
+        // output token is generated, so there is nothing to select for.
+        let echo_only_ids = prepare_grpc_completion_prompts(&completion(serde_json::json!({
+            "prompt": [1],
+            "logprobs": 1,
+            "logprob_token_ids": [7],
+            "echo": true,
+            "max_tokens": 0
+        })))
+        .unwrap_err();
+        assert!(
+            echo_only_ids.contains("not supported when echo is true and max_tokens is 0"),
+            "{echo_only_ids}"
         );
 
         let bad_prompt_logprobs = prepare_grpc_completion_prompts(&completion(serde_json::json!({
