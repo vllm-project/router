@@ -764,15 +764,21 @@ impl ConfigValidator {
                 && (program.binding_only
                     || program.enable_batch_gain_admission
                     || program.token_capacity_per_dp_rank.is_none()
+                    || program.pd.prefill_recompute_weight == 0
                     || program.pd.max_prefill_requests_per_target == 0
                     || program.pd.max_prefill_requests_per_target > u32::MAX as usize
+                    || program.pd.max_decode_requests_per_target > tokio::sync::Semaphore::MAX_PERMITS
+                    || ((program.pd.busy_local_prefill_max_requests == 0)
+                        != (program.pd.busy_local_prefill_max_tokens == 0))
+                    || (program.pd.decode_priority_max_wait_seconds > 0
+                        && program.pd.max_decode_requests_per_target == 0)
                     || !matches!(
                         program.pd.kv_hash_mode.as_str(),
                         "sha256" | "python_hash_seed" | "xxhash_cbor"
                     ))
             {
                 return Err(ConfigError::IncompatibleConfig {
-                    reason: "PD scheduling requires per-rank capacity, positive bounded P concurrency and a known KV hash mode; binding_only and uncalibrated batch gain are unsupported".to_string(),
+                    reason: "PD scheduling requires per-rank capacity, positive bounded P concurrency, a positive prefill recompute weight and a known KV hash mode; binding_only and uncalibrated batch gain are unsupported".to_string(),
                 });
             }
         }

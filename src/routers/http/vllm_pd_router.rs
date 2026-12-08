@@ -1834,6 +1834,18 @@ impl VllmPDRouter {
             worker: prefill_worker,
             input,
         } = selected;
+        if runtime.prices_decode_admission() {
+            // Selection registers pending P work. No engine dispatch or prefill
+            // permit is held while waiting for this D request seat.
+            let new_tokens = queued.as_ref().and_then(|ticket| ticket.tokens);
+            if let Err(error) = runtime.reserve_decode(&completion, new_tokens).await {
+                completion.finish(false);
+                return Some(pd_program_adapter::error_response(error));
+            }
+            if !self.program_targets_are_live(&prefill_id, &target_id, &prefill_worker, &decode_worker) {
+                return Some(program_unavailable(&completion, "PD target changed while waiting for decode capacity"));
+            }
+        }
         // Re-read the current placement index after waiting or before a retry.
         // Keep the rendered token IDs, so this check performs no network I/O.
         let cold_prices = || {
@@ -1931,7 +1943,7 @@ impl VllmPDRouter {
             }
         }
         let permit = match runtime
-            .reserve_prefill(&prefill_id, completion.dispatch())
+            .reserve_priced_prefill(&prefill_id, completion.dispatch(), queued.as_ref().and_then(|q| q.tokens))
             .await
         {
             Ok(permit) => permit,
@@ -2143,6 +2155,10 @@ impl VllmPDRouter {
             route: path,
             probe: false,
         };
+        let program = completion.dispatch().program();
+        let key = (program.model_pool(), program.program_id());
+        // Warm-read pricing includes transfer costs and keeps its original policy.
+        let locality = runtime.prefill_locality && warm.is_none();
         let placement = if kv.is_some() {
             self.pd_router
                 .pd_load
@@ -2152,6 +2168,13 @@ impl VllmPDRouter {
                         prefill_pricing: validated.as_ref().map(StagePricing::Validated),
                         ..context
                     };
+                    if locality {
+                        if let Some(choice) = crate::policies::pd::select_local_program_prefill(
+                            loads, &workers, &context, key, None, runtime.prefill_recompute_weight,
+                        ) {
+                            return Some(choice);
+                        }
+                    }
                     let mut decision = crate::policies::pd::select_program_kv_prefill(
                         loads,
                         &workers,
@@ -2172,6 +2195,13 @@ impl VllmPDRouter {
                     Some(decision)
                 })
                 .map(|(index, ticket)| (index, Some(ticket)))
+        } else if locality {
+            self.pd_router.pd_load.select_and_queue_prefill(|loads| {
+                crate::policies::pd::select_local_program_prefill(
+                    loads, &workers, &context, key, Some(runtime.prefill_affinity_slack_requests),
+                    runtime.prefill_recompute_weight,
+                )
+            }).map(|(index, ticket)| (index, Some(ticket)))
         } else if workers.is_empty() {
             None
         } else {
@@ -3145,7 +3175,7 @@ impl VllmPDRouter {
                 &prepared,
                 request_id.clone(),
                 &prefill_params,
-                |remaining| attempt.reprice_prefill(Some(remaining)),
+                |remaining| attempt.report_prefill_progress(remaining),
             )
             .await;
         drop(permit);
@@ -3281,7 +3311,7 @@ impl VllmPDRouter {
                     &prepared,
                     prefill_id,
                     &prefill_params,
-                    |remaining| attempt.reprice_prefill(Some(remaining)),
+                    |remaining| attempt.report_prefill_progress(remaining),
                 )
                 .await
         };

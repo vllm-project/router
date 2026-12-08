@@ -204,6 +204,9 @@ struct CliArgs {
     /// Enable Prefill bypass with the default thresholds.
     #[arg(long)]
     pd_prefill_bypass: bool,
+    /// Enable short-suffix bypass on sequential NIXL Decode.
+    #[arg(long, value_parser = ["short_suffix"])]
+    pd_bypass_policy: Option<String>,
     /// Override the local prefill token limit (default 2048 when enabled). Zero disables bypass.
     #[arg(long)]
     pd_prefill_bypass_max_tokens: Option<usize>,
@@ -701,7 +704,7 @@ impl CliArgs {
         use vllm_router_rs::routers::http::vllm_pd_router::PdPrefillBypassConfig;
 
         let policy =
-            ValueEnum::from_str(&self.pd_prefill_bypass_policy, false).map_err(|reason| {
+            ValueEnum::from_str(self.pd_bypass_policy.as_deref().unwrap_or(&self.pd_prefill_bypass_policy), false).map_err(|reason| {
                 ConfigError::InvalidValue {
                     field: "pd-prefill-bypass-policy".to_string(),
                     value: self.pd_prefill_bypass_policy.clone(),
@@ -709,7 +712,7 @@ impl CliArgs {
                 }
             })?;
         Ok(PdPrefillBypassConfig {
-            enabled: self.pd_prefill_bypass,
+            enabled: self.pd_prefill_bypass || self.pd_bypass_policy.is_some(),
             max_tokens: self.pd_prefill_bypass_max_tokens,
             max_ratio: self.pd_prefill_bypass_max_ratio,
             policy,

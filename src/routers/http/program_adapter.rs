@@ -56,6 +56,7 @@ struct ProgramCompletionInner {
     finished_success: AtomicBool,
     observer: Arc<EngineOutcomeObserver>,
     pd_ttl: Mutex<Option<std::time::Duration>>,
+    pd_decode_permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
     replacement_dispatch: Mutex<Option<ProgramDispatch>>,
 }
 
@@ -79,6 +80,7 @@ impl ProgramCompletion {
                 finished_success: AtomicBool::new(false),
                 observer: Arc::new(EngineOutcomeObserver::default()),
                 pd_ttl: Mutex::new(None),
+                pd_decode_permit: Mutex::new(None),
                 replacement_dispatch: Mutex::new(None),
             }),
         }
@@ -105,6 +107,10 @@ impl ProgramCompletion {
         let next = self.inner.scheduler.restart_pd_attempt(current)?;
         *replacement = Some(next.clone());
         Some(next)
+    }
+
+    pub(super) fn hold_decode_permit(&self, permit: tokio::sync::OwnedSemaphorePermit) {
+        *self.inner.pd_decode_permit.lock() = Some(permit);
     }
 
     pub(super) fn set_pd_ttl(&self, ttl: std::time::Duration) {
@@ -364,6 +370,7 @@ impl ProgramCompletionInner {
             decode_seconds,
             *self.pd_ttl.lock(),
         );
+        self.pd_decode_permit.lock().take();
     }
 }
 

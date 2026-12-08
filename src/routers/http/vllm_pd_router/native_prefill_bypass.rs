@@ -364,9 +364,10 @@ impl VllmPDRouter {
         // Capture the load used for the decision under the same reservation lock.
         // Publish after releasing it. A failed commit can also skip the closure entirely.
         let mut gated = None;
+        let mut busy_guard = None;
         let mut allows = |loads: &Loads, reservation: DecodeReservation| {
             let current = state.local_prefill_revision(worker.as_ref()) == Some(revision);
-            let allowed = current
+            let mut allowed = current
                 && load_allows(
                     feature,
                     loads,
@@ -376,8 +377,20 @@ impl VllmPDRouter {
                     estimate,
                     own_prefill_tokens,
                 );
+            let load = decode_load(loads, &endpoint);
+            let idle = reservation.idle(load);
+            if !allowed && current && !idle && feature.is_short_suffix()
+                && matches!(transport, Transport::Grpc { .. }) && feature.allows(estimate, true, None, None) {
+                if let (Some(completion), Some(runtime)) = (program, self.program_runtime.as_ref()) {
+                    let own = usize::from(matches!(reservation, DecodeReservation::Held));
+                    if let Some(pending) = load.pending_decode_requests.checked_sub(own) {
+                        busy_guard = runtime.try_busy_local_prefill(&completion.dispatch().target_id,
+                            load.active_decode_requests.saturating_add(pending), estimate.remaining_tokens);
+                        allowed = busy_guard.is_some();
+                    }
+                }
+            }
             if feature.is_short_suffix() && !allowed {
-                let idle = reservation.idle(decode_load(loads, &endpoint));
                 let reason = if !current {
                     "source_changed"
                 } else if feature.allows(estimate, true, None, None) {
@@ -412,7 +425,11 @@ impl VllmPDRouter {
         }
 
         let start = Instant::now();
-        let params = feature.transfer_params();
+        let busy = busy_guard.is_some();
+        let params = match busy_guard.as_ref() {
+            Some((_, limit)) => feature.transfer_params_with_limit(estimate.prompt_tokens, *limit),
+            None => feature.transfer_params(estimate.prompt_tokens),
+        };
         attempt.finish_prefill();
         attempt.begin_decode();
         let dispatch_duration;
@@ -467,23 +484,25 @@ impl VllmPDRouter {
                 }
             }
         };
+        // Guarded gRPC streams return only after output or an authoritative refusal.
+        drop(busy_guard);
         let worker_url = worker.base_url();
         RouterMetrics::record_pd_decode_request(worker_url);
         if let Some(response) = response {
             RouterMetrics::record_pd_request(path);
             RouterMetrics::record_pd_request_duration(path, dispatch_duration);
             if response.status().is_success() {
-                feature.record_short_suffix(turn, "accepted", || true);
+                feature.record_short_suffix(turn, "accepted", || !busy);
                 record_bypass("accepted");
             } else {
                 RouterMetrics::record_pd_decode_error(worker_url);
-                feature.record_short_suffix(turn, "failed", || true);
+                feature.record_short_suffix(turn, "failed", || !busy);
                 record_bypass("failed");
             }
             Some(BypassResult::Done(response))
         } else {
             attempt.release();
-            feature.record_short_suffix(turn, "worker_refused", || true);
+            feature.record_short_suffix(turn, "worker_refused", || !busy);
             record_bypass("refused");
             Some(BypassResult::Refused)
         }

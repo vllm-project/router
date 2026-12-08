@@ -205,16 +205,19 @@ impl ProgramAdmission {
             std::time::Duration::ZERO
         };
         let mut acting_ttl = if self.config.pd_mode {
-            if self.config.pd_explicit_ttl {
-                pd_ttl
-                    .or(dispatch.request_hints().kv_retention_ttl)
-                    .unwrap_or_default()
-                    .min(self.config.progress_ttl.max_acting_ttl)
+            let request_ttl = dispatch
+                .request_hints()
+                .kv_retention_ttl
+                .filter(|_| self.config.pd_explicit_ttl);
+            let fitted = if self.config.pd_progress_ttl {
+                policy_acting_ttl
             } else {
-                pd_ttl
-                    .unwrap_or_default()
-                    .min(self.config.progress_ttl.max_acting_ttl)
-            }
+                std::time::Duration::ZERO
+            };
+            pd_ttl
+                .or(request_ttl)
+                .unwrap_or(fitted)
+                .min(self.config.progress_ttl.max_acting_ttl)
         } else if self.config.enable_acting_ttl {
             dispatch
                 .request_hints()

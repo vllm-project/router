@@ -124,9 +124,18 @@ impl PrefillBypass {
             && estimate.remaining_tokens < self.config.token_limit()
     }
 
-    pub(in crate::routers::http) fn transfer_params(&self) -> Value {
+    pub(in crate::routers::http) fn transfer_params(&self, prompt_tokens: usize) -> Value {
+        self.transfer_params_with_limit(prompt_tokens, usize::MAX)
+    }
+
+    pub(in crate::routers::http) fn transfer_params_with_limit(&self, prompt_tokens: usize, limit: usize) -> Value {
         // The worker's maximum is inclusive. The router's threshold is exclusive.
-        local_params(self.config.token_limit() - 1)
+        let ceiling = if self.is_short_suffix() {
+            self.config.token_limit().min((self.config.max_ratio * prompt_tokens as f64).ceil() as usize)
+        } else {
+            self.config.token_limit()
+        };
+        local_params(ceiling.saturating_sub(1).min(limit))
     }
 
     /// Check the caller's verified local KV and load observed at dispatch.

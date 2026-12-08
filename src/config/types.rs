@@ -228,8 +228,33 @@ pub struct PdProgramSchedulingConfig {
     pub kv_events: bool,
     pub kv_hash_mode: String,
     pub max_prefill_requests_per_target: usize,
-    /// Only bounded explicit TTL is supported; otherwise Acting TTL is zero.
+    /// Per bound D rank, cap actual Program requests from before P selection through D completion.
+    /// Zero keeps the existing logical Program seat accounting alone.
+    pub max_decode_requests_per_target: usize,
+    /// Admit by uncached P tokens on the bound D rank. Oldest goes first after this interval.
+    /// Zero keeps FIFO D permits ahead of P selection.
+    pub decode_priority_max_wait_seconds: u32,
+    /// Opt-in occupancy limit for one verified short local prefill on a non-idle D.
+    pub busy_local_prefill_max_requests: usize,
+    /// Inclusive limit on actual uncached tokens sent to the guarded gRPC worker.
+    pub busy_local_prefill_max_tokens: usize,
+    /// Account for earlier admission waits when aging a request at the D or P gate.
+    pub age_priority_from_arrival: bool,
+    /// When positive, release waiting P requests by estimated new tokens, oldest first after this age.
+    /// Zero uses the usual FIFO prefill permits.
+    pub prefill_priority_max_wait_seconds: u32,
+    /// Honor a bounded request-supplied Acting TTL.
     pub explicit_ttl: bool,
+    /// Use the rank-fitted Progress TTL for a logical Decode seat on cold P/D turns.
+    /// This neither retains physical blocks nor authorizes a remote read.
+    pub progress_ttl: bool,
+    /// Favor reusable prefill work and spread busy Program turns across eligible P ranks.
+    pub prefill_locality: bool,
+    /// Cost of a verified device-miss token relative to a backlog token
+    /// when choosing P. Two preserves the established placement score.
+    pub prefill_recompute_weight: u32,
+    /// Extra in-flight or queued requests tolerated on the unpriced Program's preferred P rank.
+    pub prefill_affinity_slack_requests: usize,
     /// Treat native D occupancy and Program reservations as overlapping
     /// observations of the same KV instead of adding them. Enabled by default
     /// so a Program's KV is not charged twice.
@@ -304,7 +329,17 @@ impl Default for PdProgramSchedulingConfig {
             kv_events: false,
             kv_hash_mode: "sha256".to_string(),
             max_prefill_requests_per_target: 1,
+            max_decode_requests_per_target: 0,
+            decode_priority_max_wait_seconds: 0,
+            busy_local_prefill_max_requests: 0,
+            busy_local_prefill_max_tokens: 0,
+            age_priority_from_arrival: false,
+            prefill_priority_max_wait_seconds: 0,
             explicit_ttl: false,
+            progress_ttl: false,
+            prefill_locality: false,
+            prefill_recompute_weight: 2,
+            prefill_affinity_slack_requests: 4,
             exclusive_capacity_accounting: true,
             prefill_kv_high_watermark: 0.85,
             prefill_kv_window_seconds: 10.0,
@@ -372,6 +407,9 @@ impl PdProgramSchedulingConfig {
             || self.ttl_min_gain_seconds < 0.0
         {
             return Err("PD warm-remote TTL/lease parameters must be finite".into());
+        }
+        if self.progress_ttl && self.warm_remote_enabled() {
+            return Err("PD progress_ttl requires the cold P/D path".into());
         }
         if self.local_append && self.calibration.is_none() {
             return Err("LocalAppend requires a versioned PD calibration".into());
@@ -1444,7 +1482,12 @@ impl RouterConfig {
         self.program_scheduling.as_ref().is_none_or(|program| {
             self.kv_connector == KvConnector::Nixl
                 && !program.pd.warm_remote_enabled()
-                && !matches!(self.policy.native_decode(), PolicyConfig::KvAware { .. })
+                && (!matches!(self.policy.native_decode(), PolicyConfig::KvAware { .. })
+                    || self.uses_program_kv_binding()
+                        && matches!(&self.mode, RoutingMode::VllmPrefillDecode { prefill_urls, decode_urls, .. }
+                            if !prefill_urls.is_empty() && !decode_urls.is_empty()
+                                && prefill_urls.iter().all(|(url, _)| crate::backend::is_grpc_url(url))
+                                && decode_urls.iter().all(|url| crate::backend::is_grpc_url(url))))
         })
     }
 

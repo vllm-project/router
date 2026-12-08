@@ -1,11 +1,13 @@
 //! Selection for native PD stages and Program placement. All selectors take snapshots.
 mod program;
+mod program_prefill;
 mod types;
 use super::{kv_aware_ops, LoadBalancingPolicy};
 use crate::core::worker::WorkerMetadata;
 use crate::core::{CircuitBreaker, ConnectionMode, Worker, WorkerResult, WorkerType};
 use async_trait::async_trait;
 pub(crate) use program::recommend_program_decode;
+pub(crate) use program_prefill::select_local_program_prefill;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::debug;

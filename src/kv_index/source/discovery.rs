@@ -357,7 +357,7 @@ impl KvIndexSupervisor {
 
     /// Revision of a trusted live rank that advertises local prefill support.
     pub(crate) fn local_prefill_revision(&self, base: &str, rank: u32) -> Option<u64> {
-        if self.static_pd_sources.contains_key(base) {
+        if self.static_pd_sources.get(base).is_some_and(|config| !config.endpoints.is_empty()) {
             return None;
         }
         let lifecycles = self.lifecycles.lock();
@@ -644,8 +644,8 @@ impl KvIndexSupervisor {
         let (base, _) = split_worker_rank(worker_url);
         let api_key = self.api_key.as_deref();
         let grpc = crate::backend::is_grpc_url(base);
-        let (sources, (model, base_models)) =
-            tokio::join!(fetch_kv_event_sources(&self.client, base, api_key), async {
+        let ((sources, native_layout), (model, base_models)) =
+            tokio::join!(fetch_native_sources(&self.client, base, api_key, CONTROL_TIMEOUT), async {
                 if let Some(model) = discovery
                     .model_id
                     .as_ref()
@@ -758,6 +758,26 @@ impl KvIndexSupervisor {
                         .filter(|entry| events_enabled(entry))
                         .map(|entry| entry.topic.clone());
                 }
+            }
+        }
+        // Only a live worker report can enable local prefill. A manual layout
+        // supplies geometry for indexing but cannot attest to the Decode guard.
+        if let Some(declared) = discovery.hybrid.as_mut() {
+            declared.nixl_pull_local_prefill = None;
+            if grpc && native_layout.ok().flatten().is_some_and(|observed|
+                observed.nixl_pull_local_prefill == Some(true)
+                && observed.ranks.len() == declared.ranks.len()
+                && declared.ranks.iter().all(|rank| observed.ranks.iter().any(|live|
+                    live.rank == rank.rank && live.model == rank.model
+                    && live.publisher_topic == rank.publisher_topic
+                    && live.groups == rank.groups && live.hash_block_size == rank.hash_block_size
+                    && live.hash_seed == rank.hash_seed && live.hash_algorithm == rank.hash_algorithm
+                    && live.full_hashes == rank.full_hashes && live.partial_hash_hits == rank.partial_hash_hits
+                    && live.speculative_tokens == rank.speculative_tokens
+                    && live.hash_lookahead_tokens == rank.hash_lookahead_tokens
+                    && live.tail_drop_groups == rank.tail_drop_groups)))
+            {
+                declared.nixl_pull_local_prefill = Some(true);
             }
         }
         discovery.sources = Ok(sources);

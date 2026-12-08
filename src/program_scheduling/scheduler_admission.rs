@@ -2607,6 +2607,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pd_progress_ttl_arms_a_logical_seat_only_after_rank_history() {
+        use crate::program_scheduling::ContinuitySample;
+        for mature in [false, true] {
+            let mut scheduler = pd_scheduler(200_000);
+            scheduler.admission.config.pd_explicit_ttl = false;
+            scheduler.admission.config.pd_progress_ttl = true;
+            let dispatch = scheduler
+                .acquire(identity("pd-progress"), 50_000, &[target()], None)
+                .await
+                .unwrap();
+            if mature {
+                let window = scheduler.admission.config.progress_ttl.stats_window_size;
+                let mut state = scheduler.state.lock();
+                let factors = state
+                    .rank_factors
+                    .entry(dispatch.target_id.clone())
+                    .or_default();
+                for _ in 0..window {
+                    factors.push_continuity(
+                        ContinuitySample {
+                            interval_seconds: 0.5,
+                            cache_miss_impact_seconds: 10.0,
+                        },
+                        window,
+                    );
+                }
+            }
+            scheduler.complete(&dispatch, true, false, Some(50_000), None);
+            let state = scheduler.state.lock();
+            let decision = &state.decisions[dispatch.program()];
+            assert_eq!(!decision.last_applied_acting_ttl.is_zero(), mature);
+            assert_eq!(decision.ttl_deadline.is_some(), mature);
+            assert_eq!(decision.shared_prefix_tokens, 0);
+        }
+    }
+
+    #[tokio::test]
     async fn pd_explicit_ttl_is_clipped_to_deployment_maximum() {
         let mut scheduler = pd_scheduler(1000);
         scheduler.admission.config.progress_ttl.max_acting_ttl = Duration::from_millis(20);

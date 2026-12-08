@@ -1,4 +1,12 @@
 //! Opt-in, one-way PD Program scheduling and response-lifetime settlement.
+#[path = "pd_prefill_queue.rs"]
+mod pd_prefill_queue;
+#[path = "pd_busy_local.rs"]
+mod pd_busy_local;
+
+use pd_busy_local::BusyLocalPrefill;
+
+use pd_prefill_queue::PrefillGate;
 use super::dp_utils;
 use super::pd_warm_remote::{PdResponseContext, PdWarmRemoteRuntime};
 use super::program_adapter::ProgramCompletion;
@@ -39,8 +47,17 @@ pub(super) struct PdProgramRuntime {
     pub worker_registry: Arc<WorkerRegistry>,
     pub discovery: bool,
     estimator: Arc<MomentumTokenEstimator>,
-    prefill_gates: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    prefill_gates: Arc<Mutex<HashMap<String, Arc<PrefillGate>>>>,
+    prefill_priority_max_wait: Duration,
+    decode_gates: Mutex<HashMap<String, Arc<PrefillGate>>>,
+    decode_priority_max_wait: Duration,
+    busy_local: BusyLocalPrefill,
+    age_priority_from_arrival: bool,
+    decode_limit: usize,
     prefill_limit: usize,
+    pub(super) prefill_locality: bool,
+    pub(super) prefill_recompute_weight: u32,
+    pub(super) prefill_affinity_slack_requests: usize,
     queue_timeout: Duration,
     observer: tokio::task::AbortHandle,
     kv_observer: Option<tokio::task::AbortHandle>,
@@ -200,7 +217,7 @@ impl PdProgramRuntime {
         } else {
             None
         };
-        let prefill_gates = Arc::new(Mutex::new(HashMap::<String, Arc<Semaphore>>::new()));
+        let prefill_gates = Arc::new(Mutex::new(HashMap::<String, Arc<PrefillGate>>::new()));
         let observer_gates = prefill_gates.clone();
         let prefill_limit = config.pd.max_prefill_requests_per_target;
         let observer = tokio::spawn(async move {
@@ -238,7 +255,7 @@ impl PdProgramRuntime {
                 observer_gates.lock().retain(|id, gate| {
                     live_prefill.contains(id)
                         || Arc::strong_count(gate) > 1
-                        || gate.available_permits() != prefill_limit
+                        || gate.seats.available_permits() != prefill_limit
                 });
             }
         })
@@ -250,7 +267,17 @@ impl PdProgramRuntime {
             discovery,
             estimator: Arc::new(MomentumTokenEstimator::default()),
             prefill_gates,
+            prefill_priority_max_wait: Duration::from_secs(config.pd.prefill_priority_max_wait_seconds as u64),
+            decode_gates: Mutex::new(HashMap::new()),
+            decode_limit: config.pd.max_decode_requests_per_target,
+            age_priority_from_arrival: config.pd.age_priority_from_arrival,
+            busy_local: BusyLocalPrefill::new(config.pd.busy_local_prefill_max_requests,
+                config.pd.busy_local_prefill_max_tokens),
+            decode_priority_max_wait: Duration::from_secs(config.pd.decode_priority_max_wait_seconds.into()),
             prefill_limit: config.pd.max_prefill_requests_per_target,
+            prefill_locality: config.pd.prefill_locality,
+            prefill_recompute_weight: config.pd.prefill_recompute_weight,
+            prefill_affinity_slack_requests: config.pd.prefill_affinity_slack_requests,
             queue_timeout: Duration::from_secs_f64(config.queue_timeout_seconds),
             observer,
             kv_observer,
@@ -316,12 +343,60 @@ impl PdProgramRuntime {
                 scorer,
             )
             .await?;
-        Ok(Some(ProgramCompletion::new(
+        let completion = ProgramCompletion::new(
             self.scheduler.clone(),
             dispatch,
             self.estimator.clone(),
             calibration,
-        )))
+        );
+        if self.decode_limit > 0 && !self.prices_decode_admission() {
+            self.reserve_decode(&completion, None).await?;
+        }
+        Ok(Some(completion))
+    }
+
+    pub(super) fn try_busy_local_prefill(&self, target: &str, other_requests: usize, missing_tokens: usize)
+        -> Option<(OwnedSemaphorePermit, usize)> {
+        self.busy_local.try_reserve(target, other_requests, missing_tokens)
+    }
+
+    pub(super) fn prices_decode_admission(&self) -> bool {
+        !self.decode_priority_max_wait.is_zero()
+    }
+
+    pub(super) async fn reserve_decode(
+        &self,
+        completion: &ProgramCompletion,
+        estimated_new_tokens: Option<u64>,
+    ) -> Result<(), ScheduleError> {
+        let dispatch = completion.dispatch();
+        let remaining = self.queue_timeout.checked_sub(dispatch.request_arrived_at().elapsed())
+            .filter(|d| !d.is_zero()).ok_or(ScheduleError::QueueTimeout)?;
+        let gate = {
+            let mut gates = self.decode_gates.lock();
+            // Owned permits hold the inner Semaphore. Keep its map entry for the
+            // full response lifetime even when nobody is waiting on this D.
+            gates.retain(|_, gate| {
+                Arc::strong_count(gate) > 1 || gate.seats.available_permits() != self.decode_limit
+            });
+            gates.entry(dispatch.target_id.clone())
+                .or_insert_with(|| Arc::new(PrefillGate::for_decode(self.decode_limit)))
+                .clone()
+        };
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(remaining, async {
+            if self.prices_decode_admission() {
+                let origin = self.age_priority_from_arrival.then(|| dispatch.request_arrived_at());
+                gate.acquire(estimated_new_tokens, self.decode_priority_max_wait, origin)
+                    .await.map_err(|_| ScheduleError::NoTargets)
+            } else {
+                gate.seats.clone().acquire_owned().await.map_err(|_| ScheduleError::NoTargets)
+            }
+        }).await;
+        metrics::histogram!("vllm_router_pd_decode_request_permit_wait_seconds",
+            "target" => dispatch.target_id.clone()).record(started.elapsed().as_secs_f64());
+        completion.hold_decode_permit(result.map_err(|_| ScheduleError::QueueTimeout)??);
+        Ok(())
     }
 
     pub async fn reserve_prefill(
@@ -329,22 +404,63 @@ impl PdProgramRuntime {
         worker_id: &str,
         dispatch: &crate::program_scheduling::ProgramDispatch,
     ) -> Result<OwnedSemaphorePermit, ScheduleError> {
+        self.reserve_priced_prefill(worker_id, dispatch, None).await
+    }
+
+    pub async fn reserve_priced_prefill(
+        &self,
+        worker_id: &str,
+        dispatch: &crate::program_scheduling::ProgramDispatch,
+        new_tokens: Option<u64>,
+    ) -> Result<OwnedSemaphorePermit, ScheduleError> {
         let gate = self
             .prefill_gates
             .lock()
             .entry(worker_id.to_string())
-            .or_insert_with(|| Arc::new(Semaphore::new(self.prefill_limit)))
+            .or_insert_with(|| Arc::new(PrefillGate::new(self.prefill_limit)))
             .clone();
         let remaining = self
             .queue_timeout
             .checked_sub(dispatch.request_arrived_at().elapsed())
             .filter(|d| !d.is_zero())
             .ok_or(ScheduleError::QueueTimeout)?;
-        tokio::time::timeout(remaining, gate.acquire_owned())
-            .await
-            .map_err(|_| ScheduleError::QueueTimeout)?
-            .map_err(|_| ScheduleError::NoTargets)
+        if self.prefill_priority_max_wait.is_zero() {
+            return wait_for_prefill_permit(worker_id, gate.seats.clone(), remaining).await;
+        }
+        let started = std::time::Instant::now();
+        let permit = tokio::time::timeout(
+            remaining,
+            gate.acquire(new_tokens, self.prefill_priority_max_wait,
+                self.age_priority_from_arrival.then(|| dispatch.request_arrived_at())),
+        ).await;
+        let (outcome, result) = match permit {
+            Ok(Ok(permit)) => ("acquired", Ok(permit)),
+            Ok(Err(_)) => ("closed", Err(ScheduleError::NoTargets)),
+            Err(_) => ("timeout", Err(ScheduleError::QueueTimeout)),
+        };
+        metrics::histogram!("vllm_router_pd_prefill_permit_wait_duration_seconds",
+            "target" => worker_id.to_owned(), "outcome" => outcome).record(started.elapsed().as_secs_f64());
+        result
     }
+}
+
+async fn wait_for_prefill_permit(
+    target: &str,
+    gate: Arc<Semaphore>,
+    remaining: Duration,
+) -> Result<OwnedSemaphorePermit, ScheduleError> {
+    let started = std::time::Instant::now();
+    let (outcome, result) = match tokio::time::timeout(remaining, gate.acquire_owned()).await {
+        Ok(Ok(permit)) => ("acquired", Ok(permit)),
+        Ok(Err(_)) => ("closed", Err(ScheduleError::NoTargets)),
+        Err(_) => ("timeout", Err(ScheduleError::QueueTimeout)),
+    };
+    metrics::histogram!(
+        "vllm_router_pd_prefill_permit_wait_duration_seconds",
+        "target" => target.to_owned(), "outcome" => outcome
+    )
+    .record(started.elapsed().as_secs_f64());
+    result
 }
 
 async fn refresh_kv_workers(
@@ -868,6 +984,58 @@ mod tests {
     use crate::program_scheduling::ProgramSchedulerConfig;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn prefill_gate_wait_records_completed_attempts_by_target_and_outcome() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let gate = Arc::new(Semaphore::new(1));
+                let held = wait_for_prefill_permit("P0", gate.clone(), Duration::from_secs(1))
+                    .await
+                    .unwrap();
+                assert_eq!(gate.available_permits(), 0);
+                let timed_out =
+                    wait_for_prefill_permit("P0", gate.clone(), Duration::from_millis(10)).await;
+                assert_eq!(timed_out.unwrap_err(), ScheduleError::QueueTimeout);
+                drop(held);
+                assert_eq!(gate.available_permits(), 1);
+                gate.close();
+                let closed = wait_for_prefill_permit("P1", gate, Duration::from_secs(1)).await;
+                assert_eq!(closed.unwrap_err(), ScheduleError::NoTargets);
+            })
+        });
+        let rendered = recorder.handle().render();
+        let timed_out = rendered
+            .lines()
+            .find(|line| {
+                line.starts_with("vllm_router_pd_prefill_permit_wait_duration_seconds_sum{")
+                    && line.contains("outcome=\"timeout\"")
+            })
+            .unwrap();
+        let seconds: f64 = timed_out
+            .split_whitespace()
+            .last()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(seconds >= 0.009, "{rendered}");
+        for (target, outcome) in [("P0", "acquired"), ("P0", "timeout"), ("P1", "closed")] {
+            assert!(
+                rendered.lines().any(|line| {
+                    line.starts_with("vllm_router_pd_prefill_permit_wait_duration_seconds_count{")
+                        && line.contains(&format!("target=\"{target}\""))
+                        && line.contains(&format!("outcome=\"{outcome}\""))
+                        && line.ends_with(" 1")
+                }),
+                "{rendered}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn non_kv_pd_binding_waits_for_capacity_at_first_placement_and_rebind() {

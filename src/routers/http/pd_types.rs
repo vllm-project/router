@@ -707,7 +707,16 @@ impl PdAttempt {
     }
 
     /// Replace an in-flight P charge with a retry estimate or worker-reported remaining tokens.
+    pub(super) fn report_prefill_progress(&self, remaining: u64) {
+        metrics::counter!("vllm_router_pd_prefill_progress_frames_total").increment(1);
+        self.update_prefill_charge(Some(remaining), true);
+    }
+
     pub(super) fn reprice_prefill(&self, tokens: Option<u64>) {
+        self.update_prefill_charge(tokens, false);
+    }
+
+    fn update_prefill_charge(&self, tokens: Option<u64>, report: bool) {
         let mut state = self.0.state.lock();
         if !state.prefill || state.prefill_tokens == tokens {
             return;
@@ -723,6 +732,11 @@ impl PdAttempt {
         match tokens {
             Some(new) => load.active_prefill_tokens += new,
             None => load.unknown_prefill_requests += 1,
+        }
+        if report {
+            metrics::counter!("vllm_router_pd_prefill_progress_updates_total").increment(1);
+            tracing::debug!(previous = ?state.prefill_tokens, remaining = ?tokens, rank = ?self.0.prefill,
+                active_prefill_tokens = load.active_prefill_tokens, "worker progress updated P charge");
         }
         state.prefill_tokens = tokens;
         load.publish(Stage::Prefill, &self.0.prefill);

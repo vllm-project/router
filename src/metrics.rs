@@ -307,6 +307,10 @@ pub fn init_metrics() {
         "vllm_router_pd_prefill_errors_total",
         "Total prefill server errors"
     );
+    describe_histogram!(
+        "vllm_router_pd_prefill_permit_wait_duration_seconds",
+        "Time spent acquiring a Program prefill semaphore per target and resolved outcome"
+    );
     describe_counter!(
         "vllm_router_pd_decode_errors_total",
         "Total decode server errors"
