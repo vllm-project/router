@@ -41,6 +41,7 @@ EVAL_PIP_CACHE_VOLUME=${EVAL_PIP_CACHE_VOLUME:-"vllm-router-rocm-pip-cache"}
 PREFILL_PORT=${PREFILL_PORT:-8100}
 DECODE_PORT=${DECODE_PORT:-8200}
 ROUTER_PORT=${ROUTER_PORT:-8300}
+ROUTER_METRICS_PORT=${ROUTER_METRICS_PORT:-29000}
 PROXY_PING_PORT=${PROXY_PING_PORT:-36367}
 PREFILL_HANDSHAKE_PORT=${PREFILL_HANDSHAKE_PORT:-6301}
 DECODE_HANDSHAKE_PORT=${DECODE_HANDSHAKE_PORT:-7301}
@@ -238,6 +239,7 @@ worker_run docker rm -f "${DECODE_CONTAINER}" >/dev/null 2>&1 || true
 
 "${ROUTER_BIN}" \
   --port "${ROUTER_PORT}" \
+  --prometheus-port "${ROUTER_METRICS_PORT}" \
   --policy consistent_hash \
   --prefill-policy consistent_hash \
   --decode-policy consistent_hash \

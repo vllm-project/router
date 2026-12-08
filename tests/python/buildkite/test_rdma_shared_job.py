@@ -37,13 +37,17 @@ def test_harness_uses_both_node_grants_and_keeps_legacy_arguments(tmp_path, shar
     executable("ssh", '#!/bin/bash\nexport TEST_NODE=remote\nexec bash -c "${@: -1}"\n')
     executable("curl", '#!/bin/sh\nprintf \'{"choices":[{"text":"Paris"}]}\'\n')
     router = executable(
-        "router", "#!/bin/bash\ntrap 'exit 0' TERM\nwhile :; do sleep 0.1; done\n"
+        "router",
+        '#!/bin/bash\nprintf "%s\\n" "$@" >"$ROUTER_CALLS"\n'
+        "trap 'exit 0' TERM\nwhile :; do sleep 0.1; done\n",
     )
     env = {
         **os.environ,
         "PATH": str(tmp_path) + ":" + os.environ["PATH"],
         "CALLS": str(calls),
         "ROUTER_BIN": str(router),
+        "ROUTER_CALLS": str(tmp_path / "router-args"),
+        "ROUTER_METRICS_PORT": "29999",
         "LOG_DIR": str(tmp_path / "target/ci-logs/moriio-rdma-smoke"),
         "SMOKE_ONLY": "true",
         "RUN_PD_LIFECYCLE": "false",
@@ -68,6 +72,7 @@ WORKER_HF_CACHE_DIR={shlex.quote(str(tmp_path))}
 PREFILL_PORT=15000
 DECODE_PORT=16000
 ROUTER_PORT=15001
+ROUTER_METRICS_PORT=15005
 PROXY_PING_PORT=15002
 PREFILL_HANDSHAKE_PORT=15003
 DECODE_HANDSHAKE_PORT=16003
@@ -89,6 +94,10 @@ EVAL_DOCKER_ARGS=(--label=amd-ci-lease=p --cpus=1 --memory=2147483648)
         timeout=15,
     )
     assert result.returncode == 0, result.stderr
+    router_args = Path(env["ROUTER_CALLS"]).read_text().splitlines()
+    assert router_args[router_args.index("--prometheus-port") + 1] == (
+        "15005" if shared else "29999"
+    )
     workflow = yaml.safe_load((ROOT / ".buildkite/test-merge.yml").read_text())
     smoke = next(
         s for s in workflow["steps"] if s.get("key") == "pd-disagg-moriio-rdma-smoke"
