@@ -3,7 +3,8 @@ use crate::routers::router_manager::RouterManager;
 use http::{Request, Response, Uri};
 use kube::client::Body;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, io::ErrorKind};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
 type Reply = oneshot::Sender<Response<Body>>;
@@ -91,15 +92,30 @@ fn config(port: u16) -> ServiceDiscoveryConfig {
     }
 }
 
-async fn workers() -> (Arc<dyn RouterTrait>, ServiceDiscoveryConfig) {
-    use tokio::net::TcpListener;
+// Discovery uses one configured port for every Pod, so different worker
+// identities must use different IPs, not different ports on the same IP.
+async fn bind_worker_listeners(test: &str, extra_ips: &[&str]) -> Option<(u16, Vec<TcpListener>)> {
     let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = first.local_addr().unwrap().port();
-    for listener in [
-        first,
-        TcpListener::bind(("127.0.0.2", port)).await.unwrap(),
-        TcpListener::bind(("127.0.0.3", port)).await.unwrap(),
-    ] {
+    let mut listeners = vec![first];
+    for &ip in extra_ips {
+        match TcpListener::bind((ip, port)).await {
+            Ok(listener) => listeners.push(listener),
+            Err(err) if err.kind() == ErrorKind::AddrNotAvailable => {
+                eprintln!("Skipping {test}: loopback address {ip} is unavailable ({err})");
+                return None;
+            }
+            Err(err) => panic!("failed to bind worker fixture at {ip}:{port}: {err}"),
+        }
+    }
+    Some((port, listeners))
+}
+
+fn workers(
+    port: u16,
+    listeners: Vec<TcpListener>,
+) -> (Arc<dyn RouterTrait>, ServiceDiscoveryConfig) {
+    for listener in listeners {
         tokio::spawn(async move {
             let app = axum::Router::new()
                 .fallback(|| async { axum::Json(json!({"data":[{"id":"mock-model"}]})) });
@@ -129,9 +145,16 @@ fn assert_routes(router: &Arc<dyn RouterTrait>, port: u16, ips: &[&str]) {
 
 #[tokio::test]
 async fn watcher_commits_only_a_complete_pod_list() {
+    let Some((port, listeners)) = bind_worker_listeners(
+        "watcher_commits_only_a_complete_pod_list",
+        &["127.0.0.2", "127.0.0.3"],
+    )
+    .await
+    else {
+        return;
+    };
+    let (router, config) = workers(port, listeners);
     let (client, mut api) = MockApi::new();
-    let (router, config) = workers().await;
-    let port = config.port;
     let watcher = spawn_pod_watcher(client, config, router.clone());
     let (a, b, c) = (
         pod("a", "127.0.0.1"),
@@ -209,7 +232,15 @@ async fn watcher_backoff_resets_only_after_a_complete_list() {
 
 #[tokio::test]
 async fn apply_and_relist_evictions_reach_the_registry() {
-    let (router, config) = workers().await;
+    let Some((port, listeners)) = bind_worker_listeners(
+        "apply_and_relist_evictions_reach_the_registry",
+        &["127.0.0.2"],
+    )
+    .await
+    else {
+        return;
+    };
+    let (router, config) = workers(port, listeners);
     let mut membership = PodMembership::default();
     let tracked = PodTracker::default();
     let a = pod("a", "127.0.0.1");
@@ -332,7 +363,8 @@ async fn relist_keeps_the_incumbent_and_retries_failed_registration() {
 
 #[tokio::test]
 async fn missing_ip_withdraws_only_the_matching_claim() {
-    let (router, config) = workers().await;
+    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (router, config) = workers(first.local_addr().unwrap().port(), vec![first]);
     let mut state = PodMembership::default();
     let tracked = PodTracker::default();
     let owner = pod("owner", "127.0.0.1");
@@ -377,14 +409,15 @@ async fn relist_retires_changed_registrations_before_any_health_check() {
     let pause = Arc::new(AtomicBool::new(false));
     let release = Arc::new(Semaphore::new(0));
     let (entered, mut requests) = mpsc::unbounded_channel();
-    let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = first.local_addr().unwrap().port();
-    for listener in [
-        first,
-        tokio::net::TcpListener::bind(("127.0.0.2", port))
-            .await
-            .unwrap(),
-    ] {
+    let Some((port, listeners)) = bind_worker_listeners(
+        "relist_retires_changed_registrations_before_any_health_check",
+        &["127.0.0.2"],
+    )
+    .await
+    else {
+        return;
+    };
+    for listener in listeners {
         let (pause, release, entered) = (pause.clone(), release.clone(), entered.clone());
         let app = axum::Router::new().fallback(move |uri: Uri| {
             let (pause, release, entered) = (pause.clone(), release.clone(), entered.clone());
