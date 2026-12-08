@@ -520,7 +520,7 @@ mod test_pd_routing {
     }
 
     #[tokio::test]
-    async fn http_pd_bypass_live_bodies_hold_decode_until_completion_or_drop() {
+    async fn http_pd_bypass_stays_split_until_decode_body_ends() {
         let fixture = mock_http_bypass(false, PdPrefillBypassPolicy::ShortSuffix).await;
         let HttpBypassFixture {
             router,
@@ -1309,6 +1309,8 @@ mod test_pd_routing {
                 disable_retries: false,
                 disable_circuit_breaker: false,
                 kv_aware_session_affinity_ttl_secs: None,
+                session_affinity: vllm_router_rs::config::SessionAffinityMode::Off,
+                session_affinity_ttl_secs: 7200,
                 health_check: vllm_router_rs::config::HealthCheckConfig::default(),
                 program_scheduling: None,
                 enable_igw: false,
