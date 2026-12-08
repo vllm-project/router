@@ -2,29 +2,35 @@
 """Expand ``mirror_hardwares`` presets and optionally upload the pipeline.
 
 An explicit name such as ``mirror_hardwares: l4_4`` is replaced with that
-entry from ``ci_mirror_hardwares.yml`` (``agents`` and, when present,
-``plugins``). A step-level ``retry`` is kept. A preset that injects
-``VLLM_CI_HF_TOKEN`` also gets a shell export of ``HF_TOKEN`` from that
-value. A build-level ``HF_TOKEN`` would override a pod env entry of the
-same name, so the secret stays under the alias until the job shell runs.
-This is the router-sized slice of vllm-omni's uploader: no ``MIRROR_HW``
-switch and no inference from pytest marks.
+entry from ``ci_mirror_hardwares.yml`` (``agents``, ``plugins``, and the shared
+hardware ``retry``). A step-level ``retry`` replaces the complete preset policy.
+A preset that injects ``VLLM_CI_HF_TOKEN`` also gets a shell export of
+``HF_TOKEN`` from that value. A build-level ``HF_TOKEN`` would override a pod
+env entry of the same name, so the secret stays under the alias until the job
+shell runs.
+
+With ``--filter-pr-changes``, omit steps whose ``source_file_dependencies``
+match no changed files. A dependency is a file path or a directory ending in
+``/``. Steps without dependencies and builds without a verified diff run.
 
 Usage:
   python3 .buildkite/scripts/upload_pipeline.py .buildkite/test-ready.yml
-  python3 .buildkite/scripts/upload_pipeline.py --upload .buildkite/test-ready.yml
+  python3 .buildkite/scripts/upload_pipeline.py --upload --filter-pr-changes .buildkite/test-ready.yml
 """
 
 from __future__ import annotations
 
 import argparse
 import copy
+import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+from changed_files import resolve_changed_files
 
 BUILDKITE_DIR = Path(__file__).resolve().parent.parent
 HARDWARE_PATH = BUILDKITE_DIR / "ci_mirror_hardwares.yml"
@@ -105,16 +111,43 @@ def _prepend_hf_token_export(merged: dict[str, Any]) -> None:
         merged[key] = [CUDA_HF_TOKEN_EXPORT, existing]
 
 
-def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> list[Any]:
+def expand_steps(
+    steps: list[Any],
+    presets: dict[str, dict[str, Any]],
+    changed_files: list[str] | None = None,
+) -> list[Any]:
     expanded: list[Any] = []
     for step in steps:
         if not isinstance(step, dict):
             expanded.append(step)
             continue
         step = dict(step)
+        if "source_file_dependencies" in step:
+            dependencies = step.pop("source_file_dependencies")
+            if (
+                not isinstance(dependencies, list)
+                or not dependencies
+                or any(not isinstance(path, str) or not path.strip() for path in dependencies)
+            ):
+                raise SystemExit(
+                    f"source_file_dependencies must be a non-empty list of paths "
+                    f"in step {_step_label(step)!r}"
+                )
+            if changed_files is not None and not any(
+                path == dependency
+                or (dependency.endswith("/") and path.startswith(dependency))
+                for path in changed_files
+                for dependency in dependencies
+            ):
+                print(
+                    f"Skipping {_step_label(step)!r}: no matching changes", file=sys.stderr
+                )
+                continue
         nested = step.get("steps")
         if isinstance(nested, list):
-            step["steps"] = expand_steps(nested, presets)
+            step["steps"] = expand_steps(nested, presets, changed_files)
+            if nested and not step["steps"]:
+                continue
         if "mirror_hardwares" not in step:
             expanded.append(step)
             continue
@@ -143,12 +176,12 @@ def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> list[A
     return expanded
 
 
-def render(pipeline_path: Path) -> str:
+def render(pipeline_path: Path, *, changed_files: list[str] | None = None) -> str:
     doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
     if not isinstance(doc, dict) or not isinstance(doc.get("steps"), list):
         raise SystemExit(f"{pipeline_path} has no steps list")
     doc = dict(doc)
-    doc["steps"] = expand_steps(doc["steps"], load_presets())
+    doc["steps"] = expand_steps(doc["steps"], load_presets(), changed_files)
     return yaml.dump(
         doc,
         Dumper=_Dumper,
@@ -167,8 +200,20 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Pass the expanded YAML to buildkite-agent pipeline upload",
     )
+    parser.add_argument(
+        "--filter-pr-changes",
+        action="store_true",
+        help="Omit opted-in steps when the pull request diff has no matching changes",
+    )
     args = parser.parse_args(argv)
-    content = render(args.pipeline)
+    changed_files = None
+    if args.filter_pr_changes:
+        pull_request = os.environ.get("BUILDKITE_PULL_REQUEST", "")
+        if pull_request.isdecimal():
+            changed_files = resolve_changed_files(os.environ)
+        else:
+            print("Skipping PR path filtering for a non-PR build.", file=sys.stderr)
+    content = render(args.pipeline, changed_files=changed_files)
     if not args.upload:
         sys.stdout.write(content)
         return 0

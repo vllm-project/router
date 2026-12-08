@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vllm-router"
-version = "0.1.17"
+version = "0.1.18"
 description = "High-performance Rust-based load balancer for VLLM with multiple routing algorithms and prefill-decode disaggregation support"
 authors = [{name = "Byron Hsu", email = "byronhsu1230@gmail.com"}]
 requires-python = ">=3.8"
@@ -28,6 +28,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pyyaml>=6",
+    "httpx==0.28.1",
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
     "pytest-cov>=4.0.0",
@@ -37,6 +38,7 @@ dev = [
     "pyzmq>=25",
     "msgpack>=1.0",
     "cbor2>=5.4",
+    "psutil>=6.0",
     "tomli>=1.1; python_version < '3.11'",
 ]
 

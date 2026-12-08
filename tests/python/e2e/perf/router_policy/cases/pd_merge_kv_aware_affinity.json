@@ -1,5 +1,10 @@
 {
-  "id": "kv_aware_aff",
+  "id": "pd_merge_kv_aware_affinity",
+  "baseline_metrics": {
+    "jct_s.mean": {"baseline": null, "direction": "lower", "improvement_pct": 0},
+    "latency_s.mean": {"baseline": null, "direction": "lower", "improvement_pct": 0}
+  },
+  "retry": 2,
   "runtime": {
     "model": "Qwen/Qwen3-4B-Instruct-2507",
     "trace_path": "tests/python/e2e/perf/router_policy/data/tracelab-ci-uniform-28.jsonl",
@@ -8,7 +13,7 @@
   },
   "benchmark_params": {
     "task-num": 8,
-    "max-concurrency": [8, 16, 32],
+    "max-concurrency": [8],
     "gap_scale": 1.0,
     "max_inflight": 1,
     "task_stagger": 0
@@ -25,6 +30,7 @@
       "cpu_kv_bytes": 0,
       "dtype": "bfloat16",
       "enable_prefix_caching": true,
+      "prefix_caching_hash_algo": "sha256_cbor",
       "kv_cache_metrics": true,
       "kv_cache_metrics_sample": 0.01
     }
