@@ -8,8 +8,10 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cache
 from pathlib import Path
 from typing import Any
 from urllib.request import urlopen
@@ -24,6 +26,15 @@ PERF_RUN_DIR = get_perf_run_dir("router_policy")
 
 MODEL_ENV = "MODEL"
 PYTHON_ENV_KEYS = ("AGENTX_PYTHON", "PYTHON")
+
+_DEFAULT_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
+_DEFAULT_MODEL_REVISION = "cdbee75f17c01a7cc42f958dc650907174af0554"
+_DEFAULT_MODEL_FILES = (
+    "generation_config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "model.safetensors.index.json",
+)
 
 _PATH_KEYS = (
     "trace_path",
@@ -169,6 +180,91 @@ def prepare_trace(
     finally:
         temporary.unlink(missing_ok=True)
     return destination
+
+
+def _validate_model_snapshot(
+    snapshot: Path, *, expected_files: tuple[str, ...] = ()
+) -> None:
+    required = {"config.json", *expected_files}
+
+    for name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
+        index = snapshot / name
+        if index.is_file():
+            weight_map = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+            if not weight_map:
+                raise ValueError(f"Empty weight map in {index}")
+            required.update(weight_map.values())
+            break
+
+    missing = {name for name in required if not (snapshot / name).is_file()}
+    if not any(
+        file.is_file()
+        for pattern in ("*.safetensors", "*.bin", "*.pt")
+        for file in snapshot.glob(pattern)
+    ):
+        missing.add("model weights")
+    if "tokenizer.json" not in required and not any(
+        file.is_file()
+        for pattern in ("tokenizer.json", "tekken.json", "tiktoken.model", "*.tiktoken")
+        for file in snapshot.glob(pattern)
+    ):
+        missing.add("tokenizer file")
+    if missing:
+        raise FileNotFoundError(
+            f"Incomplete model snapshot {snapshot}: {', '.join(sorted(missing))}"
+        )
+
+
+@cache
+def _hub_model_files(model: str) -> tuple[str, tuple[str, ...]]:
+    """Resolve the revision and file list once per model in the pytest process."""
+    from huggingface_hub import HfApi
+
+    info = HfApi().model_info(model, expand=["sha", "siblings"])
+    if not info.sha or not info.siblings:
+        raise RuntimeError(f"Cannot determine the revision and files for model {model}")
+    return info.sha, tuple(file.rfilename for file in info.siblings)
+
+
+def prepare_model(model: str) -> Path:
+    """Resolve a local snapshot before the worker processes start."""
+    snapshot = Path(model).expanduser()
+    if snapshot.is_dir():
+        _validate_model_snapshot(snapshot)
+        return snapshot.resolve()
+
+    from huggingface_hub import snapshot_download, try_to_load_from_cache
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    if model == _DEFAULT_MODEL:
+        revision, expected_files = _DEFAULT_MODEL_REVISION, _DEFAULT_MODEL_FILES
+    else:
+        revision, expected_files = _hub_model_files(model)
+    cached_config = try_to_load_from_cache(model, "config.json", revision=revision)
+    if isinstance(cached_config, str):
+        snapshot = Path(cached_config).parent
+        try:
+            _validate_model_snapshot(snapshot, expected_files=expected_files)
+        except FileNotFoundError:
+            pass
+        else:
+            return snapshot.resolve()
+
+    print(f"[router_policy] Downloading {model}@{revision}", flush=True)
+    for attempt in range(2):
+        try:
+            snapshot = Path(snapshot_download(repo_id=model, revision=revision))
+            _validate_model_snapshot(snapshot, expected_files=expected_files)
+            break
+        except (LocalEntryNotFoundError, FileNotFoundError) as exc:
+            if attempt:
+                raise
+            print(
+                f"[router_policy] Retrying model download in 3 seconds: {exc}",
+                flush=True,
+            )
+            time.sleep(3)
+    return snapshot.resolve()
 
 
 def resolve_runtime(case: dict[str, Any]) -> dict[str, Any]:
