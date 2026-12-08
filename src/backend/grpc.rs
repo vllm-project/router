@@ -27,7 +27,7 @@ use super::detect::{grpc_connect_uri, parse_dp_rank};
 use super::frontend::{PreparedRequest, ResponseShape};
 use super::openai::{
     completion_final_response, final_response, finish_reason_name, now_secs, sse_chunk,
-    sse_usage_chunk, SSE_DONE,
+    sse_usage_chunk, usage_counts, SSE_DONE,
 };
 use super::outcome::{EngineOutcomeObserver, EngineUsage};
 use super::pb::control_client::ControlClient;
@@ -36,8 +36,6 @@ use super::pb::inference_client::InferenceClient;
 use super::pb::AbortRequest;
 use super::stream_output::{output_frame_tracking, OutputFrameConsumer, OutputFrameProducer};
 use super::vllm_frontend::{decode_stream, emit_detok, DynTokenizer, IncrementalDecoderTrait};
-use crate::protocols::spec::Usage;
-
 const DP_RANK_METADATA: &str = "x-data-parallel-rank";
 const ENGINE_ABORT_RETRY_DELAY: Duration = Duration::from_millis(500);
 
@@ -455,6 +453,7 @@ impl GrpcEngineBackend {
             request_id,
             model,
             created,
+            worker_url: worker_url.to_string(),
             tok: detok_tokenizer,
             prompt_ids: detok_prompt_ids,
             skip_special,
@@ -487,6 +486,7 @@ fn stages_header(stages: &serde_json::Value) -> HeaderValue {
 }
 
 struct ChatReply {
+    worker_url: String,
     request_id: String,
     model: String,
     created: u64,
@@ -550,6 +550,7 @@ async fn stream_openai(
     n_prompt_tokens: usize,
 ) -> Response {
     let ChatReply {
+        worker_url,
         request_id,
         model,
         created,
@@ -583,6 +584,7 @@ async fn stream_openai(
             let mut prompt_tokens = n_prompt_tokens as u32;
             let mut engine_prompt_tokens: Option<u32> = None;
             let mut completion_tokens = 0u32;
+            let mut cached_tokens: Option<u32> = None;
             loop {
                 let item = match tokio::time::timeout(request_timeout, stream.next()).await {
                     Ok(Some(item)) => item,
@@ -614,6 +616,9 @@ async fn stream_openai(
                         if let Some(outputs) = &msg.outputs {
                             completion_tokens =
                                 completion_tokens.saturating_add(outputs.num_tokens);
+                        }
+                        if let Some(reported) = finish_cached_tokens(&msg) {
+                            cached_tokens = alert_omitted_cached_tokens(&worker_url, reported);
                         }
                         let (text, finish) =
                             match output_text_and_finish(&msg, &mut detok, prefer_worker_text) {
@@ -696,12 +701,8 @@ async fn stream_openai(
                                 });
                             }
                             if include_usage {
-                                let usage = Usage {
-                                    prompt_tokens,
-                                    completion_tokens,
-                                    total_tokens: prompt_tokens + completion_tokens,
-                                    completion_tokens_details: None,
-                                };
+                                let usage =
+                                    usage_counts(prompt_tokens, completion_tokens, cached_tokens);
                                 let line =
                                     sse_usage_chunk(shape, &request_id, &model, created, usage);
                                 let _ =
@@ -774,6 +775,7 @@ async fn collect_openai(
     reply: ChatReply,
 ) -> Response {
     let ChatReply {
+        worker_url,
         request_id,
         model,
         created,
@@ -801,6 +803,7 @@ async fn collect_openai(
     let mut prompt_tokens = prompt_ids.len() as u32;
     let mut engine_prompt_tokens: Option<u32> = None;
     let mut completion_tokens = 0u32;
+    let mut cached_tokens: Option<u32> = None;
     let mut first_output_seen = false;
     loop {
         let item = match tokio::time::timeout(request_timeout, stream.next()).await {
@@ -856,6 +859,9 @@ async fn collect_openai(
                         token_ids.extend_from_slice(&outputs.token_ids);
                     }
                 }
+                if let Some(reported) = finish_cached_tokens(&msg) {
+                    cached_tokens = alert_omitted_cached_tokens(&worker_url, reported);
+                }
                 if reason.is_some() {
                     finish = reason;
                 }
@@ -905,6 +911,7 @@ async fn collect_openai(
             finish,
             prompt_tokens,
             completion_tokens,
+            cached_tokens,
         ))
         .into_response(),
         ResponseShape::Completion => axum::Json(completion_final_response(
@@ -915,6 +922,7 @@ async fn collect_openai(
             finish,
             prompt_tokens,
             completion_tokens,
+            cached_tokens,
             emit_token_ids.then_some(token_ids),
             emit_token_ids.then(|| prompt_ids.to_vec()),
         ))
@@ -926,6 +934,38 @@ async fn collect_openai(
         info!(%stages, "grpc generate stages");
     }
     resp
+}
+
+/// `Some` only on the finishing message. The inner option is the worker's
+/// `num_cached_tokens`: `None` means the worker omitted it.
+fn finish_cached_tokens(msg: &super::pb::GenerateResponse) -> Option<Option<u32>> {
+    Some(
+        msg.outputs
+            .as_ref()?
+            .finish_info
+            .as_ref()?
+            .num_cached_tokens,
+    )
+}
+
+/// vLLM 0.30 and 0.31 do not send the field. Keep the request, leave
+/// `prompt_tokens_details` off, and warn once per worker.
+fn alert_omitted_cached_tokens(worker_url: &str, cached_tokens: Option<u32>) -> Option<u32> {
+    if cached_tokens.is_none() {
+        use std::sync::OnceLock;
+        static WARNED: OnceLock<DashMap<String, ()>> = OnceLock::new();
+        if WARNED
+            .get_or_init(DashMap::new)
+            .insert(worker_url.to_string(), ())
+            .is_none()
+        {
+            warn!(
+                worker = %worker_url,
+                "gRPC worker omitted FinishInfo.num_cached_tokens, so usage.prompt_tokens_details is left off and the request still succeeds. vLLM 0.30 and 0.31 do not send this field. vLLM 0.32.0 and newer report the cached prompt token count."
+            );
+        }
+    }
+    cached_tokens
 }
 
 fn notify_first_output(
@@ -1105,5 +1145,54 @@ mod tests {
 
         // No observer still reports the aborted round as failed.
         assert!(!record_finish_outcome(None, Some("abort")));
+    }
+
+    #[test]
+    fn omitted_cached_tokens_are_distinct_from_a_reported_zero() {
+        let unfinished = GenerateResponse {
+            outputs: Some(SequenceOutput {
+                num_tokens: 1,
+                token_ids: vec![1],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(finish_cached_tokens(&unfinished), None);
+
+        let omitted = GenerateResponse {
+            outputs: Some(SequenceOutput {
+                finish_info: Some(super::super::pb::FinishInfo {
+                    finish_reason: FinishReason::Stop as i32,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(finish_cached_tokens(&omitted), Some(None));
+        assert_eq!(
+            alert_omitted_cached_tokens("grpc://old-worker:1", None),
+            None
+        );
+        assert_eq!(
+            alert_omitted_cached_tokens("grpc://old-worker:1", None),
+            None
+        );
+
+        let reported = GenerateResponse {
+            outputs: Some(SequenceOutput {
+                finish_info: Some(super::super::pb::FinishInfo {
+                    num_cached_tokens: Some(9),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(finish_cached_tokens(&reported), Some(Some(9)));
+        assert_eq!(
+            alert_omitted_cached_tokens("grpc://new-worker:1", Some(0)),
+            Some(0)
+        );
     }
 }

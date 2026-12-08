@@ -27,6 +27,19 @@ Support status of the OpenAI HTTP surface when the worker pool is `grpc://`:
 | `/v1/models`, `/health` | Supported | Answered through the gRPC control/health services. |
 | `/health_generate` | Not supported | Returns `501`; use `/health` for gRPC readiness. |
 
+### Cached prompt tokens
+
+`usage.prompt_tokens_details.cached_tokens` is the worker's per-request count
+of prompt tokens served from the GPU prefix cache
+(`FinishInfo.num_cached_tokens`). vLLM 0.32.0 and newer send it. The router
+copies it onto the streaming usage frame, when `stream_options.include_usage`
+is set, and onto the final non-streaming response. A reported zero is
+`"cached_tokens": 0`.
+
+vLLM 0.30 and 0.31 do not have the field. Those requests still succeed.
+`prompt_tokens_details` is left off, and the router logs one warning per
+worker naming the omission. A vLLM source change is not required.
+
 Chat-level gaps (tool calling, `reasoning_effort`, multimodal content) are
 listed under [Capability Boundaries](#capability-boundaries).
 
