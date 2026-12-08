@@ -39,8 +39,8 @@ rejected with 400.
   errors from the P/D router, are passed through unchanged.
 - Streaming responses are forwarded as SSE.
 - `metadata.user_id` (a string) is the session key when no session header is
-  present: consistent hash and sticky least loaded key on it, through the
-  `x-user-id` header the router adds. KV-aware session affinity does not read
+  present: consistent hash, rendezvous hash and sticky least loaded key on it,
+  through the `x-user-id` header the router adds. KV-aware session affinity does not read
   it.
 - Not supported yet: `x-api-key` auth, and TTFT and usage metrics for
   streaming responses.

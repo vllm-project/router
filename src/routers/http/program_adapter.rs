@@ -406,6 +406,8 @@ struct ProgramUsageAccumulator {
     /// its blank line, so JSON split across fields is not lost.
     event_data: Vec<u8>,
     event_data_lines: usize,
+    /// The last chunk ended in CR; an LF opening the next one is its CRLF.
+    after_cr: bool,
     /// The current event outgrew `MAX_SSE_LINE_BYTES`; skip it up to its blank line.
     event_overflow: bool,
 }
@@ -418,10 +420,29 @@ impl ProgramUsageAccumulator {
         }
     }
 
-    fn observe_sse_chunk(&mut self, chunk: &[u8]) {
+    /// Splits lines the way an SSE client does: CRLF, LF or a bare CR ends a
+    /// line, including a CRLF split across chunks.
+    fn observe_sse_chunk(&mut self, mut chunk: &[u8]) {
+        if std::mem::take(&mut self.after_cr) {
+            chunk = chunk.strip_prefix(b"\n").unwrap_or(chunk);
+        }
         self.sse_buffer.extend_from_slice(chunk);
-        while let Some(newline) = self.sse_buffer.iter().position(|byte| *byte == b'\n') {
-            let line = self.sse_buffer.drain(..=newline).collect::<Vec<_>>();
+        while let Some(end) = self
+            .sse_buffer
+            .iter()
+            .position(|byte| matches!(byte, b'\n' | b'\r'))
+        {
+            let mut consumed = end + 1;
+            if self.sse_buffer[end] == b'\r' {
+                match self.sse_buffer.get(end + 1) {
+                    Some(b'\n') => consumed += 1,
+                    Some(_) => {}
+                    // The LF of a CRLF may open the next chunk.
+                    None => self.after_cr = true,
+                }
+            }
+            let mut line = self.sse_buffer.drain(..consumed).collect::<Vec<_>>();
+            line.truncate(end);
             self.observe_sse_line(&line);
         }
         if self.sse_buffer.len() > MAX_SSE_LINE_BYTES {
@@ -430,6 +451,7 @@ impl ProgramUsageAccumulator {
     }
 
     fn finish_sse(&mut self) {
+        self.after_cr = false;
         if !self.sse_buffer.is_empty() {
             let line = std::mem::take(&mut self.sse_buffer);
             self.observe_sse_line(&line);
@@ -440,17 +462,19 @@ impl ProgramUsageAccumulator {
         self.dispatch_sse_event(false);
     }
 
+    /// `line` comes without its terminator. Only an empty line ends an event,
+    /// and only a line that starts with `data:` is a data field: a client does
+    /// not trim either, so neither does this.
     fn observe_sse_line(&mut self, line: &[u8]) {
-        let Ok(line) = std::str::from_utf8(line) else {
-            return;
-        };
-        let line = line.trim();
         if line.is_empty() {
             self.dispatch_sse_event(true);
             return;
         }
+        if std::str::from_utf8(line).is_err() {
+            return;
+        }
         // Comments and other fields (`event:`, `id:`, `retry:`) carry no data.
-        let Some(data) = sse_data(line.as_bytes()) else {
+        let Some(data) = sse_data(line) else {
             return;
         };
         // Observations are idempotent (flags and max-merged usage), so reading
@@ -979,6 +1003,49 @@ mod tests {
         );
         undecodable.finish_http_stream(true, StreamEnd::AnthropicMessageStop);
         assert!(!undecodable.finished_success());
+    }
+
+    #[tokio::test]
+    async fn anthropic_message_stop_uses_client_sse_framing() {
+        let start = b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n";
+        let settle = |chunks: Vec<Vec<u8>>| async move {
+            let (_, completion) = settlement_fixture("anthropic framing").await;
+            completion.observe_sse_chunk(start);
+            for chunk in chunks {
+                completion.observe_sse_chunk(&chunk);
+            }
+            completion.finish_http_stream(true, StreamEnd::AnthropicMessageStop);
+            completion.finished_success()
+        };
+        // A bare CR ends a line, and a CRLF may be split across chunks.
+        assert!(
+            settle(vec![
+                b"event: message_stop\rdata: {\"type\":\"message_stop\"}\r\r".to_vec()
+            ])
+            .await
+        );
+        assert!(
+            settle(vec![
+                b"event: message_stop\r\ndata: {\"type\":\"message_stop\"}\r".to_vec(),
+                b"\n\r".to_vec(),
+                b"\n".to_vec(),
+            ])
+            .await
+        );
+        // A whitespace-only line is not the blank line that ends an event.
+        assert!(
+            !settle(vec![
+                b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n \n".to_vec()
+            ])
+            .await
+        );
+        // A line that starts with a space is not a `data:` field.
+        assert!(
+            !settle(vec![
+                b"event: message_stop\n data: {\"type\":\"message_stop\"}\n\n".to_vec()
+            ])
+            .await
+        );
     }
 
     #[tokio::test]
