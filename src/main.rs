@@ -1,5 +1,8 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+#[cfg(debug_assertions)]
+mod debug_pause;
+
 use clap::{ArgAction, Parser, ValueEnum};
 use std::collections::HashMap;
 use vllm_router_rs::config::{
@@ -795,6 +798,8 @@ impl CliArgs {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(debug_assertions)]
+    debug_pause::retain_symbols();
     dotenvy::dotenv().ok();
     println!("DEBUG: Main function started");
 
