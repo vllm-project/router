@@ -109,6 +109,7 @@ class RouterArgs:
     cb_timeout_duration_secs: int = 60
     cb_window_duration_secs: int = 120
     disable_circuit_breaker: bool = False
+    grpc_worker_metrics_port: Optional[int] = None
 
     @staticmethod
     def add_cli_args(
@@ -147,6 +148,12 @@ class RouterArgs:
             nargs="*",
             default=[],
             help="List of worker URLs (e.g., http://worker1:8000 http://worker2:8000)",
+        )
+        parser.add_argument(
+            f"--{prefix}grpc-worker-metrics-port",
+            type=int,
+            default=RouterArgs.grpc_worker_metrics_port,
+            help="Shared HTTP metrics port on gRPC worker hosts; omit to disable scraping",
         )
 
         parser.add_argument(

@@ -26,6 +26,15 @@ impl PowerOfTwoPolicy {
     }
 
     fn get_worker_load(&self, worker: &dyn Worker) -> isize {
+        if worker.connection_mode() == crate::core::ConnectionMode::Grpc {
+            let local = worker.load();
+            let reported = worker
+                .load_state()
+                .and_then(|state| state.reported_load(std::time::Instant::now()));
+            // The last scrape may not include requests admitted since then.
+            return isize::try_from(reported.map_or(local, |load| load.max(local)))
+                .unwrap_or(isize::MAX);
+        }
         // First check cached loads (from external monitoring)
         if let Ok(loads) = self.cached_loads.read() {
             if let Some(&load) = loads.get(worker.url()) {
@@ -97,9 +106,7 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
     }
 
     fn tracks_request_load(&self) -> bool {
-        // `/get_load` is the steady-state source. Until that cache is filled
-        // (gRPC workers never expose it), selection falls back to the local
-        // in-flight counter, which only moves when the router tracks load.
+        // When a reported sample is missing, selection uses local in-flight load.
         true
     }
 
@@ -194,6 +201,83 @@ mod tests {
 
         // Worker2 should be selected significantly more often
         assert!(w2_selected > 35); // Should win most of the time
+    }
+
+    #[test]
+    fn grpc_reports_fall_back_to_local_load_when_expired_or_missing() {
+        use std::time::{Duration, Instant};
+
+        let policy = PowerOfTwoPolicy::new();
+        let workers: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|index| {
+                Arc::new(BasicWorker::new(
+                    format!("grpc://worker-{index}:50051"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let epoch = Arc::new(());
+        let topology = Arc::downgrade(&epoch);
+        let expires = Instant::now() + Duration::from_secs(60);
+        let first = workers[0].load_state().unwrap();
+        let second = workers[1].load_state().unwrap();
+        first.set_reported_load(Some((5, expires)), &topology);
+        second.set_reported_load(Some((0, expires)), &topology);
+        assert_eq!(policy.select_worker(&workers, None), Some(1));
+
+        workers[1].increment_load();
+        first.set_reported_load(Some((5, Instant::now())), &topology);
+        assert_eq!(policy.select_worker(&workers, None), Some(0));
+        second.set_reported_load(None, &topology);
+        assert_eq!(policy.get_worker_load(workers[1].as_ref()), 1);
+    }
+
+    #[test]
+    fn grpc_power_of_two_accounts_for_repeated_admissions_between_scrapes() {
+        use std::time::{Duration, Instant};
+
+        let policy = PowerOfTwoPolicy::new();
+        let workers: [Arc<dyn Worker>; 2] = ["grpc://a:50051", "grpc://b:50051"]
+            .map(|url| Arc::new(BasicWorker::new(url.into(), WorkerType::Regular)) as _);
+        let epoch = Arc::new(());
+        let topology = Arc::downgrade(&epoch);
+        let expires = Instant::now() + Duration::from_secs(60);
+        for (worker, count) in workers.iter().zip([0, 2]) {
+            worker
+                .load_state()
+                .unwrap()
+                .set_reported_load(Some((count, expires)), &topology);
+        }
+
+        for _ in 0..2 {
+            let selected = policy.select_worker(&workers, None).unwrap();
+            assert_eq!(selected, 0);
+            workers[selected].increment_load();
+        }
+
+        // Either worker can win the tie. If A wins, its next admission
+        // makes B strictly less loaded without another scrape.
+        if policy.select_worker(&workers, None).unwrap() == 0 {
+            workers[0].increment_load();
+            assert_eq!(policy.select_worker(&workers, None), Some(1));
+        }
+    }
+
+    #[test]
+    fn grpc_power_of_two_keeps_a_report_above_the_local_floor() {
+        use std::time::{Duration, Instant};
+
+        let policy = PowerOfTwoPolicy::new();
+        let worker = BasicWorker::new("grpc://a:50051".into(), WorkerType::Regular);
+        let epoch = Arc::new(());
+        worker.load_state().unwrap().set_reported_load(
+            Some((5, Instant::now() + Duration::from_secs(60))),
+            &Arc::downgrade(&epoch),
+        );
+        for _ in 0..3 {
+            worker.increment_load();
+        }
+        assert_eq!(policy.get_worker_load(&worker), 5);
     }
 
     #[test]

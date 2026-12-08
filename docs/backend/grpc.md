@@ -67,6 +67,41 @@ A worker pool is all HTTP or all gRPC. Mixed schemes fail during startup or
 `add_worker`. `grpc://host:port` is rewritten to h2c `http://host:port` for
 tonic, but still calls the gRPC port, not the OpenAI HTTP port.
 
+To let `power_of_two` account for requests sent by other routers, set
+`--grpc-worker-metrics-port` to the workers' shared HTTP port. For example,
+with port `8000`, the router reads `http://worker-a:8000/metrics` for
+`grpc://worker-a:50051`. Use a worker-specific hostname or IP, not a
+load-balanced address or multiple aliases for the same metrics listener.
+The router must be able to reach `/metrics` directly over HTTP, without
+credentials or a redirect.
+Keep vLLM scheduler statistics enabled: `--disable-log-stats` can leave the
+gauges at zero even while a worker is serving requests.
+
+For regular, prefill, and decode workers, reported load is the number of
+running plus waiting requests. A candidate pinned to a DP rank uses that
+rank's count; an unpinned candidate uses the total across the engines reported
+by its endpoint.
+
+A worker can report zero while requests the router has already assigned
+are still in flight. `power_of_two` uses the router's own in-flight count
+as a minimum, so a report cannot make the worker look idle in that case.
+New assignments do not increase the score while the report is higher
+than the local count. If a scrape fails, the router keeps the last good
+report until it expires.
+If scraping is disabled or a sample is unavailable, invalid, or expired,
+the router uses only its local count for that worker. It also uses local
+counts when different gRPC ports on one host map to the same metrics address
+or the configured metrics port is a gRPC port on that host.
+Adding, replacing, or removing a gRPC worker invalidates reports for that
+host until the next successful scrape.
+
+The router polls each endpoint in the background at the worker startup check
+interval. Each scrape has a timeout of one polling interval or 1 second,
+whichever is shorter. Responses larger than 4 MiB are rejected. A successful
+sample is valid for two polling intervals from the start of its scrape.
+Consecutive scrape failures produce a rate-limited warning with the endpoint
+and the reason.
+
 Worker liveness on `grpc://` uses `grpc.health.v1` Check with an empty service
 name. `--health-check-endpoint` only applies to HTTP workers. The router runs
 that check in the background and remembers the result. A Rust gRPC worker does

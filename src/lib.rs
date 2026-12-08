@@ -5,6 +5,7 @@ pub mod backend;
 pub mod config;
 pub mod logging;
 use std::collections::HashMap;
+use std::num::NonZeroU16;
 
 pub mod core;
 pub mod data_connector;
@@ -46,6 +47,7 @@ struct Router {
     host: String,
     port: u16,
     worker_urls: Vec<String>,
+    grpc_worker_metrics_port: Option<NonZeroU16>,
     policy: PolicyType,
     router_temperature: f64,
     kv_penalty_host: f64,
@@ -242,6 +244,7 @@ impl Router {
         Ok(config::RouterConfig {
             epd: None,
             mode,
+            grpc_worker_metrics_port: self.grpc_worker_metrics_port,
             pd_kv_event_sources: sources.pd,
             pd_worker_pairs: config::parse_pd_worker_pairs(&self.pd_pair)?,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
@@ -411,10 +414,10 @@ impl Router {
         kv_hybrid_layout = None,
         kv_event_topic = vec![],
         pd_pair = vec![],
-        // After every existing parameter. Positional callers pass
-        // `pd_kv_events` in the slot it had before these two existed.
+        // Append new options so existing positional arguments keep their slots.
         session_affinity = String::from("off"),
-        session_affinity_ttl_secs = 7200
+        session_affinity_ttl_secs = 7200,
+        grpc_worker_metrics_port = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -498,6 +501,7 @@ impl Router {
         pd_pair: Vec<String>,
         session_affinity: String,
         session_affinity_ttl_secs: u64,
+        grpc_worker_metrics_port: Option<u16>,
     ) -> PyResult<Self> {
         let session_affinity = match session_affinity.as_str() {
             "off" => config::SessionAffinityMode::Off,
@@ -523,10 +527,20 @@ impl Router {
                 "wasm_middleware_sha256 requires wasm_middleware",
             ));
         }
+        let grpc_worker_metrics_port = grpc_worker_metrics_port
+            .map(|port| {
+                NonZeroU16::new(port).ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(
+                        "grpc_worker_metrics_port must be nonzero",
+                    )
+                })
+            })
+            .transpose()?;
         Ok(Router {
             host,
             port,
             worker_urls,
+            grpc_worker_metrics_port,
             policy,
             router_temperature,
             kv_penalty_host,

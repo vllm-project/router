@@ -250,6 +250,7 @@ mod dp_e2e_tests {
     fn make_regular_config(worker_urls: Vec<String>, dp_size: usize) -> RouterConfig {
         RouterConfig {
             mode: RoutingMode::Regular { worker_urls },
+            grpc_worker_metrics_port: None,
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
@@ -306,6 +307,7 @@ mod dp_e2e_tests {
                 decode_policy: None,
                 discovery_address: None,
             },
+            grpc_worker_metrics_port: None,
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
