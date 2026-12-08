@@ -103,9 +103,6 @@ async-channel = "2"
 tonic = { version = "0.14", features = ["transport"] }
 tonic-health = "0.14"
 tonic-prost = "0.14"
-# 0.5.0 is the first published crate with FinishInfo.num_cached_tokens
-# (vLLM 0.32.0). vLLM 0.30 and 0.31 omit the field. Those requests still
-# succeed; the router leaves prompt_tokens_details off and warns once.
 vllm-proto = "0.5"
 prost = "0.14"
 # `kv_transfer_params` is a protobuf `Struct`.
