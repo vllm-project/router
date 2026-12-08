@@ -4,7 +4,6 @@ import io
 import json
 import subprocess
 import sys
-import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,6 +11,7 @@ import pytest
 import httpx
 import yaml
 
+from tests.python.helpers import process as process_helpers
 from tests.python.e2e.perf.router_policy import case_loader, log_summary
 from tests.python.e2e.perf.router_policy.stack_launcher import (
     allocate_ports,
@@ -157,12 +157,10 @@ def worker_startup(worker_case, tmp_path, monkeypatch):
             "health check blocked launch of the remaining workers"
         )
         health_checks.append(url)
-        response = io.BytesIO()
-        response.status = 200
-        return response
+        return True
 
     monkeypatch.setattr(subprocess, "Popen", Worker)
-    monkeypatch.setattr(urllib.request, "urlopen", health)
+    monkeypatch.setattr(process_helpers, "_http_ok", health)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
     run = open_cell(worker_case, out_dir=tmp_path)
     allocate_ports(run)
