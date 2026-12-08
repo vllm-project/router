@@ -48,7 +48,9 @@ Before starting workers, the pytest process checks the configured local model
 directory or looks for a complete snapshot in the Hugging Face cache. On a
 cache miss, it downloads the snapshot and checks the required files before
 launching the workers and Router with its local path. Later cells reuse the
-cached snapshot. Workers advertise the configured model name to replay clients.
+cached snapshot. In P/D cells the workers advertise that path and replay sends
+it as the request model so Router can match it to the workers' gRPC KV indexes.
+Merged cells use the configured served model name.
 For a custom Hugging Face model ID, pytest resolves the revision and file list
 once per model in the process and checks that the snapshot contains those files.
 Use a local model directory to run with a custom model offline.

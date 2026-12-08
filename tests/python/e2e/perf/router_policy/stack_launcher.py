@@ -657,9 +657,14 @@ def run_router_policy_cell(
     if run_suffix is None:
         run_suffix = cell_run_suffix()
     os.environ["AGENTX_RUN_SUFFIX"] = run_suffix
-    model = prepare_model(case.model)
+    model = str(prepare_model(case.model))
     print(f"[router_policy] Using local model snapshot {model}", flush=True)
-    case = replace(case, model=str(model))
+    # P/D KV discovery matches the replay model against the worker's model ID.
+    case = replace(
+        case,
+        model=model,
+        served_model_name=model if case.prefill_count else case.served_model_name,
+    )
     run = open_cell(case, out_dir=out_dir)
     _active = run
     previous_handlers = {}

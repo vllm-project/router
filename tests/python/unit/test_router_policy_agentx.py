@@ -101,8 +101,16 @@ def test_router_policy_workers_use_portable_kv_hashes(worker_case):
     "source,downloads",
     [("local", 0), ("cached", 0), ("cold", 1), ("partial", 1), ("incomplete", 2)],
 )
+@pytest.mark.parametrize(
+    "scenario,serve_snapshot_path",
+    [
+        ("pd_merge_cache_aware", False),
+        ("pd_disagg_cache_aware", True),
+        ("pd_disagg_kv_aware", True),
+    ],
+)
 def test_case_prepares_a_local_model_before_worker_start(
-    source, downloads, tmp_path, monkeypatch
+    source, downloads, scenario, serve_snapshot_path, tmp_path, monkeypatch
 ):
     model_id = "Qwen/Qwen3-4B-Instruct-2507"
     pinned_revision = "cdbee75f17c01a7cc42f958dc650907174af0554"
@@ -168,10 +176,15 @@ def test_case_prepares_a_local_model_before_worker_start(
         monkeypatch.setenv("VLLM_ROUTER_MODEL", served_name)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
     monkeypatch.setattr(case_loader, "_vllm_rs_bin", lambda: "vllm-rs")
+    replay_template = tmp_path / "replay.yaml"
+    replay_template.write_text(
+        yaml.safe_dump({"experiment": {}, "backend": {}, "replay": {}}),
+        encoding="utf-8",
+    )
     monkeypatch.setattr(
         case_loader,
         "packaged_replay_agentx_yaml",
-        lambda trace_type: tmp_path / "replay.yaml",
+        lambda trace_type: replay_template,
     )
     monkeypatch.setenv("AGENTX_CASE_FILE", "")
     monkeypatch.setenv("AGENTX_RUN_SUFFIX", "")
@@ -181,7 +194,9 @@ def test_case_prepares_a_local_model_before_worker_start(
         try:
             assert shard.is_file()
             assert calls == expected_calls
-            assert run.env["VLLM_ROUTER_MODEL"] == str(snapshot.resolve())
+            snapshot_path = str(snapshot.resolve())
+            expected_name = snapshot_path if serve_snapshot_path else served_name
+            assert run.env["VLLM_ROUTER_MODEL"] == snapshot_path
             run.ports = {
                 name: [base + i for i in range(run.case.worker_count)]
                 for name, base in (
@@ -192,18 +207,19 @@ def test_case_prepares_a_local_model_before_worker_start(
                     ("handshake", 35000),
                 )
             }
+            run.ports.update(router=30000, metrics=30001)
             for worker in range(run.case.worker_count):
                 argv = engine_command(run, worker)
-                assert argv[2] == str(snapshot.resolve())
-                assert argv[argv.index("--served-model-name") + 1] == served_name
+                assert argv[2] == snapshot_path
+                assert argv[argv.index("--served-model-name") + 1] == expected_name
+            replay = yaml.safe_load(runtime_config(run).read_text(encoding="utf-8"))
+            assert replay["backend"]["model"] == expected_name
         finally:
             run.clients.close()
 
     monkeypatch.setattr(stack_launcher, "_run_cell", check_worker_start)
     out = tmp_path / "cell"
-    case = case_loader.load_router_policy_case(
-        SUITE / "cases/pd_merge_cache_aware.json"
-    )
+    case = case_loader.load_router_policy_case(SUITE / "cases" / f"{scenario}.json")
     if source == "incomplete":
         with pytest.raises(FileNotFoundError, match=shard.name):
             stack_launcher.run_router_policy_cell(
