@@ -55,8 +55,8 @@ with `choices[].text`, `cmpl-` ids — while reusing the chat pipeline internall
 responses never carry them. Streaming emits every id even from frames whose
 text is empty. The non-streaming choice also carries `prompt_token_ids` (the
 client's ids) under the same flag; streaming carries the prompt ids in the
-separate `prompt_token_ids` field on the first echo chunk only, when `echo`
-and `return_token_ids` are both set — `token_ids` holds generated ids only,
+separate `prompt_token_ids` field on the first emitted chunk, when `return_token_ids`
+is set — `token_ids` holds generated ids only,
 matching vLLM HTTP.
 
 `logprobs` maps onto the proto `ResponseOptions` (`output_logprobs` plus a

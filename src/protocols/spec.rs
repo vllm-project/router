@@ -1086,7 +1086,7 @@ pub struct CompletionStreamChoice {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_ids: Option<Vec<u32>>,
     /// vLLM extension: the prompt ids, emitted for `return_token_ids`
-    /// requests on the first echo chunk only; `token_ids` holds
+    /// requests on the first emitted chunk; `token_ids` holds
     /// generated ids only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_token_ids: Option<Vec<u32>>,
