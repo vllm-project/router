@@ -91,8 +91,8 @@ steps:
       bash tests/python/e2e/pd_disagg_vllm/run_moriio_rdma_accuracy_test.sh
       BASH
     mirror_hardwares: mi300_rdma
-    resources: {nodes: 2, gpus_per_node: 1}
-    shared_gpu_timeout_in_minutes: 89
+    # Enable sharing only after concurrent two-host jobs and cancellation pass.
+    resources: {nodes: 2, gpus_per_node: 1, exclusive: true}
     depends_on: "upload-merge-pipeline"
     artifact_paths:
       - "target/ci-logs/moriio-rdma-smoke*/*.log"

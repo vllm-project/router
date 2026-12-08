@@ -209,7 +209,7 @@ class SharedGpuPipelineTest(unittest.TestCase):
                     step.get("timeout_in_minutes", 60),
                 )
                 for step in leaves(source["steps"])
-                if "resources" in step
+                if "resources" in step and not step["resources"].get("exclusive", False)
             }
             exclusive_steps = copy.deepcopy(source["steps"])
             for step in leaves(exclusive_steps):
