@@ -77,13 +77,15 @@ requested; with echo but no `logprobs` request, `choices[].logprobs` stays
 null. Without echo,
 `choices[].logprobs` holds output entries only, with `text_offset`
 relative to the generated text.
-Streaming still requires `logprobs` and `echo`, and rejects an explicit
-value above 0 (or `-1`) with 400, following vLLM;
+Streaming prompt logprobs need `logprobs` and `echo` on this path (the
+`echo` requirement is the router's: vLLM allows `prompt_logprobs: 0` in a
+stream without echo), and an explicit value above 0 (or `-1`) is rejected
+with 400, following vLLM;
 only 0 is allowed there, asking for the sampled token per prompt
 position with no extra candidates. `logprobs` is
 0–20; the 20 cap is a router limit (vLLM's is `--max-logprobs`, default 20,
 set on the server). vLLM's `-1` (all tokens) is not a valid value here — the field is
-an unsigned count, so `-1` fails request parsing with 400. `echo` prefixes the prompt text and shifts
+an unsigned count, so `-1` fails request parsing with 422. `echo` prefixes the prompt text and shifts
 `text_offset`; `echo` + `max_tokens: 0` answers with the prompt only, the one
 token the engine had to generate being dropped. Known difference from vLLM
 HTTP: that answer reports empty `token_ids` and 0 completion tokens here,
