@@ -801,6 +801,13 @@ impl Drop for CacheAwarePolicy {
     }
 }
 
+/// Resolve the CacheAwarePolicy at the policy boundary, mirroring
+/// `kv_aware_policy`. The downcast yields `None` for every other policy, so
+/// call sites need no separate `name()` string check beside it.
+pub(crate) fn cache_aware_policy(policy: &dyn LoadBalancingPolicy) -> Option<&CacheAwarePolicy> {
+    policy.as_any().downcast_ref::<CacheAwarePolicy>()
+}
+
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
