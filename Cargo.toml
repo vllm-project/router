@@ -1,6 +1,6 @@
 [package]
 name = "vllm_router_rs"
-version = "0.1.17"
+version = "0.1.18"
 edition = "2021"
 
 [lib]
@@ -275,6 +275,10 @@ path = "tests/rust/test_consistent_hash_policy.rs"
 [[test]]
 name = "test_dp_routing"
 path = "tests/rust/test_dp_routing.rs"
+
+[[test]]
+name = "test_epd_failure_timing"
+path = "tests/rust/test_epd_failure_timing.rs"
 
 [[test]]
 name = "test_extra_args_chat"

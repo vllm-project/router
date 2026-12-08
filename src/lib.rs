@@ -20,6 +20,7 @@ pub mod request_identity;
 pub mod routers;
 pub mod server;
 pub mod service_discovery;
+pub mod session_affinity;
 mod token_estimator;
 pub mod tokenizer;
 pub mod tree;
@@ -36,6 +37,7 @@ pub enum PolicyType {
     PowerOfTwo,
     ConsistentHash,
     StickyLeastLoaded,
+    LeastLoad,
 }
 
 #[pyclass]
@@ -50,6 +52,8 @@ struct Router {
     kv_penalty_external: f64,
     kv_penalty_disk: f64,
     kv_aware_session_affinity_ttl_secs: Option<u64>,
+    session_affinity: config::SessionAffinityMode,
+    session_affinity_ttl_secs: u64,
     pd_kv_events: Vec<String>,
     kv_event_source: Vec<String>,
     kv_event_replay_source: Vec<String>,
@@ -123,7 +127,7 @@ struct Router {
     // OpenTelemetry tracing
     enable_trace: bool,
     otlp_traces_endpoint: Option<String>,
-    // KV connector for PD disaggregation ("nixl" or "mooncake")
+    // KV connector for P/D disaggregation.
     kv_connector: String,
     // Explicit Program-level scheduling feature switch and optional overrides.
     enable_program_scheduling: bool,
@@ -163,6 +167,7 @@ impl Router {
                     virtual_nodes: 160, // Default value
                 },
                 PolicyType::StickyLeastLoaded => ConfigPolicyConfig::StickyLeastLoaded,
+                PolicyType::LeastLoad => ConfigPolicyConfig::LeastLoad,
             }
         };
 
@@ -279,6 +284,8 @@ impl Router {
             disable_retries: self.disable_retries,
             disable_circuit_breaker: self.disable_circuit_breaker,
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
+            session_affinity: self.session_affinity,
+            session_affinity_ttl_secs: self.session_affinity_ttl_secs,
             health_check: config::HealthCheckConfig {
                 failure_threshold: self.health_failure_threshold,
                 success_threshold: self.health_success_threshold,
@@ -290,25 +297,32 @@ impl Router {
             history_backend: config::HistoryBackend::Memory,
             enable_profiling: false, // Profiling disabled in Python binding by default
             profile_timeout_secs: 10, // Default profiling timeout
-            kv_connector: match self.kv_connector.to_ascii_lowercase().as_str() {
-                "nixl" => config::KvConnector::Nixl,
-                "mooncake" => config::KvConnector::Mooncake,
-                "moriio" => config::KvConnector::MoriIO,
-                other => {
-                    return Err(config::ConfigError::ValidationFailed {
-                        reason: format!(
-                            "Invalid kv_connector '{}': expected 'nixl', 'mooncake', or 'moriio'",
-                            other
-                        ),
-                    });
-                }
-            },
+            kv_connector: parse_kv_connector(&self.kv_connector)?,
             program_scheduling: config::ProgramSchedulingConfig::resolve(
                 self.enable_program_scheduling,
                 self.program_scheduling_config_json.as_deref(),
             )?,
         })
     }
+}
+
+fn parse_kv_connector(value: &str) -> config::ConfigResult<config::KvConnector> {
+    use clap::ValueEnum;
+    use config::{ConfigError, KvConnector};
+
+    KvConnector::from_str(value, true).map_err(|_| {
+        let choices = KvConnector::value_variants()
+            .iter()
+            .filter_map(KvConnector::to_possible_value)
+            .map(|choice| choice.get_name().to_owned())
+            .collect::<Vec<_>>()
+            .join(", ");
+        ConfigError::InvalidValue {
+            field: "kv_connector".into(),
+            value: value.into(),
+            reason: format!("expected one of: {choices}"),
+        }
+    })
 }
 
 #[pymethods]
@@ -399,6 +413,9 @@ impl Router {
         kv_hybrid_layout = None,
         kv_event_topic = vec![],
         pd_pair = vec![],
+        // Keep the upstream session-affinity options in their positional slots.
+        session_affinity = String::from("off"),
+        session_affinity_ttl_secs = 7200,
         sse_forward_stall_timeout_secs = config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -481,8 +498,19 @@ impl Router {
         kv_hybrid_layout: Option<std::path::PathBuf>,
         kv_event_topic: Vec<String>,
         pd_pair: Vec<String>,
+        session_affinity: String,
+        session_affinity_ttl_secs: u64,
         sse_forward_stall_timeout_secs: u64,
     ) -> PyResult<Self> {
+        let session_affinity = match session_affinity.as_str() {
+            "off" => config::SessionAffinityMode::Off,
+            "hard" => config::SessionAffinityMode::Hard,
+            other => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "session_affinity must be 'off' or 'hard', got {other:?}"
+                )))
+            }
+        };
         if wasm_middleware_sha256
             .as_deref()
             .map(str::trim)
@@ -508,6 +536,8 @@ impl Router {
             kv_penalty_external,
             kv_penalty_disk,
             kv_aware_session_affinity_ttl_secs,
+            session_affinity,
+            session_affinity_ttl_secs,
             pd_kv_events,
             kv_event_source,
             kv_event_replay_source,
@@ -663,4 +693,26 @@ fn vllm_router_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PolicyType>()?;
     m.add_class::<Router>()?;
     Ok(())
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use config::KvConnector;
+
+    #[test]
+    fn python_kv_connector_parsing_reports_valid_values() {
+        assert_eq!(
+            parse_kv_connector("mooncake-v2").unwrap(),
+            KvConnector::MooncakeV2
+        );
+        assert_eq!(parse_kv_connector("NIXL").unwrap(), KvConnector::Nixl);
+        let error = parse_kv_connector("bogus").unwrap_err().to_string();
+        assert!(
+            error.contains("Invalid value for field 'kv_connector': bogus")
+                && error.contains("nixl, mooncake, mooncake-v2, moriio"),
+            "{error}"
+        );
+    }
 }

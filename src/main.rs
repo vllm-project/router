@@ -123,7 +123,7 @@ struct CliArgs {
     worker_urls: Vec<String>,
 
     /// Load balancing policy to use. kv_aware uses stage-specific load profiles in PD mode.
-    #[arg(long, default_value = "cache_aware", value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "rendezvous_hash"])]
+    #[arg(long, default_value = "cache_aware", value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "least_load", "rendezvous_hash"])]
     policy: String,
 
     /// Enable Program-level scheduling independently of the request-level
@@ -165,11 +165,11 @@ struct CliArgs {
     )]
     pd_kv_events: Vec<String>,
     /// Specific policy for prefill nodes in PD mode. kv_aware uses the prefill load profile.
-    #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "rendezvous_hash"])]
+    #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "least_load", "rendezvous_hash"])]
     prefill_policy: Option<String>,
 
     /// Specific policy for decode nodes in PD mode (defaults to --policy).
-    #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "rendezvous_hash"])]
+    #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "least_load", "rendezvous_hash"])]
     decode_policy: Option<String>,
 
     /// Timeout in seconds for worker startup
@@ -209,6 +209,18 @@ struct CliArgs {
     /// Omit to disable session affinity while keeping KV-aware routing enabled.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=31_536_000))]
     kv_aware_session_affinity_ttl_secs: Option<u64>,
+
+    /// Pin a session to the worker that served it. `off` leaves every current
+    /// launch line unchanged. `hard` never moves a pin because of load.
+    /// `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and
+    /// `rendezvous_hash` keep their own placement.
+    #[arg(long, default_value = "off", value_parser = ["off", "hard"])]
+    session_affinity: String,
+
+    /// Idle seconds before a hard session pin is forgotten. Bounded to
+    /// 1..=31536000 by config validation, only when `--session-affinity hard`.
+    #[arg(long, default_value_t = 7200)]
+    session_affinity_ttl_secs: u64,
     /// Static KV event publishers for regular kv_aware workers.
     #[arg(long = "kv-event-source", action = ArgAction::Append, value_name = "WORKER_URL=ENDPOINT[,ENDPOINT...]")]
     kv_event_source: Vec<String>,
@@ -437,7 +449,7 @@ struct CliArgs {
     #[arg(long, default_value_t = false)]
     profile: bool,
 
-    /// KV connector type for PD disaggregation (nixl or mooncake)
+    /// KV connector type for PD disaggregation
     #[arg(long, value_enum, default_value_t = KvConnector::Nixl)]
     kv_connector: KvConnector,
 }
@@ -482,6 +494,7 @@ impl CliArgs {
                 virtual_nodes: 160, // Default value
             },
             "sticky_least_loaded" => PolicyConfig::StickyLeastLoaded,
+            "least_load" => PolicyConfig::LeastLoad,
             "rendezvous_hash" => PolicyConfig::RendezvousHash,
             _ => PolicyConfig::RoundRobin, // Fallback
         }
@@ -699,6 +712,11 @@ impl CliArgs {
             disable_retries: self.disable_retries,
             disable_circuit_breaker: self.disable_circuit_breaker,
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
+            session_affinity: match self.session_affinity.as_str() {
+                "hard" => vllm_router_rs::config::SessionAffinityMode::Hard,
+                _ => vllm_router_rs::config::SessionAffinityMode::Off,
+            },
+            session_affinity_ttl_secs: self.session_affinity_ttl_secs,
             health_check: HealthCheckConfig {
                 failure_threshold: self.health_failure_threshold,
                 success_threshold: self.health_success_threshold,
@@ -882,6 +900,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cli_accepts_mooncake_v2() {
+        let args =
+            CliArgs::try_parse_from(["vllm-router", "--kv-connector", "mooncake-v2"]).unwrap();
+        assert_eq!(args.kv_connector, KvConnector::MooncakeV2);
+    }
+
+    #[test]
     fn documented_kv_layout_examples_pass_cli_validation() {
         let guide = include_str!("../docs/load_balancing/kv_aware.md").replace("\r\n", "\n");
         let dir = tempfile::tempdir().unwrap();
@@ -1038,6 +1063,29 @@ mod tests {
         assert_eq!(args.prefill_policy.as_deref(), Some("kv_aware"));
         assert_eq!(args.decode_policy.as_deref(), Some("kv_aware"));
         assert_eq!(args.kv_aware_session_affinity_ttl_secs, Some(1800));
+    }
+
+    #[test]
+    fn session_affinity_ttl_is_bounded_only_in_hard_mode() {
+        let config = |mode: &str, ttl: &str| {
+            CliArgs::try_parse_from([
+                "vllm-router",
+                "--worker-urls",
+                "http://127.0.0.1:8000",
+                "--session-affinity",
+                mode,
+                "--session-affinity-ttl-secs",
+                ttl,
+            ])
+            .unwrap()
+            .to_router_config(vec![])
+            .unwrap()
+        };
+        config("off", "0").validate().unwrap();
+        config("off", "31536001").validate().unwrap();
+        config("hard", "31536000").validate().unwrap();
+        assert!(config("hard", "0").validate().is_err());
+        assert!(config("hard", "31536001").validate().is_err());
     }
 
     #[test]

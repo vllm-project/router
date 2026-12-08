@@ -1,4 +1,4 @@
-"""Unit tests for the L4 / MI300 hardware mark helpers."""
+"""Unit tests for the registered hardware mark helpers."""
 
 import inspect
 from pathlib import Path
@@ -36,11 +36,11 @@ def _patch_off_platform(monkeypatch):
 
 def test_registry_lists_ci_hardware():
     assert get_level_markers() == frozenset({"ready"})
-    assert get_hardware_mark_list() == frozenset({"L4", "MI300"})
-    assert get_skus_for_platform("cuda") == frozenset({"L4"})
+    assert get_hardware_mark_list() == frozenset({"L4", "H100", "H20", "MI300"})
+    assert get_skus_for_platform("cuda") == frozenset({"L4", "H100", "H20"})
     assert get_skus_for_platform("rocm") == frozenset({"MI300"})
     assert get_supported_platforms() == frozenset({"cpu", "cuda", "rocm", "gpu"})
-    assert get_supported_card_counts() == frozenset({1, 2, 4})
+    assert get_supported_card_counts() == frozenset({1, 2, 4, 8, 16})
 
 
 def test_hardware_marks_for_l4_and_mi300():
@@ -92,7 +92,7 @@ def test_multi_card_skipif_only_on_that_platform(monkeypatch):
 
 def test_hardware_marks_rejects_bad_input():
     with pytest.raises(ValueError, match="Invalid cuda resource"):
-        hardware_marks(res={"cuda": "H100"})
+        hardware_marks(res={"cuda": "unknown_gpu"})
     with pytest.raises(ValueError, match="not a res dict key"):
         hardware_marks(res={"gpu": "L4"})
     with pytest.raises(ValueError, match="not a res dict key"):
@@ -154,4 +154,6 @@ def test_normalization_fixture_is_registered(request):
     registered = defs[-1]
     assert registered.argname == HARDWARE_MARK_NORMALIZATION_FIXTURE
     source = Path(inspect.getfile(registered.func)).resolve()
-    assert source == Path(__file__).resolve().parents[1] / "conftest.py"
+    assert source == (
+        Path(__file__).resolve().parents[1] / "helpers" / "fixtures" / "hardware.py"
+    )
