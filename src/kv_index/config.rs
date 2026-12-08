@@ -94,96 +94,284 @@ impl KvSourceOptions<'_> {
             source.model = self.model.map(str::to_owned);
         }
         if is_pd {
-            for spec in self.replay {
-                let (worker, endpoints) = parse_event_source_spec(spec, "kv-event-replay-source")?;
-                let source = pd
-                    .get_mut(worker)
-                    .ok_or_else(|| ConfigError::ValidationFailed {
-                        reason: format!(
-                            "--kv-event-replay-source for '{worker}' requires --pd-kv-events"
-                        ),
-                    })?;
-                if source.replay_endpoints.replace(endpoints).is_some() {
-                    return Err(ConfigError::ValidationFailed {
-                        reason: format!("duplicate --kv-event-replay-source worker URL '{worker}'"),
-                    });
-                }
-            }
+            apply_pd_replay_sources(&mut pd, self.replay, true)?;
         }
         if let Some(path) = self.layout {
             apply_kv_layout_file(path, mode, &mut regular, &mut pd)?;
         }
-        let mut seen = std::collections::HashSet::new();
-        for spec in self.topics {
-            let (worker, topics) = parse_event_source_spec(spec, "kv-event-topic")?;
-            if !seen.insert(worker) {
+        apply_kv_event_topics(is_pd, self.topics, &mut regular, &mut pd)?;
+        Ok(ConfiguredKvSources { regular, pd })
+    }
+
+    /// Apply CLI KV source options on top of already-resolved static sources (e.g. from `--config`).
+    ///
+    /// Unlike [`Self::load`], `block_size_override` and `model_override` distinguish explicit
+    /// CLI flags from defaults so file-defined sources keep their own `block_size` and `model`
+    /// unless overridden, while explicit overrides without any resolved static source fail fast.
+    pub fn apply_to(
+        &self,
+        mode: &RoutingMode,
+        existing_regular: std::collections::HashMap<String, StaticKvEventSources>,
+        existing_pd: std::collections::HashMap<String, PdKvEventSources>,
+        block_size_override: Option<u32>,
+        model_override: Option<&str>,
+    ) -> ConfigResult<ConfiguredKvSources> {
+        let is_pd = matches!(mode, RoutingMode::VllmPrefillDecode { .. });
+        let mut regular = if !self.publishers.is_empty() {
+            parse_static_kv_event_sources(
+                self.publishers,
+                if is_pd { &[] } else { self.replay },
+                self.block_size,
+                self.model,
+            )?
+        } else {
+            let mut base = existing_regular;
+            if !is_pd {
+                apply_regular_replay_sources(&mut base, self.replay)?;
+            }
+            base
+        };
+        let mut pd = if !self.pd_publishers.is_empty() {
+            let mut parsed = parse_pd_kv_events(self.pd_publishers)?;
+            for source in parsed.values_mut() {
+                source.block_size = self.block_size;
+                source.model = self.model.map(str::to_owned);
+            }
+            parsed
+        } else {
+            existing_pd
+        };
+        if is_pd {
+            apply_pd_replay_sources(&mut pd, self.replay, !self.pd_publishers.is_empty())?;
+        }
+        if let Some(path) = self.layout {
+            apply_kv_layout_file(path, mode, &mut regular, &mut pd)?;
+        }
+        if let Some(block_size) = block_size_override {
+            if block_size == 0 {
                 return Err(ConfigError::ValidationFailed {
-                    reason: format!("duplicate --kv-event-topic worker URL '{worker}'"),
+                    reason: "--kv-event-block-size must be > 0".to_string(),
                 });
             }
-            let missing = || ConfigError::ValidationFailed {
-                reason: format!(
-                    "--kv-event-topic for '{worker}' requires a static event publisher"
-                ),
-            };
-            let (layout, model, size, ranks) = if is_pd {
-                let source = pd.get_mut(worker).ok_or_else(missing)?;
-                (
-                    &mut source.hybrid,
-                    source.model.as_deref().unwrap_or_default(),
-                    source.block_size,
-                    source.endpoints.len(),
-                )
-            } else {
-                let source = regular.get_mut(worker).ok_or_else(missing)?;
-                (
-                    &mut source.hybrid,
-                    source.model.as_str(),
-                    source.block_size,
-                    source.endpoints.len(),
-                )
-            };
-            if ranks == 0 || topics.len() != ranks || model.trim().is_empty() {
-                return Err(ConfigError::ValidationFailed {
-                    reason: format!("static event source '{worker}' needs --kv-event-model and one topic per publisher"),
-                });
-            }
-            let pinned_rank = crate::backend::parse_dp_rank(worker);
-            let ranked = topics
-                .into_iter()
-                .enumerate()
-                .map(|(index, topic)| (pinned_rank.unwrap_or(index as u32), topic));
-            let layout = layout.get_or_insert_with(|| crate::kv_index::CacheCapabilities {
-                schema_version: 1,
-                adapters: Vec::new(),
-                ranks: ranked
-                    .clone()
-                    .map(|(rank, topic)| {
-                        crate::kv_index::discovery::plain_full_rank(
-                            rank,
-                            model.to_owned(),
-                            topic,
-                            size,
-                        )
-                    })
-                    .collect(),
-            });
-            for (dp_rank, topic) in ranked {
-                let Some(rank) = layout.ranks.iter_mut().find(|rank| rank.rank == dp_rank) else {
+            if is_pd {
+                if pd.is_empty() {
                     return Err(ConfigError::ValidationFailed {
-                        reason: format!(
-                            "static KV event source '{worker}' has no layout for DP rank {dp_rank}"
-                        ),
+                        reason: "--kv-event-block-size requires a static event publisher"
+                            .to_string(),
                     });
-                };
-                if rank.model.is_empty() {
-                    rank.model = model.to_owned();
                 }
-                rank.publisher_topic = Some(topic);
+                for source in pd.values_mut() {
+                    source.block_size = block_size;
+                }
+            } else {
+                if regular.is_empty() {
+                    return Err(ConfigError::ValidationFailed {
+                        reason: "--kv-event-block-size requires a static event publisher"
+                            .to_string(),
+                    });
+                }
+                for source in regular.values_mut() {
+                    source.block_size = block_size;
+                }
+            }
+        }
+        if let Some(model) = model_override {
+            let model = model.trim();
+            if model.is_empty() {
+                return Err(ConfigError::ValidationFailed {
+                    reason: "--kv-event-model must not be empty".to_string(),
+                });
+            }
+            if is_pd {
+                if pd.is_empty() {
+                    return Err(ConfigError::ValidationFailed {
+                        reason: "--kv-event-model requires a static event publisher".to_string(),
+                    });
+                }
+                for (worker, source) in &mut pd {
+                    check_hybrid_model_conflict(worker, source.hybrid.as_ref(), model)?;
+                    source.model = Some(model.to_owned());
+                }
+            } else {
+                if regular.is_empty() {
+                    return Err(ConfigError::ValidationFailed {
+                        reason: "--kv-event-model requires a static event publisher".to_string(),
+                    });
+                }
+                for (worker, source) in &mut regular {
+                    check_hybrid_model_conflict(worker, source.hybrid.as_ref(), model)?;
+                    source.model = model.to_owned();
+                }
+            }
+        }
+        apply_kv_event_topics(is_pd, self.topics, &mut regular, &mut pd)?;
+        for (worker, source) in &regular {
+            source.validate(worker)?;
+        }
+        for (worker, source) in &pd {
+            let Some(layout) = &source.hybrid else {
+                continue;
+            };
+            let discover = source.endpoints.is_empty() && !crate::backend::is_grpc_url(worker);
+            if !layout.matches_hash_block_size(None, source.block_size, discover) {
+                return Err(ConfigError::ValidationFailed {
+                    reason: format!(
+                        "static KV source for '{worker}' block_size must match the layout hash_block_size"
+                    ),
+                });
             }
         }
         Ok(ConfiguredKvSources { regular, pd })
     }
+}
+
+fn apply_regular_replay_sources(
+    regular: &mut std::collections::HashMap<String, StaticKvEventSources>,
+    replay_specs: &[String],
+) -> ConfigResult<()> {
+    let mut seen = std::collections::HashSet::new();
+    for spec in replay_specs {
+        let (worker, endpoints) = parse_event_source_spec(spec, "kv-event-replay-source")?;
+        if !seen.insert(worker) {
+            return Err(ConfigError::ValidationFailed {
+                reason: format!("duplicate --kv-event-replay-source worker URL '{worker}'"),
+            });
+        }
+        let source = regular
+            .get_mut(worker)
+            .ok_or_else(|| ConfigError::ValidationFailed {
+                reason: format!(
+                    "--kv-event-replay-source for '{worker}' requires a static event publisher"
+                ),
+            })?;
+        source.replay_endpoints = Some(endpoints);
+    }
+    Ok(())
+}
+
+fn apply_pd_replay_sources(
+    pd: &mut std::collections::HashMap<String, PdKvEventSources>,
+    replay_specs: &[String],
+    cli_only_message: bool,
+) -> ConfigResult<()> {
+    let mut seen = std::collections::HashSet::new();
+    for spec in replay_specs {
+        let (worker, endpoints) = parse_event_source_spec(spec, "kv-event-replay-source")?;
+        if !seen.insert(worker) {
+            return Err(ConfigError::ValidationFailed {
+                reason: format!("duplicate --kv-event-replay-source worker URL '{worker}'"),
+            });
+        }
+        let source = pd
+            .get_mut(worker)
+            .ok_or_else(|| ConfigError::ValidationFailed {
+                reason: if cli_only_message {
+                    format!("--kv-event-replay-source for '{worker}' requires --pd-kv-events")
+                } else {
+                    format!(
+                        "--kv-event-replay-source for '{worker}' requires a static event publisher"
+                    )
+                },
+            })?;
+        source.replay_endpoints = Some(endpoints);
+    }
+    Ok(())
+}
+
+fn check_hybrid_model_conflict(
+    worker: &str,
+    hybrid: Option<&crate::kv_index::CacheCapabilities>,
+    model: &str,
+) -> ConfigResult<()> {
+    let Some(layout) = hybrid else {
+        return Ok(());
+    };
+    if let Some(conflict) = layout
+        .ranks
+        .iter()
+        .find(|rank| !rank.model.is_empty() && rank.model != model)
+    {
+        return Err(ConfigError::ValidationFailed {
+            reason: format!(
+                "--kv-event-model '{model}' conflicts with layout model '{}' for '{worker}'",
+                conflict.model
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn apply_kv_event_topics(
+    is_pd: bool,
+    topic_specs: &[String],
+    regular: &mut std::collections::HashMap<String, StaticKvEventSources>,
+    pd: &mut std::collections::HashMap<String, PdKvEventSources>,
+) -> ConfigResult<()> {
+    let mut seen = std::collections::HashSet::new();
+    for spec in topic_specs {
+        let (worker, topics) = parse_event_source_spec(spec, "kv-event-topic")?;
+        if !seen.insert(worker) {
+            return Err(ConfigError::ValidationFailed {
+                reason: format!("duplicate --kv-event-topic worker URL '{worker}'"),
+            });
+        }
+        let missing = || ConfigError::ValidationFailed {
+            reason: format!("--kv-event-topic for '{worker}' requires a static event publisher"),
+        };
+        let (layout, model, size, ranks) = if is_pd {
+            let source = pd.get_mut(worker).ok_or_else(missing)?;
+            (
+                &mut source.hybrid,
+                source.model.as_deref().unwrap_or_default(),
+                source.block_size,
+                source.endpoints.len(),
+            )
+        } else {
+            let source = regular.get_mut(worker).ok_or_else(missing)?;
+            (
+                &mut source.hybrid,
+                source.model.as_str(),
+                source.block_size,
+                source.endpoints.len(),
+            )
+        };
+        if ranks == 0 || topics.len() != ranks || model.trim().is_empty() {
+            return Err(ConfigError::ValidationFailed {
+                reason: format!(
+                    "static event source '{worker}' needs --kv-event-model and one topic per publisher"
+                ),
+            });
+        }
+        let pinned_rank = crate::backend::parse_dp_rank(worker);
+        let ranked = topics
+            .into_iter()
+            .enumerate()
+            .map(|(index, topic)| (pinned_rank.unwrap_or(index as u32), topic));
+        let layout = layout.get_or_insert_with(|| crate::kv_index::CacheCapabilities {
+            schema_version: 1,
+            adapters: Vec::new(),
+            ranks: ranked
+                .clone()
+                .map(|(rank, topic)| {
+                    crate::kv_index::discovery::plain_full_rank(rank, model.to_owned(), topic, size)
+                })
+                .collect(),
+        });
+        for (dp_rank, topic) in ranked {
+            let Some(rank) = layout.ranks.iter_mut().find(|rank| rank.rank == dp_rank) else {
+                return Err(ConfigError::ValidationFailed {
+                    reason: format!(
+                        "static KV event source '{worker}' has no layout for DP rank {dp_rank}"
+                    ),
+                });
+            };
+            if rank.model.is_empty() {
+                rank.model = model.to_owned();
+            }
+            rank.publisher_topic = Some(topic);
+        }
+    }
+    Ok(())
 }
 
 /// Parse repeatable `WORKER_URL=ENDPOINT[,ENDPOINT...]` KV event sources.
