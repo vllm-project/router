@@ -110,6 +110,12 @@ class RouterArgs:
     cb_window_duration_secs: int = 120
     disable_circuit_breaker: bool = False
 
+    # Prefill bypass configuration
+    pd_bypass_d_max_tokens: Optional[int] = 2048
+    pd_bypass_d_max_ratio: float = 0.7
+    pd_bypass_policy: Optional[str] = None
+    pd_bypass_p_busy_ratio: Optional[float] = None
+
     @staticmethod
     def add_cli_args(
         parser: argparse.ArgumentParser,
@@ -239,6 +245,31 @@ class RouterArgs:
             type=float,
             default=RouterArgs.kv_penalty_disk,
             help="Disk-tier KV transfer credit for kv_aware (0.0-1.0)",
+        )
+        parser.add_argument(
+            f"--{prefix}pd-bypass-d-max-tokens",
+            type=int,
+            default=RouterArgs.pd_bypass_d_max_tokens,
+            help="D-side uncached token limit for all bypass policies (exclusive)",
+        )
+        parser.add_argument(
+            f"--{prefix}pd-bypass-d-max-ratio",
+            type=float,
+            default=RouterArgs.pd_bypass_d_max_ratio,
+            help="D-side uncached prompt fraction limit for short-suffix checks (exclusive)",
+        )
+        parser.add_argument(
+            f"--{prefix}pd-bypass-policy",
+            choices=("short_suffix", "busy_prefill", "short_suffix_or_busy_prefill"),
+            default=RouterArgs.pd_bypass_policy,
+            help="Router bypass policy. Unset leaves bypass off.",
+        )
+        parser.add_argument(
+            f"--{prefix}pd-bypass-p-busy-ratio",
+            type=float,
+            default=RouterArgs.pd_bypass_p_busy_ratio,
+            help="P-side active token threshold as a fraction of the batch budget. "
+            "Required for busy_prefill and short_suffix_or_busy_prefill.",
         )
         parser.add_argument(
             f"--{prefix}kv-aware-session-affinity-ttl-secs",

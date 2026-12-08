@@ -54,6 +54,7 @@ struct Router {
     kv_aware_session_affinity_ttl_secs: Option<u64>,
     session_affinity: config::SessionAffinityMode,
     session_affinity_ttl_secs: u64,
+    pd_prefill_bypass: routers::http::vllm_pd_router::PdPrefillBypassConfig,
     pd_kv_events: Vec<String>,
     kv_event_source: Vec<String>,
     kv_event_replay_source: Vec<String>,
@@ -414,7 +415,11 @@ impl Router {
         // After every existing parameter. Positional callers pass
         // `pd_kv_events` in the slot it had before these two existed.
         session_affinity = String::from("off"),
-        session_affinity_ttl_secs = 7200
+        session_affinity_ttl_secs = 7200,
+        pd_bypass_d_max_tokens = 2048,
+        pd_bypass_d_max_ratio = 0.7,
+        pd_bypass_policy = None,
+        pd_bypass_p_busy_ratio = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -498,6 +503,10 @@ impl Router {
         pd_pair: Vec<String>,
         session_affinity: String,
         session_affinity_ttl_secs: u64,
+        pd_bypass_d_max_tokens: Option<usize>,
+        pd_bypass_d_max_ratio: f64,
+        pd_bypass_policy: Option<String>,
+        pd_bypass_p_busy_ratio: Option<f64>,
     ) -> PyResult<Self> {
         let session_affinity = match session_affinity.as_str() {
             "off" => config::SessionAffinityMode::Off,
@@ -535,6 +544,18 @@ impl Router {
             kv_aware_session_affinity_ttl_secs,
             session_affinity,
             session_affinity_ttl_secs,
+            pd_prefill_bypass: routers::http::vllm_pd_router::PdPrefillBypassConfig {
+                max_tokens: pd_bypass_d_max_tokens.unwrap_or_else(|| {
+                    routers::http::vllm_pd_router::PdPrefillBypassConfig::default().max_tokens
+                }),
+                max_ratio: pd_bypass_d_max_ratio,
+                policy: pd_bypass_policy
+                    .as_deref()
+                    .map(|policy| clap::ValueEnum::from_str(policy, false))
+                    .transpose()
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?,
+                p_busy_token_ratio: pd_bypass_p_busy_ratio,
+            },
             pd_kv_events,
             kv_event_source,
             kv_event_replay_source,
@@ -655,6 +676,7 @@ impl Router {
         // Block on the async startup function
         runtime.block_on(async move {
             server::startup(server::ServerConfig {
+                pd_prefill_bypass: self.pd_prefill_bypass,
                 host: self.host.clone(),
                 port: self.port,
                 router_config,

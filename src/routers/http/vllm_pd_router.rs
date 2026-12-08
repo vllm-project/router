@@ -8,7 +8,7 @@ use super::pd_program_adapter::{self, PdProgramRuntime};
 use super::pd_router::PdRouterBase;
 use super::pd_types::{
     error_chain, PDRouterError, PdAttempt, PdEndpoint, PdPrefillInput, PdRequestContext,
-    StagePricing,
+    StageDecision, StagePricing,
 };
 use super::router::{hold_request_load_until_body_done, prepare_error_status, RequestLoadGuard};
 use super::usage_merge;
@@ -39,6 +39,13 @@ use std::time::Instant;
 use tokio::sync::{Mutex, OwnedSemaphorePermit};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
+
+#[path = "prefill_bypass.rs"]
+mod prefill_bypass;
+
+use prefill_bypass::PrefillBypass;
+pub(crate) use prefill_bypass::{install_prefill_bypass, prepare_prefill_bypass};
+pub use prefill_bypass::{PdPrefillBypassConfig, PdPrefillBypassPolicy};
 
 type ProgramPrefillCandidate = (String, Arc<dyn Worker>);
 type MooncakePrefillTable = HashMap<u16, HashMap<String, MooncakePrefillInfo>>;
@@ -116,6 +123,7 @@ pub struct VllmPDRouter {
     intra_node_data_parallel_size: usize,
     /// KV connector type
     kv_connector: KvConnector,
+    prefill_bypass: std::sync::OnceLock<PrefillBypass>,
     /// Startup-only bootstrap table keyed by port and transport base URL.
     /// Ranks sharing both keys use the engine IDs reported by that bootstrap.
     /// Runtime registration and per-request snapshots are tracked in #209.
@@ -176,6 +184,53 @@ impl DecodeCommitInput {
                 .map(str::to_owned),
             route: route.to_string(),
         }
+    }
+
+    fn policy_context<'a>(&'a self, request: &'a Value) -> PdRequestContext<'a> {
+        PdRequestContext {
+            worker_pairs: None,
+            prefill_inputs: None,
+            model_id: self.model_id.as_deref(),
+            legacy_policy_input: None,
+            prefill_cache: None,
+            decode_cache: None,
+            headers: None,
+            affinity_key: self.affinity_key.clone(),
+            lora_name: request.get(NAMED_LORA_FIELD).and_then(Value::as_str),
+            cache_salt: self.cache_salt.as_deref(),
+            prefill_pricing: None,
+            decode_pricing: None,
+            route: &self.route,
+            probe: false,
+        }
+    }
+
+    fn attach_committed_worker(
+        &self,
+        attempt: &PdAttempt,
+        decision: &StageDecision,
+        candidates: &[Arc<dyn Worker>],
+    ) -> Option<Arc<dyn Worker>> {
+        let outcome = if decision.endpoint == self.provisional_endpoint {
+            "same"
+        } else {
+            "changed"
+        };
+        RouterMetrics::record_pd_decode_commit(outcome);
+        if let Some(affinity) = decision.affinity_outcome {
+            RouterMetrics::record_pd_affinity_decision("decode", affinity);
+        }
+        let worker = candidates.get(decision.worker_index)?.clone();
+        attempt.attach_decode_worker(worker.clone());
+        debug!(
+            version = 1,
+            decode = %worker.url(),
+            outcome,
+            provisional = ?self.provisional_endpoint,
+            committed = ?decision.endpoint,
+            "P/D decode committed at dispatch"
+        );
+        Some(worker)
     }
 }
 
@@ -1127,16 +1182,30 @@ impl VllmPDRouter {
         instances: Vec<(String, String, Option<usize>)>,
         service_type: ServiceType,
     ) -> Result<Vec<Arc<dyn Worker>>, String> {
+        Self::expand_discovery_candidates(
+            instances,
+            service_type,
+            self.kv_connector,
+            self.intra_node_data_parallel_size,
+        )
+    }
+
+    fn expand_discovery_candidates(
+        instances: Vec<(String, String, Option<usize>)>,
+        service_type: ServiceType,
+        kv_connector: KvConnector,
+        intra_node_data_parallel_size: usize,
+    ) -> Result<Vec<Arc<dyn Worker>>, String> {
         let mut workers: Vec<Arc<dyn Worker>> = Vec::new();
         for (address, _, registered_dp_size) in instances {
             let (base, _) = dp_utils::parse_worker_url(&address);
-            let dp_size = match self.kv_connector {
+            let dp_size = match kv_connector {
                 // Respect an explicit registration, including an explicit
                 // single-rank size. Preserve the legacy single-rank MoRI-IO default.
                 KvConnector::MoriIO => registered_dp_size.unwrap_or(1).max(1),
                 _ => registered_dp_size
                     .unwrap_or(1)
-                    .max(self.intra_node_data_parallel_size)
+                    .max(intra_node_data_parallel_size)
                     .max(1),
             };
             let ranks = dp_utils::expand_dp_ranks(&address, dp_size)?;
@@ -1547,20 +1616,9 @@ impl VllmPDRouter {
         candidates = self.live_decode_candidates(input.pool);
         Self::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
         let context = PdRequestContext {
-            worker_pairs: None,
-            prefill_inputs: None,
-            model_id: input.model_id.as_deref(),
-            legacy_policy_input: None,
-            prefill_cache: None,
             decode_cache: decode_cache.as_ref(),
-            headers: None,
-            affinity_key: input.affinity_key.clone(),
-            lora_name: request.get(NAMED_LORA_FIELD).and_then(Value::as_str),
-            cache_salt: input.cache_salt.as_deref(),
-            prefill_pricing: None,
             decode_pricing: decode_prices.as_ref().map(StagePricing::Prepared),
-            route: &input.route,
-            probe: false,
+            ..input.policy_context(request)
         };
         let committed = {
             // Keep the source guards until the deferred Decode commit finishes.
@@ -1587,31 +1645,14 @@ impl VllmPDRouter {
                 "No eligible decode worker at dispatch".to_owned(),
             ));
         };
-        let outcome = if decision.endpoint == input.provisional_endpoint {
-            "same"
-        } else {
-            "changed"
-        };
-        RouterMetrics::record_pd_decode_commit(outcome);
-        if let Some(affinity) = decision.affinity_outcome {
-            RouterMetrics::record_pd_affinity_decision("decode", affinity);
-        }
-        let Some(worker) = candidates.get(decision.worker_index).cloned() else {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Committed decode worker left the pool".to_owned(),
-            ));
-        };
-        attempt.attach_decode_worker(worker.clone());
-        debug!(
-            version = 1,
-            decode = %worker.url(),
-            outcome,
-            provisional = ?input.provisional_endpoint,
-            committed = ?decision.endpoint,
-            "P/D decode committed at dispatch"
-        );
-        Ok(worker)
+        input
+            .attach_committed_worker(attempt, &decision, &candidates)
+            .ok_or_else(|| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Committed decode worker left the pool".to_owned(),
+                )
+            })
     }
 
     /// Cheap opt-in gate: only Program-capable requests are serialized twice.
@@ -2047,19 +2088,18 @@ impl VllmPDRouter {
             )
         });
         match self
-            .process_vllm_two_stage_request(
+            .process_native_http_pair(
                 request,
                 prefill_worker,
                 decode_worker,
                 path,
                 headers,
-                attempt.clone(),
-                None,
+                attempt,
                 commit.as_ref(),
             )
             .await
         {
-            Ok(response) => attempt.track_response(response),
+            Ok(response) => response,
             Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
         }
     }
@@ -2320,11 +2360,11 @@ impl VllmPDRouter {
                 affinity_key,
                 &request_json,
                 path,
-                Some(router_prompts),
+                Some(router_prompts.clone()),
             )
         });
         let response = self
-            .process_grpc_two_stage(
+            .process_native_grpc_pair(
                 prepared,
                 prefill_worker,
                 decode_worker,
@@ -2333,6 +2373,7 @@ impl VllmPDRouter {
                 commit.as_ref(),
                 &request_json,
                 headers,
+                &router_prompts,
             )
             .await;
         attempt.track_response(response)
@@ -2703,36 +2744,17 @@ impl VllmPDRouter {
         // Start profiling on decode server
         self.start_profiling(&decode_base_url).await;
 
-        let mut decode_request_builder = self
-            .pd_router
-            .client
-            .post(&decode_url)
-            .header("Content-Type", "application/json")
-            .header(
-                "Authorization",
-                format!(
-                    "Bearer {}",
-                    std::env::var("OPENAI_API_KEY").unwrap_or_default()
-                ),
-            )
-            .header("X-Request-Id", &request_id);
-
-        // Add X-data-parallel-rank header using shared utilities
-        decode_request_builder =
-            dp_utils::add_dp_rank_header(decode_request_builder, decode_dp_rank);
-
         attempt.begin_decode();
-        let decode_response = match otel_http::send_client_request(
-            decode_request_builder.json(&decode_request),
-            headers,
-            ClientRequestOptions {
-                method: "POST",
-                url: &decode_url,
-                route: Some(path),
-                request_phase: Some("decode"),
-            },
-        )
-        .await
+        let decode_response = match self
+            .send_http_decode(
+                &decode_url,
+                decode_dp_rank,
+                &request_id,
+                path,
+                headers,
+                &decode_request,
+            )
+            .await
         {
             Ok(resp) => resp,
             Err(e) => {
@@ -3317,6 +3339,7 @@ impl VllmPDRouter {
                 profiling_tasks: Arc::new(Mutex::new(HashMap::new())),
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                 kv_connector,
+                prefill_bypass: Default::default(),
                 // No static prefills in discovery mode; this stays empty.
                 // Runtime Mooncake registration is tracked in #209.
                 mooncake_prefill_info: Arc::new(HashMap::new()),
@@ -3436,6 +3459,7 @@ impl VllmPDRouter {
                 profiling_tasks: Arc::new(Mutex::new(HashMap::new())),
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                 kv_connector,
+                prefill_bypass: Default::default(),
                 mooncake_prefill_info: Arc::new(mooncake_prefill_info),
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend,
@@ -3927,19 +3951,18 @@ impl RouterTrait for VllmPDRouter {
 
             // Execute two-stage processing
             match self
-                .process_vllm_two_stage_request(
+                .process_native_http_pair(
                     request_json,
                     prefill_worker.clone(),
                     decode_worker.clone(),
                     path,
                     headers,
-                    attempt.clone(),
-                    None,
+                    attempt,
                     commit.as_ref(),
                 )
                 .await
             {
-                Ok(response) => attempt.track_response(response),
+                Ok(response) => response,
                 Err(e) => {
                     error!(
                         "Transparent proxy request failed: prefill={}, decode={}, error={}",

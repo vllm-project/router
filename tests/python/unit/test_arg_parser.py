@@ -17,6 +17,44 @@ pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
 
 class TestKvLauncherArgs:
+    @pytest.mark.parametrize("use_prefix", [False, True])
+    def test_prefill_bypass_requires_explicit_policy(self, use_prefix):
+        prefix = "router-" if use_prefix else ""
+        parser = argparse.ArgumentParser()
+        RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+
+        args = RouterArgs.from_cli_args(
+            parser.parse_args([]), use_router_prefix=use_prefix
+        )
+        assert args.pd_bypass_policy is None
+        assert args.pd_bypass_d_max_tokens == 2048
+        assert args.pd_bypass_p_busy_ratio is None
+
+        threshold = parser.parse_args([f"--{prefix}pd-bypass-d-max-tokens", "512"])
+        args = RouterArgs.from_cli_args(threshold, use_router_prefix=use_prefix)
+        assert args.pd_bypass_d_max_tokens == 512
+        assert args.pd_bypass_policy is None
+
+        policy = parser.parse_args(
+            [
+                f"--{prefix}pd-bypass-policy",
+                "busy_prefill",
+                f"--{prefix}pd-bypass-p-busy-ratio",
+                "0.8",
+            ]
+        )
+        args = RouterArgs.from_cli_args(policy, use_router_prefix=use_prefix)
+        assert args.pd_bypass_policy == "busy_prefill"
+        assert args.pd_bypass_p_busy_ratio == 0.8
+
+    def test_prefill_bypass_options_preserve_legacy_pd_argument_positions(self):
+        sources = ["http://p:8000=tcp://p:5557"]
+        args = RouterArgs(
+            [], "127.0.0.1", 30000, False, True, [], [], sources, "kv_aware"
+        )
+        assert args.pd_kv_events == sources
+        assert args.policy == "kv_aware"
+
     def test_defaults(self):
         args = parse_router_args([])
         assert args.kv_aware_session_affinity_ttl_secs is None

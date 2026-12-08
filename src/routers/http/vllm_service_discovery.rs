@@ -5,7 +5,7 @@
 use crate::config::KvConnector;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
@@ -78,6 +78,8 @@ pub struct ServiceInstance {
     pub expires_at: u64, // Unix timestamp
     pub tp_size: usize,
     pub dp_size: Option<usize>,
+    // Each registration owns this allocation. A heartbeat keeps it until replacement.
+    sender: Arc<[u8]>,
 }
 
 /// Service registry maintaining prefill and decode instances
@@ -272,6 +274,7 @@ impl ServiceRegistry {
             expires_at: current_time + DEFAULT_PING_SECONDS,
             tp_size,
             dp_size,
+            sender: Arc::from(remote_address),
         };
 
         let remote_addr_str = String::from_utf8_lossy(remote_address);
@@ -292,7 +295,17 @@ impl ServiceRegistry {
             "P" => {
                 let mut prefill = prefill_instances.lock().unwrap();
                 let is_new = !prefill.contains_key(&data.http_address);
-                prefill.insert(data.http_address.clone(), instance);
+                if let Some(old) = prefill.get_mut(&data.http_address).filter(|old| {
+                    old.expires_at > current_time
+                        && old.sender == instance.sender
+                        && old.zmq_address == instance.zmq_address
+                        && old.tp_size == instance.tp_size
+                        && old.dp_size == instance.dp_size
+                }) {
+                    old.expires_at = instance.expires_at;
+                } else {
+                    prefill.insert(data.http_address.clone(), instance);
+                }
 
                 if is_new {
                     info!(
@@ -398,6 +411,7 @@ impl ServiceRegistry {
             expires_at: current_time + DEFAULT_PING_SECONDS,
             tp_size: 1,
             dp_size: Some(1),
+            sender: Arc::from([]),
         };
 
         match service_type {
@@ -447,6 +461,15 @@ impl ServiceRegistry {
         guard
             .iter()
             .map(|(http, instance)| (http.clone(), instance.zmq_address.clone(), instance.dp_size))
+            .collect()
+    }
+
+    pub(super) fn prefill_registrations(&self) -> Vec<(String, Weak<[u8]>)> {
+        self.prefill_instances
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(address, instance)| (address.clone(), Arc::downgrade(&instance.sender)))
             .collect()
     }
 
@@ -500,6 +523,7 @@ impl ServiceRegistry {
             expires_at: u64::MAX,
             tp_size,
             dp_size,
+            sender: Arc::from([]),
         };
         match service_type {
             ServiceType::Prefill => {
@@ -555,6 +579,33 @@ impl Drop for ServiceRegistry {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn prefill_heartbeat_keeps_the_registration_handle() {
+        let registry = ServiceRegistry::new();
+        let payload = rmp_serde::to_vec_named(&ServiceRegistration {
+            service_type: "P".into(),
+            http_address: "prefill:8000".into(),
+            zmq_address: "tcp://prefill:9000".into(),
+        })
+        .unwrap();
+        let mut registrations = Vec::new();
+        for sender in [b"old", b"old", b"new"] {
+            ServiceRegistry::handle_registration_message(
+                &payload,
+                sender,
+                &registry.prefill_instances,
+                &registry.decode_instances,
+                KvConnector::Nixl,
+                &registry.moriio_transfer_mode,
+            )
+            .await;
+            registrations.push(registry.prefill_registrations().pop().unwrap().1);
+        }
+        assert!(registrations[0].ptr_eq(&registrations[1]));
+        assert_eq!(registrations[0].strong_count(), 0);
+        assert_eq!(registrations[2].strong_count(), 1);
+    }
 
     fn make_moriio_msgpack(service_type: &str, transfer_mode: &str) -> Vec<u8> {
         // rmp_serde::to_vec_named produces msgpack — suitable for our deserializer.

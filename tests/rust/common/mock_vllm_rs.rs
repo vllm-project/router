@@ -71,6 +71,7 @@ pub struct MockVllmRs {
     /// After `hold_after` recorded requests, wait until [`HoldGate::release`].
     pub hold: Option<HoldGate>,
     pub kv_block_size: u32,
+    pub next_generate_error: Arc<Mutex<Option<Status>>>,
 }
 
 /// Blocks requests after the first `hold_after` ones until [`HoldGate::release`].
@@ -134,6 +135,7 @@ impl Default for MockVllmRs {
             aborts: Arc::new(Mutex::new(Vec::new())),
             hold: None,
             kv_block_size: 0,
+            next_generate_error: Default::default(),
         }
     }
 }
@@ -327,6 +329,9 @@ impl Inference for MockVllmRs {
             .is_ok()
         {
             return Err(Status::unavailable("retry test"));
+        }
+        if let Some(status) = self.next_generate_error.lock().unwrap().take() {
+            return Err(status);
         }
         if let Some(hold) = &self.hold {
             hold.wait().await;

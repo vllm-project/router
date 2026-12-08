@@ -8,6 +8,7 @@ use vllm_router_rs::config::{
     ProgramSchedulingConfig, RetryConfig, RouterConfig, RoutingMode, TraceConfig,
 };
 use vllm_router_rs::metrics::PrometheusConfig;
+use vllm_router_rs::routers::http::vllm_pd_router::{PdPrefillBypassConfig, PdPrefillBypassPolicy};
 use vllm_router_rs::server::{self, ServerConfig};
 use vllm_router_rs::service_discovery::ServiceDiscoveryConfig;
 
@@ -221,6 +222,20 @@ struct CliArgs {
     /// 1..=31536000 by config validation, only when `--session-affinity hard`.
     #[arg(long, default_value_t = 7200)]
     session_affinity_ttl_secs: u64,
+
+    /// D-side uncached token limit for all bypass policies (exclusive).
+    #[arg(long, default_value_t = 2048)]
+    pd_bypass_d_max_tokens: usize,
+    /// D-side uncached prompt fraction limit for short-suffix checks (exclusive).
+    #[arg(long, default_value_t = 0.7)]
+    pd_bypass_d_max_ratio: f64,
+    /// Router bypass policy. Unset leaves bypass off.
+    #[arg(long, value_enum)]
+    pd_bypass_policy: Option<PdPrefillBypassPolicy>,
+    /// P-side busy threshold for active tokens as a fraction of the batch budget.
+    /// Required for busy_prefill and short_suffix_or_busy_prefill.
+    #[arg(long)]
+    pd_bypass_p_busy_ratio: Option<f64>,
     /// Static KV event publishers for regular kv_aware workers.
     #[arg(long = "kv-event-source", action = ArgAction::Append, value_name = "WORKER_URL=ENDPOINT[,ENDPOINT...]")]
     kv_event_source: Vec<String>,
@@ -732,6 +747,15 @@ impl CliArgs {
         })
     }
 
+    fn prefill_bypass_config(&self) -> PdPrefillBypassConfig {
+        PdPrefillBypassConfig {
+            max_tokens: self.pd_bypass_d_max_tokens,
+            max_ratio: self.pd_bypass_d_max_ratio,
+            policy: self.pd_bypass_policy,
+            p_busy_token_ratio: self.pd_bypass_p_busy_ratio,
+        }
+    }
+
     /// Create ServerConfig from CLI args and RouterConfig
     fn to_server_config(&self, router_config: RouterConfig) -> ServerConfig {
         // Create service discovery config if enabled
@@ -759,6 +783,7 @@ impl CliArgs {
         });
 
         ServerConfig {
+            pd_prefill_bypass: self.prefill_bypass_config(),
             host: self.host.clone(),
             port: self.port,
             router_config,
@@ -1031,6 +1056,51 @@ mod tests {
         assert_eq!(args.prefill_policy.as_deref(), Some("kv_aware"));
         assert_eq!(args.decode_policy.as_deref(), Some("kv_aware"));
         assert_eq!(args.kv_aware_session_affinity_ttl_secs, Some(1800));
+    }
+
+    #[test]
+    fn parses_prefill_bypass_alongside_worker_policy() {
+        let args = CliArgs::try_parse_from([
+            "vllm-router",
+            "--policy",
+            "kv_aware",
+            "--pd-bypass-d-max-tokens",
+            "256",
+            "--pd-bypass-d-max-ratio",
+            "0.25",
+            "--pd-bypass-policy",
+            "short_suffix_or_busy_prefill",
+            "--pd-bypass-p-busy-ratio",
+            "0.8",
+        ])
+        .unwrap();
+        assert_eq!(args.policy, "kv_aware");
+        let bypass = args.prefill_bypass_config();
+        assert_eq!(bypass.max_tokens, 256);
+        assert_eq!(bypass.max_ratio, 0.25);
+        assert_eq!(
+            bypass.policy,
+            Some(PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill)
+        );
+        assert_eq!(bypass.p_busy_token_ratio, Some(0.8));
+        let thresholds_only = CliArgs::try_parse_from([
+            "vllm-router",
+            "--pd-bypass-d-max-tokens",
+            "256",
+            "--pd-bypass-p-busy-ratio",
+            "0.8",
+        ])
+        .unwrap()
+        .prefill_bypass_config();
+        assert_eq!(thresholds_only.policy, None);
+        assert_eq!(thresholds_only.p_busy_token_ratio, Some(0.8));
+        let defaults =
+            CliArgs::try_parse_from(["vllm-router", "--pd-bypass-policy", "short_suffix"])
+                .unwrap()
+                .prefill_bypass_config();
+        assert_eq!(defaults.policy, Some(PdPrefillBypassPolicy::ShortSuffix));
+        assert_eq!(defaults.max_tokens, 2048);
+        assert_eq!(defaults.max_ratio, 0.7);
     }
 
     #[test]
