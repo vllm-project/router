@@ -1554,7 +1554,7 @@ async fn grpc_pd_sends_the_api_key_on_both_legs() {
 
     let discovered = MockVllmRsServer::spawn_with_state(MockVllmRs {
         authorization: AuthorizationCheck::Absent,
-        ..Default::default()
+        ..slow_decode()
     })
     .await;
     router
@@ -1567,4 +1567,10 @@ async fn grpc_pd_sends_the_api_key_on_both_legs() {
         let worker = router.worker_registry().get_by_url(url).unwrap();
         worker.check_health_async().await.unwrap();
     }
+
+    router.remove_decode_server(&decode.grpc_url).await.unwrap();
+    disconnect_before_first_token(&router, &discovered, 0).await;
+    let captured = discovered.captured();
+    assert_eq!(captured.len(), 1);
+    assert!(captured[0].authorization.is_none());
 }

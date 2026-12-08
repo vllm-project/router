@@ -1711,6 +1711,10 @@ async fn prefill_discovers_mooncake_compressed_truncation() {
             false,
         ),
     ] {
+        let mut layout = layout.clone();
+        if connector == KvConnector::Nixl {
+            layout.ranks[0].groups[0].prefix_replay_tokens = 8;
+        }
         let app = axum::Router::new()
             .route(
                 "/server_info",
@@ -1724,6 +1728,12 @@ async fn prefill_discovers_mooncake_compressed_truncation() {
                             "model_config": {"hf_config": hf_config}
                         }}))
                     }
+                }),
+            )
+            .route(
+                "/version",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"version": "0.30.0"}))
                 }),
             )
             .route("/metrics", axum::routing::get(|| async { METRICS_ONLY }))
@@ -1748,7 +1758,7 @@ async fn prefill_discovers_mooncake_compressed_truncation() {
                 replay_endpoints: Some(vec![replay.clone()]),
                 block_size: 8,
                 model: Some("deepseek-v4".into()),
-                hybrid: Some(layout.clone()),
+                hybrid: Some(layout),
             },
         )]);
         let (mut supervisor, _signals) = KvIndexSupervisor::new_pd(reqwest::Client::new(), sources);
@@ -1767,8 +1777,12 @@ async fn prefill_discovers_mooncake_compressed_truncation() {
             Some("sha256_cbor")
         );
         assert!(discovery.sources.is_ok());
+        let info = discovery.server_info.unwrap();
+        if connector == KvConnector::Nixl {
+            assert_eq!(info.vllm_version, Some((0, 30)));
+        }
         assert_eq!(
-            discovery.server_info.unwrap().mooncake_truncates_compressed,
+            info.mooncake_truncates_compressed,
             Some(expected),
             "{worker_connector}"
         );

@@ -704,6 +704,12 @@ async fn api_key_reaches_grpc_health_control_and_generate() {
         Some("Bearer worker-secret"),
         "generate must send the api key as authorization metadata"
     );
+
+    router.remove_worker(&server.grpc_url);
+    router
+        .add_worker(&server.grpc_url)
+        .await
+        .expect("re-registering a configured worker must authenticate its startup probe");
 }
 
 /// Without `--api-key` no `authorization` metadata is sent at all.
