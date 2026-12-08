@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import httpx
@@ -217,6 +218,99 @@ def test_case_prepares_a_local_model_before_worker_start(
             )
             == out
         )
+
+
+@pytest.mark.parametrize(
+    "missing_file", ["tokenizer_config.json", "chat_template.jinja"]
+)
+@pytest.mark.parametrize("repair_cache", [True, False], ids=["repaired", "incomplete"])
+def test_custom_hub_snapshot_checks_revision_files_before_worker_start(
+    missing_file, repair_cache, tmp_path, monkeypatch
+):
+    model = f"example/{tmp_path.name}"
+    revision = "a" * 40
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    cached_files = ("config.json", "tokenizer.json", "model.safetensors")
+    for name in cached_files:
+        (snapshot / name).touch()
+
+    metadata = Mock(
+        return_value=SimpleNamespace(
+            sha=revision,
+            siblings=[
+                SimpleNamespace(rfilename=name)
+                for name in (*cached_files, missing_file)
+            ],
+        )
+    )
+    cached = Mock(return_value=str(snapshot / "config.json"))
+
+    def download(*, repo_id, revision):
+        if repair_cache:
+            (snapshot / missing_file).touch()
+        return str(snapshot)
+
+    snapshot_download = Mock(side_effect=download)
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(
+            HfApi=lambda: SimpleNamespace(model_info=metadata),
+            try_to_load_from_cache=cached,
+            snapshot_download=snapshot_download,
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub.errors",
+        SimpleNamespace(LocalEntryNotFoundError=FileNotFoundError),
+    )
+    monkeypatch.setenv("MODEL", model)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setenv("AGENTX_CASE_FILE", "")
+    monkeypatch.setenv("AGENTX_RUN_SUFFIX", "")
+    monkeypatch.setattr(case_loader, "_vllm_rs_bin", lambda: "vllm-rs")
+    monkeypatch.setattr(
+        case_loader, "packaged_replay_agentx_yaml", lambda _: tmp_path / "replay.yaml"
+    )
+    monkeypatch.setattr(case_loader.time, "sleep", lambda _: None)
+    case = case_loader.load_router_policy_case(
+        SUITE / "cases/pd_merge_cache_aware.json"
+    )
+
+    def run_workers(run, *, replay_validator, baseline):
+        with run.clients:
+            assert (snapshot / missing_file).is_file()
+            assert run.case.model == str(snapshot.resolve())
+            assert run.case.served_model_name == case.served_model_name
+
+    start = Mock(side_effect=run_workers)
+    monkeypatch.setattr(stack_launcher, "_run_cell", start)
+    if repair_cache:
+        for name in ("first", "second"):
+            stack_launcher.run_router_policy_cell(
+                case, replay_validator=Mock(), out_dir=tmp_path / name
+            )
+        assert start.call_count == 2
+        snapshot_download.assert_called_once_with(repo_id=model, revision=revision)
+    else:
+        with pytest.raises(FileNotFoundError, match=missing_file):
+            stack_launcher.run_router_policy_cell(
+                case, replay_validator=Mock(), out_dir=tmp_path / "failed"
+            )
+        start.assert_not_called()
+        assert snapshot_download.call_count == 2
+
+    metadata.assert_called_once_with(model, expand=["sha", "siblings"])
+    assert all(
+        call.args == (model, "config.json") and call.kwargs == {"revision": revision}
+        for call in cached.call_args_list
+    )
+    assert all(
+        call.kwargs == {"repo_id": model, "revision": revision}
+        for call in snapshot_download.call_args_list
+    )
 
 
 def test_router_policy_worker_env_keeps_full_block_hashes(

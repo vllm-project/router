@@ -49,6 +49,9 @@ directory or looks for a complete snapshot in the Hugging Face cache. On a
 cache miss, it downloads the snapshot and checks the required files before
 launching the workers and Router with its local path. Later cells reuse the
 cached snapshot. Workers advertise the configured model name to replay clients.
+For a custom Hugging Face model ID, pytest resolves the revision and file list
+once per model in the process and checks that the snapshot contains those files.
+Use a local model directory to run with a custom model offline.
 CI points `HF_HOME` at its mounted model cache. Workers also inherit
 `XDG_CACHE_HOME`, `VLLM_CACHE_ROOT`, and `TRITON_CACHE_DIR`.
 
