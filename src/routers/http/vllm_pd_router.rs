@@ -258,7 +258,7 @@ fn cache_aware_prefill_tokens(
     inputs
         .into_iter()
         .flat_map(|inputs| inputs.iter())
-        .filter(|(_, input)| input.image.is_none())
+        .filter(|(_, input)| input.images.is_none())
         .filter_map(|(base, input)| {
             input
                 .prompts
@@ -8238,7 +8238,7 @@ mod tests {
                     true,
                 )
                 .await;
-            assert_eq!(inputs[&url].image.is_some(), !epd);
+            assert_eq!(inputs[&url].images.is_some(), !epd);
             assert!(cache_aware_prefill_tokens(Some(&inputs)).is_empty());
             if epd {
                 assert_eq!(inputs[&url].fallback_reason, Some("multimodal_input"));
