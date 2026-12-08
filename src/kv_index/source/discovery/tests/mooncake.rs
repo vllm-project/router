@@ -158,7 +158,6 @@ async fn mooncake_pool_proof_expires_with_the_worker_layout() {
     let publisher = context.socket(zmq::PUB).unwrap();
     publisher.bind("tcp://127.0.0.1:*").unwrap();
     let endpoint = publisher.get_last_endpoint().unwrap().unwrap();
-    let adapter = MooncakeKvEventAdapter::start(&endpoint, context.clone()).unwrap();
     let lifecycle = Arc::new(WorkerLifecycle::new(
         Arc::new(AtomicBool::new(true)),
         true,
@@ -183,6 +182,7 @@ async fn mooncake_pool_proof_expires_with_the_worker_layout() {
             object_prefixes: vec!["model@".into()],
         }],
     };
+    let adapter = MooncakeKvEventAdapter::start(&endpoint, context.clone(), [&access]).unwrap();
     let pool = adapter
         .register(access, rank.index.clone(), None, 32)
         .unwrap();

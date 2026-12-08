@@ -241,7 +241,7 @@ These prefixes are examples only. Declare the exact Store key prefix for **every
 
 By default, a chunk's required objects must all be on the same medium to receive credit. Set `"allow_mixed_media": true` within `access` only when the connector is verified to restore a chunk whose objects are split across Store memory and disk. Such a chunk is priced at the disk tier.
 
-Use Mooncake Store Master v0.3.14 with KV event publishing and raw object keys enabled. Its stream has no replay or initial snapshot. Router therefore requires an observed Store `cleared` barrier for the configured backend and tenant before crediting new objects; disconnects and sequence gaps invalidate the Store view. Existing objects are not reconstructed. Do not clear a shared production tenant to force the barrier. Engine-reported local credit remains available when Store credit is unavailable.
+Use Mooncake Store Master v0.3.14 with KV event publishing and raw object keys enabled. Its stream has no replay or initial snapshot. Router therefore requires an observed Store `cleared` barrier for the configured backend and tenant before crediting new objects; disconnects and sequence gaps invalidate the Store view. A pool registered after the barrier starts tracking objects from subsequent events on the same uninterrupted stream. Existing objects are not reconstructed. Do not clear a shared production tenant to force the barrier. Engine-reported local credit remains available when Store credit is unavailable.
 
 ### Model layout reference
 

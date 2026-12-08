@@ -50,7 +50,7 @@ impl MooncakeRegistry {
                     "Mooncake pool layout uses whole-block Store restore boundaries"
                 );
             }
-            let shared = self.adapter(endpoint, ctx).and_then(|adapter| {
+            let shared = self.adapter(endpoint, ctx, sources).and_then(|adapter| {
                 adapter.register(
                     pool.access,
                     binding.index.clone(),
@@ -91,12 +91,19 @@ impl MooncakeRegistry {
         &self,
         endpoint: &str,
         ctx: &Arc<zmq::Context>,
+        sources: &HashMap<String, StaticKvEventSources>,
     ) -> Result<Arc<MooncakeKvEventAdapter>, String> {
         let mut adapters = self.adapters.lock();
         if let Some(adapter) = adapters.get(endpoint) {
             return Ok(adapter.clone());
         }
-        let adapter = MooncakeKvEventAdapter::start(endpoint, ctx.clone())?;
+        let declared_pools = sources
+            .values()
+            .filter_map(|source| source.hybrid.as_ref())
+            .flat_map(|layout| &layout.mooncake_pools)
+            .filter(|pool| pool.endpoint.as_deref() == Some(endpoint))
+            .map(|pool| &pool.access);
+        let adapter = MooncakeKvEventAdapter::start(endpoint, ctx.clone(), declared_pools)?;
         adapters.insert(endpoint.to_owned(), adapter.clone());
         Ok(adapter)
     }
