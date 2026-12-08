@@ -219,7 +219,7 @@ impl RouterManager {
         // caller did not provide it.
         let model_id = if let Some(model_id) = config.model_id.clone() {
             model_id
-        } else if let Some(worker) = existing {
+        } else if let Some(worker) = &existing {
             worker.model_id().to_owned()
         } else {
             match self.query_model_id(&config.url).await {
@@ -231,23 +231,6 @@ impl RouterManager {
             }
         };
 
-        let _guard = self
-            .worker_mutations
-            .lock()
-            .expect("Worker mutation lock poisoned");
-        let model_id = match (
-            &config.model_id,
-            rank_url
-                .as_deref()
-                .and_then(|url| self.worker_registry.get_by_url(url)),
-        ) {
-            (None, Some(worker)) => worker.model_id().to_owned(),
-            _ => model_id,
-        };
-
-        // Add configuration to labels
-        labels.insert("model_id".to_string(), model_id.clone());
-
         // vLLM selects adapters through the request's `model`, so record which
         // other names are base-model aliases: the remaining names are adapters,
         // whose blocks the engine caches under a separate identity.
@@ -258,7 +241,7 @@ impl RouterManager {
                 .as_ref()
                 .is_some_and(|policy| kv_aware_ops(policy.as_ref()).is_some())
             || labels.get("policy").is_some_and(|hint| hint == "kv_aware");
-        if uses_kv && !labels.contains_key("served_model_aliases") {
+        if uses_kv && existing.is_none() && !labels.contains_key("served_model_aliases") {
             labels.extend(
                 crate::kv_index::discovery::served_model_labels(
                     &self.client,
@@ -286,99 +269,134 @@ impl RouterManager {
             Some("decode") => WorkerType::Decode,
             _ => WorkerType::Regular,
         };
-        let worker_arc: Arc<dyn Worker> =
-            if let (Some(rank), Some(size)) = (config.dp_rank, config.dp_size) {
-                Arc::new(
-                    DPAwareWorker::new(config.url.clone(), rank, size, worker_type)
-                        .with_labels(labels.clone())
-                        .with_circuit_breaker_config(CircuitBreakerConfig::default()),
-                )
-            } else {
-                Arc::new(
-                    BasicWorker::new(config.url.clone(), worker_type)
-                        .with_labels(labels.clone())
-                        .with_circuit_breaker_config(CircuitBreakerConfig::default()),
-                )
+        let (worker_id, worker_arc, policy) = {
+            let _guard = self
+                .worker_mutations
+                .lock()
+                .expect("Worker mutation lock poisoned");
+            let existing = rank_url
+                .as_deref()
+                .and_then(|url| self.worker_registry.get_by_url(url));
+            let model_id = match (&config.model_id, &existing) {
+                (None, Some(worker)) => worker.model_id(),
+                _ => &model_id,
             };
-        for (id, existing) in self.worker_registry.get_all_with_ids() {
-            if existing.url() != worker_arc.url()
-                && existing.base_url().trim_end_matches('/')
-                    != worker_arc.base_url().trim_end_matches('/')
+            labels.insert("model_id".to_string(), model_id.to_owned());
+            // Reuse discovered aliases when the caller retries without them.
+            if let Some(existing) = existing
+                .as_ref()
+                .filter(|_| !config.labels.contains_key("served_model_aliases"))
             {
-                continue;
+                labels.remove("served_model_aliases");
+                if let Some(aliases) = existing.metadata().labels.get("served_model_aliases") {
+                    labels.insert("served_model_aliases".to_string(), aliases.clone());
+                }
             }
-            if !existing.is_dp_aware() && !worker_arc.is_dp_aware() {
-                continue;
-            }
-            if existing.dp_size() != worker_arc.dp_size()
-                || std::mem::discriminant(&existing.worker_type())
-                    != std::mem::discriminant(&worker_arc.worker_type())
-                || existing.model_id() != worker_arc.model_id()
-            {
-                return Err(WorkerErrorResponse {
-                    error:
-                        "Workers sharing a DP endpoint must have the same model, type and dp_size"
-                            .into(),
-                    code: "WORKER_CONFLICT".into(),
-                });
-            }
-            if existing.url() == worker_arc.url() {
-                if existing.worker_type() != worker_arc.worker_type()
-                    || existing.metadata().labels != worker_arc.metadata().labels
+
+            let worker_arc: Arc<dyn Worker> =
+                if let (Some(rank), Some(size)) = (config.dp_rank, config.dp_size) {
+                    Arc::new(
+                        DPAwareWorker::new(config.url.clone(), rank, size, worker_type)
+                            .with_labels(labels.clone())
+                            .with_circuit_breaker_config(CircuitBreakerConfig::default()),
+                    )
+                } else {
+                    Arc::new(
+                        BasicWorker::new(config.url.clone(), worker_type)
+                            .with_labels(labels.clone())
+                            .with_circuit_breaker_config(CircuitBreakerConfig::default()),
+                    )
+                };
+            for (id, existing) in self.worker_registry.get_all_with_ids() {
+                if existing.url() != worker_arc.url()
+                    && existing.base_url().trim_end_matches('/')
+                        != worker_arc.base_url().trim_end_matches('/')
+                {
+                    continue;
+                }
+                if !existing.is_dp_aware() && !worker_arc.is_dp_aware() {
+                    continue;
+                }
+                if existing.dp_size() != worker_arc.dp_size()
+                    || std::mem::discriminant(&existing.worker_type())
+                        != std::mem::discriminant(&worker_arc.worker_type())
+                    || existing.model_id() != worker_arc.model_id()
                 {
                     return Err(WorkerErrorResponse {
-                        error: "DP worker is already registered with a different configuration"
-                            .into(),
+                        error:
+                            "Workers sharing a DP endpoint must have the same model, type and dp_size"
+                                .into(),
                         code: "WORKER_CONFLICT".into(),
                     });
                 }
-                return Ok(WorkerApiResponse {
-                    success: true,
-                    message: "Worker already registered".into(),
-                    worker: Some(self.worker_to_info(id.as_str(), &existing)),
-                });
+                if existing.url() == worker_arc.url() {
+                    if existing.worker_type() != worker_arc.worker_type()
+                        || existing.metadata().labels != worker_arc.metadata().labels
+                    {
+                        return Err(WorkerErrorResponse {
+                            error: "DP worker is already registered with a different configuration"
+                                .into(),
+                            code: "WORKER_CONFLICT".into(),
+                        });
+                    }
+                    return Ok(WorkerApiResponse {
+                        success: true,
+                        message: "Worker already registered".into(),
+                        worker: Some(self.worker_to_info(id.as_str(), &existing)),
+                    });
+                }
             }
-        }
-        let worker_id = self.worker_registry.register(worker_arc.clone());
+            let worker_id = self.worker_registry.register(worker_arc.clone());
 
-        // Notify PolicyRegistry about the new worker
-        // Extract policy hint from labels if provided
-        let policy_hint = labels.get("policy").map(|s| s.as_str());
-        let policy = self.policy_registry.on_worker_added(&model_id, policy_hint);
+            // Notify PolicyRegistry about the new worker
+            // Extract policy hint from labels if provided
+            let policy_hint = labels.get("policy").map(|s| s.as_str());
+            let policy = self.policy_registry.on_worker_added(model_id, policy_hint);
+            (worker_id, worker_arc, policy)
+        };
         if worker_arc.worker_type() == WorkerType::Regular {
             let regular = self
                 .routers
                 .get(&RouterId::new("http-regular".into()))
                 .map(|router| router.clone());
-            if let Some(router) = regular.as_ref().and_then(|router| {
+            let regular = regular.as_ref().and_then(|router| {
                 router
                     .as_any()
                     .downcast_ref::<crate::routers::router::Router>()
-            }) {
-                let info = router.discover_kv_worker(worker_arc.base_url()).await;
-                if self
-                    .worker_registry
-                    .get_by_url(worker_arc.url())
-                    .is_some_and(|current| Arc::ptr_eq(&current, &worker_arc))
-                {
+            });
+            let info = match regular {
+                Some(router) => router.discover_kv_worker(worker_arc.base_url()).await,
+                None => None,
+            };
+            let _guard = self
+                .worker_mutations
+                .lock()
+                .expect("Worker mutation lock poisoned");
+            if self
+                .worker_registry
+                .get_by_url(worker_arc.url())
+                .is_some_and(|current| Arc::ptr_eq(&current, &worker_arc))
+            {
+                if let Some(router) = regular {
                     router.register_kv_target(
                         worker_arc.as_ref(),
                         info.as_ref().map(|(info, _)| info),
                     );
-                }
-            } else {
-                if let Some(kv) = kv_aware_ops(policy.as_ref()) {
-                    kv.register_worker(worker_arc.as_ref(), None, None);
-                }
-                let default = self.policy_registry.get_default_policy();
-                if !Arc::ptr_eq(&policy, &default) {
-                    if let Some(kv) = kv_aware_ops(default.as_ref()) {
+                } else {
+                    if let Some(kv) = kv_aware_ops(policy.as_ref()) {
                         kv.register_worker(worker_arc.as_ref(), None, None);
+                    }
+                    let default = self.policy_registry.get_default_policy();
+                    if !Arc::ptr_eq(&policy, &default) {
+                        if let Some(kv) = kv_aware_ops(default.as_ref()) {
+                            kv.register_worker(worker_arc.as_ref(), None, None);
+                        }
                     }
                 }
             }
         }
 
+        let model_id = worker_arc.model_id();
         // Log which type of router would handle this worker (for debugging)
         let expected_router = match config.worker_type.as_deref() {
             Some("prefill") | Some("decode") => "http-pd",
@@ -1124,10 +1142,11 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        for (existing_kv, hint, expected_probe) in [
-            (false, None, false),
-            (false, Some("kv_aware"), true),
-            (true, None, true),
+        for (existing_kv, hint, expected_probe, dp_rank) in [
+            (false, None, false, None),
+            (false, Some("kv_aware"), true, None),
+            (true, None, true, None),
+            (true, None, true, Some(0)),
         ] {
             requests.store(0, Ordering::Relaxed);
             let registry = Arc::new(WorkerRegistry::new());
@@ -1148,22 +1167,27 @@ mod tests {
                     .into_iter()
                     .collect()
             });
-            manager
-                .add_worker(WorkerConfigRequest {
-                    url: url.clone(),
-                    dp_rank: None,
-                    dp_size: None,
-                    model_id: Some("model".into()),
-                    priority: None,
-                    cost: None,
-                    worker_type: None,
-                    bootstrap_port: None,
-                    labels,
-                })
-                .await
-                .unwrap();
-            let worker = registry.get_by_url(&url).unwrap();
-            assert_eq!(requests.load(Ordering::Relaxed) > 0, expected_probe);
+            let config = WorkerConfigRequest {
+                url: url.clone(),
+                dp_rank,
+                dp_size: dp_rank.map(|_| 2),
+                model_id: Some("model".into()),
+                priority: None,
+                cost: None,
+                worker_type: None,
+                bootstrap_port: None,
+                labels,
+            };
+            let initial = manager.add_worker(config.clone()).await.unwrap();
+            let initial = initial.worker.unwrap();
+            let worker = registry.get_by_url(&initial.url).unwrap();
+            let probe_count = requests.load(Ordering::Relaxed);
+            assert_eq!(probe_count > 0, expected_probe);
+            if dp_rank.is_some() {
+                let retry = manager.add_worker(config).await.unwrap();
+                assert_eq!(retry.worker.unwrap().id, initial.id);
+                assert_eq!(requests.load(Ordering::Relaxed), probe_count);
+            }
             assert_eq!(
                 crate::kv_index::discovery::worker_serves_base_model(worker.as_ref(), "base-alias"),
                 expected_probe
