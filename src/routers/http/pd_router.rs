@@ -181,7 +181,6 @@ fn provisional_decode(
                 .occupancy(Stage::Decode)
         })?;
     Some(StageDecision {
-        prediction: None,
         fallback_reason: None,
         credited_prefix_tokens: None,
         worker_index,
@@ -318,7 +317,6 @@ fn select_stage(
                     "kv_aware", "prefill", outcome,
                 );
                 return Some(StageDecision {
-                    prediction: estimate.prediction.clone(),
                     worker_index: selected_indices[picked],
                     endpoint: endpoints[selected_indices[picked]].clone(),
                     score: Some(costs[picked]),
@@ -460,10 +458,6 @@ fn select_stage(
         .and_then(|input| input.prompts.as_ref())
         .map(|prompts| prompts.iter().map(|ids| ids.len() as u64).sum());
     Some(StageDecision {
-        // Occupancy fallback can still have verified placement for the winner.
-        prediction: selected_input
-            .and_then(|_| context.prefill_work(worker.url()))
-            .and_then(|estimate| estimate.prediction),
         fallback_reason: if stage == Stage::Prefill && kv_aware {
             Some(if unknown_backlog {
                 "unknown_prefill_backlog"
@@ -802,7 +796,7 @@ impl PdRouterBase {
                     },
                     ..context.clone()
                 };
-                select_pd_pair(
+                let selection = select_pd_pair(
                     loads,
                     prefill_workers,
                     decode_workers,
@@ -810,14 +804,14 @@ impl PdRouterBase {
                     decode_policy.as_ref(),
                     &context,
                     !defer,
-                )
+                )?;
+                let prediction = (!context.probe)
+                    .then(|| prefill_workers.get(selection.prefill.worker_index))
+                    .flatten()
+                    .and_then(|worker| context.prefill_prediction(worker.url()));
+                Some((selection, prediction))
             };
-            let reserve_decode = !context.probe;
-            if defer {
-                self.pd_load.admit_deferred(select)
-            } else {
-                self.pd_load.admit_with(select, reserve_decode)
-            }
+            self.pd_load.admit_with(select, !defer && !context.probe)
         };
         if let Some((selection, attempt)) = &admitted {
             let deferred = attempt.decode_pending_commit();
@@ -2864,10 +2858,11 @@ mod admission_tests {
         assert_eq!(first.prefill.worker_index, 1); // Warm P wins over the first idle P.
         assert_eq!(first.prefill.new_prefill_tokens, Some(1));
         assert_eq!(first.prefill.credited_prefix_tokens, Some(32));
-        let prediction = first.prefill.prediction.as_ref().unwrap();
+        let prediction = context
+            .prefill_prediction(p[first.prefill.worker_index].url())
+            .unwrap();
         assert_eq!(prediction.target().instance_id.as_ref(), p[1].base_url());
         assert_eq!(prediction.cached_tokens(), Some(32));
-        assert!(a.kv_observation().is_some());
         assert_eq!(first.prefill.fallback_reason, None);
         let (second, b) = manager
             .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context, true))
@@ -2998,7 +2993,8 @@ mod admission_tests {
                         assert_eq!(work.new_prefill_tokens, expected_tokens[0]);
                         assert!(work.placement_verified);
                         assert_eq!(
-                            work.prediction
+                            context
+                                .prefill_prediction(workers[0].url())
                                 .as_ref()
                                 .and_then(|prediction| prediction.cached_tokens()),
                             (expected_tokens[0] == 1).then_some(32),
@@ -3093,9 +3089,8 @@ mod admission_tests {
         assert_eq!(selection.prefill.new_prefill_tokens, Some(33));
         assert_eq!(selection.prefill.credited_prefix_tokens, Some(0));
         assert_eq!(
-            selection
-                .prefill
-                .prediction
+            context
+                .prefill_prediction(p[selection.prefill.worker_index].url())
                 .as_ref()
                 .and_then(|prediction| prediction.cached_tokens()),
             Some(32)
@@ -3335,9 +3330,16 @@ mod admission_tests {
             context.prefill_inputs = Some(&inputs);
             context.prefill_pricing = Some(StagePricing::Validated(&validated));
             let (selection, attempt) = manager
-                .admit_deferred(|loads| {
-                    select_pd_pair(loads, &p, &d, &policy, &policy, &context, false)
-                })
+                .admit_with(
+                    |loads| {
+                        let selection =
+                            select_pd_pair(loads, &p, &d, &policy, &policy, &context, false)?;
+                        let prediction =
+                            context.prefill_prediction(p[selection.prefill.worker_index].url());
+                        Some((selection, prediction))
+                    },
+                    false,
+                )
                 .unwrap();
             assert_eq!(selection.prefill.new_prefill_tokens, Some(1));
             assert_eq!(selection.prefill.credited_prefix_tokens, Some(32));

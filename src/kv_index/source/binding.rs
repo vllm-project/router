@@ -529,6 +529,7 @@ impl SourceBinding {
                 && group.kind == GroupRule::FullAttention
                 && group.block_size as usize == self.keys.block_size(),
         });
+        let track_misses = cache.track_misses;
         let (prepared, evidence) =
             cache.pages(tokens, &self.keys, adapter, &self.index, queries.clone());
         if let Some(matched) = PageEvidence::unchanged_groups(
@@ -538,16 +539,19 @@ impl SourceBinding {
             prepared,
             queries.clone().map(|query| evidence.get(&query)),
         ) {
-            return match matched {
-                PageMatch::Miss => None,
-                PageMatch::Hit(claims, version) => Some((
-                    claims,
-                    PlacementSnapshot {
-                        version,
-                        generation,
-                    },
-                )),
-            };
+            match matched {
+                PageMatch::Miss if !track_misses => return None,
+                PageMatch::Miss => {}
+                PageMatch::Hit(claims, version) => {
+                    return Some((
+                        claims,
+                        PlacementSnapshot {
+                            version,
+                            generation,
+                        },
+                    ))
+                }
+            }
         }
         // Borrow unchanged evidence. Refresh all required groups together
         // when the source changed since collection.
@@ -576,7 +580,15 @@ impl SourceBinding {
                                 &prepared[..width],
                             )
                         {
-                            return None;
+                            return track_misses.then(|| {
+                                (
+                                    SmallVec::new(),
+                                    PlacementSnapshot {
+                                        version: view.source_version(),
+                                        generation: state.reset_generation,
+                                    },
+                                )
+                            });
                         }
                     }
                 }
@@ -598,6 +610,7 @@ impl SourceBinding {
     /// memory or on storage is still restorable, but the policy weighs it by the
     /// transfer credit of its tier, so the boundary is reported at the slowest
     /// tier that any group needs to satisfy it.
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
     pub(in crate::kv_index) fn credit_parts<'a>(
         &self,
         namespace: Option<&str>,
@@ -605,6 +618,18 @@ impl SourceBinding {
         max_reusable_tokens: usize,
         cache: &mut RequestHashCache<'a>,
     ) -> Option<(u64, StorageTier, PlacementSnapshot)> {
+        let (tokens, tier, snapshot) =
+            self.lookup_credit_parts(namespace, tokens, max_reusable_tokens, cache)?;
+        Some((tokens, tier?, snapshot))
+    }
+
+    pub(in crate::kv_index) fn lookup_credit_parts<'a>(
+        &self,
+        namespace: Option<&str>,
+        tokens: &'a [u32],
+        max_reusable_tokens: usize,
+        cache: &mut RequestHashCache<'a>,
+    ) -> Option<(u64, Option<StorageTier>, PlacementSnapshot)> {
         let replay_tokens = if cache.count_replay_pages {
             0
         } else {
@@ -615,7 +640,9 @@ impl SourceBinding {
             .iter()
             .all(|pages| pages.prefix_len == 0 && pages.tail.is_empty())
         {
-            return None;
+            return self
+                .snapshot_is_current(&snapshot)
+                .then_some((0, None, snapshot));
         }
         let (credited, tier) = crate::kv_index::layout::credit_from_pages(
             &self.groups,
@@ -632,13 +659,12 @@ impl SourceBinding {
                 dense_lookups: &self.dense_lookups,
             },
         );
-        let tier = tier?;
         if u32::try_from(credited / self.keys.block_size() as u64).is_err()
             || !self.snapshot_is_current(&snapshot)
         {
             return None;
         }
-        Some((credited, tier, snapshot))
+        Some((if tier.is_some() { credited } else { 0 }, tier, snapshot))
     }
     pub(in crate::kv_index) fn snapshot_is_current(&self, snapshot: &PlacementSnapshot) -> bool {
         snapshot.is_current(&self.control, self.binding.as_ref())

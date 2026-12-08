@@ -239,6 +239,13 @@ impl PdRequestContext<'_> {
         }
     }
 
+    pub(super) fn prefill_prediction(&self, worker_url: &str) -> Option<KvRoutePrediction> {
+        match self.prefill_pricing {
+            Some(StagePricing::Validated(prices)) => prices.prefill_prediction(worker_url),
+            _ => None,
+        }
+    }
+
     pub(super) fn marginal_decode_context(&self) -> Option<&HashMap<String, u64>> {
         match self.decode_pricing {
             Some(StagePricing::Validated(prices)) => Some(prices.tokens()),
@@ -256,7 +263,6 @@ fn prompt_tokens(prefill: &StageDecision) -> Option<u64> {
 
 #[derive(Debug, Clone)]
 pub struct StageDecision {
-    pub prediction: Option<KvRoutePrediction>,
     pub fallback_reason: Option<&'static str>,
     pub credited_prefix_tokens: Option<u64>,
     pub worker_index: usize,
@@ -320,7 +326,10 @@ impl PdLoadManager {
         &self,
         select: impl FnOnce(&Loads) -> Option<PdSelection>,
     ) -> Option<(PdSelection, PdAttempt)> {
-        self.admit_inner(select, true)
+        self.admit_with(
+            |loads| select(loads).map(|selection| (selection, None)),
+            true,
+        )
     }
 
     /// Admission with Decode occupancy charged now or left to the deferred
@@ -329,32 +338,11 @@ impl PdLoadManager {
     /// whole pool to request counts for the length of every probe.
     pub(super) fn admit_with(
         &self,
-        select: impl FnOnce(&Loads) -> Option<PdSelection>,
+        select: impl FnOnce(&Loads) -> Option<(PdSelection, Option<KvRoutePrediction>)>,
         reserve_decode: bool,
     ) -> Option<(PdSelection, PdAttempt)> {
-        self.admit_inner(select, reserve_decode)
-    }
-
-    /// Admit the Prefill stage only and leave the Decode commitment open.
-    ///
-    /// The supplied selection still carries a Decode decision, but it is
-    /// provisional: it takes no affinity binding and nothing is charged for it
-    /// until [`Self::commit_decode`] runs. A provisional pick must therefore
-    /// never be dispatched.
-    pub(super) fn admit_deferred(
-        &self,
-        select: impl FnOnce(&Loads) -> Option<PdSelection>,
-    ) -> Option<(PdSelection, PdAttempt)> {
-        self.admit_inner(select, false)
-    }
-
-    fn admit_inner(
-        &self,
-        select: impl FnOnce(&Loads) -> Option<PdSelection>,
-        charge_decode: bool,
-    ) -> Option<(PdSelection, PdAttempt)> {
         let mut loads = self.loads.lock();
-        let selection = select(&loads)?;
+        let (selection, prediction) = select(&loads)?;
         let prefill = &selection.prefill;
         let decode = &selection.decode;
         let prompt = prompt_tokens(prefill);
@@ -370,7 +358,7 @@ impl PdLoadManager {
         }
         p.publish(Stage::Prefill, &prefill.endpoint);
         let now = std::time::Instant::now();
-        let (decode_endpoint, affinity, decode_state, pending_since) = if charge_decode {
+        let (decode_endpoint, affinity, decode_state, pending_since) = if reserve_decode {
             let d = loads
                 .entry((Stage::Decode, decode.endpoint.clone()))
                 .or_default();
@@ -395,10 +383,7 @@ impl PdLoadManager {
             prefill: selection.prefill.endpoint.clone(),
             prefill_worker: Mutex::new(None),
             decode_worker: Mutex::new(None),
-            observation: KvRouteAttempt::for_http(
-                prefill.prediction.clone(),
-                &prefill.endpoint.http_url,
-            ),
+            observation: KvRouteAttempt::for_http(prediction, &prefill.endpoint.http_url),
             prefill_tokens: selection.prefill.new_prefill_tokens,
             decode_prompt_tokens: prompt,
             state: Mutex::new(AttemptState {
@@ -410,6 +395,17 @@ impl PdLoadManager {
             }),
         }));
         Some((selection, attempt))
+    }
+
+    #[cfg(test)]
+    pub(super) fn admit_deferred(
+        &self,
+        select: impl FnOnce(&Loads) -> Option<PdSelection>,
+    ) -> Option<(PdSelection, PdAttempt)> {
+        self.admit_with(
+            |loads| select(loads).map(|selection| (selection, None)),
+            false,
+        )
     }
 
     /// Charge and bind the Decode stage chosen at dispatch time.

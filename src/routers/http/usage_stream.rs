@@ -1,8 +1,8 @@
 //! One bounded SSE framer for transparent observation and P/D reconciliation.
 
 use super::{
-    response_usage::SseUsageObservation,
-    sse::{is_error_envelope, sse_lines, FrameScanner},
+    response_usage::{is_failed_response, SseUsageObservation},
+    sse::{sse_lines, FrameScanner},
     usage_merge,
 };
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason, MAX_USAGE_BYTES};
@@ -39,21 +39,7 @@ pub(super) fn reconcile_usage(
     cached: Option<u64>,
     prefill: Option<&Value>,
 ) -> Result<bool, &'static str> {
-    let (input_key, details_key, _) = usage_merge::usage_dialect(response, prefill).keys();
-    // Prefill's input count is authoritative even when cache merging runs first.
-    // With details-only Prefill usage, do not write a count that contradicts an
-    // explicit Decode input count. A missing bound still supports details-only usage.
-    let input = prefill
-        .and_then(|value| {
-            let (input, _, _) = usage_merge::usage_dialect(value, None).keys();
-            usage_merge::usage_object(value)?.get(input)
-        })
-        .or_else(|| usage_merge::usage_object(response)?.get(input_key));
-    if let (Some(count), Some(input)) = (cached, input) {
-        if input.as_u64().is_none_or(|input| count > input) {
-            return Err("Cached tokens are incompatible with the reported input count");
-        }
-    }
+    let (_, details_key, _) = usage_merge::usage_dialect(response, prefill).keys();
     let Some(usage) = usage_merge::usage_object_mut(response) else {
         return if cached.is_some() {
             Err("Decode response has no usage object")
@@ -90,20 +76,28 @@ pub(super) fn reconcile_usage(
     }
 }
 
-/// None means preserve the input bytes. Keep mode observes the parsed value
-/// without serialization; reconciliation feeds that same parsed tree to observation.
+/// None means preserve the input bytes. Observation reads the worker frame
+/// before the independent client-facing usage rewrite.
 fn rewrite_frame(
     frame: &[u8],
     mode: &UsageMode,
-    mut observation: Option<&mut SseUsageObservation>,
-    limit: usize,
+    observation: Option<&mut SseUsageObservation>,
 ) -> Option<Bytes> {
     let observe_errors = observation.is_some();
-    if !frame.contains(&b'\\')
+    let escaped = match mode {
+        UsageMode::Keep => frame.windows(2).any(|window| window == b"\\u"),
+        UsageMode::Reconcile { .. } => frame.contains(&b'\\'),
+    };
+    if !escaped
         && !frame.windows(7).any(|window| {
             window == b"\"usage\""
                 || (observe_errors && matches!(window, b"\"error\"" | b"\"abort\""))
         })
+        && !(observe_errors && frame.windows(8).any(|window| window == b"\"status\""))
+        && !(observe_errors
+            && frame
+                .windows(17)
+                .any(|window| window == b"\"response.failed\""))
     {
         return None;
     }
@@ -127,52 +121,30 @@ fn rewrite_frame(
         }
         return None;
     };
-    if let Some(obs) = observation.as_deref_mut() {
-        if is_error_envelope(&json) {
+    if let Some(obs) = observation {
+        if is_failed_response(&json) {
             obs.reject(UnavailableReason::StreamError);
-            return None;
-        }
-        let aborted = json["choices"].as_array().is_some_and(|choices| {
-            choices
-                .iter()
-                .any(|choice| choice["finish_reason"].as_str() == Some("abort"))
-        });
-        if aborted {
-            obs.reject(UnavailableReason::StreamError);
-            // Reconcile the usage as usual, but skip observing this frame.
-            observation = None;
+        } else {
+            obs.observe_value(&json);
         }
     }
     usage_merge::usage_object(&json)?;
     let UsageMode::Reconcile { cached, prefill } = mode else {
-        if let Some(obs) = observation {
-            obs.observe_value(&json, None);
-        }
         return None;
     };
-    let dialect = usage_merge::usage_dialect(&json, prefill.as_ref());
     let mut changed = prefill
         .as_ref()
         .is_some_and(|value| usage_merge::merge_pd_usage(value, &mut json));
     match reconcile_usage(&mut json, *cached, prefill.as_ref()) {
         Ok(rewritten) => changed |= rewritten,
         Err(reason) => {
-            if let Some(obs) = observation.as_deref_mut() {
-                obs.reject(UnavailableReason::PdUsageNotComparable);
-            }
             tracing::warn!("Cannot rewrite PD SSE usage: {}", reason);
         }
     }
     if !changed {
-        if let Some(obs) = observation {
-            obs.observe_value(&json, Some(dialect));
-        }
         return None;
     }
     let Ok(encoded) = serde_json::to_vec(&json) else {
-        if let Some(obs) = observation {
-            obs.reject(UnavailableReason::MalformedUsage);
-        }
         return None;
     };
     let mut result = Vec::with_capacity(frame.len() + encoded.len());
@@ -191,13 +163,6 @@ fn rewrite_frame(
             result.extend_from_slice(line);
         }
         result.extend_from_slice(ending);
-    }
-    if let Some(obs) = observation {
-        if result.len() > limit {
-            obs.reject(UnavailableReason::OversizedSseFrame);
-        } else {
-            obs.observe_value(&json, Some(dialect));
-        }
     }
     Some(Bytes::from(result))
 }
@@ -361,12 +326,8 @@ where
                     state.pending = Bytes::new();
                 }
                 if end.is_some() {
-                    let rewritten = rewrite_frame(
-                        &state.buffer,
-                        &state.mode,
-                        state.observation.as_mut(),
-                        max_frame_bytes,
-                    );
+                    let rewritten =
+                        rewrite_frame(&state.buffer, &state.mode, state.observation.as_mut());
                     let output = if matches!(&state.mode, UsageMode::Keep) {
                         fragment
                     } else {
@@ -1056,142 +1017,39 @@ mod tests {
     }
 
     #[test]
-    fn reconciled_dual_dialect_sse_observation_uses_selected_field() {
+    fn pd_observation_uses_original_usage_gate_and_prefill_count() {
         use crate::kv_index::observation::test_helpers::*;
-        for nested in [false, true] {
-            for unchanged in [false, true] {
-                for actual in [Some(0_u64), Some(32), None] {
-                    let mut decode = json!({"usage": {
-                        "prompt_tokens": 64,
-                        "prompt_tokens_details": {"cached_tokens": 16, "legacy": true},
-                        "input_tokens": 64,
-                        "input_tokens_details": {"future": 9},
-                        "future": true
-                    }});
-                    if let Some(cached) = if unchanged { actual } else { Some(8) } {
-                        decode["usage"]["input_tokens_details"]["cached_tokens"] = cached.into();
-                    }
-                    if nested {
-                        decode = json!({"type": "response.completed", "response": decode});
-                    }
-                    let prefill = json!({"usage": {
-                        "input_tokens": 64,
-                        "input_tokens_details": {"cached_tokens": actual}
-                    }});
-                    let frame = Bytes::from(format!("data: {decode}\n\n"));
-                    let metrics = render(|| {
-                        let mut obs = SseUsageObservation::new(
-                            KvRouteAttempt::new(prediction()),
-                            StatusCode::OK,
-                        );
-                        let rewritten = rewrite_frame(
-                            &frame,
-                            &UsageMode::Reconcile {
-                                cached: actual,
-                                prefill: Some(prefill),
-                            },
-                            Some(&mut obs),
-                            MAX_USAGE_BYTES,
-                        );
-                        assert_eq!(rewritten.is_none(), unchanged);
-                        let output = rewritten.unwrap_or_else(|| frame.clone());
-                        let value: Value =
-                            serde_json::from_slice(&output[6..output.len() - 2]).unwrap();
-                        let usage = usage_merge::usage_object(&value).unwrap();
-                        assert_eq!(
-                            usage["input_tokens_details"].get("cached_tokens"),
-                            actual.map(Value::from).as_ref()
-                        );
-                        assert_eq!(usage["input_tokens_details"]["future"], 9);
-                        assert_eq!(
-                            usage["prompt_tokens_details"],
-                            json!({"cached_tokens": 16, "legacy": true})
-                        );
-                        assert_eq!(usage["future"], true);
-                        obs.finish(true);
-                    });
-                    let Some(actual) = actual else {
-                        assert!(
-                            has_outcome(&metrics, "unavailable", "missing_usage"),
-                            "{metrics}"
-                        );
-                        assert!(!metrics.contains("vllm_router_kv_actual_cached_tokens_count"));
-                        assert!(!metrics.contains("vllm_router_kv_predicted_cached_tokens_count"));
-                        continue;
-                    };
-                    assert!(has_outcome(&metrics, "observed", "none"), "{metrics}");
-                    assert!(
-                        metrics.lines().any(|line| line
-                            == format!("vllm_router_kv_actual_cached_tokens_sum {actual}")),
-                        "{metrics}"
-                    );
-                    let (direction, error) = if actual == 32 {
-                        ("exact", 0)
-                    } else {
-                        ("overpredicted", 32)
-                    };
-                    assert!(metrics.lines().any(|line| line == format!("vllm_router_kv_cached_token_absolute_error_sum{{direction=\"{direction}\"}} {error}")), "{metrics}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn reconciliation_observation_covers_parse_growth_and_unchanged_frames() {
-        use crate::kv_index::observation::test_helpers::*;
-        for (input, cached, limit, reason) in [
-            ("data: {\"usage\":invalid}\n\n", 32, 256, "malformed_usage"),
-            (
-                "data: {\"usage\":{\"input_tokens\":64,\"input_tokens_details\":[],\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n",
-                32,
-                256,
-                "pd_usage_not_comparable",
-            ),
-            (
-                "data: {\"usage\":{\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n",
-                32,
-                0,
-                "oversized_sse_frame",
-            ),
-            (
-                "data: {\"usage\":{\"prompt_tokens_details\":{\"cached_tokens\":32}}}\n\n",
-                32,
-                256,
-                "none",
-            ),
+        for (usage, reason) in [
+            (r#"{"prompt_tokens_details":{"cached_tokens":7}}"#, "none"),
+            ("{}", "missing_usage"),
+            ("invalid", "malformed_usage"),
         ] {
-            let limit = if limit == 0 { input.len() } else { limit };
+            let frame = format!("data: {{\"usage\":{usage}}}\n\n");
+            let mode = UsageMode::Reconcile {
+                cached: Some(16),
+                prefill: None,
+            };
+            let passthrough = rewrite_frame(frame.as_bytes(), &mode, None);
             let metrics = render(|| {
-                let mut obs =
-                    SseUsageObservation::new(KvRouteAttempt::new(prediction()), StatusCode::OK);
-                let output = rewrite_frame(
-                    input.as_bytes(),
-                    &UsageMode::Reconcile {
-                        cached: Some(cached),
-                        prefill: None,
-                    },
-                    Some(&mut obs),
-                    limit,
+                let mut observation = SseUsageObservation::for_prefill(
+                    KvRouteAttempt::new(prediction()),
+                    StatusCode::OK,
+                    32,
                 );
-                if reason == "oversized_sse_frame" {
-                    assert!(output.unwrap().len() > limit);
-                } else {
-                    assert!(output.is_none());
-                }
-                obs.finish(true);
+                assert_eq!(
+                    rewrite_frame(frame.as_bytes(), &mode, Some(&mut observation)),
+                    passthrough,
+                );
+                observation.finish(true);
             });
-            assert!(
-                has_outcome(
-                    &metrics,
-                    if reason == "none" {
-                        "observed"
-                    } else {
-                        "unavailable"
-                    },
-                    reason
-                ),
-                "{metrics}"
-            );
+            if reason == "none" {
+                assert!(has_outcome(&metrics, "observed", reason), "{metrics}");
+                assert!(metrics
+                    .lines()
+                    .any(|line| line == "vllm_router_kv_actual_cached_tokens_sum 32"));
+            } else {
+                assert!(has_outcome(&metrics, "unavailable", reason), "{metrics}");
+            }
         }
     }
 
@@ -1218,7 +1076,11 @@ mod tests {
                     source,
                     Some(32),
                     None,
-                    Some(SseUsageObservation::new(attempt.clone(), StatusCode::OK)),
+                    Some(SseUsageObservation::for_prefill(
+                        attempt.clone(),
+                        StatusCode::OK,
+                        32,
+                    )),
                 ));
                 let first = output.next().now_or_never().unwrap().unwrap().unwrap();
                 assert!(std::str::from_utf8(&first)
@@ -1267,6 +1129,10 @@ mod tests {
                 false,
             ),
             (r#"{"object":"\u0065rror"}"#, false),
+            (
+                r#"{"type":"response.completed","response":{"status":"cancelled"}}"#,
+                false,
+            ),
             (r#"{"error":null}"#, true),
         ] {
             let input = Bytes::from(format!("{usage}data: {tail}\r\n\r\n"));
@@ -1279,6 +1145,22 @@ mod tests {
             ] {
                 let metrics = render(|| {
                     let attempt = KvRouteAttempt::new(prediction());
+                    let forwarded = sse_stream_with_mode(
+                        chunks(&input, 5),
+                        match &mode {
+                            UsageMode::Keep => UsageMode::Keep,
+                            UsageMode::Reconcile { cached, prefill } => UsageMode::Reconcile {
+                                cached: *cached,
+                                prefill: prefill.clone(),
+                            },
+                        },
+                        MAX_USAGE_BYTES,
+                        None,
+                    )
+                    .try_collect::<Vec<_>>()
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap();
                     let output = sse_stream_with_mode(
                         chunks(&input, 5),
                         mode,
@@ -1289,7 +1171,7 @@ mod tests {
                     .now_or_never()
                     .unwrap()
                     .unwrap();
-                    assert_eq!(output.concat(), input.as_ref(), "{tail}");
+                    assert_eq!(output.concat(), forwarded.concat(), "{tail}");
                     assert!(attempt.is_finished());
                 });
                 let (status, reason) = if success {
@@ -1374,11 +1256,11 @@ mod tests {
             cached: Some(32),
             prefill: None,
         };
-        let expected = rewrite_frame(input, &mode, None, MAX_USAGE_BYTES).unwrap();
+        let expected = rewrite_frame(input, &mode, None).unwrap();
         let metrics = render(|| {
             let mut observation =
                 SseUsageObservation::new(KvRouteAttempt::new(prediction()), StatusCode::OK);
-            let output = rewrite_frame(input, &mode, Some(&mut observation), MAX_USAGE_BYTES);
+            let output = rewrite_frame(input, &mode, Some(&mut observation));
             assert_eq!(output, Some(expected));
             observation.finish(true);
         });
@@ -1408,7 +1290,7 @@ mod tests {
             drop(output);
         });
         assert!(
-            has_outcome(&metrics, "unavailable", "incomplete_sse_frame"),
+            has_outcome(&metrics, "unavailable", "stream_error"),
             "{metrics}"
         );
     }
@@ -1469,7 +1351,8 @@ mod tests {
                         assert_eq!(received, input, "{ending}/{reason}");
                         drop(output);
                     });
-                let reason = if reason == "none" && ending != "eof" {
+                let reason = if matches!(reason, "none" | "incomplete_sse_frame") && ending != "eof"
+                {
                     "stream_error"
                 } else {
                     reason

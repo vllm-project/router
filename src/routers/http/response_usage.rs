@@ -4,6 +4,7 @@ use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason, MAX_USAGE_
 use bytes::Bytes;
 use futures_util::{stream, Stream, StreamExt};
 use http::StatusCode;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
 use std::pin::Pin;
@@ -19,6 +20,107 @@ fn http_failure(status: StatusCode) -> Option<UnavailableReason> {
     }
 }
 
+pub(super) fn is_failed_response(value: &Value) -> bool {
+    let response = value
+        .get("response")
+        .filter(|response| response.is_object());
+    value.get("error").is_some_and(|error| !error.is_null())
+        || value.get("object").and_then(Value::as_str) == Some("error")
+        || matches!(
+            value.get("type").and_then(Value::as_str),
+            Some("error" | "response.failed")
+        )
+        || matches!(
+            value.get("status").and_then(Value::as_str),
+            Some("cancelled" | "failed")
+        )
+        || matches!(
+            response
+                .and_then(|value| value.get("status"))
+                .and_then(Value::as_str),
+            Some("cancelled" | "failed")
+        )
+        || value["choices"].as_array().is_some_and(|choices| {
+            choices
+                .iter()
+                .any(|choice| choice.get("finish_reason").and_then(Value::as_str) == Some("abort"))
+        })
+}
+
+fn observed_cached_tokens(value: &Value, dialect: usage_merge::UsageDialect) -> Option<u64> {
+    if dialect == usage_merge::UsageDialect::Responses {
+        if let Some(details) = usage_merge::usage_object(value)?.get("input_tokens_details") {
+            if let Some(turns) = details
+                .get("cached_tokens_per_turn")
+                .filter(|v| !v.is_null())
+            {
+                let turns = turns.as_array()?;
+                if let Some(first) = turns.first() {
+                    let first = first.as_u64()?;
+                    if let Some(counts) = details
+                        .get("input_tokens_per_turn")
+                        .filter(|v| !v.is_null())
+                    {
+                        let counts = counts.as_array()?;
+                        if counts.len() != turns.len() || first > counts.first()?.as_u64()? {
+                            return None;
+                        }
+                    }
+                    return Some(first);
+                }
+            }
+            if details
+                .get("input_tokens_per_turn")
+                .and_then(Value::as_array)
+                .is_some_and(|counts| counts.len() > 1)
+            {
+                return None;
+            }
+        }
+    }
+    usage_merge::cached_tokens_for_dialect(value, dialect)
+}
+
+fn observation_dialects(value: &Value) -> &'static [usage_merge::UsageDialect] {
+    use usage_merge::UsageDialect::{Completions, Responses};
+    if value.get("object").and_then(Value::as_str) == Some("response")
+        || value
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.starts_with("response."))
+        || value
+            .pointer("/response/usage")
+            .is_some_and(Value::is_object)
+        || usage_merge::usage_object(value).is_some_and(|usage| {
+            usage.get("input_tokens_details").is_some_and(|details| {
+                details.get("cached_tokens_per_turn").is_some()
+                    || details.get("input_tokens_per_turn").is_some()
+            })
+        })
+    {
+        &[Responses]
+    } else {
+        &[Completions, Responses]
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct UsageEnvelope {
+    object: Option<Value>,
+    #[serde(rename = "type")]
+    kind: Option<Value>,
+    status: Option<Value>,
+    error: Option<Value>,
+    usage: Option<Value>,
+    response: Option<Box<Self>>,
+    choices: Option<Vec<ChoiceFinish>>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ChoiceFinish {
+    finish_reason: Option<Value>,
+}
+
 /// All colocated JSON forwarding paths use this same observation budget.
 /// Program-tracked responses already buffer their body for completion accounting.
 pub(super) fn observe_json_response(attempt: &KvRouteAttempt, status: StatusCode, body: &[u8]) {
@@ -27,8 +129,12 @@ pub(super) fn observe_json_response(attempt: &KvRouteAttempt, status: StatusCode
     } else if body.len() > MAX_USAGE_BYTES {
         Err(UnavailableReason::OversizedJson)
     } else {
-        match serde_json::from_slice::<Value>(body) {
-            Ok(value) => usage_merge::cached_tokens(&value).ok_or(UnavailableReason::MissingUsage),
+        match serde_json::from_slice::<UsageEnvelope>(body).and_then(serde_json::to_value) {
+            Ok(value) if is_failed_response(&value) => Err(UnavailableReason::ResponseError),
+            Ok(value) => observation_dialects(&value)
+                .iter()
+                .find_map(|dialect| observed_cached_tokens(&value, *dialect))
+                .ok_or(UnavailableReason::MissingUsage),
             Err(_) => Err(UnavailableReason::MalformedJson),
         }
     };
@@ -123,14 +229,25 @@ impl Drop for JsonUsageObservation {
     }
 }
 
-pub(super) fn observe_merged_json(
-    attempt: &KvRouteAttempt,
-    merged: &Value,
-    dialect: usage_merge::UsageDialect,
-) {
-    let observation = usage_merge::cached_tokens_for_dialect(merged, dialect)
-        .ok_or(UnavailableReason::MissingUsage);
-    attempt.record_once(observation);
+pub(super) fn pd_prefill_cache(prefill: Option<&Value>) -> Result<u64, UnavailableReason> {
+    let prefill = prefill.ok_or(UnavailableReason::MissingUsage)?;
+    if is_failed_response(prefill) {
+        return Err(UnavailableReason::ResponseError);
+    }
+    let usage = usage_merge::usage_object(prefill).ok_or(UnavailableReason::MissingUsage)?;
+    let prompt = usage
+        .get("prompt_tokens_details")
+        .and_then(|details| details.get("cached_tokens"));
+    let input = usage
+        .get("input_tokens_details")
+        .and_then(|details| details.get("cached_tokens"));
+    if matches!((prompt, input), (Some(prompt), Some(input)) if prompt != input) {
+        return Err(UnavailableReason::PdUsageNotComparable);
+    }
+    observation_dialects(prefill)
+        .iter()
+        .find_map(|dialect| observed_cached_tokens(prefill, *dialect))
+        .ok_or(UnavailableReason::MissingUsage)
 }
 
 pub(super) fn observe_unavailable(
@@ -154,6 +271,7 @@ pub(super) struct SseUsageObservation {
     observed_cached_tokens: Option<u64>,
     fallback_reason: Option<UnavailableReason>,
     incomplete: bool,
+    prefill_cached_tokens: Option<u64>,
 }
 
 impl SseUsageObservation {
@@ -164,7 +282,17 @@ impl SseUsageObservation {
             observed_cached_tokens: None,
             fallback_reason: None,
             incomplete: false,
+            prefill_cached_tokens: None,
         }
+    }
+    pub(super) fn for_prefill(
+        attempt: Arc<KvRouteAttempt>,
+        status: StatusCode,
+        cached_tokens: u64,
+    ) -> Self {
+        let mut observer = Self::new(attempt, status);
+        observer.prefill_cached_tokens = Some(cached_tokens);
+        observer
     }
     pub(super) fn reject(&mut self, reason: UnavailableReason) {
         self.fallback_reason = Some(reason);
@@ -172,23 +300,20 @@ impl SseUsageObservation {
     pub(super) fn set_incomplete(&mut self, incomplete: bool) {
         self.incomplete = incomplete;
     }
-    pub(super) fn observe_value(
-        &mut self,
-        value: &Value,
-        dialect: Option<usage_merge::UsageDialect>,
-    ) {
+    pub(super) fn observe_value(&mut self, value: &Value) {
         if self.attempt.is_finished() {
             return;
         }
-        // Keep mode accepts either usage spelling. Reconcile mode supplies its
-        // selected dialect so an untouched Decode alias cannot become a sample.
-        let dialects = dialect.as_ref().map(std::slice::from_ref).unwrap_or(&[
-            usage_merge::UsageDialect::Completions,
-            usage_merge::UsageDialect::Responses,
-        ]);
+        if let Some(cached_tokens) = self.prefill_cached_tokens {
+            if usage_merge::usage_object(value).is_some_and(|usage| !usage.is_empty()) {
+                self.observed_cached_tokens = Some(cached_tokens);
+            }
+            return;
+        }
+        let dialects = observation_dialects(value);
         let Some(cached_tokens) = dialects
             .iter()
-            .find_map(|dialect| usage_merge::cached_tokens_for_dialect(value, *dialect))
+            .find_map(|dialect| observed_cached_tokens(value, *dialect))
         else {
             if usage_merge::usage_object(value).is_some_and(|usage| {
                 dialects.iter().any(|dialect| {
@@ -217,10 +342,10 @@ impl SseUsageObservation {
         }
         let observation = if let Some(reason) = http_failure(self.status).or(self.fallback_reason) {
             Err(reason)
-        } else if self.incomplete {
-            Err(UnavailableReason::IncompleteSseFrame)
         } else if !succeeded {
             Err(UnavailableReason::StreamError)
+        } else if self.incomplete {
+            Err(UnavailableReason::IncompleteSseFrame)
         } else if let Some(tokens) = self.observed_cached_tokens {
             Ok(tokens)
         } else {
@@ -256,6 +381,16 @@ mod tests {
             ),
             (StatusCode::OK, "bad json", "malformed_json"),
             (StatusCode::OK, "{}", "missing_usage"),
+            (
+                StatusCode::OK,
+                r#"{"object":"response","status":"cancelled","usage":{"input_tokens":64,"input_tokens_details":{"cached_tokens":32}}}"#,
+                "response_error",
+            ),
+            (
+                StatusCode::OK,
+                r#"{"choices":[{"finish_reason":"abort"}],"usage":{"prompt_tokens_details":{"cached_tokens":32}}}"#,
+                "response_error",
+            ),
             (StatusCode::BAD_REQUEST, "bad json", "request_rejected"),
             (StatusCode::BAD_GATEWAY, "bad json", "backend_error"),
         ] {
@@ -280,6 +415,21 @@ mod tests {
                 "{metrics}"
             );
         }
+    }
+
+    #[test]
+    fn responses_observation_uses_first_turn_instead_of_aggregate() {
+        use usage_merge::UsageDialect::Responses;
+        let mut value = serde_json::json!({"usage": {
+            "input_tokens": 192,
+            "input_tokens_details": {
+                "cached_tokens": 96, "cached_tokens_per_turn": [32, 64],
+                "input_tokens_per_turn": [64, 128]
+            }
+        }});
+        assert_eq!(observed_cached_tokens(&value, Responses), Some(32));
+        value["usage"]["input_tokens_details"]["cached_tokens_per_turn"] = Value::Null;
+        assert_eq!(observed_cached_tokens(&value, Responses), None);
     }
 
     #[test]

@@ -9,7 +9,9 @@ use super::pd_types::{
     error_chain, PDRouterError, PdAttempt, PdEndpoint, PdPrefillInput, PdRequestContext,
     StagePricing,
 };
-use super::response_usage::{observe_merged_json, observe_unavailable, SseUsageObservation};
+use super::response_usage::{
+    is_failed_response, observe_unavailable, pd_prefill_cache, SseUsageObservation,
+};
 use super::router::{hold_request_load_until_body_done, prepare_error_status, RequestLoadGuard};
 use super::usage_merge;
 use super::usage_stream;
@@ -404,14 +406,18 @@ fn finalize_decode_stream(
     let body =
         if status.is_success() && usage_stream::is_supported_path(path) && is_sse && !is_encoded {
             let cached = prefill_response_json.and_then(usage_merge::prefill_cached_tokens);
-            let observer = match (observation, cached) {
-                (Some(attempt), Some(_)) => Some(SseUsageObservation::new(attempt.clone(), status)),
-                (Some(attempt), None) => {
-                    observe_unavailable(attempt, status, UnavailableReason::MissingUsage);
-                    None
-                }
-                _ => None,
-            };
+            let observer =
+                observation.and_then(|attempt| match pd_prefill_cache(prefill_response_json) {
+                    Ok(actual) => Some(SseUsageObservation::for_prefill(
+                        attempt.clone(),
+                        status,
+                        actual,
+                    )),
+                    Err(reason) => {
+                        observe_unavailable(attempt, status, reason);
+                        None
+                    }
+                });
             Body::from_stream(usage_stream::rewrite_sse_stream(
                 stream,
                 cached,
@@ -483,28 +489,29 @@ fn finalize_decode_body(
         );
     }
     if reconcile_cache {
-        let dialect = usage_merge::usage_dialect(&json, prefill_response_json);
+        if let Some(attempt) = observation {
+            let actual = if is_failed_response(&json) {
+                Err(UnavailableReason::ResponseError)
+            } else if usage_merge::usage_object(&json).is_none_or(|usage| usage.is_empty()) {
+                Err(UnavailableReason::MissingUsage)
+            } else {
+                pd_prefill_cache(prefill_response_json)
+            };
+            attempt.record_once(actual);
+        }
         if let Some(prefill) = prefill_response_json {
             changed |= usage_merge::merge_pd_usage(prefill, &mut json);
         }
         match usage_stream::reconcile_usage(&mut json, cached, prefill_response_json) {
             Ok(rewritten) => {
                 changed |= rewritten;
-                if let Some(attempt) = observation {
-                    if cached.is_some() {
-                        observe_merged_json(attempt, &json, dialect);
-                    } else {
-                        observe_unavailable(attempt, status, UnavailableReason::MissingUsage);
-                    }
-                }
             }
             Err(reason) => {
-                if let Some(attempt) = observation {
-                    observe_unavailable(attempt, status, UnavailableReason::PdUsageNotComparable);
-                }
                 warn!("Cannot reconcile PD cached tokens: {reason}");
             }
         }
+    } else if let Some(attempt) = observation {
+        observe_unavailable(attempt, status, UnavailableReason::PdUsageNotComparable);
     }
 
     if changed {
@@ -2107,12 +2114,30 @@ impl VllmPDRouter {
         attempt: &PdAttempt,
     ) -> Result<(StatusCode, Option<http::HeaderValue>, Bytes), PDRouterError> {
         let result = async {
-            let response = response.map_err(|error| PDRouterError::NetworkError {
-                message: format!("Prefill request to {base} failed: {}", error_chain(&error)),
+            let response = response.map_err(|error| {
+                if let Some(observation) = attempt.kv_observation() {
+                    observe_unavailable(
+                        observation,
+                        StatusCode::BAD_GATEWAY,
+                        UnavailableReason::RequestError,
+                    );
+                }
+                PDRouterError::NetworkError {
+                    message: format!("Prefill request to {base} failed: {}", error_chain(&error)),
+                }
             })?;
             let status = response.status();
+            if !status.is_success() {
+                if let Some(observation) = attempt.kv_observation() {
+                    observe_unavailable(observation, status, UnavailableReason::BackendError);
+                }
+            }
             let content_type = response.headers().get(http::header::CONTENT_TYPE).cloned();
-            let bytes = read_prefill_body(response, base).await?;
+            let bytes = read_prefill_body(response, base).await.inspect_err(|_| {
+                if let Some(observation) = attempt.kv_observation() {
+                    observe_unavailable(observation, status, UnavailableReason::ResponseError);
+                }
+            })?;
             Ok((status, content_type, bytes))
         }
         .await;
@@ -4813,332 +4838,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prefill_dual_dialect_uses_its_own_usage_for_json_and_sse() {
+    async fn ambiguous_prefill_usage_keeps_existing_json_and_sse_reconciliation() {
         use crate::kv_index::observation::test_helpers::{has_outcome, prediction};
-        let decode = json!({"usage": {
-            "prompt_tokens": 64, "prompt_tokens_details": {"cached_tokens": 4},
-            "input_tokens": 64, "input_tokens_details": {"cached_tokens": 8, "future": 7},
-            "output_tokens": 8, "total_tokens": 72, "future": 9
+        let prefill = json!({"object": "text_completion", "usage": {
+            "prompt_tokens": 32, "prompt_tokens_details": {"cached_tokens": 16, "audio_tokens": 1},
+            "input_tokens": 64, "input_tokens_details": {"cached_tokens": 32, "audio_tokens": 3}
         }});
-        let event = format!("data: {decode}\n\ndata: [DONE]\n\n");
+        let decode = Bytes::from_static(
+            br#"{"usage":{"prompt_tokens":100,"completion_tokens":8,"total_tokens":108}}"#,
+        );
+        let event = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            std::str::from_utf8(&decode).unwrap()
+        );
         let server = spawn_test_server(axum::Router::new().fallback(move || {
             let event = event.clone();
             async move { ([("content-type", "text/event-stream")], event) }
         }))
         .await;
-        for nested in [false, true] {
-            for streaming in [false, true] {
-                for (cached, expected) in [
-                    (Some(json!(32)), Some(32_u64)),
-                    (Some(json!(0)), Some(0)),
-                    (None, None),
-                    (Some(Value::Null), None),
-                    (Some(json!("32")), None),
-                    (Some(json!(65)), None),
-                ] {
-                    let mut prefill = json!({"usage": {
-                        "prompt_tokens": 64, "prompt_tokens_details": {"cached_tokens": 16},
-                        "input_tokens": 64, "input_tokens_details": {}
-                    }});
-                    if let Some(cached) = cached {
-                        prefill["usage"]["input_tokens_details"]["cached_tokens"] = cached;
-                    }
-                    if nested {
-                        prefill = json!({"response": prefill});
-                    }
-                    let recorder =
-                        metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-                    let handle = recorder.handle();
-                    let _recorder = metrics::set_default_local_recorder(&recorder);
-                    let attempt = KvRouteAttempt::new(prediction());
-                    let response = if streaming {
-                        finalize_decode_stream(
-                            reqwest::get(&server).await.unwrap(),
-                            Some(&prefill),
-                            "/v1/responses",
-                            Some(&attempt),
-                        )
-                    } else {
-                        finalize_decode_body(
-                            StatusCode::OK,
-                            HeaderMap::new(),
-                            Bytes::from(decode.to_string()),
-                            Some(&prefill),
-                            "/v1/responses",
-                            false,
-                            Some(&attempt),
-                        )
-                    }
-                    .unwrap();
-                    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        for streaming in [false, true] {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let mut bodies = Vec::new();
+            for attempt in [None, Some(KvRouteAttempt::new(prediction()))] {
+                let response = if streaming {
+                    finalize_decode_stream(
+                        reqwest::get(&server).await.unwrap(),
+                        Some(&prefill),
+                        "/v1/completions",
+                        attempt.as_ref(),
+                    )
+                } else {
+                    finalize_decode_body(
+                        StatusCode::OK,
+                        HeaderMap::new(),
+                        decode.clone(),
+                        Some(&prefill),
+                        "/v1/completions",
+                        false,
+                        attempt.as_ref(),
+                    )
+                }
+                .unwrap();
+                bodies.push(
+                    axum::body::to_bytes(response.into_body(), usize::MAX)
                         .await
-                        .unwrap();
-                    let value: Value = if streaming {
-                        let text = std::str::from_utf8(&bytes).unwrap();
-                        serde_json::from_str(
-                            text.lines()
-                                .find_map(|line| line.strip_prefix("data: "))
-                                .unwrap(),
-                        )
-                        .unwrap()
-                    } else {
-                        serde_json::from_slice(&bytes).unwrap()
-                    };
-                    let usage = usage_merge::usage_object(&value).unwrap();
-                    assert_eq!(
-                        usage["input_tokens_details"].get("cached_tokens"),
-                        expected.map(Value::from).as_ref()
-                    );
-                    assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 4);
-                    assert_eq!(usage["input_tokens_details"]["future"], 7);
-                    assert_eq!(usage["future"], 9);
-                    drop(attempt);
-                    let metrics = handle.render();
-                    if let Some(expected) = expected {
-                        assert!(has_outcome(&metrics, "observed", "none"), "{metrics}");
-                        assert!(
-                            metrics.lines().any(|line| line
-                                == format!("vllm_router_kv_actual_cached_tokens_sum {expected}")),
-                            "{metrics}"
-                        );
-                        let direction = if expected == 32 {
-                            "exact"
-                        } else {
-                            "overpredicted"
-                        };
-                        assert!(metrics.lines().any(|line| line == format!("vllm_router_kv_cached_token_absolute_error_sum{{direction=\"{direction}\"}} {}", 32 - expected)), "{metrics}");
-                    } else {
-                        assert!(
-                            has_outcome(&metrics, "unavailable", "missing_usage"),
-                            "{metrics}"
-                        );
-                        assert!(!metrics.contains("vllm_router_kv_actual_cached_tokens_count"));
-                        assert!(!metrics.contains("vllm_router_kv_predicted_cached_tokens_count"));
-                    }
-                }
+                        .unwrap(),
+                );
             }
-        }
-    }
-
-    #[tokio::test]
-    async fn cross_dialect_pd_usage_keeps_prefill_counts_and_details_together() {
-        use crate::kv_index::observation::test_helpers::{has_outcome, prediction};
-        let completions_prefill = json!({"usage": {
-            "prompt_tokens": 64,
-            "prompt_tokens_details": {"cached_tokens": 48, "audio_tokens": 3},
-            "completion_tokens": 1, "completion_tokens_details": {"reasoning_tokens": 99}
-        }});
-        let responses_prefill = json!({"usage": {
-            "prompt_tokens": 32,
-            "prompt_tokens_details": {"cached_tokens": 16, "audio_tokens": 11},
-            "input_tokens": 64,
-            "input_tokens_details": {"cached_tokens": 48, "audio_tokens": 3},
-            "output_tokens": 1, "output_tokens_details": {"reasoning_tokens": 99}
-        }, "kv_transfer_params": {"large_metadata": "not part of usage"}});
-        let nested_prefill = json!({"response": responses_prefill});
-        for (prefill, responses, output_only) in [
-            (responses_prefill.clone(), false, false),
-            (nested_prefill.clone(), false, false),
-            (completions_prefill.clone(), true, false),
-            (responses_prefill, false, true),
-            (nested_prefill, false, true),
-            (completions_prefill, true, true),
-        ] {
-            let (input, details, output, output_details, path) = if responses {
-                (
-                    "input_tokens",
-                    "input_tokens_details",
-                    "output_tokens",
-                    "output_tokens_details",
-                    "/v1/responses",
-                )
+            assert_eq!(bodies[0], bodies[1]);
+            let text = std::str::from_utf8(&bodies[0]).unwrap();
+            let value: Value = serde_json::from_str(if streaming {
+                text.lines().next().unwrap().strip_prefix("data: ").unwrap()
             } else {
-                (
-                    "prompt_tokens",
-                    "prompt_tokens_details",
-                    "completion_tokens",
-                    "completion_tokens_details",
-                    "/v1/completions",
-                )
-            };
-            let mut decode = json!({"usage": {
-                input: 100, details: {"cached_tokens": 8, "audio_tokens": 99, "decode_detail": 7},
-                output: 8, output_details: {"reasoning_tokens": 5},
-                "total_tokens": 108, "future": 9
-            }, "future_response": true});
-            let usage = usage_merge::usage_object_mut(&mut decode).unwrap();
-            if output_only {
-                usage.remove(input);
-                usage.remove(details);
-            }
-            if responses {
-                usage.insert("prompt_tokens_details".into(), json!({"cached_tokens": 4}));
-            }
-            let event = format!("data: {decode}\n\ndata: [DONE]\n\n");
-            let server = spawn_test_server(axum::Router::new().fallback(move || {
-                let event = event.clone();
-                async move { ([("content-type", "text/event-stream")], event) }
-            }))
-            .await;
-            for streaming in [false, true] {
-                let recorder =
-                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-                let handle = recorder.handle();
-                let _recorder = metrics::set_default_local_recorder(&recorder);
-                let attempt = KvRouteAttempt::new(prediction());
-                let response = if streaming {
-                    finalize_decode_stream(
-                        reqwest::get(&server).await.unwrap(),
-                        Some(&prefill),
-                        path,
-                        Some(&attempt),
-                    )
-                } else {
-                    finalize_decode_body(
-                        StatusCode::OK,
-                        HeaderMap::new(),
-                        Bytes::from(decode.to_string()),
-                        Some(&prefill),
-                        path,
-                        false,
-                        Some(&attempt),
-                    )
-                }
-                .unwrap();
-                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-                    .await
-                    .unwrap();
-                let value: Value = if streaming {
-                    let text = std::str::from_utf8(&bytes).unwrap();
-                    serde_json::from_str(
-                        text.lines()
-                            .find_map(|line| line.strip_prefix("data: "))
-                            .unwrap(),
-                    )
-                    .unwrap()
-                } else {
-                    serde_json::from_slice(&bytes).unwrap()
-                };
-                let usage = usage_merge::usage_object(&value).unwrap();
-                assert_eq!(usage[input], 64);
-                assert_eq!(usage[details]["cached_tokens"], 48);
-                assert!(
-                    usage[details]["cached_tokens"].as_u64().unwrap()
-                        <= usage[input].as_u64().unwrap()
-                );
-                assert_eq!(usage[details]["audio_tokens"], 3);
-                if !output_only {
-                    assert_eq!(usage[details]["decode_detail"], 7);
-                }
-                assert_eq!(usage[output], 8);
-                assert_eq!(usage[output_details]["reasoning_tokens"], 5);
-                assert_eq!(usage["total_tokens"], 72);
-                assert_eq!(usage["future"], 9);
-                assert_eq!(value["future_response"], true);
-                if responses {
-                    assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 4);
-                }
-                drop(attempt);
-                let metrics = handle.render();
-                assert!(has_outcome(&metrics, "observed", "none"), "{metrics}");
-                assert!(
-                    metrics
-                        .lines()
-                        .any(|line| line == "vllm_router_kv_actual_cached_tokens_sum 48"),
-                    "{metrics}"
-                );
-                assert!(metrics.lines().any(|line| line == "vllm_router_kv_cached_token_absolute_error_sum{direction=\"underpredicted\"} 16"), "{metrics}");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn details_only_prefill_cache_respects_explicit_decode_input() {
-        use crate::kv_index::observation::test_helpers::{has_outcome, prediction};
-        let prefill = json!({"usage": {"prompt_tokens_details": {"cached_tokens": 48}}});
-        for input in [1, 64] {
-            let decode = json!({"usage": {"input_tokens": input,
-                "input_tokens_details": {"cached_tokens": 0},
-                "output_tokens": 8, "total_tokens": input + 8}});
-            let original = Bytes::from(format!(" \n{decode}\n "));
-            let event = format!("data: {decode}\n\ndata: [DONE]\n\n");
-            let expected_stream = Bytes::copy_from_slice(event.as_bytes());
-            let server = spawn_test_server(axum::Router::new().fallback(move || {
-                let event = event.clone();
-                async move { ([("content-type", "text/event-stream")], event) }
-            }))
-            .await;
-            for streaming in [false, true] {
-                let recorder =
-                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-                let handle = recorder.handle();
-                let _recorder = metrics::set_default_local_recorder(&recorder);
-                let attempt = KvRouteAttempt::new(prediction());
-                let response = if streaming {
-                    finalize_decode_stream(
-                        reqwest::get(&server).await.unwrap(),
-                        Some(&prefill),
-                        "/v1/responses",
-                        Some(&attempt),
-                    )
-                } else {
-                    finalize_decode_body(
-                        StatusCode::OK,
-                        HeaderMap::new(),
-                        original.clone(),
-                        Some(&prefill),
-                        "/v1/responses",
-                        false,
-                        Some(&attempt),
-                    )
-                }
-                .unwrap();
-                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-                    .await
-                    .unwrap();
-                drop(attempt);
-                let metrics = handle.render();
-                if input == 1 {
-                    assert_eq!(
-                        bytes,
-                        if streaming {
-                            expected_stream.clone()
-                        } else {
-                            original.clone()
-                        }
-                    );
-                    assert!(
-                        has_outcome(&metrics, "unavailable", "pd_usage_not_comparable"),
-                        "{metrics}"
-                    );
-                    assert!(!metrics.contains("vllm_router_kv_actual_cached_tokens_count"));
-                    assert!(!metrics.contains("vllm_router_kv_predicted_cached_tokens_count"));
-                } else {
-                    let value: Value = if streaming {
-                        let text = std::str::from_utf8(&bytes).unwrap();
-                        serde_json::from_str(
-                            text.lines()
-                                .find_map(|line| line.strip_prefix("data: "))
-                                .unwrap(),
-                        )
-                        .unwrap()
-                    } else {
-                        serde_json::from_slice(&bytes).unwrap()
-                    };
-                    let usage = usage_merge::usage_object(&value).unwrap();
-                    assert_eq!(usage["input_tokens"], 64);
-                    assert_eq!(usage["input_tokens_details"]["cached_tokens"], 48);
-                    assert_eq!(usage["output_tokens"], 8);
-                    assert_eq!(usage["total_tokens"], 72);
-                    assert!(has_outcome(&metrics, "observed", "none"), "{metrics}");
-                    assert!(
-                        metrics
-                            .lines()
-                            .any(|line| line == "vllm_router_kv_actual_cached_tokens_sum 48"),
-                        "{metrics}"
-                    );
-                }
-            }
+                text
+            })
+            .unwrap();
+            assert_eq!(
+                value["usage"],
+                json!({"prompt_tokens":32,"completion_tokens":8,"total_tokens":40,"prompt_tokens_details":{"cached_tokens":16,"audio_tokens":1}})
+            );
+            let metrics = recorder.handle().render();
+            assert!(has_outcome(
+                &metrics,
+                "unavailable",
+                "pd_usage_not_comparable"
+            ));
+            assert!(!metrics.contains("vllm_router_kv_actual_cached_tokens_count"));
         }
     }
 
@@ -5318,8 +5084,7 @@ mod tests {
                     metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
                 let handle = recorder.handle();
                 let _recorder = metrics::set_default_local_recorder(&recorder);
-                let decision = |worker: &Arc<dyn Worker>, prediction| StageDecision {
-                    prediction,
+                let decision = |worker: &Arc<dyn Worker>| StageDecision {
                     fallback_reason: None,
                     credited_prefix_tokens: Some(32),
                     worker_index: 0,
@@ -5332,12 +5097,18 @@ mod tests {
                 let (_, attempt) = router
                     .pd_router
                     .pd_load
-                    .admit(|_| {
-                        Some(PdSelection {
-                            prefill: decision(&prefill, Some(prediction())),
-                            decode: decision(&decode, None),
-                        })
-                    })
+                    .admit_with(
+                        |_| {
+                            Some((
+                                PdSelection {
+                                    prefill: decision(&prefill),
+                                    decode: decision(&decode),
+                                },
+                                Some(prediction()),
+                            ))
+                        },
+                        true,
+                    )
                     .unwrap();
                 attempt.attach_workers(prefill.clone(), decode.clone());
                 let observer = attempt.kv_observation().unwrap().clone();

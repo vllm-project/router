@@ -623,12 +623,13 @@ Start Router with `RUST_LOG=info,vllm_router_rs::kv_index=debug`. The Bash examp
 
 The `vllm_router_kv_predicted_cached_tokens` and `vllm_router_kv_actual_cached_tokens` histograms count the same HTTP attempts.
 The prediction estimates total local and external reuse from the device prefix plus its longest indexed continuation, counting overlap once.
-Hybrid layouts use their restore rules. Positive predictions require valid placement evidence at admission. Transfer discounts affect only routing cost.
+Hybrid layouts use their restore rules. A prediction, including zero, requires valid placement evidence at admission. Transfer discounts affect only routing cost.
 
 Set `stream_options.include_usage=true` for streaming and use an engine that reports total cached tokens.
 SSE samples count only after a clean EOF without an error or abort. Multi-prompt requests need aggregate usage, which the current contract does not provide.
 
-For native HTTP P/D, the prediction and actual count belong to the selected Prefill worker and rank. The comparison uses that attempt's Prefill usage reconciled into the response.
+For native HTTP P/D, the prediction and actual count belong to the selected Prefill worker and rank. Decode must complete with usable usage; the cached-token count comes from the selected Prefill response.
+Multi-turn Responses use the first turn's cached-token count when the backend supplies it.
 Regular HTTP Program requests need a prediction for the bound worker. Opaque responses, Program-bound P/D paths that bypass prediction, and gRPC produce no pairs.
 
 Use `vllm_router_kv_route_outcomes_total` to see which attempts contributed to the histograms and why others did not.
@@ -637,7 +638,7 @@ Use `vllm_router_kv_route_outcomes_total` to see which attempts contributed to t
 | --- | --- |
 | `none` | A prediction and a comparable cached-token count were recorded. |
 | `missing_usage`, `multi_prompt_usage_not_aggregate` | Cached-token details or a comparable aggregate count were unavailable. |
-| `pd_usage_not_comparable` | The response usage could not be reconciled or attributed to the selected Prefill worker and rank. |
+| `pd_usage_not_comparable` | The response format or usage does not identify a comparable Prefill count. |
 | `stream_error` | An SSE error or aborted choice, an upstream body failure, or a client cancellation before EOF. |
 | `invalid_usage`, `malformed_usage`, `malformed_json` | Cached counts were invalid or conflicting, or the usage frame or JSON body could not be parsed. |
 | `oversized_json`, `oversized_sse_frame`, `incomplete_sse_frame` | The response or frame exceeded the observation limit, or the stream ended mid-frame. |
