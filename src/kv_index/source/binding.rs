@@ -611,6 +611,7 @@ impl SourceBinding {
     /// transfer credit of its tier, so the boundary is reported at the slowest
     /// tier that any group needs to satisfy it.
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(in crate::kv_index) fn credit_parts<'a>(
         &self,
         namespace: Option<&str>,

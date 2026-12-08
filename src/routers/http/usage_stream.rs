@@ -88,17 +88,17 @@ fn rewrite_frame(
         UsageMode::Keep => frame.windows(2).any(|window| window == b"\\u"),
         UsageMode::Reconcile { .. } => frame.contains(&b'\\'),
     };
-    if !escaped
-        && !frame.windows(7).any(|window| {
+    let needs_parse = escaped
+        || frame.windows(7).any(|window| {
             window == b"\"usage\""
                 || (observe_errors && matches!(window, b"\"error\"" | b"\"abort\""))
         })
-        && !(observe_errors && frame.windows(8).any(|window| window == b"\"status\""))
-        && !(observe_errors
-            && frame
-                .windows(17)
-                .any(|window| window == b"\"response.failed\""))
-    {
+        || (observe_errors
+            && (frame.windows(8).any(|window| window == b"\"status\"")
+                || frame
+                    .windows(17)
+                    .any(|window| window == b"\"response.failed\"")));
+    if !needs_parse {
         return None;
     }
     let mut data = Vec::new();

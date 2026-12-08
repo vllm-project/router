@@ -398,6 +398,7 @@ impl PdLoadManager {
     }
 
     #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn admit_deferred(
         &self,
         select: impl FnOnce(&Loads) -> Option<PdSelection>,
