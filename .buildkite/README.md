@@ -82,57 +82,49 @@ CPU steps keep `medium_cpu_queue_premerge` inline. Their command lives in the Do
 
 ### Mock KV reliability acceptance
 
-The existing `Python Tests` jobs in ready and nightly run both the general
-CPU Python tests and mock KV reliability acceptance sequentially in one job.
-The general tests keep their serial execution because some use fixed ports.
-Reliability acceptance uses four worker processes (`-n 4`).
-On a PR labeled `ready`,
-the nightly CPU group is skipped to avoid a duplicate run. Scheduled nightly
-builds on the default branch run the suite through that group. No extra
-environment switch or GPU is required.
+The existing `Python Tests` jobs in ready and nightly run the general CPU
+Python tests and mock KV reliability acceptance sequentially in one job. The
+25-minute limit includes dependency installation, compilation, and all tests.
+The general tests remain serial because some use fixed ports. A PR labeled
+`ready` skips the duplicate nightly CPU group; scheduled default-branch nightly
+builds run it.
 
-The YAML job command sources `scripts/setup_kv_reliability.sh` to register
-diagnostic cleanup before installing the usual `python` dependency set and
-running the general tests. It then calls `prepare_kv_reliability`, which
-installs GDB and the packages in `requirements/kv-reliability.txt` through
-`python-acc`, reusing the venv. It builds the Router application from the
-same checkout using the existing dev profile, then installs that executable
-into the activated venv's PATH. This build retains function symbols and
-debug-only pause helpers needed by the 12 timing cases; the release build
-excludes them. The debug executable is installed after the general tests.
-The Docker plugin adds `SYS_PTRACE` for debugger attachment within the
-container. Both pytest invocations remain directly in the YAML command.
+The general Python setup downloads this build's release Router. After those
+tests, `prepare_kv_reliability` installs the mock dependencies and sets
+`ROUTER_BIN` to that release executable. Reliability acceptance then runs:
 
-All 106 cases in `tests/python/e2e/acc` run in one pytest invocation with four
-worker processes, including the 12 `requires_gdb` cases. Each worker
-has independent temporary directories, Router processes, ports, and debugger
-attachments; no marker filter is applied. Rust test
-executables are not part of this command. The job's 15-minute limit includes
-dependency installation, the general tests, application compilation, and
-acceptance test execution.
+- 92 ordinary cases on release with four pytest workers (`-n 4`).
+- Two `timing_sensitive` release cases serially, retaining their wall-clock bounds.
+- All 12 `requires_gdb` cases serially on a debug Router built from the same checkout.
 
-Pytest prints test results and failures in the job log. Router logs,
-observations, and debugger logs are retained under `/tmp/kv-reliability/`
-in the container. A dedicated bind mount exposes them on the host at
-`/tmp/kv-reliability/<build-id>/`, where the agent uploads individual files.
-The build ID separates concurrent builds. There is no archive or separate
-XML report for the reliability suite; nightly also retains the general
-Python tests' existing `coverage.xml`. The exit handler removes pytest's
-absolute `current` symlinks before upload. The shared setup helper clears old
-report contents without
-removing the mount point and registers an exit handler that retains
-failure status from installation, compilation, and pytest. It makes artifacts
-readable by the host agent on exit. The helper owns setup and cleanup;
-pytest remains in each YAML command, and the helper must be sourced.
-Missing GDB, attachment permission, or required function symbols fails the job
-rather than skipping cases. The other E2E suites remain excluded from the
-general CPU Python job.
+The last group calls `prepare_kv_reliability_debug` to build and select the
+native debug executable. Its split DWARF files remain in `target/debug/` for
+GDB. Test-only pause functions live in `src/debug_pause.rs`, included by the
+binary only with `debug_assertions`. They are absent from release builds and
+are never called by normal request handling. All 106 cases remain covered;
+the three selectors are disjoint. Pytest stays directly in the YAML command.
+
+The Docker plugin adds `SYS_PTRACE` for debugger attachment. The agent's
+`pre-command` hook creates `/tmp/kv-reliability-<build-id>/` before Docker runs
+when the Python job sets `KV_RELIABILITY_ARTIFACTS=1`. There is no shared root-owned parent directory. The directory is mounted
+at `/tmp/kv-reliability/` in the container. Each invocation uses a different
+subdirectory (`release`, `timing`, or `gdb`) so later phases retain earlier
+artifacts. Automatic uploads run on the host agent, so `artifact_paths` uses
+the host path including the build ID. Nightly also retains `coverage.xml`.
+There is no archive or extra XML report for reliability acceptance.
+
+The sourced setup helper clears stale diagnostics once, removes pytest's
+absolute symlinks before upload, makes files readable by the host agent,
+and preserves failures from dependencies, compilation, and every pytest
+phase. Missing GDB, attachment permission, or required symbols fails the
+job rather than skipping cases. General Python tests still exclude E2E.
+PyYAML is already supplied by the `dev` extras used for the general tests.
 
 The debugger helper resolves generic function definitions from GDB's own
 symbol metadata when an unqualified generic name is unavailable. A single
 source-location breakpoint covers its instances; missing or ambiguous
-definitions remain errors. The general CPU tests include 16 CI/debugger
-checks, separate from the 106 acceptance-directory cases.
+definitions remain errors. The general CPU tests also validate phase failures, binary selection, host
+directory creation, and debugger commands independently of the 106 acceptance cases.
 
 After an algorithm breakpoint, GDB enters the native debug CLI's pause
 helper. It uses Tokio's `block_in_place` to hand off the scheduler core,

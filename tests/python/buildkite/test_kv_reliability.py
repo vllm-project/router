@@ -1,8 +1,9 @@
-"""CPU Python jobs must retain diagnostics and include all mock debug cases."""
+"""CPU Python jobs retain diagnostics and cover release, timing, and GDB cases."""
 
 import os
 from pathlib import Path
 import queue
+import shlex
 import shutil
 import subprocess
 from unittest.mock import Mock
@@ -18,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def write_command(path, body):
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("#!/usr/bin/env bash\nset -eu\n" + body)
     path.chmod(0o755)
 
@@ -32,7 +34,16 @@ def bash_executable():
 @pytest.mark.parametrize("pipeline", ["test-ready.yml", "test-nightly.yml"])
 @pytest.mark.parametrize(
     "failed_stage",
-    [None, "python_dependencies", "unit_tests", "dependencies", "build", "pytest"],
+    [
+        None,
+        "python_dependencies",
+        "unit_tests",
+        "dependencies",
+        "release_tests",
+        "timing_tests",
+        "build",
+        "gdb_tests",
+    ],
 )
 def test_job_propagates_failures_and_removes_old_evidence(
     tmp_path, failed_stage, pipeline
@@ -52,25 +63,23 @@ def test_job_propagates_failures_and_removes_old_evidence(
         step.get("key") == "kv-reliability-ready"
         for group in config["steps"]
         for step in group.get("steps", [])
-    ), "Mock reliability must run inside the existing Python job"
+    ), "Reliability must remain in the existing Python job"
+    assert job["timeout_in_minutes"] == 25
+    assert job["env"]["KV_RELIABILITY_ARTIFACTS"] == "1"
     docker = job["plugins"][0]["docker#v5.11.0"]
     assert docker["mount-buildkite-agent"] is True
     assert "SYS_PTRACE" in docker["add-caps"]
     assert (
-        "/tmp/kv-reliability/$BUILDKITE_BUILD_ID:/tmp/kv-reliability"
+        "/tmp/kv-reliability-$BUILDKITE_BUILD_ID:/tmp/kv-reliability"
         in docker["volumes"]
     )
     assert docker["command"][:2] == ["bash", "-c"]
     script = docker["command"][2]
-    assert any(line.lstrip().startswith("pytest ") for line in script.splitlines()), (
-        "The job must invoke pytest directly in its YAML command"
-    )
+    assert sum(line.lstrip().startswith("pytest ") for line in script.splitlines()) == 4
     coverage = pipeline == "test-nightly.yml"
-    assert job["artifact_paths"] == (
-        (["coverage.xml"] if coverage else [])
-        + ["/tmp/kv-reliability/$BUILDKITE_BUILD_ID/**/*"]
-    )
-    assert "--basetemp=/tmp/kv-reliability/cases" in script
+    assert job["artifact_paths"] == (["coverage.xml"] if coverage else []) + [
+        "/tmp/kv-reliability-$BUILDKITE_BUILD_ID/**/*"
+    ]
     script = script.replace("/tmp/kv-reliability", str(evidence))
     scripts = tmp_path / ".buildkite/scripts"
     scripts.mkdir(parents=True)
@@ -85,36 +94,49 @@ def test_job_propagates_failures_and_removes_old_evidence(
     )
     commands = tmp_path / "commands"
     commands.mkdir()
+    write_command(tmp_path / "target/release/vllm-router", "exit 99\n")
     write_command(
         commands / "cargo",
         """
 printf 'cargo:%s\n' "$*" >> "$ACC_TRACE"
 if [ "$ACC_FAILURE_STAGE" = build ]; then exit 32; fi
+mkdir -p target/debug
+printf '#!/bin/sh\nexit 99\n' > target/debug/vllm-router
+chmod +x target/debug/vllm-router
 """,
     )
-    write_command(commands / "install", 'printf "install:%s\\n" "$*" >> "$ACC_TRACE"\n')
     write_command(
         commands / "pytest",
         """
-printf 'pytest:%s\n' "$*" >> "$ACC_TRACE"
+{
+  printf 'pytest:'
+  printf '%q ' "$@"
+  printf '\n'
+} >> "$ACC_TRACE"
 if [[ "$*" == *--ignore=tests/python/e2e* ]]; then
-  if [[ "$*" == *--cov=vllm_router* ]]; then
-    printf '<coverage />' > coverage.xml
-  fi
+  if [[ "$*" == *--cov=vllm_router* ]]; then printf '<coverage />' > coverage.xml; fi
   if [ "$ACC_FAILURE_STAGE" = unit_tests ]; then exit 34; fi
   exit 0
 fi
-mkdir -p "$ACC_ARTIFACT_DIR/cases"
-printf 'current run' > "$ACC_ARTIFACT_DIR/cases/router.log"
-chmod 600 "$ACC_ARTIFACT_DIR/cases/router.log"
-ln -s /workdir/unavailable "$ACC_ARTIFACT_DIR/cases/current"
-ln -s "$ACC_EXTERNAL_DIR" "$ACC_ARTIFACT_DIR/cases/external"
-if [ "$ACC_FAILURE_STAGE" = pytest ]; then exit 33; fi
+case "$*" in
+  *'not requires_gdb and not timing_sensitive'*) phase=release ;;
+  *'timing_sensitive and not requires_gdb'*) phase=timing ;;
+  *'-m requires_gdb'*) phase=gdb ;;
+  *) exit 98 ;;
+esac
+printf 'router:%s:%s\n' "$phase" "$ROUTER_BIN" >> "$ACC_TRACE"
+mkdir -p "$ACC_ARTIFACT_DIR/$phase"
+printf 'current run' > "$ACC_ARTIFACT_DIR/$phase/router.log"
+chmod 600 "$ACC_ARTIFACT_DIR/$phase/router.log"
+ln -s /workdir/unavailable "$ACC_ARTIFACT_DIR/$phase/current"
+ln -s "$ACC_EXTERNAL_DIR" "$ACC_ARTIFACT_DIR/$phase/external"
+if [ "$ACC_FAILURE_STAGE:$phase" = release_tests:release ]; then exit 33; fi
+if [ "$ACC_FAILURE_STAGE:$phase" = timing_tests:timing ]; then exit 35; fi
+if [ "$ACC_FAILURE_STAGE:$phase" = gdb_tests:gdb ]; then exit 36; fi
 """,
     )
     evidence.mkdir(parents=True)
-    stale = evidence / "old-success.log"
-    stale.write_text("previous run")
+    (evidence / "old-success.log").write_text("previous run")
     outside = tmp_path / "external"
     outside.mkdir()
     outside_log = outside / "private.log"
@@ -129,9 +151,8 @@ if [ "$ACC_FAILURE_STAGE" = pytest ]; then exit 33; fi
         ACC_EXTERNAL_DIR=str(outside),
         ACC_ARTIFACT_DIR=str(evidence),
     )
-    command = [bash, *docker["command"][1:]]
     result = subprocess.run(
-        command,
+        [bash, "-c", script],
         cwd=tmp_path,
         env=environment,
         capture_output=True,
@@ -145,11 +166,14 @@ if [ "$ACC_FAILURE_STAGE" = pytest ]; then exit 33; fi
             "python_dependencies": 30,
             "unit_tests": 34,
             "dependencies": 31,
+            "release_tests": 33,
+            "timing_tests": 35,
             "build": 32,
-            "pytest": 33,
+            "gdb_tests": 36,
         }[failed_stage]
     ), result.stderr
-    assert evidence.is_dir() and not stale.exists()
+    assert outside_log.read_text() == "outside the diagnostic directory"
+    assert outside_log.stat().st_mode & 0o077 == 0
     paths = list(evidence.rglob("*"))
     assert not any(path.is_symlink() for path in paths)
     contents = {
@@ -157,52 +181,110 @@ if [ "$ACC_FAILURE_STAGE" = pytest ]; then exit 33; fi
         for path in paths
         if path.is_file()
     }
-    assert outside_log.read_text() == "outside the diagnostic directory"
-    assert outside_log.stat().st_mode & 0o077 == 0
-    assert not list(evidence.rglob("*.tar.gz"))
-    assert "old-success.log" not in contents
     calls = trace.read_text().splitlines()
     assert calls[0] == "dependencies:python"
-    unit_calls = [
-        line for line in calls if line.startswith("pytest:") and "--ignore=" in line
+    pytest_calls = [
+        shlex.split(line[len("pytest:") :])
+        for line in calls
+        if line.startswith("pytest:")
     ]
+    unit_calls = [args for args in pytest_calls if "--ignore=tests/python/e2e" in args]
     if failed_stage == "python_dependencies":
         assert not unit_calls
     else:
-        assert len(unit_calls) == 1
-        expected = "pytest:tests/python/ -v --ignore=tests/python/e2e -m ready and cpu"
+        expected = [
+            "tests/python/",
+            "-v",
+            "--ignore=tests/python/e2e",
+            "-m",
+            "ready and cpu",
+        ]
         if coverage:
-            expected += " --cov=vllm_router --cov-report=xml --cov-report=term"
-        assert unit_calls[0] == expected
+            expected += ["--cov=vllm_router", "--cov-report=xml", "--cov-report=term"]
+        assert unit_calls == [expected]
     assert (tmp_path / "coverage.xml").exists() == (
         coverage and failed_stage != "python_dependencies"
     )
-    if failed_stage not in ("python_dependencies", "unit_tests"):
-        assert calls.index(unit_calls[0]) < calls.index("dependencies:python-acc")
-    assert [line for line in calls if line.startswith("cargo:")] == (
-        []
-        if failed_stage in ("python_dependencies", "unit_tests", "dependencies")
-        else ["cargo:build --bin vllm-router"]
-    )
-    pytest_calls = [
-        line for line in calls if line.startswith("pytest:") and "--ignore=" not in line
+    count = {
+        None: 3,
+        "python_dependencies": 0,
+        "unit_tests": 0,
+        "dependencies": 0,
+        "release_tests": 1,
+        "timing_tests": 2,
+        "build": 2,
+        "gdb_tests": 3,
+    }[failed_stage]
+    acceptance = [args for args in pytest_calls if "tests/python/e2e/acc" in args]
+    assert len(acceptance) == count
+    expected_selectors = [
+        "not requires_gdb and not timing_sensitive",
+        "timing_sensitive and not requires_gdb",
+        "requires_gdb",
     ]
-    if failed_stage in ("python_dependencies", "unit_tests", "dependencies", "build"):
-        assert not pytest_calls
-        assert not contents
-    else:
-        assert len(pytest_calls) == 1
-        assert calls.index(unit_calls[0]) < calls.index(pytest_calls[0])
-        arguments = pytest_calls[0].split()
-        assert "tests/python/e2e/acc" in arguments
-        assert not {"-m", "-k"}.intersection(arguments), (
-            "CI must include every GDB case"
+    for index, args in enumerate(acceptance):
+        assert args[args.index("-m") + 1] == expected_selectors[index]
+        assert "-k" not in args
+        assert ("-n" in args) == (index == 0)
+        if index == 0:
+            assert args[args.index("-n") + 1] == "4"
+        assert f"--basetemp={evidence / ['release', 'timing', 'gdb'][index]}" in args, (
+            f"Observed pytest arguments: {args!r}"
         )
-        assert arguments[arguments.index("-n") + 1] == "4"
-        assert not any(argument.startswith("--junitxml") for argument in arguments)
-        assert (evidence / "cases/router.log").stat().st_mode & 0o044 == 0o044
-        assert contents["cases/router.log"] == b"current run"
-        assert set(contents) == {"cases/router.log"}
+    expected_phases = ["release", "timing", "gdb"][:count]
+    assert set(contents) == {f"{phase}/router.log" for phase in expected_phases}
+    assert all(body == b"current run" for body in contents.values())
+    assert all(path.stat().st_mode & 0o044 == 0o044 for path in paths if path.is_file())
+    assert [line for line in calls if line.startswith("router:")] == [
+        f"router:{phase}:{tmp_path / 'target' / ('debug' if phase == 'gdb' else 'release') / 'vllm-router'}"
+        for phase in expected_phases
+    ]
+    assert [line for line in calls if line.startswith("cargo:")] == (
+        ["cargo:build --bin vllm-router"]
+        if failed_stage in (None, "build", "gdb_tests")
+        else []
+    )
+    if failed_stage in (None, "build", "gdb_tests"):
+        assert calls.index("cargo:build --bin vllm-router") > next(
+            index
+            for index, line in enumerate(calls)
+            if line.startswith("router:timing:")
+        )
+
+
+@pytest.mark.parametrize(
+    "enabled,build_id,expected",
+    [(None, None, 0), ("1", "test-build", 0), ("1", None, 1)],
+)
+def test_agent_hook_creates_host_artifacts_before_docker(
+    tmp_path, enabled, build_id, expected
+):
+    host = tmp_path / "host-artifacts"
+    script = (
+        (ROOT / ".buildkite/hooks/pre-command")
+        .read_text()
+        .replace("/tmp/kv-reliability", str(host))
+    )
+    environment = dict(os.environ)
+    for name in ["KV_RELIABILITY_ARTIFACTS", "BUILDKITE_BUILD_ID"]:
+        environment.pop(name, None)
+    if enabled is not None:
+        environment["KV_RELIABILITY_ARTIFACTS"] = enabled
+    if build_id is not None:
+        environment["BUILDKITE_BUILD_ID"] = build_id
+    result = subprocess.run(
+        [bash_executable(), "-c", script],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == expected, result.stderr
+    assert Path(f"{host}-test-build").exists() == (
+        enabled == "1" and build_id is not None
+    )
+    if enabled == "1" and build_id is not None:
+        assert Path(f"{host}-{build_id}").stat().st_uid == tmp_path.stat().st_uid
 
 
 def test_dependency_mode_installs_gdb_and_only_mock_python_requirements(tmp_path):

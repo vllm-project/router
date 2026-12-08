@@ -4,3 +4,4 @@
 .buildkite/ci_apt_packages.conf text eol=lf
 .pre-commit-config.yaml text eol=lf
 .gitattributes text eol=lf
+.buildkite/hooks/* text eol=lf

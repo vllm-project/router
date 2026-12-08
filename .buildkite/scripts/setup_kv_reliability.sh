@@ -30,7 +30,16 @@ prepare_kv_reliability() {
   # Install GDB and the mock dependencies after the general Python tests.
   # shellcheck disable=SC1091
   source .buildkite/scripts/install_packages.sh python-acc
-  # Build this checkout with symbols and the debug-only pause helpers for GDB.
+  # The general Python setup has already downloaded this build's release binary.
+  ROUTER_BIN="$(pwd)/target/release/vllm-router"
+  export ROUTER_BIN
+  test -x "${ROUTER_BIN}"
+}
+
+prepare_kv_reliability_debug() {
+  # Retain the build directory: GDB also needs Cargo's split DWARF files.
   cargo build --bin vllm-router
-  install -m 755 target/debug/vllm-router /tmp/venv/bin/vllm-router
+  ROUTER_BIN="$(pwd)/target/debug/vllm-router"
+  export ROUTER_BIN
+  test -x "${ROUTER_BIN}"
 }

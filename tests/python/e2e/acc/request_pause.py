@@ -138,7 +138,7 @@ class RequestPause:
             addresses = []
             for function in (
                 "vllm_router_debug_pause",
-                "vllm_router::vllm_router_debug_pause_point",
+                "vllm_router::debug_pause::vllm_router_debug_pause_point",
             ):
                 reply = self.command(
                     "-data-evaluate-expression " + json.dumps(f"(void *)'{function}'"),

@@ -125,6 +125,7 @@ def test_03_early_eof_retries_from_unapplied_event(acc_case):
     _restored(case)
 
 
+@pytest.mark.timing_sensitive
 def test_04_five_second_idle_timeout_preserves_progress(acc_case):
     case = acc_case
     missing, _, request = case.gap()
@@ -143,6 +144,7 @@ def test_04_five_second_idle_timeout_preserves_progress(acc_case):
     _restored(case)
 
 
+@pytest.mark.timing_sensitive
 def test_05_progress_renews_idle_deadline(acc_case):
     case = acc_case
     missing, trigger, request = case.gap()

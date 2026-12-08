@@ -62,14 +62,16 @@ steps:
           queue: "medium_cpu_queue_premerge"
 
       - label: ":python: Python Tests"
-        timeout_in_minutes: 15
+        timeout_in_minutes: 25
+        env:
+          KV_RELIABILITY_ARTIFACTS: "1"
         plugins:
           - docker#v5.11.0:
               image: "$RUST_IMAGE"
               workdir: /workdir
               volumes:
                 - ".:/workdir"
-                - "/tmp/kv-reliability/$BUILDKITE_BUILD_ID:/tmp/kv-reliability"
+                - "/tmp/kv-reliability-$BUILDKITE_BUILD_ID:/tmp/kv-reliability"
               add-caps:
                 - SYS_PTRACE
               environment:
@@ -85,10 +87,15 @@ steps:
                   pytest tests/python/ -v --ignore=tests/python/e2e -m "ready and cpu" --cov=vllm_router --cov-report=xml --cov-report=term
                   prepare_kv_reliability
                   pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v -n 4 \
-                    --basetemp=/tmp/kv-reliability/cases
+                    -m "not requires_gdb and not timing_sensitive" --basetemp=/tmp/kv-reliability/release
+                  pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v \
+                    -m "timing_sensitive and not requires_gdb" --basetemp=/tmp/kv-reliability/timing
+                  prepare_kv_reliability_debug
+                  pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v \
+                    -m requires_gdb --basetemp=/tmp/kv-reliability/gdb
         artifact_paths:
           - "coverage.xml"
-          - "/tmp/kv-reliability/$BUILDKITE_BUILD_ID/**/*"
+          - "/tmp/kv-reliability-$BUILDKITE_BUILD_ID/**/*"
         agents:
           queue: "medium_cpu_queue_premerge"
 

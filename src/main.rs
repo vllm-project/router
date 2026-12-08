@@ -1,5 +1,8 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+#[cfg(debug_assertions)]
+mod debug_pause;
+
 use clap::{ArgAction, Parser, ValueEnum};
 use std::collections::HashMap;
 use vllm_router_rs::config::{
@@ -777,25 +780,9 @@ impl CliArgs {
     }
 }
 
-// GDB timing tests pause inside a task. Hand its scheduler core to Tokio
-// before stopping, so I/O and queued KV events can run on other workers.
-// These functions are absent from release builds and are never called by
-// normal request handling.
-#[cfg(debug_assertions)]
-#[no_mangle]
-pub extern "C" fn vllm_router_debug_pause() {
-    tokio::task::block_in_place(vllm_router_debug_pause_point);
-}
-
-#[cfg(debug_assertions)]
-#[inline(never)]
-fn vllm_router_debug_pause_point() {
-    std::hint::black_box(());
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(debug_assertions)]
-    std::hint::black_box(vllm_router_debug_pause as extern "C" fn());
+    debug_pause::retain_symbols();
     dotenvy::dotenv().ok();
     println!("DEBUG: Main function started");
 
