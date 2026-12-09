@@ -1,4 +1,6 @@
 use crate::core::Worker;
+use crate::kv_index::observation::KvRouteAttempt;
+use crate::kv_index::KvRoutePrediction;
 use crate::policies::{
     AffinityKey, AffinityRecord, PdWorkPrices, PrefillWorkEstimate, RequestHeaders,
     ValidatedWorkPrices,
@@ -170,6 +172,7 @@ pub(super) type Loads = HashMap<(Stage, PdEndpoint), PdLoadSample>;
 #[derive(Debug, Clone)]
 pub struct PdPrefillInput {
     pub prompts: Option<Arc<[Vec<u32>]>>,
+    pub(crate) image: Option<crate::kv_index::request_hash::ImagePrefix>,
     pub allow_credit: bool,
     pub fallback_reason: Option<&'static str>,
 }
@@ -236,6 +239,13 @@ impl PdRequestContext<'_> {
         }
     }
 
+    pub(super) fn prefill_prediction(&self, worker_url: &str) -> Option<KvRoutePrediction> {
+        match self.prefill_pricing {
+            Some(StagePricing::Validated(prices)) => prices.prefill_prediction(worker_url),
+            _ => None,
+        }
+    }
+
     pub(super) fn marginal_decode_context(&self) -> Option<&HashMap<String, u64>> {
         match self.decode_pricing {
             Some(StagePricing::Validated(prices)) => Some(prices.tokens()),
@@ -280,6 +290,25 @@ pub struct PdLoadManager {
 }
 
 impl PdLoadManager {
+    /// Prefill request counts for these workers, copied under the admission lock.
+    ///
+    /// Program prefill calls this before policy selection. Discovery rebuilds
+    /// the worker object every turn, so the object-local counter is not the
+    /// in-flight signal.
+    pub(super) fn prefill_loads(&self, workers: &[Arc<dyn Worker>]) -> Vec<usize> {
+        let loads = self.loads.lock();
+        workers
+            .iter()
+            .map(|worker| {
+                loads
+                    .get(&(Stage::Prefill, PdEndpoint::for_worker(worker.as_ref())))
+                    .copied()
+                    .unwrap_or_default()
+                    .occupancy(Stage::Prefill)
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn snapshot(&self) -> Loads {
@@ -297,7 +326,10 @@ impl PdLoadManager {
         &self,
         select: impl FnOnce(&Loads) -> Option<PdSelection>,
     ) -> Option<(PdSelection, PdAttempt)> {
-        self.admit_inner(select, true)
+        self.admit_with(
+            |loads| select(loads).map(|selection| (selection, None)),
+            true,
+        )
     }
 
     /// Admission with Decode occupancy charged now or left to the deferred
@@ -306,32 +338,11 @@ impl PdLoadManager {
     /// whole pool to request counts for the length of every probe.
     pub(super) fn admit_with(
         &self,
-        select: impl FnOnce(&Loads) -> Option<PdSelection>,
+        select: impl FnOnce(&Loads) -> Option<(PdSelection, Option<KvRoutePrediction>)>,
         reserve_decode: bool,
     ) -> Option<(PdSelection, PdAttempt)> {
-        self.admit_inner(select, reserve_decode)
-    }
-
-    /// Admit the Prefill stage only and leave the Decode commitment open.
-    ///
-    /// The supplied selection still carries a Decode decision, but it is
-    /// provisional: it takes no affinity binding and nothing is charged for it
-    /// until [`Self::commit_decode`] runs. A provisional pick must therefore
-    /// never be dispatched.
-    pub(super) fn admit_deferred(
-        &self,
-        select: impl FnOnce(&Loads) -> Option<PdSelection>,
-    ) -> Option<(PdSelection, PdAttempt)> {
-        self.admit_inner(select, false)
-    }
-
-    fn admit_inner(
-        &self,
-        select: impl FnOnce(&Loads) -> Option<PdSelection>,
-        charge_decode: bool,
-    ) -> Option<(PdSelection, PdAttempt)> {
         let mut loads = self.loads.lock();
-        let selection = select(&loads)?;
+        let (selection, prediction) = select(&loads)?;
         let prefill = &selection.prefill;
         let decode = &selection.decode;
         let prompt = prompt_tokens(prefill);
@@ -347,7 +358,7 @@ impl PdLoadManager {
         }
         p.publish(Stage::Prefill, &prefill.endpoint);
         let now = std::time::Instant::now();
-        let (decode_endpoint, affinity, decode_state, pending_since) = if charge_decode {
+        let (decode_endpoint, affinity, decode_state, pending_since) = if reserve_decode {
             let d = loads
                 .entry((Stage::Decode, decode.endpoint.clone()))
                 .or_default();
@@ -372,6 +383,7 @@ impl PdLoadManager {
             prefill: selection.prefill.endpoint.clone(),
             prefill_worker: Mutex::new(None),
             decode_worker: Mutex::new(None),
+            observation: KvRouteAttempt::for_http(prediction, &prefill.endpoint.http_url),
             prefill_tokens: selection.prefill.new_prefill_tokens,
             decode_prompt_tokens: prompt,
             state: Mutex::new(AttemptState {
@@ -383,6 +395,18 @@ impl PdLoadManager {
             }),
         }));
         Some((selection, attempt))
+    }
+
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) fn admit_deferred(
+        &self,
+        select: impl FnOnce(&Loads) -> Option<PdSelection>,
+    ) -> Option<(PdSelection, PdAttempt)> {
+        self.admit_with(
+            |loads| select(loads).map(|selection| (selection, None)),
+            false,
+        )
     }
 
     /// Charge and bind the Decode stage chosen at dispatch time.
@@ -456,11 +480,11 @@ impl PdLoadManager {
             prefill_worker: Mutex::new(None),
             decode_worker: Mutex::new(None),
             prefill_tokens: None,
+            observation: None,
             // The prompt length is unknown here, so the Decode charge is
             // unknown too and the pool stays on request counts for this
             // attempt.
             decode_prompt_tokens: None,
-
             state: Mutex::new(AttemptState {
                 prefill: true,
                 decode: DecodeState::Pending,
@@ -496,6 +520,7 @@ struct AttemptState {
 }
 
 struct AttemptInner {
+    observation: Option<Arc<KvRouteAttempt>>,
     admitted_at: std::time::Instant,
     loads: Arc<Mutex<Loads>>,
     prefill: PdEndpoint,
@@ -669,6 +694,9 @@ impl Drop for DecodeBodyGuard {
 }
 
 impl PdAttempt {
+    pub(super) fn kv_observation(&self) -> Option<&Arc<KvRouteAttempt>> {
+        self.0.observation.as_ref()
+    }
     pub(super) fn attach_workers(
         &self,
         prefill_worker: Arc<dyn Worker>,

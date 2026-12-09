@@ -26,10 +26,11 @@ PREFILL_HTTP_PORT=${PREFILL_HTTP_PORT:-18420}
 PREFILL_GRPC_PORT=${PREFILL_GRPC_PORT:-55420}
 DECODE_HTTP_PORT=${DECODE_HTTP_PORT:-18421}
 DECODE_GRPC_PORT=${DECODE_GRPC_PORT:-55421}
-# vLLM adds the data-parallel rank to the side-channel port, so keep the
-# prefill and decode ranges apart.
-PREFILL_SIDE_PORT=${PREFILL_SIDE_PORT:-58620}
-DECODE_SIDE_PORT=${DECODE_SIDE_PORT:-58640}
+# vLLM adds the data-parallel rank to the side-channel port. Keep the ranges
+# apart and below Linux's default ephemeral range (32768-60999), so startup
+# connections do not consume a port before its NIXL listener is ready.
+PREFILL_SIDE_PORT=${PREFILL_SIDE_PORT:-28620}
+DECODE_SIDE_PORT=${DECODE_SIDE_PORT:-28640}
 ROUTER_PORT=${ROUTER_PORT:-30420}
 UCX_TLS=${UCX_TLS:-all}
 NUM_REQUESTS=${NUM_REQUESTS:-20}
@@ -150,16 +151,33 @@ for gpu in "${prefill_gpu_list[@]}" "${decode_gpu_list[@]}"; do
   fi
 done
 
-for port in \
-  "$PREFILL_HTTP_PORT" "$PREFILL_GRPC_PORT" "$PREFILL_SIDE_PORT" \
-  "$DECODE_HTTP_PORT" "$DECODE_GRPC_PORT" "$DECODE_SIDE_PORT" \
-  "$ROUTER_PORT"
-do
-  if port_busy "$port"; then
-    echo "port ${port} is already in use" >&2
-    exit 1
-  fi
+ports=(
+  "$PREFILL_HTTP_PORT" "$PREFILL_GRPC_PORT"
+  "$DECODE_HTTP_PORT" "$DECODE_GRPC_PORT" "$ROUTER_PORT"
+)
+for ((rank = 0; rank < INTRA_NODE_DP_SIZE; rank++)); do
+  ports+=("$((PREFILL_SIDE_PORT + rank))" "$((DECODE_SIDE_PORT + rank))")
 done
+# A TCP connection probe misses bound sockets that are not listening yet.
+# Hold exclusive bind probes together to reject pending listeners (even with
+# SO_REUSEADDR) and overlapping configured ranges too.
+python3 - "${ports[@]}" <<'PY'
+from contextlib import ExitStack
+import socket
+import sys
+
+with ExitStack() as probes:
+    for port in sys.argv[1:]:
+        sock = probes.enter_context(socket.socket())
+        try:
+            port_number = int(port)
+            if not 1 <= port_number <= 65535:
+                raise ValueError("expected a port in 1..65535")
+            sock.bind(("127.0.0.1", port_number))
+            sock.listen(1)
+        except (OSError, OverflowError, ValueError) as error:
+            sys.exit(f"port {port} is unavailable: {error}")
+PY
 
 if [[ -n "${ROUTER_BIN:-}" ]]; then
   ROUTER="$ROUTER_BIN"

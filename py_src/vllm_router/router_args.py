@@ -31,6 +31,8 @@ class RouterArgs:
     kv_penalty_external: float = 0.6
     kv_penalty_disk: float = 0.3
     kv_aware_session_affinity_ttl_secs: Optional[int] = None
+    session_affinity: str = "off"
+    session_affinity_ttl_secs: int = 7200
     kv_event_source: List[str] = dataclasses.field(default_factory=list)
     kv_event_replay_source: List[str] = dataclasses.field(default_factory=list)
     kv_event_block_size: int = 16
@@ -66,7 +68,7 @@ class RouterArgs:
     bootstrap_port_annotation: str = "vllm.ai/bootstrap-port"
     # ZMQ service discovery address for vLLM PD mode
     vllm_discovery_address: Optional[str] = None
-    # KV connector for PD disaggregation (nixl pull-based or mooncake push-based)
+    # KV connector for PD disaggregation.
     kv_connector: str = "nixl"
     # Explicit Program-level scheduling switch and optional JSON overrides.
     enable_program_scheduling: bool = False
@@ -107,6 +109,9 @@ class RouterArgs:
     cb_timeout_duration_secs: int = 60
     cb_window_duration_secs: int = 120
     disable_circuit_breaker: bool = False
+    # Last so existing positional RouterArgs(...) calls keep their binding;
+    # dataclass kw_only needs Python 3.10 and this package supports 3.8.
+    prefix_preparation_timeout_ms: int = 1000
 
     @staticmethod
     def add_cli_args(
@@ -177,6 +182,7 @@ class RouterArgs:
                 "power_of_two",
                 "consistent_hash",
                 "sticky_least_loaded",
+                "least_load",
             ],
             help="Load balancing policy to use. In PD mode, prefill and decode inherit this policy unless overridden",
         )
@@ -192,6 +198,7 @@ class RouterArgs:
                 "power_of_two",
                 "consistent_hash",
                 "sticky_least_loaded",
+                "least_load",
             ],
             help="Specific policy for prefill nodes in PD mode. If not specified, uses the main policy",
         )
@@ -207,6 +214,7 @@ class RouterArgs:
                 "power_of_two",
                 "consistent_hash",
                 "sticky_least_loaded",
+                "least_load",
             ],
             help="Specific policy for decode nodes in PD mode. Defaults to --policy",
         )
@@ -243,6 +251,31 @@ class RouterArgs:
             "(1-31536000). P/D uses decode-only soft affinity based on pending "
             "plus active decode requests. Prefill remains token-cost based. "
             "Omit to disable affinity.",
+        )
+        parser.add_argument(
+            f"--{prefix}session-affinity",
+            type=str,
+            default=RouterArgs.session_affinity,
+            choices=["off", "hard"],
+            help="Pin a session to the worker that served it. 'off' leaves "
+            "current launch lines unchanged. 'hard' never moves a pin because "
+            "of load. kv_aware, sticky_least_loaded, consistent_hash, and "
+            "rendezvous_hash keep their own placement.",
+        )
+        parser.add_argument(
+            f"--{prefix}session-affinity-ttl-secs",
+            type=int,
+            default=RouterArgs.session_affinity_ttl_secs,
+            help="Idle seconds before a hard session pin is forgotten (1-31536000).",
+        )
+        parser.add_argument(
+            f"--{prefix}prefix-preparation-timeout-ms",
+            type=int,
+            default=RouterArgs.prefix_preparation_timeout_ms,
+            help="Deadline in milliseconds (1-60000, default 1000) shared by one "
+            "request's candidate HTTP workers to prepare token IDs (/render or "
+            "/tokenize), used by cache_aware and kv_aware. A worker that has not "
+            "answered by then has no prepared tokens for that request.",
         )
         parser.add_argument(
             f"--{prefix}kv-event-source",
@@ -481,10 +514,11 @@ class RouterArgs:
             f"--{prefix}kv-connector",
             type=str,
             default=RouterArgs.kv_connector,
-            choices=["nixl", "mooncake", "moriio"],
+            choices=["nixl", "mooncake", "mooncake-v2", "moriio"],
             help="KV connector type for PD disaggregation. 'nixl' (default) uses NIXL's "
             "pull-based KV transfer; 'mooncake' uses Mooncake's push-based protocol "
             "(queries each prefill node's bootstrap server for engine_id per DP rank); "
+            "'mooncake-v2' uses vLLM-Ascend MooncakeConnectorV2 in pull mode. "
             "'moriio' uses the MoRI-IO connector (either READ or WRITE modes).",
         )
         # Prometheus configuration
@@ -682,6 +716,15 @@ class RouterArgs:
         ):
             raise ValueError(
                 "kv_aware_session_affinity_ttl_secs must be between 1 and 31536000"
+            )
+        if self.session_affinity == "hard" and not (
+            1 <= self.session_affinity_ttl_secs <= 31_536_000
+        ):
+            raise ValueError("session_affinity_ttl_secs must be between 1 and 31536000")
+
+        if not 1 <= self.prefix_preparation_timeout_ms <= 60_000:
+            raise ValueError(
+                "prefix_preparation_timeout_ms must be between 1 and 60000"
             )
 
         if self.wasm_middleware_sha256 and not self.wasm_middleware:
