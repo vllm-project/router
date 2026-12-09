@@ -606,11 +606,14 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         // Preserve legacy selection without adding a reservation or a second
         // load check. Only the atomic admission hook rechecks after preparation.
         let text = request_text.unwrap_or("");
-        let tree = self
-            .trees
-            .entry(model_id.to_owned())
-            .or_insert_with(|| Arc::new(Tree::new()))
-            .clone();
+        let tree = match self.trees.get(model_id) {
+            Some(entry) => entry.value().clone(),
+            None => self
+                .trees
+                .entry(model_id.to_owned())
+                .or_insert_with(|| Arc::new(Tree::new()))
+                .clone(),
+        };
         let affinity = tree.prefix_match_with_counts(text);
         let (idx, stale) = self.choose_from_affinity(workers, &healthy, Some(&affinity), text)?;
         if stale {

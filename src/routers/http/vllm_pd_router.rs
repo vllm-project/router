@@ -6456,7 +6456,7 @@ mod tests {
         }
     }
 
-    async fn discovered_cache_aware_router() -> VllmPDRouter {
+    async fn cache_aware_router() -> VllmPDRouter {
         use crate::policies::{CacheAwareConfig, CacheAwarePolicy};
 
         let ctx = Arc::new(
@@ -6475,7 +6475,11 @@ mod tests {
                 eviction_interval_secs: 0,
                 ..Default::default()
             })));
-        let mut router = VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap();
+        VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap()
+    }
+
+    async fn discovered_cache_aware_router() -> VllmPDRouter {
+        let mut router = cache_aware_router().await;
         router.use_discovery = true;
         for (role, service) in [
             ("prefill", ServiceType::Prefill),
@@ -6573,6 +6577,71 @@ mod tests {
             assert_ne!(pick().url(), busy.url());
         }
         drop(held);
+    }
+
+    // Static pools charge pd_load and the worker counter together, so the
+    // projected load is the count the policy already saw.
+    #[tokio::test]
+    async fn test_static_program_prefill_load_matches_worker_counter() {
+        let router = cache_aware_router().await;
+        let prefills: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://prefill-{i}:8000"),
+                    WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://decode-0:8000".to_string(),
+            WorkerType::Decode,
+        ));
+        for worker in &prefills {
+            router.pd_router.worker_registry.register(worker.clone());
+        }
+        router.pd_router.worker_registry.register(decode.clone());
+        router
+            .policy_registry
+            .get_prefill_policy()
+            .init_workers(&prefills);
+        let request =
+            json!({"model": "m", "prompt": "the same long shared system prompt ".repeat(8)});
+        let pick = || {
+            let candidates = router.program_prefill_candidates().unwrap();
+            router
+                .select_program_prefill(&candidates, &request, "/v1/completions", None)
+                .unwrap()
+                .1
+        };
+        let counter_and_ledger = || {
+            let workers = router.pd_router.worker_registry.get_prefill_workers();
+            let ledger = router.pd_router.pd_load.prefill_loads(&workers);
+            workers
+                .iter()
+                .map(|worker| worker.load())
+                .zip(ledger)
+                .collect::<Vec<_>>()
+        };
+
+        let busy = pick();
+        let held: Vec<_> = (0..40)
+            .map(|_| {
+                router
+                    .pd_router
+                    .pd_load
+                    .admit_bound(busy.clone(), decode.clone())
+            })
+            .collect();
+        let loads = counter_and_ledger();
+        assert!(loads.iter().all(|(counter, ledger)| counter == ledger));
+        assert!(loads.contains(&(40, 40)));
+        for _ in 0..20 {
+            assert_ne!(pick().url(), busy.url());
+        }
+        drop(held);
+        assert!(counter_and_ledger().iter().all(|&loads| loads == (0, 0)));
     }
 
     #[test]
