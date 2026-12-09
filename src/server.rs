@@ -1171,7 +1171,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         crate::core::worker_canary::WorkerCanary::start(
             app_context.worker_registry.clone(),
             canary_interval,
-            Duration::from_secs(config.router_config.health_check.timeout_secs.max(1)),
+            &config.router_config.health_check,
         )?
     } else {
         None

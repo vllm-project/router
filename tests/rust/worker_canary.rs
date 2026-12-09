@@ -31,7 +31,7 @@ impl Drop for RouterProcess {
     }
 }
 
-type Reply = oneshot::Sender<Response>;
+type ProbeCall = (Value, oneshot::Sender<Response>);
 
 fn one_token() -> Response {
     Json(json!({
@@ -80,12 +80,10 @@ async fn worker_canary_cli_controls_readiness_after_threshold_and_exports_result
             .route(
                 "/v1/completions",
                 post(
-                    |State(calls): State<mpsc::Sender<Reply>>, Json(body): Json<Value>| async move {
-                        assert_eq!(body["max_tokens"], 1);
-                        assert_eq!(body["stream"], false);
-                        assert!(body.get("kv_transfer_params").is_none());
+                    |State(calls): State<mpsc::Sender<ProbeCall>>,
+                     Json(body): Json<Value>| async move {
                         let (tx, rx) = oneshot::channel();
-                        calls.send(tx).await.unwrap();
+                        calls.send((body, tx)).await.unwrap();
                         rx.await
                             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
                     },
@@ -170,7 +168,15 @@ async fn worker_canary_cli_controls_readiness_after_threshold_and_exports_result
             (one_token(), 2., 2., false),
             (one_token(), 3., 2., true),
         ] {
-            pending.recv().await.unwrap().send(response).unwrap();
+            let (mut body, reply) = pending.recv().await.unwrap();
+            // A generic Completions backend may reject unknown fields. Apart
+            // from the optional model, the entire request uses this shape.
+            body.as_object_mut().unwrap().remove("model");
+            assert_eq!(
+                body,
+                json!({"prompt":"hi","max_tokens":1,"temperature":0,"stream":false})
+            );
+            reply.send(response).unwrap();
             loop {
                 let scrape = client
                     .get(&metrics_url)

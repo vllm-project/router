@@ -89,7 +89,7 @@ pub fn init_metrics() {
     );
     describe_gauge!(
         "vllm_router_worker_idle_seconds",
-        "Oldest Router-observed idle HTTP worker eligible for generation checks, in seconds"
+        "Longest Router-observed idle duration among workers eligible for generation checks, in seconds"
     );
     // Worker metrics
     describe_gauge!(

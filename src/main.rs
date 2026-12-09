@@ -912,15 +912,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn worker_canary_cli_defaults_off_and_accepts_opt_in() {
+    fn worker_canary_cli_defaults_off() {
         assert_eq!(
             CliArgs::parse_from(["vllm-router"]).worker_canary_interval_secs,
             0
-        );
-        assert_eq!(
-            CliArgs::parse_from(["vllm-router", "--worker-canary-interval-secs", "7"])
-                .worker_canary_interval_secs,
-            7
         );
     }
 

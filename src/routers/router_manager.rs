@@ -6,8 +6,7 @@
 
 use crate::config::RouterConfig;
 use crate::core::{
-    BasicWorker, CircuitBreakerConfig, HealthConfig, Worker, WorkerFactory, WorkerRegistry,
-    WorkerType,
+    BasicWorker, CircuitBreakerConfig, Worker, WorkerFactory, WorkerRegistry, WorkerType,
 };
 use crate::policies::kv_aware_ops;
 use crate::protocols::spec::{
@@ -263,17 +262,9 @@ impl RouterManager {
                 CircuitBreakerConfig::default(),
             ),
             _ => {
-                let health = &self.config.health_check;
                 let worker = BasicWorker::new(config.url.clone(), WorkerType::Regular)
                     .with_labels(labels.clone())
-                    .with_circuit_breaker_config(CircuitBreakerConfig::default())
-                    .with_health_config(HealthConfig {
-                        timeout_secs: health.timeout_secs,
-                        check_interval_secs: health.check_interval_secs,
-                        endpoint: health.endpoint.clone(),
-                        failure_threshold: health.failure_threshold,
-                        success_threshold: health.success_threshold,
-                    });
+                    .with_circuit_breaker_config(CircuitBreakerConfig::default());
                 let dp_size = self.config.intra_node_data_parallel_size;
                 // IGW does not create rank-pinned instances here. Keep the
                 // configured size so an unpinned group cannot be probed.

@@ -23,11 +23,28 @@ use tokio::{
 use super::{
     worker::UNLABELED_WORKER_MODEL_ID, ConnectionMode, Worker, WorkerId, WorkerRegistry, WorkerType,
 };
-use crate::metrics::RouterMetrics;
+use crate::{config::types::HealthCheckConfig, metrics::RouterMetrics};
 
 const CONCURRENCY: usize = 4;
 const RESPONSE_LIMIT_BYTES: usize = 64 * 1024;
 const UNSUPPORTED_REPROBE_FACTOR: u32 = 8;
+
+#[derive(Clone, Copy)]
+struct ProbeConfig {
+    timeout: Duration,
+    failure_threshold: u32,
+    success_threshold: u32,
+}
+
+impl From<&HealthCheckConfig> for ProbeConfig {
+    fn from(health: &HealthCheckConfig) -> Self {
+        Self {
+            timeout: Duration::from_secs(health.timeout_secs.max(1)),
+            failure_threshold: health.failure_threshold.max(1),
+            success_threshold: health.success_threshold.max(1),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 #[doc(hidden)]
@@ -53,6 +70,8 @@ struct CanarySlot {
 #[derive(Debug)]
 struct EndpointTraffic {
     users: usize,
+    // A request that enters and drains during a probe still invalidates it.
+    // This is shared across registrations that point to the same endpoint.
     revision: u64,
     idle_since: Instant,
 }
@@ -233,7 +252,7 @@ struct Probe {
 }
 
 impl Probe {
-    fn apply(&self, worker: &dyn Worker, result: ResultKind) -> ResultKind {
+    fn apply(&self, worker: &dyn Worker, config: ProbeConfig, result: ResultKind) -> ResultKind {
         let mut slot = self.state.inner.slot.lock();
         let CanarySlot {
             endpoint,
@@ -249,7 +268,6 @@ impl Probe {
         {
             return ResultKind::Superseded;
         }
-        let health = &worker.metadata().health_config;
         let was_healthy = self.state.healthy();
         let mut healthy = was_healthy;
         match result {
@@ -258,7 +276,7 @@ impl Probe {
                 state.unsupported = false;
                 state.failures = 0;
                 state.successes = state.successes.saturating_add(1);
-                if state.successes >= health.success_threshold.max(1) {
+                if state.successes >= config.success_threshold {
                     healthy = true;
                 }
             }
@@ -271,7 +289,7 @@ impl Probe {
             _ if state.verified => {
                 state.successes = 0;
                 state.failures = state.failures.saturating_add(1);
-                if state.failures >= health.failure_threshold.max(1) {
+                if state.failures >= config.failure_threshold {
                     healthy = false;
                 }
             }
@@ -336,9 +354,9 @@ impl ResultKind {
     }
 }
 
-/// Retain only a weak reference to traffic from removed registrations.
-/// A removed worker is never probed and its credentials and verdicts are
-/// not retained here. The weak entry expires once existing owners release it.
+/// A URL can be re-added before a response from its removed worker drains.
+/// Carry only a weak reference to that endpoint's traffic, never the worker,
+/// credentials or probe verdict. The entry expires when existing owners drop it.
 #[derive(Debug, Default)]
 pub(crate) struct RetiredTraffic(HashMap<String, Weak<Mutex<EndpointTraffic>>>);
 
@@ -392,9 +410,7 @@ async fn generate(client: &reqwest::Client, worker: &dyn Worker, timeout: Durati
         "prompt": "hi",
         "max_tokens": 1,
         "temperature": 0,
-        "stream": false,
-        "ignore_eos": true,
-        "return_token_ids": true
+        "stream": false
     });
     if worker.model_id() != UNLABELED_WORKER_MODEL_ID {
         payload["model"] = json!(worker.model_id());
@@ -482,12 +498,13 @@ impl WorkerCanary {
     pub(crate) fn start(
         registry: Arc<WorkerRegistry>,
         interval: Duration,
-        timeout: Duration,
+        health: &HealthCheckConfig,
     ) -> io::Result<Option<Self>> {
         if interval.is_zero() {
             return Ok(None);
         }
         Self::validate_interval(interval)?;
+        let config = ProbeConfig::from(health);
         // Generation evidence must come from the registered endpoint, not
         // another URL reached through the shared Router client's redirects.
         let client = reqwest::Client::builder()
@@ -495,7 +512,7 @@ impl WorkerCanary {
             // Idle probes should not reuse a connection the engine may
             // already have closed since the last sweep.
             .pool_max_idle_per_host(0)
-            .connect_timeout(timeout)
+            .connect_timeout(config.timeout)
             .tcp_nodelay(true)
             .build()
             .map_err(io::Error::other)?;
@@ -505,7 +522,7 @@ impl WorkerCanary {
         let (stop, stopped) = watch::channel(());
         let task = tokio::spawn(async move {
             let metric = gauge!("vllm_router_worker_idle_seconds");
-            run_sweeps(&registry, &client, interval, timeout, &metric, stopped).await;
+            run_sweeps(&registry, &client, interval, config, &metric, stopped).await;
             registry.disable_canary();
             metric.set(0.);
         });
@@ -522,7 +539,7 @@ async fn run_sweeps(
     registry: &WorkerRegistry,
     client: &reqwest::Client,
     interval: Duration,
-    timeout: Duration,
+    config: ProbeConfig,
     metric: &metrics::Gauge,
     mut stopped: watch::Receiver<()>,
 ) {
@@ -538,7 +555,7 @@ async fn run_sweeps(
         tokio::select! {
             biased;
             _ = stopped.changed() => break,
-            _ = sweep(registry, client, interval, timeout, metric) => {}
+            _ = sweep(registry, client, interval, config, metric) => {}
         }
     }
 }
@@ -547,7 +564,7 @@ async fn sweep(
     registry: &WorkerRegistry,
     client: &reqwest::Client,
     interval: Duration,
-    timeout: Duration,
+    config: ProbeConfig,
     metric: &metrics::Gauge,
 ) {
     registry.prune_retired_canary_traffic();
@@ -560,7 +577,7 @@ async fn sweep(
     metric.set(oldest);
     stream::iter(workers)
         .for_each_concurrent(CONCURRENCY, |(id, worker)| async move {
-            run_one(registry, client, &id, &worker, interval, timeout).await;
+            run_one(registry, client, &id, &worker, interval, config).await;
         })
         .await;
 }
@@ -571,7 +588,7 @@ async fn run_one(
     id: &WorkerId,
     worker: &Arc<dyn Worker>,
     interval: Duration,
-    timeout: Duration,
+    config: ProbeConfig,
 ) {
     let Some(mut probe) = worker
         .canary_state()
@@ -585,11 +602,11 @@ async fn run_one(
     let result = tokio::select! {
         biased;
         _ = probe.cancel.changed() => return,
-        result = generate(client, worker.as_ref(), timeout) => result,
+        result = generate(client, worker.as_ref(), config.timeout) => result,
     };
     registry.with_registered_worker(id, worker, || {
         let was_healthy = worker.is_healthy();
-        let result = probe.apply(worker.as_ref(), result);
+        let result = probe.apply(worker.as_ref(), config, result);
         if worker.is_healthy() != was_healthy {
             registry.notify_worker_state_change();
         }
@@ -629,28 +646,27 @@ mod tests {
     impl Mock {
         async fn start() -> Self {
             let (send, calls) = mpsc::channel(16);
+            let completion = post(
+                |State(send): State<mpsc::Sender<Call>>,
+                 headers: HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    let (reply, response) = oneshot::channel();
+                    send.send(Call {
+                        headers,
+                        body,
+                        reply,
+                    })
+                    .await
+                    .unwrap();
+                    response
+                        .await
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                },
+            );
             let app = Router::new()
                 .route("/health", get(|| async { StatusCode::OK }))
-                .route(
-                    "/v1/completions",
-                    post(
-                        |State(send): State<mpsc::Sender<Call>>,
-                         headers: HeaderMap,
-                         Json(body): Json<Value>| async move {
-                            let (reply, response) = oneshot::channel();
-                            send.send(Call {
-                                headers,
-                                body,
-                                reply,
-                            })
-                            .await
-                            .unwrap();
-                            response.await.unwrap_or_else(|_| {
-                                StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                            })
-                        },
-                    ),
-                )
+                .route("/v1/completions", completion.clone())
+                .route("/custom-generation", completion)
                 .with_state(send);
             let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
@@ -659,10 +675,7 @@ mod tests {
         }
 
         fn regular(&self) -> Arc<dyn Worker> {
-            Arc::new(
-                BasicWorker::new(self.url.clone(), WorkerType::Regular)
-                    .with_health_config(test_config()),
-            )
+            Arc::new(BasicWorker::new(self.url.clone(), WorkerType::Regular))
         }
     }
 
@@ -672,8 +685,9 @@ mod tests {
         }
     }
 
-    fn test_config() -> HealthConfig {
-        HealthConfig {
+    fn test_config(timeout_secs: u64) -> HealthCheckConfig {
+        HealthCheckConfig {
+            timeout_secs,
             failure_threshold: 2,
             success_threshold: 2,
             ..Default::default()
@@ -682,7 +696,7 @@ mod tests {
 
     fn served_one_token() -> Response {
         Json(json!({
-            "choices": [{"text":" x","token_ids":[42],"finish_reason":"length"}],
+            "choices": [{"text":" x","finish_reason":"length"}],
             "usage": {"completion_tokens":1}
         }))
         .into_response()
@@ -703,14 +717,10 @@ mod tests {
                 id,
                 worker,
                 Duration::ZERO,
-                Duration::from_secs(5),
+                ProbeConfig::from(&test_config(5)),
             ),
             async {
                 let call = mock.calls.recv().await.unwrap();
-                assert!(!call.headers.contains_key("authorization"));
-                assert_eq!(call.body["max_tokens"], 1);
-                assert_eq!(call.body["stream"], false);
-                assert!(call.body.get("kv_transfer_params").is_none());
                 call.reply.send(response).unwrap();
             }
         );
@@ -757,11 +767,10 @@ mod tests {
                     &id,
                     &worker,
                     interval,
-                    Duration::from_secs(3)
+                    ProbeConfig::from(&test_config(3))
                 ),
                 async {
                     let call = mock.calls.recv().await.unwrap();
-                    assert_eq!(call.body["max_tokens"], 1);
                     call.reply.send(served_one_token()).unwrap();
                 }
             );
@@ -788,7 +797,7 @@ mod tests {
             let client = reqwest::Client::new();
 
             assert!(
-                WorkerCanary::start(registry.clone(), Duration::ZERO, Duration::from_secs(1),)
+                WorkerCanary::start(registry.clone(), Duration::ZERO, &test_config(1),)
                     .unwrap()
                     .is_none()
             );
@@ -798,7 +807,7 @@ mod tests {
                 &id,
                 &worker,
                 Duration::ZERO,
-                Duration::from_secs(1),
+                ProbeConfig::from(&test_config(1)),
             )
             .await;
             assert!(mock.calls.try_recv().is_err());
@@ -849,6 +858,8 @@ mod tests {
                 worker.check_health_async().await.unwrap();
                 assert!(!worker.is_healthy());
             }
+            // Generation may recover first; it cannot clear passive health.
+            worker.set_healthy(false);
             for attempt in 0..2 {
                 probe_and_reply(
                     &registry,
@@ -859,8 +870,11 @@ mod tests {
                     served_one_token(),
                 )
                 .await;
-                assert_eq!(worker.is_healthy(), attempt == 1);
+                assert_eq!(worker.canary_state().unwrap().healthy(), attempt == 1);
+                assert!(!worker.is_healthy());
             }
+            worker.check_health_async().await.unwrap();
+            assert!(worker.is_healthy());
             assert_eq!(worker.load(), 0);
             assert_eq!(worker.processed_requests(), 0);
         })
@@ -903,7 +917,7 @@ mod tests {
                 &id,
                 &worker,
                 Duration::ZERO,
-                Duration::from_secs(5),
+                ProbeConfig::from(&test_config(5)),
             )
             .await;
             assert!(mock.calls.try_recv().is_err());
@@ -918,7 +932,7 @@ mod tests {
                         &id,
                         &worker,
                         Duration::ZERO,
-                        Duration::from_secs(10),
+                        ProbeConfig::from(&test_config(10)),
                     )
                     .await;
                 })
@@ -931,7 +945,7 @@ mod tests {
                 &id,
                 &worker,
                 Duration::ZERO,
-                Duration::from_secs(5),
+                ProbeConfig::from(&test_config(5)),
             )
             .await;
             assert!(mock.calls.try_recv().is_err());
@@ -1073,7 +1087,7 @@ mod tests {
                 1024 * 1024,
                 vec![],
                 vec![],
-                false,
+                true,
             );
             let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1103,7 +1117,7 @@ mod tests {
             let canary = WorkerCanary::start(
                 router.registry.clone(),
                 Duration::from_millis(50),
-                Duration::from_secs(3),
+                &test_config(3),
             )
             .unwrap()
             .unwrap();
@@ -1123,8 +1137,6 @@ mod tests {
                         .map(|v| v.to_str().unwrap()),
                     expected
                 );
-                assert_eq!(call.body["max_tokens"], 1);
-                assert!(call.body.get("kv_transfer_params").is_none());
                 call.reply.send(served_one_token()).unwrap();
             };
             tokio::join!(
@@ -1143,8 +1155,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn igw_registrations_inherit_health_thresholds_and_exclude_unpinned_dp() {
-        use crate::config::{types::HealthCheckConfig, PolicyConfig, RouterConfig, RoutingMode};
+    async fn igw_registrations_keep_passive_defaults_and_exclude_unpinned_dp() {
+        use crate::config::{PolicyConfig, RouterConfig, RoutingMode};
+        let health_check = HealthCheckConfig {
+            timeout_secs: 17,
+            check_interval_secs: 19,
+            endpoint: "/custom-health".to_owned(),
+            failure_threshold: 5,
+            success_threshold: 4,
+        };
         let client = reqwest::Client::new();
         for dp_size in [1, 2] {
             let (context, manager) = igw_manager(
@@ -1155,11 +1174,7 @@ mod tests {
                     enable_igw: true,
                     policy: PolicyConfig::RoundRobin,
                     intra_node_data_parallel_size: dp_size,
-                    health_check: HealthCheckConfig {
-                        failure_threshold: 5,
-                        success_threshold: 4,
-                        ..Default::default()
-                    },
+                    health_check: health_check.clone(),
                     ..Default::default()
                 },
                 &client,
@@ -1173,17 +1188,33 @@ mod tests {
                 .unwrap();
             let worker = registry.get_by_url(url).unwrap();
             let health = &worker.metadata().health_config;
-            assert_eq!((health.failure_threshold, health.success_threshold), (5, 4));
+            let defaults = HealthConfig::default();
+            assert_eq!(health.timeout_secs, defaults.timeout_secs);
+            assert_eq!(health.check_interval_secs, defaults.check_interval_secs);
+            assert_eq!(health.endpoint, defaults.endpoint);
+            assert_eq!(health.failure_threshold, defaults.failure_threshold);
+            assert_eq!(health.success_threshold, defaults.success_threshold);
             assert_eq!(worker.dp_rank(), None);
             assert_eq!(worker.dp_size(), (dp_size > 1).then_some(dp_size));
-            assert_eq!(
-                worker
-                    .canary_state()
-                    .unwrap()
-                    .reserve(Instant::now(), Duration::ZERO)
-                    .is_some(),
-                dp_size == 1
-            );
+            let state = worker.canary_state().unwrap();
+            let reserve = || state.reserve(Instant::now(), Duration::ZERO);
+            if dp_size > 1 {
+                assert!(reserve().is_none());
+                continue;
+            }
+            // Canary decisions still obey the Router's thresholds, not the
+            // passive defaults used by this registration.
+            let config = ProbeConfig::from(&health_check);
+            let apply = |result| reserve().unwrap().apply(worker.as_ref(), config, result);
+            assert_eq!(apply(ResultKind::Ok), ResultKind::Ok);
+            for n in 1..=health_check.failure_threshold {
+                assert_eq!(apply(ResultKind::Failed), ResultKind::Failed);
+                assert_eq!(worker.is_healthy(), n < health_check.failure_threshold);
+            }
+            for n in 1..=health_check.success_threshold {
+                assert_eq!(apply(ResultKind::Ok), ResultKind::Ok);
+                assert_eq!(worker.is_healthy(), n == health_check.success_threshold);
+            }
         }
     }
 
@@ -1212,6 +1243,12 @@ mod tests {
 
     #[tokio::test]
     async fn live_router_stream_holds_idle_gate_through_delete_and_readd() {
+        for path in ["/v1/completions", "/custom-generation"] {
+            check_live_router_idle_gate(path).await;
+        }
+    }
+
+    async fn check_live_router_idle_gate(path: &str) {
         use axum::body::{Body, Bytes};
         time::timeout(Duration::from_secs(10), async {
             let mut mock = Mock::start().await;
@@ -1220,7 +1257,7 @@ mod tests {
             assert!(registry.enable_canary());
             let request = router
                 .client
-                .post(format!("{}/v1/completions", router.base))
+                .post(format!("{}{path}", router.base))
                 .json(&json!({"prompt":"user","max_tokens":8,"stream":true}));
             let user = tokio::spawn(request.send());
             let call = mock.calls.recv().await.unwrap();
@@ -1269,7 +1306,7 @@ mod tests {
                 &id,
                 &worker,
                 Duration::ZERO,
-                Duration::from_secs(1),
+                ProbeConfig::from(&test_config(1)),
             )
             .await;
             assert!(mock.calls.try_recv().is_err());
@@ -1302,7 +1339,7 @@ mod tests {
             .await;
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("{path} did not release the canary idle gate"));
     }
 
     #[tokio::test]
@@ -1311,15 +1348,13 @@ mod tests {
         let registry = Arc::new(WorkerRegistry::new());
         let worker = mock.regular();
         registry.register(worker.clone());
-        let canary =
-            WorkerCanary::start(registry, Duration::from_millis(25), Duration::from_secs(10))
-                .unwrap()
-                .unwrap();
-        let pending = time::timeout(Duration::from_secs(2), mock.calls.recv())
+        let canary = WorkerCanary::start(registry, Duration::from_millis(25), &test_config(10))
+            .unwrap()
+            .unwrap();
+        let _pending = time::timeout(Duration::from_secs(2), mock.calls.recv())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(pending.body["max_tokens"], 1);
         time::timeout(Duration::from_secs(2), canary.shutdown())
             .await
             .unwrap();
@@ -1366,7 +1401,7 @@ mod tests {
                         &registry,
                         &client,
                         interval,
-                        Duration::from_secs(2),
+                        ProbeConfig::from(&test_config(2)),
                         &metric,
                         stopped,
                     )
@@ -1454,7 +1489,7 @@ mod tests {
                     &id,
                     &worker,
                     Duration::ZERO,
-                    Duration::from_secs(1),
+                    ProbeConfig::from(&test_config(1)),
                 )
                 .await;
                 assert!(mock.calls.try_recv().is_err());
@@ -1471,7 +1506,7 @@ mod tests {
                     &id,
                     &worker,
                     Duration::ZERO,
-                    Duration::from_secs(5),
+                    ProbeConfig::from(&test_config(5)),
                 ),
                 async {
                     let call = mock.calls.recv().await.unwrap();
