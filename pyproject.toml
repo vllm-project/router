@@ -46,6 +46,12 @@ dev = [
 [project.scripts]
 vllm-router = "vllm_router.launch_router:main"
 
+[project.entry-points."vllm.general_plugins"]
+vllm-router-kv-aware = "vllm_router.worker_kv_layout.engine_layout:init_kv_general_plugin"
+
+[project.entry-points."vllm.endpoint_plugins"]
+vllm-router-kv-aware = "vllm_router.worker_kv_layout.http_endpoint:make_kv_capabilities_plugin"
+
 
 # https://github.com/PyO3/setuptools-rust?tab=readme-ov-file
 [tool.setuptools.packages]
