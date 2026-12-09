@@ -399,9 +399,12 @@ fn select_stage(
         } else {
             context.decode_cache
         };
-        let picked = cache.select_prepared(
-            &projected,
-            prepared,
+        // PD already supplies one immutable admission load snapshot. Evaluate
+        // against that view, then publish only the actual stage decision.
+        let view = cache.selection_view(&projected, prepared);
+        let decision = cache.evaluate_prepared(&view, view.indices());
+        let picked = cache.commit_prepared(
+            decision,
             if stage == Stage::Prefill {
                 "prefill"
             } else {
