@@ -646,19 +646,20 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         // Preserve legacy selection without adding a reservation or a second
         // load check. Only the atomic admission hook rechecks after preparation.
         let text = request_text.unwrap_or("");
-        let tree = self.trees.get(model_id).map(|entry| entry.value().clone());
-        let affinity = tree
-            .as_ref()
-            .map(|tree| tree.prefix_match_with_counts(text));
-        let (idx, stale) = self.choose_from_affinity(workers, &healthy, affinity.as_ref(), text)?;
-        if let Some(tree) = tree {
-            if stale {
-                if let Some(result) = affinity {
-                    tree.remove_tenant(result.tenant.as_ref());
-                }
-            } else {
-                tree.insert(text, workers[idx].url());
-            }
+        let tree = match self.trees.get(model_id) {
+            Some(entry) => entry.value().clone(),
+            None => self
+                .trees
+                .entry(model_id.to_owned())
+                .or_insert_with(|| Arc::new(Tree::new()))
+                .clone(),
+        };
+        let affinity = tree.prefix_match_with_counts(text);
+        let (idx, stale) = self.choose_from_affinity(workers, &healthy, Some(&affinity), text)?;
+        if stale {
+            tree.remove_tenant(affinity.tenant.as_ref());
+        } else {
+            tree.insert(text, workers[idx].url());
         }
         Self::record_selection(workers, idx);
         Some(idx)
@@ -1495,6 +1496,32 @@ mod tests {
         // Similar request should also go to same worker
         let idx3 = policy.select_worker(&workers, Some("hello")).unwrap();
         assert_eq!(idx1, idx3);
+    }
+
+    #[test]
+    fn uninitialized_model_without_routing_text_selects_and_builds_tree() {
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        });
+        let workers: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://w{i}:8000"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+
+        for text in [None, Some("")] {
+            for _ in 0..3 {
+                let idx = policy.select_worker(&workers, text).unwrap();
+                assert!(idx < workers.len());
+            }
+        }
+        assert!(policy
+            .trees
+            .contains_key(normalize_model_key(workers[0].model_id())));
     }
 
     #[test]

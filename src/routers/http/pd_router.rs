@@ -508,7 +508,7 @@ pub(super) fn with_sampled_load(inner: Arc<dyn Worker>, load: usize) -> Arc<dyn 
     Arc::new(PolicyWorker { inner, load })
 }
 
-/// Selection-only view: load is an immutable sample from the admission lock.
+/// Selection-only view: load is an immutable sample from the load ledger.
 /// Worker identity, availability, metadata and policy inputs are preserved.
 #[derive(Debug)]
 struct PolicyWorker {
