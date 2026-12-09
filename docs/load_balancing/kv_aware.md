@@ -40,6 +40,8 @@ A manual layout describes the worker's cache groups, hashing and reuse rules. Ro
 
 Worker retries can reuse prepared inputs. If preparation fails, Router sends the original request body and skips cache scoring for that worker.
 
+HTTP workers prepare token IDs under one shared `--prefix-preparation-timeout-ms` deadline per request (default 1000). A worker that has not answered by then is counted as `preparation_timeout` and skipped for cache scoring; if busy workers prepare slowly, raise the deadline, for example to `2000`.
+
 ### Set the event ports
 
 Run this in each worker terminal. The default live port is `5557`. Set `LIVE_PORT` to override it and choose a free `REPLAY_PORT` (the example uses `5558`). Reserve separate port ranges for workers on the same host because vLLM offsets fixed event ports by DP rank. For [P/D](#pd-routing), set each stage's ports first.
@@ -619,6 +621,32 @@ Start Router with `RUST_LOG=info,vllm_router_rs::kv_index=debug`. The Bash examp
 | Worker local reuse | Worker `/metrics`. Look for `vllm:prefix_cache_hits_total`. | Increases on the repeat. For P/D, inspect Prefill. |
 | P/D transfer | Send a fresh prompt. Compare Decode's `vllm:nixl_bytes_transferred_sum` counter. | Requests that need remote KV complete a read. |
 
+## Reading KV prediction metrics
+
+The `vllm_router_kv_predicted_cached_tokens` and `vllm_router_kv_actual_cached_tokens` histograms count the same HTTP attempts.
+The prediction estimates total local and external reuse from the device prefix plus its longest indexed continuation, counting overlap once.
+Hybrid layouts use their restore rules. A prediction, including zero, requires valid placement evidence at admission. Transfer discounts affect only routing cost.
+
+Set `stream_options.include_usage=true` for streaming and use an engine that reports total cached tokens.
+SSE samples count only after a clean EOF without an error or abort. Multi-prompt requests need aggregate usage, which the current contract does not provide.
+
+For native HTTP P/D, the prediction and actual count belong to the selected Prefill worker and rank. Decode must complete with usable usage; the cached-token count comes from the selected Prefill response.
+Multi-turn Responses use the first turn's cached-token count when the backend supplies it.
+Regular HTTP Program requests need a prediction for the bound worker. Opaque responses, Program-bound P/D paths that bypass prediction, and gRPC produce no pairs.
+
+Use `vllm_router_kv_route_outcomes_total` to see which attempts contributed to the histograms and why others did not.
+
+| Outcome reason | Meaning |
+| --- | --- |
+| `none` | A prediction and a comparable cached-token count were recorded. |
+| `missing_usage`, `multi_prompt_usage_not_aggregate` | Cached-token details or a comparable aggregate count were unavailable. |
+| `pd_usage_not_comparable` | The response format or usage does not identify a comparable Prefill count. |
+| `stream_error` | An SSE error or aborted choice, an upstream body failure, or a client cancellation before EOF. |
+| `invalid_usage`, `malformed_usage`, `malformed_json` | Cached counts were invalid or conflicting, or the usage frame or JSON body could not be parsed. |
+| `oversized_json`, `oversized_sse_frame`, `incomplete_sse_frame` | The response or frame exceeded the observation limit, or the stream ended mid-frame. |
+| `request_error`, `response_error`, `attempt_cancelled` | Dispatch failed, handling the response failed, or the attempt was dropped before recording a result. |
+| `request_rejected`, `backend_error` | The HTTP response reported a client error or another unsuccessful status. |
+
 ## Router options
 
 Both the Rust and Python launchers accept these options. Configure vLLM workers with the separate [worker options](#worker-requirements).
@@ -664,6 +692,7 @@ Transfer credits are fractions of reusable tokens counted as work avoided. `0` i
 | `--kv-penalty-external` | Float in `[0, 1]` | `0.6` | Set credit for confirmed external KV. Stock worker events alone cannot establish shared-pool residency. |
 | `--kv-penalty-disk` | Float in `[0, 1]` | `0.3` | Set credit for reusable KV on disk. |
 | `--kv-aware-session-affinity-ttl-secs` | Integer from `1` to `31536000` seconds | Off | Enable session affinity with an idle expiration. In P/D, apply a soft preference to the session's Decode worker. |
+| `--prefix-preparation-timeout-ms` | Integer from `1` to `60000` | `1000` | Deadline shared by the HTTP workers of one preparation fan-out to prepare token IDs through `/render` or `/tokenize`. Workers that miss it are skipped for scoring. |
 | `--kv-event-strict-recovery` | Flag | Off | After loss of event history, require complete recovery or a worker KV cache clear before restoring cache credit. Requests continue routing by load during recovery. |
 
 ### Verification
@@ -685,3 +714,4 @@ Transfer credits are fractions of reusable tokens counted as work avoided. `0` i
 | Worker restarted | Generate a new publisher topic. Update `--kv-event-topic` for a static source. A Router restart uses the available replay history. |
 | Decode has no remote read | Check whether the prompt was already cached on Decode, the connector and role settings, and Decode's transfer log. |
 | Mooncake V2 P/D handoff fails for HY4 Flash | Use the vLLM-Ascend HY4 Flash recipe image with `MooncakeConnectorV2` in pull mode on both workers. |
+| Alerts on `preparation_unavailable` miss slow workers | Slow or hung preparation is counted as `preparation_timeout` in `vllm_router_kv_routing_inputs_total`, including `transport="pd"` and `transport="pd_decode"`, and in the `fallback` label of `vllm_router_pd_prefill_decisions_total`. Match both values. |
