@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 pub mod core;
 pub mod data_connector;
+pub mod engine_pressure;
 pub mod kv_index;
 pub mod metrics;
 pub mod middleware;
