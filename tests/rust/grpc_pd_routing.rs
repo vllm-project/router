@@ -971,7 +971,12 @@ async fn check_bound_program_bypass(
 
 /// Give the two targets disjoint prefixes. The second turn deliberately matches
 /// the opposite target: only a retained Program binding can keep its Decode.
-async fn verify_grpc_program_kv_binding(split: bool, first: usize, full_target: Option<usize>) {
+async fn verify_grpc_program_kv_binding(
+    split: bool,
+    first: usize,
+    full_target: Option<usize>,
+    pd_admission: serde_json::Value,
+) {
     use vllm_router_rs::routers::{http::router::Router, RouterFactory};
 
     let prefixes: [Vec<u32>; 2] = [(0..65).collect(), (100..165).collect()];
@@ -1027,7 +1032,8 @@ async fn verify_grpc_program_kv_binding(split: bool, first: usize, full_target: 
                 "force_resume_timeout_seconds": 1,
                 "enable_batch_gain_admission": false,
                 "metrics_interval_seconds": 0.05,
-                "metrics_base_urls": metrics_urls
+                "metrics_base_urls": metrics_urls,
+                "pd": pd_admission
             }))
             .unwrap(),
         ),
@@ -1146,20 +1152,45 @@ async fn verify_grpc_program_kv_binding(split: bool, first: usize, full_target: 
 #[tokio::test]
 async fn grpc_colocated_program_kv_first_turn_and_bound_continuation() {
     for first in [0, 1] {
-        verify_grpc_program_kv_binding(false, first, None).await;
+        verify_grpc_program_kv_binding(false, first, None, json!({})).await;
     }
 }
 
 #[tokio::test]
 async fn grpc_split_program_kv_first_turn_and_bound_continuation() {
     for first in [0, 1] {
-        verify_grpc_program_kv_binding(true, first, None).await;
+        verify_grpc_program_kv_binding(true, first, None, json!({})).await;
+    }
+}
+
+#[tokio::test]
+async fn grpc_split_program_keeps_kv_binding_with_priced_rank_gates() {
+    let direct_dispatches = || {
+        metrics().render().lines().find_map(|line| {
+            line.strip_prefix("vllm_router_pd_wspt_prefill_dispatch_total{policy=\"direct\"} ")?
+                .parse::<u64>().ok()
+        }).unwrap_or(0)
+    };
+    let before = direct_dispatches();
+    verify_grpc_program_kv_binding(true, 1, None, json!({
+        "max_decode_requests_per_target": 64,
+        "decode_priority_max_wait_seconds": 45,
+        "decode_priority_chunk_tokens": 8192,
+        "max_prefill_requests_per_target": 128,
+        "prefill_priority_max_wait_seconds": 30,
+        "prefill_recompute_weight": 8,
+        "prefill_locality": true
+    })).await;
+    if std::env::var("VLLM_ROUTER_PD_WSPT_PREFILL_TOKENS")
+        .ok().and_then(|v| v.parse::<u64>().ok()).is_some_and(|limit| limit > 0)
+    {
+        assert!(direct_dispatches() >= before + 2);
     }
 }
 
 #[tokio::test]
 async fn grpc_split_program_skips_full_decode_even_with_a_warm_prefix() {
-    verify_grpc_program_kv_binding(true, 0, Some(0)).await;
+    verify_grpc_program_kv_binding(true, 0, Some(0), json!({})).await;
 }
 
 #[tokio::test]

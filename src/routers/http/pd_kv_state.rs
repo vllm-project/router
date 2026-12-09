@@ -512,7 +512,7 @@ impl PdKvState {
         prepared
     }
 
-    fn prefill_prices<'tokens>(
+    pub(super) fn prefill_prices<'tokens>(
         kv: &dyn KvAwareOps,
         workers: &[Arc<dyn Worker>],
         prepared: &'tokens HashMap<String, PdPrefillInput>,

@@ -6,7 +6,7 @@ mod pd_busy_local;
 
 use pd_busy_local::BusyLocalPrefill;
 
-use pd_prefill_queue::PrefillGate;
+use pd_prefill_queue::{PrefillGate, WorkPriority};
 use super::dp_utils;
 use super::pd_warm_remote::{PdResponseContext, PdWarmRemoteRuntime};
 use super::program_adapter::ProgramCompletion;
@@ -51,6 +51,7 @@ pub(super) struct PdProgramRuntime {
     prefill_priority_max_wait: Duration,
     decode_gates: Mutex<HashMap<String, Arc<PrefillGate>>>,
     decode_priority_max_wait: Duration,
+    decode_priority_chunk_tokens: u32,
     busy_local: BusyLocalPrefill,
     age_priority_from_arrival: bool,
     decode_limit: usize,
@@ -270,6 +271,7 @@ impl PdProgramRuntime {
             prefill_priority_max_wait: Duration::from_secs(config.pd.prefill_priority_max_wait_seconds as u64),
             decode_gates: Mutex::new(HashMap::new()),
             decode_limit: config.pd.max_decode_requests_per_target,
+            decode_priority_chunk_tokens: config.pd.decode_priority_chunk_tokens,
             age_priority_from_arrival: config.pd.age_priority_from_arrival,
             busy_local: BusyLocalPrefill::new(config.pd.busy_local_prefill_max_requests,
                 config.pd.busy_local_prefill_max_tokens),
@@ -350,7 +352,7 @@ impl PdProgramRuntime {
             calibration,
         );
         if self.decode_limit > 0 && !self.prices_decode_admission() {
-            self.reserve_decode(&completion, None).await?;
+            self.reserve_decode(&completion, None, None).await?;
         }
         Ok(Some(completion))
     }
@@ -364,14 +366,31 @@ impl PdProgramRuntime {
         !self.decode_priority_max_wait.is_zero()
     }
 
+    pub(super) fn remaining_queue_wait(
+        &self,
+        dispatch: &crate::program_scheduling::ProgramDispatch,
+    ) -> Result<Duration, ScheduleError> {
+        self.queue_timeout
+            .checked_sub(dispatch.request_arrived_at().elapsed())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(ScheduleError::QueueTimeout)
+    }
+
+    pub(super) fn priority_origin(
+        &self,
+        dispatch: &crate::program_scheduling::ProgramDispatch,
+    ) -> Option<std::time::Instant> {
+        self.age_priority_from_arrival.then(|| dispatch.request_arrived_at())
+    }
+
     pub(super) async fn reserve_decode(
         &self,
         completion: &ProgramCompletion,
         estimated_new_tokens: Option<u64>,
+        context_tokens: Option<usize>,
     ) -> Result<(), ScheduleError> {
         let dispatch = completion.dispatch();
-        let remaining = self.queue_timeout.checked_sub(dispatch.request_arrived_at().elapsed())
-            .filter(|d| !d.is_zero()).ok_or(ScheduleError::QueueTimeout)?;
+        let remaining = self.remaining_queue_wait(dispatch)?;
         let gate = {
             let mut gates = self.decode_gates.lock();
             // Owned permits hold the inner Semaphore. Keep its map entry for the
@@ -386,8 +405,8 @@ impl PdProgramRuntime {
         let started = std::time::Instant::now();
         let result = tokio::time::timeout(remaining, async {
             if self.prices_decode_admission() {
-                let origin = self.age_priority_from_arrival.then(|| dispatch.request_arrived_at());
-                gate.acquire(estimated_new_tokens, self.decode_priority_max_wait, origin)
+                let priority = WorkPriority::new(estimated_new_tokens, context_tokens, self.decode_priority_chunk_tokens);
+                gate.acquire_priority(priority, self.decode_priority_max_wait, self.priority_origin(dispatch))
                     .await.map_err(|_| ScheduleError::NoTargets)
             } else {
                 gate.seats.clone().acquire_owned().await.map_err(|_| ScheduleError::NoTargets)
@@ -419,11 +438,7 @@ impl PdProgramRuntime {
             .entry(worker_id.to_string())
             .or_insert_with(|| Arc::new(PrefillGate::new(self.prefill_limit)))
             .clone();
-        let remaining = self
-            .queue_timeout
-            .checked_sub(dispatch.request_arrived_at().elapsed())
-            .filter(|d| !d.is_zero())
-            .ok_or(ScheduleError::QueueTimeout)?;
+        let remaining = self.remaining_queue_wait(dispatch)?;
         if self.prefill_priority_max_wait.is_zero() {
             return wait_for_prefill_permit(worker_id, gate.seats.clone(), remaining).await;
         }
@@ -431,7 +446,7 @@ impl PdProgramRuntime {
         let permit = tokio::time::timeout(
             remaining,
             gate.acquire(new_tokens, self.prefill_priority_max_wait,
-                self.age_priority_from_arrival.then(|| dispatch.request_arrived_at())),
+                self.priority_origin(dispatch)),
         ).await;
         let (outcome, result) = match permit {
             Ok(Ok(permit)) => ("acquired", Ok(permit)),

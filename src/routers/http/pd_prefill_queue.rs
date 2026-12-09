@@ -4,10 +4,35 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
+/// The last field preserves shortest-work order when both earlier fields tie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct WorkPriority {
+    prefill: u64,
+    context: u64,
+    missing: u64,
+}
+
+impl WorkPriority {
+    pub(super) fn new(missing: Option<u64>, context: Option<usize>, chunk: u32) -> Self {
+        if chunk == 0 {
+            let missing = missing.unwrap_or(u64::MAX);
+            return Self { prefill: missing, context: 0, missing };
+        }
+        let Some(missing) = missing else {
+            return Self { prefill: u64::MAX, context: u64::MAX, missing: u64::MAX };
+        };
+        Self {
+            prefill: missing.div_ceil(u64::from(chunk)),
+            context: context.map_or(u64::MAX, |n| n as u64),
+            missing,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Waiting {
     arrived: Instant,
-    new_tokens: Option<u64>,
+    priority: WorkPriority,
     answer: oneshot::Sender<OwnedSemaphorePermit>,
 }
 
@@ -47,6 +72,15 @@ impl PrefillGate {
         max_wait: Duration,
         origin: Option<Instant>,
     ) -> Result<OwnedSemaphorePermit, oneshot::error::RecvError> {
+        self.acquire_priority(WorkPriority::new(new_tokens, None, 0), max_wait, origin).await
+    }
+
+    pub(super) async fn acquire_priority(
+        self: Arc<Self>,
+        priority: WorkPriority,
+        max_wait: Duration,
+        origin: Option<Instant>,
+    ) -> Result<OwnedSemaphorePermit, oneshot::error::RecvError> {
         let receiver = {
             let mut queue = self.queue.lock();
             if !queue.serving {
@@ -56,7 +90,7 @@ impl PrefillGate {
             }
             let (answer, receiver) = oneshot::channel();
             queue.waiting.retain(|w| !w.answer.is_closed());
-            queue.waiting.push(Waiting { arrived: origin.unwrap_or_else(Instant::now), new_tokens, answer });
+            queue.waiting.push(Waiting { arrived: origin.unwrap_or_else(Instant::now), priority, answer });
             if !queue.serving {
                 queue.serving = true;
                 tokio::spawn(self.clone().serve(max_wait));
@@ -87,7 +121,7 @@ impl PrefillGate {
                     oldest
                 } else {
                     queue.waiting.iter().enumerate()
-                        .min_by_key(|(_, w)| w.new_tokens.unwrap_or(u64::MAX))
+                        .min_by_key(|(_, w)| w.priority)
                         .map(|(index, _)| index).unwrap_or(0)
                 };
                 let selected = queue.waiting.remove(index);
@@ -150,6 +184,20 @@ mod tests {
         assert!(!young.is_finished());
         drop(first);
         drop(young.await.unwrap().unwrap());
+    }
+
+    #[test]
+    fn decode_context_breaks_ties_only_in_the_same_prefill_band() {
+        let rank = |missing, context| WorkPriority::new(Some(missing), Some(context), 8192);
+        assert!(rank(4000, 16000) < rank(1, 512000));
+        assert!(rank(8192, 512000) < rank(8193, 16000));
+        assert!(rank(0, 512000) < rank(1, 100));
+        assert!(rank(10, 8000) < rank(20, 8000));
+        assert!(rank(1, 20) < WorkPriority::new(Some(1), None, 8192));
+        assert!(rank(u64::MAX, 100) < WorkPriority::new(None, Some(0), 8192));
+        assert!(WorkPriority::new(Some(1), Some(512000), 0)
+            < WorkPriority::new(Some(2), Some(1), 0));
+        assert_eq!(WorkPriority::new(None, None, 0), WorkPriority::new(Some(u64::MAX), None, 0));
     }
 
     #[tokio::test]

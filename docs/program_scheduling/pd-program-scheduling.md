@@ -137,12 +137,23 @@ Upstream failures are forwarded unchanged: if a prefill or decode target rejects
 | Field | Default | Notes |
 | --- | --- | --- |
 | `max_prefill_requests_per_target` | `1` | P concurrency permits per prefill target |
+| `max_decode_requests_per_target` | `0` | Concurrent request permits per bound D rank. Zero disables this gate. |
+| `decode_priority_max_wait_seconds` | `0` | Prefer less estimated uncached P work at the D gate. Once a request reaches this age, the oldest goes first. Zero uses FIFO. |
+| `decode_priority_chunk_tokens` | `0` | In the prioritized D gate, group uncached work into bands of this size and prefer the shorter prompt context within each band. Zero orders by exact uncached work. |
+| `prefill_priority_max_wait_seconds` | `0` | Apply shortest-work ordering and aging at each P permit gate. Zero uses FIFO. |
+| `age_priority_from_arrival` | `false` | Count time since request arrival for aging across the D gate, the global P queue and the per-rank P gate. By default each queue measures its own wait. |
+| `prefill_recompute_weight` | `2` | Cost of one verified uncached P token relative to one queued token in locality-aware P selection. |
+| `busy_local_prefill_max_requests` / `busy_local_prefill_max_tokens` | `0` / `0` | Allow a verified short suffix to use its busy bound D when the other request count is below the first limit and the missing tokens fit the second. Set both limits to enable this path. |
 | `explicit_ttl` | `false` | honor request-supplied `kv_retention_ttl` (bounded by `max_acting_ttl_seconds`) |
 | `exclusive_capacity_accounting` | `true` | treat native D occupancy and Program reservations as the same KV instead of adding them |
 | `prefill_kv_high_watermark` | `0.85` | when P KV usage is above it, tighten the Program-count cap back to the P permit count; `0` disables |
 | `prefill_kv_window_seconds` | `10.0` | sampling window for the P watermark guard |
 | `kv_events` | `false` | subscribe to KV events for advisory residency; never authorizes a transfer |
 | `kv_hash_mode` | `sha256` | `sha256`, `python_hash_seed`, `xxhash_cbor` |
+
+On native gRPC, set `VLLM_ROUTER_PD_WSPT_PREFILL_TOKENS` to enable a shared prefill queue. A request can compete for dispatch when any eligible P rank has at most this many outstanding prefill tokens. The queue favors the least estimated uncached work per unit of request weight. The placement policy selects the worker at dispatch, and the router charges that rank until prefill ends. Leaving the variable unset or setting it to zero keeps the existing admission path.
+
+With Program scheduling enabled, the shared queue applies to KV-aware P selection with prioritized D admission and warm remote reads disabled. The scheduler first binds D, the request acquires its D permit, and the router refreshes P cost estimates before enqueueing. Set `VLLM_ROUTER_PD_WSPT_MAX_WAIT_SECONDS` to promote the oldest eligible request after that age. Its default of zero disables promotion in the shared queue.
 
 ### First-turn Decode selection
 

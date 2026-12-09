@@ -234,6 +234,9 @@ pub struct PdProgramSchedulingConfig {
     /// Admit by uncached P tokens on the bound D rank. Oldest goes first after this interval.
     /// Zero keeps FIFO D permits ahead of P selection.
     pub decode_priority_max_wait_seconds: u32,
+    /// Within a band of estimated prefill work, prefer the smaller Decode context.
+    /// Zero retains exact uncached-token ordering on the Decode request gate.
+    pub decode_priority_chunk_tokens: u32,
     /// Opt-in occupancy limit for one verified short local prefill on a non-idle D.
     pub busy_local_prefill_max_requests: usize,
     /// Inclusive limit on actual uncached tokens sent to the guarded gRPC worker.
@@ -331,6 +334,7 @@ impl Default for PdProgramSchedulingConfig {
             max_prefill_requests_per_target: 1,
             max_decode_requests_per_target: 0,
             decode_priority_max_wait_seconds: 0,
+            decode_priority_chunk_tokens: 0,
             busy_local_prefill_max_requests: 0,
             busy_local_prefill_max_tokens: 0,
             age_priority_from_arrival: false,

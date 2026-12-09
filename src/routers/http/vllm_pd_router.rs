@@ -43,6 +43,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 mod native_prefill_bypass;
+mod wspt_prefill;
 pub(super) mod prefill_bypass;
 
 use native_prefill_bypass::SelectedPair;
@@ -56,6 +57,7 @@ type MooncakePrefillTable = HashMap<u16, HashMap<String, MooncakePrefillInfo>>;
 const MOONCAKE_DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
 
 struct ProgramPrefillSelection {
+    wspt_lease: Option<wspt_prefill::Lease>,
     permit_key: String,
     queued: Option<QueuedPrefill>,
     worker: Arc<dyn Worker>,
@@ -181,6 +183,7 @@ pub struct VllmPDRouter {
     pd_router: PdRouterBase,
     /// Opt-in Program-scoped PD scheduling; `None` keeps native PD routing.
     program_runtime: Option<PdProgramRuntime>,
+    wspt_prefill: Option<wspt_prefill::WsptPrefill>,
     /// Service discovery registry for dynamic ZMQ address resolution
     service_registry: Arc<ServiceRegistry>,
     /// HTTP client for making requests to discovered services
@@ -283,6 +286,7 @@ struct AdmittedPair {
 
 /// Admission result, carrying what a deferred commitment needs to re-decide.
 struct Admission {
+    wspt_lease: Option<wspt_prefill::Lease>,
     selection: super::pd_types::PdSelection,
     attempt: PdAttempt,
     decode_tokens: Option<WorkerTokenInputs>,
@@ -1472,13 +1476,46 @@ impl VllmPDRouter {
         // Existing deployments configure a common connector. Discovery parses
         // registrations with that connector; no new pair compatibility is
         // inferred from KV overlap or DP rank equality.
-        let (selection, attempt) = self.pd_router.select_and_admit_with(
-            prefill_workers,
-            decode_workers,
-            &context,
-            defer_decode,
-        )?;
+        let select = || self.pd_router.select_and_admit_with(
+            prefill_workers, decode_workers, &context, defer_decode,
+        );
+        let ((selection, attempt), wspt_lease) = if let (Some(queue), Some(prompts)) =
+            (&self.wspt_prefill, router_prompts)
+        {
+            let full_tokens = prompts.iter().map(|p| p.len() as u64).sum::<u64>();
+            let pairs = self.pd_router.kv_state.as_ref()
+                .and_then(|state| state.allowed_worker_pairs(prefill_workers, &priceable_decode));
+            let (ranks, cost) = {
+                // Queue order uses an enqueue snapshot. Release KV validation guards before waiting.
+                let verified = prefill_prices.as_ref().map(|p| p.validate(prefill_workers));
+                let mut ranks = Vec::new();
+                let mut smallest = full_tokens;
+                for worker in prefill_workers {
+                    let rank = PdEndpoint::for_worker(worker.as_ref());
+                    if !worker.is_available() || !crate::policies::pd::model_eligible(worker.as_ref(), model_id)
+                        || pairs.as_ref().is_some_and(|pairs| !pairs.iter().any(|(p, _)| p == &rank)) {
+                        continue;
+                    }
+                    let tokens = verified.as_ref().and_then(|p| p.tokens().get(worker.url())).copied();
+                    smallest = smallest.min(tokens.unwrap_or(full_tokens));
+                    ranks.push(rank);
+                }
+                (ranks, smallest)
+            };
+            let weight = request.pointer("/nvext/agent_hints/priority").and_then(Value::as_f64)
+                .map(|p| 1. + p).filter(|w| w.is_finite() && *w > 0.).unwrap_or(1.);
+            let (pair, lease) = queue.dispatch(ranks, cost, weight, None, || {
+                let pair = select()?;
+                let rank = pair.0.prefill.endpoint.clone();
+                let tokens = pair.0.prefill.new_prefill_tokens.unwrap_or(full_tokens);
+                Some((pair, rank, tokens))
+            }).await?;
+            (pair, Some(lease))
+        } else {
+            (select()?, None)
+        };
         Some(Admission {
+            wspt_lease,
             selection,
             attempt,
             decode_tokens: decode_cache.map(|_| decode_tokens),
@@ -1823,28 +1860,28 @@ impl VllmPDRouter {
             .await
         {
             Ok(selected) => selected,
-            Err(error) => {
-                RouterMetrics::record_pd_error("server_selection");
-                return Some(program_unavailable(&completion, &error));
-            }
+            Err(response) => return Some(response),
         };
         let ProgramPrefillSelection {
+            wspt_lease,
             permit_key: prefill_id,
             mut queued,
             worker: prefill_worker,
             input,
         } = selected;
-        if runtime.prices_decode_admission() {
+        if runtime.prices_decode_admission() && wspt_lease.is_none() {
             // Selection registers pending P work. No engine dispatch or prefill
             // permit is held while waiting for this D request seat.
             let new_tokens = queued.as_ref().and_then(|ticket| ticket.tokens);
-            if let Err(error) = runtime.reserve_decode(&completion, new_tokens).await {
+            let context_tokens = transport.prompts().and_then(|prompts| prompts.first()).map(Vec::len);
+            if let Err(error) = runtime.reserve_decode(&completion, new_tokens, context_tokens).await {
                 completion.finish(false);
                 return Some(pd_program_adapter::error_response(error));
             }
-            if !self.program_targets_are_live(&prefill_id, &target_id, &prefill_worker, &decode_worker) {
-                return Some(program_unavailable(&completion, "PD target changed while waiting for decode capacity"));
-            }
+        }
+        if runtime.prices_decode_admission()
+            && !self.program_targets_are_live(&prefill_id, &target_id, &prefill_worker, &decode_worker) {
+            return Some(program_unavailable(&completion, "PD target changed while waiting for capacity"));
         }
         // Re-read the current placement index after waiting or before a retry.
         // Keep the rendered token IDs, so this check performs no network I/O.
@@ -1983,6 +2020,7 @@ impl VllmPDRouter {
                     &request,
                     headers,
                     Some((&completion, permit)),
+                    wspt_lease,
                 )
                 .await;
             return Some(super::program_adapter::settle_grpc_response(
@@ -2073,8 +2111,12 @@ impl VllmPDRouter {
         request: &Value,
         path: &str,
         headers: Option<&HeaderMap>,
-    ) -> Result<ProgramPrefillSelection, String> {
-        let mut prefill_candidates = self.program_prefill_candidates()?;
+    ) -> Result<ProgramPrefillSelection, Response> {
+        let unavailable = |reason: &str| {
+            RouterMetrics::record_pd_error("server_selection");
+            program_unavailable(completion, reason)
+        };
+        let mut prefill_candidates = self.program_prefill_candidates().map_err(|reason| unavailable(&reason))?;
         let kv = kv_aware_ops(policy.as_ref());
         let state = self.pd_router.kv_state.as_ref();
         let d_endpoint = PdEndpoint::for_worker(decode_worker.as_ref());
@@ -2094,7 +2136,7 @@ impl VllmPDRouter {
                 })
         });
         let workers: Vec<_> = prefill_candidates.iter().map(|(_, p)| p.clone()).collect();
-        let (mut inputs, prices, _) = if let (Some(_), Some(state)) = (kv, state) {
+        let (mut inputs, mut prices, _) = if let (Some(_), Some(state)) = (kv, state) {
             state
                 .prepare_stages(
                     &workers,
@@ -2111,6 +2153,39 @@ impl VllmPDRouter {
         } else {
             (HashMap::new(), None, None)
         };
+        let pooled = self.wspt_prefill.as_ref().filter(|_| {
+            router_prompts.is_some() && kv.is_some() && warm.is_none() && runtime.prices_decode_admission()
+        });
+        if workers.is_empty() {
+            return Err(unavailable("No feasible registered P/D pair"));
+        }
+        // Price all P candidates without committing to one while acquiring the bound D seat.
+        let best_miss = |prices: &crate::policies::PdWorkPrices| {
+            let valid = prices.validate(&workers);
+            workers.iter().filter_map(|w| {
+                let work = valid.prefill_work(w.url())?;
+                work.placement_verified.then_some(work.device_miss_tokens)
+            }).min()
+        };
+        let context_len = router_prompts.and_then(|p| p.first()).map(Vec::len);
+        let admission_error = |error| {
+            completion.finish(false);
+            pd_program_adapter::error_response(error)
+        };
+        if pooled.is_some() {
+            let work = prices.as_ref().and_then(best_miss);
+            runtime.reserve_decode(completion, work, context_len).await.map_err(&admission_error)?;
+            // No P ticket or cache guard was held across the D wait. Reprice once
+            // from the exact rendered tokens before computing the global queue key.
+            if let (Some(kv), Some(state)) = (kv, state) {
+                for (base, input) in &mut inputs {
+                    input.allow_credit &= state.model_creditable(base, model);
+                }
+                prices = super::pd_kv_state::PdKvState::prefill_prices(
+                    kv, &workers, &inputs, &mut crate::policies::PromptHashes::new(),
+                );
+            }
+        }
         let remote_miss = if let (Some(prices), Some(warm)) = (prices.as_ref(), warm) {
             warm.prefill_remote_misses(
                 runtime,
@@ -2159,7 +2234,7 @@ impl VllmPDRouter {
         let key = (program.model_pool(), program.program_id());
         // Warm-read pricing includes transfer costs and keeps its original policy.
         let locality = runtime.prefill_locality && warm.is_none();
-        let placement = if kv.is_some() {
+        let select = || if kv.is_some() {
             self.pd_router
                 .pd_load
                 .select_and_queue_prefill(|loads| {
@@ -2210,11 +2285,32 @@ impl VllmPDRouter {
                 .filter(|&index| index < workers.len())
                 .map(|index| (index, None))
         };
-        let (index, queued) =
-            placement.ok_or_else(|| "No feasible registered P/D pair".to_owned())?;
+        let ((index, queued), wspt_lease) = if let Some(queue) = pooled {
+            let full = context_len.unwrap_or_default() as u64;
+            let cost = prices.as_ref().and_then(best_miss).unwrap_or(full);
+            let ranks = workers.iter().map(|w| PdEndpoint::for_worker(w.as_ref())).collect();
+            let weight = request.pointer("/nvext/agent_hints/priority").and_then(Value::as_f64)
+                .map(|p| 1. + p).filter(|w| w.is_finite() && *w > 0.).unwrap_or(1.);
+            let origin = runtime.priority_origin(completion.dispatch());
+            let remaining = runtime.remaining_queue_wait(completion.dispatch()).map_err(&admission_error)?;
+            let dispatch = queue.dispatch(ranks, cost, weight, origin, || {
+                let choice = select()?;
+                let rank = PdEndpoint::for_worker(workers[choice.0].as_ref());
+                let tokens = choice.1.as_ref().and_then(|ticket| ticket.tokens).unwrap_or(full);
+                Some((choice, rank, tokens))
+            });
+            let (choice, lease) = tokio::time::timeout(remaining, dispatch)
+                .await
+                .map_err(|_| admission_error(crate::program_scheduling::ScheduleError::QueueTimeout))?
+                .ok_or_else(|| unavailable("No feasible registered P/D pair at dispatch"))?;
+            (choice, Some(lease))
+        } else {
+            (select().ok_or_else(|| unavailable("No feasible registered P/D pair"))?, None)
+        };
         let (permit_key, worker) = prefill_candidates.swap_remove(index);
         let input = inputs.remove(worker.base_url());
         Ok(ProgramPrefillSelection {
+            wspt_lease,
             permit_key,
             queued,
             worker,
@@ -2589,6 +2685,7 @@ impl VllmPDRouter {
             }
         }
         let Some(Admission {
+            wspt_lease,
             selection,
             attempt,
             decode_tokens,
@@ -2660,6 +2757,7 @@ impl VllmPDRouter {
                 &request_json,
                 headers,
                 None,
+                wspt_lease,
             )
             .await;
         attempt.track_response(response)
@@ -3121,6 +3219,7 @@ impl VllmPDRouter {
         request: &Value,
         headers: Option<&HeaderMap>,
         program: Option<(&ProgramCompletion, OwnedSemaphorePermit)>,
+        wspt_lease: Option<wspt_prefill::Lease>,
     ) -> Response {
         let start_time = Instant::now();
         let prefill_base_url = prefill_worker.base_url().to_string();
@@ -3160,6 +3259,7 @@ impl VllmPDRouter {
                         start_time,
                         attempt,
                         program,
+                        wspt_lease,
                     )
                     .await;
             }
@@ -3179,6 +3279,7 @@ impl VllmPDRouter {
             )
             .await;
         drop(permit);
+        drop(wspt_lease);
         attempt.finish_prefill();
         let prefill_kv = match prefill_result {
             Ok(kv) => kv,
@@ -3283,6 +3384,7 @@ impl VllmPDRouter {
         start_time: Instant,
         attempt: &PdAttempt,
         program: Option<(&ProgramCompletion, OwnedSemaphorePermit)>,
+        wspt_lease: Option<wspt_prefill::Lease>,
     ) -> Response {
         let prefill_base_url = prefill_worker.base_url().to_string();
         let decode_base_url = decode_worker.base_url().to_string();
@@ -3305,6 +3407,7 @@ impl VllmPDRouter {
         let prefill_id = request_id.clone();
         let prefill = async {
             let _permit = permit;
+            let _pool_charge = wspt_lease;
             self.grpc_frontend
                 .prefill_streaming(
                     prefill_worker.url(),
@@ -3676,6 +3779,7 @@ impl VllmPDRouter {
                     .map(super::epd::EncoderStage::new),
                 pd_router,
                 program_runtime,
+                wspt_prefill: wspt_prefill::WsptPrefill::from_env()?,
                 service_registry,
                 http_client,
                 policy_registry: ctx.policy_registry.clone(),
@@ -3796,6 +3900,7 @@ impl VllmPDRouter {
                     .map(super::epd::EncoderStage::new),
                 pd_router,
                 program_runtime,
+                wspt_prefill: wspt_prefill::WsptPrefill::from_env()?,
                 service_registry,
                 http_client,
                 policy_registry: ctx.policy_registry.clone(),
@@ -4249,6 +4354,7 @@ impl RouterTrait for VllmPDRouter {
             }
 
             let Admission {
+                wspt_lease: _,
                 selection,
                 attempt,
                 decode_tokens,
