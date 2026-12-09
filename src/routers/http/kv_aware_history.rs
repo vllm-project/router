@@ -57,6 +57,7 @@ impl KvAwareHistoryHook {
             }
             _ => return None,
         };
+        // Allocation guard, not eligibility: pinned cache identities keep ordinary placement.
         if request.cache_identity() != (None, None) {
             return None;
         }
@@ -71,6 +72,7 @@ impl KvAwareHistoryHook {
 }
 
 fn completion_history_input(request: &CompletionRequest) -> bool {
+    // Deliberate cache-read subset: history admits one prompt and only these extensions.
     matches!(
         request.prompt,
         PromptInput::String(_) | PromptInput::IntArray(_)
@@ -97,6 +99,7 @@ impl HistoryCapture {
         lora_name: Option<&str>,
         cache_salt: Option<&str>,
     ) -> Option<&CompletionHistoryRequest> {
+        // Same allocation guard as capture; the policy owns history eligibility.
         (lora_name.is_none() && cache_salt.is_none()).then_some(&self.request)
     }
 

@@ -4908,6 +4908,64 @@ mod tests {
             assert_eq!(workers[1].load(), 1, "{case}");
             assert_eq!(binding.in_flight(), 0, "{case}");
         }
+
+        // Equal scalar costs do not make different work splits a history tie:
+        // worker 0 has 400 * (0 + 1), worker 1 has 200 * (1 + 1).
+        let unequal_inputs: WorkerTokenInputs = [
+            (
+                workers[0].base_url().to_owned(),
+                Arc::from(vec![[9, 8, 7, 6].repeat(100)]),
+            ),
+            (
+                workers[1].base_url().to_owned(),
+                Arc::from(vec![[1, 2, 3, 4].repeat(50)]),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        workers[0].decrement_load();
+        let select = |excluded: &[String]| {
+            ops.select_with_history(
+                &workers,
+                KvRequestTokens::PerWorker(&unequal_inputs),
+                None,
+                Some(&request),
+                SelectionIdentity::default(),
+                excluded,
+            )
+            .unwrap()
+        };
+        let (peer, _) = select(&exclude_first);
+        assert_eq!(peer.worker_index, 1);
+        assert_eq!(peer.decision.cost, 400.0);
+        assert_eq!(
+            peer.decision.components,
+            CostComponents {
+                ptoken: 200,
+                batchsize: 1,
+            }
+        );
+        release_receipt(&workers, &peer);
+
+        let (receipt, observation) = select(&[]);
+        assert_eq!(receipt.worker_index, 0);
+        assert_eq!(receipt.decision.cost, peer.decision.cost);
+        assert_ne!(receipt.decision.components, peer.decision.components);
+        assert_eq!(receipt.new_prefill_tokens, 400);
+        assert!(observation.is_some());
+        let target = &receipt.decision.target;
+        assert_eq!(
+            policy.load.sample(target),
+            LoadSample {
+                active_prefill_tokens: 400,
+                active_requests: 1,
+            }
+        );
+        assert_eq!(workers[0].load(), 1);
+        release_receipt(&workers, &receipt);
+        assert_eq!(policy.load.sample(target), LoadSample::default());
+        assert_eq!(workers[0].load(), 0);
+        assert_eq!(workers[1].load(), 1);
     }
 
     #[test]

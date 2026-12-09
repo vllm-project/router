@@ -6667,9 +6667,10 @@ mod tests {
         let kv = kv_aware_policy(policy.as_ref()).unwrap();
         let manager = kv.slot_manager().unwrap();
         let target = kv.target_for_worker(f.worker.as_ref());
-        for (id, (case, stream, echo, encoding, before, after)) in [
+        for (id, (case, status, stream, echo, encoding, before, after)) in [
             (
                 "done after metadata",
+                StatusCode::OK,
                 true,
                 false,
                 None,
@@ -6683,6 +6684,7 @@ mod tests {
             ),
             (
                 "first abort with text",
+                StatusCode::OK,
                 true,
                 false,
                 None,
@@ -6691,24 +6693,43 @@ mod tests {
             ),
             (
                 "first error",
+                StatusCode::OK,
                 true,
                 false,
                 None,
                 b"data: {\"error\":{\"message\":\"failed\"}}\n\n".as_slice(),
                 HISTORY_TEST_OUTPUT,
             ),
-            ("echo", true, true, None, HISTORY_TEST_OUTPUT, b""),
-            ("gzip", true, false, Some("gzip"), GZIP_OUTPUT, b""),
+            ("echo", StatusCode::OK, true, true, None, HISTORY_TEST_OUTPUT, b""),
+            ("gzip", StatusCode::OK, true, false, Some("gzip"), GZIP_OUTPUT, b""),
             (
                 "declared gzip with parseable SSE",
+                StatusCode::OK,
                 true,
                 false,
                 Some("gzip"),
                 HISTORY_TEST_OUTPUT,
                 b"",
             ),
-            ("empty choices", false, false, None, b"{\"choices\":[]}", b""),
-            ("malformed JSON", false, false, None, b"{\"choices\":[{\"text\":\"partial\"}", b""),
+            ("empty choices", StatusCode::OK, false, false, None, b"{\"choices\":[]}", b""),
+            (
+                "malformed JSON",
+                StatusCode::OK,
+                false,
+                false,
+                None,
+                b"{\"choices\":[{\"text\":\"partial\"}",
+                b"",
+            ),
+            (
+                "non-2xx with generated text",
+                StatusCode::BAD_REQUEST,
+                false,
+                false,
+                None,
+                br#"{"choices":[{"text":"generated"}]}"#,
+                b"",
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -6717,7 +6738,9 @@ mod tests {
             let request = completion_history_request(id, stream, echo);
             let upstream_bytes = [before, after].concat();
             let content_type = if stream { "text/event-stream" } else { "application/json" };
-            let mut upstream = Response::builder().header(CONTENT_TYPE, content_type);
+            let mut upstream = Response::builder()
+                .status(status)
+                .header(CONTENT_TYPE, content_type);
             if let Some(encoding) = encoding {
                 upstream = upstream.header(http::header::CONTENT_ENCODING, encoding);
             }
@@ -6726,7 +6749,7 @@ mod tests {
                 Duration::from_secs(5),
                 f.router.route_typed_request(None, &request, "/v1/completions", None),
             ).await.unwrap();
-            assert_eq!(response.status(), StatusCode::OK, "{case}");
+            assert_eq!(response.status(), status, "{case}");
             assert_eq!(response.headers()[CONTENT_TYPE], content_type, "{case}");
             assert_eq!(response.headers().get(http::header::CONTENT_ENCODING).map(|value| value.to_str().unwrap()), encoding, "{case}");
             let forwarded = tokio::time::timeout(Duration::from_secs(5), to_bytes(response.into_body(), 4096)).await.unwrap().unwrap();
