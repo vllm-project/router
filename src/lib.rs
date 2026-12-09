@@ -502,9 +502,10 @@ impl Router {
         let session_affinity = match session_affinity.as_str() {
             "off" => config::SessionAffinityMode::Off,
             "hard" => config::SessionAffinityMode::Hard,
+            "soft" => config::SessionAffinityMode::Soft,
             other => {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "session_affinity must be 'off' or 'hard', got {other:?}"
+                    "session_affinity must be 'off', 'hard', or 'soft', got {other:?}"
                 )))
             }
         };

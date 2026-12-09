@@ -9,13 +9,15 @@ use crate::program_scheduling::{
     ProgramResumeOrder, ProgramSchedulingEnableKey, TokenCountMode,
 };
 
-/// Hard session pin in front of `--policy`. `off` is the current behavior.
+/// Session pin in front of `--policy`. `off` is the current behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionAffinityMode {
     #[default]
     Off,
     Hard,
+    /// Move the pin once its load reaches the pool's rounded-up mean.
+    Soft,
 }
 
 fn default_session_affinity_ttl_secs() -> u64 {
@@ -103,7 +105,7 @@ pub struct RouterConfig {
     /// Hard pin in front of a stateless `--policy`. Off leaves current launch lines unchanged.
     #[serde(default)]
     pub session_affinity: SessionAffinityMode,
-    /// Idle seconds for [`SessionAffinityMode::Hard`]. Ignored while the mode is off.
+    /// Idle seconds for a hard or soft session pin. Ignored while the mode is off.
     #[serde(default = "default_session_affinity_ttl_secs")]
     pub session_affinity_ttl_secs: u64,
     /// Health check configuration

@@ -86,11 +86,13 @@ impl AppContext {
                 .map(std::time::Duration::from_secs),
         );
         let policy_registry = Arc::new(match router_config.session_affinity {
-            crate::config::SessionAffinityMode::Hard if router_config.mode.is_pd_mode() => {
+            crate::config::SessionAffinityMode::Hard | crate::config::SessionAffinityMode::Soft
+                if router_config.mode.is_pd_mode() =>
+            {
                 warn!("session affinity is not used by the P/D router yet");
                 policy_registry
             }
-            crate::config::SessionAffinityMode::Hard
+            crate::config::SessionAffinityMode::Hard | crate::config::SessionAffinityMode::Soft
                 if matches!(
                     router_config.mode,
                     crate::config::RoutingMode::OpenAI { .. }
@@ -101,6 +103,11 @@ impl AppContext {
             }
             crate::config::SessionAffinityMode::Hard => policy_registry.with_session_affinity(
                 Arc::new(crate::session_affinity::SessionAffinity::hard(
+                    router_config.session_affinity_ttl_secs,
+                )),
+            ),
+            crate::config::SessionAffinityMode::Soft => policy_registry.with_session_affinity(
+                Arc::new(crate::session_affinity::SessionAffinity::soft(
                     router_config.session_affinity_ttl_secs,
                 )),
             ),

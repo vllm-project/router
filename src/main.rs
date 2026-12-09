@@ -215,13 +215,14 @@ struct CliArgs {
 
     /// Pin a session to the worker that served it. `off` leaves every current
     /// launch line unchanged. `hard` never moves a pin because of load.
+    /// `soft` keeps the pin while its load is below the pool's rounded-up mean.
     /// `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and
     /// `rendezvous_hash` keep their own placement.
-    #[arg(long, default_value = "off", value_parser = ["off", "hard"])]
+    #[arg(long, default_value = "off", value_parser = ["off", "hard", "soft"])]
     session_affinity: String,
 
-    /// Idle seconds before a hard session pin is forgotten. Bounded to
-    /// 1..=31536000 by config validation, only when `--session-affinity hard`.
+    /// Idle seconds before a hard or soft session pin is forgotten. Bounded to
+    /// 1..=31536000 by config validation, only when the mode is not `off`.
     #[arg(long, default_value_t = 7200)]
     session_affinity_ttl_secs: u64,
     /// Static KV event publishers for regular kv_aware workers.
@@ -712,6 +713,7 @@ impl CliArgs {
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
             session_affinity: match self.session_affinity.as_str() {
                 "hard" => vllm_router_rs::config::SessionAffinityMode::Hard,
+                "soft" => vllm_router_rs::config::SessionAffinityMode::Soft,
                 _ => vllm_router_rs::config::SessionAffinityMode::Off,
             },
             session_affinity_ttl_secs: self.session_affinity_ttl_secs,

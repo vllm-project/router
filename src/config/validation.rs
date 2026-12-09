@@ -16,7 +16,7 @@ impl ConfigValidator {
                 });
             }
         }
-        if config.session_affinity == SessionAffinityMode::Hard
+        if config.session_affinity != SessionAffinityMode::Off
             && !(1..=31_536_000).contains(&config.session_affinity_ttl_secs)
         {
             return Err(ConfigError::InvalidValue {
