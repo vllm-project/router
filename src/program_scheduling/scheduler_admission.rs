@@ -1096,6 +1096,20 @@ impl ProgramScheduler {
             Self::restart_shared_prefix_freshness(decision, now);
         }
         Self::adjust_usage(state, &target_id, -tokens);
+        // An active TAO return can become a waiter here, bypassing the normal
+        // queued-arrival path. Start its fairness clock without resetting age.
+        if self.uses_tao_admission()
+            && state
+                .runtime
+                .view(program)
+                .is_some_and(|v| v.waiting_requests > 0)
+        {
+            let decision = state.decisions.get_mut(program).unwrap();
+            let queued_at = *decision.queued_at.get_or_insert(now);
+            if decision.force_resume_deadline.is_none() {
+                self.set_force_resume_deadline(state, &target_id, program, queued_at);
+            }
+        }
         info!(
             event = "program_pause",
             program = %program.redacted_id(),

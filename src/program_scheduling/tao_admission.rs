@@ -557,6 +557,66 @@ mod tests {
         assert_eq!(s.tao_reserved_tokens(&st, "t0"), 100);
     }
     #[test]
+    fn active_return_that_no_longer_fits_gets_queue_deadline() {
+        for expired in [false, true] {
+            let s = setup(&[100]);
+            let first = enqueue(&s, "return", 40, "old");
+            s.schedule_waiting(&mut s.state.lock(), Instant::now());
+            let dispatch = s
+                .state
+                .lock()
+                .runtime
+                .admit_front(&first, "t0".into(), Instant::now())
+                .unwrap();
+            let now = Instant::now();
+            {
+                let mut st = s.state.lock();
+                assert!(st
+                    .runtime
+                    .complete_request(&dispatch, ProgramUsageObservation::default()));
+                let d = st.decisions.get_mut(first.program()).unwrap();
+                d.tao_reserved_tokens = None;
+                d.ttl_deadline = Some(if expired {
+                    now
+                } else {
+                    now + std::time::Duration::from_secs(10)
+                });
+                assert!(d.queued_at.is_none());
+                assert!(d.force_resume_deadline.is_none());
+            }
+            let again = enqueue(&s, "return", 120, "new");
+            let mut st = s.state.lock();
+            s.schedule_waiting(&mut st, now);
+            assert_eq!(st.runtime.placement(again.program()), None);
+            assert_eq!(st.decisions[again.program()].queued_at, Some(now));
+            let deadline = st.decisions[again.program()].force_resume_deadline.unwrap();
+            assert!(deadline > now);
+            s.schedule_waiting(&mut st, now + std::time::Duration::from_millis(1));
+            assert_eq!(st.decisions[again.program()].queued_at, Some(now));
+            assert_eq!(
+                st.decisions[again.program()].force_resume_deadline,
+                Some(deadline)
+            );
+            drop(st);
+            let competitor = enqueue(&s, "competitor", 180, "abcdef");
+            seed(&s, &competitor, "ab", "t0");
+            let mut st = s.state.lock();
+            st.decisions
+                .get_mut(competitor.program())
+                .unwrap()
+                .force_resume_deadline = Some(deadline + std::time::Duration::from_secs(10));
+            let backend = &mut st.observations.get_mut("t0").unwrap().backend;
+            backend.backend_token_capacity = Some(121);
+            backend.backend_available_tokens = Some(120.0);
+            backend.observed_at = Some(deadline);
+            assert!(s.schedule_waiting(&mut st, deadline));
+            // The overdue return wins the only feasible slot over a higher-hit candidate.
+            assert_eq!(st.runtime.placement(again.program()), Some("t0"));
+            assert_eq!(st.runtime.placement(competitor.program()), None);
+        }
+    }
+
+    #[test]
     fn active_return_keeps_backend_even_when_other_tree_has_more_hits() {
         let s = setup(&[200, 200]);
         let first = enqueue(&s, "p", 100, "old");
