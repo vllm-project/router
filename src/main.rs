@@ -228,6 +228,12 @@ struct CliArgs {
     /// 1..=31536000 by config validation, only when `--session-affinity hard`.
     #[arg(long, default_value_t = 7200)]
     session_affinity_ttl_secs: u64,
+    /// Deadline in milliseconds (1-60000) shared by one request's candidate
+    /// HTTP workers to prepare token IDs (/render or /tokenize), used by
+    /// cache_aware and kv_aware. A worker that has not answered by then has no
+    /// prepared tokens for that request.
+    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=60_000))]
+    prefix_preparation_timeout_ms: u64,
     /// Static KV event publishers for regular kv_aware workers.
     #[arg(long = "kv-event-source", action = ArgAction::Append, value_name = "WORKER_URL=ENDPOINT[,ENDPOINT...]")]
     kv_event_source: Vec<String>,
@@ -720,6 +726,7 @@ impl CliArgs {
                 _ => vllm_router_rs::config::SessionAffinityMode::Off,
             },
             session_affinity_ttl_secs: self.session_affinity_ttl_secs,
+            prefix_preparation_timeout_ms: self.prefix_preparation_timeout_ms,
             health_check: HealthCheckConfig {
                 failure_threshold: self.health_failure_threshold,
                 success_threshold: self.health_success_threshold,
@@ -1064,6 +1071,30 @@ mod tests {
         config("hard", "31536000").validate().unwrap();
         assert!(config("hard", "0").validate().is_err());
         assert!(config("hard", "31536001").validate().is_err());
+    }
+
+    #[test]
+    fn parses_prefix_preparation_timeout() {
+        let args = CliArgs::try_parse_from(["vllm-router"]).unwrap();
+        assert_eq!(args.prefix_preparation_timeout_ms, 1000);
+        let args = CliArgs::try_parse_from([
+            "vllm-router",
+            "--worker-urls",
+            "http://worker:8000",
+            "--prefix-preparation-timeout-ms",
+            "2500",
+        ])
+        .unwrap();
+        let config = args.to_router_config(vec![]).unwrap();
+        assert_eq!(config.prefix_preparation_timeout_ms, 2500);
+        for value in ["0", "60001"] {
+            assert!(CliArgs::try_parse_from([
+                "vllm-router",
+                "--prefix-preparation-timeout-ms",
+                value
+            ])
+            .is_err());
+        }
     }
 
     #[test]

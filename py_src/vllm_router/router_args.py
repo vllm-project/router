@@ -109,6 +109,9 @@ class RouterArgs:
     cb_timeout_duration_secs: int = 60
     cb_window_duration_secs: int = 120
     disable_circuit_breaker: bool = False
+    # Last so existing positional RouterArgs(...) calls keep their binding;
+    # dataclass kw_only needs Python 3.10 and this package supports 3.8.
+    prefix_preparation_timeout_ms: int = 1000
 
     @staticmethod
     def add_cli_args(
@@ -264,6 +267,15 @@ class RouterArgs:
             type=int,
             default=RouterArgs.session_affinity_ttl_secs,
             help="Idle seconds before a hard session pin is forgotten (1-31536000).",
+        )
+        parser.add_argument(
+            f"--{prefix}prefix-preparation-timeout-ms",
+            type=int,
+            default=RouterArgs.prefix_preparation_timeout_ms,
+            help="Deadline in milliseconds (1-60000, default 1000) shared by one "
+            "request's candidate HTTP workers to prepare token IDs (/render or "
+            "/tokenize), used by cache_aware and kv_aware. A worker that has not "
+            "answered by then has no prepared tokens for that request.",
         )
         parser.add_argument(
             f"--{prefix}kv-event-source",
@@ -709,6 +721,11 @@ class RouterArgs:
             1 <= self.session_affinity_ttl_secs <= 31_536_000
         ):
             raise ValueError("session_affinity_ttl_secs must be between 1 and 31536000")
+
+        if not 1 <= self.prefix_preparation_timeout_ms <= 60_000:
+            raise ValueError(
+                "prefix_preparation_timeout_ms must be between 1 and 60000"
+            )
 
         if self.wasm_middleware_sha256 and not self.wasm_middleware:
             raise ValueError("wasm_middleware_sha256 requires wasm_middleware")
