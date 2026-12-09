@@ -22,7 +22,9 @@ class TestPdPressureLauncherArgs:
         fields = dataclasses.fields(RouterArgs)
         assert fields[-1].name == "pd_pressure_config"
         args = RouterArgs(*range(len(fields) - 1))
-        assert [getattr(args, f.name) for f in fields[:-1]] == list(range(len(fields) - 1))
+        assert [getattr(args, f.name) for f in fields[:-1]] == list(
+            range(len(fields) - 1)
+        )
         assert args.pd_pressure_config is None
 
     def test_default_is_absent(self):

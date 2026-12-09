@@ -861,6 +861,3 @@ mod test_pd_routing {
         }
     }
 }
-
-#[path = "pd_decode_fit.rs"]
-mod pd_decode_fit;

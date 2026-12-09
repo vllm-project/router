@@ -297,6 +297,10 @@ name = "test_pd_program_scheduling"
 path = "tests/rust/test_pd_program_scheduling.rs"
 
 [[test]]
+name = "pd_decode_fit"
+path = "tests/rust/pd_decode_fit.rs"
+
+[[test]]
 name = "test_pd_routing"
 path = "tests/rust/test_pd_routing.rs"
 

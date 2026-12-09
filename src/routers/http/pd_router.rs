@@ -4899,16 +4899,6 @@ mod admission_tests {
     }
 
     #[cfg(all(feature = "cpu", feature = "ready"))]
-    fn pressure_runtime(decode: bool) -> Arc<crate::kv_pressure::KvPressureRuntime> {
-        let mut config = crate::kv_pressure::PdPressureConfig::default();
-        config.prefill.mode = PressureMode::Shadow;
-        if decode {
-            config.decode.mode = PressureMode::Shadow;
-        }
-        crate::kv_pressure::KvPressureRuntime::new(config, Client::new()).unwrap()
-    }
-
-    #[cfg(all(feature = "cpu", feature = "ready"))]
     fn pressure_cache() -> CacheAwarePolicy {
         CacheAwarePolicy::with_config(crate::policies::CacheAwareConfig {
             eviction_interval_secs: 0,
