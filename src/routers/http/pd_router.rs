@@ -12,8 +12,12 @@ use crate::core::{
     BasicWorker, CircuitBreaker, CircuitBreakerConfig, ConnectionMode, DPAwareWorker, HealthConfig,
     Worker, WorkerRegistry, WorkerResult, WorkerType,
 };
+use crate::kv_pressure::{PressureMode, PressureStage};
 use crate::policies::WorkerTokenInputs;
-use crate::policies::{cache_aware_policy, kv_aware_ops, LoadBalancingPolicy, PolicyRegistry};
+use crate::policies::{
+    cache_aware_policy, kv_aware_ops, CacheAwarePolicy, LoadBalancingPolicy, PolicyRegistry,
+    PreparedCacheDecision,
+};
 use crate::routers::header_utils;
 use async_trait::async_trait;
 use axum::{
@@ -27,7 +31,7 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
 /// Whether a decode policy can be re-run at dispatch and still produce a
@@ -137,8 +141,12 @@ pub(super) fn select_pd_pair(
         context,
     )?;
     if let Some(pairs) = context.worker_pairs {
-        decode_indices
-            .retain(|&d| pairs.contains(&(prefill.endpoint.clone(), decode_endpoints[d].clone())));
+        decode_indices.retain(|&d| {
+            pairs.contains(&(
+                prefill.decision.endpoint.clone(),
+                decode_endpoints[d].clone(),
+            ))
+        });
     }
     let decode = if bind_decode {
         select_stage(
@@ -155,10 +163,19 @@ pub(super) fn select_pd_pair(
         // and the Prefill KV parameters. Scoring it through the policy would
         // consume the decode tie cursor, so the commitment - which advances the
         // cursor itself - would start one tick late and break the tie rotation.
-        provisional_decode(loads, &decode_endpoints, &decode_indices)?
+        PendingStageSelection {
+            decision: provisional_decode(loads, &decode_endpoints, &decode_indices)?,
+            cache_commit: None,
+            pressure_observation: None,
+        }
     };
 
-    Some(PdSelection { prefill, decode })
+    // Publish cache effects only after both required stage decisions succeed.
+    // Provisional Decode carries no effects; its real decision is made later.
+    Some(PdSelection {
+        prefill: prefill.commit("prefill"),
+        decode: decode.commit("decode"),
+    })
 }
 
 /// Deterministic stand-in for a decode decision that will be taken later.
@@ -216,6 +233,7 @@ pub(super) fn select_decode_stage(
         decode_policy,
         context,
     )
+    .map(|pending| pending.commit("decode"))
 }
 
 /// Whether a worker can serve this request model: the part of candidate eligibility that
@@ -225,15 +243,161 @@ pub(super) fn model_eligible(worker: &dyn Worker, model_id: Option<&str>) -> boo
     model_id.is_none_or(|model| worker.model_id() == "unknown" || worker.model_id() == model)
 }
 
-fn select_stage(
+struct PendingStageSelection<'a> {
+    decision: StageDecision,
+    cache_commit: Option<(&'a CacheAwarePolicy, PreparedCacheDecision<'static>)>,
+    pressure_observation: Option<PressureObservation>,
+}
+
+struct PressureObservation {
+    stage: &'static str,
+    mode: PressureMode,
+    reason: &'static str,
+    baseline_worker: String,
+    proposed_worker: Option<String>,
+}
+
+impl PressureObservation {
+    fn publish(self) {
+        if tracing::enabled!(target: "pd_queue_probe", tracing::Level::DEBUG) {
+            let selected = if self.reason == "override" {
+                self.proposed_worker
+                    .as_deref()
+                    .unwrap_or(&self.baseline_worker)
+            } else {
+                &self.baseline_worker
+            };
+            debug!(target: "pd_queue_probe",
+                stage = self.stage, mode = self.mode.as_str(), reason = self.reason,
+                baseline = self.baseline_worker, proposed = self.proposed_worker.as_deref(),
+                selected, "committed placement");
+        }
+        metrics::counter!(
+            "vllm_router_pd_pressure_decisions_total",
+            "stage" => self.stage,
+            "mode" => self.mode.as_str(),
+            "reason" => self.reason,
+        )
+        .increment(1);
+        if self.mode == PressureMode::On && self.reason == "override" {
+            metrics::counter!("vllm_router_pd_pressure_overrides_total", "stage" => self.stage)
+                .increment(1);
+        }
+        debug!(
+            stage = self.stage,
+            mode = self.mode.as_str(),
+            reason = self.reason,
+            baseline = self.baseline_worker,
+            proposed = self.proposed_worker,
+            "P/D pressure decision committed"
+        );
+    }
+}
+
+impl PendingStageSelection<'_> {
+    fn commit(self, stage: &'static str) -> StageDecision {
+        if let Some((policy, ticket)) = self.cache_commit {
+            // The ticket keeps its originating projected worker and tree;
+            // its index is local to that view, not the public worker pool.
+            let expected = ticket.worker_index();
+            let committed = policy.commit_prepared(ticket, stage);
+            debug_assert_eq!(committed, expected);
+        }
+        if let Some(shadow) = self.pressure_observation {
+            shadow.publish();
+        }
+        self.decision
+    }
+}
+
+// snapshot() returns one sample per projected worker, in the original supplied
+// order. 'eligible' contains indices in that projection, including for DP ranks.
+fn pressure_candidates(
+    config: &crate::kv_pressure::StagePressureConfig,
+    snapshot: &crate::kv_pressure::StageSnapshot,
+    picked: usize,
+    eligible: &[usize],
+    prompt_tokens: Option<usize>,
+    local_load: impl Fn(usize) -> Option<usize>,
+) -> Result<Vec<usize>, &'static str> {
+    let baseline = snapshot.samples.get(picked).ok_or("missing_sample")?;
+    if !config.queue_routing {
+        if baseline.usage < config.high {
+            return Err("baseline_below_high");
+        }
+        let low: Vec<_> = eligible
+            .iter()
+            .copied()
+            .filter(|&i| {
+                snapshot
+                    .samples
+                    .get(i)
+                    .is_some_and(|s| s.usage <= config.low)
+            })
+            .collect();
+        return if low.is_empty() {
+            Err("no_low_pressure_candidate")
+        } else {
+            Ok(low)
+        };
+    }
+    if let Some(layout) = &config.decode_fit {
+        // Use the full prompt plus one Decode token, without guessing prefix hits.
+        let need = layout
+            .required_blocks(prompt_tokens)
+            .ok_or("unknown_prompt_size")?;
+        let original = baseline.queue.map_err(|e| e.as_str())?;
+        if original.capacity_waiting == 0 && layout.has_space(need, baseline.usage) {
+            return Err("original_fits");
+        }
+        let mut peers = Vec::new();
+        for &i in eligible {
+            let sample = snapshot.samples.get(i).ok_or("missing_sample")?;
+            let q = sample.queue.map_err(|e| e.as_str())?;
+            // Require a clear queue and no unobserved local dispatches to the peer.
+            if i != picked
+                && layout.peer_can_admit(need, sample.usage, q.running, q.waiting, local_load(i))
+            {
+                peers.push(i);
+            }
+        }
+        return if peers.is_empty() {
+            Err("no_fitting_peer")
+        } else {
+            Ok(peers)
+        };
+    }
+    if baseline.queue.map_err(|e| e.as_str())?.capacity_waiting == 0 {
+        return Err("no_capacity_wait");
+    }
+    let mut idle = Vec::new();
+    for &i in eligible {
+        let peer = snapshot
+            .samples
+            .get(i)
+            .ok_or("missing_sample")?
+            .queue
+            .map_err(|e| e.as_str())?;
+        if i != picked && peer.running == 0 && peer.waiting == 0 && local_load(i) == Some(0) {
+            idle.push(i);
+        }
+    }
+    if idle.is_empty() {
+        Err("no_idle_peer")
+    } else {
+        Ok(idle)
+    }
+}
+
+fn select_stage<'a>(
     loads: &Loads,
     stage: Stage,
     workers: &[Arc<dyn Worker>],
     endpoints: &[PdEndpoint],
     indices: &[usize],
-    policy: &dyn LoadBalancingPolicy,
+    policy: &'a dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
-) -> Option<StageDecision> {
+) -> Option<PendingStageSelection<'a>> {
     let policy_input = context.legacy_policy_input;
     let kv_aware = kv_aware_ops(policy).is_some();
     // Keep the caller slice order. Static pools pass registry registration
@@ -316,23 +480,27 @@ fn select_stage(
                 crate::metrics::RouterMetrics::record_prefix_routing_decision(
                     "kv_aware", "prefill", outcome,
                 );
-                return Some(StageDecision {
-                    worker_index: selected_indices[picked],
-                    endpoint: endpoints[selected_indices[picked]].clone(),
-                    score: Some(costs[picked]),
-                    new_prefill_tokens: Some(new_tokens),
-                    credited_prefix_tokens: Some(
-                        tokens
-                            .iter()
-                            .map(|ids| ids.len() as u64)
-                            .sum::<u64>()
-                            .saturating_sub(new_tokens),
-                    ),
-                    fallback_reason: input
-                        .fallback_reason
-                        .or((!estimate.placement_verified).then_some("unverified_placement")),
-                    affinity_outcome: None,
-                    affinity: None,
+                return Some(PendingStageSelection {
+                    decision: StageDecision {
+                        worker_index: selected_indices[picked],
+                        endpoint: endpoints[selected_indices[picked]].clone(),
+                        score: Some(costs[picked]),
+                        new_prefill_tokens: Some(new_tokens),
+                        credited_prefix_tokens: Some(
+                            tokens
+                                .iter()
+                                .map(|ids| ids.len() as u64)
+                                .sum::<u64>()
+                                .saturating_sub(new_tokens),
+                        ),
+                        fallback_reason: input
+                            .fallback_reason
+                            .or((!estimate.placement_verified).then_some("unverified_placement")),
+                        affinity_outcome: None,
+                        affinity: None,
+                    },
+                    cache_commit: None,
+                    pressure_observation: None,
                 });
             }
             // pick_prefill refused the candidates (non-finite or misaligned
@@ -344,6 +512,8 @@ fn select_stage(
         }
     }
     let mut decode_prices_used = false;
+    let mut cache_commit = None;
+    let mut pressure_observation = None;
     let (picked, affinity_outcome, affinity_binding) = if stage == Stage::Decode && kv_aware {
         // Decode never queries placement or applies the P temperature:
         // deterministic minimum occupancy with rotating equal-load ties, and
@@ -390,27 +560,91 @@ fn select_stage(
             .min_by_key(|(_, worker)| worker.load())
             .map(|(index, _)| index)?;
         (picked, None, None)
-    } else if let Some(cache) = policy
-        .as_any()
-        .downcast_ref::<crate::policies::CacheAwarePolicy>()
-    {
+    } else if let Some(cache) = cache_aware_policy(policy) {
         let prepared = if stage == Stage::Prefill {
             context.prefill_cache
         } else {
             context.decode_cache
         };
-        // PD already supplies one immutable admission load snapshot. Evaluate
-        // against that view, then publish only the actual stage decision.
+        // PD already supplies one immutable admission load snapshot. Any
+        // alternative subset must be evaluated against this same ordered view;
+        // only the actual decision becomes a commit ticket.
         let view = cache.selection_view(&projected, prepared);
-        let decision = cache.evaluate_prepared(&view, view.indices());
-        let picked = cache.commit_prepared(
-            decision,
-            if stage == Stage::Prefill {
-                "prefill"
-            } else {
-                "decode"
-            },
-        )?;
+        let mut decision = cache.evaluate_prepared(&view, view.indices());
+        let mut picked = decision.worker_index()?;
+        let pressure_stage = match stage {
+            Stage::Prefill => PressureStage::Prefill,
+            Stage::Decode => PressureStage::Decode,
+        };
+        if let Some(runtime) = context
+            .pressure
+            .filter(|runtime| runtime.config(pressure_stage).enabled())
+        {
+            let config = runtime.config(pressure_stage);
+            let mut observation = PressureObservation {
+                mode: config.mode,
+                stage: if stage == Stage::Prefill {
+                    "prefill"
+                } else {
+                    "decode"
+                },
+                reason: "missing_tokens",
+                baseline_worker: workers[selected_indices[picked]].url().to_owned(),
+                proposed_worker: None,
+            };
+            // Validate the original worker identities, not the temporary load
+            // wrappers. Missing tokens or any invalid eligible sample fails closed.
+            if decision.has_complete_token_inputs() {
+                match runtime.snapshot(pressure_stage, workers, &selected_indices, Instant::now()) {
+                    Err(reason) => observation.reason = reason.as_str(),
+                    Ok(snapshot) => {
+                        if config.queue_routing
+                            && tracing::enabled!(target: "pd_queue_probe", tracing::Level::DEBUG)
+                        {
+                            for &i in view.indices() {
+                                let s = &snapshot.samples[i];
+                                debug!(target: "pd_queue_probe", worker = workers[s.worker_index].url(),
+                                    baseline = (i == picked), local = view.load(i), queue = ?s.queue,
+                                    kv = s.usage, prompt_tokens = ?prepared.and_then(|p| p.prompt_tokens), sample_age_ms = s.scrape_started_at.elapsed().as_millis() as u64,
+                                    "engine state at selection");
+                            }
+                        }
+                        match pressure_candidates(
+                            config,
+                            &snapshot,
+                            picked,
+                            view.indices(),
+                            prepared.and_then(|p| p.prompt_tokens),
+                            |i| view.load(i),
+                        ) {
+                            Err(reason) => observation.reason = reason,
+                            Ok(candidates) => {
+                                // The original policy ranks the eligible peers in the same
+                                // immutable view. Never publish a discarded prefix update.
+                                let alternative = cache.evaluate_prepared(&view, &candidates);
+                                if let Some(proposed) = alternative.worker_index() {
+                                    observation.reason = "would_override";
+                                    observation.proposed_worker =
+                                        Some(workers[selected_indices[proposed]].url().to_owned());
+                                    if config.mode == PressureMode::On {
+                                        // The baseline ticket has no side effects. Drop it,
+                                        // then commit the alternative only after BOTH stage
+                                        // selections succeed in select_pd_pair.
+                                        picked = proposed;
+                                        decision = alternative;
+                                        observation.reason = "override";
+                                    }
+                                } else {
+                                    observation.reason = "no_eligible_alternative";
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            pressure_observation = Some(observation);
+        }
+        cache_commit = Some((cache, decision.into_owned()));
         (picked, None, None)
     } else {
         let picked =
@@ -460,47 +694,51 @@ fn select_stage(
     let selected_tokens = selected_input
         .and_then(|input| input.prompts.as_ref())
         .map(|prompts| prompts.iter().map(|ids| ids.len() as u64).sum());
-    Some(StageDecision {
-        fallback_reason: if stage == Stage::Prefill && kv_aware {
-            Some(if unknown_backlog {
-                "unknown_prefill_backlog"
-            } else {
-                projected
-                    .iter()
-                    .find_map(|worker| {
-                        context
-                            .prefill_inputs
-                            .and_then(|inputs| inputs.get(worker.base_url()))
-                            .and_then(|input| input.fallback_reason)
-                    })
-                    .unwrap_or("unverified_effective_tokens")
-            })
-        } else {
-            None
-        },
-        credited_prefix_tokens: selected_tokens.map(|_| 0),
-        worker_index,
-        endpoint: endpoints[worker_index].clone(),
-        // Unknown P token work falls back to occupancy; Decode records the
-        // occupancy plus the same marginal context the selector compared.
-        score: kv_aware.then_some(match stage {
-            Stage::Prefill => worker.load() as f64,
-            Stage::Decode => {
-                let additional = if decode_prices_used {
-                    context
-                        .marginal_decode_context()
-                        .and_then(|prices| prices.get(worker.url()))
-                        .copied()
-                        .unwrap_or(0)
+    Some(PendingStageSelection {
+        decision: StageDecision {
+            fallback_reason: if stage == Stage::Prefill && kv_aware {
+                Some(if unknown_backlog {
+                    "unknown_prefill_backlog"
                 } else {
-                    0
-                };
-                (worker.load() as u64).saturating_add(additional) as f64
-            }
-        }),
-        new_prefill_tokens: selected_tokens,
-        affinity_outcome,
-        affinity: affinity_binding,
+                    projected
+                        .iter()
+                        .find_map(|worker| {
+                            context
+                                .prefill_inputs
+                                .and_then(|inputs| inputs.get(worker.base_url()))
+                                .and_then(|input| input.fallback_reason)
+                        })
+                        .unwrap_or("unverified_effective_tokens")
+                })
+            } else {
+                None
+            },
+            credited_prefix_tokens: selected_tokens.map(|_| 0),
+            worker_index,
+            endpoint: endpoints[worker_index].clone(),
+            // Unknown P token work falls back to occupancy; Decode records the
+            // occupancy plus the same marginal context the selector compared.
+            score: kv_aware.then_some(match stage {
+                Stage::Prefill => worker.load() as f64,
+                Stage::Decode => {
+                    let additional = if decode_prices_used {
+                        context
+                            .marginal_decode_context()
+                            .and_then(|prices| prices.get(worker.url()))
+                            .copied()
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    (worker.load() as u64).saturating_add(additional) as f64
+                }
+            }),
+            new_prefill_tokens: selected_tokens,
+            affinity_outcome,
+            affinity: affinity_binding,
+        },
+        cache_commit,
+        pressure_observation,
     })
 }
 
@@ -1677,6 +1915,7 @@ impl PdRouterBase {
             legacy_policy_input: None,
             prefill_cache: None,
             decode_cache: None,
+            pressure: None,
             headers: None,
             affinity_key: None,
             lora_name: None,
@@ -2215,6 +2454,7 @@ mod tests {
             legacy_policy_input: None,
             prefill_cache: None,
             decode_cache: None,
+            pressure: None,
             headers: None,
             affinity_key: None,
             lora_name: None,
@@ -2248,6 +2488,7 @@ mod tests {
             legacy_policy_input: None,
             prefill_cache: None,
             decode_cache: None,
+            pressure: None,
             headers: None,
             affinity_key: None,
             lora_name: None,
@@ -3887,6 +4128,7 @@ mod admission_tests {
             legacy_policy_input: Some("original request"),
             prefill_cache: None,
             decode_cache: None,
+            pressure: None,
             headers: None,
             affinity_key: None,
             lora_name: None,
@@ -3977,6 +4219,7 @@ mod admission_tests {
             legacy_policy_input: Some("original request"),
             prefill_cache: None,
             decode_cache: None,
+            pressure: None,
             headers: None,
             affinity_key: Some(affinity_key(session)),
             lora_name: None,
@@ -4493,6 +4736,716 @@ mod admission_tests {
     }
 
     #[test]
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    fn failed_decode_discards_prefill_cache_commit_and_success_commits_once() {
+        for mode in [PressureMode::Shadow, PressureMode::On] {
+            failed_decode_discards_prefill_cache_commit_case(mode);
+        }
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    fn failed_decode_discards_prefill_cache_commit_case(mode: PressureMode) {
+        use crate::policies::{CacheAwareConfig, KvRequestTokens};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Debug)]
+        struct RejectDecode {
+            prefill: Arc<dyn Worker>,
+            called: AtomicBool,
+        }
+        impl LoadBalancingPolicy for RejectDecode {
+            fn select_worker_with_headers(
+                &self,
+                _: &[Arc<dyn Worker>],
+                _: Option<&str>,
+                _: Option<&RequestHeaders>,
+            ) -> Option<usize> {
+                self.called.store(true, Ordering::Relaxed);
+                assert_eq!(
+                    self.prefill.processed_requests(),
+                    0,
+                    "P committed before D succeeded"
+                );
+                None
+            }
+            fn name(&self) -> &'static str {
+                "reject-decode"
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let p = pressure_pool("cache-commit-p", 2, Stage::Prefill);
+        let d = pressure_pool("cache-commit-d", 1, Stage::Decode);
+        let config = CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        };
+        let p_policy = CacheAwarePolicy::with_config(config.clone());
+        let d_policy = CacheAwarePolicy::with_config(config);
+        let mut pressure_config = crate::kv_pressure::PdPressureConfig::default();
+        pressure_config.prefill.mode = mode;
+        let runtime =
+            crate::kv_pressure::KvPressureRuntime::new(pressure_config, Client::new()).unwrap();
+        let now = Instant::now();
+        runtime.inject_for_test(PressureStage::Prefill, &p[0], 0.95, now);
+        runtime.inject_for_test(PressureStage::Prefill, &p[1], 0.2, now);
+        let tokens = [1, 2, 3, 4];
+        let prepare = |policy: &CacheAwarePolicy, workers: &[Arc<dyn Worker>]| {
+            policy
+                .prepare_selection(
+                    workers,
+                    KvRequestTokens::Shared(Some(&tokens)),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+        };
+        let p_cache = prepare(&p_policy, &p);
+        let d_cache = prepare(&d_policy, &d);
+        let mut ctx = context();
+        ctx.prefill_cache = Some(&p_cache);
+        ctx.decode_cache = Some(&d_cache);
+        ctx.pressure = Some(&runtime);
+        let reject = RejectDecode {
+            prefill: p[0].clone(),
+            called: AtomicBool::new(false),
+        };
+        let manager = Arc::new(PdLoadManager::default());
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let metrics = recorder.handle();
+        let _recording = metrics::set_default_local_recorder(&recorder);
+        let before = metrics.render();
+        assert!(manager
+            .admit(|loads| select_pd_pair(loads, &p, &d, &p_policy, &reject, &ctx, true))
+            .is_none());
+        assert!(reject.called.load(Ordering::Relaxed));
+        assert!(manager.snapshot().is_empty());
+        assert!(p
+            .iter()
+            .chain(&d)
+            .all(|worker| worker.processed_requests() == 0));
+        assert_eq!(
+            metrics.render(),
+            before,
+            "failed pair published actual-selection or shadow metrics"
+        );
+
+        // A leaked P tree update would make worker 0 win despite its higher
+        // observed load. Reprepare to observe actual tree contents after failure.
+        p[0].increment_load();
+        let after_failure = prepare(&p_policy, &p);
+        let view = p_policy.selection_view(&p, Some(&after_failure));
+        assert_eq!(
+            p_policy.evaluate_prepared(&view, &[1, 0]).worker_index(),
+            Some(1)
+        );
+
+        let (selection, attempt) = manager
+            .admit(|loads| select_pd_pair(loads, &p, &d, &p_policy, &d_policy, &ctx, true))
+            .unwrap();
+        let actual = selection.prefill.worker_index;
+        if mode == PressureMode::On {
+            assert_eq!(actual, 1);
+        }
+        for (index, worker) in p.iter().enumerate() {
+            assert_eq!(worker.processed_requests(), usize::from(index == actual));
+        }
+        assert_eq!(d[0].processed_requests(), 1);
+        let after_success = prepare(&p_policy, &p);
+        let view = p_policy.selection_view(&p, Some(&after_success));
+        assert_eq!(
+            p_policy.evaluate_prepared(&view, &[1, 0]).worker_index(),
+            Some(actual)
+        );
+        let rendered = metrics.render();
+        for stage in ["prefill", "decode"] {
+            let total: f64 = rendered
+                .lines()
+                .filter(|line| {
+                    line.starts_with("vllm_router_prefix_routing_decisions_total")
+                        && line.contains(&format!("stage=\"{stage}\""))
+                })
+                .map(|line| {
+                    line.split_whitespace()
+                        .last()
+                        .unwrap()
+                        .parse::<f64>()
+                        .unwrap()
+                })
+                .sum();
+            assert_eq!(total, 1.0, "{stage} committed more than once: {rendered}");
+        }
+        drop(attempt);
+        assert!(manager.snapshot().is_empty());
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    fn pressure_pool(prefix: &str, count: usize, stage: Stage) -> Vec<Arc<dyn Worker>> {
+        (0..count)
+            .map(|index| {
+                let role = match stage {
+                    Stage::Prefill => WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                    Stage::Decode => WorkerType::Decode,
+                };
+                Arc::new(BasicWorker::new(format!("http://{prefix}{index}"), role))
+                    as Arc<dyn Worker>
+            })
+            .collect()
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    fn pressure_runtime(decode: bool) -> Arc<crate::kv_pressure::KvPressureRuntime> {
+        let mut config = crate::kv_pressure::PdPressureConfig::default();
+        config.prefill.mode = PressureMode::Shadow;
+        if decode {
+            config.decode.mode = PressureMode::Shadow;
+        }
+        crate::kv_pressure::KvPressureRuntime::new(config, Client::new()).unwrap()
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    fn pressure_cache() -> CacheAwarePolicy {
+        CacheAwarePolicy::with_config(crate::policies::CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        })
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    mod queue_pressure_tests {
+        use super::*;
+        use crate::engine_pressure::{
+            store::SchedulerQueue, EngineSample, InvalidReason, PressureSample, StageSnapshot,
+        };
+        use crate::kv_pressure::{KvPressureRuntime, PdPressureConfig, StagePressureConfig};
+
+        fn sample(
+            worker_index: usize,
+            queue: Result<SchedulerQueue, InvalidReason>,
+            usage: f64,
+        ) -> PressureSample {
+            let now = Instant::now();
+            PressureSample {
+                worker_index,
+                observation: EngineSample {
+                    queue,
+                    usage,
+                    scrape_started_at: now,
+                    scrape_completed_at: now,
+                    source_sample_time: None,
+                    binding_generation: 1,
+                    layout_fingerprint: "layout".into(),
+                },
+            }
+        }
+
+        fn queue(
+            running: u64,
+            waiting: u64,
+            capacity_waiting: u64,
+        ) -> Result<SchedulerQueue, InvalidReason> {
+            Ok(SchedulerQueue {
+                running,
+                waiting,
+                capacity_waiting,
+            })
+        }
+
+        #[test]
+        fn require_capacity_wait_and_idle_engine_and_local_ledger() {
+            let config = StagePressureConfig {
+                queue_routing: true,
+                ..Default::default()
+            };
+            for (original, peer, booked, expected) in [
+                (queue(3, 2, 0), queue(0, 0, 0), 0, Err("no_capacity_wait")),
+                (queue(3, 2, 1), queue(0, 0, 0), 0, Ok(vec![1])),
+                (queue(3, 2, 1), queue(1, 0, 0), 0, Err("no_idle_peer")),
+                (queue(3, 2, 1), queue(0, 1, 0), 0, Err("no_idle_peer")),
+                (queue(3, 2, 1), queue(0, 0, 0), 1, Err("no_idle_peer")),
+                (
+                    queue(3, 2, 1),
+                    Err(InvalidReason::MissingSeries),
+                    0,
+                    Err("missing_series"),
+                ),
+            ] {
+                // Original IDs 4 and 8 deliberately differ from projection indices.
+                let snapshot = StageSnapshot {
+                    samples: vec![sample(4, original, 0.25), sample(8, peer, 0.96)],
+                };
+                assert_eq!(
+                    pressure_candidates(&config, &snapshot, 0, &[0, 1], None, |i| Some(
+                        if i == 0 { 1 } else { booked }
+                    )),
+                    expected
+                );
+            }
+        }
+
+        #[test]
+        fn request_sized_decode_fit_guards() {
+            let config: StagePressureConfig = serde_json::from_value(serde_json::json!({
+                "queue_routing": true,
+                "decode_fit": {"usable_blocks": 35, "block_size": 128, "max_sequences": 32}
+            }))
+            .unwrap();
+            for (length, original, peer, running, waiting, booked, expected) in [
+                (Some(1280), 35, 7, 3, 0, 3, Ok(vec![1])),
+                (Some(1280), 24, 7, 3, 0, 3, Err("original_fits")),
+                (Some(1280), 25, 24, 3, 0, 3, Ok(vec![1])),
+                (Some(1280), 25, 25, 3, 0, 3, Err("no_fitting_peer")),
+                (Some(1280), 35, 7, 3, 1, 3, Err("no_fitting_peer")),
+                (Some(1280), 35, 7, 3, 0, 4, Err("no_fitting_peer")),
+                (Some(1280), 35, 7, 32, 0, 32, Err("no_fitting_peer")),
+                (None, 35, 7, 3, 0, 3, Err("unknown_prompt_size")),
+            ] {
+                let snapshot = StageSnapshot {
+                    samples: vec![
+                        sample(4, queue(3, 0, 0), f64::from(original) / 35.0),
+                        sample(8, queue(running, waiting, 0), f64::from(peer) / 35.0),
+                    ],
+                };
+                assert_eq!(
+                    pressure_candidates(&config, &snapshot, 0, &[0, 1], length, |_| Some(booked)),
+                    expected
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn live_scrape_keeps_shadow_on_original_and_commits_only_the_actual_decode() {
+            use axum::{routing::get, Router};
+            let d = pressure_pool("queue-d", 2, Stage::Decode);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let host = listener.local_addr().unwrap();
+            let mut app = Router::new();
+            let mut config = PdPressureConfig::default();
+            let registry = Arc::new(WorkerRegistry::new());
+            for (i, worker) in d.iter().enumerate() {
+                let addr = worker.base_url();
+                let path = format!("/engine{i}");
+                let labels = r#"engine="0",model_name="m""#;
+                let n = if i == 0 { 1 } else { 0 };
+                let body = format!("vllm:kv_cache_usage_perc{{{labels}}} 0.25\n\
+                    identity{{{labels},stage=\"decode\",endpoint=\"{addr}\",dp_rank=\"aggregate\",engine_id=\"d{i}\",instance_epoch=\"v\",layout_fingerprint=\"L\"}} 1\n\
+                    vllm:num_requests_running{{{labels}}} {n}\n\
+                    vllm:num_requests_waiting{{{labels}}} {n}\n\
+                    vllm:num_requests_waiting_by_reason{{{labels},reason=\"capacity\"}} {n}\n");
+                app = app.route(
+                    &path,
+                    get(move || {
+                        let b = body.clone();
+                        async move { b }
+                    }),
+                );
+                config.decode.mappings.push(serde_json::from_value(serde_json::json!({
+                    "inference_endpoint": addr, "metrics_url": format!("http://{host}{path}"),
+                    "usage":{"name":"vllm:kv_cache_usage_perc","labels":{"engine":"0","model_name":"m"}},
+                    "identity":{"name":"identity","labels":{}}, "expected_engine_id":format!("d{i}"),
+                    "expected_instance_epoch":"v", "expected_layout_fingerprint":"L"
+                })).unwrap());
+                registry.register(worker.clone());
+            }
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            config.decode.queue_routing = true;
+            for (mode, actual) in [(PressureMode::Shadow, 0), (PressureMode::On, 1)] {
+                config.decode.mode = mode;
+                let rt = KvPressureRuntime::new(
+                    config.clone(),
+                    Client::builder().no_proxy().build().unwrap(),
+                )
+                .unwrap();
+                rt.start(registry.clone());
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while rt
+                        .snapshot(PressureStage::Decode, &d, &[0, 1], Instant::now())
+                        .is_err()
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let policy = pressure_cache();
+                let warm = pressure_tokens(&policy, &d, &[1, 2, 3]);
+                let view = policy.selection_view(&d, Some(&warm));
+                policy.commit_prepared(policy.evaluate_prepared(&view, &[0]), "warmup");
+                let cache = pressure_tokens(&policy, &d, &[1, 2, 3]);
+                let mut ctx = context();
+                ctx.pressure = Some(&rt);
+                ctx.decode_cache = Some(&cache);
+                let before: Vec<_> = d.iter().map(|w| w.processed_requests()).collect();
+                let pick = select_decode_stage(&Loads::default(), &d, &policy, &ctx).unwrap();
+                assert_eq!(pick.worker_index, actual);
+                for (i, w) in d.iter().enumerate() {
+                    assert_eq!(w.processed_requests() - before[i], usize::from(i == actual));
+                }
+                rt.shutdown();
+            }
+            server.abort();
+        }
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    fn pressure_tokens(
+        policy: &CacheAwarePolicy,
+        workers: &[Arc<dyn Worker>],
+        tokens: &[u32],
+    ) -> crate::policies::PreparedCacheSelection {
+        policy
+            .prepare_selection(
+                workers,
+                crate::policies::KvRequestTokens::Shared(Some(tokens)),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    fn deferred_decode_pressure_uses_dispatch_time_observation_once() {
+        let p = pressure_pool("deferred-pressure-p", 1, Stage::Prefill);
+        let d = pressure_pool("deferred-pressure-d", 3, Stage::Decode);
+        let p_policy = pressure_cache();
+        let d_policy = pressure_cache();
+        let warm = pressure_tokens(&d_policy, &d, &[1, 2, 3]);
+        let view = d_policy.selection_view(&d, Some(&warm));
+        d_policy.commit_prepared(d_policy.evaluate_prepared(&view, &[0]), "warmup");
+        let p_cache = pressure_tokens(&p_policy, &p, &[1, 2, 3]);
+        let d_cache = pressure_tokens(&d_policy, &d, &[1, 2, 3]);
+        let mut config = crate::kv_pressure::PdPressureConfig::default();
+        config.decode.mode = PressureMode::On;
+        let runtime = crate::kv_pressure::KvPressureRuntime::new(config, Client::new()).unwrap();
+        let now = Instant::now();
+        for (index, usage) in [(0, 0.95), (1, 0.2), (2, 0.9)] {
+            runtime.inject_for_test(PressureStage::Decode, &d[index], usage, now);
+        }
+        let mut ctx = context();
+        ctx.prefill_cache = Some(&p_cache);
+        ctx.decode_cache = Some(&d_cache);
+        ctx.pressure = Some(&runtime);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let metrics = recorder.handle();
+        let _recording = metrics::set_default_local_recorder(&recorder);
+        let manager = Arc::new(PdLoadManager::default());
+        let (_, attempt) = manager
+            .admit_deferred(|loads| {
+                select_pd_pair(loads, &p, &d, &p_policy, &d_policy, &ctx, false)
+            })
+            .unwrap();
+        assert!(attempt.decode_pending_commit());
+        assert!(attempt.decode_endpoint().is_none());
+        assert_eq!(
+            d.iter().map(|w| w.processed_requests()).collect::<Vec<_>>(),
+            vec![1, 0, 0]
+        );
+        assert!(!metrics
+            .render()
+            .contains("vllm_router_pd_pressure_decisions_total"));
+        // Capacity changes while Prefill is executing: D1 is no longer low.
+        let now = Instant::now();
+        for (index, usage) in [(0, 0.95), (1, 0.9), (2, 0.2)] {
+            runtime.inject_for_test(PressureStage::Decode, &d[index], usage, now);
+        }
+        let actual = manager
+            .commit_decode(&attempt, |loads| {
+                select_decode_stage(loads, &d, &d_policy, &ctx)
+            })
+            .unwrap();
+        assert_eq!(actual.worker_index, 2);
+        assert_eq!(
+            d.iter().map(|w| w.processed_requests()).collect::<Vec<_>>(),
+            vec![1, 0, 1]
+        );
+        let metric_lines = || {
+            metrics
+                .render()
+                .lines()
+                .map(str::to_owned)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before = metric_lines();
+        assert!(manager
+            .commit_decode(&attempt, |loads| {
+                select_decode_stage(loads, &d, &d_policy, &ctx)
+            })
+            .is_none());
+        assert_eq!(before, metric_lines());
+        assert_eq!(
+            sample(&manager, Stage::Decode, &actual.endpoint).pending_decode_requests,
+            1
+        );
+        attempt.finish_prefill();
+        attempt.begin_decode();
+        attempt.finish_decode();
+        drop(attempt);
+        assert!(manager.snapshot().is_empty());
+    }
+
+    #[test]
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    fn pressure_modes_commit_only_the_actual_pair_without_count_veto() {
+        for p_mode in [PressureMode::Off, PressureMode::Shadow, PressureMode::On] {
+            for d_mode in [PressureMode::Off, PressureMode::Shadow, PressureMode::On] {
+                let p = pressure_pool("on-p", 2, Stage::Prefill);
+                let d = pressure_pool("on-d", 2, Stage::Decode);
+                let p_policy = pressure_cache();
+                let d_policy = pressure_cache();
+                let mut config = crate::kv_pressure::PdPressureConfig::default();
+                config.prefill.mode = p_mode;
+                config.decode.mode = d_mode;
+                let runtime =
+                    crate::kv_pressure::KvPressureRuntime::new(config, Client::new()).unwrap();
+                let now = Instant::now();
+                let mut loads = Loads::default();
+                for (stage, pressure_stage, workers) in [
+                    (Stage::Prefill, PressureStage::Prefill, &p),
+                    (Stage::Decode, PressureStage::Decode, &d),
+                ] {
+                    for (i, usage, count) in [(0, 0.85, 2), (1, 0.70, 3)] {
+                        runtime.inject_for_test(pressure_stage, &workers[i], usage, now);
+                        loads.insert(
+                            (stage, PdEndpoint::for_worker(workers[i].as_ref())),
+                            PdLoadSample {
+                                prefill_requests: count,
+                                pending_decode_requests: count,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+                let p_cache = pressure_tokens(&p_policy, &p, &[1, 2, 3, 4]);
+                let d_cache = pressure_tokens(&d_policy, &d, &[1, 2, 3, 4]);
+                let mut ctx = context();
+                ctx.prefill_cache = Some(&p_cache);
+                ctx.decode_cache = Some(&d_cache);
+                ctx.pressure = Some(&runtime);
+                let recorder =
+                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                let metrics = recorder.handle();
+                let _scope = metrics::set_default_local_recorder(&recorder);
+                let endpoints: Vec<_> = p
+                    .iter()
+                    .map(|w| PdEndpoint::for_worker(w.as_ref()))
+                    .collect();
+                drop(select_stage(
+                    &loads,
+                    Stage::Prefill,
+                    &p,
+                    &endpoints,
+                    &[0, 1],
+                    &p_policy,
+                    &ctx,
+                ));
+                assert!(
+                    metrics.render().is_empty(),
+                    "discarded decision published metrics"
+                );
+                assert!(p.iter().all(|w| w.processed_requests() == 0));
+                let pair =
+                    select_pd_pair(&loads, &p, &d, &p_policy, &d_policy, &ctx, true).unwrap();
+                for (stage, mode, workers, selected) in [
+                    ("prefill", p_mode, &p, pair.prefill.worker_index),
+                    ("decode", d_mode, &d, pair.decode.worker_index),
+                ] {
+                    let expected = usize::from(mode == PressureMode::On);
+                    assert_eq!(selected, expected, "{stage} {mode:?}");
+                    assert_eq!(workers[expected].processed_requests(), 1);
+                    assert_eq!(workers[1 - expected].processed_requests(), 0);
+                    let total: f64 = metrics
+                        .render()
+                        .lines()
+                        .filter(|l| {
+                            l.starts_with("vllm_router_pd_pressure_overrides_total{")
+                                && l.contains(&format!("stage=\"{stage}\""))
+                        })
+                        .map(|l| l.split_whitespace().last().unwrap().parse::<f64>().unwrap())
+                        .sum();
+                    assert_eq!(total, expected as f64);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    fn pressure_on_fallback_is_stage_local_and_rollback_keeps_live_attempts() {
+        for (name, high, low, complete, stale) in [
+            ("below_high", 0.849, 0.2, true, false),
+            ("above_low", 0.9, 0.701, true, false),
+            ("all_high", 0.9, 0.95, true, false),
+            ("missing", 0.9, 0.2, false, false),
+            ("invalid", 0.9, f64::NAN, true, false),
+            ("stale", 0.9, 0.2, true, true),
+        ] {
+            let p = pressure_pool("fallback-on-p", 2, Stage::Prefill);
+            let d = pressure_pool("fallback-on-d", 2, Stage::Decode);
+            let p_policy = pressure_cache();
+            let d_policy = pressure_cache();
+            let mut config = crate::kv_pressure::PdPressureConfig::default();
+            config.prefill.mode = PressureMode::On;
+            config.decode.mode = PressureMode::On;
+            let runtime =
+                crate::kv_pressure::KvPressureRuntime::new(config, Client::new()).unwrap();
+            let now = Instant::now();
+            runtime.inject_for_test(PressureStage::Prefill, &p[0], high, now);
+            if complete {
+                runtime.inject_for_test(
+                    PressureStage::Prefill,
+                    &p[1],
+                    low,
+                    if stale {
+                        now - Duration::from_secs(6)
+                    } else {
+                        now
+                    },
+                );
+            }
+            runtime.inject_for_test(PressureStage::Decode, &d[0], 0.9, now);
+            runtime.inject_for_test(PressureStage::Decode, &d[1], 0.2, now);
+            // Pin the baseline by a real prefix warmup, independently of randomized cold ties.
+            for (policy, workers) in [(&p_policy, &p), (&d_policy, &d)] {
+                let prepared = pressure_tokens(policy, workers, &[1, 2, 3]);
+                let view = policy.selection_view(workers, Some(&prepared));
+                policy.commit_prepared(policy.evaluate_prepared(&view, &[0]), "warmup");
+            }
+            let p_cache = pressure_tokens(&p_policy, &p, &[1, 2, 3]);
+            let d_cache = pressure_tokens(&d_policy, &d, &[1, 2, 3]);
+            let mut ctx = context();
+            ctx.prefill_cache = Some(&p_cache);
+            ctx.decode_cache = Some(&d_cache);
+            ctx.pressure = Some(&runtime);
+            let manager = Arc::new(PdLoadManager::default());
+            let (selection, on_attempt) = manager
+                .admit(|loads| select_pd_pair(loads, &p, &d, &p_policy, &d_policy, &ctx, true))
+                .unwrap();
+            assert_eq!(selection.prefill.worker_index, 0, "{name}");
+            assert_eq!(
+                selection.decode.worker_index, 1,
+                "P failure must not disable valid D on: {name}"
+            );
+            assert_eq!(
+                sample(&manager, Stage::Decode, &selection.decode.endpoint).pending_decode_requests,
+                1
+            );
+            // A fresh off request uses baseline while an existing on attempt
+            // retains its original target and releases that target exactly once.
+            ctx.pressure = None;
+            let (_, off_attempt) = manager
+                .admit(|loads| select_pd_pair(loads, &p, &d, &p_policy, &d_policy, &ctx, true))
+                .unwrap();
+            on_attempt.finish_prefill();
+            on_attempt.begin_decode();
+            on_attempt.finish_decode();
+            on_attempt.release();
+            drop(off_attempt);
+            assert!(manager.snapshot().is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    fn cache_pressure_modes_recompute_affinity_inside_low_pressure_subset() {
+        for mode in [PressureMode::Shadow, PressureMode::On] {
+            pressure_affinity_subset_case(mode);
+        }
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    fn pressure_affinity_subset_case(mode: PressureMode) {
+        let p = pressure_pool("pressure-affinity-p", 3, Stage::Prefill);
+        let policy = pressure_cache();
+        let tokens = [1, 2, 3, 4, 5, 6, 7, 8];
+        for (index, length) in [(0, 8), (1, 6), (2, 4)] {
+            policy.select_worker_with_inputs(
+                std::slice::from_ref(&p[index]),
+                crate::policies::KvRequestTokens::Shared(Some(&tokens[..length])),
+                None,
+                None,
+                None,
+                "prefill",
+            );
+        }
+        let mut config = crate::kv_pressure::PdPressureConfig::default();
+        config.prefill.mode = mode;
+        let runtime = crate::kv_pressure::KvPressureRuntime::new(config, Client::new()).unwrap();
+        let now = Instant::now();
+        for (index, usage) in [(0, 0.95), (1, 0.2), (2, 0.3)] {
+            runtime.inject_for_test(PressureStage::Prefill, &p[index], usage, now);
+        }
+        let prepared = pressure_tokens(&policy, &p, &tokens);
+        let endpoints: Vec<_> = p
+            .iter()
+            .map(|worker| PdEndpoint::for_worker(worker.as_ref()))
+            .collect();
+        let mut loads = Loads::default();
+        for (index, count) in [(0, 2), (1, 3), (2, 1)] {
+            loads.insert(
+                (Stage::Prefill, endpoints[index].clone()),
+                PdLoadSample {
+                    prefill_requests: count,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut ctx = context();
+        ctx.prefill_cache = Some(&prepared);
+        ctx.pressure = Some(&runtime);
+        let pending = select_stage(
+            &loads,
+            Stage::Prefill,
+            &p,
+            &endpoints,
+            &[0, 1, 2],
+            &policy,
+            &ctx,
+        )
+        .unwrap();
+        let shadow = pending.pressure_observation.as_ref().unwrap();
+        assert_eq!(
+            pending.decision.worker_index,
+            usize::from(mode == PressureMode::On),
+            "only on dispatches to the best prefix within the low subset"
+        );
+        assert_eq!(
+            shadow.reason,
+            if mode == PressureMode::On {
+                "override"
+            } else {
+                "would_override"
+            }
+        );
+        assert_eq!(
+            shadow.proposed_worker.as_deref(),
+            Some(p[1].url()),
+            "best prefix within the low subset wins despite a lower-count peer"
+        );
+        assert!(
+            p.iter().all(|worker| worker.processed_requests() == 1),
+            "evaluations must not publish another selection"
+        );
+        pending.commit("prefill");
+        for (index, worker) in p.iter().enumerate() {
+            assert_eq!(
+                worker.processed_requests(),
+                if index == usize::from(mode == PressureMode::On) {
+                    2
+                } else {
+                    1
+                }
+            );
+        }
+    }
+
+    #[test]
     fn cold_prefill_ties_use_every_worker_in_an_idle_pool() {
         let manager = Arc::new(PdLoadManager::default());
         let p = pool("p", 3);
@@ -4806,6 +5759,7 @@ mod admission_tests {
                 legacy_policy_input: Some("original request"),
                 prefill_cache: None,
                 decode_cache: None,
+                pressure: None,
                 headers: None,
                 affinity_key: None,
                 lora_name: None,

@@ -23,8 +23,8 @@ mod rendezvous_hash;
 mod round_robin;
 mod sticky_least_loaded;
 
-pub(crate) use cache_aware::cache_aware_policy;
 pub use cache_aware::PreparedCacheSelection;
+pub(crate) use cache_aware::{cache_aware_policy, PreparedCacheDecision};
 pub use cache_aware::{CacheAwareCandidate, CacheAwarePlacement, CacheAwarePolicy};
 pub use consistent_hash::ConsistentHashPolicy;
 pub use consistent_hash::VIRTUAL_NODES_PER_WORKER;

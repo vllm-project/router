@@ -188,6 +188,8 @@ pub(super) enum StagePricing<'a> {
 #[derive(Clone)]
 pub struct PdRequestContext<'a> {
     pub worker_pairs: Option<&'a HashSet<(PdEndpoint, PdEndpoint)>>,
+    /// Optional stage-specific pressure observations; selection performs no I/O.
+    pub(crate) pressure: Option<&'a crate::kv_pressure::KvPressureRuntime>,
     pub prefill_inputs: Option<&'a HashMap<String, PdPrefillInput>>,
     pub model_id: Option<&'a str>,
     pub legacy_policy_input: Option<&'a str>,

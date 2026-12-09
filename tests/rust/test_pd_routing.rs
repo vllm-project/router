@@ -796,6 +796,7 @@ mod test_pd_routing {
         for (mode, policy) in test_cases {
             let config = RouterConfig {
                 mode,
+                pd_pressure: None,
                 pd_kv_event_sources: Default::default(),
                 pd_worker_pairs: Default::default(),
                 kv_event_strict_recovery: false,
@@ -860,3 +861,6 @@ mod test_pd_routing {
         }
     }
 }
+
+#[path = "pd_decode_fit.rs"]
+mod pd_decode_fit;

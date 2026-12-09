@@ -109,9 +109,10 @@ class RouterArgs:
     cb_timeout_duration_secs: int = 60
     cb_window_duration_secs: int = 120
     disable_circuit_breaker: bool = False
-    # Last so existing positional RouterArgs(...) calls keep their binding;
+    # Append new fields here so existing positional RouterArgs(...) calls keep their binding;
     # dataclass kw_only needs Python 3.10 and this package supports 3.8.
     prefix_preparation_timeout_ms: int = 1000
+    pd_pressure_config: Optional[str] = None
 
     @staticmethod
     def add_cli_args(
@@ -150,6 +151,13 @@ class RouterArgs:
             nargs="*",
             default=[],
             help="List of worker URLs (e.g., http://worker1:8000 http://worker2:8000)",
+        )
+
+        parser.add_argument(
+            f"--{prefix}pd-pressure-config",
+            type=str,
+            default=RouterArgs.pd_pressure_config,
+            help="Native P/D pressure JSON configuration (off/shadow/on; default off; mini-lb unsupported)",
         )
 
         parser.add_argument(
