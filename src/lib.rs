@@ -54,6 +54,7 @@ struct Router {
     kv_aware_session_affinity_ttl_secs: Option<u64>,
     session_affinity: config::SessionAffinityMode,
     session_affinity_ttl_secs: u64,
+    prefix_preparation_timeout_ms: u64,
     pd_kv_events: Vec<String>,
     kv_event_source: Vec<String>,
     kv_event_replay_source: Vec<String>,
@@ -284,6 +285,7 @@ impl Router {
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
             session_affinity: self.session_affinity,
             session_affinity_ttl_secs: self.session_affinity_ttl_secs,
+            prefix_preparation_timeout_ms: self.prefix_preparation_timeout_ms,
             health_check: config::HealthCheckConfig {
                 failure_threshold: self.health_failure_threshold,
                 success_threshold: self.health_success_threshold,
@@ -414,7 +416,8 @@ impl Router {
         // After every existing parameter. Positional callers pass
         // `pd_kv_events` in the slot it had before these two existed.
         session_affinity = String::from("off"),
-        session_affinity_ttl_secs = 7200
+        session_affinity_ttl_secs = 7200,
+        prefix_preparation_timeout_ms = 1000
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -498,6 +501,7 @@ impl Router {
         pd_pair: Vec<String>,
         session_affinity: String,
         session_affinity_ttl_secs: u64,
+        prefix_preparation_timeout_ms: u64,
     ) -> PyResult<Self> {
         let session_affinity = match session_affinity.as_str() {
             "off" => config::SessionAffinityMode::Off,
@@ -535,6 +539,7 @@ impl Router {
             kv_aware_session_affinity_ttl_secs,
             session_affinity,
             session_affinity_ttl_secs,
+            prefix_preparation_timeout_ms,
             pd_kv_events,
             kv_event_source,
             kv_event_replay_source,
