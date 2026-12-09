@@ -124,7 +124,15 @@ is triggered when both `(max_load - min_load) > balance_abs_threshold` and
 consistent-hash virtual-node count, which is `160`. In the regular router,
 `power_of_two` load polling uses `--worker-startup-check-interval` (default
 `30` seconds) from either CLI. The internal policy configuration's
-`load_check_interval_secs` value is not used by this polling loop. See
+`load_check_interval_secs` value is not used by this polling loop. Each report
+is paired with the router's own count for that worker when it arrives and
+corrected by the change since; in PD, with the requests already sent to the
+worker, so a Decode request still in its prefill or a Prefill request still
+waiting on an encoder or a capacity slot is left out of the pairing. Workers
+without a report of their own, `grpc://` workers and the per-rank workers of
+DP-aware routing (a worker's `/get_load` is one number for the whole engine),
+are ranked by the router's count alone, as is a worker until its first report
+and a replacement registered under a departed worker's URL. See
 [routing policies](load_balancing/README.md).
 
 Without service discovery, `power_of_two` requires at least two workers. A

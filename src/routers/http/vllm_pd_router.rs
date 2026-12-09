@@ -2648,6 +2648,8 @@ impl VllmPDRouter {
         prefill_request_builder =
             dp_utils::add_dp_rank_header(prefill_request_builder, prefill_dp_rank);
 
+        // From here the Prefill worker may count the request.
+        attempt.begin_prefill();
         let prefill_response = otel_http::send_client_request(
             prefill_request_builder.json(&prefill_request),
             headers,
@@ -2941,6 +2943,7 @@ impl VllmPDRouter {
             }
         }
 
+        attempt.begin_prefill();
         let prefill_result = self
             .grpc_frontend
             .prefill(
@@ -3062,6 +3065,8 @@ impl VllmPDRouter {
             response
         };
 
+        // Both requests leave in the select below.
+        attempt.begin_prefill();
         attempt.begin_decode();
         let prefill = self.grpc_frontend.prefill(
             prefill_worker.url(),
@@ -3262,6 +3267,8 @@ impl VllmPDRouter {
             drop(prefill_permit);
             finished
         };
+        // Both requests leave in the join below.
+        attempt.begin_prefill();
         attempt.begin_decode();
         let (prefill_result, decode_result) = tokio::join!(
             prefill_fut,
@@ -7449,6 +7456,398 @@ mod tests {
             Some(&push),
             true
         ));
+    }
+
+    /// A Prefill request is waiting work from admission until the router
+    /// sends it. The booking turns dispatched exactly when the request leaves
+    /// for the worker, and leaves with the worker's answer.
+    #[tokio::test]
+    async fn a_prefill_booking_turns_dispatched_when_the_request_is_sent() {
+        use super::super::pd_types::Stage;
+        use axum::{extract::State, routing::post, Json, Router};
+        use tokio::sync::{mpsc, Semaphore};
+
+        type Capture = (mpsc::UnboundedSender<&'static str>, Arc<Semaphore>);
+
+        async fn prefill(
+            State((entered, gate)): State<Capture>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            assert_eq!(body["max_tokens"], 1);
+            entered.send("P").unwrap();
+            gate.acquire().await.unwrap().forget();
+            Json(json!({"kv_transfer_params": {}}))
+        }
+
+        async fn decode(
+            State((entered, gate)): State<Capture>,
+            Json(_body): Json<Value>,
+        ) -> Json<Value> {
+            entered.send("D").unwrap();
+            gate.acquire().await.unwrap().forget();
+            Json(json!({"choices": []}))
+        }
+
+        let (entered, mut events) = mpsc::unbounded_channel();
+        let release = Arc::new(Semaphore::new(0));
+        let app = Router::new()
+            .route("/p/v1/completions", post(prefill))
+            .route("/d/v1/completions", post(decode))
+            .with_state((entered, release.clone()));
+        let base = spawn_test_server(app).await;
+        let prefill = [Arc::new(BasicWorker::new(
+            format!("{base}/p"),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        )) as Arc<dyn Worker>];
+        let decode = [
+            Arc::new(BasicWorker::new(format!("{base}/d"), WorkerType::Decode)) as Arc<dyn Worker>,
+        ];
+        let router = test_vllm_pd_router().await;
+        let request = json!({"model": "test", "prompt": vec![1u32; 33], "stream": false});
+        let Admission {
+            selection, attempt, ..
+        } = router
+            .admit_pair(
+                &prefill,
+                &decode,
+                &request,
+                "/v1/completions",
+                None,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        let key = (Stage::Prefill, selection.prefill.endpoint.clone());
+        let counts = || {
+            router
+                .pd_router
+                .pd_load
+                .snapshot()
+                .get(&key)
+                .copied()
+                .map(|load| (load.prefill_requests, load.pending(Stage::Prefill)))
+                .unwrap_or_default()
+        };
+        // Admitted, nothing sent yet.
+        assert_eq!(counts(), (1, 1));
+
+        let dispatch = router.process_vllm_two_stage_request(
+            request,
+            prefill[0].clone(),
+            decode[0].clone(),
+            "/v1/completions",
+            None,
+            attempt.clone(),
+            None,
+            None,
+        );
+        let inspect = async {
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                "P"
+            );
+            // The worker has the request: its report may count it from now.
+            assert_eq!(counts(), (1, 0));
+            release.add_permits(1);
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                "D"
+            );
+            // The Prefill answer is in: the booking is gone.
+            assert_eq!(counts(), (0, 0));
+            release.add_permits(1);
+        };
+        let (response, ()) = tokio::join!(dispatch, inspect);
+        let response = attempt.track_response(response.unwrap());
+        assert_eq!(response.status(), StatusCode::OK);
+        axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert!(router.pd_router.pd_load.snapshot().is_empty());
+    }
+
+    /// On the concurrent path both requests leave in one join. The request
+    /// on its way is dispatched; a request of this router's that is still to
+    /// be sent to the same worker stays waiting work.
+    #[tokio::test]
+    async fn concurrent_dispatch_counts_its_prefill_as_sent() {
+        use super::super::pd_types::Stage;
+        let prefill_entered = Arc::new(tokio::sync::Notify::new());
+        let decode_entered = Arc::new(tokio::sync::Notify::new());
+        let prefill_signal = prefill_entered.clone();
+        let prefill_url = spawn_test_server(axum::Router::new().fallback(move || {
+            let signal = prefill_signal.clone();
+            async move {
+                signal.notify_one();
+                std::future::pending::<StatusCode>().await
+            }
+        }))
+        .await;
+        let decode_signal = decode_entered.clone();
+        let decode_url = spawn_test_server(axum::Router::new().fallback(move || {
+            let signal = decode_signal.clone();
+            async move {
+                signal.notify_one();
+                std::future::pending::<StatusCode>().await
+            }
+        }))
+        .await;
+        let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            prefill_url,
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+
+        let router = test_vllm_pd_router().await;
+        let pd_load = Arc::clone(&router.pd_router.pd_load);
+        // Stays admitted and unsent for the whole test, on the same Prefill.
+        let waiting = pd_load.admit_bound(prefill.clone(), decode.clone());
+        let attempt = pd_load.admit_bound(prefill.clone(), decode.clone());
+        let request_prefill = Arc::clone(&prefill);
+        let request_decode = Arc::clone(&decode);
+        let request = tokio::spawn(async move {
+            router
+                .process_concurrent_two_stage(
+                    ConcurrentDispatch {
+                        prefill_request: json!({"model": "test", "messages": []}),
+                        decode_request: json!({"model": "test", "messages": []}),
+                        prefill_worker: request_prefill,
+                        decode_worker: request_decode,
+                        request_id: "sent-request".to_string(),
+                    },
+                    "/v1/chat/completions",
+                    None,
+                    Instant::now(),
+                    None,
+                    attempt,
+                    None,
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(prefill_entered.notified(), decode_entered.notified());
+        })
+        .await
+        .expect("both stages must reach their workers");
+        let prefill_bookings: Vec<_> = pd_load
+            .snapshot()
+            .iter()
+            .filter(|((stage, _), _)| *stage == Stage::Prefill)
+            .map(|(_, load)| (load.prefill_requests, load.pending(Stage::Prefill)))
+            .collect();
+        assert_eq!(
+            prefill_bookings,
+            vec![(2, 1)],
+            "the request on its way is dispatched, the other still waits"
+        );
+
+        request.abort();
+        let _ = request.await;
+        drop(waiting);
+        assert!(pd_load.snapshot().is_empty());
+    }
+
+    /// Through the encoder stage the Prefill request waits after admission,
+    /// before it is sent: waiting work, nothing the Prefill worker's report
+    /// can have counted. The booking says so until the request leaves for the
+    /// worker.
+    #[tokio::test]
+    async fn epd_prefill_waits_as_pending_until_the_encoder_is_done() {
+        use crate::config::{EpdConfig, PolicyConfig, RouterConfig, RoutingMode};
+        use crate::routers::http::pd_types::Stage;
+        use axum::{
+            extract::State,
+            routing::{get, post},
+            Json, Router,
+        };
+        use tokio::sync::{mpsc, Semaphore};
+
+        #[derive(Clone)]
+        struct PrefillMock {
+            entered: mpsc::UnboundedSender<&'static str>,
+            gate: Arc<Semaphore>,
+        }
+
+        async fn prefill_render() -> Json<Value> {
+            Json(json!({"token_ids": [1u32, 2, 3]}))
+        }
+
+        async fn prefill(State(s): State<PrefillMock>) -> Json<Value> {
+            s.entered.send("P").unwrap();
+            s.gate.acquire().await.unwrap().forget();
+            Json(json!({"kv_transfer_params": {
+                "transfer_id": "t1",
+                "remote_bootstrap_addr": "127.0.0.1:1234",
+                "remote_engine_id": "P",
+            }}))
+        }
+
+        async fn decode_render() -> Json<Value> {
+            Json(json!({"token_ids": [1u32, 2, 3]}))
+        }
+
+        async fn decode() -> Json<Value> {
+            Json(json!({"choices": [{"message": {"content": "A"}}]}))
+        }
+
+        #[derive(Clone)]
+        struct EncoderMock {
+            entered: mpsc::UnboundedSender<&'static str>,
+            gate: Arc<Semaphore>,
+        }
+
+        async fn encode(State(e): State<EncoderMock>, Json(body): Json<Value>) -> Json<Value> {
+            let uuid = body["messages"][0]["content"][0]["uuid"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            e.entered.send("E").unwrap();
+            e.gate.acquire().await.unwrap().forget();
+            Json(json!({"ec_transfer_params": {uuid: {
+                "metadata": {"image_grid_thw": [[1, 2, 3]]},
+            }}}))
+        }
+
+        let gate = Arc::new(Semaphore::new(0));
+        let encoder_gate = Arc::new(Semaphore::new(0));
+        let (entered, mut events) = mpsc::unbounded_channel();
+        let prefill_app = Router::new()
+            .route("/health", get(|| async { "ok" }))
+            // Mooncake queries the Prefill bootstrap port for DP engine ids.
+            .route(
+                "/query",
+                get(|| async { Json(json!({"0": {"engine_id": "P0"}})) }),
+            )
+            .route("/v1/chat/completions/render", post(prefill_render))
+            .route("/v1/chat/completions", post(prefill))
+            .with_state(PrefillMock {
+                entered: entered.clone(),
+                gate: gate.clone(),
+            });
+        let encoder_app = Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route("/v1/chat/completions", post(encode))
+            .with_state(EncoderMock {
+                entered,
+                gate: encoder_gate.clone(),
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bootstrap_port = listener.local_addr().unwrap().port();
+        let p = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, prefill_app).await.unwrap() });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let encoder = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, encoder_app).await.unwrap() });
+        let decode_app = Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route("/v1/chat/completions/render", post(decode_render))
+            .route("/v1/chat/completions", post(decode));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let d0 = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, decode_app).await.unwrap() });
+
+        let config = RouterConfig {
+            kv_connector: KvConnector::Mooncake,
+            policy: PolicyConfig::CacheAware {
+                cache_threshold: 0.0,
+                balance_abs_threshold: 2,
+                balance_rel_threshold: 1.5,
+                eviction_interval_secs: 60,
+                max_tree_size: 1000,
+            },
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![(p.clone(), Some(bootstrap_port))],
+                decode_urls: vec![d0.clone()],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            epd: Some(EpdConfig {
+                encoder_urls: vec![encoder],
+                consumer_zmq_addrs: Default::default(),
+            }),
+            worker_startup_timeout_secs: 5,
+            ..RouterConfig::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
+                .unwrap(),
+        );
+        let router = Arc::new(
+            VllmPDRouter::new(
+                vec![(p.clone(), Some(bootstrap_port))],
+                vec![d0.clone()],
+                None,
+                &ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        let prefill_bookings = || -> Vec<(usize, usize)> {
+            router
+                .pd_router
+                .pd_load
+                .snapshot()
+                .iter()
+                .filter(|((stage, _), _)| *stage == Stage::Prefill)
+                .map(|(_, load)| (load.prefill_requests, load.pending(Stage::Prefill)))
+                .collect()
+        };
+
+        let request = json!({
+            "model": "test",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+                    {"type": "text", "text": "describe"},
+                ],
+            }],
+        });
+        let request_router = Arc::clone(&router);
+        let dispatched = tokio::spawn(async move {
+            request_router
+                .route_transparent(None, "/v1/chat/completions", &Method::POST, request)
+                .await
+        });
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                .await
+                .unwrap(),
+            Some("E")
+        );
+        // At the encoder: booked on the Prefill worker, not sent to it.
+        assert_eq!(prefill_bookings(), vec![(1, 1)]);
+        encoder_gate.add_permits(1);
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                .await
+                .unwrap(),
+            Some("P")
+        );
+        // The worker has the request now.
+        assert_eq!(prefill_bookings(), vec![(1, 0)]);
+        gate.add_permits(1);
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), dispatched)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(prefill_bookings(), Vec::<(usize, usize)>::new());
     }
 
     /// EPD rewrites the body before dispatch; a Decode that joins during

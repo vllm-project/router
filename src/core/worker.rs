@@ -74,6 +74,14 @@ pub trait Worker: Send + Sync + fmt::Debug {
     /// Decrement the load counter
     fn decrement_load(&self);
 
+    /// Requests counted in [`Worker::load`] that have not been dispatched to
+    /// the worker yet, so its own load report cannot include them. A P/D
+    /// router books Decode requests while their prefill still runs; a worker
+    /// that counts only dispatched requests reports zero.
+    fn pending_dispatch(&self) -> usize {
+        0
+    }
+
     /// Reset the load counter to 0 for explicit recovery after active requests drain.
     /// Health checks must not call this: active guards still own their reservations.
     fn reset_load(&self) {

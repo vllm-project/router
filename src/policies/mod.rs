@@ -173,6 +173,16 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         // Default: no-op for policies that don't track sessions
     }
 
+    /// A worker left the router.
+    ///
+    /// A policy that keeps state per worker URL (see `power_of_two`) drops
+    /// what it holds for the worker, so nothing it learned about that worker
+    /// outlives it: a replacement registered under the same URL starts on
+    /// what the router knows about it alone. Stateless policies ignore this.
+    fn on_worker_removed(&self, _worker_url: &str) {
+        // Default: no-op for policies without per-worker state
+    }
+
     /// Get policy name for metrics and debugging
     fn name(&self) -> &'static str;
 
@@ -230,9 +240,24 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// Update worker load information
     ///
     /// This is called periodically with current load information for load-aware policies.
+    /// A whole snapshot at once, by URL; [`Self::update_worker_load`] hands
+    /// over one worker's sample together with the worker.
     fn update_loads(&self, _loads: &std::collections::HashMap<String, isize>) {
         // Default: no-op for policies that don't use load information
     }
+
+    /// Publish one worker's sample from the latest load poll as soon as its
+    /// answer arrives: `Some(load)` when the worker answered, `None` when it
+    /// did not.
+    ///
+    /// Load monitors call this per response with the worker as the policy
+    /// scores it between polls, so a policy that pairs the sample with the
+    /// router's own count (see `power_of_two`) reads that count through
+    /// [`Worker::load`] and [`Worker::pending_dispatch`] when the report is
+    /// taken: not at the next selection, and not after the slowest response of
+    /// the round. A worker without a sample has no entry until it answers
+    /// again. The default ignores samples.
+    fn update_worker_load(&self, _worker: &dyn Worker, _load: Option<isize>) {}
 
     /// Reset any internal state
     ///

@@ -38,6 +38,10 @@ struct StateData {
     metrics_kv_milli: Arc<AtomicU64>,
     metrics_running: Arc<AtomicU64>,
     auth_gate: Arc<AtomicBool>,
+    /// When set, a Prefill request (no probe) waits on `prefill_gate` before
+    /// it is answered, as a slow engine would.
+    hold_prefill: Arc<AtomicBool>,
+    prefill_gate: Arc<tokio::sync::Semaphore>,
 }
 struct Engine {
     url: String,
@@ -63,6 +67,8 @@ async fn engine(p: bool, fail_warm: bool, partial: bool) -> Engine {
         metrics_kv_milli: Arc::new(AtomicU64::new(0)),
         metrics_running: Arc::new(AtomicU64::new(0)),
         auth_gate: Arc::new(AtomicBool::new(false)),
+        hold_prefill: Arc::new(AtomicBool::new(false)),
+        prefill_gate: Arc::new(tokio::sync::Semaphore::new(0)),
     };
     let app=Router::new().route("/health",get(||async{"ok"}))
         .route("/get_server_info",get(||async{Json(json!({"model_id":"test","data_parallel_size":1}))}))
@@ -97,6 +103,9 @@ async fn generate(
     s.calls.lock().unwrap().push(r.clone());
     if r.pointer("/kv_transfer_params/pd_probe_only") == Some(&json!(true)) {
         return Json(json!({"choices":[],"usage":{"prompt_tokens":r["prompt"].as_array().unwrap().len(),"completion_tokens":0},"kv_transfer_params":{"pd_probe":true,"pd_instance_epoch":s.epoch.load(Ordering::SeqCst).to_string(),"pd_feedback":{"local_cached_tokens":6}}})).into_response();
+    }
+    if s.p && s.hold_prefill.load(Ordering::SeqCst) {
+        s.prefill_gate.acquire().await.unwrap().forget();
     }
     let reject = s.reject_status.load(Ordering::SeqCst);
     if reject != 0 {
@@ -649,6 +658,76 @@ async fn cold_fallback_consumes_one_prefill_selection_per_turn() {
         (1, 1),
         "round_robin must alternate across turns, not spend two selections on the cold fallback \
          (p0={first}, p1={second})"
+    );
+}
+
+/// Process-wide Prometheus recorder; series are labelled by each test's own
+/// mock URL.
+fn metrics() -> &'static metrics_exporter_prometheus::PrometheusHandle {
+    static HANDLE: std::sync::OnceLock<metrics_exporter_prometheus::PrometheusHandle> =
+        std::sync::OnceLock::new();
+    HANDLE.get_or_init(|| {
+        metrics_exporter_prometheus::PrometheusBuilder::new()
+            .install_recorder()
+            .unwrap()
+    })
+}
+
+/// A P/D gauge for the HTTP worker at `url` (rank aggregate), as
+/// `PdLoadSample::publish` records it: labels in insertion order, `worker`
+/// then `rank`. `None` when never published.
+fn worker_gauge(name: &str, url: &str) -> Option<f64> {
+    let prefix = format!("{name}{{worker=\"{url}\",rank=\"aggregate\"}} ");
+    metrics()
+        .render()
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix).and_then(|n| n.parse().ok()))
+}
+
+/// A Program turn's Prefill is booked when the turn is admitted and then
+/// waits: for a capacity slot, for P's identity. Once sent, the booking is
+/// occupancy on the worker, not a request still waiting to be sent, whose
+/// count P's own load report could never have included.
+#[tokio::test]
+async fn warm_remote_prefill_is_dispatched_once_sent() {
+    // Before the router publishes anything.
+    metrics();
+    let p = engine(true, false, false).await;
+    let d = engine(false, false, false).await;
+    p.state.hold_prefill.store(true, Ordering::SeqCst);
+    let r = Arc::new(router(&p, &d).await);
+    let prompt = next_prompt();
+    let turn = {
+        let r = Arc::clone(&r);
+        let prompt = prompt.clone();
+        tokio::spawn(async move { call(&r, prompt, false).await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while prefill_calls(&p, &prompt).is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        worker_gauge("vllm_router_pd_prefill_occupancy", &p.url),
+        Some(1.0)
+    );
+    assert_eq!(
+        worker_gauge("vllm_router_pd_pending_prefill_requests", &p.url),
+        Some(0.0),
+        "the Prefill is on the worker, yet booked as waiting to be sent"
+    );
+
+    p.state.prefill_gate.add_permits(1);
+    let (status, _) = tokio::time::timeout(std::time::Duration::from_secs(5), turn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        worker_gauge("vllm_router_pd_prefill_occupancy", &p.url),
+        Some(0.0)
     );
 }
 
