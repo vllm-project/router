@@ -106,6 +106,18 @@ pub struct RouterConfig {
     /// Idle seconds for [`SessionAffinityMode::Hard`]. Ignored while the mode is off.
     #[serde(default = "default_session_affinity_ttl_secs")]
     pub session_affinity_ttl_secs: u64,
+    /// Prefill session pin. Unset is off and never inherits [`Self::session_affinity`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_session_affinity: Option<SessionAffinityMode>,
+    /// Decode session pin. Unset inherits [`Self::session_affinity`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_session_affinity: Option<SessionAffinityMode>,
+    /// Idle seconds for the prefill pin. Unset inherits [`Self::session_affinity_ttl_secs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_session_affinity_ttl_secs: Option<u64>,
+    /// Idle seconds for the decode pin. Unset inherits [`Self::session_affinity_ttl_secs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_session_affinity_ttl_secs: Option<u64>,
     /// Health check configuration
     pub health_check: HealthCheckConfig,
     /// Enable Inference Gateway mode (false = proxy mode, true = IGW mode)
@@ -1446,6 +1458,10 @@ impl Default for RouterConfig {
             kv_aware_session_affinity_ttl_secs: None,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             connection_mode: ConnectionMode::Http,
@@ -2350,6 +2366,10 @@ mod tests {
             kv_aware_session_affinity_ttl_secs: None,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             queue_size: 100,
@@ -2424,6 +2444,10 @@ mod tests {
             kv_aware_session_affinity_ttl_secs: None,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             queue_size: 100,
@@ -2494,6 +2518,10 @@ mod tests {
             kv_aware_session_affinity_ttl_secs: None,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             queue_size: 100,

@@ -191,6 +191,12 @@ pub struct PdRequestContext<'a> {
     pub prefill_inputs: Option<&'a HashMap<String, PdPrefillInput>>,
     pub model_id: Option<&'a str>,
     pub legacy_policy_input: Option<&'a str>,
+    /// Pin key for the session-affinity module. Separate from kv_aware's affinity key.
+    pub session_key: Option<&'a str>,
+    /// Prefill pin. `None` leaves this stage on its policy.
+    pub prefill_session_affinity: Option<&'a crate::session_affinity::SessionAffinity>,
+    /// Decode pin. `None` leaves this stage on its policy.
+    pub decode_session_affinity: Option<&'a crate::session_affinity::SessionAffinity>,
     pub(crate) prefill_cache: Option<&'a crate::policies::PreparedCacheSelection>,
     pub(crate) decode_cache: Option<&'a crate::policies::PreparedCacheSelection>,
     pub headers: Option<&'a RequestHeaders>,

@@ -108,8 +108,12 @@ and the Rust OpenAI backend use different configuration paths. See
 | `--kv-penalty-external` | `f64` | `0.6` | `float` | `0.6` | Transfer credit for an authorized external KV source. Worker events alone cannot establish shared-pool residency. |
 | `--kv-penalty-disk` | `f64` | `0.3` | `float` | `0.3` | Disk-tier KV transfer credit for kv_aware. |
 | `--kv-aware-session-affinity-ttl-secs` | `u64` | `unset` | `integer` | `unset` | Idle affinity TTL in seconds (1–31536000); unset disables affinity. In PD mode, applies only to decode. |
-| `--session-affinity` | `off, hard` | `off` | `off, hard` | `off` | Hard pin in front of a stateless policy. `off` leaves current launch lines unchanged. Regular HTTP router only; P/D and OpenAI modes log a warning and leave it off. |
+| `--session-affinity` | `off, hard` | `off` | `off, hard` | `off` | Hard pin in front of a stateless policy. `off` leaves current launch lines unchanged. OpenAI mode logs a warning and leaves the regular pin off. On P/D, decode inherits this unless `--decode-session-affinity` is set. |
 | `--session-affinity-ttl-secs` | `u64` | `7200` | `integer` | `7200` | Idle seconds before a hard session pin is forgotten. Must be 1–31536000 with `--session-affinity hard`; ignored while `off`. |
+| `--prefill-session-affinity` | `off, hard` | `unset` | — | — | Prefill session pin. Unset is off and never inherits `--session-affinity`. |
+| `--decode-session-affinity` | `off, hard` | `unset` | — | — | Decode session pin. Unset inherits `--session-affinity`. |
+| `--prefill-session-affinity-ttl-secs` | `u64` | `unset` | — | — | Idle seconds for the prefill pin (1–31536000). Unset inherits `--session-affinity-ttl-secs`. |
+| `--decode-session-affinity-ttl-secs` | `u64` | `unset` | — | — | Idle seconds for the decode pin (1–31536000). Unset inherits `--session-affinity-ttl-secs`. |
 | `--cache-threshold` | `f32` | `0.3` | `float` | `0.3` | Cache-match threshold from 0.0 to 1.0 for cache-aware routing. |
 | `--balance-abs-threshold` | `usize` | `64` | `integer` | `64` | Cache-aware load balancing absolute threshold; used together with the relative threshold. |
 | `--balance-rel-threshold` | `f32` | `1.5` | `float` | `1.5` | Cache-aware load balancing relative threshold; used together with the absolute threshold. |

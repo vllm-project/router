@@ -16,15 +16,40 @@ impl ConfigValidator {
                 });
             }
         }
-        if config.session_affinity == SessionAffinityMode::Hard
-            && !(1..=31_536_000).contains(&config.session_affinity_ttl_secs)
-        {
-            return Err(ConfigError::InvalidValue {
-                field: "session_affinity_ttl_secs".to_string(),
-                value: config.session_affinity_ttl_secs.to_string(),
-                reason: "Must be between 1 and 31536000 seconds".to_string(),
-            });
-        }
+        let require_pin_ttl = |mode: SessionAffinityMode, ttl: u64, field: &str| {
+            if mode != SessionAffinityMode::Off && !(1..=31_536_000).contains(&ttl) {
+                Err(ConfigError::InvalidValue {
+                    field: field.to_string(),
+                    value: ttl.to_string(),
+                    reason: "Must be between 1 and 31536000 seconds".to_string(),
+                })
+            } else {
+                Ok(())
+            }
+        };
+        require_pin_ttl(
+            config.session_affinity,
+            config.session_affinity_ttl_secs,
+            "session_affinity_ttl_secs",
+        )?;
+        require_pin_ttl(
+            config
+                .prefill_session_affinity
+                .unwrap_or(SessionAffinityMode::Off),
+            config
+                .prefill_session_affinity_ttl_secs
+                .unwrap_or(config.session_affinity_ttl_secs),
+            "prefill_session_affinity_ttl_secs",
+        )?;
+        require_pin_ttl(
+            config
+                .decode_session_affinity
+                .unwrap_or(config.session_affinity),
+            config
+                .decode_session_affinity_ttl_secs
+                .unwrap_or(config.session_affinity_ttl_secs),
+            "decode_session_affinity_ttl_secs",
+        )?;
         // Check if service discovery is enabled (either via discovery config or vLLM mode)
         let has_service_discovery = config.discovery.as_ref().is_some_and(|d| d.enabled)
             || matches!(
@@ -1034,6 +1059,22 @@ mod tests {
             config.session_affinity_ttl_secs = ttl;
             assert!(ConfigValidator::validate(&config).is_err());
         }
+
+        config.session_affinity = SessionAffinityMode::Off;
+        config.session_affinity_ttl_secs = 0;
+        assert!(ConfigValidator::validate(&config).is_ok());
+        config.prefill_session_affinity = Some(SessionAffinityMode::Hard);
+        assert!(ConfigValidator::validate(&config).is_err());
+        config.prefill_session_affinity_ttl_secs = Some(60);
+        assert!(ConfigValidator::validate(&config).is_ok());
+        config.decode_session_affinity = Some(SessionAffinityMode::Off);
+        config.decode_session_affinity_ttl_secs = Some(0);
+        assert!(ConfigValidator::validate(&config).is_ok());
+        config.session_affinity = SessionAffinityMode::Hard;
+        config.session_affinity_ttl_secs = 7200;
+        config.decode_session_affinity = None;
+        config.decode_session_affinity_ttl_secs = Some(0);
+        assert!(ConfigValidator::validate(&config).is_err());
     }
 
     #[test]

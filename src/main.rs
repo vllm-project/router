@@ -224,6 +224,22 @@ struct CliArgs {
     /// 1..=31536000 by config validation, only when `--session-affinity hard`.
     #[arg(long, default_value_t = 7200)]
     session_affinity_ttl_secs: u64,
+
+    /// Prefill session pin. Unset is off and never inherits `--session-affinity`.
+    #[arg(long, value_parser = ["off", "hard"])]
+    prefill_session_affinity: Option<String>,
+
+    /// Decode session pin. Unset inherits `--session-affinity`.
+    #[arg(long, value_parser = ["off", "hard"])]
+    decode_session_affinity: Option<String>,
+
+    /// Idle seconds for the prefill pin. Unset inherits `--session-affinity-ttl-secs`.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=31_536_000))]
+    prefill_session_affinity_ttl_secs: Option<u64>,
+
+    /// Idle seconds for the decode pin. Unset inherits `--session-affinity-ttl-secs`.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=31_536_000))]
+    decode_session_affinity_ttl_secs: Option<u64>,
     /// Static KV event publishers for regular kv_aware workers.
     #[arg(long = "kv-event-source", action = ArgAction::Append, value_name = "WORKER_URL=ENDPOINT[,ENDPOINT...]")]
     kv_event_source: Vec<String>,
@@ -715,6 +731,20 @@ impl CliArgs {
                 _ => vllm_router_rs::config::SessionAffinityMode::Off,
             },
             session_affinity_ttl_secs: self.session_affinity_ttl_secs,
+            prefill_session_affinity: self.prefill_session_affinity.as_deref().map(
+                |mode| match mode {
+                    "hard" => vllm_router_rs::config::SessionAffinityMode::Hard,
+                    _ => vllm_router_rs::config::SessionAffinityMode::Off,
+                },
+            ),
+            decode_session_affinity: self.decode_session_affinity.as_deref().map(
+                |mode| match mode {
+                    "hard" => vllm_router_rs::config::SessionAffinityMode::Hard,
+                    _ => vllm_router_rs::config::SessionAffinityMode::Off,
+                },
+            ),
+            prefill_session_affinity_ttl_secs: self.prefill_session_affinity_ttl_secs,
+            decode_session_affinity_ttl_secs: self.decode_session_affinity_ttl_secs,
             health_check: HealthCheckConfig {
                 failure_threshold: self.health_failure_threshold,
                 success_threshold: self.health_success_threshold,
