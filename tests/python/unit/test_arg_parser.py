@@ -69,6 +69,97 @@ class TestKvLauncherArgs:
         assert router._router is native_router.return_value
 
 
+class TestSessionAffinityArgs:
+    def test_defaults_leave_it_off(self):
+        args = parse_router_args([])
+        assert args.session_affinity == "off"
+        assert args.session_affinity_ttl_secs == 7200
+
+    @pytest.mark.parametrize("use_prefix", [False, True])
+    def test_cli_options_reach_the_native_router(self, use_prefix):
+        prefix = "router-" if use_prefix else ""
+        parser = argparse.ArgumentParser()
+        RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+        namespace = parser.parse_args(
+            [
+                f"--{prefix}policy",
+                "round_robin",
+                f"--{prefix}session-affinity",
+                "hard",
+                f"--{prefix}session-affinity-ttl-secs",
+                "600",
+            ]
+        )
+        args = RouterArgs.from_cli_args(namespace, use_router_prefix=use_prefix)
+        args._validate_router_args()
+        with patch("vllm_router.router._Router") as native_router:
+            Router.from_args(args)
+        kwargs = native_router.call_args.kwargs
+        assert kwargs["session_affinity"] == "hard"
+        assert kwargs["session_affinity_ttl_secs"] == 600
+
+    def test_pd_kv_events_keeps_its_positional_slot(self):
+        """A list in the historical pd_kv_events position must not land on session_affinity.
+
+        The native constructor accepts positional arguments. Keyword forwarding
+        never passes that list through the slot these two options used to occupy.
+        """
+        import inspect
+
+        from vllm_router_rs import Router as NativeRouter
+
+        signature = inspect.signature(NativeRouter)
+        names = [name for name in signature.parameters if name != "self"]
+        events_at = names.index("pd_kv_events")
+        assert names.index("session_affinity") > events_at
+        assert names.index("session_affinity_ttl_secs") > events_at
+
+        from vllm_router_rs import PolicyType
+
+        # Rust expressions in the signature are not Python literals, so inspect
+        # reports them as Ellipsis. These are the values that expression stood for.
+        literal = {
+            "worker_urls": [],
+            "policy": PolicyType.RoundRobin,
+            "host": "127.0.0.1",
+            "max_tree_size": 2**25,
+            "max_payload_size": 512 * 1024 * 1024,
+            "api_key_validation_urls": [],
+            "selector": {},
+            "prefill_selector": {},
+            "decode_selector": {},
+            "bootstrap_port_annotation": "vllm.ai/bootstrap-port",
+            "cors_allowed_origins": [],
+            "health_check_endpoint": "/health",
+            "kv_connector": "nixl",
+            "wasm_middleware_routes": [],
+            "pd_kv_events": ["http://p:8000=tcp://p:5557"],
+        }
+        positional = []
+        for name in names[: events_at + 1]:
+            default = signature.parameters[name].default
+            if name in literal:
+                positional.append(literal[name])
+            else:
+                assert default is not inspect.Parameter.empty, name
+                assert default is not Ellipsis, name
+                positional.append(default)
+        NativeRouter(*positional)
+
+    def test_unknown_mode_is_rejected(self):
+        with pytest.raises(SystemExit):
+            parse_router_args(["--session-affinity", "soft"])
+
+    @pytest.mark.parametrize("ttl", [0, 31_536_001])
+    def test_hard_ttl_is_bounded(self, ttl):
+        args = RouterArgs(session_affinity="hard", session_affinity_ttl_secs=ttl)
+        with pytest.raises(ValueError, match="session_affinity_ttl_secs"):
+            args._validate_router_args()
+
+    def test_ttl_is_ignored_while_off(self):
+        RouterArgs(session_affinity_ttl_secs=0)._validate_router_args()
+
+
 class TestRouterArgs:
     """Test RouterArgs dataclass and its methods."""
 
@@ -572,6 +663,19 @@ class TestParseRouterArgs:
     def test_kv_aware_affinity_ttl_rejects_invalid_values(self, ttl):
         with pytest.raises(ValueError, match="kv_aware_session_affinity_ttl_secs"):
             RouterArgs(kv_aware_session_affinity_ttl_secs=ttl)._validate_router_args()
+
+    def test_prefix_preparation_timeout_parses_and_forwards(self):
+        assert parse_router_args([]).prefix_preparation_timeout_ms == 1000
+        args = parse_router_args(["--prefix-preparation-timeout-ms", "2500"])
+        assert args.prefix_preparation_timeout_ms == 2500
+        with patch("vllm_router.router._Router") as native_router:
+            Router.from_args(args)
+        assert native_router.call_args.kwargs["prefix_preparation_timeout_ms"] == 2500
+
+    @pytest.mark.parametrize("ms", [0, -1, 60_001])
+    def test_prefix_preparation_timeout_rejects_invalid_values(self, ms):
+        with pytest.raises(ValueError, match="prefix_preparation_timeout_ms"):
+            RouterArgs(prefix_preparation_timeout_ms=ms)._validate_router_args()
 
     def test_kv_aware_is_a_pd_stage_policy(self):
         for stage in ["prefill", "decode"]:

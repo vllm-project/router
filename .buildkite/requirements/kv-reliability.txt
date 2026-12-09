@@ -1,0 +1,11 @@
+# Standalone mock acceptance tests; no model engine or Python Router extension.
+pytest>=7.0.0
+pytest-xdist>=3.6,<4
+requests>=2.25.0
+pyzmq>=25
+msgpack>=1.0
+cbor2>=5.4
+prometheus-client>=0.20
+fastapi
+uvicorn
+psutil>=6.0

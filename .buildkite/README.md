@@ -33,14 +33,14 @@ remain enabled. Unlike Omni, pytest skip-mark changes do not qualify.
 
 Otherwise the bootstrap uploads `bootstrap-upload-steps.yml`, which builds the release
 binary and wheel, pushes the NVIDIA CI image, then uploads L1, L2, and L3.
-Those uploads depend on the build step, not on each other. Jobs in each uploaded file depend on that upload step. The L1 and L3 NVIDIA P/D jobs, and the L3 gRPC perf job, also wait for `image-build`. `NIGHTLY=1` on this test pipeline selects tests. `NIGHTLY=1`
+Those uploads depend on the build step, not on each other. Jobs in each uploaded file depend on that upload step. The L1 and L3 NVIDIA P/D jobs, the L1 hybrid KV-aware job, and the L3 gRPC perf job also wait for `image-build`. `NIGHTLY=1` on this test pipeline selects tests. `NIGHTLY=1`
 on `release-pipeline.yml` (the `router-release` pipeline) publishes images.
 
 | File | Level | When it is uploaded | What runs |
 | --- | --- | --- | --- |
-| `test-ready.yml` | L1 ready | non-default branch labeled `ready` | Rust and Python unit/integration tests, one NVIDIA P/D completion, and kv_aware e2e on 2× L4 (`ROCM_ONLY != 1` on the GPU jobs) |
+| `test-ready.yml` | L1 ready | non-default branch labeled `ready` | Rust and Python unit/integration tests, CPU mock KV reliability, one NVIDIA P/D completion, and one hybrid KV-aware job running Qwen3.5-4B and DeepSeek V4 tiny sequentially on 1× H100 (`ROCM_ONLY != 1` on the GPU jobs) |
 | `test-merge.yml` | L2 merge | default branch (except `NIGHTLY=1`), its merge queue, or any other branch labeled `merge-test` | one-mode xGMI smoke and RDMA `SMOKE_ONLY` |
-| `test-nightly.yml` | L3 nightly | default branch with `NIGHTLY=1`, or any other branch labeled `nightly-test` | Rust and Python unit/integration tests (skipped when the PR also has `ready`), full NVIDIA GSM8K (`ROCM_ONLY != 1`), gRPC prefix-KV perf on 2× H100 (`ROCM_ONLY != 1`), router_policy TraceLab c16 on 4× L4 (`ROCM_ONLY != 1`), L1 prefix-encoding perf on 1× L4 with Qwen3-0.6B (`ROCM_ONLY != 1`, 24 waves), full xGMI matrix, full RDMA |
+| `test-nightly.yml` | L3 nightly | default branch with `NIGHTLY=1`, or any other branch labeled `nightly-test` | Rust and Python unit/integration tests and CPU mock KV reliability (skipped when the PR also has `ready`), full NVIDIA GSM8K (`ROCM_ONLY != 1`), gRPC prefix-KV perf on 2× H100 (`ROCM_ONLY != 1`), router_policy TraceLab merged c8 / AgentX PD c8 on 4× L4 (`ROCM_ONLY != 1`), L1 prefix-encoding perf on 1× L4 with Qwen3-0.6B (`ROCM_ONLY != 1`, 24 waves), full xGMI matrix, full RDMA |
 | `release-pipeline.yml` | release | tag / release pipeline | wheels and images only |
 
 A pull request labeled `ready` uploads `test-ready.yml`, including forks,
@@ -49,22 +49,104 @@ to `merge-test` and merge-queue L2 uploads. Default-branch push L2 uploads
 remain enabled.
 `test-merge.yml` has no per-job `if`. In `test-ready.yml` and `test-nightly.yml`, a job whose gate is narrower than the upload keeps its own `if`.
 
+The ready uploader can omit jobs with `source_file_dependencies` when no
+changed path matches. Entries are exact file paths or directory prefixes ending
+in `/`. The single-H100 hybrid KV-aware smoke matches the KV index, routing
+policies, worker and backend code, Router configuration and entry points, the
+vLLM/CUDA runtime defined in `docker/Dockerfile.ci`, and the hybrid test harness.
+Changes limited to Buildkite configuration or scripts, `.cargo/`, `Cargo.toml`,
+`Cargo.lock`, `pytest.ini`, standalone Rust integration tests, or Python unit
+tests skip this H100 job. An empty or unresolved PR diff keeps all jobs eligible.
+
 GPU machine presets are in [`ci_mirror_hardwares.yml`](ci_mirror_hardwares.yml).
 A step names one with `mirror_hardwares`. `scripts/upload_pipeline.py` expands
-that name into `agents` and `plugins` before Buildkite upload. A preset that
-injects `VLLM_CI_HF_TOKEN` also exports that value as `HF_TOKEN` in the job
-shell. A build-level `HF_TOKEN` would override a pod env entry of the same name.
+that name into `agents` and `plugins` before Buildkite upload. H100 and L4
+presets inject `hf-readonly-token/token` as `VLLM_CI_HF_TOKEN`. The uploader
+exports that value as `HF_TOKEN` in the job shell, so a build-level `HF_TOKEN`
+cannot override the pod secret. Those jobs use isolated pools, disposable
+caches, and the restricted `l4-job` / `h100-job` service accounts. The cluster
+admission policy must permit the `VLLM_CI_HF_TOKEN` alias. The token only
+authorizes repositories granted to that account.
 
 | Name | Machine |
 | --- | --- |
-| `l4_2` | EKS `l4-k8s`, same `l4x4` pool, pod requests 2× L4, same CI image |
-| `l4_4` | EKS `l4-k8s`, 4× L4, image `public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:router-$BUILDKITE_COMMIT` (router_policy perf) |
-| `l4_1` | Same L4 pool and image, 1× L4 |
-| `h100_2` | `mithril-h100-pool`, 2× H100 SXM, us-west-2 pull-through cache of the router CI image, GPU limit 2 |
+| `l4_2` | EKS `l4-k8s`, isolated pool `vllm.ai/ci-pool=l4-isolated`, pod requests 2× L4, same CI image |
+| `l4_4` | EKS `l4-k8s`, same isolated L4 pool, 4× L4, image `public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:router-$BUILDKITE_COMMIT` (router_policy perf) |
+| `l4_1` | Same isolated L4 pool and image, 1× L4 |
+| `h100_1` | Same isolated H100 pool and image as `h100_2`, GPU limit 1 (hybrid KV-aware ready job) |
+| `h100_2` | `mithril-h100-pool`, isolated pool `vllm.ai/ci-pool=h100-isolated`, 2× H100, us-west-2 pull-through cache of the router CI image, GPU limit 2 |
 | `mi300_2` | `router_rocm_mi300_2`, same-host xGMI Docker devices |
 | `mi300_rdma` | `router_rocm_mi300_2` coordinator, no Docker plugin |
 
-CPU steps keep `medium_cpu_queue_premerge` inline. Their command lives in the Docker plugin, so they do not use a preset. Dependency sets live in `ci_apt_packages.conf` and `scripts/install_packages.sh`. `rust` and `nvidia_pd` install apt packages. `router-bin` downloads the release binary and checks it. `lm-eval` installs the ROCm accuracy harness. A sourced `python` call downloads the binary and installs `.[dev]` into `/tmp/venv`. `python-wheel` uses that apt set and venv for `python -m build`.
+CPU steps keep `medium_cpu_queue_premerge` inline. Their command lives in the Docker plugin, so they do not use a preset. Dependency sets live in `ci_apt_packages.conf`, `requirements/`, and `scripts/install_packages.sh`. `rust` and `nvidia_pd` install apt packages. `router-bin` downloads the release binary and checks it. `lm-eval` installs the ROCm accuracy harness. A sourced `python` call downloads the binary and installs `.[dev]` into `/tmp/venv`. `python-wheel` uses that apt set and venv for `python -m build`.
+
+### Mock KV reliability acceptance
+
+The existing `Python Tests` jobs in ready and nightly run the general CPU
+Python tests and mock KV reliability acceptance sequentially in one job. The
+25-minute limit includes dependency installation, compilation, and all tests.
+The general tests remain serial because some use fixed ports. A PR labeled
+`ready` skips the duplicate nightly CPU group; scheduled default-branch nightly
+builds run it.
+
+The general Python setup downloads this build's release Router. After those
+tests, `prepare_kv_reliability` installs the mock dependencies and sets
+`ROUTER_BIN` to that release executable. Reliability acceptance then runs:
+
+- 92 ordinary cases on release with four pytest workers (`-n 4`).
+- Two `timing_sensitive` release cases serially, retaining their wall-clock bounds.
+- All 12 `requires_gdb` cases serially on a debug Router built from the same checkout.
+
+The last group calls `prepare_kv_reliability_debug` to build and select the
+native debug executable. Its split DWARF files remain in `target/debug/` for
+GDB. Test-only pause functions live in `src/debug_pause.rs`, included by the
+binary only with `debug_assertions`. They are absent from release builds and
+are never called by normal request handling. All 106 cases remain covered;
+the three selectors are disjoint. Pytest stays directly in the YAML command.
+
+The Docker plugin adds `SYS_PTRACE` for debugger attachment. The agent's
+`pre-command` hook creates `/tmp/kv-reliability-<build-id>/` before Docker runs
+when the Python job sets `KV_RELIABILITY_ARTIFACTS=1`. There is no shared root-owned parent directory. The directory is mounted
+at `/tmp/kv-reliability/` in the container. Each invocation uses a different
+subdirectory (`release`, `timing`, or `gdb`) so later phases retain earlier
+artifacts. Automatic uploads run on the host agent, so `artifact_paths` uses
+the host path including the build ID. Each reliability phase writes its own
+`junit.xml` alongside the diagnostics, including when tests fail. Nightly also
+retains `coverage.xml`. Reports are uploaded as individual files.
+
+After upload succeeds, the agent's `post-artifact` hook removes only this
+build's directory. It leaves other builds alone. Build IDs are validated
+before deletion, and cleanup failures emit a warning without replacing the
+test result. An upload failure leaves the directory available for inspection.
+
+The sourced setup helper clears stale diagnostics once, removes pytest's
+absolute symlinks before upload, restores ownership from the host-created
+mount directory, grants the agent read/write access for cleanup, and preserves
+failures from dependencies, compilation, and every pytest
+phase. Missing GDB, attachment permission, or required symbols fails the
+job rather than skipping cases. General Python tests still exclude E2E.
+PyYAML is already supplied by the `dev` extras used for the general tests.
+
+The debugger helper resolves generic function definitions from GDB's own
+symbol metadata when an unqualified generic name is unavailable. A single
+source-location breakpoint covers its instances; missing or ambiguous
+definitions remain errors. The general CPU tests also validate phase failures, binary selection, host
+directory creation, and debugger commands independently of the 106 acceptance cases.
+
+After an algorithm breakpoint, GDB enters the native debug CLI's pause
+helper. It uses Tokio's `block_in_place` to hand off the scheduler core,
+including queued work, before stopping at a helper marker. Metrics and KV
+events can then progress while the original request keeps its prepared
+prices. Resuming checks that control returns to the original instruction
+before continuing the request. Helper symbols are resolved before dispatch;
+missing symbols fail explicitly. The helper is compiled only with
+`debug_assertions` and is not called by normal request handling.
+
+The gRPC P/D launcher checks every DP rank's side-channel port before starting
+workers, including sockets that are bound but not listening and overlapping
+configured ranges. Its default Prefill/Decode bases are 28620/28640, below
+Linux's default ephemeral range. Eight CPU unit regressions cover those port
+conflicts and reject overrides outside 1-65535 without model engines or GPUs.
 
 ### Rust coverage artifacts
 
@@ -170,8 +252,26 @@ Full GSM8K stays in `test-nightly.yml`. Both include forks.
 **Key features:**
 - Requires 4 GPUs (runs on `l4-k8s`)
 - 60 minute timeout
-- Automatic retry (up to 2 attempts) for flaky failures
-- Manual retry option available
+- Shared retry policy from `ci_mirror_hardwares.yml`
+- Manual retry available after successful jobs
+
+### Shared hardware retry
+
+The `x-hardware-retry` block in
+[`ci_mirror_hardwares.yml`](ci_mirror_hardwares.yml) controls all six CUDA and
+ROCm hardware presets. The uploader expands `retry: *hardware_retry` into each
+job together with its agents and plugins. Update that block to change the
+policy across the ready, merge, and nightly test pipelines.
+
+The policy follows
+[vLLM-Omni](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/common/ci_mirror_hardwares.yml).
+It permits manual retries after a successful job and retries exit statuses
+`-1` and `128`, or signal reasons `agent_stop` and `agent_refused`, once per
+matching rule. Test failures (exit `1`) and process OOM (exit `137`) require
+manual retries.
+
+An explicit step-level `retry` replaces the complete shared policy. For
+example, an automatic-only override also replaces the shared manual settings.
 
 ### ROCm MoRI coverage
 
@@ -195,8 +295,9 @@ scheduled `NIGHTLY=1`, a pull request labeled `nightly-test`, or a manual/API
 build with `RUN_ROCM_RDMA=1`.
 
 ROCm-only scheduled builds should set both `NIGHTLY=1` and `ROCM_ONLY=1`.
-`ROCM_ONLY=1` skips the NVIDIA four-GPU step, the H100 gRPC perf job, and the
-L4 router_policy perf job while retaining the CPU build that supplies the router
+`ROCM_ONLY=1` skips the NVIDIA four-GPU step, the H100 hybrid KV-aware ready
+job, the H100 gRPC perf job, and the router_policy perf jobs while retaining
+the CPU build that supplies the router
 artifact to the ROCm jobs.
 
 The L3 matrices use a digest-pinned ROCm vLLM image and run health, sanity,
@@ -289,10 +390,25 @@ Builds Docker image for the router.
 ## Agent Queues
 
 - `medium_cpu_queue_premerge`: CPU-only tasks (builds, lints, unit tests)
-- `l4-k8s`: NVIDIA L4 GPU tests on EKS (4-GPU P/D disaggregation; 4-GPU router_policy c16)
-- `mithril-h100-pool`: NVIDIA H100 SXM tests (2-GPU gRPC prefix-KV perf)
-- `router_rocm_mi300_2`: dedicated two-node MI300X MoRI tests (`spawn=1`)
+- `l4-k8s`: NVIDIA L4 GPU tests on EKS (4-GPU P/D disaggregation; 4-GPU router_policy merged c8 / PD c8)
+- `mithril-h100-pool`: NVIDIA H100 SXM tests (1-GPU hybrid KV-aware ready; 2-GPU gRPC prefix-KV perf)
+- `router_rocm_mi300_2`: MI300X MoRI tests (`spawn=1`)
 - `default`: General purpose queue
+
+### Shared host leases and timeouts
+
+The `router_rocm_mi300_2` hosts are shared. Their `pre-command` hook invokes
+`vllm-router-rocm-hold-cluster-lease` after the agent accepts the job, so lease
+acquisition counts toward Buildkite's step timeout. The hook can wait up to
+360 minutes; jobs have previously timed out here before their test command ran.
+
+The MoRI lanes allow 450 minutes: 360 for the lease plus 90 for
+setup and execution. MoRI commands have a separate 89-minute limit covering
+setup and the harness, followed by up to one minute before forcibly terminating
+the local process group. Container and remote-worker cleanup remains the
+harness's responsibility. KV-aware commands retain their shorter per-phase
+limits. Automatic retries are disabled; inspect failures before retrying
+manually. Each manual retry starts a fresh, independently bounded attempt.
 
 ## Adding New Tests
 

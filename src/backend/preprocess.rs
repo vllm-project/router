@@ -2,6 +2,7 @@
 //! Loaded models share optional L0 (exact) and L1 (prefix) encoding caches.
 
 use crate::core::Worker;
+use crate::kv_index::request_hash::ImagePrefix;
 use crate::metrics::RouterMetrics;
 use crate::policies::WorkerTokenInputs;
 use http::HeaderMap;
@@ -35,7 +36,7 @@ use vllm_chat::{
 /// frontend: HTTP workers can have different templates and tokenizer settings.
 enum HttpKvInput {
     Direct(Arc<[Vec<u32>]>),
-    Render { path: &'static str },
+    Render { path: &'static str, image: bool },
 }
 
 fn dense_token_ids(value: &serde_json::Value) -> Result<Vec<u32>, &'static str> {
@@ -75,6 +76,13 @@ pub(crate) const ADAPTER_FIELDS: [&str; 3] =
 fn http_cache_identity(
     fields: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), &'static str> {
+    http_cache_identity_for_render(fields, false).map(|_| ())
+}
+
+fn http_cache_identity_for_render(
+    fields: &serde_json::Map<String, serde_json::Value>,
+    allow_image: bool,
+) -> Result<bool, &'static str> {
     // The event index cannot identify multimodal/embedding or prompt-adapter
     // cache keys from token IDs alone. HTTP adapter names also need an explicit
     // mapping to the names carried by KV events before they can earn credit.
@@ -92,18 +100,21 @@ fn http_cache_identity(
             return Err("unsupported_cache_identity");
         }
     }
+    let mut image = false;
     if let Some(messages) = fields.get("messages").and_then(serde_json::Value::as_array) {
         for message in messages {
             if let Some(parts) = message.get("content").and_then(serde_json::Value::as_array) {
-                if parts.iter().any(|part| {
-                    part.get("type").and_then(serde_json::Value::as_str) != Some("text")
-                }) {
-                    return Err("multimodal_input");
+                for part in parts {
+                    match part.get("type").and_then(serde_json::Value::as_str) {
+                        Some("text") => {}
+                        Some("image_url") if allow_image && !image => image = true,
+                        _ => return Err("multimodal_input"),
+                    }
                 }
             }
         }
     }
-    Ok(())
+    Ok(image)
 }
 
 /// Requests whose cache-read semantics have not been verified must not earn
@@ -277,10 +288,17 @@ fn cache_read_fallback(
         .or_else(|| (echo && logprobs).then_some("unsupported_prompt_scoring"))
 }
 
-fn http_kv_input(body: &serde_json::Value, route: &str) -> Result<HttpKvInput, &'static str> {
-    if let Some(fields) = body.as_object() {
-        http_cache_identity(fields)?;
-    }
+fn http_kv_input(
+    body: &serde_json::Value,
+    route: &str,
+    allow_image: bool,
+) -> Result<HttpKvInput, &'static str> {
+    let image = match body.as_object() {
+        Some(fields) => {
+            http_cache_identity_for_render(fields, allow_image && route == "/v1/chat/completions")?
+        }
+        None => false,
+    };
     let path = match route {
         "/v1/completions" => {
             if body
@@ -326,19 +344,23 @@ fn http_kv_input(body: &serde_json::Value, route: &str) -> Result<HttpKvInput, &
         }
         _ => return Err("unsupported_route"),
     };
-    Ok(HttpKvInput::Render { path })
+    Ok(HttpKvInput::Render { path, image })
 }
 
 /// Whether pricing needs a backend `/render`: a string/chat body does, a
 /// direct token-id input does not.
 pub(crate) fn http_input_requires_render(body: &serde_json::Value, route: &str) -> bool {
-    matches!(http_kv_input(body, route), Ok(HttpKvInput::Render { .. }))
+    matches!(
+        http_kv_input(body, route, true),
+        Ok(HttpKvInput::Render { .. })
+    )
 }
 
 /// Backend-effective prompts, shared by colocated and PD routing policies.
 #[derive(Clone)]
 pub(crate) struct HttpTokenInput {
     pub prompts: Arc<[Vec<u32>]>,
+    pub image: Option<ImagePrefix>,
     pub source: &'static str,
 }
 
@@ -355,11 +377,13 @@ pub(crate) fn router_token_inputs(
     };
     let input = checked.map(|()| HttpTokenInput {
         prompts: prompts.clone(),
+        image: None,
         source: "prepared",
     });
     urls.into_iter().map(|url| (url, input.clone())).collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_http_token_inputs(
     client: &Client,
     mut urls: Vec<String>,
@@ -368,11 +392,12 @@ pub(crate) async fn prepare_http_token_inputs(
     headers: Option<&HeaderMap>,
     api_key: Option<&str>,
     budget: Duration,
+    render_images: bool,
 ) -> std::collections::HashMap<String, Result<HttpTokenInput, &'static str>> {
     use futures_util::{stream, StreamExt};
     urls.sort();
     urls.dedup();
-    let input = match http_kv_input(body, route) {
+    let input = match http_kv_input(body, route, render_images) {
         Ok(input) => input,
         Err(reason) => return urls.into_iter().map(|url| (url, Err(reason))).collect(),
     };
@@ -384,15 +409,22 @@ pub(crate) async fn prepare_http_token_inputs(
                     url,
                     Ok(HttpTokenInput {
                         prompts: prompts.clone(),
+                        image: None,
                         source: "token_ids",
                     }),
                 )
             })
             .collect();
     }
-    let HttpKvInput::Render { path } = input else {
+    let HttpKvInput::Render { path, image } = input else {
         unreachable!()
     };
+    let image_body = image.then(|| {
+        let mut payload = body.clone();
+        payload["mm_payload"] = "none".into();
+        payload
+    });
+    let render_body = image_body.as_ref().unwrap_or(body);
     let expected_prompts = if route == "/v1/completions" {
         body.get("prompt")
             .and_then(serde_json::Value::as_array)
@@ -406,87 +438,153 @@ pub(crate) async fn prepare_http_token_inputs(
         1
     };
     let tokenize_fallback = std::sync::OnceLock::new();
+    // Probes run at most eight at a time under one shared deadline; a worker
+    // whose probe starts after it, or never starts, is reported as a timeout.
     let mut inputs: std::collections::HashMap<_, _> = urls
         .iter()
-        .map(|url| (url.clone(), Err("preparation_unavailable")))
+        .map(|url| (url.clone(), Err("preparation_timeout")))
         .collect();
+    let deadline = tokio::time::Instant::now() + budget;
     let results = stream::iter(urls)
         .map(|url| {
             let tokenize_fallback = &tokenize_fallback;
             async move {
+                // `buffer_unordered` builds queued futures before polling them,
+                // so check the deadline when the probe actually starts.
+                if tokio::time::Instant::now() >= deadline {
+                    return (url, Err("preparation_timeout"));
+                }
                 let result = async {
-                    let (prompts, source) =
-                        match http_input_json(client, &url, path, body, headers, api_key).await {
-                            Ok(rendered) => (http_rendered_tokens(&rendered)?, "render"),
-                            Err("render_unavailable") => {
-                                let requests = tokenize_fallback
-                                    .get_or_init(|| http_tokenize_fallback(body, route))
-                                    .as_ref()
-                                    .ok_or("render_unavailable")?;
-                                let mut prompts = Vec::with_capacity(requests.len());
-                                for request in requests {
-                                    let tokenized = http_input_json(
-                                        client,
-                                        &url,
-                                        "/tokenize",
-                                        request,
-                                        headers,
-                                        api_key,
-                                    )
-                                    .await?;
-                                    let ids = dense_token_ids(&tokenized["tokens"])?;
-                                    if tokenized["count"].as_u64() != Some(ids.len() as u64)
-                                        || tokenized["max_model_len"]
-                                            .as_u64()
-                                            .is_some_and(|limit| ids.len() as u64 > limit)
-                                    {
-                                        return Err("invalid_preparation_response");
-                                    }
-                                    prompts.push(ids);
-                                }
-                                (Arc::from(prompts), "tokenize")
-                            }
-                            Err(reason) => return Err(reason),
-                        };
+                    let (prompts, source, image) = match http_input_json(
+                        client,
+                        &url,
+                        path,
+                        render_body,
+                        headers,
+                        api_key,
+                        deadline,
+                    )
+                    .await
+                    {
+                        Ok(rendered) if image => {
+                            let (tokens, image) = http_rendered_image(&rendered)?;
+                            (Arc::from(vec![tokens]), "render", Some(image))
+                        }
+                        Ok(rendered) => (http_rendered_tokens(&rendered)?, "render", None),
+                        Err("render_unavailable") if !image => {
+                            let requests = tokenize_fallback
+                                .get_or_init(|| http_tokenize_fallback(body, route))
+                                .as_ref()
+                                .ok_or("render_unavailable")?;
+                            let prompts = http_tokenize_prompts(
+                                client, &url, requests, headers, api_key, deadline,
+                            )
+                            .await?;
+                            (Arc::from(prompts), "tokenize", None)
+                        }
+                        Err(reason) => return Err(reason),
+                    };
                     if prompts.len() != expected_prompts {
                         return Err("invalid_preparation_response");
                     }
-                    Ok(HttpTokenInput { prompts, source })
+                    Ok(HttpTokenInput {
+                        prompts,
+                        source,
+                        image,
+                    })
                 }
                 .await;
-                (url, result)
+                (url, settle_at_deadline(result, deadline))
             }
         })
         .buffer_unordered(8);
     futures_util::pin_mut!(results);
-    let deadline = tokio::time::Instant::now() + budget;
     while let Ok(Some((url, result))) = tokio::time::timeout_at(deadline, results.next()).await {
         inputs.insert(url, result);
     }
     inputs
 }
 
+/// Reports a probe that finishes at or after the shared deadline as a timeout.
+/// A body can arrive just before expiry and JSON decoding and normalization can
+/// then run past it in the same poll; `timeout_at` accepts a ready result, so
+/// without this check a late probe could still earn cache credit.
+fn settle_at_deadline<T>(
+    result: Result<T, &'static str>,
+    deadline: tokio::time::Instant,
+) -> Result<T, &'static str> {
+    match result {
+        Ok(_) if tokio::time::Instant::now() >= deadline => Err("preparation_timeout"),
+        other => other,
+    }
+}
+
+/// Runs the `/tokenize` fallback for one worker under the shared preparation
+/// deadline.
+async fn http_tokenize_prompts(
+    client: &reqwest::Client,
+    url: &str,
+    requests: &[serde_json::Value],
+    headers: Option<&http::HeaderMap>,
+    api_key: Option<&str>,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<Vec<u32>>, &'static str> {
+    let mut prompts = Vec::with_capacity(requests.len());
+    for request in requests {
+        let tokenized = http_input_json(
+            client,
+            url,
+            "/tokenize",
+            request,
+            headers,
+            api_key,
+            deadline,
+        )
+        .await?;
+        let ids = dense_token_ids(&tokenized["tokens"])?;
+        if tokenized["count"].as_u64() != Some(ids.len() as u64)
+            || tokenized["max_model_len"]
+                .as_u64()
+                .is_some_and(|limit| ids.len() as u64 > limit)
+        {
+            return Err("invalid_preparation_response");
+        }
+        prompts.push(ids);
+    }
+    Ok(prompts)
+}
+
 async fn http_input_json(
     client: &reqwest::Client,
     base: &str,
     path: &str,
-    body: &serde_json::Value,
+    body: &(impl serde::Serialize + ?Sized),
     headers: Option<&http::HeaderMap>,
     api_key: Option<&str>,
+    deadline: tokio::time::Instant,
 ) -> Result<serde_json::Value, &'static str> {
     let mut request = client
         .post(format!("{}{path}", base.trim_end_matches('/')))
-        .timeout(std::time::Duration::from_secs(5))
         .json(body);
     if let Some(key) = api_key {
         request = request.bearer_auth(key);
     } else if let Some(value) = headers.and_then(|headers| headers.get("authorization")) {
         request = request.header("authorization", value);
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|_| "preparation_unavailable")?;
+    // `.json(body)` serializes synchronously, so read the clock only after the
+    // request is built; a large body must not start a probe past the deadline.
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err("preparation_timeout");
+    }
+    let request = request.timeout(remaining);
+    let response = request.send().await.map_err(|error| {
+        if error.is_timeout() {
+            "preparation_timeout"
+        } else {
+            "preparation_unavailable"
+        }
+    })?;
     match response.status() {
         reqwest::StatusCode::NOT_FOUND
         | reqwest::StatusCode::METHOD_NOT_ALLOWED
@@ -494,10 +592,13 @@ async fn http_input_json(
         status if !status.is_success() => return Err("preparation_rejected"),
         _ => {}
     }
-    response
-        .json()
-        .await
-        .map_err(|_| "invalid_preparation_response")
+    response.json().await.map_err(|error| {
+        if error.is_timeout() {
+            "preparation_timeout"
+        } else {
+            "invalid_preparation_response"
+        }
+    })
 }
 
 pub(crate) fn http_tokenize_fallback(
@@ -591,6 +692,32 @@ fn http_rendered_tokens(body: &serde_json::Value) -> Result<Arc<[Vec<u32>]>, &'s
     Ok(Arc::from(prompts))
 }
 
+fn http_rendered_image(body: &serde_json::Value) -> Result<(Vec<u32>, ImagePrefix), &'static str> {
+    let tokens = dense_token_ids(&body["token_ids"])?;
+    let features = &body["features"];
+    let image = (|| {
+        let hashes = features["mm_hashes"].as_object()?;
+        let placeholders = features["mm_placeholders"].as_object()?;
+        if hashes.len() != 1 || placeholders.len() != 1 {
+            return None;
+        }
+        let [hash] = hashes.get("image")?.as_array()?.as_slice() else {
+            return None;
+        };
+        let [placement] = placeholders.get("image")?.as_array()?.as_slice() else {
+            return None;
+        };
+        ImagePrefix::new(
+            hash.as_str()?,
+            placement["offset"].as_u64()?.try_into().ok()?,
+            placement["length"].as_u64()?.try_into().ok()?,
+            tokens.len(),
+        )
+    })()
+    .ok_or("invalid_image_cache_identity")?;
+    Ok((tokens, image))
+}
+
 /// Prepare request-local token evidence without serializing the completion.
 /// A non-Direct plan returns no evidence and must not complete a preparation
 /// OnceCell: a later retry may need the ordinary Worker preparation path.
@@ -638,6 +765,7 @@ pub(crate) fn prepare_completion_direct_inputs(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_http_kv_inputs(
     client: &Client,
     workers: &[Arc<dyn Worker>],
@@ -646,23 +774,37 @@ pub(crate) async fn prepare_http_kv_inputs(
     route: &str,
     api_key: Option<&str>,
     budget: Duration,
+    render_images: bool,
 ) -> WorkerTokenInputs {
     let urls = workers
         .iter()
         .map(|worker| worker.base_url().to_owned())
         .collect();
-    let results =
-        prepare_http_token_inputs(client, urls, body, route, headers, api_key, budget).await;
+    let results = prepare_http_token_inputs(
+        client,
+        urls,
+        body,
+        route,
+        headers,
+        api_key,
+        budget,
+        render_images,
+    )
+    .await;
     let mut inputs = WorkerTokenInputs::new();
     for (url, result) in results {
         match result {
             Ok(input) => {
                 RouterMetrics::record_kv_routing_input("http", input.source);
-                inputs.insert(url, input.prompts);
+                if let Some(image) = input.image {
+                    inputs.insert_image(url, input.prompts, image);
+                } else {
+                    inputs.insert(url, input.prompts);
+                }
             }
             Err(reason) => {
                 RouterMetrics::record_kv_routing_input("http", reason);
-                debug!(worker = %url, reason, "Prefix input preparation unavailable");
+                debug!(worker = %url, reason, "Prefix input preparation failed");
             }
         }
     }
@@ -1279,6 +1421,7 @@ mod tests {
             None,
             None,
             Duration::from_secs(1),
+            false,
         )
         .await;
         assert_eq!(
@@ -1286,6 +1429,226 @@ mod tests {
             &[vec![7, 8, 9]]
         );
         assert!(results[&bad].is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_preparation_reports_slow_workers_and_honors_the_budget() {
+        use super::prepare_http_token_inputs;
+        use axum::{routing::post, Json, Router};
+        use serde_json::json;
+        let app = Router::new()
+            .route(
+                "/fast/v1/completions/render",
+                post(|| async { Json(json!([{"token_ids":[1,2,3]}])) }),
+            )
+            .route(
+                "/slow/v1/completions/render",
+                post(|| async {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    Json(json!([{"token_ids":[1,2,3]}]))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let (fast, slow) = (format!("{base}/fast"), format!("{base}/slow"));
+        let body = json!({"model":"m","prompt":"hello"});
+        let client = reqwest::Client::new();
+        let prepare = |budget| {
+            prepare_http_token_inputs(
+                &client,
+                vec![fast.clone(), slow.clone(), closed.clone()],
+                &body,
+                "/v1/completions",
+                None,
+                None,
+                budget,
+                false,
+            )
+        };
+
+        let results = prepare(Duration::from_millis(100)).await;
+        assert_eq!(
+            results[&fast].as_ref().ok().unwrap().prompts.as_ref(),
+            &[vec![1, 2, 3]]
+        );
+        assert_eq!(results[&slow].as_ref().err(), Some(&"preparation_timeout"));
+        assert_eq!(
+            results[&closed].as_ref().err(),
+            Some(&"preparation_unavailable")
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_preparation_times_out_queued_probes_without_contacting_them() {
+        use super::prepare_http_token_inputs;
+        use axum::{routing::post, Json, Router};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        // Nine slow workers: eight probes start at once and run past the
+        // budget, so the ninth (last in sorted order) is only polled after it.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = Router::new().route(
+            "/{worker}/v1/completions/render",
+            post(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Json(json!([{"token_ids":[1]}]))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let urls: Vec<String> = (0..9).map(|i| format!("{base}/w{i}")).collect();
+        let body = json!({"model":"m","prompt":"hello"});
+        let client = reqwest::Client::new();
+
+        let results = prepare_http_token_inputs(
+            &client,
+            urls.clone(),
+            &body,
+            "/v1/completions",
+            None,
+            None,
+            Duration::from_millis(100),
+            false,
+        )
+        .await;
+        for url in &urls {
+            assert_eq!(results[url].as_ref().err(), Some(&"preparation_timeout"));
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 8);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn tokenize_fallback_gives_later_prompts_only_the_remaining_budget() {
+        use super::http_tokenize_prompts;
+        use axum::{routing::post, Json, Router};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = Router::new().route(
+            "/w/tokenize",
+            post(move |Json(request): Json<serde_json::Value>| {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    // The first prompt answers but uses part of the budget;
+                    // the second would outlast any budget.
+                    let delay = if request["prompt"] == "a" { 100 } else { 5000 };
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    Json(json!({"tokens":[1],"count":1}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/w", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let requests = [json!({"prompt":"a"}), json!({"prompt":"b"})];
+
+        // No time left: the fallback reports a timeout without contacting the worker.
+        let spent = tokio::time::Instant::now();
+        let result = http_tokenize_prompts(&client, &url, &requests, None, None, spent).await;
+        assert_eq!(result.err(), Some("preparation_timeout"));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // The second prompt is sent with what the first one left, not a fresh budget.
+        let started = std::time::Instant::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let result = http_tokenize_prompts(&client, &url, &requests, None, None, deadline).await;
+        assert_eq!(result.err(), Some("preparation_timeout"));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_finished_after_the_deadline_is_a_timeout() {
+        use super::settle_at_deadline;
+        use std::time::Duration;
+        let now = tokio::time::Instant::now();
+        let later = now + Duration::from_secs(60);
+        // Prepared before the cutoff: kept as is, errors included.
+        assert_eq!(settle_at_deadline(Ok::<u32, _>(7), later), Ok(7));
+        assert_eq!(
+            settle_at_deadline(Err::<u32, _>("preparation_rejected"), later),
+            Err("preparation_rejected")
+        );
+        // Decoding or normalization ran past the cutoff: the ready tokens are
+        // dropped instead of earning cache credit; other errors keep their reason.
+        assert_eq!(
+            settle_at_deadline(Ok::<u32, _>(7), now),
+            Err("preparation_timeout")
+        );
+        assert_eq!(
+            settle_at_deadline(Err::<u32, _>("invalid_preparation_response"), now),
+            Err("invalid_preparation_response")
+        );
+    }
+
+    #[tokio::test]
+    async fn render_probe_checks_the_deadline_after_building_the_request() {
+        use super::http_input_json;
+        use axum::{routing::post, Json, Router};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        /// A body whose serialization outlasts the budget.
+        struct SlowBody;
+        impl serde::Serialize for SlowBody {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                std::thread::sleep(Duration::from_millis(300));
+                serializer.serialize_str("x")
+            }
+        }
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = Router::new().route(
+            "/w/v1/completions/render",
+            post(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Json(json!([{"token_ids":[1]}]))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/w", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        // Time is left when the probe starts and runs out while the body is
+        // serialized, so only the check after building the request stops it.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let result = http_input_json(
+            &client,
+            &url,
+            "/v1/completions/render",
+            &SlowBody,
+            None,
+            None,
+            deadline,
+        )
+        .await;
+        assert_eq!(result.err(), Some("preparation_timeout"));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
         server.abort();
     }
 
@@ -1594,7 +1957,7 @@ mod tests {
         ]);
         for (name, request, expected) in cases {
             let body = serde_json::to_value(&request).unwrap();
-            let planned = http_kv_input(&body, "/v1/completions").map(|input| match input {
+            let planned = http_kv_input(&body, "/v1/completions", false).map(|input| match input {
                 HttpKvInput::Direct(prompts) => Some(prompts),
                 HttpKvInput::Render { .. } => None,
             });
@@ -1639,7 +2002,7 @@ mod tests {
         ));
         for ids in [json!([1, 2]), json!([[1, 2], [3, 4]])] {
             let HttpKvInput::Direct(prompts) =
-                http_kv_input(&json!({"input_ids":ids}), "/generate").unwrap()
+                http_kv_input(&json!({"input_ids":ids}), "/generate", false).unwrap()
             else {
                 panic!("native token ids")
             };
@@ -1651,7 +2014,7 @@ mod tests {
             json!({"input_ids":[1], "text":"preferred"}),
             json!({"input_ids":[1], "prompt":"preferred"}),
         ] {
-            assert!(http_kv_input(&body, "/generate").is_err());
+            assert!(http_kv_input(&body, "/generate", false).is_err());
         }
 
         for body in [
@@ -1664,16 +2027,46 @@ mod tests {
             } else {
                 "/v1/chat/completions"
             };
-            let HttpKvInput::Render { .. } = http_kv_input(&body, route).unwrap() else {
+            let HttpKvInput::Render { .. } = http_kv_input(&body, route, false).unwrap() else {
                 panic!("render options")
             };
             assert!(super::http_tokenize_fallback(&body, route).is_none());
         }
-        assert!(http_kv_input(&json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"image"}}]}]}),"/v1/chat/completions").is_err());
         assert!(http_rendered_tokens(
             &json!({"token_ids":[1,2],"features":{"mm_hashes":{"image":["x"]}}})
         )
         .is_err());
+    }
+
+    #[test]
+    fn image_inputs_require_one_worker_identified_image() {
+        use serde_json::json;
+
+        let rendered = |hashes, placements| {
+            json!({
+                "token_ids":[1,2,3],
+                "features":{
+                    "mm_hashes":{"image":hashes},
+                    "mm_placeholders":{"image":placements}
+                }
+            })
+        };
+        let hash = "a".repeat(64);
+        let placement = json!({"offset":1,"length":1});
+        for (hashes, placements) in [
+            (json!([format!("uuid:{hash}")]), json!([placement])),
+            (json!([hash, hash]), json!([placement, placement])),
+            (json!([hash]), json!([{"offset": 2, "length": 2}])),
+        ] {
+            assert!(super::http_rendered_image(&rendered(hashes, placements)).is_err());
+        }
+
+        let image = json!({"type":"image_url","image_url":{"url":"image"}});
+        let body = json!({"messages":[{"role":"user","content":[image, image]}]});
+        assert!(matches!(
+            http_kv_input(&body, "/v1/chat/completions", true),
+            Err("multimodal_input")
+        ));
     }
     use super::*;
     use std::path::{Path, PathBuf};
