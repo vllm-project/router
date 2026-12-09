@@ -1618,6 +1618,15 @@ impl KvAwarePolicy {
         }
     }
 
+    /// Test-only probe of registration state: whether `worker_url` still has
+    /// a KV target registered. Pins the removal paths that must unregister by
+    /// the removed worker's type.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn target_registered(&self, worker_url: &str) -> bool {
+        self.targets.contains_key(worker_url)
+    }
+
     pub fn slot_manager(&self) -> Option<Arc<dyn SlotManager>> {
         self.slot_manager.clone()
     }

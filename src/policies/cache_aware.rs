@@ -236,6 +236,23 @@ impl CacheAwarePolicy {
         }
     }
 
+    /// Test-only read of the affinity credit `tenant` holds for the chars of
+    /// `request_text`, scanned across every model tree. Zero means the tenant
+    /// holds no credit anywhere (evicted, or never inserted). Does not touch
+    /// LRU state.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn tenant_prefix_credit(&self, request_text: &str, tenant: &str) -> usize {
+        self.trees
+            .iter()
+            .map(|tree| {
+                tree.value()
+                    .prefix_match_tenant_char_count(request_text, tenant)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Run cache eviction to prevent unbounded growth
     pub fn evict_cache(&self, max_size: usize) {
         for tree_ref in self.trees.iter() {
@@ -753,7 +770,7 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
 
     fn init_workers(&self, workers: &[Arc<dyn Worker>]) {
         // Group workers by model
-        info!(
+        debug!(
             "Initializing workers for cache-aware policy: {}",
             workers
                 .iter()
@@ -805,6 +822,13 @@ impl Drop for CacheAwarePolicy {
             drop(handle);
         }
     }
+}
+
+/// Resolve the CacheAwarePolicy at the policy boundary, mirroring
+/// `kv_aware_policy`. The downcast yields `None` for every other policy, so
+/// call sites need no separate `name()` string check beside it.
+pub(crate) fn cache_aware_policy(policy: &dyn LoadBalancingPolicy) -> Option<&CacheAwarePolicy> {
+    policy.as_any().downcast_ref::<CacheAwarePolicy>()
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
