@@ -162,7 +162,7 @@ steps:
       build.branch != pipeline.default_branch &&
       build.pull_request.labels includes "ready"
     command: |
-      python3 .buildkite/scripts/upload_pipeline.py --upload .buildkite/test-ready.yml
+      python3 .buildkite/scripts/upload_pipeline.py --upload --filter-pr-changes .buildkite/test-ready.yml
     agents:
       queue: "medium_cpu_queue_premerge"
 

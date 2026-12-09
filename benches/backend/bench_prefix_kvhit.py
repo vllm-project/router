@@ -221,6 +221,7 @@ def post_chat(
     stages = None
     saw_done = False
     saw_finish = False
+    saw_abort = False
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             headers = {k.lower(): v for k, v in resp.headers.items()}
@@ -248,8 +249,11 @@ def post_chat(
                 if not choices:
                     continue
                 choice = choices[0]
-                if choice.get("finish_reason") is not None:
+                finish_reason = choice.get("finish_reason")
+                if finish_reason is not None:
                     saw_finish = True
+                if finish_reason == "abort":
+                    saw_abort = True
                 delta_obj = choice.get("delta") or {}
                 delta = (
                     delta_obj.get("content")
@@ -274,6 +278,8 @@ def post_chat(
             f"stream failed after partial_chars={sum(map(len, text_parts))}: {exc}"
         ) from exc
     total_duration_ms = (time.perf_counter() - t0) * 1000.0
+    if saw_abort:
+        raise SystemExit("aborted SSE stream: finish_reason=abort")
     if ttft_ms is None:
         raise SystemExit(
             f"no streamed first output from {url} after {total_duration_ms:.1f}ms "
@@ -411,6 +417,7 @@ def read_perf_settings(
     bench_tokens: int | None = None,
     bench_max_tokens: int | None = None,
     bench_timeout: float | None = None,
+    router_url: str | None = None,
 ) -> dict[str, Any]:
     """Merge case JSON bench fields with PERF_* / ROUTER_URL env (pytest perf)."""
     model = os.environ["MODEL"]
@@ -424,7 +431,7 @@ def read_perf_settings(
     default_max = bench_max_tokens if bench_max_tokens is not None else 64
     default_timeout = bench_timeout if bench_timeout is not None else 1800.0
     return {
-        "router_url": os.environ["ROUTER_URL"],
+        "router_url": os.environ["ROUTER_URL"] if router_url is None else router_url,
         "model": model,
         "model_dir": os.environ.get("MODEL_DIR", model),
         "tokens": tokens,
@@ -606,6 +613,10 @@ def hit_rate_file_tag(hit_rate: float) -> str:
     return str(hit_rate).replace(".", "")
 
 
+def wave_result_id(hit_rate: float, concurrency: int, requests: int) -> str:
+    return f"hit{hit_rate_file_tag(hit_rate)}_c{concurrency}_r{requests}"
+
+
 def maybe_write_result(
     settings: dict[str, Any],
     *,
@@ -621,8 +632,7 @@ def maybe_write_result(
     if not out_dir.is_absolute():
         out_dir = Path.cwd() / out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
-    name = f"hit{hit_rate_file_tag(hit_rate)}_c{concurrency}_r{requests}.json"
-    path = out_dir / name
+    path = out_dir / f"{wave_result_id(hit_rate, concurrency, requests)}.json"
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return path
 

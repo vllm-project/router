@@ -13,9 +13,10 @@
 #              public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:router-$BUILDKITE_COMMIT
 #   mi300_2    router_rocm_mi300_2, same-host xGMI via the ROCm Docker device mount.
 #   mi300_rdma router_rocm_mi300_2 coordinator. No Docker plugin; the job SSHes to the decode host.
+#   h100_1     Same isolated H100 pool and image, one GPU for hybrid KV-aware ready smoke.
 #   h100_2     mithril-h100-pool, isolated pool vllm.ai/ci-pool=h100-isolated, 2x H100.
 #              Image is the us-west-2 pull-through cache of the router CI image.
-#              Scheduling sets a GPU limit of 2 and does not request CPU, memory, or shm size.
+#              Scheduling sets the GPU limit and does not request CPU, memory, or shm size.
 #              Disposable HF cache, service account h100-job.
 #
 # H100 and L4 pods receive hf-readonly-token/token as VLLM_CI_HF_TOKEN.
@@ -299,7 +300,7 @@ mirror_hardwares:
       queue: mithril-h100-pool
     plugins:
     - kubernetes:
-        podSpec:
+        podSpec: &h100_pod
           runtimeClassName: nvidia
           hostNetwork: false
           automountServiceAccountToken: false
@@ -310,7 +311,8 @@ mirror_hardwares:
           imagePullSecrets:
           - name: k8s-ecr-login-renew-docker-secret
           containers:
-          - image: 936637512419.dkr.ecr.us-west-2.amazonaws.com/vllm-ci-pull-through-cache/q9t5s3a7/vllm-ci-test-repo:router-$BUILDKITE_COMMIT
+          - &h100_container
+            image: 936637512419.dkr.ecr.us-west-2.amazonaws.com/vllm-ci-pull-through-cache/q9t5s3a7/vllm-ci-test-repo:router-$BUILDKITE_COMMIT
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:
@@ -343,3 +345,16 @@ mirror_hardwares:
               medium: Memory
           - name: hf-cache
             emptyDir: {}
+  h100_1:
+    retry: *hardware_retry
+    agents:
+      queue: mithril-h100-pool
+    plugins:
+    - kubernetes:
+        podSpec:
+          <<: *h100_pod
+          containers:
+          - <<: *h100_container
+            resources:
+              limits:
+                nvidia.com/gpu: 1

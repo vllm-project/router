@@ -42,7 +42,11 @@ def _progress(prefix: str, msg: str) -> None:
 
 def _http_ok(url: str) -> bool:
     try:
-        with urllib.request.urlopen(url, timeout=5) as resp:
+        open_url = urllib.request.urlopen
+        if urlparse(url).hostname in ("127.0.0.1", "localhost", "::1"):
+            # Readiness probes for local children must not use runner proxies.
+            open_url = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+        with open_url(url, timeout=5) as resp:
             return 200 <= resp.status < 300
     except (urllib.error.URLError, TimeoutError, OSError):
         return False

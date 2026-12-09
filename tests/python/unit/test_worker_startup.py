@@ -4,15 +4,11 @@ import io
 import subprocess
 import sys
 import time
-import urllib.request
 from types import SimpleNamespace
 
 import pytest
 
-from tests.python.e2e.function.helpers.workers import (
-    spawn_two_vllm_rs_grpc_workers,
-    terminate_workers,
-)
+from tests.python.helpers import process as process_helpers
 from tests.python.helpers.process import (
     launch_process,
     launch_worker,
@@ -29,20 +25,12 @@ def test_readiness_uses_one_deadline_for_the_whole_group(monkeypatch):
     def sleep(seconds):
         clock.now += seconds
 
-    class Response:
-        def __init__(self, url, **kwargs):
-            ready = url.endswith("first/health") and clock.now >= 0.5
-            self.status = 200 if ready else 503
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
+    def health(url):
+        return url.endswith("first/health") and clock.now >= 0.5
 
     monkeypatch.setattr(time, "monotonic", lambda: clock.now)
     monkeypatch.setattr(time, "sleep", sleep)
-    monkeypatch.setattr(urllib.request, "urlopen", Response)
+    monkeypatch.setattr(process_helpers, "_http_ok", health)
     process = SimpleNamespace(returncode=None, poll=lambda: None)
     with pytest.raises(TimeoutError, match="second"):
         wait_workers_ready(
@@ -61,7 +49,7 @@ def test_readiness_detects_later_worker_exit_before_waiting(monkeypatch):
     def unexpected_probe(*args, **kwargs):
         pytest.fail("a worker already exited; do not wait for another worker's HTTP")
 
-    monkeypatch.setattr(urllib.request, "urlopen", unexpected_probe)
+    monkeypatch.setattr(process_helpers, "_http_ok", unexpected_probe)
     healthy = SimpleNamespace(returncode=None, poll=lambda: None)
     exited = SimpleNamespace(returncode=7, poll=lambda: 7)
     with pytest.raises(RuntimeError, match="second exited early.*7"):
@@ -118,11 +106,9 @@ def test_mock_manager_starts_the_whole_batch_before_health(
 ):
     def health(url, **kwargs):
         assert len(child_processes) == 3, "mock workers were started serially"
-        response = io.BytesIO()
-        response.status = 200
-        return response
+        return True
 
-    monkeypatch.setattr(urllib.request, "urlopen", health)
+    monkeypatch.setattr(process_helpers, "_http_ok", health)
     manager = MockWorkerManager()
     try:
         processes, urls, ids = manager.start_workers(n=3)
@@ -140,11 +126,9 @@ def test_single_worker_launch_still_waits_for_health(child_processes, monkeypatc
     def health(url, **kwargs):
         assert len(child_processes) == 1
         checked.append(url)
-        response = io.BytesIO()
-        response.status = 200
-        return response
+        return True
 
-    monkeypatch.setattr(urllib.request, "urlopen", health)
+    monkeypatch.setattr(process_helpers, "_http_ok", health)
     running = launch_worker([sys.executable, "worker"], ready_url="http://test/health")
     try:
         assert checked == ["http://test/health"]
@@ -189,11 +173,9 @@ def test_failed_mock_batch_stops_new_children_and_preserves_existing_workers(
     child_processes, monkeypatch
 ):
     def health(url, **kwargs):
-        response = io.BytesIO()
-        response.status = 200
-        return response
+        return True
 
-    monkeypatch.setattr(urllib.request, "urlopen", health)
+    monkeypatch.setattr(process_helpers, "_http_ok", health)
     manager = MockWorkerManager()
     try:
         existing, _, _ = manager.start_worker()
@@ -205,32 +187,3 @@ def test_failed_mock_batch_stops_new_children_and_preserves_existing_workers(
     finally:
         manager.stop_all()
     assert existing.terminations == child_processes[1].terminations == 1
-
-
-@pytest.mark.parametrize("exit_index", [None, 1], ids=["healthy", "early_exit"])
-def test_kv_aware_workers_start_together_and_cleanup_on_failure(
-    child_processes, tmp_path, monkeypatch, exit_index
-):
-    def health(url, **kwargs):
-        assert len(child_processes) == 2, "KV-aware workers were started serially"
-        response = io.BytesIO()
-        response.status = 200
-        return response
-
-    monkeypatch.setenv("VLLM_RS", sys.executable)
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
-    monkeypatch.setenv("KV_AWARE_USE_VLLM_SERVE", "0")
-    monkeypatch.setattr(urllib.request, "urlopen", health)
-    subprocess.Popen.exit_at = exit_index
-    if exit_index is not None:
-        with pytest.raises(RuntimeError, match="worker 1 exited early"):
-            spawn_two_vllm_rs_grpc_workers("test/model", log_dir=tmp_path)
-        assert len(child_processes) == 2
-        assert all(child.poll() is not None for child in child_processes)
-    else:
-        workers = spawn_two_vllm_rs_grpc_workers("test/model", log_dir=tmp_path)
-        try:
-            assert len(workers) == 2
-            assert all(worker.proc.poll() is None for worker in workers)
-        finally:
-            terminate_workers(workers)

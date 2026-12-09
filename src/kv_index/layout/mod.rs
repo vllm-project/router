@@ -3,7 +3,9 @@
 mod capabilities;
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 pub(crate) use capabilities::valid_groups;
-pub use capabilities::{AdapterCapability, CacheCapabilities, GroupCapability, RankCapability};
+pub use capabilities::{
+    AdapterCapability, CacheCapabilities, GroupCapability, PrefillBackoff, RankCapability,
+};
 
 mod evidence;
 mod restore;
