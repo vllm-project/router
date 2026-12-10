@@ -5,7 +5,7 @@ use crate::{
     logging::{self, LoggingConfig},
     metrics::{self, PrometheusConfig},
     middleware::{self, QueuedRequest, TokenBucket},
-    policies::{PolicyRegistry, RequestHeaders},
+    policies::{CacheAwarePolicy, LoadBalancingPolicy, PolicyRegistry, RequestHeaders, WorkerTokenInputs},
     protocols::{
         spec::{
             ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest,
@@ -144,13 +144,14 @@ async fn sink_handler() -> Response {
 }
 
 // ===== UCM KV prefetch passthrough =====
-// 预取流量与推理流量共享同一份 policy 实例(consistent_hash)与 worker 集合,
-// 构造性保证"预取落点 == 推理落点":
-//   - 路由键: 与推理一致的 x-session-id header(hash_key 优先级最高)
-//   - 选路:   同一个 PolicyRegistry -> select_worker_with_headers
-//   - 落点:   选中 DP 虚拟后端 "http://host:port@R" 的 R,即推理请求的 X-data-parallel-rank
-// 然后并发转发到该 rank 的全部 TP rank 预取端口(base_port + R*tp_size + tp),
-// 聚合返回(ok/mode=router/dp_rank/prefetch_count/rank_results)。
+// 预取流量与推理流量共享同一份 policy 实例与 worker 集合:
+//   - cache_aware: 请求体可带 `token_ids`(优先)或 `prompt`,两者都会作为
+//     选路输入;`token_ids` 与推理侧使用同一套 token-id 编码,能命中同一棵
+//     前缀树,从而保证"预取落点 == 推理落点"。只给 `prompt` 时退化为文本
+//     前缀匹配(仅近似)。
+//   - 其他策略(consistent_hash 等): 仍按 x-session-id header 选路。
+// 选中 worker 后,转发到该 DP rank 的全部 TP rank 预取端口
+// (base_port + R*tp_size + tp),聚合返回。
 async fn kv_prefetch(
     State(state): State<Arc<AppState>>,
     headers: http::HeaderMap,
@@ -167,6 +168,50 @@ async fn kv_prefetch(
         }
     };
 
+    // 可选选路输入:token_ids 与推理侧完全一致;prompt 仅作文本近似。
+    let token_ids: Option<Vec<u32>> = match body.get("token_ids") {
+        Some(value) => match value.as_array() {
+            Some(items) => {
+                let parsed: Option<Vec<u32>> = items
+                    .iter()
+                    .map(|item| {
+                        item.as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                    })
+                    .collect();
+                match parsed {
+                    Some(ids) if !ids.is_empty() => Some(ids),
+                    _ => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            "'token_ids' must be a non-empty array of u32",
+                        )
+                            .into_response()
+                    }
+                }
+            }
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "'token_ids' must be an array",
+                )
+                    .into_response()
+            }
+        },
+        None => None,
+    };
+    let prompt_text: Option<&str> = match body.get("prompt") {
+        Some(value) => match value.as_str() {
+            Some(text) => Some(text),
+            None => {
+                return (StatusCode::BAD_REQUEST, "'prompt' must be a string")
+                    .into_response()
+            }
+        },
+        None => None,
+    };
+    let model: Option<&str> = body.get("model").and_then(|value| value.as_str());
+
     // 与推理一致的 header 键提取(小写化)
     let request_headers: RequestHeaders = headers
         .iter()
@@ -178,11 +223,12 @@ async fn kv_prefetch(
         })
         .collect();
 
-    // 预取请求必须带 session 头,避免空哈希键恒落同一副本的静默退化
-    if !request_headers.contains_key("x-session-id") {
+    // 没有 token_ids 时,选路只能依赖 header(consistent_hash)或文本前缀;
+    // 此时仍要求 session 头,避免空哈希键恒落同一副本的静默退化。
+    if token_ids.is_none() && !request_headers.contains_key("x-session-id") {
         return (
             StatusCode::BAD_REQUEST,
-            "'x-session-id' header is required for KV prefetch routing",
+            "'x-session-id' header is required for KV prefetch routing (or pass 'token_ids')",
         )
             .into_response();
     }
@@ -207,7 +253,14 @@ async fn kv_prefetch(
     } else {
         state.context.policy_registry.get_default_policy()
     };
-    let idx = match policy.select_worker_with_headers(&workers, None, Some(&request_headers)) {
+    let idx = match select_prefetch_worker(
+        policy.as_ref(),
+        &workers,
+        token_ids.as_deref(),
+        prompt_text,
+        model,
+        &request_headers,
+    ) {
         Some(i) => i,
         None => {
             return (
@@ -315,6 +368,38 @@ async fn kv_prefetch(
         StatusCode::BAD_GATEWAY
     };
     (status, Json(resp)).into_response()
+}
+
+/// Select a worker for `/kv/prefetch`.
+///
+/// `token_ids` is the exact selection input used by PD inference: cache-aware
+/// builds the same token-id prefix keys and scores the same tree, so a prefetch
+/// with the same tokens lands on the worker that will serve the request.
+/// `prompt` is a text-only approximation for callers that cannot provide tokens.
+/// Everything else (consistent_hash, load-based policies) falls back to headers.
+fn select_prefetch_worker(
+    policy: &dyn LoadBalancingPolicy,
+    workers: &[Arc<dyn Worker>],
+    token_ids: Option<&[u32]>,
+    prompt: Option<&str>,
+    model: Option<&str>,
+    headers: &RequestHeaders,
+) -> Option<usize> {
+    if let (Some(ids), Some(cache)) = (
+        token_ids,
+        policy.as_any().downcast_ref::<CacheAwarePolicy>(),
+    ) {
+        let prompts: Arc<[Vec<u32>]> = Arc::from(vec![ids.to_vec()]);
+        let mut inputs = WorkerTokenInputs::new();
+        for worker in workers {
+            inputs.insert(worker.base_url().to_string(), prompts.clone());
+        }
+        let prepared = policy.prepare_cache_selection(workers, &inputs, model, None, None);
+        if let Some(idx) = cache.select_prepared(workers, prepared.as_ref(), "prefill") {
+            return Some(idx);
+        }
+    }
+    policy.select_worker_with_headers(workers, prompt, Some(headers))
 }
 
 /// Extract host from a base worker URL like "http://127.0.0.1:8000"
