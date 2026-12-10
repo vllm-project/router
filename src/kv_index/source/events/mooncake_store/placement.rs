@@ -4,10 +4,11 @@ use std::borrow::Cow;
 
 use crate::kv_index::layout::{full_attention_matches, GroupRule, PoolAccess};
 use crate::kv_index::routing_provider::WorkerLayoutGrant;
-use crate::kv_index::source::binding::PlacementSnapshot;
-use crate::kv_index::storage::{PageQuery, PageTiers};
+use crate::kv_index::storage::PageTiers;
 use crate::kv_index::types::TierBits;
-use crate::kv_index::{PlacementEvidence, RequestHashCache, SourceBinding, StorageTier, TierMatch};
+use crate::kv_index::{
+    MatchLookup, PlacementEvidence, RequestHashCache, SourceBinding, StorageTier, TierMatch,
+};
 
 impl SourceBinding {
     /// A Store chunk must align to this rank's verified hash and group layout.
@@ -53,19 +54,26 @@ impl SourceBinding {
 
     pub(in crate::kv_index) fn append_pool_matches(
         &self,
-        local: &mut Vec<TierMatch>,
+        mut local: Vec<TierMatch>,
         (hits, proofs): (Vec<TierMatch>, Vec<PlacementEvidence>),
         worker_layout: WorkerLayoutGrant,
         cache: &mut RequestHashCache<'_>,
-    ) {
-        if !hits.is_empty() {
-            cache.local_only = Some(local.clone());
-            local.extend(hits);
-            if let Some(evidence) = &mut cache.placement {
-                evidence.extend(proofs.into_iter().map(|proof| {
-                    proof.with_pool_grant(self.target.clone(), worker_layout.clone())
-                }));
-            }
+    ) -> MatchLookup {
+        if hits.is_empty() {
+            return local.into();
+        }
+        let local_only = Some(local.clone());
+        local.extend(hits);
+        if let Some(evidence) = &mut cache.placement {
+            evidence.extend(
+                proofs
+                    .into_iter()
+                    .map(|proof| proof.with_pool_grant(self.target.clone(), worker_layout.clone())),
+            );
+        }
+        MatchLookup {
+            hits: local,
+            local_only,
         }
     }
 
@@ -109,26 +117,7 @@ impl SourceBinding {
             if source.control.generation() == 0 {
                 continue;
             }
-            let queries = self.groups.iter().map(|group| PageQuery {
-                group: group.group_idx,
-                stop_at_gap: false,
-            });
-            let (keys, evidence) =
-                cache.pages(tokens, &self.keys, adapter, &self.index, queries.clone());
-            let Some((chunks, snapshot)) = self
-                .index
-                .with_source_snapshot(&source.owner.target(), |view| {
-                    let state = view.stream(&source.owner)?;
-                    if !state.visible() {
-                        return None;
-                    }
-                    Some((
-                        view.hash_page_runs(&source.owner, namespace, keys, evidence, queries),
-                        PlacementSnapshot::new(view.source_version(), state.reset_generation),
-                    ))
-                })
-                .flatten()
-            else {
+            let Some((key_count, pool)) = cache.pool_pages(tokens, self, adapter, source) else {
                 continue;
             };
             let fine_grained =
@@ -140,17 +129,18 @@ impl SourceBinding {
                 let pages = self
                     .groups
                     .iter()
-                    .zip(&chunks)
-                    .map(|(group, chunks)| {
-                        let layout = source
+                    .map(|group| {
+                        let (position, layout) = source
                             .access
                             .groups
                             .iter()
-                            .find(|layout| layout.group_idx == group.group_idx)
+                            .enumerate()
+                            .find(|(_, layout)| layout.group_idx == group.group_idx)
                             .expect("validated Mooncake cache group");
+                        let chunks = &pool.chunks[position];
                         let chunk = layout.chunk_tokens as usize / unit;
                         let stride = group.block_size as usize / unit;
-                        let mut tail = vec![TierBits::default(); keys.len()];
+                        let mut tail = vec![TierBits::default(); key_count];
                         let readable = |offset: usize| {
                             chunks.get(offset - 1).is_some_and(|bits| {
                                 bits.contains(tier)
@@ -163,14 +153,14 @@ impl SourceBinding {
                         // coverage. The selected Store tier is priced separately.
                         if fine_grained && group.kind == GroupRule::Checkpoint {
                             // A checkpoint proves its exact hash boundary only.
-                            for offset in (1..=keys.len()).filter(|&offset| readable(offset)) {
+                            for offset in (1..=key_count).filter(|&offset| readable(offset)) {
                                 tail[offset - 1].add(StorageTier::HostPinned);
                             }
                         } else {
                             let limit = if fine_grained {
-                                keys.len()
+                                key_count
                             } else {
-                                keys.len() / stride * stride
+                                key_count / stride * stride
                             };
                             for start in (0..limit).step_by(stride) {
                                 let block_end = start + stride;
@@ -222,22 +212,21 @@ impl SourceBinding {
                     }
                 }
             }
-            // A disk-assisted candidate that adds no coverage has
-            // the same restore as an existing RAM-only candidate.
+            // A disk-assisted restore can use the same pool's RAM prefix.
             if source.access.allow_mixed_media && pool_hits.len() == 2 {
                 let (ram, disk) = pool_hits.split_at_mut(1);
-                if ram[0].tier == StorageTier::External && disk[0].tier == StorageTier::Disk {
-                    disk[0].segments.retain(|&(start, end)| {
-                        !ram[0].segments.iter().any(|&(a, b)| a <= start && end <= b)
-                    });
-                    if disk[0].segments.is_empty() {
-                        pool_hits.pop();
-                    }
+                let ram_end = ram[0].segments[0].1;
+                let tail = &mut disk[0];
+                if tail.segments[0].1 <= ram_end {
+                    pool_hits.pop();
+                } else {
+                    tail.segments[0].0 = ram_end;
+                    tail.tier = StorageTier::StoreDiskContinuation;
                 }
             }
             if !pool_hits.is_empty() {
                 proofs.push(PlacementEvidence::new(
-                    snapshot,
+                    pool.snapshot.clone(),
                     source.control.clone(),
                     self.binding.clone(),
                 ));

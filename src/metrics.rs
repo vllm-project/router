@@ -43,6 +43,22 @@ impl Default for PrometheusConfig {
 }
 
 pub fn init_metrics() {
+    describe_gauge!(
+        "vllm_router_mooncake_pools",
+        "Mooncake Store pools by visibility state"
+    );
+    describe_gauge!(
+        "vllm_router_mooncake_chunks",
+        "Tracked Mooncake Store chunks"
+    );
+    describe_gauge!(
+        "vllm_router_mooncake_last_gap_timestamp_seconds",
+        "Unix time of the last Mooncake event sequence gap"
+    );
+    describe_counter!(
+        "vllm_router_mooncake_events_total",
+        "Mooncake Store event and stream errors by result"
+    );
     // Request metrics
     describe_counter!(
         "vllm_router_requests_total",

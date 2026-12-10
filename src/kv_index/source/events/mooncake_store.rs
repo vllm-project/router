@@ -12,7 +12,7 @@ use super::transport::{ConnectionMonitor, ReadableSocket};
 use crate::kv_index::layout::PoolAccess;
 use crate::kv_index::request_hash::SequenceHash;
 use crate::kv_index::storage::source_transaction::StreamControl;
-use crate::kv_index::storage::IndexBatch;
+use crate::kv_index::storage::{IndexBatch, PageWriteError};
 use crate::kv_index::{next_owner_incarnation, KvBlockIndexer, ResidencyOwner, StorageTier};
 
 pub(crate) struct PoolSource {
@@ -30,8 +30,9 @@ type ChunkCoverage = HashMap<(u32, SequenceHash), Vec<u8>>;
 const RAM: u8 = 1;
 const DISK: u8 = 2;
 const POLL: Duration = Duration::from_secs(1);
+const STORE_RECEIVE_HWM: i32 = 16_384;
+const CLEAR_WARN_INTERVAL: Duration = Duration::from_secs(60);
 
-#[derive(Deserialize)]
 struct StoreEvent {
     event_type: EventType,
     backend_id: String,
@@ -40,12 +41,54 @@ struct StoreEvent {
     medium: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
 enum EventType {
     Stored,
     Removed,
     Cleared,
+}
+
+#[derive(Deserialize)]
+struct EventFields {
+    backend_id: String,
+    tenant_id: String,
+    object_key: Option<String>,
+    medium: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "event_type", rename_all = "lowercase")]
+enum WireEvent {
+    Stored(EventFields),
+    Removed(EventFields),
+    Cleared(EventFields),
+    #[serde(other)]
+    Unknown,
+}
+
+impl WireEvent {
+    fn into_event(self) -> Option<StoreEvent> {
+        let (event_type, fields) = match self {
+            Self::Stored(fields) => (EventType::Stored, fields),
+            Self::Removed(fields) => (EventType::Removed, fields),
+            Self::Cleared(fields) => (EventType::Cleared, fields),
+            Self::Unknown => {
+                record_event("unknown_type");
+                tracing::debug!("ignoring an unknown Mooncake event type");
+                return None;
+            }
+        };
+        Some(StoreEvent {
+            event_type,
+            backend_id: fields.backend_id,
+            tenant_id: fields.tenant_id,
+            object_key: fields.object_key,
+            medium: fields.medium,
+        })
+    }
+}
+
+fn record_event(result: &'static str) {
+    metrics::counter!("vllm_router_mooncake_events_total", "result" => result).increment(1);
 }
 
 #[derive(Default)]
@@ -53,6 +96,52 @@ struct AdapterState {
     sources: Vec<(Arc<PoolSource>, ChunkCoverage)>,
     // Only configured or discovered backend/tenant pairs are tracked.
     tenant_clears: HashMap<String, HashMap<String, bool>>,
+    waiting_since: Option<tokio::time::Instant>,
+    reported_coverage: [usize; 3],
+}
+
+impl AdapterState {
+    fn report_coverage(&mut self) {
+        let (visible, chunks) =
+            self.sources
+                .iter()
+                .fold((0, 0), |(visible, count), (source, chunks)| {
+                    (
+                        visible + usize::from(source.control.generation() != 0),
+                        count + chunks.len(),
+                    )
+                });
+        let waiting = self.sources.len() - visible;
+        if waiting == 0 {
+            self.waiting_since = None;
+        } else {
+            self.waiting_since
+                .get_or_insert_with(tokio::time::Instant::now);
+        }
+        let totals = [visible, waiting, chunks];
+        let gauges = [
+            metrics::gauge!("vllm_router_mooncake_pools", "state" => "visible"),
+            metrics::gauge!("vllm_router_mooncake_pools", "state" => "waiting_clear"),
+            metrics::gauge!("vllm_router_mooncake_chunks"),
+        ];
+        // A process can host both a colocated and a P/D supervisor.
+        for (gauge, (old, new)) in gauges
+            .into_iter()
+            .zip(self.reported_coverage.into_iter().zip(totals))
+        {
+            gauge.increment(new as f64 - old as f64);
+        }
+        self.reported_coverage = totals;
+    }
+
+    fn warn_if_waiting(&mut self) {
+        if let Some(since) = &mut self.waiting_since {
+            if since.elapsed() >= CLEAR_WARN_INTERVAL {
+                tracing::warn!("Mooncake Store credit is waiting for a matching tenant clear");
+                *since = tokio::time::Instant::now();
+            }
+        }
+    }
 }
 
 pub(crate) struct MooncakeKvEventAdapter {
@@ -79,10 +168,7 @@ impl MooncakeKvEventAdapter {
         context: Arc<zmq::Context>,
         pools: impl IntoIterator<Item = &'a PoolAccess>,
     ) -> Result<Arc<Self>, String> {
-        if !endpoint.starts_with("tcp://") {
-            return Err("Mooncake event endpoint must be a tcp:// address".into());
-        }
-        let first = ConnectionMonitor::fresh_sub(&context, endpoint, "", None)
+        let first = ConnectionMonitor::fresh_sub(&context, endpoint, "", Some(STORE_RECEIVE_HWM))
             .map_err(|error| error.to_string())?;
         let adapter = Arc::new(Self::new(pools));
         tokio::spawn(Self::subscribe(
@@ -173,6 +259,7 @@ impl MooncakeKvEventAdapter {
             source.reset(true);
         }
         state.sources.push((source.clone(), HashMap::new()));
+        state.report_coverage();
         Ok(source)
     }
 
@@ -183,10 +270,16 @@ impl MooncakeKvEventAdapter {
         first: (ReadableSocket, ConnectionMonitor),
     ) {
         let mut sockets = Some(first);
+        let mut checks = tokio::time::interval(POLL);
         loop {
             let (mut socket, mut monitor) = match sockets.take() {
                 Some(initial) => initial,
-                None => match ConnectionMonitor::fresh_sub(&context, &endpoint, "", None) {
+                None => match ConnectionMonitor::fresh_sub(
+                    &context,
+                    &endpoint,
+                    "",
+                    Some(STORE_RECEIVE_HWM),
+                ) {
                     Ok(pair) => pair,
                     Err(error) => {
                         tracing::warn!(%error, "could not subscribe to Mooncake event publisher");
@@ -206,9 +299,14 @@ impl MooncakeKvEventAdapter {
                 }
                 let ready = tokio::select! {
                     biased;
+                    _ = checks.tick() => {
+                        if let Some(adapter) = adapter.upgrade() {
+                            adapter.state.lock().warn_if_waiting();
+                        }
+                        continue;
+                    },
                     ready = monitor.wait() => ready,
                     ready = socket.wait() => ready,
-                    _ = tokio::time::sleep(POLL) => continue,
                 };
                 // Data can wake before a polling monitor checks for disconnects.
                 if ready.is_err()
@@ -223,6 +321,7 @@ impl MooncakeKvEventAdapter {
             let Some(adapter) = adapter.upgrade() else {
                 return;
             };
+            record_event("stream_reset");
             adapter.invalidate();
             drop(adapter);
             // Recreate the socket so frames queued before disconnect cannot supply a baseline.
@@ -258,23 +357,30 @@ impl MooncakeKvEventAdapter {
                 return false;
             }
             if expected.is_some_and(|next| seq > next) {
+                record_event("sequence_gap");
+                if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                {
+                    metrics::gauge!("vllm_router_mooncake_last_gap_timestamp_seconds")
+                        .set(now.as_secs_f64());
+                }
                 adapter.invalidate();
                 tracing::warn!("Mooncake event sequence gap; waiting for a tenant clear");
             }
             *expected = Some(seq + 1);
             let events = match rmp_serde::from_slice::<(
                 serde::de::IgnoredAny,
-                Vec<StoreEvent>,
+                Vec<WireEvent>,
                 serde::de::IgnoredAny,
             )>(payload)
             {
                 Ok((_, events, _)) => events,
                 Err(error) => {
+                    record_event("invalid_batch");
                     tracing::warn!(%error, "invalid Mooncake event batch");
                     return false;
                 }
             };
-            adapter.apply(seq, events);
+            adapter.apply(seq, events.into_iter().filter_map(WireEvent::into_event));
         }
         true
     }
@@ -294,9 +400,14 @@ impl MooncakeKvEventAdapter {
                 *chunks = HashMap::new();
             }
         }
+        state.report_coverage();
     }
 
-    fn apply(&self, seq: u64, events: Vec<StoreEvent>) {
+    fn apply(&self, seq: u64, events: impl IntoIterator<Item = StoreEvent>) {
+        let events = events.into_iter().collect::<Vec<_>>();
+        if events.is_empty() {
+            return;
+        }
         let mut state = self.state.lock();
         for event in events
             .iter()
@@ -342,8 +453,9 @@ impl MooncakeKvEventAdapter {
                             match source.apply_object(chunks, batch, event) {
                                 Ok(removed) => withdrawn |= removed,
                                 Err(()) => {
+                                    record_event("invalid_object_event");
                                     tracing::warn!(
-                                        "invalid Mooncake event or pool index capacity exhausted"
+                                        "invalid Mooncake object event, waiting for a tenant clear"
                                     );
                                     chunks.clear();
                                     batch.clear_owner_exact(&source.owner);
@@ -358,12 +470,16 @@ impl MooncakeKvEventAdapter {
                 },
             );
         }
+        state.report_coverage();
     }
 }
 
 impl Drop for MooncakeKvEventAdapter {
     fn drop(&mut self) {
         self.invalidate();
+        let state = self.state.get_mut();
+        state.sources.clear();
+        state.report_coverage();
     }
 }
 
@@ -400,7 +516,11 @@ impl PoolSource {
         }) else {
             return Ok(false);
         };
-        let hash = decode_hash(suffix).ok_or(())?;
+        let Some(hash) = decode_hash(suffix) else {
+            record_event("noncanonical_object_key");
+            tracing::debug!("ignoring a Mooncake key outside the connector's hash format");
+            return Ok(false);
+        };
         let stored = matches!(event.event_type, EventType::Stored);
         let (stored, medium) = match event.medium.as_deref() {
             Some("cpu") => (stored, RAM),
@@ -421,7 +541,8 @@ impl PoolSource {
                 return Ok(false);
             }
             if chunks.len() >= self.max_entries {
-                return Err(());
+                record_event("capacity");
+                return Ok(false);
             }
         }
         let media = chunks
@@ -442,8 +563,8 @@ impl PoolSource {
                 (true, false) => batch
                     .remove_hash_pages(&self.owner, group.group_idx, tier, &[hash], false)
                     .map_err(|_| ())?,
-                (false, true) => batch
-                    .store_hash_pages(
+                (false, true) => {
+                    let result = batch.store_hash_pages(
                         &self.owner,
                         group.group_idx,
                         tier,
@@ -451,8 +572,26 @@ impl PoolSource {
                         &[hash],
                         false,
                         self.max_entries,
-                    )
-                    .map_err(|_| ())?,
+                    );
+                    if result == Err(PageWriteError::Capacity) {
+                        record_event("capacity");
+                        chunks.remove(&id);
+                        // A previous tier update in this batch may have succeeded.
+                        for tier in [StorageTier::External, StorageTier::Disk] {
+                            batch
+                                .remove_hash_pages(
+                                    &self.owner,
+                                    group.group_idx,
+                                    tier,
+                                    &[hash],
+                                    false,
+                                )
+                                .map_err(|_| ())?;
+                        }
+                        return Ok(true);
+                    }
+                    result.map_err(|_| ())?;
+                }
                 _ => {}
             }
         }
@@ -466,8 +605,7 @@ impl PoolSource {
     }
 }
 
-/// A disk-assisted chunk can contain RAM objects. The reader prices the
-/// whole continuation at the disk weight whenever any needed object is on disk.
+/// A disk-assisted chunk can contain RAM objects. The chunk still needs a disk read.
 fn complete_tiers(media: &[u8], allow_mixed_media: bool) -> u8 {
     if media.contains(&0) {
         return 0;
@@ -611,14 +749,53 @@ mod tests {
         };
         send(1, vec![event("cleared", None), event("stored", Some(&key))]);
         wait_for_hit(true).await;
-        send(2, vec![event("removed", Some(&key))]);
+        let unknown = serde_json::json!({"event_type": "future"});
+        let noncanonical_key = format!("a@{}", key[2..].to_ascii_uppercase());
+        send(2, vec![unknown, event("removed", Some(&noncanonical_key))]);
+        send(3, vec![event("removed", Some(&key))]);
         wait_for_hit(false).await;
-        send(3, vec![event("stored", Some(&key))]);
+        send(4, vec![event("stored", Some(&key))]);
         wait_for_hit(true).await;
-        send(5, vec![event("stored", Some(&key))]);
+        send(6, vec![event("stored", Some(&key))]);
         wait_for_hit(false).await;
-        send(6, vec![event("cleared", None), event("stored", Some(&key))]);
+        send(7, vec![event("cleared", None), event("stored", Some(&key))]);
         wait_for_hit(true).await;
+    }
+
+    #[tokio::test]
+    async fn mooncake_subscriber_enables_ipv6_for_a_literal_endpoint() {
+        let context = zmq::Context::new();
+        let (socket, _monitor) =
+            ConnectionMonitor::fresh_sub(&context, "tcp://[::1]:5557", "", Some(STORE_RECEIVE_HWM))
+                .unwrap();
+        assert!(socket.socket().is_ipv6().unwrap());
+    }
+
+    #[test]
+    fn mooncake_coverage_metrics_sum_across_adapters() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let layout = access(16);
+            let first = Arc::new(MooncakeKvEventAdapter::new([&layout]));
+            let second = Arc::new(MooncakeKvEventAdapter::new([&layout]));
+            for adapter in [&first, &second] {
+                adapter
+                    .register(layout.clone(), Arc::new(KvBlockIndexer::new()), None, 1)
+                    .unwrap();
+            }
+            let waiting = |count| {
+                assert!(handle.render().lines().any(|line| line
+                    == format!("vllm_router_mooncake_pools{{state=\"waiting_clear\"}} {count}")));
+            };
+            waiting(2);
+            first.apply(1, [event(EventType::Cleared, "", [0; 32], "")]);
+            waiting(1);
+            drop(first);
+            waiting(1);
+            drop(second);
+            waiting(0);
+        });
     }
 
     #[test]
@@ -671,6 +848,114 @@ mod tests {
     }
 
     #[test]
+    fn mooncake_capacity_preserves_coverage_and_removals_revoke_request_memo() {
+        let index = Arc::new(KvBlockIndexer::new());
+        let mut layout = access(16);
+        layout.groups[0].object_prefixes.truncate(1);
+        let adapter = Arc::new(MooncakeKvEventAdapter::new([&layout]));
+        let pool = adapter.register(layout, index.clone(), None, 1).unwrap();
+        let make_binding = |worker: &str| {
+            crate::kv_index::source::test_support::full_binding(
+                RoutableTarget {
+                    instance_id: worker.into(),
+                    dp_rank: 0,
+                },
+                16,
+            )
+            .with_shared_index(index.clone())
+            .with_pool_access(pool.clone())
+        };
+        let first = make_binding("a");
+        let second = make_binding("b");
+        let prompt = [7; 17];
+        let other = [8; 17];
+        let hash = first.keys.generate_block_keys(&prompt)[0];
+        let other_hash = first.keys.generate_block_keys(&other)[0];
+        adapter.apply(
+            1,
+            [
+                event(EventType::Cleared, "", [0; 32], ""),
+                event(EventType::Stored, "a", hash, "cpu"),
+                event(EventType::Stored, "a", other_hash, "cpu"),
+            ],
+        );
+
+        let mut cache = RequestHashCache::default();
+        cache.allow_pool = true;
+        let first_pages = cache.pool_pages(&prompt, &first, None, &pool).unwrap().1 as *const _;
+        let second_pages = cache.pool_pages(&prompt, &second, None, &pool).unwrap().1 as *const _;
+        assert_eq!(first_pages, second_pages);
+        assert_eq!(
+            second.pool_matches(&prompt, 16, None, &mut cache).0[0].segments,
+            [(0, 1)]
+        );
+        assert!(second
+            .pool_matches(&other, 16, None, &mut cache)
+            .0
+            .is_empty());
+
+        adapter.apply(
+            2,
+            [
+                event(EventType::Removed, "a", hash, "cpu"),
+                event(EventType::Stored, "a", other_hash, "cpu"),
+            ],
+        );
+        assert!(cache.pool_pages(&prompt, &second, None, &pool).is_none());
+        let mut fresh = RequestHashCache::default();
+        fresh.allow_pool = true;
+        assert_eq!(
+            second.pool_matches(&other, 16, None, &mut fresh).0[0].segments,
+            [(0, 1)]
+        );
+    }
+
+    #[test]
+    fn mooncake_mixed_restore_emits_a_disk_tail_and_stops_at_a_gap() {
+        let index = Arc::new(KvBlockIndexer::new());
+        let mut layout = access(16);
+        layout.groups[0].object_prefixes.truncate(1);
+        let adapter = Arc::new(MooncakeKvEventAdapter::new([&layout]));
+        let pool = adapter.register(layout, index.clone(), None, 32).unwrap();
+        let binding = crate::kv_index::source::test_support::full_binding(
+            RoutableTarget {
+                instance_id: "worker".into(),
+                dp_rank: 0,
+            },
+            16,
+        )
+        .with_shared_index(index)
+        .with_pool_access(pool);
+        let prompt = [7; 65];
+        let keys = binding.keys.generate_block_keys(&prompt);
+        adapter.apply(
+            1,
+            [
+                event(EventType::Cleared, "", [0; 32], ""),
+                event(EventType::Stored, "a", keys[0], "cpu"),
+                event(EventType::Stored, "a", keys[1], "cpu"),
+                event(EventType::Stored, "a", keys[2], "disk"),
+                event(EventType::Stored, "a", keys[3], "disk"),
+            ],
+        );
+        let query = || {
+            let mut cache = RequestHashCache::default();
+            cache.allow_pool = true;
+            binding.pool_matches(&prompt, 16, None, &mut cache).0
+        };
+        let hits = query();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].tier, StorageTier::External);
+        assert_eq!(hits[0].segments, [(0, 2)]);
+        assert_eq!(hits[1].tier, StorageTier::StoreDiskContinuation);
+        assert_eq!(hits[1].segments, [(2, 4)]);
+        adapter.apply(2, [event(EventType::Removed, "a", keys[2], "disk")]);
+        let hits = query();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].segments, [(0, 2)]);
+    }
+
+    #[test]
     fn coverage_waits_for_shards_and_chunks_and_revokes_ram_before_disk() {
         let index = Arc::new(KvBlockIndexer::new());
         let layout = access(16);
@@ -702,10 +987,10 @@ mod tests {
         let query = |cache: &mut RequestHashCache<'_>| {
             cache.allow_pool = true;
             cache.placement = Some(Vec::new());
-            let mut hits = Vec::new();
             let pool = binding.pool_matches(&PROMPT, 32, None, cache);
-            binding.append_pool_matches(&mut hits, pool, grant.clone(), cache);
-            hits
+            binding
+                .append_pool_matches(Vec::new(), pool, grant.clone(), cache)
+                .hits
         };
 
         // A publisher may start mid-stream. No event may supply credit
@@ -832,15 +1117,12 @@ mod tests {
         adapter.apply(1, vec![event(Cleared, "", [0; 32], "")]);
         adapter.apply(
             2,
-            hashes
-                .iter()
-                .flat_map(|&hash| {
-                    [
-                        event(Stored, "a", hash, "cpu"),
-                        event(Stored, "b", hash, "cpu"),
-                    ]
-                })
-                .collect(),
+            hashes.iter().flat_map(|&hash| {
+                [
+                    event(Stored, "a", hash, "cpu"),
+                    event(Stored, "b", hash, "cpu"),
+                ]
+            }),
         );
         assert!(query().is_empty());
         adapter.apply(3, vec![event(Stored, "a@state", hashes[1], "cpu")]);

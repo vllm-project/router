@@ -7,14 +7,23 @@ pub struct ConfigValidator;
 impl ConfigValidator {
     /// Validate a complete router configuration
     pub fn validate(config: &RouterConfig) -> ConfigResult<()> {
-        if config
-            .mooncake_store_events
-            .as_deref()
-            .is_some_and(|endpoint| endpoint.trim().is_empty())
-        {
-            return Err(ConfigError::ValidationFailed {
-                reason: "--mooncake-store-events cannot be empty".to_owned(),
-            });
+        if let Some(endpoint) = &config.mooncake_store_events {
+            if endpoint.trim() != endpoint
+                || !url::Url::parse(endpoint).is_ok_and(|url| {
+                    url.scheme() == "tcp"
+                        && url.host_str().is_some_and(|host| host != "*")
+                        && url.port().is_some_and(|port| port != 0)
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.path().is_empty()
+                        && url.query().is_none()
+                        && url.fragment().is_none()
+                })
+            {
+                return Err(ConfigError::ValidationFailed {
+                    reason: "--mooncake-store-events must be a tcp://host:port address".into(),
+                });
+            }
         }
         if let Some(ttl_secs) = config.kv_aware_session_affinity_ttl_secs {
             if !(1..=31_536_000).contains(&ttl_secs) {
@@ -1191,6 +1200,35 @@ mod tests {
         );
 
         assert!(ConfigValidator::validate(&config).is_ok());
+    }
+
+    #[test]
+    fn mooncake_events_require_a_tcp_connect_address() {
+        let mut config = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker:8000".to_string()],
+            },
+            PolicyConfig::Random,
+        );
+        for valid in ["tcp://mooncake-master:5557", "tcp://[::1]:5557"] {
+            config.mooncake_store_events = Some(valid.into());
+            assert!(ConfigValidator::validate(&config).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "",
+            "http://mooncake-master:5557",
+            "tcp://mooncake-master",
+            "tcp://mooncake-master:0",
+            "tcp://*:5557",
+            "tcp://mooncake-master:5557/events",
+        ] {
+            config.mooncake_store_events = Some(invalid.into());
+            let error = ConfigValidator::validate(&config).unwrap_err();
+            assert!(
+                error.to_string().contains("--mooncake-store-events"),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

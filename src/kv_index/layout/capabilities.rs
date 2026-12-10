@@ -20,6 +20,7 @@ pub struct CacheCapabilities {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct MooncakePoolConfig {
     /// None selects the base chain; LoRA names require an explicit declaration.
     #[serde(default, skip_serializing_if = "Option::is_none")]

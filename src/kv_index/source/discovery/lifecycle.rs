@@ -452,8 +452,20 @@ impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
         dp_rank: u32,
         cache: &mut crate::kv_index::RequestHashCache<'a>,
     ) -> Vec<crate::kv_index::TierMatch> {
+        self.matches_with_fallback(tokens, block_size, lora, dp_rank, cache)
+            .hits
+    }
+
+    fn matches_with_fallback<'a>(
+        &self,
+        tokens: &'a [u32],
+        block_size: u32,
+        lora: Option<&str>,
+        dp_rank: u32,
+        cache: &mut crate::kv_index::RequestHashCache<'a>,
+    ) -> crate::kv_index::MatchLookup {
         let Some(index) = self.indexes.get(&dp_rank) else {
-            return Vec::new();
+            return crate::kv_index::MatchLookup::default();
         };
         if cache.allow_pool && !index.pool_access.is_empty() {
             let first_trust_check = self
@@ -472,15 +484,16 @@ impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
                 },
             );
             let Some(((local, pool), Some(grant))) = result else {
-                return Vec::new();
+                return crate::kv_index::MatchLookup::default();
             };
-            let mut hits = local.map_or_else(Vec::new, |hit| hit.publish(index, cache));
-            index.append_pool_matches(&mut hits, pool, grant, cache);
-            return hits;
+            let hits = local.map_or_else(Vec::new, |hit| hit.publish(index, cache));
+            return index.append_pool_matches(hits, pool, grant, cache);
         }
-        self.lifecycle.match_rank(index, cache, |cache| {
-            index.lookup_placement(tokens, block_size, lora, dp_rank, cache)
-        })
+        self.lifecycle
+            .match_rank(index, cache, |cache| {
+                index.lookup_placement(tokens, block_size, lora, dp_rank, cache)
+            })
+            .into()
     }
 }
 

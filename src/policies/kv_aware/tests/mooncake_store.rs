@@ -3,6 +3,37 @@
 use super::*;
 
 #[test]
+fn mixed_store_credit_prices_only_the_uncached_portion_of_each_tier() {
+    let target = target("worker", 0);
+    let params = CostParams {
+        block_size: 16,
+        ..CostParams::default()
+    };
+    for device in [0_u32, 1, 3, 4] {
+        let hits = [
+            tier_match(&target, StorageTier::Device, &[(0, device)]),
+            tier_match(&target, StorageTier::External, &[(0, 2)]),
+            tier_match(&target, StorageTier::StoreDiskContinuation, &[(2, 4)]),
+        ];
+        let result = prefix_estimate(
+            &CandidateView {
+                target: &target,
+                matches: &hits,
+                load: LoadSample::default(),
+                prefill_tokens: None,
+                input_tokens: 65,
+            },
+            &params,
+        );
+        let expected = f64::from(device) * 16.0
+            + f64::from(2_u32.saturating_sub(device)) * 16.0 * params.transfer_credits.external
+            + f64::from(4 - device.max(2)) * 16.0 * params.transfer_credits.disk;
+        assert!((result.credited_tokens - expected).abs() < 1e-9);
+        assert_eq!(result.predicted_cached_tokens, 64);
+    }
+}
+
+#[test]
 fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     struct StoreMatches {
         local: SourceBinding,
@@ -15,25 +46,27 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
             true
         }
 
-        fn matches_with_cache<'a>(
+        fn matches_with_fallback<'a>(
             &self,
             tokens: &'a [u32],
             block_size: u32,
             lora: Option<&str>,
             rank: u32,
             cache: &mut RequestHashCache<'a>,
-        ) -> Vec<TierMatch> {
+        ) -> MatchLookup {
             let mut hits = self
                 .local
                 .matches_with_cache(tokens, block_size, lora, rank, cache);
             if !cache.allow_pool {
-                return hits;
+                return hits.into();
             }
             let start = cache.placement.as_ref().unwrap().len();
             let mut pool = self
                 .pool
                 .matches_with_cache(tokens, block_size, lora, rank, cache);
-            if !pool.is_empty() {
+            let local_only = if pool.is_empty() {
+                None
+            } else {
                 for proof in &mut cache.placement.as_mut().unwrap()[start..] {
                     proof.set_pool_target_for_test(self.target.clone());
                 }
@@ -41,10 +74,11 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
                     hit.target = self.target.clone();
                     hit.tier = StorageTier::External;
                 }
-                cache.local_only = Some(hits.clone());
+                let local = hits.clone();
                 hits.extend(pool);
-            }
-            hits
+                Some(local)
+            };
+            MatchLookup { hits, local_only }
         }
     }
 

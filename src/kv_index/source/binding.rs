@@ -92,6 +92,7 @@ pub struct SourceBinding {
 }
 
 /// The index version and stream generation captured by one page lookup.
+#[derive(Clone)]
 pub(in crate::kv_index) struct PlacementSnapshot {
     pub(in crate::kv_index) version: SourceVersion,
     generation: u64,

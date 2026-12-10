@@ -4,11 +4,20 @@ from __future__ import annotations
 
 import logging
 import os
+from functools import lru_cache
 from typing import Any
 from urllib.parse import urlsplit
 
 _logger = logging.getLogger(__name__)
 _store_identity: tuple[str, str] | None = None
+
+
+@lru_cache(maxsize=8)
+def _warn_unavailable(reason: str) -> None:
+    _logger.warning(
+        "Mooncake Store layout unavailable: %s. Use a manual Router layout if needed.",
+        reason,
+    )
 
 
 def _configured_identity() -> tuple[str, str] | None:
@@ -70,6 +79,9 @@ def _worker_lookup_layout(
         if store is None or store.lookup_server is None or store._capacity_only:
             return None
         if _store_identity is None or _store_identity != _configured_identity():
+            _warn_unavailable(
+                "the connector needs a stable MOONCAKE_CONFIG_PATH and MC_MS_AUTO_DISC=0"
+            )
             return None
         # The connector has already expanded TP, PP and context-parallel shards.
         layout = [
@@ -88,6 +100,9 @@ def _worker_lookup_layout(
         return _store_identity, layout, store.coord.enable_partial_hash_hits
     except Exception:
         # A failed rank reply can leave other replies in the executor queue.
+        _warn_unavailable(
+            "the vLLM connector could not report its runtime lookup layout"
+        )
         _logger.debug("Could not read the rank's Mooncake Store layout", exc_info=True)
         return None
 
@@ -100,7 +115,8 @@ def report_store_lookup(
         scheduler = getattr(connector, "connector_scheduler", None)
         if scheduler is None or not scheduler.enable_lookup:
             return None
-        # The executor must drain every rank's reply before the next model RPC.
+        # This executor belongs to one DP engine. It must drain every model
+        # worker reply before the next RPC. Only its lookup server reports.
         # The Router's HTTP probe has its own timeout.
         reports = [
             report
@@ -108,9 +124,13 @@ def report_store_lookup(
             if report is not None
         ]
         if len(reports) != 1:
+            _warn_unavailable("expected one lookup server report per DP engine")
             return None
         (master, tenant), groups, partial = reports[0]
         if partial != rank_layout["partial_hash_hits"]:
+            _warn_unavailable(
+                "the connector and scheduler disagree on partial hash hits"
+            )
             return None
         group_ids = getattr(
             scheduler, "_store_group_ids", range(len(rank_layout["groups"]))
@@ -123,6 +143,7 @@ def report_store_lookup(
             if cacheable
         ]
         if not groups:
+            _warn_unavailable("the connector reported no cacheable Store groups")
             return None
         return {
             "data_master": master,
@@ -131,5 +152,6 @@ def report_store_lookup(
             "groups": groups,
         }
     except Exception:
+        _warn_unavailable("the Store lookup layout is incompatible with the scheduler")
         _logger.debug("Could not read the Mooncake Store lookup layout", exc_info=True)
         return None

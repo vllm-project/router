@@ -415,7 +415,7 @@ async fn mooncake_pool_proof_expires_with_the_worker_layout() {
             || Some(rank.pool_matches(&tokens, 16, None, &mut old_cache)),
         )
         .unwrap();
-    rank.append_pool_matches(&mut Vec::new(), hits, grant.unwrap(), &mut old_cache);
+    rank.append_pool_matches(Vec::new(), hits, grant.unwrap(), &mut old_cache);
     assert!(lifecycle.state.lock().trusted);
     assert!(matches!(
         PlacementEvidence::try_pin_all(old_cache.placement.as_ref().unwrap().iter()),

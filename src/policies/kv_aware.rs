@@ -17,8 +17,9 @@ use super::{get_healthy_worker_indices, pick_tied, LoadBalancingPolicy, RequestH
 use crate::core::Worker;
 use crate::kv_index::request_hash::ImagePrefix;
 use crate::kv_index::{
-    CacheKey, KvRoutePrediction, PlacementEvidence, PlacementPinError, PromptKey, RequestHashCache,
-    RoutableTarget, SharedPrefixLookup, SourceReadGuard, StorageTier, TierMatch, WorkerKvInfo,
+    CacheKey, KvRoutePrediction, MatchLookup, PlacementEvidence, PlacementPinError, PromptKey,
+    RequestHashCache, RoutableTarget, SharedPrefixLookup, SourceReadGuard, StorageTier, TierMatch,
+    WorkerKvInfo,
 };
 use crate::request_identity::StableIdentity;
 
@@ -737,7 +738,7 @@ impl TransferCredits {
             StorageTier::Device => self.device,
             StorageTier::HostPinned => self.host_pinned,
             StorageTier::External => self.external,
-            StorageTier::Disk => self.disk,
+            StorageTier::Disk | StorageTier::StoreDiskContinuation => self.disk,
         }
     }
 
@@ -1096,7 +1097,16 @@ fn prefix_estimate(candidate: &CandidateView<'_>, params: &CostParams) -> Prefix
         .filter(|hit| hit.tier != StorageTier::Device)
     {
         for &(start, end) in &hit.segments {
-            if start <= device_blocks && device_blocks < end {
+            if hit.tier == StorageTier::StoreDiskContinuation && start < end && device_blocks < end
+            {
+                let ram_blocks = start.saturating_sub(device_blocks);
+                let disk_blocks = end - start.max(device_blocks);
+                longest_continuation = longest_continuation.max(end - device_blocks);
+                best_continuation = best_continuation.max(
+                    f64::from(ram_blocks) * params.transfer_credits.external
+                        + f64::from(disk_blocks) * params.transfer_credits.disk,
+                );
+            } else if start <= device_blocks && device_blocks < end {
                 let blocks = end - device_blocks;
                 let credit = params.transfer_credits.for_tier(hit.tier);
                 // Observation measures the longest raw prefix, while the
@@ -1288,12 +1298,6 @@ impl std::hash::Hash for ProviderIdentity {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         std::ptr::hash(Arc::as_ptr(&self.0).cast::<()>(), state);
     }
-}
-
-#[derive(Clone, Default)]
-struct MatchLookup {
-    hits: Vec<TierMatch>,
-    local_only: Option<Vec<TierMatch>>,
 }
 
 /// Reuse prompt hashes across P/D and scored matches within one policy stage.
@@ -1817,7 +1821,10 @@ impl KvAwarePolicy {
                 return MatchLookup::default();
             }
             let evidence_start = hashes.placement.as_ref().map(Vec::len);
-            let mut hits = binding.matches.matches_with_cache(
+            let MatchLookup {
+                mut hits,
+                mut local_only,
+            } = binding.matches.matches_with_fallback(
                 tokens,
                 binding.block_size,
                 lora_name,
@@ -1825,7 +1832,6 @@ impl KvAwarePolicy {
                 hashes,
             );
             let hit_count = hits.len();
-            let mut local_only = hashes.local_only.take();
             if let Some(start) = evidence_start {
                 let evidence = hashes
                     .placement

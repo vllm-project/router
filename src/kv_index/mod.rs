@@ -6,9 +6,9 @@ pub(crate) mod observation;
 pub mod request_hash;
 mod routing_provider;
 pub use routing_provider::TieredMatchProvider;
-pub(crate) use routing_provider::{PlacementEvidence, PlacementPinError, PromptKey};
 #[doc(hidden)]
-pub use routing_provider::{RequestHashCache, SharedPrefixLookup};
+pub use routing_provider::{MatchLookup, RequestHashCache, SharedPrefixLookup};
+pub(crate) use routing_provider::{PlacementEvidence, PlacementPinError, PromptKey};
 pub(crate) mod source;
 
 pub use source::discovery;

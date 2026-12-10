@@ -110,7 +110,8 @@ def runtime_engine(monkeypatch):
 
 
 @pytest.mark.parametrize("multi_connector", [False, True])
-def test_engine_reports_the_active_mooncake_lookup_keys(
+@pytest.mark.asyncio
+async def test_engine_reports_the_active_mooncake_lookup_keys(
     runtime_engine, monkeypatch, multi_connector
 ):
     class MooncakeStoreConnector(SimpleNamespace):
@@ -163,6 +164,22 @@ def test_engine_reports_the_active_mooncake_lookup_keys(
         ],
     }
     assert msgpack.unpackb(msgpack.packb(report, strict_types=True)) == report
+
+    # DP fans out to EngineCores; each reply still has one active lookup server.
+    reports = [
+        dict(
+            engine_layout._engine_rank_capabilities(engine, publisher),
+            rank=rank,
+            source={"topic": f"kv@{rank}"},
+        )
+        for rank in (0, 1)
+    ]
+    call_all = AsyncMock(return_value=reports)
+    client = SimpleNamespace(
+        engine_core=SimpleNamespace(call_utility_all_async=call_all)
+    )
+    assert await engine_layout.collect_rank_reports(client) == dict(enumerate(reports))
+    assert all(r["mooncake_store"] == report["mooncake_store"] for r in reports)
 
     connector.connector_scheduler.enable_lookup = False
     assert "mooncake_store" not in engine_layout._engine_rank_capabilities(
