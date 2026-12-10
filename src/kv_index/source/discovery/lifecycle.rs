@@ -9,12 +9,14 @@ use parking_lot::Mutex;
 use tracing::info;
 
 use super::metrics_meta::{reported_prefix_hash, EngineCacheConfigs};
-use super::probe::WorkerDescriptor;
+use super::probe::{RegistrationProbe, WorkerDescriptor};
 use super::reconcile::{
     native_sources_match, probe_keeps_trust, probe_renews_trust, static_hybrid_sources_match,
     BoundSource, BoundSources, StaticHybridMatch,
 };
-use super::{CacheKey, InstalledWorkers, KvIndexSupervisor, WorkerKvInfo, WorkerSubs};
+use super::{
+    CacheKey, InstalledWorkers, KvIndexSupervisor, StartupHashReport, WorkerKvInfo, WorkerSubs,
+};
 use crate::kv_index::routing_provider::PlacementMatch;
 use crate::kv_index::subscriber::EventSource;
 use crate::kv_index::{
@@ -62,16 +64,63 @@ pub(super) struct WorkerLifecycle {
     pub(super) state: Mutex<LifecycleState>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum HashFence {
+    None,
+    Unattributed,
+    Instance(String),
+}
+
+impl HashFence {
+    pub(super) fn is_active(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(super) fn from_mismatch(
+        report: Option<&StartupHashReport>,
+        expected: &str,
+        previous: Option<&WorkerLifecycle>,
+    ) -> Self {
+        let Some(report) = report else {
+            return Self::None;
+        };
+        match report.hash.as_deref() {
+            Some(hash) if hash != expected => Self::Instance(report.instance_id.clone()),
+            // Conflicting reports can straddle a restart. Keep the prior fence, if any.
+            Some(_) => previous
+                .map(|worker| worker.state.lock().hash_fence.clone())
+                .filter(Self::is_active)
+                .unwrap_or(Self::Unattributed),
+            None => Self::Unattributed,
+        }
+    }
+}
+
 pub(super) struct LifecycleState {
     pub(super) revision: u64,
     pub(super) info: Option<WorkerKvInfo>,
     pub(super) base_models: HashSet<String>,
     pub(super) descriptor: Option<WorkerDescriptor>,
+    pub(super) hash_fence: HashFence,
     // None schedules immediate descriptor discovery after a layout change.
     pub(super) checked: Option<Instant>,
     pub(super) probe_failures: u8,
     pub(super) trusted: bool,
     pub(super) verified_at: Instant,
+}
+
+impl LifecycleState {
+    pub(super) fn readmission_hash<'a>(
+        &self,
+        report: Option<&'a StartupHashReport>,
+    ) -> Option<&'a str> {
+        let report = report?;
+        match &self.hash_fence {
+            HashFence::None => None,
+            HashFence::Instance(id) if id == &report.instance_id => None,
+            _ => report.hash.as_deref(),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -96,6 +145,7 @@ impl WorkerLifecycle {
                 info: None,
                 base_models: HashSet::new(),
                 descriptor,
+                hash_fence: HashFence::None,
                 checked: Some(Instant::now()),
                 probe_failures: 0,
                 trusted: true,
@@ -119,12 +169,8 @@ impl WorkerLifecycle {
         rank: &SourceBinding,
         mut first_trust_check: Option<Instant>,
         now: impl Fn() -> Instant,
-        mut rejected: Option<&mut bool>,
         mut query: impl FnMut() -> Option<T>,
     ) -> Option<T> {
-        if let Some(rejected) = rejected.as_deref_mut() {
-            *rejected = true;
-        }
         for _ in 0..2 {
             let generation = rank.control.generation();
             let initial = {
@@ -136,14 +182,7 @@ impl WorkerLifecycle {
                 }
                 state.verified_at
             };
-            let visibility = rejected
-                .is_some()
-                .then(|| rank.index.source_version(&rank.target))
-                .flatten();
-            let hits = query();
-            if hits.is_none() && rejected.is_none() {
-                return None;
-            }
+            let hits = query()?;
             let state = self.state.lock();
             let end = now();
             if !self.trusted_at(&state, || end) {
@@ -154,14 +193,8 @@ impl WorkerLifecycle {
             if rank.control.generation() == generation
                 && (!self.layout || end.saturating_duration_since(initial) <= LAYOUT_FRESHNESS)
             {
-                if let Some(rejected) = rejected {
-                    // Continuous replay can hide the index without changing the stream generation.
-                    *rejected =
-                        hits.is_none() && !visibility.is_some_and(|version| version.is_current());
-                }
-                return hits;
+                return Some(hits);
             }
-            hits.as_ref()?;
         }
         None
     }
@@ -175,25 +208,9 @@ impl WorkerLifecycle {
         let first_trust_check = self
             .layout
             .then(|| *cache.first_trust_check.get_or_insert_with(Instant::now));
-        let track_rejection = cache.lookup_rejected.is_some();
-        let mut rejected = false;
         // Only the accepted attempt can publish evidence for the reservation.
-        let accepted = self.read_rank(
-            index,
-            first_trust_check,
-            Instant::now,
-            track_rejection.then_some(&mut rejected),
-            || {
-                if track_rejection {
-                    cache.lookup_rejected = Some(false);
-                }
-                query(cache)
-            },
-        );
-        if rejected {
-            cache.reject_lookup();
-        }
-        accepted.map_or_else(Vec::new, |hit| hit.publish(index, cache))
+        self.read_rank(index, first_trust_check, Instant::now, || query(cache))
+            .map_or_else(Vec::new, |hit| hit.publish(index, cache))
     }
 
     pub(super) fn expire_if_needed(&self) -> bool {
@@ -206,7 +223,9 @@ impl WorkerLifecycle {
     pub(super) fn refresh_due(&self) -> bool {
         let state = self.state.lock();
         state.checked.is_none_or(|checked| {
-            let interval = if state.info.is_some() && (!self.layout || self.trusted(&state)) {
+            let interval = if state.hash_fence.is_active()
+                || (state.info.is_some() && (!self.layout || self.trusted(&state)))
+            {
                 REFRESH_INTERVAL
             } else {
                 CONTROL_TIMEOUT
@@ -237,17 +256,26 @@ impl WorkerLifecycle {
     }
 
     /// Descriptor probes run every 30s; three failures retire an installed owner.
-    pub(super) fn observe_descriptor(&self, descriptor: Option<&WorkerDescriptor>) -> SourceAction {
+    pub(super) fn observe_descriptor(&self, probe: Option<&mut RegistrationProbe>) -> SourceAction {
         let mut state = self.state.lock();
         state.checked = Some(Instant::now());
-        match descriptor {
-            Some(descriptor) if self.keeps_descriptor(&state, descriptor) => {
+        let report = probe
+            .as_ref()
+            .and_then(|probe| probe.worker.native_startup.as_ref());
+        let readmit = state.readmission_hash(report).is_some();
+        match probe {
+            // Keep a load-only registration until admission publishes a replacement.
+            _ if readmit => SourceAction::Rebuild,
+            _ if state.hash_fence.is_active() => SourceAction::Keep,
+            Some(probe) if self.keeps_descriptor(&state, &probe.descriptor) => {
                 state.probe_failures = 0;
+                state.base_models = probe.worker.base_models.take().unwrap_or_default();
                 SourceAction::Keep
             }
-            Some(_) => {
+            Some(probe) => {
                 state.info = None;
-                state.base_models.clear();
+                // Keep the aliases available if replacement admission fails.
+                state.base_models = probe.worker.base_models.clone().unwrap_or_default();
                 state.trusted = false;
                 state.revision = crate::kv_index::next_owner_incarnation();
                 SourceAction::Rebuild
@@ -290,6 +318,10 @@ impl WorkerLifecycle {
             state.checked = None;
         }
         state.trusted = false;
+        // An in-flight layout probe may finish after the last rank was fenced.
+        if state.hash_fence.is_active() {
+            return;
+        }
         state.base_models.clear();
         if state.info.take().is_some() {
             state.revision = crate::kv_index::next_owner_incarnation();
@@ -314,12 +346,18 @@ pub(super) struct LayoutWorkerProvider {
 }
 
 impl LayoutWorkerProvider {
-    fn fence_runtime_hashes(&self, worker: &str, configs: &EngineCacheConfigs) {
+    fn fence_runtime_hashes(
+        &self,
+        worker: &str,
+        configs: &EngineCacheConfigs,
+        report: Option<&StartupHashReport>,
+    ) {
         let mut state = self.lifecycle.state.lock();
         let Some(layout) = state.descriptor.as_ref().and_then(WorkerDescriptor::layout) else {
             return;
         };
         let mut fenced = Vec::new();
+        let mut hash_fence = HashFence::None;
         for (&rank, index) in &self.indexes {
             let Some(lease) = index.binding.as_ref().filter(|lease| lease.is_active()) else {
                 continue;
@@ -338,6 +376,7 @@ impl LayoutWorkerProvider {
                 reported,
                 "KV credit disabled after failed worker re-registration"
             );
+            hash_fence = HashFence::from_mismatch(report, expected, None);
             lease.fence_hash();
             fenced.push((rank, index, lease));
         }
@@ -349,6 +388,11 @@ impl LayoutWorkerProvider {
                     worker,
                     "No KV ranks remain after failed worker re-registration"
                 );
+                if hash_fence.is_active() {
+                    info.cache_key = None;
+                    state.hash_fence = hash_fence;
+                    state.revision = crate::kv_index::next_owner_incarnation();
+                }
             }
         }
         drop(state);
@@ -413,7 +457,6 @@ impl TieredMatchProvider for LayoutWorkerProvider {
         cache: &mut crate::kv_index::RequestHashCache<'a>,
     ) -> Vec<crate::kv_index::TierMatch> {
         let Some(index) = self.indexes.get(&dp_rank) else {
-            cache.reject_lookup();
             return Vec::new();
         };
         self.lifecycle.match_rank(index, cache, |cache| {
@@ -428,13 +471,19 @@ impl KvIndexSupervisor {
         worker_url: &str,
         observed: &Arc<WorkerLifecycle>,
         configs: &EngineCacheConfigs,
+        report: Option<&StartupHashReport>,
     ) {
-        let workers = self.installed.workers.lock();
+        let mut workers = self.installed.workers.lock();
         if let Some(previous) = workers
             .get(worker_url)
             .filter(|previous| Arc::ptr_eq(&previous.provider.lifecycle, observed))
         {
-            previous.provider.fence_runtime_hashes(worker_url, configs);
+            let provider = &previous.provider;
+            provider.fence_runtime_hashes(worker_url, configs, report);
+            if observed.state.lock().hash_fence.is_active() {
+                self.installed
+                    .retire_worker(workers.remove(worker_url).expect("checked owner"));
+            }
         }
     }
 

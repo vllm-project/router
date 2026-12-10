@@ -806,6 +806,32 @@ mod declarations {
     }
 
     #[test]
+    fn nixl_short_prompts_keep_the_untruncated_prefix_cap() {
+        use crate::config::KvConnector;
+
+        let mut value = qwen_layout();
+        for (min_tokens, expected) in [
+            (0, [0, 0, 1, 2, 3]),
+            (1, [0, 0, 0, 1, 2]),
+            (3, [0, 0, 1, 2, 0]),
+        ] {
+            value["ranks"][0]["prefill_backoff"] = serde_json::json!({"min_tokens": min_tokens});
+            let binding = bind_layout(&value, "epoch-1").unwrap().with_pd_prefill(
+                Some(KvConnector::Nixl),
+                false,
+                None,
+            );
+            for (len, cap) in expected.into_iter().enumerate() {
+                assert_eq!(
+                    binding.reusable_prompt_cap(len),
+                    cap,
+                    "prompt length {len}, backoff {min_tokens}",
+                );
+            }
+        }
+    }
+
+    #[test]
     fn nixl_decode_replaces_a_partial_checkpoint_only_for_a_longer_pull() {
         let mut value = qwen_layout();
         let rank = &mut value["ranks"][0];
@@ -928,6 +954,23 @@ mod declarations {
             assert_eq!(binding.reusable_prompt_cap(16385), expected);
             assert_eq!(binding.reusable_prompt_cap(16386), expected + 1);
         }
+        // A pull connector can pass through Mooncake Hybrid handoffs over gRPC,
+        // where /server_info cannot supply the worker's truncation rule.
+        value["ranks"][0]["prefill_truncates_prompt"] = true.into();
+        for (connector, expected) in [(Some(KvConnector::Nixl), 4095), (None, 4096)] {
+            let binding = bind_layout(&value, "ds4")
+                .unwrap()
+                .with_pd_prefill(connector, true, None);
+            assert_eq!(binding.reusable_prompt_cap(4097), expected);
+        }
+        value["ranks"][0]["prefill_truncates_prompt"] = false.into();
+        let binding = bind_layout(&value, "ds4").unwrap().with_pd_prefill(
+            Some(KvConnector::Mooncake),
+            true,
+            Some(true),
+        );
+        assert_eq!(binding.reusable_prompt_cap(4097), 4096);
+        value["ranks"][0]["prefill_truncates_prompt"] = serde_json::Value::Null;
         let window = &mut value["ranks"][0]["groups"][0];
         window["prefix_cacheable"] = false.into();
         window["prefix_replay_tokens"] = 128.into();
@@ -991,6 +1034,30 @@ mod declarations {
         }]});
         assert!(bind_layout(&value, "kv-events").is_ok());
 
+        let mut handoff = value.clone();
+        handoff["ranks"][0]["prefill_backoff"] =
+            serde_json::json!({"min_tokens": 1, "checkpoint_alignment_tokens": 320});
+        let binding = bind_layout(&handoff, "kv-events").unwrap();
+        assert_eq!(binding.reusable_prompt_cap(481), 480);
+        let binding = binding.with_pd_prefill(Some(crate::config::KvConnector::Nixl), true, None);
+        // A prompt that reaches one checkpoint cannot reuse it after P cuts
+        // to that checkpoint and leaves its final token for the logits.
+        assert_eq!(binding.reusable_prompt_cap(320), 318);
+        assert_eq!(binding.reusable_prompt_cap(481), 319);
+        assert_eq!(binding.reusable_prompt_cap(641), 639);
+
+        let rank = &mut handoff["ranks"][0];
+        rank["hash_lookahead_tokens"] = 3.into();
+        rank["speculative_tokens"] = 3.into();
+        rank["prefill_backoff"]["min_tokens"] = 3.into();
+        let binding = bind_layout(&handoff, "kv-events").unwrap().with_pd_prefill(
+            Some(crate::config::KvConnector::Nixl),
+            true,
+            None,
+        );
+        assert_eq!(binding.reusable_prompt_cap(644), 317);
+        assert_eq!(binding.reusable_prompt_cap(645), 637);
+
         let mut speculative = value.clone();
         let rank = &mut speculative["ranks"][0];
         rank["speculative_tokens"] = 3.into();
@@ -1045,7 +1112,8 @@ mod declarations {
         use crate::kv_index::source::test_support::{event_batch, stored_block};
         use crate::kv_index::wire::{ExternalBlockHash, KVEvent};
 
-        let guide = include_str!("../../../docs/load_balancing/kv_aware.md").replace("\r\n", "\n");
+        let examples = include_str!("../../../docs/load_balancing/kv_layout_examples.md")
+            .replace("\r\n", "\n");
         let worker = "http://prefill";
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("layout.json");
@@ -1068,7 +1136,7 @@ mod declarations {
             ("GPU · HY4 Flash", 256, 4, 2048, 0),
             ("Ascend A5 · HY4 Flash", 64, 1, 64, 64),
         ] {
-            let (_, section) = guide
+            let (_, section) = examples
                 .split_once(&format!("<summary>{label}</summary>"))
                 .unwrap();
             let (_, example) = section.split_once("\n```json\n").unwrap();

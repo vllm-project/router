@@ -131,7 +131,7 @@ impl PlacementMatch {
     }
 }
 
-/// Trust evidence for a hit, carried to the routing commit boundary.
+/// Trust evidence for a placement lookup, carried to the routing commit boundary.
 pub(crate) struct PlacementEvidence {
     snapshot: PlacementSnapshot,
     control: Arc<StreamControl>,
@@ -233,8 +233,22 @@ impl SourceBinding {
         // Events, ownership and history are bound to one rank. A hit computed
         // from another rank's stream is never evidence for this one.
         let prompt_cap = self.reusable_prompt_cap(tokens.len());
-        if block_size == 0 || dp_rank != self.target.dp_rank || prompt_cap < block_size as usize {
+        if block_size == 0 || dp_rank != self.target.dp_rank {
             return None;
+        }
+        let track_misses = cache.track_misses;
+        if prompt_cap < block_size as usize {
+            return if track_misses {
+                let (_, snapshot) =
+                    self.page_snapshot(lora_name, tokens, cache.stop_at_gap, cache)?;
+                self.snapshot_is_current(&snapshot)
+                    .then_some(PlacementMatch {
+                        hits: Vec::new(),
+                        snapshot,
+                    })
+            } else {
+                None
+            };
         }
         if self.plain_attention_match() {
             let (mut claims, snapshot) =
@@ -248,15 +262,7 @@ impl SourceBinding {
                 block_size,
                 prompt_cap as u64,
             );
-            drop(claims);
-            if hits.is_empty() && cache.lookup_rejected.is_none() {
-                return None;
-            }
-            if !self.snapshot_is_current(&snapshot) {
-                cache.reject_lookup();
-                return None;
-            }
-            if hits.is_empty() {
+            if (hits.is_empty() && !track_misses) || !self.snapshot_is_current(&snapshot) {
                 return None;
             }
             return Some(PlacementMatch { hits, snapshot });
@@ -264,10 +270,14 @@ impl SourceBinding {
         // The policy's page size can be coarser than the hash granularity: the
         // engine restores the aligned prefix, so round down instead of dropping
         // a recoverable hit.
-        let (tokens, tier, snapshot) = self.credit_parts(lora_name, tokens, usize::MAX, cache)?;
+        let (tokens, tier, snapshot) =
+            self.lookup_credit_parts(lora_name, tokens, usize::MAX, cache)?;
         let tokens = align_down(tokens, block_size);
         if tokens == 0 {
-            return None;
+            return track_misses.then(|| PlacementMatch {
+                hits: Vec::new(),
+                snapshot,
+            });
         }
         let blocks = u32::try_from(tokens / u64::from(block_size)).ok()?;
         // The engine restores at the tier that completes the boundary; the policy
@@ -275,7 +285,7 @@ impl SourceBinding {
         Some(PlacementMatch {
             hits: vec![TierMatch {
                 target: self.target.clone(),
-                tier,
+                tier: tier?,
                 segments: vec![(0, blocks)],
             }],
             snapshot,
@@ -307,8 +317,7 @@ impl Hash for PromptKey<'_> {
 #[derive(Default)]
 pub struct RequestHashCache<'a> {
     pub(crate) placement: Option<Vec<PlacementEvidence>>,
-    /// Optional per-lookup check distinguishing rejected evidence from a miss.
-    pub(crate) lookup_rejected: Option<bool>,
+    pub(crate) track_misses: bool,
     /// Lower bound used only for the initial trust check within this routing stage.
     pub(crate) first_trust_check: Option<std::time::Instant>,
     /// A single candidate reads its own source snapshot without collecting other ranks.
@@ -331,12 +340,6 @@ struct PreparedChain {
 }
 
 impl<'a> RequestHashCache<'a> {
-    pub(in crate::kv_index) fn reject_lookup(&mut self) {
-        if let Some(rejected) = &mut self.lookup_rejected {
-            *rejected = true;
-        }
-    }
-
     pub(crate) fn for_single_target() -> Self {
         Self {
             single_target: true,

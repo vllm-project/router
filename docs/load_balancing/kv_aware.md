@@ -1,190 +1,186 @@
 # KV-aware routing
 
-`kv_aware` routes requests using prefix reuse and worker load. Use the Router's OpenAI API with HTTP or gRPC vLLM workers. The commands below add KV-aware routing to a working vLLM deployment.
+The `kv_aware` policy routes requests using estimated KV prefix reuse and worker load. It supports full and hybrid attention in colocated and prefill/decode disaggregated (P/D) deployments with HTTP or native gRPC vLLM workers.
 
 ## Versions
 
-Pair `vllm-rs` with the same vLLM release as its Python engine. The examples use the `vllm-router` CLI.
-
-| vLLM | Worker setup | Cache reuse support | vLLM Ascend |
+| vLLM | KV event discovery | Speculation support | vLLM-Ascend |
 | --- | --- | --- | --- |
-| 0.30.0 | Automatic discovery for gRPC. Stock HTTP needs [static setup](#static-event-endpoints). | Speculation with zero hash lookahead. | [0.30.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0) |
-| 0.31.0–0.32.0 | Automatic discovery for HTTP and gRPC. | Speculation with zero hash lookahead. DeepSeek V4.1 bounded replay with the matching layout. | [0.31.0rc1](https://pypi.org/project/vllm-ascend/0.31.0rc1/) and [0.32.0rc1](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.32.0rc1), respectively |
-| 0.33.0–0.34.0 | Automatic discovery for HTTP and gRPC. | Speculation with zero or nonzero hash lookahead. DeepSeek V4.1 bounded replay with the matching layout. | Build against the matching vLLM version. |
-
-Use the [model layout reference](#model-layout-reference) to choose a layout for your model. Use one worker interface throughout a pool. For gRPC P/D, specify the worker URLs directly. See [gRPC API compatibility](../backend/grpc.md#api-compatibility) for text, chat and tokenizer requirements.
-
-## Choose a layout configuration
-
-| Deployment | What to supply |
-| --- | --- |
-| Ordinary single-group full attention with event discovery, the default hash seed, and no sliding window or speculation | Worker URLs. Router derives the single-group layout and checks the hash contract against worker events. |
-| Colocated worker that reports its complete layout | Worker URLs. Router discovers the layout and event addresses. |
-| Hybrid P/D with worker-reported layouts | Worker URLs. Use [explicit pairs](#pd-worker-pairs) for a mixed P/D pool. |
-| Worker with event discovery that needs a layout declaration | A [layout file](#layout-template) for the missing group and hash information. Router discovers the served model, publisher topic and event addresses. |
-| Worker without event discovery, such as stock HTTP vLLM 0.30.0 | [Static event options](#static-event-endpoints). Supply a layout if the cache has multiple groups or specialized reuse rules. |
-
-A manual layout describes the worker's cache groups, hashing and reuse rules. Router discovers the served model and event publisher when the worker reports them.
+| 0.30.0 | gRPC. Stock HTTP uses [static event endpoints](#static-event-endpoints). | Zero hash lookahead. | [0.30.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0) |
+| 0.31.0–0.32.0 | HTTP and gRPC. | Zero hash lookahead. | [0.31.0rc1](https://pypi.org/project/vllm-ascend/0.31.0rc1/) and [0.32.0rc1](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.32.0rc1) |
+| 0.33.0–0.34.0 | HTTP and gRPC. | Zero or nonzero hash lookahead. | Build against the matching vLLM version. |
 
 ## Configure the workers
 
 ### Worker requirements
 
-| Setting | What to configure and why |
+| Setting | What to configure |
 | --- | --- |
-| Prefix caching | Keep it enabled. Add `--enable-prefix-caching` if needed to turn it on. |
-| Hash algorithm | Pass `--prefix-caching-hash-algo sha256_cbor` so Router and vLLM compute the same block keys. |
+| Prefix caching | Enable prefix caching with `--enable-prefix-caching`. |
+| Hash algorithm | Use `--prefix-caching-hash-algo sha256_cbor` so Router and vLLM compute the same block keys. |
 | Event hashes | Set `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0` to publish the full 32-byte hashes. |
-| KV events | Enable events through `--kv-events-config` and keep incremental reporting. Router uses live events to track cache changes and replay to recover missed events. |
-| HTTP text and chat | KV scoring uses the worker's render endpoint. Pass `--enable-scale-out` to vLLM if required to enable rendering. Simple text completions can use `/tokenize`. If preparation is unavailable, the request still routes using load and keeps its original body. Explicit token ID prompts can be scored directly. |
+| KV events | Enable events with `--kv-events-config`. Keep incremental reporting and replay enabled so Router can track cache changes and recover missed events. |
+| HTTP text and chat | KV scoring uses the worker's render endpoint. Add `--enable-scale-out` if required. Simple text completions can use `/tokenize`. Router can score explicit prompt token IDs directly. |
 
-Worker retries can reuse prepared inputs. If preparation fails, Router sends the original request body and skips cache scoring for that worker.
+Router can derive the layout for single-group full attention with discoverable KV events, the default hash seed, and no sliding window or speculation. For hybrid attention, use [automatic layout discovery with HTTP workers](#automatic-layout-discovery-for-hybrid-attention) or [a layout file with native gRPC workers](#manual-configuration).
+
+HTTP workers prepare token IDs under one shared `--prefix-preparation-timeout-ms` deadline per request (default 1000). A worker that has not answered by then is counted as `preparation_timeout` and skipped for cache scoring; if busy workers prepare slowly, raise the deadline, for example to `2000`.
 
 ### Set the event ports
 
-Run this in each worker terminal. The default live port is `5557`. Set `LIVE_PORT` to override it and choose a free `REPLAY_PORT` (the example uses `5558`). Reserve separate port ranges for workers on the same host because vLLM offsets fixed event ports by DP rank. For [P/D](#pd-routing), set each stage's ports first.
-
-On vLLM 0.33–0.34, the worker generates a fresh topic with `instance_topic`. On vLLM 0.30–0.32, run `KV_TOPIC=$(python3 -c 'from uuid import uuid4; print(uuid4().hex)')` before each worker start.
+Before each start, run this in the terminal of each worker that Router scores with `kv_aware`. The JSON sets live port `5557` and replay port `5558`. Reserve separate port ranges for workers on the same host, allowing for vLLM's DP-rank offsets.
 
 ```bash
 export VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0
-EVENTS=$(jq -nc --arg live "${LIVE_PORT:-}" --arg replay "${REPLAY_PORT:-5558}" \
-  --arg topic "${KV_TOPIC:-}" '
-  {enable_kv_cache_events:true,replay_endpoint:("tcp://*:" + $replay)}
-  + (if $live == "" then {} else {endpoint:("tcp://*:" + $live)} end)
-  + (if $topic == "" then {instance_topic:true} else {topic:$topic} end)')
-KV_ARGS=(--prefix-caching-hash-algo sha256_cbor --kv-events-config "$EVENTS")
+read -r KV_TOPIC < /proc/sys/kernel/random/uuid
+KV_EVENTS='{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558","topic":"'"$KV_TOPIC"'"}'
 ```
+
+### Automatic layout discovery for hybrid attention
+
+Validated on NVIDIA with vLLM 0.34 and on Ascend A5 with the vLLM-Ascend `v0.32.0rc1-a5` image. Use [manual configuration](#manual-configuration) on builds without a compatible layout report.
+
+Restrict worker HTTP ports to Router's private network. The discovery endpoints are unauthenticated and outside the paths protected by vLLM's `--api-key`.
+
+Install `vllm-router` in the vLLM environment of each HTTP worker that Router scores with `kv_aware`. Run the command below before starting the worker.
+
+```bash
+export VLLM_PLUGINS="${VLLM_PLUGINS:+$VLLM_PLUGINS,}vllm-router-kv-aware"
+```
+
+When creating the list, include any other plugins your worker needs. With the vLLM-Ascend platform and KV connector plugins, use `export VLLM_PLUGINS=ascend,ascend_kv_connector,vllm-router-kv-aware`.
 
 ## Deploy
 
-Set `MODEL` to your worker's checkpoint. Run worker and Router commands in separate terminals. The example addresses assume both run on the same host.
-
-In the Router terminal, use `LAYOUT_ARGS=()` when Router can derive or discover the layout. For an explicit layout, use `LAYOUT_ARGS=(--kv-hybrid-layout layout.json)`.
+Set `MODEL` to the checkpoint in each worker terminal. Run worker and Router commands in separate terminals. The examples use loopback addresses. For separate hosts, bind workers to addresses reachable from Router and use those addresses in the worker URLs. Use one worker protocol per pool.
 
 ### Colocated prefill and decode
 
 #### HTTP workers
 
 ```bash
-vllm serve "$MODEL" --host 127.0.0.1 "${KV_ARGS[@]}"
+# Worker terminal
+vllm serve "$MODEL" --host 127.0.0.1 --port 8000 \
+  --enable-prefix-caching --prefix-caching-hash-algo sha256_cbor --kv-events-config "$KV_EVENTS"
 ```
 
 ```bash
-vllm-router --policy kv_aware \
-  --worker-urls http://127.0.0.1:8000 "${LAYOUT_ARGS[@]}"
+# Router terminal
+vllm-router --policy kv_aware --worker-urls http://127.0.0.1:8000
 ```
 
 #### gRPC workers
 
-| Platform | Worker launcher | Engine options |
-| --- | --- | --- |
-| GPU | `vllm-rs serve` | Pass model and KV engine flags after `--`. |
-| Ascend A2 with vLLM 0.32.0 | `VLLM_USE_RUST_FRONTEND=1 vllm serve` | Use `--grpc-port` for vLLM's Rust inference and control services. |
+Use either native launcher. `vllm-rs serve` works from vLLM 0.30.0. Match its release to the Python engine. `vllm serve --grpc-port` is available from vLLM 0.32.0.
 
 ```bash
-# GPU
-vllm-rs serve "$MODEL" --host 127.0.0.1 --grpc-port 50051 \
-  -- "${KV_ARGS[@]}"
+vllm-rs serve "$MODEL" --host 127.0.0.1 --grpc-port 50051 -- \
+  --enable-prefix-caching --prefix-caching-hash-algo sha256_cbor --kv-events-config "$KV_EVENTS"
 ```
 
 ```bash
-# Ascend A2
-VLLM_USE_RUST_FRONTEND=1 vllm serve "$MODEL" --host 127.0.0.1 \
-  --grpc-port 50051 "${KV_ARGS[@]}"
+VLLM_USE_RUST_FRONTEND=1 vllm serve "$MODEL" --host 127.0.0.1 --grpc-port 50051 \
+  --enable-prefix-caching --prefix-caching-hash-algo sha256_cbor --kv-events-config "$KV_EVENTS"
 ```
-
-For gRPC text and chat, Router loads the tokenizer from the request's model path when available locally. Set `VLLM_ROUTER_TOKENIZER` in the Router terminal if that path is unavailable or the request uses a served alias.
 
 ```bash
-vllm-router --policy kv_aware \
-  --worker-urls grpc://127.0.0.1:50051 "${LAYOUT_ARGS[@]}"
+# Router terminal, hybrid attention
+vllm-router --policy kv_aware --worker-urls grpc://127.0.0.1:50051 \
+  --kv-hybrid-layout layout.json
 ```
+
+For gRPC text and chat, Router loads the tokenizer from the model path in the request. Set `VLLM_ROUTER_TOKENIZER` in the Router terminal if that path is unavailable there or the request uses a served alias. See [gRPC API compatibility](../backend/grpc.md#api-compatibility).
 
 ### P/D routing
 
-These P/D commands use GPU workers and `NixlConnector`. Use the same checkpoint and engine version on both stages. For separate hosts, set `VLLM_NIXL_SIDE_CHANNEL_HOST` to a reachable address on each worker.
+These examples use GPU workers with `NixlConnector`. Use the same checkpoint and engine version on both stages. For separate hosts, set `VLLM_NIXL_SIDE_CHANNEL_HOST` to a reachable address on each worker. For NIXL Mamba transfers, set `VLLM_SSM_CONV_STATE_LAYOUT=DS` on both workers. For other connectors, see [Router options](#routing-and-layout).
 
 #### Set worker ports and transfer parameters
 
-| Setting | Prefill | Decode |
-| --- | --- | --- |
-| Worker HTTP port | `8000` | `8001` |
-| Worker gRPC port, if used | `50051` | `50052` |
-| NIXL side-channel port | `5600` | `5601` |
-
-Prefill supplies the KV cache and Decode reads it. Use the transfer configuration for each stage below. Run the [event setup](#set-the-event-ports) on Prefill. For NIXL Mamba transfers, set `VLLM_SSM_CONV_STATE_LAYOUT=DS` on both stages.
+Set each stage's ports, then run the [KV event setup](#set-the-event-ports) on Prefill. For hybrid attention, keep Program scheduling disabled. Apply the [plugin setup](#automatic-layout-discovery-for-hybrid-attention) on HTTP Prefill.
 
 ```bash
 # Prefill terminal
 HTTP_PORT=8000 GRPC_PORT=50051
+export VLLM_NIXL_SIDE_CHANNEL_PORT=5600
 TRANSFER='{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'
 ```
 
 ```bash
 # Decode terminal
 HTTP_PORT=8001 GRPC_PORT=50052
-TRANSFER='{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
 export VLLM_NIXL_SIDE_CHANNEL_PORT=5601
-KV_ARGS=()
+TRANSFER='{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
+KV_EVENTS='{"enable_kv_cache_events":false}'
 ```
-
-In the Router terminal, set `LAYOUT_ARGS=(--kv-hybrid-layout layout.json)` if a scored worker needs a manual layout. Otherwise use `LAYOUT_ARGS=()`. Leave Program scheduling disabled for hybrid P/D.
 
 #### HTTP P/D
 
-Run the worker command on Prefill first, then Decode.
-
 ```bash
+# Run on Prefill first, then on Decode with its own variables.
 vllm serve "$MODEL" --host 127.0.0.1 --port "$HTTP_PORT" \
-  "${KV_ARGS[@]}" --kv-transfer-config "$TRANSFER"
+  --enable-prefix-caching --prefix-caching-hash-algo sha256_cbor \
+  --kv-events-config "$KV_EVENTS" --kv-transfer-config "$TRANSFER"
 ```
 
 ```bash
+# Router terminal
 vllm-router --vllm-pd-disaggregation \
   --prefill http://127.0.0.1:8000 --decode http://127.0.0.1:8001 \
-  --prefill-policy kv_aware \
-  "${LAYOUT_ARGS[@]}"
+  --prefill-policy kv_aware --decode-policy round_robin
 ```
 
 #### gRPC P/D
 
-Run the GPU worker command on each stage with its own ports and `TRANSFER`. Use the [same tokenizer setup as colocated gRPC](#grpc-workers). Use gRPC worker URLs as keys in a layout file.
+Run either worker command on each stage with its ports and transfer configuration. Supply the worker URLs directly and use the [tokenizer setup for colocated gRPC](#grpc-workers).
 
 ```bash
 vllm-rs serve "$MODEL" --host 127.0.0.1 --port "$HTTP_PORT" --grpc-port "$GRPC_PORT" \
-  -- "${KV_ARGS[@]}" --kv-transfer-config "$TRANSFER"
+  -- --enable-prefix-caching --prefix-caching-hash-algo sha256_cbor \
+  --kv-events-config "$KV_EVENTS" --kv-transfer-config "$TRANSFER"
 ```
 
 ```bash
-vllm-router --vllm-pd-disaggregation \
-  --prefill grpc://127.0.0.1:50051 --decode grpc://127.0.0.1:50052 \
-  --prefill-policy kv_aware \
-  "${LAYOUT_ARGS[@]}"
+VLLM_USE_RUST_FRONTEND=1 vllm serve "$MODEL" --host 127.0.0.1 \
+  --port "$HTTP_PORT" --grpc-port "$GRPC_PORT" \
+  --enable-prefix-caching --prefix-caching-hash-algo sha256_cbor \
+  --kv-events-config "$KV_EVENTS" --kv-transfer-config "$TRANSFER"
 ```
 
-For KV-aware Decode, add `--decode-policy kv_aware` and run the event setup on Decode with separate ports. Include its layout if needed. HTTP Decode scoring requires explicit prompt token IDs.
+```bash
+# Router terminal, hybrid attention
+vllm-router --vllm-pd-disaggregation \
+  --prefill grpc://127.0.0.1:50051 --decode grpc://127.0.0.1:50052 \
+  --prefill-policy kv_aware --decode-policy round_robin \
+  --kv-hybrid-layout layout.json
+```
+
+To use `--decode-policy kv_aware`, run the [event setup](#set-the-event-ports) on Decode with separate event ports. For hybrid attention, enable the plugin on HTTP Decode or include gRPC Decode in `layout.json`. HTTP Decode scoring requires explicit prompt token IDs.
 
 #### P/D worker pairs
 
-`--prefill` and `--decode` define a pool of mutually compatible workers. Use `--pd-pair` when one Router serves more than one transfer-compatible group. Supply an entry for each Prefill, using base URLs without DP-rank suffixes.
+When one Router serves multiple transfer-compatible groups, add one `--pd-pair PREFILL=DECODE[,DECODE...]` per Prefill worker. Use base URLs without DP-rank suffixes.
 
 ```bash
 --pd-pair 'http://p1:8000=http://d1:8000,http://d2:8000' \
 --pd-pair 'http://p2:8000=http://d3:8000'
 ```
 
-## Layout files
+## Manual configuration
+
+Native gRPC workers with hybrid attention require a layout file. HTTP workers can also use an explicit layout. Create `layout.json` using the [layout template](#layout-template) and pass `--kv-hybrid-layout layout.json` to Router. For P/D, include each worker using `kv_aware`.
+If Router cannot discover the KV event addresses, use the
+[static event options](#static-event-endpoints).
 
 ### Layout template
 
-Save the layout as `layout.json` and pass `--kv-hybrid-layout layout.json`. Use your worker's HTTP or gRPC URL as the key.
+Use the worker URL as the key in `layout.json`. For the gRPC examples above, use `grpc://127.0.0.1:50051`.
 
 Add one `ranks` entry per DP rank to score. Use `rank: 0` for one rank. Put the cache groups in `groups` and set `speculative_tokens: 0` when speculation is off. For a manual layout with a single full-attention group, add `"declared_groups": 1` to that rank.
 
 Read `kv cache group sizes` in each worker's startup log. Copy each value to `groups[].block_size` in the printed order. For example, `kv cache group sizes (576, 576, 576, 576)` means groups 0 through 3 each use 576-token blocks.
 
-This Qwen3.5-4B HTTP example uses those four groups and one DP rank. Router discovers the hash block size separately. After starting Router, [check cache reuse](#check-cache-reuse) with your layout.
+This Qwen3.5-4B HTTP example uses those four groups and one DP rank. Router discovers the hash block size separately. See [model-specific layout examples](kv_layout_examples.md) for additional profiles.
 
 ```json
 {
@@ -209,354 +205,6 @@ For a manual layout, add only the fields the deployment needs.
 - `partial_hash_hits: true` when the worker can reuse prefixes at boundaries inside a cache block.
 - `hash_seed` (string) when the worker uses a custom `PYTHONHASHSEED`. Use the same value.
 
-### Model layout reference
-
-Expand the profile for your checkpoint and mode, then replace the object inside `ranks` in the [layout template](#layout-template). The array order defines the group IDs. Keep every group, including scratch groups. Use the block sizes from your worker's startup log and the actual group settings for your deployment.
-
-- GPU Qwen3.5-4B, Qwen3.6-27B and Qwen3.8-27B without speculation use the four groups in the layout template.
-- The shared Ascend Qwen example shows 896-token blocks. Replace them with the sizes reported by your worker, such as 640 for Qwen3.5-4B.
-- Set `hash_block_size` to your worker's actual value when Router cannot discover it.
-
-<details>
-<summary>GPU · Qwen3.8-27B with MTP and one hash lookahead token</summary>
-
-```json
-{
-  "rank": 0,
-  "hash_block_size": 16,
-  "speculative_tokens": 3,
-  "hash_lookahead_tokens": 1,
-  "partial_hash_hits": true,
-  "groups": [
-    {"kind": "mamba", "block_size": 832, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 832, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 832, "mamba_cache_mode": "align"},
-    {"kind": "full_attention", "block_size": 832}
-  ]
-}
-```
-
-</details>
-
-<details>
-<summary>GPU · Qwen3.8-27B with DSpark</summary>
-
-```json
-{
-  "rank": 0,
-  "hash_block_size": 16,
-  "speculative_tokens": 8,
-  "hash_lookahead_tokens": 0,
-  "tail_drop_groups": [],
-  "groups": [
-    {"kind": "mamba", "block_size": 832, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 832, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 832, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 832, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 832, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 832, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 832, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 832, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 832, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 832, "mamba_cache_mode": "align"},
-    {"kind": "full_attention", "block_size": 832},
-    {"kind": "full_attention", "block_size": 832},
-    {"kind": "full_attention", "block_size": 832},
-    {"kind": "full_attention", "block_size": 832},
-    {"kind": "sliding_window", "block_size": 832, "sliding_window": 2048}
-  ]
-}
-```
-
-</details>
-
-<details>
-<summary>GPU · Qwen3.8-Flash-Next-FP8 (Qwen4Exp QSA)</summary>
-
-```json
-{
-  "rank": 0,
-  "hash_block_size": 1600,
-  "speculative_tokens": 0,
-  "groups": [
-    {"kind": "mamba", "block_size": 1600, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 1600, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 1600, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 1600, "mamba_cache_mode": "align"},
-    {"kind": "scratch", "block_size": 4, "tokens_per_state": "1"},
-    {"kind": "mla_attention", "block_size": 1600, "cache_role": "sparse", "tokens_per_state": "4"}
-  ]
-}
-```
-
-</details>
-
-<details>
-<summary>GPU · HY4 Flash</summary>
-
-Use vLLM `0.34.1rc0` or later over HTTP with `tencent/Hy4-flash-FP8` (FP8) or `tencent/Hy4-flash` (BF16).
-
-```json
-{
-  "rank": 0,
-  "hash_block_size": 256,
-  "speculative_tokens": 0,
-  "groups": [
-    {"kind": "mla_attention", "block_size": 256, "cache_role": "indexer", "tokens_per_state": "4"},
-    {"kind": "scratch", "block_size": 4, "tokens_per_state": "1"},
-    {"kind": "sliding_window_mla", "block_size": 256, "sliding_window": 512},
-    {"kind": "sliding_window_mla", "block_size": 256, "sliding_window": 512}
-  ]
-}
-```
-
-- For colocated FP8 with five DFly tokens, set `speculative_tokens` to `5`, `hash_lookahead_tokens` to `0` (also required for single-image HTTP chat Prefill scoring), `tail_drop_groups` to `[]`, and `groups[1].block_size` to `16`.
-- For NIXL P/D, use the Prefill worker URL and leave DFly disabled.
-
-</details>
-
-<details>
-<summary>GPU · DeepSeek-V4-Flash-0731</summary>
-
-```json
-{
-  "rank": 0,
-  "hash_block_size": 4,
-  "speculative_tokens": 0,
-  "groups": [
-    {"kind": "sliding_window_mla", "block_size": 64, "sliding_window": 128},
-    {"kind": "sliding_window_mla", "block_size": 64, "sliding_window": 128},
-    {"kind": "mla_attention", "block_size": 256, "cache_role": "sparse", "tokens_per_state": "4"},
-    {"kind": "sliding_window_mla", "block_size": 4, "sliding_window": 8},
-    {"kind": "sliding_window_mla", "block_size": 8, "sliding_window": 128}
-  ]
-}
-```
-
-</details>
-
-<details>
-<summary>GPU · DeepSeek-V4-Pro</summary>
-
-```json
-{
-  "rank": 0,
-  "hash_block_size": 4,
-  "speculative_tokens": 0,
-  "groups": [
-    {"kind": "sliding_window_mla", "block_size": 64, "sliding_window": 128},
-    {"kind": "sliding_window_mla", "block_size": 64, "sliding_window": 128},
-    {"kind": "mla_attention", "block_size": 256, "cache_role": "sparse", "tokens_per_state": "128"},
-    {"kind": "sliding_window_mla", "block_size": 8, "sliding_window": 128},
-    {"kind": "sliding_window_mla", "block_size": 4, "sliding_window": 8}
-  ]
-}
-```
-
-</details>
-
-<details>
-<summary>GPU · DeepSeek-V4.1-Flash (1017) with bounded replay</summary>
-
-```json
-{
-  "rank": 0,
-  "hash_block_size": 128,
-  "speculative_tokens": 0,
-  "groups": [
-    {"kind": "sliding_window_mla", "block_size": 32, "sliding_window": 128, "prefix_replay_tokens": 128},
-    {"kind": "sliding_window_mla", "block_size": 32, "sliding_window": 128, "prefix_replay_tokens": 128},
-    {"kind": "sliding_window_mla", "block_size": 32, "sliding_window": 128, "prefix_replay_tokens": 128},
-    {"kind": "sliding_window_mla", "block_size": 32, "sliding_window": 128, "prefix_replay_tokens": 128},
-    {"kind": "sliding_window_mla", "block_size": 32, "sliding_window": 128, "prefix_replay_tokens": 128},
-    {"kind": "mla_attention", "block_size": 128, "cache_role": "sparse", "tokens_per_state": "2"},
-    {"kind": "scratch", "block_size": 8, "tokens_per_state": "1"}
-  ]
-}
-```
-
-</details>
-
-<details>
-<summary>Ascend A2 · Qwen3-4B, manual full-attention layout</summary>
-
-```json
-{
-  "rank": 0,
-  "hash_block_size": 128,
-  "speculative_tokens": 0,
-  "declared_groups": 1,
-  "groups": [
-    {"kind": "full_attention", "block_size": 128}
-  ]
-}
-```
-
-</details>
-
-<details>
-<summary>Ascend A2 · Qwen3.5-4B, Qwen3.6-27B W8A8 and Qwen3.8-27B W8A8</summary>
-
-```json
-{
-  "rank": 0,
-  "hash_block_size": 896,
-  "speculative_tokens": 0,
-  "groups": [
-    {"kind": "full_attention", "block_size": 896},
-    {"kind": "mamba", "block_size": 896, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 896, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 896, "mamba_cache_mode": "align"}
-  ]
-}
-```
-
-</details>
-
-<details>
-<summary>Ascend A2 · Qwen3.5-4B with DSpark</summary>
-
-```json
-{
-  "rank": 0,
-  "hash_block_size": 640,
-  "speculative_tokens": 8,
-  "hash_lookahead_tokens": 0,
-  "tail_drop_groups": [],
-  "groups": [
-    {"kind": "full_attention", "block_size": 640},
-    {"kind": "full_attention", "block_size": 640},
-    {"kind": "sliding_window", "block_size": 640, "sliding_window": 2048},
-    {"kind": "mamba", "block_size": 640, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 640, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 640, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 640, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 640, "mamba_cache_mode": "align"}
-  ]
-}
-```
-
-</details>
-
-<details>
-<summary>Ascend A2 · Qwen3.8-27B BF16 with DSpark</summary>
-
-```json
-{
-  "rank": 0,
-  "hash_block_size": 896,
-  "speculative_tokens": 8,
-  "hash_lookahead_tokens": 0,
-  "tail_drop_groups": [],
-  "groups": [
-    {"kind": "full_attention", "block_size": 896},
-    {"kind": "full_attention", "block_size": 896},
-    {"kind": "full_attention", "block_size": 896},
-    {"kind": "full_attention", "block_size": 896},
-    {"kind": "sliding_window", "block_size": 896, "sliding_window": 2048},
-    {"kind": "mamba", "block_size": 896, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 896, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 896, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 896, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 896, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 896, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 896, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 896, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 896, "mamba_cache_mode": "align"},
-    {"kind": "mamba", "block_size": 896, "mamba_cache_mode": "align"}
-  ]
-}
-```
-
-</details>
-
-<details>
-<summary>Ascend A2 · Qwen3.8-Flash-Next W4A8 (Qwen4Exp) with MTP</summary>
-
-```json
-{
-  "rank": 0,
-  "hash_block_size": 1664,
-  "speculative_tokens": 3,
-  "hash_lookahead_tokens": 0,
-  "tail_drop_groups": [],
-  "groups": [
-    {"kind": "scratch", "block_size": 8, "tokens_per_state": "1"},
-    {"kind": "full_attention", "block_size": 1664, "tokens_per_state": "1"},
-    {"kind": "mamba", "block_size": 1664, "mamba_cache_mode": "align", "tokens_per_state": "-1"},
-    {"kind": "mamba", "block_size": 1664, "mamba_cache_mode": "align", "tokens_per_state": "-1"},
-    {"kind": "mamba", "block_size": 1664, "mamba_cache_mode": "align", "tokens_per_state": "-1"},
-    {"kind": "mamba", "block_size": 1664, "mamba_cache_mode": "align", "tokens_per_state": "-1"},
-    {"kind": "mamba", "block_size": 1664, "mamba_cache_mode": "align", "tokens_per_state": "-1"}
-  ]
-}
-```
-
-</details>
-
-<details>
-<summary>Ascend A2 · DeepSeek-V4-Flash-0731 W8A8</summary>
-
-```json
-{
-  "rank": 0,
-  "hash_block_size": 8,
-  "speculative_tokens": 0,
-  "groups": [
-    {"kind": "mla_attention", "block_size": 512, "cache_role": "sparse", "tokens_per_state": "4"},
-    {"kind": "mla_attention", "block_size": 16384, "cache_role": "sparse", "tokens_per_state": "128"},
-    {"kind": "sliding_window_mla", "block_size": 128, "sliding_window": 128, "tokens_per_state": "1"},
-    {"kind": "sliding_window_mla", "block_size": 128, "sliding_window": 128, "tokens_per_state": "1"},
-    {"kind": "sliding_window_mla", "block_size": 8, "sliding_window": 8, "tokens_per_state": "1"},
-    {"kind": "sliding_window_mla", "block_size": 32, "sliding_window": 128, "tokens_per_state": "1"}
-  ]
-}
-```
-
-</details>
-
-<details>
-<summary>Ascend A5 · HY4 Flash</summary>
-
-Serve HY4 Flash over HTTP using the image from the [vLLM-Ascend HY4 Flash recipe](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/HY4-Flash.html).
-
-```json
-{
-  "rank": 0,
-  "hash_block_size": 64,
-  "speculative_tokens": 0,
-  "declared_groups": 1,
-  "groups": [
-    {"kind": "mla_attention", "block_size": 64, "cache_role": "sparse", "tokens_per_state": "1"}
-  ]
-}
-```
-
-- For colocated DFly with five speculative tokens, set `speculative_tokens` to `5`, `hash_lookahead_tokens` to `0` (also required for single-image HTTP chat Prefill scoring), and `tail_drop_groups` to `[]`.
-- For P/D, use the Prefill worker URL and set `--kv-connector mooncake-v2`.
-
-</details>
-
-### MTP and DSpark
-
-Use a [model example](#model-layout-reference) that matches the worker's cache groups. Set the fields below next to `rank` and `groups`, replacing any existing values for those fields. Use the worker's `num_speculative_tokens` for `speculative_tokens`.
-
-Use the worker's actual hash lookahead. For zero lookahead, include `tail_drop_groups` even when it is empty. In P/D, configure each scored rank using the rules for its stage. For Qwen3.8-27B W8A8 on Ascend A2 with gRPC, use the MTP profile.
-
-| Worker and mode | Fields in the `ranks[]` object |
-| --- | --- |
-| GPU Qwen3.8, MTP with hash lookahead | `"speculative_tokens":3,"hash_lookahead_tokens":1` |
-| GPU Qwen3.8, MTP with `disable_lookahead_block_hashes` | `"speculative_tokens":3,"hash_lookahead_tokens":0,"tail_drop_groups":[3]` |
-| GPU Qwen3.8, DSpark | `"speculative_tokens":8,"hash_lookahead_tokens":0,"tail_drop_groups":[]` |
-| GPU DeepSeek V4 Flash, DSpark | `"speculative_tokens":4,"hash_lookahead_tokens":0,"tail_drop_groups":[]` |
-| Ascend A2 Qwen3.5, Qwen3.6, Qwen3.8 W8A8 or Qwen4Exp, MTP | `"speculative_tokens":3,"hash_lookahead_tokens":0,"tail_drop_groups":[]` |
-| Ascend A2 Qwen3.5, Qwen3.6 or Qwen3.8 BF16, DSpark | `"speculative_tokens":8,"hash_lookahead_tokens":0,"tail_drop_groups":[]` |
-| Ascend A2 DeepSeek V4 Flash, DSpark | `"speculative_tokens":7,"hash_lookahead_tokens":0,"tail_drop_groups":[]` |
-
-For GPU Qwen3.8 MTP, use the four base groups. With zero hash lookahead, replace the rank fields as shown in the table. With DSpark, copy the full DSpark rank object because the groups change.
-
-For Ascend Qwen4Exp with speculation off, use one Full group and four Mamba groups after scratch. In the example, set scratch `block_size` to `4`, remove the last Mamba group, set `speculative_tokens` to `0`, and omit `hash_lookahead_tokens` and `tail_drop_groups`.
-
 ## Static event endpoints
 
 Use static event options when a worker cannot report its event sources, such as stock HTTP vLLM 0.30.0. This single-group example uses the default hash seed. Set `KV_TOPIC` to the current worker topic, `SERVED_MODEL` to its served model ID and the block size to its actual value.
@@ -573,11 +221,11 @@ In P/D, use `--pd-kv-events` for the live address. List publishers, replay addre
 
 ## Check cache reuse
 
-The Router estimates placement from the KV events it has applied. The worker reports actual reuse. Requests with an unrecognized adapter, cache salt or extension still route, with no cache credit.
+Router placement metrics estimate reuse from KV events. Worker metrics report actual cache hits.
 
-Use an idle pool with one scored worker and a fresh token-ID prompt. Set `SERVED_MODEL` to the ID returned by `/v1/models`. Set `WORKER_HTTP_URL` to the worker's HTTP metrics address, using Prefill for P/D. The default prompt has 129 tokens and fits a full-attention worker with 16-token blocks. Choose `PROMPT_TOKENS` above the cache-hit alignment for your layout and leave room for one output token.
+Use an idle pool with one scored worker and a fresh token-ID prompt. Set `SERVED_MODEL` to the ID returned by `/v1/models`. Set `WORKER_HTTP_URL` to the worker's HTTP metrics address, using Prefill for P/D. The example uses a 129-token prompt for a full-attention worker with 16-token blocks. Choose `PROMPT_TOKENS` above the cache-hit alignment for your layout and leave room for one output token.
 
-Start Router with `RUST_LOG=info,vllm_router_rs::kv_index=debug`. The Bash example pauses after the warm-up. Wait for the worker's `kv_index live sequence advanced` or `kv_index replay sequence advanced` log entry from the warm-up, then press Enter. The two snapshots show the counters immediately before and after the identical second request.
+Start Router with `RUST_LOG=info,vllm_router_rs::kv_index=debug`. After the warm-up, wait for `kv_index live sequence advanced` or `kv_index replay sequence advanced` in the Router log before pressing Enter.
 
 ```bash
 (
@@ -619,9 +267,58 @@ Start Router with `RUST_LOG=info,vllm_router_rs::kv_index=debug`. The Bash examp
 | Worker local reuse | Worker `/metrics`. Look for `vllm:prefix_cache_hits_total`. | Increases on the repeat. For P/D, inspect Prefill. |
 | P/D transfer | Send a fresh prompt. Compare Decode's `vllm:nixl_bytes_transferred_sum` counter. | Requests that need remote KV complete a read. |
 
+### Reading KV prediction metrics
+
+The `vllm_router_kv_predicted_cached_tokens` and `vllm_router_kv_actual_cached_tokens` histograms count the same HTTP attempts.
+The prediction estimates total local and external reuse from the device prefix plus its longest indexed continuation, counting overlap once.
+Hybrid layouts use their restore rules. A prediction, including zero, requires valid placement evidence at admission. Transfer discounts affect only routing cost.
+
+Set `stream_options.include_usage=true` for streaming and use an engine that reports total cached tokens.
+SSE samples count only after a clean EOF without an error or abort. Multi-prompt requests need aggregate usage, which the current contract does not provide.
+
+For native HTTP P/D, the prediction and actual count belong to the selected Prefill worker and rank. Decode must complete with usable usage; the cached-token count comes from the selected Prefill response.
+Multi-turn Responses use the first turn's cached-token count when the backend supplies it.
+Regular HTTP Program requests need a prediction for the bound worker. Opaque responses, Program-bound P/D paths that bypass prediction, and gRPC produce no pairs.
+
+Use `vllm_router_kv_route_outcomes_total` to see which attempts contributed to the histograms and why others did not.
+
+| Outcome reason | Meaning |
+| --- | --- |
+| `none` | A prediction and a comparable cached-token count were recorded. |
+| `missing_usage`, `multi_prompt_usage_not_aggregate` | Cached-token details or a comparable aggregate count were unavailable. |
+| `pd_usage_not_comparable` | The response format or usage does not identify a comparable Prefill count. |
+| `stream_error` | An SSE error or aborted choice, an upstream body failure, or a client cancellation before EOF. |
+| `invalid_usage`, `malformed_usage`, `malformed_json` | Cached counts were invalid or conflicting, or the usage frame or JSON body could not be parsed. |
+| `oversized_json`, `oversized_sse_frame`, `incomplete_sse_frame` | The response or frame exceeded the observation limit, or the stream ended mid-frame. |
+| `request_error`, `response_error`, `attempt_cancelled` | Dispatch failed, handling the response failed, or the attempt was dropped before recording a result. |
+| `request_rejected`, `backend_error` | The HTTP response reported a client error or another unsuccessful status. |
+
+## Optional prefix history
+
+This is a default-off, unmeasured experiment; real-Worker APC, TTFT and throughput benefits have not been established. Add `--kv-aware-completion-history` to a Regular `--policy kv_aware --router-temperature 0` invocation. With no usable session binding or positive event credit, a recently observed whole-block token prefix can break a load tie. History cannot override the ordinary choice if any eligible worker's zero-credit lookup cannot be confirmed or its evidence has been invalidated.
+
+A hint expires 60 seconds after its latest successful output observation; reads do not refresh it, but a new successful observation may. Removal/clear within an active registration does not yet invalidate these hints. This is a preference, not evidence that KV is still resident.
+
+When session affinity is enabled and the request carries a usable session identity, a history-assisted pick creates the ordinary session binding, subject to the same capacity limits. The bounded `vllm_router_history_decisions_total{phase,reason}` counter distinguishes history overrides from eligible ordinary picks; it is not a worker APC-hit counter.
+
+It requires a registered single-rank worker with a verified model, block size and KV source, and one eligible prompt with backend-effective IDs. HTTP workers support single-prompt Completion and Chat through the existing input preparation; gRPC workers support token-ID Completion. History is recorded only after verified generated output; HTTP echo or compressed responses are forwarded without training history. Responses, native generation and gRPC Chat keep ordinary routing without history.
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| Worker reports reuse and Router stays at zero | Check that the worker publishes events and Router can reach both event ports. For a static source, confirm the model ID and publisher topic. |
+| HTTP request routes without cache credit | Check the worker's render endpoint. For completions, you can send explicit prompt token IDs. If preparation fails, Router forwards the original request and scores that worker by load. Retries can reuse prepared inputs. |
+| Alerts on `preparation_unavailable` miss slow workers | Slow or hung preparation is counted as `preparation_timeout` in `vllm_router_kv_routing_inputs_total`, including `transport="pd"` and `transport="pd_decode"`, and in the `fallback` label of `vllm_router_pd_prefill_decisions_total`. Match both values. |
+| Requests with custom cache settings show no KV credit | Router falls back to load for unrecognized adapters, cache salts, or extensions. |
+| Router rejects the layout | Use `--log-level debug` and inspect `worker-reported KV layout rejected`. Match the JSON to the actual model, rank, groups and speculation settings. |
+| Worker reports `Address already in use` | Check HTTP, gRPC, event and connector ports. Reserve separate ranges for DP ranks. |
+| Worker or Router restarted | If you set a worker topic manually, generate a fresh one on worker restart and update `--kv-event-topic` for static sources. Router uses the available replay history on restart. |
+| Decode has no remote read | Check whether the prompt was already cached on Decode, the connector and role settings, and Decode's transfer log. |
+
 ## Router options
 
-Both the Rust and Python launchers accept these options. Configure vLLM workers with the separate [worker options](#worker-requirements).
+See the [CLI reference](../cli_reference.md) for other Router flags and the [worker setup](#configure-the-workers) for vLLM flags.
 
 ### Routing and layout
 
@@ -664,9 +361,11 @@ Transfer credits are fractions of reusable tokens counted as work avoided. `0` i
 | `--kv-penalty-external` | Float in `[0, 1]` | `0.6` | Set credit for confirmed external KV. Stock worker events alone cannot establish shared-pool residency. |
 | `--kv-penalty-disk` | Float in `[0, 1]` | `0.3` | Set credit for reusable KV on disk. |
 | `--kv-aware-session-affinity-ttl-secs` | Integer from `1` to `31536000` seconds | Off | Enable session affinity with an idle expiration. In P/D, apply a soft preference to the session's Decode worker. |
+| `--kv-aware-completion-history` | Flag | Off | Prefer a recent token prefix in [eligible colocated load ties](#optional-prefix-history). |
+| `--prefix-preparation-timeout-ms` | Integer from `1` to `60000` | `1000` | Deadline shared by the HTTP workers of one preparation fan-out to prepare token IDs through `/render` or `/tokenize`. Workers that miss it are skipped for scoring. |
 | `--kv-event-strict-recovery` | Flag | Off | After loss of event history, require complete recovery or a worker KV cache clear before restoring cache credit. Requests continue routing by load during recovery. |
 
-### Verification
+### Server, metrics, and logs
 
 | Option | Value | Default | Purpose |
 | --- | --- | --- | --- |
@@ -674,22 +373,3 @@ Transfer credits are fractions of reusable tokens counted as work avoided. `0` i
 | `--prometheus-host` | Bind address | `127.0.0.1` | Set the Router's metrics listening address. |
 | `--prometheus-port` | TCP port | `29000` | Set the port for [Router cache metrics](#check-cache-reuse). |
 | `--log-level` | Log level | `info` | Use `debug` to diagnose rejected layouts or event sources. |
-
-## Optional prefix history
-
-This is a default-off, unmeasured experiment; real-Worker APC, TTFT and throughput benefits have not been established. Add `--kv-aware-completion-history` to a Regular `--policy kv_aware --router-temperature 0` invocation. With no usable session binding or positive event credit, a recently observed whole-block token prefix can break a load tie. A hint expires 60 seconds after its latest successful output observation; reads do not refresh it, but a new successful observation may. Removal/clear within an active registration does not yet invalidate these hints. This is a preference, not evidence that KV is still resident.
-
-When session affinity is enabled and the request carries a usable session identity, a history-assisted pick creates the ordinary session binding, subject to the same capacity limits. The bounded `vllm_router_history_decisions_total{phase,reason}` counter distinguishes history overrides from eligible ordinary picks; it is not a worker APC-hit counter.
-
-It requires a registered single-rank worker with a verified model, block size and KV source, and one eligible prompt with backend-effective IDs. HTTP workers support single-prompt Completion and Chat through the existing input preparation; gRPC workers support token-ID Completion. History is recorded only after verified generated output; HTTP echo or compressed responses are forwarded without training history. Responses, native generation and gRPC Chat keep ordinary routing without history.
-
-## Troubleshooting
-
-| Symptom | Check |
-| --- | --- |
-| Worker reports reuse and Router stays at zero | Check that the worker publishes events and Router can reach both event ports. For a static source, confirm the model ID and publisher topic. |
-| Router rejects the layout | Use `--log-level debug` and inspect `worker-reported KV layout rejected`. Match the JSON to the actual model, rank, groups and speculation settings. |
-| Worker reports `Address already in use` | Check HTTP, gRPC, event and connector ports. Reserve separate ranges for DP ranks. |
-| Worker restarted | Generate a new publisher topic. Update `--kv-event-topic` for a static source. A Router restart uses the available replay history. |
-| Decode has no remote read | Check whether the prompt was already cached on Decode, the connector and role settings, and Decode's transfer log. |
-| Mooncake V2 P/D handoff fails for HY4 Flash | Use the vLLM-Ascend HY4 Flash recipe image with `MooncakeConnectorV2` in pull mode on both workers. |

@@ -82,6 +82,14 @@ pub struct ServerInfo {
     pub served_model_aliases: Vec<String>,
 }
 
+const NATIVE_HASH_ALGORITHM: &str = "sha256_cbor";
+
+#[derive(Clone, Debug)]
+struct StartupHashReport {
+    instance_id: String,
+    hash: Option<String>,
+}
+
 /// One DP rank's event publisher, reported by the worker control plane.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct KvEventSourceEntry {
@@ -168,6 +176,7 @@ pub(crate) struct WorkerDiscovery {
     /// None means no usable snapshot was collected, for example when probing
     /// was inapplicable, skipped for budget, or failed.
     engine_cache_configs: Option<EngineCacheConfigs>,
+    native_startup: Option<StartupHashReport>,
 }
 
 /// What the optional KV event source control probe found. A 404/405 means the
@@ -455,8 +464,13 @@ impl KvIndexSupervisor {
             let lifecycle = self.lifecycle_for_worker(worker_url);
             (owner, lifecycle)
         };
-        let discovery = self.discover(worker_url).await;
+        let mut discovery = self.discover(worker_url).await;
         let models = discovery.base_models.clone();
+        let fenced = lifecycle.state.lock().hash_fence.is_active();
+        let report = self
+            .probe_startup_hash(worker_url, &mut discovery, fenced)
+            .await;
+        discovery.native_startup = report.clone();
         let hashes = observed
             .as_ref()
             .and_then(|_| discovery.engine_cache_configs.clone());
@@ -472,7 +486,7 @@ impl KvIndexSupervisor {
             .is_ok_and(|info| info.cache_key.is_some())
         {
             if let Some(hashes) = hashes {
-                self.fence_failed_registration(worker_url, &lifecycle, &hashes);
+                self.fence_failed_registration(worker_url, &lifecycle, &hashes, report.as_ref());
             }
         }
         Ok((installation?, models))
@@ -522,11 +536,19 @@ impl KvIndexSupervisor {
                 discovery
             }
             None => {
+                let verify_grpc_instance = self.full_attention_http
+                    && crate::backend::is_grpc_url(worker_url)
+                    && self
+                        .lifecycles
+                        .lock()
+                        .get(worker_url)
+                        .is_some_and(|worker| worker.state.lock().hash_fence.is_active());
                 let mut discovery = discover_worker(
                     &self.client,
                     worker_url,
                     self.http_pd || self.full_attention_http,
                     self.api_key.as_deref(),
+                    verify_grpc_instance,
                 )
                 .await;
                 if discovery.assumed_plain_full
@@ -605,7 +627,7 @@ impl KvIndexSupervisor {
                 } else {
                     lifecycle::OPTIONAL_METADATA_BUDGET
                 };
-            if let Ok(Ok(runtime)) = tokio::time::timeout(
+            if let Ok(Ok((runtime, _))) = tokio::time::timeout(
                 metadata_timeout,
                 probe::query_server_info_json(&self.client, base, self.api_key.as_deref()),
             )
@@ -848,6 +870,7 @@ fn failed_hybrid_discovery(probe: SourcesProbe, error: String) -> WorkerDiscover
         hybrid: None,
         assumed_plain_full: false,
         engine_cache_configs: None,
+        native_startup: None,
     }
 }
 
@@ -862,14 +885,48 @@ async fn discover_worker(
     worker_url: &str,
     http_pd: bool,
     api_key: Option<&str>,
+    verify_grpc_instance: bool,
 ) -> WorkerDiscovery {
     if crate::backend::is_grpc_url(worker_url) {
+        use crate::backend::control::{get_grpc_model_info, get_grpc_server_info};
+
+        // Explicit discovery has a per-RPC timeout. Background refresh caps the whole
+        // probe at CONTROL_TIMEOUT and retries on the next refresh if that budget expires.
         let timeout = Duration::from_secs(10);
-        let (server, model, (sources, layout)) = tokio::join!(
-            crate::backend::control::get_grpc_server_info(worker_url, timeout),
-            crate::backend::control::get_grpc_model_info(worker_url, timeout),
-            fetch_native_sources(client, worker_url, api_key, timeout),
-        );
+        let metadata = async {
+            let server = get_grpc_server_info(worker_url, timeout);
+            let sources = fetch_native_sources(client, worker_url, api_key, timeout);
+            if verify_grpc_instance {
+                (server.await, sources.await)
+            } else {
+                tokio::join!(server, sources)
+            }
+        };
+        let ((server, (sources, layout)), model) =
+            tokio::join!(metadata, get_grpc_model_info(worker_url, timeout));
+        let report = server
+            .as_ref()
+            .ok()
+            .zip(layout.as_ref().ok().and_then(Option::as_ref))
+            .and_then(|(server, layout)| {
+                let [rank] = layout.ranks.as_slice() else {
+                    return None;
+                };
+                let sources = sources.as_ref().ok()?;
+                (rank.rank == 0
+                    && server
+                        .parallelism
+                        .as_ref()
+                        .is_some_and(|p| p.data_parallel_size == 1)
+                    && sources.len() == 1
+                    && sources.get("0").is_some_and(events_enabled)
+                    && !server.instance_id.trim().is_empty()
+                    && !rank.hash_algorithm.trim().is_empty())
+                .then(|| StartupHashReport {
+                    instance_id: server.instance_id.clone(),
+                    hash: Some(rank.hash_algorithm.clone()),
+                })
+            });
         let model_id = grpc_model_id(model);
         let server_info = server.map(|server| ServerInfo {
             model_id: model_id.as_ref().ok().and_then(Clone::clone),
@@ -890,6 +947,17 @@ async fn discover_worker(
         let mut discovery =
             native_worker_discovery(worker_url, server_info, sources, model_id, layout);
         discovery.base_models = Some(base_models);
+        discovery.native_startup = report;
+        if verify_grpc_instance && discovery.hybrid.is_some() {
+            // Bracket the layout RPC with instance IDs across a same-address restart.
+            if let Some(report) = &discovery.native_startup {
+                let instance = get_grpc_server_info(worker_url, timeout).await;
+                if !instance.is_ok_and(|server| server.instance_id == report.instance_id) {
+                    discovery.native_startup = None;
+                    discovery.hybrid = None;
+                }
+            }
+        }
         return discovery;
     }
     if !http_pd {
@@ -904,6 +972,7 @@ async fn discover_worker(
             hybrid: None,
             assumed_plain_full: false,
             engine_cache_configs: None,
+            native_startup: None,
         };
     }
     discover_full_attention_http_worker(client, worker_url, api_key).await
@@ -950,6 +1019,7 @@ fn static_worker_discovery(worker_url: &str, config: &StaticKvEventSources) -> W
             hybrid: config.hybrid.clone(),
             assumed_plain_full: false,
             engine_cache_configs: None,
+            native_startup: None,
         };
     }
     let sources = config
@@ -992,6 +1062,7 @@ fn static_worker_discovery(worker_url: &str, config: &StaticKvEventSources) -> W
         base_models: None,
         hybrid: config.hybrid.clone(),
         engine_cache_configs: None,
+        native_startup: None,
         assumed_plain_full: config
             .hybrid
             .as_ref()
@@ -1052,6 +1123,7 @@ async fn discover_full_attention_http_worker(
     let mut discovery = native_worker_discovery(worker_url, server_info, sources, model_id, layout);
     discovery.base_models = server.base_models;
     discovery.engine_cache_configs = server.engine_cache_configs;
+    discovery.native_startup = server.native_startup;
     discovery
 }
 
@@ -1070,7 +1142,7 @@ fn native_worker_discovery(
                     (Some(layout), false)
                 }
                 Err(reason) => {
-                    debug!(worker_url, %reason, "worker-reported KV layout rejected");
+                    warn!(worker_url, %reason, "worker-reported KV layout rejected");
                     (None, false)
                 }
             }
@@ -1087,7 +1159,7 @@ fn native_worker_discovery(
             (layout, assumed)
         }
         (_, _, _, Err(error)) => {
-            debug!(worker_url, reason = %error, "worker-reported KV layout rejected");
+            warn!(worker_url, reason = %error, "worker-reported KV layout rejected");
             (None, false)
         }
         (_, _, _, Ok(Some(_))) => {
@@ -1100,7 +1172,7 @@ fn native_worker_discovery(
             } else {
                 "worker did not report a served model"
             };
-            debug!(worker_url, %reason, "worker-reported KV layout rejected");
+            warn!(worker_url, %reason, "worker-reported KV layout rejected");
             (None, false)
         }
         _ => (None, false),
@@ -1121,6 +1193,7 @@ fn native_worker_discovery(
         hybrid,
         assumed_plain_full,
         engine_cache_configs: None,
+        native_startup: None,
     }
 }
 
@@ -1138,7 +1211,7 @@ fn validate_native_publishers(
     }
     let engine_model = layout_model(info, model, layout);
     let plain = layout.is_plain_full_attention();
-    let mut topics = HashSet::new();
+    let mut event_sources = HashSet::new();
     for (key, source) in active {
         let rejected = |reason| format!("DP rank {key}: {reason}");
         let rank = key
@@ -1146,8 +1219,12 @@ fn validate_native_publishers(
             .ok()
             .filter(|rank| key == &rank.to_string())
             .ok_or_else(|| rejected("invalid event source rank"))?;
-        if !topics.insert(source.topic.as_str()) {
-            return Err(rejected("event topic is shared by multiple ranks"));
+        if !event_sources.insert((
+            source.endpoint.as_str(),
+            source.replay_endpoint.as_deref().unwrap_or_default(),
+            source.topic.as_str(),
+        )) {
+            return Err(rejected("event source is shared by multiple ranks"));
         }
         let verified = layout
             .verify_layout(
@@ -1219,7 +1296,7 @@ pub(in crate::kv_index) fn plain_full_rank(
         weight_version: "default".into(),
         publisher_topic: Some(topic),
         instance_topic: true,
-        hash_algorithm: "sha256_cbor".into(),
+        hash_algorithm: NATIVE_HASH_ALGORITHM.into(),
         root_hash: None,
         hash_seed: Some("vllm-none-hash".into()),
         full_hashes: true,
@@ -1229,6 +1306,8 @@ pub(in crate::kv_index) fn plain_full_rank(
         speculative_tokens: 0,
         tail_drop_groups: None,
         dense_lookup_groups: None,
+        prefill_truncates_prompt: None,
+        prefill_backoff: None,
         prefix_caching: true,
         groups: vec![GroupCapability {
             group_idx: 0,

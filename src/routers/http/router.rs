@@ -3,6 +3,7 @@ use super::kv_aware_history::{HistoryAttempt, HistoryCapture, KvAwareHistoryHook
 use super::program_adapter::{
     prepare_stream_usage_body, settle_grpc_response, ProgramCompletion, SseUsageStripper, StreamEnd,
 };
+use super::response_usage::{observe_json_response, observe_json_stream, observe_unavailable};
 use crate::backend::health::check_grpc_health_within;
 use crate::backend::preprocess::{
     http_cache_read_fallback, prepare_completion_direct_inputs, prepare_http_kv_inputs,
@@ -23,16 +24,16 @@ use crate::core::{
 };
 use crate::kv_index::{
     discovery::{inferred_lora_name, WorkerRegistration},
+    observation::{KvRouteAttempt, UnavailableReason},
     KvIndexSupervisor, WorkerKvInfo,
 };
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
-use crate::policies::KvRequestTokens;
 use crate::policies::{
-    kv_aware_ops, AffinityKey, KvRequestSlot, KvSelectionReceipt, LoadBalancingPolicy,
-    PolicyRegistry,
+    kv_aware_ops, select_with_kv_observation, select_with_kv_observation_and_history, AffinityKey,
+    KvRequestSlot, KvRequestTokens, LoadBalancingPolicy, ObservedKvSelection, PolicyRegistry,
+    QualifiedKvInput, SelectionIdentity,
 };
-use crate::policies::{QualifiedKvInput, SelectionIdentity};
 use crate::program_scheduling::{
     ArrivalTokenFacts, BackendObservationProvider, ProgramIdentity, ProgramScheduler,
     ProgramSchedulerConfig, ProgramTarget, ScheduleError, TokenFacts,
@@ -155,6 +156,7 @@ struct LoadTrackedBody {
 struct RequestLoadState {
     worker: Option<Arc<dyn Worker>>,
     kv_slot: Option<KvRequestSlot>,
+    kv_attempt: Option<Arc<KvRouteAttempt>>,
     released: AtomicBool,
 }
 
@@ -171,6 +173,7 @@ impl RequestLoadGuard {
             state: Arc::new(RequestLoadState {
                 worker,
                 kv_slot,
+                kv_attempt: None,
                 released: AtomicBool::new(false),
             }),
         }
@@ -178,7 +181,7 @@ impl RequestLoadGuard {
 
     fn from_selection(
         worker: Arc<dyn Worker>,
-        receipt: Option<KvSelectionReceipt>,
+        receipt: Option<ObservedKvSelection>,
         tracked: bool,
     ) -> Self {
         let tracked = tracked || receipt.is_some();
@@ -188,14 +191,50 @@ impl RequestLoadGuard {
             }
             RouterMetrics::set_running_requests(worker.url(), worker.load());
         }
-        Self::new(
-            tracked.then_some(worker),
-            receipt.and_then(|receipt| receipt.slot),
-        )
+        let (kv_slot, kv_attempt) = match receipt {
+            Some((receipt, prediction)) => {
+                let attempt = KvRouteAttempt::for_http(prediction, worker.url());
+                (receipt.slot, attempt)
+            }
+            None => (None, None),
+        };
+        Self {
+            state: Arc::new(RequestLoadState {
+                worker: tracked.then_some(worker),
+                kv_slot,
+                kv_attempt,
+                released: AtomicBool::new(false),
+            }),
+        }
     }
 
     fn tracks_worker(&self) -> bool {
         self.state.worker.is_some()
+    }
+
+    fn kv_attempt(&self) -> Option<Arc<KvRouteAttempt>> {
+        self.state.kv_attempt.clone()
+    }
+
+    fn response_observation(
+        &self,
+        status: StatusCode,
+        sent_to: &str,
+        program_target: Option<&str>,
+    ) -> Option<Arc<KvRouteAttempt>> {
+        let attempt = self.kv_attempt()?;
+        let unattributed = program_target.is_some_and(|bound| {
+            bound != sent_to
+                || !self.state.worker.as_ref().is_some_and(|worker| {
+                    worker.url() == sent_to && worker.worker_type() == WorkerType::Regular
+                })
+        });
+        if unattributed {
+            observe_unavailable(&attempt, status, UnavailableReason::PdUsageNotComparable);
+            None
+        } else {
+            Some(attempt)
+        }
     }
 
     fn begin_decode(&self) {
@@ -324,7 +363,7 @@ struct TypedDispatch<'a> {
 
 struct SelectedWorker {
     worker: Arc<dyn Worker>,
-    kv_receipt: Option<KvSelectionReceipt>,
+    kv_receipt: Option<ObservedKvSelection>,
 }
 
 /// Regular router that uses injected load balancing policies
@@ -342,6 +381,7 @@ pub struct Router {
     circuit_breaker_config: CircuitBreakerConfig,
     kv_aware_session_affinity_ttl_secs: Option<u64>,
     kv_aware_completion_history: bool,
+    prefix_preparation_timeout: Duration,
     health_config: HealthConfig,
     frontend: crate::backend::EngineFrontend,
     _worker_loads: Arc<tokio::sync::watch::Receiver<HashMap<String, isize>>>,
@@ -847,6 +887,7 @@ impl Router {
                 .router_config
                 .kv_aware_session_affinity_ttl_secs,
             kv_aware_completion_history,
+            prefix_preparation_timeout: ctx.router_config.prefix_preparation_timeout(),
             health_config,
             frontend,
             _worker_loads: worker_loads,
@@ -1734,6 +1775,116 @@ impl Router {
         supervisor.cache_eligible_workers(workers, model)
     }
 
+    /// First pick for the session module. An excluded URL is a failed retry
+    /// target: skip it here, and leave the stored pin where it is.
+    #[allow(clippy::too_many_arguments)]
+    fn affinity_first_pick(
+        policy: &dyn LoadBalancingPolicy,
+        available: &[Arc<dyn Worker>],
+        excluded: &[String],
+        counts: Option<&crate::session_affinity::SessionCounts>,
+        text: Option<&str>,
+        headers: Option<&crate::policies::RequestHeaders>,
+        token_ids: KvRequestTokens<'_>,
+        model_id: Option<&str>,
+        lora_name: Option<&str>,
+        cache_salt: Option<&str>,
+    ) -> Option<usize> {
+        // Same rule as kv_aware: once every healthy worker has failed this
+        // request, retry them all instead of returning no worker.
+        let every_healthy_failed = crate::policies::get_healthy_worker_indices(available)
+            .iter()
+            .all(|&idx| excluded.iter().any(|item| item == available[idx].url()));
+        let excluded = if every_healthy_failed { &[] } else { excluded };
+        let allowed = |url: &str| !excluded.iter().any(|item| item == url);
+        if let Some(counts) = counts.filter(|_| policy.ranks_by_load()) {
+            let loads: Vec<(usize, usize)> = crate::policies::get_healthy_worker_indices(available)
+                .into_iter()
+                .filter(|&idx| allowed(available[idx].url()))
+                .map(|idx| (idx, counts.get(available[idx].as_ref())))
+                .collect();
+            return policy.select_by_loads(available, &loads);
+        }
+        if excluded.is_empty() {
+            if let Some(cache) = policy
+                .as_any()
+                .downcast_ref::<crate::policies::CacheAwarePolicy>()
+            {
+                return cache.select_worker_with_inputs(
+                    available, token_ids, model_id, lora_name, cache_salt, "regular",
+                );
+            }
+            return policy.select_worker_with_headers(available, text, headers);
+        }
+        let candidates: Vec<usize> = available
+            .iter()
+            .enumerate()
+            .filter(|(_, worker)| allowed(worker.url()))
+            .map(|(idx, _)| idx)
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let subset: Vec<Arc<dyn Worker>> = candidates
+            .iter()
+            .map(|&idx| Arc::clone(&available[idx]))
+            .collect();
+        let chosen = if let Some(cache) = policy
+            .as_any()
+            .downcast_ref::<crate::policies::CacheAwarePolicy>()
+        {
+            cache.select_worker_with_inputs(
+                &subset, token_ids, model_id, lora_name, cache_salt, "regular",
+            )?
+        } else {
+            policy.select_worker_with_headers(&subset, text, headers)?
+        };
+        candidates.get(chosen).copied()
+    }
+
+    /// Hard session pin in front of `policy`, shared by the typed and
+    /// transparent paths. A sticky hit skips the policy, so `cache_aware`
+    /// still records the prompt on the pinned worker.
+    #[allow(clippy::too_many_arguments)]
+    fn select_with_session_affinity(
+        affinity: &crate::session_affinity::SessionAffinity,
+        policy: &dyn LoadBalancingPolicy,
+        session_key: Option<&str>,
+        available: &[Arc<dyn Worker>],
+        excluded: &[String],
+        text: Option<&str>,
+        headers: Option<&crate::policies::RequestHeaders>,
+        token_ids: KvRequestTokens<'_>,
+        model_id: Option<&str>,
+        lora_name: Option<&str>,
+        cache_salt: Option<&str>,
+    ) -> Option<Arc<dyn Worker>> {
+        let (idx, outcome) = affinity.route(
+            session_key,
+            available,
+            excluded,
+            policy.ranks_by_load(),
+            |counts| {
+                Self::affinity_first_pick(
+                    policy, available, excluded, counts, text, headers, token_ids, model_id,
+                    lora_name, cache_salt,
+                )
+            },
+        )?;
+        let worker = available.get(idx)?.clone();
+        if outcome == crate::session_affinity::AffinityOutcome::StickyHit {
+            if let Some(cache) = policy
+                .as_any()
+                .downcast_ref::<crate::policies::CacheAwarePolicy>()
+            {
+                cache.record_prompt(&worker, token_ids, model_id, lora_name, cache_salt);
+            }
+            RouterMetrics::record_processed_request(worker.url());
+            RouterMetrics::record_policy_decision(policy.name(), worker.url());
+        }
+        Some(worker)
+    }
+
     /// Select worker for a specific model considering circuit breaker state
     #[allow(clippy::too_many_arguments)]
     fn select_worker_for_model(
@@ -1748,43 +1899,28 @@ impl Router {
         cache_salt: Option<&str>,
         affinity_key: Option<&AffinityKey>,
         excluded_workers: &[String],
+        session_key: Option<&str>,
     ) -> Option<(SelectedWorker, Option<HistoryAttempt>)> {
         if available.is_empty() {
             return None;
         }
 
         let policy = self.policy_for_model(model_id);
-        if let Some(kv_aware) = kv_aware_ops(policy.as_ref()) {
+        if kv_aware_ops(policy.as_ref()).is_some() {
             // The policy sees the full list: a retry exclusion must not
             // rewrite a still-valid binding.
-            let (receipt, observation) = if let Some(request) =
-                history.and_then(|capture| capture.request(lora_name, cache_salt))
-            {
-                kv_aware.select_with_history(
-                    available,
-                    input.tokens,
-                    input.eligibility,
-                    Some(request),
-                    SelectionIdentity {
-                        lora_name,
-                        cache_salt,
-                        affinity_key,
-                    },
-                    excluded_workers,
-                )
-            } else {
-                kv_aware
-                    .select_worker_with_qualified_inputs(
-                        available,
-                        input.tokens,
-                        lora_name,
-                        cache_salt,
-                        affinity_key,
-                        excluded_workers,
-                        input.eligibility,
-                    )
-                    .map(|receipt| (receipt, None))
-            }?;
+            let (receipt, prediction, observation) = select_with_kv_observation_and_history(
+                policy.as_ref(),
+                available,
+                input,
+                SelectionIdentity {
+                    lora_name,
+                    cache_salt,
+                    affinity_key,
+                },
+                excluded_workers,
+                history.and_then(|capture| capture.request(lora_name, cache_salt)),
+            )?;
             let worker = available.get(receipt.worker_index)?.clone();
             let attempt = history.zip(observation).map(|(capture, observation)| {
                 capture.bind(
@@ -1797,9 +1933,37 @@ impl Router {
             return Some((
                 SelectedWorker {
                     worker,
-                    kv_receipt: Some(receipt),
+                    kv_receipt: Some((receipt, prediction)),
                 },
                 attempt,
+            ));
+        }
+
+        // Convert headers for policies that need them (e.g., consistent_hash)
+        let request_headers = Self::headers_to_request_headers(headers);
+
+        let affinity = self.policy_registry.session_affinity();
+        if affinity.is_enabled() && crate::session_affinity::SessionAffinity::applies(policy.name())
+        {
+            let worker = Self::select_with_session_affinity(
+                &affinity,
+                policy.as_ref(),
+                session_key,
+                available,
+                excluded_workers,
+                text,
+                request_headers.as_ref(),
+                input.tokens,
+                model_id,
+                lora_name,
+                cache_salt,
+            )?;
+            return Some((
+                SelectedWorker {
+                    worker,
+                    kv_receipt: None,
+                },
+                None,
             ));
         }
 
@@ -1816,11 +1980,7 @@ impl Router {
                 "regular",
             )?
         } else {
-            policy.select_worker_with_headers(
-                available,
-                text,
-                Self::headers_to_request_headers(headers).as_ref(),
-            )?
+            policy.select_worker_with_headers(available, text, request_headers.as_ref())?
         };
         Some((
             SelectedWorker {
@@ -2082,22 +2242,40 @@ impl Router {
         }
         let history = history.and_then(|capture| capture.allow_cache_read(cache_read_fallback));
         let history = history.as_ref();
-        let affinity_key = self
-            .kv_aware_session_affinity_ttl_secs
-            .filter(|_| kv_aware_ops(self.policy_for_model(model_id).as_ref()).is_some())
-            .and_then(|_| {
+
+        // One parse per request serves whichever key the policy uses: the
+        // kv_aware binding or the session pin.
+        let request_policy = self.policy_for_model(model_id);
+        let wants_kv_key = self.kv_aware_session_affinity_ttl_secs.is_some()
+            && kv_aware_ops(request_policy.as_ref()).is_some();
+        let wants_session_key = self.policy_registry.session_affinity().is_enabled()
+            && crate::session_affinity::SessionAffinity::applies(request_policy.name());
+        let affinity_identity = (wants_kv_key || wants_session_key)
+            .then(|| {
                 resolve_affinity_identity(headers, typed_req.affinity_identity())
                     .ok()
                     .flatten()
-                    .map(|identity| {
-                        AffinityKey::from_identity(
-                            identity,
-                            model_id
-                                .or_else(|| typed_req.get_model())
-                                .unwrap_or("default"),
-                        )
-                    })
+            })
+            .flatten();
+        let session_key = affinity_identity
+            .as_ref()
+            .filter(|_| wants_session_key)
+            .map(|identity| {
+                crate::session_affinity::pin_key(
+                    identity.source.as_str(),
+                    &identity.program_id,
+                    model_id.unwrap_or(""),
+                )
             });
+        let affinity_key = affinity_identity.filter(|_| wants_kv_key).map(|identity| {
+            AffinityKey::from_identity(
+                identity,
+                model_id
+                    .or_else(|| typed_req.get_model())
+                    .unwrap_or("default"),
+            )
+        });
+        let session_key = &session_key;
 
         let http_inputs = &http_inputs;
 
@@ -2179,7 +2357,7 @@ impl Router {
                                         &body,
                                         route,
                                         self.api_key.as_deref(),
-                                        Duration::from_secs(1),
+                                        self.prefix_preparation_timeout,
                                         kv_ops.is_some(),
                                     )
                                     .await,
@@ -2220,21 +2398,21 @@ impl Router {
                     }) {
                         return Self::program_target_unavailable_response(route);
                     }
-                    let kv_receipt = kv_ops.and_then(|kv_aware| {
+                    let kv_receipt = kv_ops.and_then(|_| {
                         let eligibility = self.kv_placement_eligibility(
                             std::slice::from_ref(&worker),
                             typed_req.get_model(),
                             lora_name,
                             cache_read_fallback.is_some(),
                         );
-                        kv_aware.select_worker_with_qualified_inputs(
+                        select_with_kv_observation(
+                            policy.as_ref(),
                             std::slice::from_ref(&worker),
-                            request_tokens,
+                            QualifiedKvInput { tokens: request_tokens, eligibility: eligibility.as_deref() },
                             lora_name,
                             cache_salt,
                             affinity_key.as_ref(),
                             &[],
-                            eligibility.as_deref(),
                         )
                     });
                     Some((SelectedWorker { worker, kv_receipt }, None))
@@ -2260,6 +2438,7 @@ impl Router {
                         cache_salt,
                         affinity_key.as_ref(),
                         &excluded_workers,
+                        session_key.as_deref(),
                     )
                 };
                 let (SelectedWorker { worker, kv_receipt }, history) = match selected_worker {
@@ -2274,7 +2453,7 @@ impl Router {
                     }
                 };
 
-                if let Some(receipt) = &kv_receipt {
+                if let Some((receipt, _)) = &kv_receipt {
                     let input_tokens = match request_tokens {
                         KvRequestTokens::Shared(ids) => ids.map(<[u32]>::len),
                         KvRequestTokens::PerWorker(_) => None,
@@ -2313,7 +2492,11 @@ impl Router {
                 if was_available != worker.is_available() {
                     self.worker_registry.notify_worker_state_change();
                 }
-                if is_retryable_status(status) && kv_ops.is_some() {
+                if is_retryable_status(status)
+                    && (kv_ops.is_some()
+                        || (self.policy_registry.session_affinity().is_enabled()
+                            && crate::session_affinity::SessionAffinity::applies(policy.name())))
+                {
                     failed_workers.lock().push(worker.url().to_string());
                 }
 
@@ -2539,6 +2722,7 @@ impl Router {
             return response;
         }
 
+        let kv_attempt = load.kv_attempt();
         let strip_usage = request_body.is_some();
         if history.is_some() {
             debug_assert!(
@@ -2648,6 +2832,13 @@ impl Router {
         {
             Ok(res) => res,
             Err(e) => {
+                if let Some(attempt) = &kv_attempt {
+                    observe_unavailable(
+                        attempt,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        UnavailableReason::RequestError,
+                    );
+                }
                 error!(
                     "Failed to send typed request worker_url={} route={} error={}",
                     worker_url, route, e
@@ -2672,6 +2863,13 @@ impl Router {
                 completion_echo == Some(false),
             )
         });
+        let kv_attempt = load.response_observation(
+            status,
+            worker_url,
+            program_completion
+                .as_ref()
+                .map(|c| c.dispatch().target_id.as_str()),
+        );
         let http_ttfb_ms = t_send.elapsed().as_secs_f64() * 1000.0;
 
         if strip_usage
@@ -2682,6 +2880,9 @@ impl Router {
                 .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
         {
             RouterMetrics::record_agent_aware_usage_filter_error();
+            if let Some(attempt) = &kv_attempt {
+                observe_unavailable(attempt, status, UnavailableReason::ResponseError);
+            }
             if let Some(completion) = &program_completion {
                 completion.finish(false);
             }
@@ -2704,6 +2905,9 @@ impl Router {
 
             let response = match res.bytes().await {
                 Ok(body) => {
+                    if let Some(attempt) = &kv_attempt {
+                        observe_json_response(attempt, status, &body);
+                    }
                     if let Some(completion) = &program_completion {
                         completion.observe_json(&body);
                     }
@@ -2717,6 +2921,9 @@ impl Router {
                     response
                 }
                 Err(e) => {
+                    if let Some(attempt) = &kv_attempt {
+                        observe_unavailable(attempt, status, UnavailableReason::ResponseError);
+                    }
                     let error_msg = format!("Failed to get response body: {}", e);
                     (StatusCode::INTERNAL_SERVER_ERROR, error_msg).into_response()
                 }
@@ -2754,7 +2961,8 @@ impl Router {
                 insert_router_stages(&mut response_headers, &header_stages);
             }
 
-            let stream = res.bytes_stream();
+            let stream =
+                super::usage_stream::observe_sse_stream(res.bytes_stream(), kv_attempt, status);
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             let (mut producer_output_frame, output_frame) = if completion_echo.is_some() {
                 let (producer, consumer) = output_frame_tracking();
@@ -3806,17 +4014,22 @@ impl RouterTrait for Router {
             .get("cache_salt")
             .and_then(serde_json::Value::as_str)
             .filter(|salt| !salt.is_empty());
-        let affinity_key = self
-            .kv_aware_session_affinity_ttl_secs
-            .filter(|_| kv_ops.is_some())
-            .and_then(|_| {
+        // One parse serves whichever key this request's policy uses: the
+        // kv_aware binding or the session pin.
+        let wants_kv_key = self.kv_aware_session_affinity_ttl_secs.is_some() && kv_ops.is_some();
+        let wants_session_key = self.policy_registry.session_affinity().is_enabled()
+            && crate::session_affinity::SessionAffinity::applies(policy.name());
+        let affinity_identity = (wants_kv_key || wants_session_key)
+            .then(|| {
                 resolve_affinity_identity(headers, IdentityFields::from_body(&body))
                     .ok()
                     .flatten()
-                    .map(|identity| {
-                        AffinityKey::from_identity(identity, model_id.unwrap_or("default"))
-                    })
-            });
+            })
+            .flatten();
+        let affinity_key = affinity_identity
+            .clone()
+            .filter(|_| wants_kv_key)
+            .map(|identity| AffinityKey::from_identity(identity, model_id.unwrap_or("default")));
         let http_inputs = if *method == Method::POST
             && (kv_ops.is_some() || policy.needs_cache_routing_key())
             && !affinity_key.as_ref().is_some_and(|key| {
@@ -3830,7 +4043,7 @@ impl RouterTrait for Router {
                     &body,
                     path,
                     self.api_key.as_deref(),
-                    Duration::from_secs(1),
+                    self.prefix_preparation_timeout,
                     kv_ops.is_some(),
                 )
                 .await,
@@ -3871,43 +4084,77 @@ impl RouterTrait for Router {
                 .get_by_url(&completion.dispatch().target_id)
                 .filter(|worker| worker.is_available())
                 .map(|worker| {
-                    let kv_receipt = kv_ops.and_then(|ops| {
+                    let kv_receipt = kv_ops.and_then(|_| {
                         let eligibility = self.kv_placement_eligibility(
                             std::slice::from_ref(&worker),
                             model_id,
                             lora_name,
                             cache_read_fallback.is_some(),
                         );
-                        ops.select_worker_with_qualified_inputs(
+                        select_with_kv_observation(
+                            policy.as_ref(),
                             std::slice::from_ref(&worker),
-                            request_tokens,
+                            QualifiedKvInput {
+                                tokens: request_tokens,
+                                eligibility: eligibility.as_deref(),
+                            },
                             lora_name,
                             cache_salt,
                             affinity_key.as_ref(),
                             &[],
-                            eligibility.as_deref(),
                         )
                     });
                     SelectedWorker { worker, kv_receipt }
                 })
-        } else if let Some(ops) = kv_ops {
+        } else if self.policy_registry.session_affinity().is_enabled()
+            && crate::session_affinity::SessionAffinity::applies(policy.name())
+        {
+            let session_key = affinity_identity.as_ref().map(|identity| {
+                crate::session_affinity::pin_key(
+                    identity.source.as_str(),
+                    &identity.program_id,
+                    routing_model.unwrap_or(""),
+                )
+            });
+            let request_headers = Self::headers_to_request_headers(headers);
+            Self::select_with_session_affinity(
+                &self.policy_registry.session_affinity(),
+                policy.as_ref(),
+                session_key.as_deref(),
+                &workers,
+                &[],
+                request_text.as_deref(),
+                request_headers.as_ref(),
+                request_tokens,
+                model_id,
+                lora_name,
+                cache_salt,
+            )
+            .map(|worker| SelectedWorker {
+                worker,
+                kv_receipt: None,
+            })
+        } else if kv_ops.is_some() {
             let eligibility = self.kv_placement_eligibility(
                 &workers,
                 model_id,
                 lora_name,
                 cache_read_fallback.is_some(),
             );
-            ops.select_worker_with_qualified_inputs(
+            select_with_kv_observation(
+                policy.as_ref(),
                 &workers,
-                request_tokens,
+                QualifiedKvInput {
+                    tokens: request_tokens,
+                    eligibility: eligibility.as_deref(),
+                },
                 lora_name,
                 cache_salt,
                 affinity_key.as_ref(),
                 &[],
-                eligibility.as_deref(),
             )
             .map(|receipt| SelectedWorker {
-                worker: workers[receipt.worker_index].clone(),
+                worker: workers[receipt.0.worker_index].clone(),
                 kv_receipt: Some(receipt),
             })
         } else if let Some(cache) = policy
@@ -3956,9 +4203,11 @@ impl RouterTrait for Router {
         };
         let url = worker.endpoint_url(path);
 
-        let load_tracked = policy.tracks_request_load() || program_completion.is_some();
+        let load_tracked =
+            policy.tracks_request_load() || program_completion.is_some() || kv_receipt.is_some();
         let load = load_tracked
             .then(|| RequestLoadGuard::from_selection(worker.clone(), kv_receipt, true));
+        let kv_attempt = load.as_ref().and_then(RequestLoadGuard::kv_attempt);
 
         let (body, mut transfers) = if let Some(epd) = &self.epd {
             if *method == Method::POST && path == "/v1/chat/completions" {
@@ -4058,6 +4307,15 @@ impl RouterTrait for Router {
         {
             Ok(response) => {
                 let status = response.status();
+                let kv_attempt = load.as_ref().and_then(|guard| {
+                    guard.response_observation(
+                        status,
+                        worker.url(),
+                        program_completion
+                            .as_ref()
+                            .map(|c| c.dispatch().target_id.as_str()),
+                    )
+                });
                 // Keep the circuit breaker informed, as the typed path does:
                 // 2xx/4xx count as success, 5xx as worker failure.
                 let was_available = worker.is_available();
@@ -4085,22 +4343,35 @@ impl RouterTrait for Router {
                     }
                 }
 
+                // Only Program completion needs a full JSON buffer. Ordinary KV
+                // observation stays on the forwarding stream with a bounded copy.
                 if Self::should_proxy_transparent_directly(program_completion.is_some()) {
-                    response_builder
-                        .body(Body::from_stream(response.bytes_stream()))
-                        .unwrap_or_else(|error| {
-                            (
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                format!("Failed to build response: {error}"),
-                            )
-                                .into_response()
-                        })
+                    let stream = response.bytes_stream();
+                    let body = match kv_attempt {
+                        Some(attempt) if is_stream => Body::from_stream(
+                            super::usage_stream::observe_sse_stream(stream, Some(attempt), status),
+                        ),
+                        Some(attempt) => {
+                            Body::from_stream(observe_json_stream(stream, Some(attempt), status))
+                        }
+                        None => Body::from_stream(stream),
+                    };
+                    response_builder.body(body).unwrap_or_else(|error| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Failed to build response: {error}"),
+                        )
+                            .into_response()
+                    })
                 } else if Self::should_buffer_transparent_response(
                     is_stream,
                     program_completion.is_some(),
                 ) {
                     match response.bytes().await {
                         Ok(bytes) => {
+                            if let Some(attempt) = &kv_attempt {
+                                observe_json_response(attempt, status, &bytes);
+                            }
                             if status.is_success() {
                                 if let Some(completion) = &program_completion {
                                     completion.observe_json(&bytes);
@@ -4118,6 +4389,13 @@ impl RouterTrait for Router {
                                 })
                         }
                         Err(error) => {
+                            if let Some(attempt) = &kv_attempt {
+                                observe_unavailable(
+                                    attempt,
+                                    status,
+                                    UnavailableReason::ResponseError,
+                                );
+                            }
                             if status.is_success() {
                                 if let Some(completion) = &program_completion {
                                     completion.finish(false);
@@ -4131,7 +4409,11 @@ impl RouterTrait for Router {
                         }
                     }
                 } else {
-                    let stream = response.bytes_stream();
+                    let stream = super::usage_stream::observe_sse_stream(
+                        response.bytes_stream(),
+                        kv_attempt,
+                        status,
+                    );
                     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
                     let completion = status.is_success().then_some(program_completion).flatten();
                     let stream_end = StreamEnd::for_http_route(path);
@@ -4173,6 +4455,13 @@ impl RouterTrait for Router {
             }
             Err(error) => {
                 // The 502 response below still flows through
+                if let Some(attempt) = &kv_attempt {
+                    observe_unavailable(
+                        attempt,
+                        StatusCode::BAD_GATEWAY,
+                        UnavailableReason::RequestError,
+                    );
+                }
                 // hold_load_until_body_done, which releases the load once
                 // its body finishes or is dropped — do not decrement here.
                 if let Some(completion) = &program_completion {
@@ -4213,6 +4502,7 @@ impl RouterTrait for Router {
 mod tests {
     use super::*;
     use crate::backend::outcome::EngineUsage;
+    use crate::kv_index::KvRoutePrediction;
     use crate::policies::{kv_aware_policy, KvAwareOps, KvAwarePolicy};
     use crate::routers::http::program_adapter::MAX_SSE_LINE_BYTES;
     use std::collections::HashMap;
@@ -4283,6 +4573,83 @@ mod tests {
     impl Drop for CompletionResponseFixture {
         fn drop(&mut self) {
             self.server.abort();
+        }
+    }
+
+    #[test]
+    fn grpc_selection_tracks_load_without_creating_a_kv_observation() {
+        use crate::policies::KvSelectionReceipt;
+        let url = "grpc://worker:8000";
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url.into(), WorkerType::Regular));
+        worker.increment_load();
+        let receipt = KvSelectionReceipt {
+            worker_index: 0,
+            new_prefill_tokens: 4,
+            decision: crate::policies::CostDecision {
+                target: crate::kv_index::RoutableTarget {
+                    instance_id: url.into(),
+                    dp_rank: 0,
+                },
+                cost: 4.0,
+                components: Default::default(),
+            },
+            slot: None,
+        };
+        let prediction = Some(KvRoutePrediction::Single {
+            target: receipt.decision.target.clone(),
+            cached_tokens: 16,
+        });
+        let guard =
+            RequestLoadGuard::from_selection(worker.clone(), Some((receipt, prediction)), false);
+        assert!(guard.kv_attempt().is_none());
+        assert_eq!(worker.load(), 1);
+        drop(guard);
+        assert_eq!(worker.load(), 0);
+    }
+
+    #[test]
+    fn program_observation_requires_the_bound_regular_worker() {
+        use crate::policies::KvSelectionReceipt;
+        let url = "http://worker-a:8000";
+        for (kind, bound, comparable) in [
+            (WorkerType::Regular, url, true),
+            (WorkerType::Regular, "http://worker-b:8000", false),
+            (WorkerType::Decode, url, false),
+        ] {
+            let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url.into(), kind));
+            worker.increment_load();
+            let guard = RequestLoadGuard::from_selection(
+                worker,
+                Some((
+                    KvSelectionReceipt {
+                        worker_index: 0,
+                        new_prefill_tokens: 4,
+                        slot: None,
+                        decision: crate::policies::CostDecision {
+                            target: crate::kv_index::RoutableTarget {
+                                instance_id: url.into(),
+                                dp_rank: 0,
+                            },
+                            cost: 4.0,
+                            components: Default::default(),
+                        },
+                    },
+                    Some(KvRoutePrediction::Single {
+                        target: crate::kv_index::RoutableTarget {
+                            instance_id: url.into(),
+                            dp_rank: 0,
+                        },
+                        cached_tokens: 16,
+                    }),
+                )),
+                true,
+            );
+            assert_eq!(
+                guard
+                    .response_observation(StatusCode::OK, url, Some(bound))
+                    .is_some(),
+                comparable
+            );
         }
     }
 
@@ -4858,7 +5225,7 @@ mod tests {
                 assert_eq!(receipt.decision.target.instance_id.as_ref(), target);
                 drop(RequestLoadGuard::from_selection(
                     grpc.clone(),
-                    Some(receipt),
+                    Some((receipt, None)),
                     true,
                 ));
                 assert_eq!(grpc.load(), 0, "{target}");
@@ -5936,6 +6303,7 @@ mod tests {
         calls: Arc<Mutex<Vec<(usize, String, serde_json::Value)>>>,
         loads: Arc<Mutex<Vec<(usize, crate::policies::LoadSample)>>>,
         fail_first: Arc<AtomicBool>,
+        hold_json_open: Arc<AtomicBool>,
     }
 
     impl Drop for HttpKvFixture {
@@ -5971,20 +6339,25 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let loads = Arc::new(Mutex::new(Vec::new()));
         let fail_first = Arc::new(AtomicBool::new(false));
+        let hold_json_open = Arc::new(AtomicBool::new(false));
         let mut servers = Vec::new();
         let mut workers: Vec<Arc<dyn Worker>> = Vec::new();
         for (worker_index, prompts) in inputs.iter().cloned().enumerate() {
             let captured = calls.clone();
             let dispatch_loads = loads.clone();
             let fail_first = fail_first.clone();
+            let hold_json_open = hold_json_open.clone();
             let policy = router.policy_registry.get_default_policy();
             let app = axum::Router::new().fallback(post(move |OriginalUri(uri): OriginalUri, Json(body): Json<serde_json::Value>| {
                 let prompts = prompts.clone(); let captured = captured.clone();
                 let (dispatch_loads, policy) = (dispatch_loads.clone(), policy.clone());
                 let fail_first = fail_first.clone();
+                let hold_json_open = hold_json_open.clone();
                 async move {
                     let path = uri.path().to_string();
                     let stream = body["stream"] == true;
+                    let usage_response = body["model"] == "kv-observation-test"
+                        || hold_json_open.load(Ordering::SeqCst);
                     captured.lock().push((worker_index, path.clone(), body));
                     if path.ends_with("/render") {
                         if prompts.is_empty() {
@@ -6010,6 +6383,18 @@ mod tests {
                     })));
                     if worker_index == 0 && fail_first.swap(false, Ordering::SeqCst) {
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    if usage_response {
+                        let response = serde_json::json!({"worker": worker_index, "choices": [], "usage": {"prompt_tokens_details": {"cached_tokens": 4}}});
+                        if stream {
+                            return ([(CONTENT_TYPE, "text/event-stream")], format!("data: {response}\n\ndata: [DONE]\n\n")).into_response();
+                        }
+                        if hold_json_open.load(Ordering::SeqCst) {
+                            let source = futures_util::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from(serde_json::to_vec(&response).unwrap()))])
+                                .chain(futures_util::stream::pending());
+                            return ([(CONTENT_TYPE, "application/json")], Body::from_stream(source)).into_response();
+                        }
+                        return Json(response).into_response();
                     }
                     if stream {
                         let event = if path == "/v1/chat/completions" { serde_json::json!({"delta":{"content":"x"}}) } else { serde_json::json!({"text":"x"}) };
@@ -6072,6 +6457,7 @@ mod tests {
             calls,
             loads,
             fail_first,
+            hold_json_open,
         }
     }
 
@@ -6652,6 +7038,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn completion_history_and_usage_observe_independent_milestones() {
+        use crate::kv_index::observation::test_helpers::has_outcome;
+        use bytes::Bytes;
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        let f = completion_history_response_fixture().await;
+        let policy = f.router.policy_registry.get_default_policy();
+        let kv = kv_aware_policy(policy.as_ref()).unwrap();
+        let (send, chunks) =
+            tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
+        send.send(Ok(Bytes::from_static(HISTORY_TEST_OUTPUT)))
+            .unwrap();
+        f.responses
+            .send(Response::new(Body::from_stream(
+                UnboundedReceiverStream::new(chunks),
+            )))
+            .unwrap();
+
+        let timeout = Duration::from_secs(5);
+        let request = completion_history_request(7, true, false);
+        let response = tokio::time::timeout(
+            timeout,
+            f.router
+                .route_typed_request(None, &request, "/v1/completions", None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        let mut first = tokio::time::timeout(timeout, body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if first.starts_with(b": router-stages ") {
+            first = tokio::time::timeout(timeout, body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(first, HISTORY_TEST_OUTPUT);
+        assert_eq!(
+            kv.observed_completion_prefix(f.worker.as_ref(), &[7; 16]),
+            16
+        );
+        assert!(!handle
+            .render()
+            .contains("vllm_router_kv_route_outcomes_total"));
+
+        let tail = b"data: {\"choices\":[],\"usage\":{\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\ndata: [DONE]\n\n";
+        send.send(Ok(Bytes::from_static(tail))).unwrap();
+        drop(send);
+        let remaining = tokio::time::timeout(timeout, to_bytes(Body::from_stream(body), 4096))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(remaining, tail.as_slice());
+        let metrics = handle.render();
+        assert!(has_outcome(&metrics, "observed", "none"), "{metrics}");
+        assert!(
+            metrics
+                .lines()
+                .any(|line| line == "vllm_router_kv_predicted_cached_tokens_sum 0"),
+            "{metrics}"
+        );
+        assert!(
+            metrics
+                .lines()
+                .any(|line| line == "vllm_router_kv_actual_cached_tokens_sum 4"),
+            "{metrics}"
+        );
+        assert_eq!(f.worker.load(), 0);
+    }
+
+    #[tokio::test]
     async fn completion_history_rejections_preserve_http_responses() {
         // gzip-compressed HISTORY_TEST_OUTPUT, with no filename or timestamp.
         const GZIP_OUTPUT: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x4b\x49\x2c\x49\xb4\x52\xa8\x56\x4a\xce\
@@ -6919,7 +7383,7 @@ mod tests {
         assert_eq!(receipt.worker_index, 0);
         drop(RequestLoadGuard::from_selection(
             fixture.workers[0].clone(),
-            Some(receipt),
+            Some((receipt, None)),
             true,
         ));
         assert!(kv_aware_ops(policy.as_ref()).unwrap().has_affinity(
@@ -7240,6 +7704,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn multi_prompt_json_and_sse_do_not_report_prediction_error() {
+        use crate::kv_index::observation::test_helpers::has_outcome;
+        for transparent in [false, true] {
+            for streaming in [false, true] {
+                let recorder =
+                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                let handle = recorder.handle();
+                let _recorder = metrics::set_default_local_recorder(&recorder);
+                let ids = vec![1, 2, 3, 4, 5, 6];
+                let fixture = http_kv_fixture(
+                    [vec![ids.clone(), ids.clone()], vec![ids.clone(), ids]],
+                    0,
+                    true,
+                )
+                .await;
+                let value = serde_json::json!({
+                    "model": "kv-observation-test", "prompt": ["one", "two"], "stream": streaming
+                });
+                let response = if transparent {
+                    fixture
+                        .router
+                        .route_transparent(None, "/v1/completions", &Method::POST, value)
+                        .await
+                } else {
+                    let request: CompletionRequest = serde_json::from_value(value).unwrap();
+                    fixture
+                        .router
+                        .route_typed_request(None, &request, "/v1/completions", None)
+                        .await
+                };
+                assert!(response.status().is_success());
+                if streaming {
+                    assert_eq!(response.headers()[CONTENT_TYPE], "text/event-stream");
+                }
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                if streaming {
+                    assert!(std::str::from_utf8(&body).unwrap().contains("data: [DONE]"));
+                } else {
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["usage"]
+                            ["prompt_tokens_details"]["cached_tokens"],
+                        4
+                    );
+                }
+                let metrics = handle.render();
+                assert!(
+                    has_outcome(&metrics, "unavailable", "multi_prompt_usage_not_aggregate"),
+                    "transparent={transparent}, streaming={streaming}: {metrics}"
+                );
+                assert!(!metrics.contains("vllm_router_kv_cached_token_absolute_error"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn transparent_kv_json_forwards_without_waiting_for_backend_eof() {
+        use crate::kv_index::observation::test_helpers::has_outcome;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let ids = vec![1, 2, 3, 4, 5, 6];
+        let fixture = http_kv_fixture([vec![ids.clone()], vec![ids.clone()]], 0, true).await;
+        fixture.hold_json_open.store(true, Ordering::SeqCst);
+        let initial_load = fixture.workers[0].load();
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.router.route_transparent(
+                None,
+                "/v1/completions",
+                &Method::POST,
+                serde_json::json!({"prompt": ids}),
+            ),
+        )
+        .await
+        .expect("response headers must not wait for the complete backend body");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(fixture.workers[0].load(), initial_load + 1);
+        let mut body = response.into_body().into_data_stream();
+        let bytes = tokio::time::timeout(Duration::from_secs(2), body.next())
+            .await
+            .expect("forward the first JSON chunk before backend EOF")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["usage"]
+                ["prompt_tokens_details"]["cached_tokens"],
+            4
+        );
+        assert!(!handle
+            .render()
+            .contains("vllm_router_kv_actual_cached_tokens_count"));
+        drop(body);
+        assert_eq!(fixture.workers[0].load(), initial_load);
+        let metrics = handle.render();
+        assert!(
+            has_outcome(&metrics, "unavailable", "attempt_cancelled"),
+            "{metrics}"
+        );
+        assert!(!metrics.contains("vllm_router_kv_actual_cached_tokens_count"));
+    }
+
+    #[tokio::test]
     async fn http_preparation_fallback_and_cache_salt_do_not_claim_hits() {
         let ids = vec![1, 2, 3, 4, 5, 6];
         let fixture = http_kv_fixture([vec![ids.clone()], vec![ids]], 0, false).await;
@@ -7302,6 +7870,88 @@ mod tests {
             .await
             .expect("optional rendering must not wait for the slow worker");
             assert_eq!(selected_http_worker(response).await, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_aware_keeps_prefix_placement_when_a_slow_render_fits_the_budget() {
+        use axum::{extract::OriginalUri, routing::post};
+        let mut router = create_test_regular_router();
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        router.policy_registry = Arc::new(PolicyRegistry::new(
+            crate::config::PolicyConfig::CacheAware {
+                cache_threshold: 0.5,
+                balance_abs_threshold: 64,
+                balance_rel_threshold: 1.5,
+                eviction_interval_secs: 0,
+                max_tree_size: 1 << 20,
+            },
+        ));
+        // Worker 0 renders slowly, as a busy vLLM server does; worker 1 is fast.
+        let mut workers: Vec<Arc<dyn Worker>> = Vec::new();
+        let mut servers = Vec::new();
+        for (index, delay) in [(0usize, 300u64), (1, 0)] {
+            let app = axum::Router::new().fallback(post(
+                move |OriginalUri(uri): OriginalUri| async move {
+                    if uri.path().ends_with("/render") {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        return Json(serde_json::json!([{"token_ids":[1,2,3,4,5,6]}]))
+                            .into_response();
+                    }
+                    Json(serde_json::json!({"worker": index, "choices": []})).into_response()
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            servers.push(tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap()
+            }));
+            let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
+            router.worker_registry.register(worker.clone());
+            workers.push(worker);
+        }
+        let request: CompletionRequest =
+            serde_json::from_value(serde_json::json!({"prompt":"hello"})).unwrap();
+        // The first request has no history and load ties break at random, so
+        // keep worker 1 busy to place the prompt on worker 0.
+        workers[1].increment_load();
+        assert_eq!(
+            selected_http_worker(
+                router
+                    .route_typed_request(None, &request, "/v1/completions", None)
+                    .await
+            )
+            .await,
+            0
+        );
+        workers[1].decrement_load();
+        // Make worker 1 the least loaded worker for the repeated prompt.
+        workers[0].increment_load();
+        // With a budget shorter than the slow render, worker 0 has no tokens,
+        // so its cached prefix cannot be compared and load decides.
+        router.prefix_preparation_timeout = Duration::from_millis(100);
+        assert_eq!(
+            selected_http_worker(
+                router
+                    .route_typed_request(None, &request, "/v1/completions", None)
+                    .await
+            )
+            .await,
+            1
+        );
+        // A budget that covers the slow render restores the prefix placement.
+        router.prefix_preparation_timeout = Duration::from_secs(2);
+        assert_eq!(
+            selected_http_worker(
+                router
+                    .route_typed_request(None, &request, "/v1/completions", None)
+                    .await
+            )
+            .await,
+            0
+        );
+        for server in servers {
+            server.abort();
         }
     }
 
@@ -7576,6 +8226,7 @@ mod tests {
             kv_reconcile_handle: None,
             kv_aware_session_affinity_ttl_secs: None,
             kv_aware_completion_history: false,
+            prefix_preparation_timeout: Duration::from_secs(1),
             program_scheduler: None,
             _program_observation_handle: None,
             program_targets_cache: Mutex::new(HashMap::new()),
@@ -7612,6 +8263,7 @@ mod tests {
             kv_reconcile_handle: None,
             kv_aware_session_affinity_ttl_secs: None,
             kv_aware_completion_history: false,
+            prefix_preparation_timeout: Duration::from_secs(1),
             program_scheduler: None,
             _program_observation_handle: None,
             program_targets_cache: Mutex::new(HashMap::new()),
@@ -9068,14 +9720,17 @@ mod tests {
         ));
         let mode = Arc::new(Mutex::new((StatusCode::OK, false)));
         let handler_mode = mode.clone();
+        let fail_stream = Arc::new(tokio::sync::Notify::new());
+        let handler_signal = fail_stream.clone();
         let app = axum::Router::new().route(
             "/v1/chat/completions",
             post(move || {
                 let (status, fail_body) = *handler_mode.lock();
+                let signal = handler_signal.clone();
                 async move {
                     let body = if fail_body {
-                        Body::from_stream(futures_util::stream::once(async {
-                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        Body::from_stream(futures_util::stream::once(async move {
+                            signal.notified().await;
                             Err::<bytes::Bytes, _>(std::io::Error::other("broken backend body"))
                         }))
                     } else {
@@ -9100,10 +9755,6 @@ mod tests {
                 static_kv_event_sources: Default::default(),
             }));
         router.retry_config.max_retries = 0;
-        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
-            "messages": [{"role": "user", "content": "hello"}],
-        }))
-        .unwrap();
         worker.increment_load(); // An unrelated request must remain counted.
         for (status, fail_body) in [
             (StatusCode::OK, false),
@@ -9112,21 +9763,64 @@ mod tests {
             (StatusCode::OK, true),
         ] {
             *mode.lock() = (status, fail_body);
+            let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": fail_body
+            }))
+            .unwrap();
             let response = router
                 .route_typed_request(None, &request, "/v1/chat/completions", None)
                 .await;
-            let expected_status = if fail_body {
-                StatusCode::INTERNAL_SERVER_ERROR
+            assert_eq!(response.status(), status);
+            if fail_body {
+                assert_eq!(worker.load(), 2);
+                fail_stream.notify_one();
+                assert!(to_bytes(response.into_body(), usize::MAX).await.is_err());
             } else {
-                status
-            };
-            assert_eq!(response.status(), expected_status);
-            assert_eq!(worker.load(), 1, "status={status}, fail_body={fail_body}");
-            to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            }
             assert_eq!(worker.load(), 1);
         }
         worker.decrement_load();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn truncated_nonstreaming_body_releases_the_selected_worker() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            WorkerType::Regular,
+        ));
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
+            // EOF after valid HTTP headers but before the advertised body length.
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{")
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+            while socket.read(&mut buf).await.unwrap_or(0) != 0 {}
+        });
+        let mut router = create_test_regular_router();
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        router.worker_registry.register(worker.clone());
+        router.retry_config.max_retries = 0;
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .unwrap();
+        let response = router
+            .route_typed_request(None, &request, "/v1/chat/completions", None)
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("Failed to get response body"));
+        assert_eq!(worker.load(), 0);
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -9269,6 +9963,7 @@ mod tests {
             kv_reconcile_handle: None,
             kv_aware_session_affinity_ttl_secs: None,
             kv_aware_completion_history: false,
+            prefix_preparation_timeout: Duration::from_secs(1),
             program_scheduler: None,
             _program_observation_handle: None,
             program_targets_cache: Mutex::new(HashMap::new()),
@@ -9342,6 +10037,7 @@ mod tests {
                     None,
                     None,
                     &[],
+                    None,
                 )
                 .expect("Should select a worker");
             selected_urls.push(worker.worker.url().to_string());
@@ -9383,6 +10079,7 @@ mod tests {
                 None,
                 None,
                 &[],
+                None,
             )
             .expect("Should select the remaining healthy worker");
 
@@ -9415,6 +10112,7 @@ mod tests {
             None,
             None,
             &[],
+            None,
         );
         assert!(
             result.is_none(),
@@ -9438,6 +10136,7 @@ mod tests {
                     None,
                     None,
                     excluded,
+                    None,
                 )
                 .expect("Should select a worker")
                 .0
@@ -9471,6 +10170,7 @@ mod tests {
                 None,
                 None,
                 &[],
+                None,
             ) {
                 worker_urls_seen.insert(worker.worker.url().to_string());
             }
@@ -9511,6 +10211,284 @@ mod tests {
             method1, method2,
             "Both header conversion methods should produce identical results"
         );
+    }
+
+    async fn spawn_chat_worker(
+        status: StatusCode,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::{routing::get, routing::post, Router as AxumRouter};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = hits.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = AxumRouter::new()
+            .route("/health", get(|| async { StatusCode::OK }))
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let counted = counted.clone();
+                    async move {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        status.into_response()
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (url, hits, server)
+    }
+
+    fn hard_round_robin_config() -> crate::config::RouterConfig {
+        use crate::config::{PolicyConfig, RetryConfig, RouterConfig, SessionAffinityMode};
+        RouterConfig {
+            policy: PolicyConfig::RoundRobin,
+            session_affinity: SessionAffinityMode::Hard,
+            disable_circuit_breaker: true,
+            retry: RetryConfig {
+                max_retries: 3,
+                initial_backoff_ms: 0,
+                max_backoff_ms: 0,
+                jitter_factor: 0.0,
+                ..RetryConfig::default()
+            },
+            worker_startup_timeout_secs: 5,
+            worker_startup_check_interval_secs: 1,
+            ..RouterConfig::default()
+        }
+    }
+
+    fn pins_on(router: &Router, ctx: &crate::server::AppContext, url: &str) -> usize {
+        let worker = router.worker_registry.get_by_url(url).unwrap();
+        ctx.policy_registry
+            .session_affinity()
+            .active_sessions(worker.as_ref())
+    }
+
+    fn session_header(id: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", id.parse().unwrap());
+        headers
+    }
+
+    fn chat_request() -> ChatCompletionRequest {
+        serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn hard_affinity_follows_policy_and_mode() {
+        use crate::config::{PolicyConfig, RouterConfig, RoutingMode, SessionAffinityMode};
+
+        let regular = RouterConfig {
+            policy: PolicyConfig::RoundRobin,
+            session_affinity: SessionAffinityMode::Hard,
+            ..RouterConfig::default()
+        };
+        let ctx = crate::server::AppContext::new(regular, Client::new(), 10, None, vec![]).unwrap();
+        assert!(ctx.policy_registry.session_affinity().is_enabled());
+
+        let owned = RouterConfig {
+            policy: PolicyConfig::StickyLeastLoaded,
+            session_affinity: SessionAffinityMode::Hard,
+            ..RouterConfig::default()
+        };
+        let ctx = crate::server::AppContext::new(owned, Client::new(), 10, None, vec![]).unwrap();
+        assert!(ctx.policy_registry.session_affinity().is_enabled());
+        assert!(!crate::session_affinity::SessionAffinity::applies(
+            ctx.policy_registry.get_default_policy().name()
+        ));
+
+        let openai = RouterConfig {
+            mode: RoutingMode::OpenAI {
+                worker_urls: vec!["https://api.example.com".to_string()],
+            },
+            policy: PolicyConfig::RoundRobin,
+            session_affinity: SessionAffinityMode::Hard,
+            ..RouterConfig::default()
+        };
+        let ctx = crate::server::AppContext::new(openai, Client::new(), 10, None, vec![]).unwrap();
+        assert!(!ctx.policy_registry.session_affinity().is_enabled());
+
+        let pd = RouterConfig {
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![("http://prefill:8000".to_string(), None)],
+                decode_urls: vec!["http://decode:8000".to_string()],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            policy: PolicyConfig::RoundRobin,
+            session_affinity: SessionAffinityMode::Hard,
+            ..RouterConfig::default()
+        };
+        let ctx = crate::server::AppContext::new(pd, Client::new(), 10, None, vec![]).unwrap();
+        assert!(!ctx.policy_registry.session_affinity().is_enabled());
+    }
+
+    #[tokio::test]
+    async fn typed_path_keeps_one_session_on_one_worker() {
+        let (first_url, first_hits, first_server) = spawn_chat_worker(StatusCode::OK).await;
+        let (second_url, second_hits, second_server) = spawn_chat_worker(StatusCode::OK).await;
+        let (router, ctx) = start_router(
+            hard_round_robin_config(),
+            vec![first_url.clone(), second_url.clone()],
+        )
+        .await;
+        let headers = session_header("s1");
+        let request = chat_request();
+        for _ in 0..2 {
+            let response = router
+                .route_typed_request(Some(&headers), &request, "/v1/chat/completions", None)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let hits = [
+            (first_url.as_str(), first_hits.load(Ordering::SeqCst)),
+            (second_url.as_str(), second_hits.load(Ordering::SeqCst)),
+        ];
+        assert_eq!(hits.iter().map(|(_, hits)| *hits).sum::<usize>(), 2);
+        let pinned = hits.iter().find(|(_, hits)| *hits == 2).unwrap().0;
+        let other = hits.iter().find(|(_, hits)| *hits == 0).unwrap().0;
+        assert_eq!(pins_on(&router, &ctx, pinned), 1);
+        assert_eq!(pins_on(&router, &ctx, other), 0);
+        ctx.policy_registry.finish_session("s1");
+        assert_eq!(pins_on(&router, &ctx, pinned), 0);
+        first_server.abort();
+        second_server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stateless_model_is_pinned_under_an_owning_default_policy() {
+        let (first_url, first_hits, first_server) = spawn_chat_worker(StatusCode::OK).await;
+        let (second_url, second_hits, second_server) = spawn_chat_worker(StatusCode::OK).await;
+        let config = crate::config::RouterConfig {
+            policy: crate::config::PolicyConfig::StickyLeastLoaded,
+            ..hard_round_robin_config()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
+        );
+        let model_policy = ctx
+            .policy_registry
+            .on_worker_added(UNLABELED_WORKER_MODEL_ID, Some("round_robin"));
+        assert_eq!(model_policy.name(), "round_robin");
+        let router = Router::new(vec![first_url.clone(), second_url.clone()], &ctx)
+            .await
+            .unwrap();
+        let headers = session_header("s1");
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": UNLABELED_WORKER_MODEL_ID,
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .unwrap();
+        for _ in 0..4 {
+            let response = router
+                .route_typed_request(Some(&headers), &request, "/v1/chat/completions", None)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let hits = [
+            first_hits.load(Ordering::SeqCst),
+            second_hits.load(Ordering::SeqCst),
+        ];
+        assert!(hits == [4, 0] || hits == [0, 4], "{hits:?}");
+        assert_eq!(
+            pins_on(&router, &ctx, &first_url) + pins_on(&router, &ctx, &second_url),
+            1
+        );
+        first_server.abort();
+        second_server.abort();
+    }
+
+    #[tokio::test]
+    async fn typed_retry_leaves_the_pin_and_uses_another_worker() {
+        let (failed_url, failed_hits, failed_server) =
+            spawn_chat_worker(StatusCode::SERVICE_UNAVAILABLE).await;
+        let (router, ctx) = start_router(hard_round_robin_config(), vec![failed_url.clone()]).await;
+        let headers = session_header("s1");
+        let request = chat_request();
+        let first = router
+            .route_typed_request(Some(&headers), &request, "/v1/chat/completions", None)
+            .await;
+        assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // With no other worker, every attempt still reaches the pinned one.
+        assert_eq!(failed_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(pins_on(&router, &ctx, &failed_url), 1);
+
+        let (healthy_url, healthy_hits, healthy_server) = spawn_chat_worker(StatusCode::OK).await;
+        router.add_worker(&healthy_url).await.unwrap();
+        let second = router
+            .route_typed_request(Some(&headers), &request, "/v1/chat/completions", None)
+            .await;
+        assert_eq!(second.status(), StatusCode::OK);
+        assert_eq!(failed_hits.load(Ordering::SeqCst), 4);
+        assert_eq!(healthy_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(pins_on(&router, &ctx, &failed_url), 1);
+        assert_eq!(pins_on(&router, &ctx, &healthy_url), 0);
+        failed_server.abort();
+        healthy_server.abort();
+    }
+
+    #[test]
+    fn a_pinned_cache_aware_turn_still_records_its_prompt() {
+        use crate::core::{BasicWorker, WorkerType};
+        use crate::policies::{CacheAwareConfig, CacheAwarePolicy};
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..CacheAwareConfig::default()
+        });
+        let workers: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://w{i}:8000"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let affinity = crate::session_affinity::SessionAffinity::hard(7200);
+        let pick = |key: &str, ids: &[u32]| {
+            Router::select_with_session_affinity(
+                &affinity,
+                &policy,
+                Some(key),
+                &workers,
+                &[],
+                None,
+                None,
+                KvRequestTokens::Shared(Some(ids)),
+                Some("m"),
+                None,
+                None,
+            )
+            .unwrap()
+            .url()
+            .to_string()
+        };
+        let first: Vec<u32> = (1..=8).collect();
+        let second: Vec<u32> = (1..=16).collect();
+        let pinned = pick("a", &first);
+        assert_eq!(pick("a", &second), pinned);
+        // The other worker is idle: only the second turn's recorded prefix
+        // sends a new session that shares it to the pinned worker.
+        workers
+            .iter()
+            .find(|worker| worker.url() == pinned)
+            .unwrap()
+            .increment_load();
+        let mut fresh = second.clone();
+        fresh.extend([17, 18]);
+        assert_eq!(pick("b", &fresh), pinned);
     }
 
     /// Helper: start a minimal mock server that responds 200 on /health.
@@ -10313,6 +11291,128 @@ mod tests {
                 wire.get("max_tokens"),
                 Some(&serde_json::Value::Null),
                 "exact={exact}: explicit null must survive forwarding"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn injected_program_usage_is_observed_before_client_filtering() {
+        use crate::kv_index::observation::test_helpers::has_outcome;
+        use crate::kv_index::source::test_support::{full_binding, warm_full};
+        use crate::kv_index::{CacheKey, RoutableTarget};
+        use crate::program_scheduling::TokenCountMode;
+
+        for encoded in [false, true] {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let _recorder = metrics::set_default_local_recorder(&recorder);
+            let mut fixture = completion_response_fixture().await;
+            let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
+                token_count_mode: TokenCountMode::Exact,
+                token_count_verification_settlements: 1,
+                enable_key: crate::program_scheduling::ProgramSchedulingEnableKey::Auto,
+                ..Default::default()
+            }));
+            Arc::get_mut(&mut fixture.router).unwrap().program_scheduler = Some(scheduler.clone());
+            let policy = fixture.router.policy_registry.get_default_policy();
+            let kv = kv_aware_policy(policy.as_ref()).unwrap();
+            let target = RoutableTarget {
+                instance_id: Arc::from(fixture.worker.url()),
+                dp_rank: 0,
+            };
+            let binding = Arc::new(full_binding(target.clone(), 1));
+            binding.begin_empty(0);
+            warm_full(&binding, 0, &[1, 2]);
+            kv.register_target_with_cache_identity(
+                fixture.worker.url(),
+                target.clone(),
+                CacheKey {
+                    model: Arc::from("m"),
+                    block_size: 1,
+                },
+                binding,
+            );
+            let raw = bytes::Bytes::from_static(
+                br#"{"model":"m","prompt":[1,2,3],"add_special_tokens":false,"stream":true,
+                    "stream_options":{"include_usage":false}}"#,
+            );
+            // Header identity preserves the qualified Completion cache contract.
+            let mut headers = HeaderMap::new();
+            headers.insert("x-session-id", HeaderValue::from_static("p"));
+            let request = Arc::new(serde_json::from_slice::<CompletionRequest>(&raw).unwrap());
+            let mut upstream = Response::builder();
+            if encoded {
+                upstream = upstream.header(http::header::CONTENT_ENCODING, "gzip");
+            }
+            fixture
+                .responses
+                .send(upstream.body(Body::from(concat!(
+                    "data: {\"choices\":[{\"text\":\"hello\",\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":2}}}\n\n",
+                    "data: [DONE]\n\n"
+                ))).unwrap())
+                .unwrap();
+            let response = fixture
+                .router
+                .route_completion_raw(Some(&headers), request, raw, None)
+                .await;
+            assert_eq!(
+                response.status(),
+                if encoded {
+                    StatusCode::BAD_GATEWAY
+                } else {
+                    StatusCode::OK
+                }
+            );
+            let bytes = to_bytes(response.into_body(), 10_000).await.unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            if !encoded {
+                assert!(text.contains("hello"));
+                assert!(text.ends_with("data: [DONE]\n\n"));
+                assert!(!text.contains("\"usage\""));
+            }
+            let received = fixture.requests.recv().await.unwrap();
+            let wire: serde_json::Value = serde_json::from_slice(&received).unwrap();
+            assert_eq!(
+                wire.pointer("/stream_options/include_usage"),
+                Some(&serde_json::json!(true))
+            );
+
+            let metrics = handle.render();
+            let diagnostics = scheduler.diagnostics();
+            if encoded {
+                assert!(
+                    has_outcome(&metrics, "unavailable", "response_error"),
+                    "{metrics}"
+                );
+                assert!(
+                    !metrics.contains("vllm_router_kv_predicted_cached_tokens_count"),
+                    "{metrics}"
+                );
+                assert!(
+                    !metrics.contains("vllm_router_kv_actual_cached_tokens_count"),
+                    "{metrics}"
+                );
+                assert_eq!(diagnostics.verified_token_fingerprints, 0);
+                for program in diagnostics.ranks.iter().flat_map(|rank| &rank.programs) {
+                    assert_eq!(program.in_flight_requests, 0);
+                    assert_eq!(program.segment_served_rounds, 0);
+                }
+            } else {
+                // Both observers consume the original usage before the client filter.
+                assert!(has_outcome(&metrics, "observed", "none"), "{metrics}");
+                for kind in ["predicted", "actual"] {
+                    let expected = format!("vllm_router_kv_{kind}_cached_tokens_sum 2");
+                    assert!(metrics.lines().any(|line| line == expected), "{metrics}");
+                }
+                assert_eq!(diagnostics.verified_token_fingerprints, 1);
+                assert_eq!(diagnostics.revoked_token_fingerprints, 0);
+                assert_eq!(diagnostics.ranks[0].programs[0].context_tokens, 3);
+            }
+            assert_eq!(fixture.worker.load(), 0);
+            assert_eq!(
+                kv.slot_manager().unwrap().sample(&target),
+                crate::policies::LoadSample::default()
             );
         }
     }
