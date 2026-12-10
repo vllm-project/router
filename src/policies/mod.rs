@@ -15,6 +15,7 @@ mod factory;
 pub(crate) mod hash_key;
 mod kv_aware;
 mod kv_cost;
+mod least_load;
 mod peer_directory;
 mod peer_fetch;
 pub mod peer_fetch_capability;
@@ -25,6 +26,7 @@ mod rendezvous_hash;
 mod round_robin;
 mod sticky_least_loaded;
 
+pub(crate) use cache_aware::cache_aware_policy;
 pub use cache_aware::PreparedCacheSelection;
 pub use cache_aware::{CacheAwareCandidate, CacheAwarePlacement, CacheAwarePolicy};
 pub use consistent_hash::ConsistentHashPolicy;
@@ -34,7 +36,6 @@ pub use factory::PolicyFactory;
 pub(crate) use kv_aware::kv_aware_policy;
 #[doc(hidden)]
 pub use kv_aware::PdWorkPrices;
-pub(crate) use kv_aware::ValidatedWorkPrices;
 pub use kv_aware::{
     cost_components, kv_aware_ops, AffinityKey, AffinityRecord, CandidateView, CostComponents,
     CostDecision, CostParams, DecodeWorkEstimate, InMemorySlotManager, KvAffinityTable, KvAwareOps,
@@ -43,6 +44,8 @@ pub use kv_aware::{
     SelectionError, SlotManager, StagePick, TemperaturePicker, TieredMatchProvider,
     TransferCredits, WorkerTokenInputs,
 };
+pub(crate) use kv_aware::{select_with_kv_observation, ObservedKvSelection, ValidatedWorkPrices};
+pub use least_load::{least_by_load, LeastLoadPolicy};
 pub(crate) use peer_fetch::store_peer_fetch_enabled;
 #[cfg(test)]
 pub(crate) use peer_fetch::PeerFetchLimiter;
@@ -143,6 +146,23 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
             self.select_worker_with_headers(prefill_workers, request_text, headers)?;
         let decode_idx = self.select_worker_with_headers(decode_workers, request_text, headers)?;
         Some((prefill_idx, decode_idx))
+    }
+
+    /// Whether this policy can rank workers by a load the caller supplies,
+    /// through [`Self::select_by_loads`]. The session pin uses this to place a
+    /// new session by live pin counts.
+    fn ranks_by_load(&self) -> bool {
+        false
+    }
+
+    /// Pick from `(worker index, load)` pairs the caller built from healthy,
+    /// allowed workers. Called only when [`Self::ranks_by_load`] is true.
+    fn select_by_loads(
+        &self,
+        _workers: &[Arc<dyn Worker>],
+        _loads: &[(usize, usize)],
+    ) -> Option<usize> {
+        None
     }
 
     /// Update policy state after request completion

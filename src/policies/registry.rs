@@ -6,8 +6,8 @@
 /// When the last worker of a model is removed, the policy mapping is cleaned up.
 use super::{
     CacheAwareConfig, CacheAwarePolicy, ConsistentHashPolicy, CostParams, KvAffinityTable,
-    KvAwarePolicy, LoadBalancingPolicy, PolicyFactory, PowerOfTwoPolicy, RandomPolicy,
-    RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
+    KvAwarePolicy, LeastLoadPolicy, LoadBalancingPolicy, PolicyFactory, PowerOfTwoPolicy,
+    RandomPolicy, RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
 };
 use crate::config::types::PolicyConfig;
 use serde::Serialize;
@@ -49,6 +49,9 @@ pub struct PolicyRegistry {
     /// (and anything recorded from that status) are one step: two racing
     /// writers cannot report a state other than the one left in the flag.
     peer_fetch_lock: Arc<Mutex<()>>,
+
+    /// Hard session pin for stateless policies. Off until the CLI turns it on.
+    session_affinity: Arc<crate::session_affinity::SessionAffinity>,
 }
 
 /// Peer fetch kill switch state, as reported by the admin endpoint.
@@ -97,7 +100,31 @@ impl PolicyRegistry {
             kv_affinity_table,
             peer_fetch_enabled,
             peer_fetch_lock: Arc::new(Mutex::new(())),
+            session_affinity: Arc::new(crate::session_affinity::SessionAffinity::off()),
         }
+    }
+
+    /// Turn on the hard session pin. Each request checks its own model's
+    /// policy, so a `round_robin` model under a `kv_aware` default is pinned
+    /// and the `kv_aware` models keep their own map.
+    pub fn with_session_affinity(
+        mut self,
+        affinity: Arc<crate::session_affinity::SessionAffinity>,
+    ) -> Self {
+        if affinity.is_enabled()
+            && !crate::session_affinity::SessionAffinity::applies(self.default_policy.name())
+        {
+            warn!(
+                policy = self.default_policy.name(),
+                "session affinity skips models on this policy; it keeps its own placement"
+            );
+        }
+        self.session_affinity = affinity;
+        self
+    }
+
+    pub fn session_affinity(&self) -> Arc<crate::session_affinity::SessionAffinity> {
+        Arc::clone(&self.session_affinity)
     }
 
     /// Called when a worker is added
@@ -242,6 +269,7 @@ impl PolicyRegistry {
             "power_of_two" => Arc::new(PowerOfTwoPolicy::new()),
             "consistent_hash" => Arc::new(ConsistentHashPolicy::new()),
             "sticky_least_loaded" => Arc::new(StickyLeastLoadedPolicy::new()),
+            "least_load" => Arc::new(LeastLoadPolicy::new()),
             "rendezvous_hash" => Arc::new(RendezvousHashPolicy::new()),
             _ => {
                 warn!("Unknown policy type '{}', using default", policy_type);
@@ -300,6 +328,7 @@ impl PolicyRegistry {
             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
             PolicyConfig::ConsistentHash { .. } => Arc::new(ConsistentHashPolicy::new()),
             PolicyConfig::StickyLeastLoaded => Arc::new(StickyLeastLoadedPolicy::new()),
+            PolicyConfig::LeastLoad => Arc::new(LeastLoadPolicy::new()),
             PolicyConfig::RendezvousHash => Arc::new(RendezvousHashPolicy::new()),
         }
     }
@@ -410,6 +439,7 @@ impl PolicyRegistry {
     /// prefill/decode policies (for PD mode), since we don't know which policy
     /// instance is tracking the session.
     pub fn finish_session(&self, session_id: &str) {
+        self.session_affinity.finish_session(session_id);
         self.default_policy.finish_session(session_id);
 
         {

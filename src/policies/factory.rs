@@ -4,8 +4,8 @@ use super::peer_fetch_capability::parse_static_capabilities;
 use super::CostRulePeerFetchPlanner;
 use super::{
     CacheAwareConfig, CacheAwarePolicy, ConsistentHashPolicy, CostParams, KvAffinityTable,
-    KvAwarePolicy, LoadBalancingPolicy, PeerFetchRules, PowerOfTwoPolicy, RandomPolicy,
-    RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
+    KvAwarePolicy, LeastLoadPolicy, LoadBalancingPolicy, PeerFetchRules, PowerOfTwoPolicy,
+    RandomPolicy, RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
 };
 use crate::config::types::{PeerFetchConfig, PeerFetchMode};
 use crate::config::PolicyConfig;
@@ -83,6 +83,7 @@ impl PolicyFactory {
                 Arc::new(ConsistentHashPolicy::new())
             }
             PolicyConfig::StickyLeastLoaded => Arc::new(StickyLeastLoadedPolicy::new()),
+            PolicyConfig::LeastLoad => Arc::new(LeastLoadPolicy::new()),
             PolicyConfig::RendezvousHash => Arc::new(RendezvousHashPolicy::new()),
         }
     }
@@ -142,6 +143,7 @@ impl PolicyFactory {
             "sticky_least_loaded" | "stickyleastloaded" => {
                 Some(Arc::new(StickyLeastLoadedPolicy::new()))
             }
+            "least_load" | "leastload" => Some(Arc::new(LeastLoadPolicy::new())),
             "rendezvous_hash" | "rendezvoushash" => Some(Arc::new(RendezvousHashPolicy::new())),
             _ => None,
         }

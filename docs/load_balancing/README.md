@@ -236,6 +236,8 @@ Trees are trimmed to `max_tree_size` during periodic eviction and may grow beyon
 
 If several candidate workers have the same lowest load, the policy picks one of them uniformly at random.
 
+HTTP workers that have not prepared token IDs within the shared deadline are routed by load. If busy workers prepare slowly, raise it, for example `--prefix-preparation-timeout-ms 2000`; see the [CLI reference](../cli_reference.md).
+
 ### Best For
 
 - Workloads with repeated prompt prefixes (system prompts, few-shot examples)

@@ -1247,18 +1247,20 @@ async fn s15c_events_before_output_keep_the_slot() {
         assert_eq!(response.status().as_u16(), 200, "{route}");
         assert_eq!(sent, outcomes(&[("sent", 1)]), "{route}");
 
-        // Read only what comes before the output: the slot is still held.
+        // Read only what comes before the output: the slot is still held. The
+        // Router may forward those events in one frame or several, and the
+        // engine holds the output back until `release_stream_tails`.
         let mut body = response.into_body();
-        let first = tokio::time::timeout(Duration::from_secs(10), body.frame())
-            .await
-            .expect("first frame in time")
-            .expect("a first frame")
-            .expect("frame ok")
-            .into_data()
-            .expect("data frame");
-        let first = std::str::from_utf8(&first).unwrap().to_owned();
-        for event in &before_output {
-            assert!(first.contains(event), "{route}: {first:?} lacks {event}");
+        let mut first = String::new();
+        while !before_output.iter().all(|event| first.contains(event)) {
+            let frame = tokio::time::timeout(Duration::from_secs(10), body.frame())
+                .await
+                .unwrap_or_else(|_| panic!("{route}: {first:?} lacks {before_output:?}"))
+                .expect("a frame before the output")
+                .expect("frame ok")
+                .into_data()
+                .expect("data frame");
+            first.push_str(std::str::from_utf8(&frame).unwrap());
         }
         assert!(!first.contains(output), "{route}: {first:?}");
         assert_eq!(

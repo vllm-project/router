@@ -4,22 +4,46 @@
 # vllm-omni .buildkite/common/ci_mirror_hardwares.yml, limited to the
 # machines this repo runs.
 #
-#   l4_1       Same pool and image, one L4. 1 GPU = 10 CPU / 40Gi / 24Gi shm.
-#   l4_2       EKS l4-k8s, same l4x4 pool, pod requests 2x L4. 2 GPU = 20 CPU / 80Gi / 48Gi shm.
-#   l4_4       EKS l4-k8s, 4x L4 (vllm.ci/gpu-pool=l4x4). 4 GPU = 40 CPU / 160Gi / 96Gi shm.
+#   l4_1       EKS l4-k8s, isolated pool vllm.ai/ci-pool=l4-isolated, one L4.
+#              1 GPU = 10 CPU / 40Gi / 24Gi shm. Disposable HF cache, service account l4-job.
+#   l4_2       Same queue and isolated pool, pod requests 2x L4. 2 GPU = 20 CPU / 80Gi / 48Gi shm.
+#   l4_4       Same queue and isolated pool, 4x L4. 4 GPU = 40 CPU / 160Gi / 96Gi shm.
 #              router_policy nightly: 4 co-located vllm-rs workers.
 #              Image is the router CI image pushed by image-build:
 #              public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:router-$BUILDKITE_COMMIT
 #   mi300_2    router_rocm_mi300_2, same-host xGMI via the ROCm Docker device mount.
 #   mi300_rdma router_rocm_mi300_2 coordinator. No Docker plugin; the job SSHes to the decode host.
-#   h100_2     mithril-h100-pool, 2x H100 SXM (node.kubernetes.io/instance-type=gpu-h100-sxm).
+#   h100_1     Same isolated H100 pool and image, one GPU for hybrid KV-aware ready smoke.
+#   h100_2     mithril-h100-pool, isolated pool vllm.ai/ci-pool=h100-isolated, 2x H100.
 #              Image is the us-west-2 pull-through cache of the router CI image.
-#              Scheduling sets a GPU limit of 2 and does not request CPU, memory, or shm size.
+#              Scheduling sets the GPU limit and does not request CPU, memory, or shm size.
+#              Disposable HF cache, service account h100-job.
 #
+# H100 and L4 pods receive hf-readonly-token/token as VLLM_CI_HF_TOKEN.
+# upload_pipeline.py exports that value as HF_TOKEN after Buildkite merges
+# build-level environment, so a stale scheduled HF_TOKEN cannot override it.
 # Test-specific env (MORIIO_READ_MODE, LM_EVAL_LIMIT, LOG_DIR) stays on the step.
+
+# Shared GPU job retry policy, following vllm-omni.
+# Manual retries are available after a successful job. Automatic retries cover
+# agent loss, stop, and refusal, with one retry for each matching rule.
+x-hardware-retry: &hardware_retry
+  manual:
+    allowed: true
+    permit_on_passed: true
+  automatic:
+    - exit_status: -1
+      limit: 1
+    - exit_status: 128
+      limit: 1
+    - signal_reason: agent_stop
+      limit: 1
+    - signal_reason: agent_refused
+      limit: 1
 
 mirror_hardwares:
   l4_4:
+    retry: *hardware_retry
     agents:
       queue: l4-k8s
     plugins:
@@ -29,16 +53,26 @@ mirror_hardwares:
             cluster-autoscaler.kubernetes.io/safe-to-evict: 'false'
             karpenter.sh/do-not-disrupt: 'true'
         podSpec:
+          hostNetwork: false
+          automountServiceAccountToken: false
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
           priorityClassName: ci
-          serviceAccountName: buildkite-gpu-jobs
+          serviceAccountName: l4-job
           tolerations:
           - key: nvidia.com/gpu
             operator: Exists
             effect: NoSchedule
           nodeSelector:
-            vllm.ci/gpu-pool: l4x4
+            vllm.ai/ci-pool: l4-isolated
           containers:
           - image: public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:router-$BUILDKITE_COMMIT
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: [ALL]
+                add: [IPC_LOCK, SYS_RESOURCE]
             resources:
               limits:
                 nvidia.com/gpu: 4
@@ -66,10 +100,10 @@ mirror_hardwares:
               value: all
             - name: UCX_NET_DEVICES
               value: all
-            - name: HF_TOKEN
+            - name: VLLM_CI_HF_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: hf-token-secret
+                  name: hf-readonly-token
                   key: token
             - name: BUILDKITE_SHELL
               value: /bin/bash -e -c
@@ -79,10 +113,9 @@ mirror_hardwares:
               medium: Memory
               sizeLimit: 96Gi
           - name: hf-cache
-            hostPath:
-              path: /fsx/hf_cache
-              type: DirectoryOrCreate
+            emptyDir: {}
   l4_1:
+    retry: *hardware_retry
     agents:
       queue: l4-k8s
     plugins:
@@ -92,16 +125,26 @@ mirror_hardwares:
             cluster-autoscaler.kubernetes.io/safe-to-evict: 'false'
             karpenter.sh/do-not-disrupt: 'true'
         podSpec:
+          hostNetwork: false
+          automountServiceAccountToken: false
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
           priorityClassName: ci
-          serviceAccountName: buildkite-gpu-jobs
+          serviceAccountName: l4-job
           tolerations:
           - key: nvidia.com/gpu
             operator: Exists
             effect: NoSchedule
           nodeSelector:
-            vllm.ci/gpu-pool: l4x4
+            vllm.ai/ci-pool: l4-isolated
           containers:
           - image: public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:router-$BUILDKITE_COMMIT
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: [ALL]
+                add: [IPC_LOCK, SYS_RESOURCE]
             resources:
               limits:
                 nvidia.com/gpu: 1
@@ -129,10 +172,10 @@ mirror_hardwares:
               value: all
             - name: UCX_NET_DEVICES
               value: all
-            - name: HF_TOKEN
+            - name: VLLM_CI_HF_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: hf-token-secret
+                  name: hf-readonly-token
                   key: token
             - name: BUILDKITE_SHELL
               value: /bin/bash -e -c
@@ -142,10 +185,9 @@ mirror_hardwares:
               medium: Memory
               sizeLimit: 24Gi
           - name: hf-cache
-            hostPath:
-              path: /fsx/hf_cache
-              type: DirectoryOrCreate
+            emptyDir: {}
   l4_2:
+    retry: *hardware_retry
     agents:
       queue: l4-k8s
     plugins:
@@ -155,16 +197,26 @@ mirror_hardwares:
             cluster-autoscaler.kubernetes.io/safe-to-evict: 'false'
             karpenter.sh/do-not-disrupt: 'true'
         podSpec:
+          hostNetwork: false
+          automountServiceAccountToken: false
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
           priorityClassName: ci
-          serviceAccountName: buildkite-gpu-jobs
+          serviceAccountName: l4-job
           tolerations:
           - key: nvidia.com/gpu
             operator: Exists
             effect: NoSchedule
           nodeSelector:
-            vllm.ci/gpu-pool: l4x4
+            vllm.ai/ci-pool: l4-isolated
           containers:
           - image: public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:router-$BUILDKITE_COMMIT
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: [ALL]
+                add: [IPC_LOCK, SYS_RESOURCE]
             resources:
               limits:
                 nvidia.com/gpu: 2
@@ -192,10 +244,10 @@ mirror_hardwares:
               value: all
             - name: UCX_NET_DEVICES
               value: all
-            - name: HF_TOKEN
+            - name: VLLM_CI_HF_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: hf-token-secret
+                  name: hf-readonly-token
                   key: token
             - name: BUILDKITE_SHELL
               value: /bin/bash -e -c
@@ -205,10 +257,9 @@ mirror_hardwares:
               medium: Memory
               sizeLimit: 48Gi
           - name: hf-cache
-            hostPath:
-              path: /fsx/hf_cache
-              type: DirectoryOrCreate
+            emptyDir: {}
   mi300_2:
+    retry: *hardware_retry
     agents:
       queue: router_rocm_mi300_2
     plugins:
@@ -240,16 +291,33 @@ mirror_hardwares:
         - stack=67108864
         propagate-environment: true
   mi300_rdma:
+    retry: *hardware_retry
     agents:
       queue: router_rocm_mi300_2
   h100_2:
+    retry: *hardware_retry
     agents:
       queue: mithril-h100-pool
     plugins:
     - kubernetes:
-        podSpec:
+        podSpec: &h100_pod
+          runtimeClassName: nvidia
+          hostNetwork: false
+          automountServiceAccountToken: false
+          serviceAccountName: h100-job
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          imagePullSecrets:
+          - name: k8s-ecr-login-renew-docker-secret
           containers:
-          - image: 936637512419.dkr.ecr.us-west-2.amazonaws.com/vllm-ci-pull-through-cache/q9t5s3a7/vllm-ci-test-repo:router-$BUILDKITE_COMMIT
+          - &h100_container
+            image: 936637512419.dkr.ecr.us-west-2.amazonaws.com/vllm-ci-pull-through-cache/q9t5s3a7/vllm-ci-test-repo:router-$BUILDKITE_COMMIT
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: [ALL]
+                add: [IPC_LOCK, SYS_RESOURCE]
             resources:
               limits:
                 nvidia.com/gpu: 2
@@ -262,20 +330,31 @@ mirror_hardwares:
             # with the same name. upload_pipeline.py exports HF_TOKEN from
             # this alias inside the job shell.
             env:
-            - name: HF_HOME
-              value: /root/.cache/huggingface
             - name: VLLM_CI_HF_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: hf-token-secret
+                  name: hf-readonly-token
                   key: token
+            - name: HF_HOME
+              value: /root/.cache/huggingface
           nodeSelector:
-            node.kubernetes.io/instance-type: gpu-h100-sxm
+            vllm.ai/ci-pool: h100-isolated
           volumes:
           - name: devshm
             emptyDir:
               medium: Memory
           - name: hf-cache
-            hostPath:
-              path: /mnt/hf-cache
-              type: DirectoryOrCreate
+            emptyDir: {}
+  h100_1:
+    retry: *hardware_retry
+    agents:
+      queue: mithril-h100-pool
+    plugins:
+    - kubernetes:
+        podSpec:
+          <<: *h100_pod
+          containers:
+          - <<: *h100_container
+            resources:
+              limits:
+                nvidia.com/gpu: 1

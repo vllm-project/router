@@ -2,6 +2,7 @@
 
 pub(crate) mod config;
 pub use config::apply_kv_layout_file;
+pub(crate) mod observation;
 pub mod request_hash;
 mod routing_provider;
 pub use routing_provider::TieredMatchProvider;
@@ -43,7 +44,9 @@ pub use source::events::event_stream::{
 };
 pub use source::SourceError;
 pub use storage::KvBlockIndexer;
-pub use types::{ResidencyOwner, RoutableTarget, SourceId, StorageTier, TierMatch};
+pub use types::{
+    KvRoutePrediction, ResidencyOwner, RoutableTarget, SourceId, StorageTier, TierMatch,
+};
 pub use wire::{AllBlocksCleared, BlockRemoved, BlockStored, KVEvent, KVEventBatch};
 
 // Out-of-band loss fence: advisory queue overflow can never leave warm state trusted.

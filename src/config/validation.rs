@@ -17,6 +17,22 @@ impl ConfigValidator {
                 });
             }
         }
+        if config.session_affinity == SessionAffinityMode::Hard
+            && !(1..=31_536_000).contains(&config.session_affinity_ttl_secs)
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "session_affinity_ttl_secs".to_string(),
+                value: config.session_affinity_ttl_secs.to_string(),
+                reason: "Must be between 1 and 31536000 seconds".to_string(),
+            });
+        }
+        if !(1..=60_000).contains(&config.prefix_preparation_timeout_ms) {
+            return Err(ConfigError::InvalidValue {
+                field: "prefix_preparation_timeout_ms".to_string(),
+                value: config.prefix_preparation_timeout_ms.to_string(),
+                reason: "Must be between 1 and 60000 milliseconds".to_string(),
+            });
+        }
         // Check if service discovery is enabled (either via discovery config or vLLM mode)
         let has_service_discovery = config.discovery.as_ref().is_some_and(|d| d.enabled)
             || matches!(
@@ -513,6 +529,9 @@ impl ConfigValidator {
             PolicyConfig::StickyLeastLoaded => {
                 // Session expiration is sourced from the environment; no
                 // structured config to validate here.
+            }
+            PolicyConfig::LeastLoad => {
+                // In-flight load is read from the worker. No extra config.
             }
             PolicyConfig::RendezvousHash => {
                 // No specific validation needed
@@ -1114,6 +1133,37 @@ mod tests {
         for ttl in [0, 31_536_001] {
             config.kv_aware_session_affinity_ttl_secs = Some(ttl);
             assert!(ConfigValidator::validate(&config).is_err());
+        }
+
+        config.kv_aware_session_affinity_ttl_secs = None;
+        config.session_affinity = SessionAffinityMode::Hard;
+        config.session_affinity_ttl_secs = 7200;
+        assert!(ConfigValidator::validate(&config).is_ok());
+        for ttl in [0, 31_536_001] {
+            config.session_affinity_ttl_secs = ttl;
+            assert!(ConfigValidator::validate(&config).is_err());
+        }
+    }
+
+    #[test]
+    fn prefix_preparation_timeout_defaults_to_one_second_and_is_bounded() {
+        let mut config = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker:8000".to_string()],
+            },
+            PolicyConfig::Random,
+        );
+        assert_eq!(
+            config.prefix_preparation_timeout(),
+            std::time::Duration::from_secs(1)
+        );
+        for ms in [1, 2500, 60_000] {
+            config.prefix_preparation_timeout_ms = ms;
+            assert!(ConfigValidator::validate(&config).is_ok(), "{ms}");
+        }
+        for ms in [0, 60_001] {
+            config.prefix_preparation_timeout_ms = ms;
+            assert!(ConfigValidator::validate(&config).is_err(), "{ms}");
         }
     }
 
