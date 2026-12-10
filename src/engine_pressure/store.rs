@@ -227,6 +227,7 @@ impl Store {
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub fn publish(
         &mut self,
         ticket: ScrapeTicket,

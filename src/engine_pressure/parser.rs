@@ -1,43 +1,179 @@
 use super::config::{RUNNING, WAITING, WAITING_BY_REASON};
 use super::{store::SchedulerQueue, InvalidReason, MetricSelector, PressureMapping, PressureStage};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 struct Point {
     labels: BTreeMap<String, String>,
     value: f64,
 }
 
-/// Join one usage series to one live identity series from the SAME response.
-/// The identity exporter must derive these labels from the actual engine, not
-/// simply repeat router configuration. Native vLLM does not supply this proof.
-pub(crate) fn parse_usage(
-    body: &str,
-    stage: PressureStage,
-    mapping: &PressureMapping,
-) -> Result<f64, InvalidReason> {
-    let usage = select(body, &mapping.usage)?;
-    let identity = select(body, &mapping.identity)?;
-    // A mislabeled identity gauge (always 1) cannot also prove occupancy.
-    if mapping.usage.name == mapping.identity.name && usage.labels == identity.labels {
-        return Err(InvalidReason::IdentityMismatch);
+type Matches = BTreeMap<Vec<String>, Result<Option<Arc<Point>>, InvalidReason>>;
+
+#[derive(Default)]
+struct Family {
+    // Group selectors by their label names; engine label values are direct lookups.
+    shapes: BTreeMap<Vec<String>, Matches>,
+    malformed: bool,
+}
+
+#[derive(Default)]
+pub(super) struct SeriesIndex {
+    families: BTreeMap<String, Family>,
+}
+
+fn queue_selector(mapping: &PressureMapping, name: &str, reason: Option<&str>) -> MetricSelector {
+    let mut labels = mapping.usage.labels.clone();
+    if let Some(reason) = reason {
+        labels.insert("reason".into(), reason.into());
     }
-    if !usage.value.is_finite() || !(0.0..=1.0).contains(&usage.value) {
-        return Err(InvalidReason::InvalidUsage);
+    MetricSelector {
+        name: name.into(),
+        labels,
     }
-    if identity.value != 1.0 {
-        return Err(InvalidReason::IdentityMismatch);
+}
+
+impl SeriesIndex {
+    pub(super) fn new<'a>(
+        body: &str,
+        mappings: impl IntoIterator<Item = &'a PressureMapping>,
+        queue: bool,
+    ) -> Self {
+        let mut index = Self::default();
+        for mapping in mappings {
+            index.register(&mapping.usage);
+            index.register(&mapping.identity);
+            if queue {
+                for (name, reason) in [
+                    (RUNNING, None),
+                    (WAITING, None),
+                    (WAITING_BY_REASON, Some("capacity")),
+                ] {
+                    index.register(&queue_selector(mapping, name, reason));
+                }
+            }
+        }
+        for line in body
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        {
+            let end = line
+                .find(|c: char| c == '{' || c.is_whitespace())
+                .unwrap_or(line.len());
+            let Some(family) = index.families.get_mut(&line[..end]) else {
+                continue;
+            };
+            let Ok(point) = parse_point(&line[end..]) else {
+                family.malformed = true;
+                continue;
+            };
+            let point = Arc::new(point);
+            for (keys, matches) in &mut family.shapes {
+                let values: Option<Vec<_>> = keys
+                    .iter()
+                    .map(|key| point.labels.get(key).cloned())
+                    .collect();
+                if let Some(slot) = values.and_then(|values| matches.get_mut(&values)) {
+                    *slot = match slot {
+                        Ok(None) => Ok(Some(point.clone())),
+                        _ => Err(InvalidReason::AmbiguousSeries),
+                    };
+                }
+            }
+        }
+        index
     }
-    check_identity_labels(&identity.labels, stage, mapping, true)?;
-    check_identity_labels(&usage.labels, stage, mapping, false)?;
-    if mapping
-        .usage
-        .labels
-        .iter()
-        .any(|(key, value)| identity.labels.get(key) != Some(value))
-    {
-        return Err(InvalidReason::IdentityMismatch);
+
+    fn register(&mut self, selector: &MetricSelector) {
+        self.families
+            .entry(selector.name.clone())
+            .or_default()
+            .shapes
+            .entry(selector.labels.keys().cloned().collect())
+            .or_default()
+            .entry(selector.labels.values().cloned().collect())
+            .or_insert(Ok(None));
     }
-    Ok(usage.value)
+
+    fn select(&self, selector: &MetricSelector) -> Result<&Point, InvalidReason> {
+        let family = self
+            .families
+            .get(&selector.name)
+            .ok_or(InvalidReason::MissingSeries)?;
+        if family.malformed {
+            return Err(InvalidReason::MalformedResponse);
+        }
+        let keys: Vec<_> = selector.labels.keys().cloned().collect();
+        let values: Vec<_> = selector.labels.values().cloned().collect();
+        family
+            .shapes
+            .get(&keys)
+            .and_then(|matches| matches.get(&values))
+            .ok_or(InvalidReason::MissingSeries)?
+            .as_ref()
+            .map_err(|reason| *reason)?
+            .as_deref()
+            .ok_or(InvalidReason::MissingSeries)
+    }
+    /// Join one usage series to one live identity series from the SAME response.
+    /// The identity exporter must derive these labels from the actual engine, not
+    /// simply repeat router configuration. Native vLLM does not supply this proof.
+    pub(super) fn usage(
+        &self,
+        stage: PressureStage,
+        mapping: &PressureMapping,
+    ) -> Result<f64, InvalidReason> {
+        let usage = self.select(&mapping.usage)?;
+        let identity = self.select(&mapping.identity)?;
+        // A mislabeled identity gauge (always 1) cannot also prove occupancy.
+        if mapping.usage.name == mapping.identity.name && usage.labels == identity.labels {
+            return Err(InvalidReason::IdentityMismatch);
+        }
+        if !usage.value.is_finite() || !(0.0..=1.0).contains(&usage.value) {
+            return Err(InvalidReason::InvalidUsage);
+        }
+        if identity.value != 1.0 {
+            return Err(InvalidReason::IdentityMismatch);
+        }
+        check_identity_labels(&identity.labels, stage, mapping, true)?;
+        check_identity_labels(&usage.labels, stage, mapping, false)?;
+        if mapping
+            .usage
+            .labels
+            .iter()
+            .any(|(key, value)| identity.labels.get(key) != Some(value))
+        {
+            return Err(InvalidReason::IdentityMismatch);
+        }
+        Ok(usage.value)
+    }
+
+    /// Use the same scrape and engine/model labels as the verified occupancy series.
+    /// Waiting for remote KV or another dependency alone does not mean capacity wait.
+    pub(super) fn queue(
+        &self,
+        stage: PressureStage,
+        mapping: &PressureMapping,
+    ) -> Result<SchedulerQueue, InvalidReason> {
+        let count = |name: &str, reason: Option<&str>| {
+            let point = self.select(&queue_selector(mapping, name, reason))?;
+            check_identity_labels(&point.labels, stage, mapping, false)?;
+            let n = point.value;
+            if !(0.0..=9_007_199_254_740_991.0).contains(&n) || n.fract() != 0.0 {
+                return Err(InvalidReason::InvalidQueue);
+            }
+            Ok(n as u64)
+        };
+        let queue = SchedulerQueue {
+            running: count(RUNNING, None)?,
+            waiting: count(WAITING, None)?,
+            capacity_waiting: count(WAITING_BY_REASON, Some("capacity"))?,
+        };
+        if queue.capacity_waiting > queue.waiting {
+            return Err(InvalidReason::InvalidQueue);
+        }
+        Ok(queue)
+    }
 }
 
 // The identity series supplies every field. Native gauges may omit them,
@@ -70,69 +206,6 @@ fn check_identity_labels(
         }
     }
     Ok(())
-}
-
-/// Use the same scrape and engine/model labels as the verified occupancy series.
-/// Waiting for remote KV or another dependency alone does not mean capacity wait.
-pub(crate) fn parse_queue(
-    body: &str,
-    stage: PressureStage,
-    mapping: &PressureMapping,
-) -> Result<SchedulerQueue, InvalidReason> {
-    let count = |name: &str, reason: Option<&str>| {
-        let mut labels = mapping.usage.labels.clone();
-        if let Some(reason) = reason {
-            labels.insert("reason".into(), reason.into());
-        }
-        let point = select(
-            body,
-            &MetricSelector {
-                name: name.into(),
-                labels,
-            },
-        )?;
-        check_identity_labels(&point.labels, stage, mapping, false)?;
-        let n = point.value;
-        if !(0.0..=9_007_199_254_740_991.0).contains(&n) || n.fract() != 0.0 {
-            return Err(InvalidReason::InvalidQueue);
-        }
-        Ok(n as u64)
-    };
-    let queue = SchedulerQueue {
-        running: count(RUNNING, None)?,
-        waiting: count(WAITING, None)?,
-        capacity_waiting: count(WAITING_BY_REASON, Some("capacity"))?,
-    };
-    if queue.capacity_waiting > queue.waiting {
-        return Err(InvalidReason::InvalidQueue);
-    }
-    Ok(queue)
-}
-
-fn select(body: &str, selector: &MetricSelector) -> Result<Point, InvalidReason> {
-    let mut selected = None;
-    for line in body
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-    {
-        let end = line
-            .find(|c: char| c == '{' || c.is_whitespace())
-            .unwrap_or(line.len());
-        if line[..end] != selector.name {
-            continue;
-        }
-        let point = parse_point(&line[end..])?;
-        if selector
-            .labels
-            .iter()
-            .all(|(key, value)| point.labels.get(key) == Some(value))
-            && selected.replace(point).is_some()
-        {
-            return Err(InvalidReason::AmbiguousSeries);
-        }
-    }
-    selected.ok_or(InvalidReason::MissingSeries)
 }
 
 fn parse_point(rest: &str) -> Result<Point, InvalidReason> {
