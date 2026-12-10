@@ -302,7 +302,7 @@ def test_l1_retry_starts_fresh_stack(monkeypatch, warmup):
     )
 
     def measure(settings, **_):
-        encode_ms = 3 if "measure" in events else 4
+        encode_ms = 3 if "measure" in events else 5
         events.append("measure")
         return _wave_result(wave.requests, encode_ms=encode_ms)
 

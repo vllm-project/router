@@ -15,10 +15,10 @@ GPU-backed performance scenarios live in subdirectories (each with its own
 
 Fill in `baseline_metrics` in each case JSON with the dotted paths you want to
 compare. Set each `baseline` to a positive measured value in the metric's units,
-`direction` to `lower` or `higher`, and `improvement_pct` to the percentage the
-current measurement must beat. Set `baseline` to `null` to keep a metric inactive
-while collecting initial measurements on the same hardware, model, and workload
-settings. A positive value enables comparison for that metric.
+`direction` to `lower` or `higher`, and `improvement_pct` to the target percentage
+change. Set `baseline` to `null` to keep a metric inactive while collecting
+initial measurements on the same hardware, model, and workload settings. A
+positive value enables comparison for that metric.
 
 | Suite | Configured mean metrics | Units |
 |---|---|---|
@@ -45,9 +45,11 @@ For example, the following router-policy configuration requires mean JCT below
 }
 ```
 
-Each attempt must improve every configured metric by **more than** its percentage.
-For `improvement_pct: 0`, a case must improve on its baseline. A negative
-percentage permits a regression of less than that magnitude. For example,
+By default, each attempt must improve every configured metric by **more than**
+its percentage. Set `allow_equal: true` on a metric to accept an improvement
+equal to its target. With `improvement_pct: 0` and `allow_equal: true`, matching
+or improving on the baseline passes. By default, a negative percentage permits
+a regression of less than that magnitude. For example,
 `improvement_pct: -5` with `direction: "lower"` requires a result below 105% of
 its baseline. `retry: 2` allows up to three measurements in total.
 `retry: 0` checks the first attempt only. Existing functional checks still fail
@@ -68,10 +70,11 @@ cases that share the same load definitions across hit rates.
 Nightly Buildkite uploads measured attempts with active baselines, failed
 measurements, and diagnostic runs from `tests/python/e2e/run/perf/`.
 The comparison report records the baseline, actual value, required improvement,
-actual improvement, and pass status for each metric. The gRPC and L1 suites write
-`attempt-<number>.json` for each wave. Router-policy attempts keep `calibration.json`,
-replay files, and logs under `execution-<id>/attempt-<number>/`. The first passing
-attempt writes the dashboard JSON under `tests/python/e2e/results/perf/`.
+whether equality is allowed, actual improvement, and pass status for each metric.
+The gRPC and L1 suites write `attempt-<number>.json` for each wave. Router-policy
+attempts keep `calibration.json`, replay files, and logs under
+`execution-<id>/attempt-<number>/`. The first passing attempt writes the dashboard
+JSON under `tests/python/e2e/results/perf/`.
 
 ## grpc
 

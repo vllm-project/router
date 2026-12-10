@@ -5,7 +5,7 @@ mod capabilities;
 pub(crate) use capabilities::valid_groups;
 pub use capabilities::{
     AdapterCapability, CacheCapabilities, GroupCapability, MooncakePoolConfig, PoolAccess,
-    PoolGroup, RankCapability,
+    PoolGroup, PrefillBackoff, RankCapability,
 };
 
 mod evidence;

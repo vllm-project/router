@@ -1147,7 +1147,7 @@ fn native_worker_discovery(
                     (Some(layout), false)
                 }
                 Err(reason) => {
-                    debug!(worker_url, %reason, "worker-reported KV layout rejected");
+                    warn!(worker_url, %reason, "worker-reported KV layout rejected");
                     (None, false)
                 }
             }
@@ -1164,7 +1164,7 @@ fn native_worker_discovery(
             (layout, assumed)
         }
         (_, _, _, Err(error)) => {
-            debug!(worker_url, reason = %error, "worker-reported KV layout rejected");
+            warn!(worker_url, reason = %error, "worker-reported KV layout rejected");
             (None, false)
         }
         (_, _, _, Ok(Some(_))) => {
@@ -1177,7 +1177,7 @@ fn native_worker_discovery(
             } else {
                 "worker did not report a served model"
             };
-            debug!(worker_url, %reason, "worker-reported KV layout rejected");
+            warn!(worker_url, %reason, "worker-reported KV layout rejected");
             (None, false)
         }
         _ => (None, false),
@@ -1216,7 +1216,7 @@ fn validate_native_publishers(
     }
     let engine_model = layout_model(info, model, layout);
     let plain = layout.is_plain_full_attention();
-    let mut topics = HashSet::new();
+    let mut event_sources = HashSet::new();
     for (key, source) in active {
         let rejected = |reason| format!("DP rank {key}: {reason}");
         let rank = key
@@ -1224,8 +1224,12 @@ fn validate_native_publishers(
             .ok()
             .filter(|rank| key == &rank.to_string())
             .ok_or_else(|| rejected("invalid event source rank"))?;
-        if !topics.insert(source.topic.as_str()) {
-            return Err(rejected("event topic is shared by multiple ranks"));
+        if !event_sources.insert((
+            source.endpoint.as_str(),
+            source.replay_endpoint.as_deref().unwrap_or_default(),
+            source.topic.as_str(),
+        )) {
+            return Err(rejected("event source is shared by multiple ranks"));
         }
         let verified = layout
             .verify_layout(
@@ -1308,6 +1312,8 @@ pub(in crate::kv_index) fn plain_full_rank(
         speculative_tokens: 0,
         tail_drop_groups: None,
         dense_lookup_groups: None,
+        prefill_truncates_prompt: None,
+        prefill_backoff: None,
         prefix_caching: true,
         groups: vec![GroupCapability {
             group_idx: 0,

@@ -106,6 +106,12 @@ pub struct RouterConfig {
     /// Idle seconds for [`SessionAffinityMode::Hard`]. Ignored while the mode is off.
     #[serde(default = "default_session_affinity_ttl_secs")]
     pub session_affinity_ttl_secs: u64,
+    /// Deadline, in milliseconds (1-60000), shared by one request's candidate
+    /// HTTP workers to prepare token IDs (`/render` or `/tokenize`) for
+    /// cache-aware and KV-aware selection. A worker that has not answered by
+    /// then has no prepared tokens for that request.
+    #[serde(default = "default_prefix_preparation_timeout_ms")]
+    pub prefix_preparation_timeout_ms: u64,
     /// Health check configuration
     pub health_check: HealthCheckConfig,
     /// Enable Inference Gateway mode (false = proxy mode, true = IGW mode)
@@ -130,6 +136,12 @@ pub struct RouterConfig {
 
 fn default_profile_timeout_secs() -> u64 {
     10
+}
+
+pub const DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS: u64 = 1000;
+
+fn default_prefix_preparation_timeout_ms() -> u64 {
+    DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1446,6 +1458,7 @@ impl Default for RouterConfig {
             kv_aware_session_affinity_ttl_secs: None,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             connection_mode: ConnectionMode::Http,
@@ -1467,6 +1480,11 @@ impl RouterConfig {
             policy,
             ..Default::default()
         }
+    }
+
+    /// Time HTTP workers get to prepare a request's token IDs.
+    pub fn prefix_preparation_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.prefix_preparation_timeout_ms)
     }
 
     /// Validate the configuration
@@ -2350,6 +2368,7 @@ mod tests {
             kv_aware_session_affinity_ttl_secs: None,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             queue_size: 100,
@@ -2424,6 +2443,7 @@ mod tests {
             kv_aware_session_affinity_ttl_secs: None,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             queue_size: 100,
@@ -2494,6 +2514,7 @@ mod tests {
             kv_aware_session_affinity_ttl_secs: None,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             queue_size: 100,

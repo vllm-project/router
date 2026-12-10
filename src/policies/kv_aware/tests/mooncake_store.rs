@@ -81,19 +81,30 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
         eligibility: None,
     };
     let mut plan = policy
-        .prepare_selection(&workers, input, None, None, true)
+        .prepare_selection(&workers, input, None, None, true, false)
         .unwrap();
     let workers = std::slice::from_ref(worker);
     let stage_inputs = [(worker.as_ref(), batch.as_slice(), true)];
+    let single_input = [(worker.as_ref(), &batch[..1], true)];
     let mut hashes = PromptHashes::default();
     let prefill = policy
         .prepare_prefill_prices(&stage_inputs, &mut hashes)
+        .unwrap();
+    let observed = policy
+        .prepare_prefill_prices(&single_input, &mut hashes)
         .unwrap();
     let decode = policy
         .prepare_decode_prices(&stage_inputs, &mut hashes, false)
         .unwrap();
     assert_eq!(plan.prefill_tokens[0], Some(16));
     assert_eq!(prefill.validate(workers).tokens()[worker.url()], 16);
+    assert_eq!(
+        observed
+            .validate(workers)
+            .prefill_prediction(worker.url())
+            .and_then(|prediction| prediction.cached_tokens()),
+        Some(32)
+    );
     {
         let priced = decode.validate(workers);
         assert_eq!(priced.tokens()[worker.url()], 34);
@@ -131,6 +142,11 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     )
     .is_some());
     assert_eq!(prefill.validate(workers).tokens()[worker.url()], 34);
+    {
+        let priced = observed.validate(workers);
+        assert_eq!(priced.tokens()[worker.url()], 17);
+        assert!(priced.prefill_prediction(worker.url()).is_none());
+    }
     let priced = decode.validate(workers);
     assert_eq!(priced.tokens()[worker.url()], 34);
     assert!(priced.decode_pool_credits().is_none());

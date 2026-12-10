@@ -3,6 +3,7 @@ use super::{common_block_alignment, AlignedTailDrop, CacheGroup, DenseLookup, Gr
 use crate::kv_index::request_hash::{BlockKeyGenerator, SequenceHash};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::num::NonZeroU32;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct CacheCapabilities {
@@ -93,8 +94,20 @@ pub struct RankCapability {
     /// multiple dense groups. Groups in one batch must match the same hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dense_lookup_groups: Option<Vec<Vec<u32>>>,
+    /// Whether a P/D Prefill request drops its final token before cache lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_truncates_prompt: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_backoff: Option<PrefillBackoff>,
     pub prefix_caching: bool,
     pub groups: Vec<GroupCapability>,
+}
+
+/// How many prompt tokens Prefill leaves for Decode to recompute.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PrefillBackoff {
+    pub min_tokens: u32,
+    pub checkpoint_alignment_tokens: Option<NonZeroU32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

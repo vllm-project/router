@@ -497,6 +497,46 @@ fn native_layout_rejection_identifies_the_rank_and_reason() {
                 .into()
         )
     );
+
+    // vLLM DP ranks may share one publisher topic while using distinct
+    // endpoints; they are separate event sources, not a rejected overlap.
+    let mut two_rank_layout = layout.clone();
+    let mut second_rank = two_rank_layout.ranks[0].clone();
+    second_rank.rank = 1;
+    two_rank_layout.ranks.push(second_rank);
+    let two_rank_sources = HashMap::from([
+        (
+            "0".to_owned(),
+            KvEventSourceEntry {
+                endpoint: "tcp://127.0.0.1:5557".into(),
+                replay_endpoint: Some("tcp://127.0.0.1:5558".into()),
+                publisher: Some("zmq".into()),
+                topic: "boot-1".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "1".to_owned(),
+            KvEventSourceEntry {
+                endpoint: "tcp://127.0.0.1:5567".into(),
+                replay_endpoint: Some("tcp://127.0.0.1:5568".into()),
+                publisher: Some("zmq".into()),
+                topic: "boot-1".into(),
+                ..Default::default()
+            },
+        ),
+    ]);
+    let two_rank_info = ServerInfo {
+        kv_block_size: Some(16),
+        ..Default::default()
+    };
+    assert!(validate_native_publishers(
+        &two_rank_layout,
+        &two_rank_sources,
+        &two_rank_info,
+        "model"
+    )
+    .is_ok());
 }
 
 #[tokio::test]
