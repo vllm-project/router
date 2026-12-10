@@ -17,11 +17,11 @@ L1 CPU report gives encode P50 for one two-second window per configuration.
 | --- | --- | --- | ---: | ---: |
 | L0, #340 | 200 B, 16 KiB, 128 KiB of user-message text at concurrency 1 and 8 | 16 KiB, cycle through 64 warmed prompts | 1,329.55 → 7.13 | 1.669 → 0.312 |
 | L0, #340 | Same sizes and concurrency | 16 KiB, unique prompts | 1,286.88 → 1,257.00 | 1.630 → 1.599 |
-| L1, #374 | 2,048 and 8,192 rendered tokens at concurrency 1, 4, 8, 16, 32 and 64 | 2,048 tokens, 0% target reuse | 235 → 273 | ≈44 across arms¹ |
-| L1, #374 | Same sizes and concurrency | 2,048 tokens, 70% target reuse | 313 → 154 | ≈44 across arms¹ |
+| L1, #374 | 2,048 and 8,192 rendered tokens at concurrency 1, 4, 8, 16, 32 and 64 | 2,048 tokens, 0% target reuse | 235 → 273 | —¹ |
+| L1, #374 | Same sizes and concurrency | 2,048 tokens, 70% target reuse | 313 → 154 | —¹ |
 
-¹ #374 gives a single approximate request latency for concurrency 1. Its
-per-configuration table reports encode P50. Measured token reuse was 0.05%
+¹ #374 describes request latency at concurrency 1 as near 44 ms across arms.
+The report specifies the percentile only for encode time (P50). Measured token reuse was 0.05%
 and 71.2% for the two L1 cases above. The full L1 sweep also includes 30%
 and 99.99% targets. The L0 fixture also covers mixed traffic, cache churn and
 oversized entries. [#340](https://github.com/vllm-project/router/pull/340) ·
@@ -88,6 +88,7 @@ separate. Each invocation prints one JSON record per configuration.
 
 ```bash
 git switch --detach b95a0cffd1947a0556ddb79799fce146ef2d8145
+unset VLLM_ROUTER_TOKENIZER VLLM_ROUTER_MODEL VLLM_ROUTER_STAGES
 export VLLM_ROUTER_BENCH_CONCURRENCY=1 VLLM_ROUTER_BENCH_MEASURE_SECS=5
 export VLLM_ROUTER_BENCH_SIZES=16384
 export VLLM_ROUTER_BENCH_TOKENS=2048 VLLM_ROUTER_BENCH_REUSE=0,70
