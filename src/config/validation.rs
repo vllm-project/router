@@ -7,6 +7,15 @@ pub struct ConfigValidator;
 impl ConfigValidator {
     /// Validate a complete router configuration
     pub fn validate(config: &RouterConfig) -> ConfigResult<()> {
+        if config
+            .mooncake_store_events
+            .as_deref()
+            .is_some_and(|endpoint| endpoint.trim().is_empty())
+        {
+            return Err(ConfigError::ValidationFailed {
+                reason: "--mooncake-store-events cannot be empty".to_owned(),
+            });
+        }
         if let Some(ttl_secs) = config.kv_aware_session_affinity_ttl_secs {
             if !(1..=31_536_000).contains(&ttl_secs) {
                 return Err(ConfigError::InvalidValue {

@@ -16,7 +16,7 @@ use crate::kv_index::{
 #[derive(Default)]
 pub(super) struct MooncakeRegistry {
     pub(super) endpoint: Option<String>,
-    adapters: Mutex<HashMap<String, Arc<MooncakeKvEventAdapter>>>,
+    adapter: Mutex<Option<Arc<MooncakeKvEventAdapter>>>,
     pins: Mutex<HashSet<CacheKey>>,
 }
 
@@ -29,26 +29,23 @@ impl MooncakeRegistry {
         mut binding: SourceBinding,
         ctx: &Arc<zmq::Context>,
     ) -> SourceBinding {
+        let Some(endpoint) = self.endpoint.as_deref() else {
+            return binding;
+        };
         let rank = binding.target.dp_rank;
         let mut pools = Self::operator_pools(sources, worker_url, rank);
         if pools.is_empty() {
-            if let (Some(endpoint), Some(access)) = (
-                self.endpoint.as_ref(),
-                capabilities
-                    .rank_capability(rank)
-                    .and_then(Self::reported_access),
-            ) {
+            if let Some(access) = capabilities
+                .rank_capability(rank)
+                .and_then(Self::reported_access)
+            {
                 pools.push(MooncakePoolConfig {
-                    endpoint: Some(endpoint.clone()),
                     namespace: None,
                     access: access.clone(),
                 });
             }
         }
         for pool in pools {
-            let Some(endpoint) = pool.endpoint.as_deref() else {
-                continue;
-            };
             // Validate against the same rank layout used for lookups.
             let groups_match = binding.accepts_pool(&pool.access);
             let namespace_matches = pool.namespace.as_deref().is_none_or(|name| {
@@ -99,7 +96,7 @@ impl MooncakeRegistry {
     }
 
     /// Explicit operator bindings take precedence over automatic discovery.
-    pub(super) fn operator_pools(
+    fn operator_pools(
         sources: &HashMap<String, StaticKvEventSources>,
         worker_url: &str,
         rank: u32,
@@ -122,27 +119,22 @@ impl MooncakeRegistry {
         sources: &HashMap<String, StaticKvEventSources>,
         capabilities: &CacheCapabilities,
     ) -> Result<Arc<MooncakeKvEventAdapter>, String> {
-        let mut adapters = self.adapters.lock();
-        if let Some(adapter) = adapters.get(endpoint) {
+        let mut slot = self.adapter.lock();
+        if let Some(adapter) = slot.as_ref() {
             return Ok(adapter.clone());
         }
         let configured_pools = sources
             .values()
             .filter_map(|source| source.hybrid.as_ref())
             .flat_map(|layout| &layout.mooncake_pools)
-            .filter(|pool| pool.endpoint.as_deref() == Some(endpoint))
             .map(|pool| &pool.access);
-        let reported_pools = capabilities
-            .ranks
-            .iter()
-            .filter(|_| self.endpoint.as_deref() == Some(endpoint))
-            .filter_map(Self::reported_access);
+        let reported_pools = capabilities.ranks.iter().filter_map(Self::reported_access);
         let adapter = MooncakeKvEventAdapter::start(
             endpoint,
             ctx.clone(),
             configured_pools.chain(reported_pools),
         )?;
-        adapters.insert(endpoint.to_owned(), adapter.clone());
+        *slot = Some(adapter.clone());
         Ok(adapter)
     }
 
@@ -160,7 +152,7 @@ impl MooncakeRegistry {
     }
 
     pub(super) fn clear(&self, installed: &InstalledWorkers) {
-        self.adapters.lock().clear();
+        *self.adapter.lock() = None;
         for key in self.pins.lock().drain() {
             installed.release_identity(&key);
         }

@@ -24,12 +24,8 @@ pub(crate) struct PoolSource {
     max_entries: usize,
 }
 
-#[derive(Default)]
-struct Projection {
-    live: bool,
-    /// Each vector entry represents one required object and its readable media.
-    chunks: HashMap<(u32, SequenceHash), Vec<u8>>,
-}
+// Each vector entry represents one required object and its readable media.
+type ChunkCoverage = HashMap<(u32, SequenceHash), Vec<u8>>;
 
 const RAM: u8 = 1;
 const DISK: u8 = 2;
@@ -54,7 +50,7 @@ enum EventType {
 
 #[derive(Default)]
 struct AdapterState {
-    sources: Vec<(Arc<PoolSource>, Projection)>,
+    sources: Vec<(Arc<PoolSource>, ChunkCoverage)>,
     // Only configured or discovered backend/tenant pairs are tracked.
     tenant_clears: HashMap<String, HashMap<String, bool>>,
 }
@@ -174,15 +170,9 @@ impl MooncakeKvEventAdapter {
         tracing::debug!(slot, "registered Mooncake pool source");
         if live {
             // Retain the barrier, but start with no coverage for past objects.
-            source.reset(None, true);
+            source.reset(true);
         }
-        state.sources.push((
-            source.clone(),
-            Projection {
-                live,
-                ..Projection::default()
-            },
-        ));
+        state.sources.push((source.clone(), HashMap::new()));
         Ok(source)
     }
 
@@ -298,10 +288,10 @@ impl MooncakeKvEventAdapter {
         {
             *cleared = false;
         }
-        for (source, projection) in &mut state.sources {
-            if projection.live {
-                source.reset(None, false);
-                *projection = Projection::default();
+        for (source, chunks) in &mut state.sources {
+            if source.control.generation() != 0 {
+                source.reset(false);
+                *chunks = HashMap::new();
             }
         }
     }
@@ -320,7 +310,7 @@ impl MooncakeKvEventAdapter {
                 *cleared = true;
             }
         }
-        for (source, projection) in &mut state.sources {
+        for (source, chunks) in &mut state.sources {
             let mut events = events
                 .iter()
                 .filter(|event| {
@@ -341,36 +331,29 @@ impl MooncakeKvEventAdapter {
                     for event in events {
                         if matches!(event.event_type, EventType::Cleared) {
                             batch.clear_owner_exact(&source.owner);
-                            projection.chunks.clear();
-                            projection.live = true;
+                            chunks.clear();
                             tracing::debug!(
                                 slot = target.dp_rank,
                                 seq,
                                 "Mooncake pool received tenant clear"
                             );
-                            state.reset(Some(seq + 1), true);
-                        } else if projection.live {
-                            match source.apply_object(projection, batch, event) {
+                            state.reset(None, true);
+                        } else if state.visible() {
+                            match source.apply_object(chunks, batch, event) {
                                 Ok(removed) => withdrawn |= removed,
                                 Err(()) => {
                                     tracing::warn!(
                                         "invalid Mooncake event or pool index capacity exhausted"
                                     );
-                                    projection.chunks.clear();
-                                    projection.live = false;
+                                    chunks.clear();
                                     batch.clear_owner_exact(&source.owner);
                                     state.reset(None, false);
                                 }
                             }
                         }
                     }
-                    if projection.live {
-                        // For this owner, record the last applied batch's successor
-                        // with its page update. Other scopes can advance the wire cursor.
-                        state.next_seq = Some(seq + 1);
-                        if withdrawn {
-                            state.bump_generation();
-                        }
+                    if withdrawn && state.visible() {
+                        state.bump_generation();
                     }
                 },
             );
@@ -385,21 +368,21 @@ impl Drop for MooncakeKvEventAdapter {
 }
 
 impl PoolSource {
-    fn reset(&self, next_seq: Option<u64>, visible: bool) {
+    fn reset(&self, visible: bool) {
         self.index.with_stream_batch(
             &self.owner.target(),
             &self.owner,
             &self.control,
             |state, batch| {
                 batch.clear_owner_exact(&self.owner);
-                state.reset(next_seq, visible);
+                state.reset(None, visible);
             },
         );
     }
 
     fn apply_object(
         &self,
-        projection: &mut Projection,
+        chunks: &mut ChunkCoverage,
         batch: &mut IndexBatch<'_>,
         event: &StoreEvent,
     ) -> Result<bool, ()> {
@@ -433,16 +416,15 @@ impl PoolSource {
             }
         };
         let id = (group.group_idx, hash);
-        if !projection.chunks.contains_key(&id) {
+        if !chunks.contains_key(&id) {
             if !stored {
                 return Ok(false);
             }
-            if projection.chunks.len() >= self.max_entries {
+            if chunks.len() >= self.max_entries {
                 return Err(());
             }
         }
-        let media = projection
-            .chunks
+        let media = chunks
             .entry(id)
             .or_insert_with(|| vec![0; group.object_prefixes.len()]);
         let before = complete_tiers(media, self.access.allow_mixed_media);
@@ -453,7 +435,7 @@ impl PoolSource {
         }
         let after = complete_tiers(media, self.access.allow_mixed_media);
         if media.iter().all(|bits| *bits == 0) {
-            projection.chunks.remove(&id);
+            chunks.remove(&id);
         }
         for (mask, tier) in [(RAM, StorageTier::External), (DISK, StorageTier::Disk)] {
             match (before & mask != 0, after & mask != 0) {
@@ -631,6 +613,12 @@ mod tests {
         wait_for_hit(true).await;
         send(2, vec![event("removed", Some(&key))]);
         wait_for_hit(false).await;
+        send(3, vec![event("stored", Some(&key))]);
+        wait_for_hit(true).await;
+        send(5, vec![event("stored", Some(&key))]);
+        wait_for_hit(false).await;
+        send(6, vec![event("cleared", None), event("stored", Some(&key))]);
+        wait_for_hit(true).await;
     }
 
     #[test]

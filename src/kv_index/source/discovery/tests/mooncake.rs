@@ -2,10 +2,11 @@
 
 use super::*;
 
-#[test]
-fn mooncake_pool_access_comes_only_from_the_matching_operator_layout() {
+#[tokio::test]
+async fn mooncake_pool_access_comes_only_from_the_matching_operator_layout() {
     use crate::config::RoutingMode;
     use crate::kv_index::config::KvSourceOptions;
+    use crate::kv_index::source::test_support::full_binding;
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("layout.json");
@@ -29,34 +30,49 @@ fn mooncake_pool_access_comes_only_from_the_matching_operator_layout() {
     let mode = RoutingMode::Regular {
         worker_urls: vec!["http://worker:8000".into()],
     };
-    let load = |endpoint| {
-        KvSourceOptions {
-            layout: Some(&path),
-            mooncake_endpoint: endpoint,
-            publishers: &[],
-            pd_publishers: &[],
-            replay: &[],
-            topics: &[],
-            model: None,
-            block_size: 16,
-        }
-        .load(&mode)
-        .unwrap()
+    let sources = KvSourceOptions {
+        layout: Some(&path),
+        publishers: &[],
+        pd_publishers: &[],
+        replay: &[],
+        topics: &[],
+        model: None,
+        block_size: 16,
+    }
+    .load(&mode)
+    .unwrap()
+    .regular;
+    let (mut supervisor, _) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
+    let layout = plain_full_layout("model", "boot", 16);
+    let attach = |supervisor: &KvIndexSupervisor, worker, rank| {
+        supervisor.mooncake.attach(
+            &sources,
+            &layout,
+            worker,
+            full_binding(
+                crate::kv_index::RoutableTarget {
+                    instance_id: "worker".into(),
+                    dp_rank: rank,
+                },
+                16,
+            ),
+            &supervisor.ctx,
+        )
     };
-    let sources = load(Some("tcp://127.0.0.1:5557")).regular;
-    let worker = "http://worker:8000";
-    let pools = MooncakeRegistry::operator_pools(&sources, worker, 1);
-    assert_eq!(pools.len(), 1);
-    assert_eq!(pools[0].endpoint.as_deref(), Some("tcp://127.0.0.1:5557"));
-    assert_eq!(pools[0].access.data_master, "master:50051");
-    assert_eq!(pools[0].access.groups[0].chunk_tokens, 16);
-    assert!(MooncakeRegistry::operator_pools(&sources, worker, 0).is_empty());
-    assert!(MooncakeRegistry::operator_pools(&sources, "http://other:8000", 1).is_empty());
 
-    let disabled = load(None).regular;
-    let pools = MooncakeRegistry::operator_pools(&disabled, worker, 1);
-    assert_eq!(pools.len(), 1);
-    assert!(pools[0].endpoint.is_none());
+    let worker = "http://worker:8000";
+    assert!(attach(&supervisor, worker, 1).pool_access.is_empty());
+    let publisher = supervisor.ctx.socket(zmq::PUB).unwrap();
+    publisher.bind("tcp://127.0.0.1:*").unwrap();
+    supervisor.set_mooncake_endpoint(Some(publisher.get_last_endpoint().unwrap().unwrap()));
+    let binding = attach(&supervisor, worker, 1);
+    assert_eq!(binding.pool_access.len(), 1);
+    assert_eq!(binding.pool_access[0].access.data_master, "master:50051");
+    assert_eq!(binding.pool_access[0].access.backend_id, "pool");
+    assert!(attach(&supervisor, worker, 0).pool_access.is_empty());
+    assert!(attach(&supervisor, "http://other:8000", 1)
+        .pool_access
+        .is_empty());
 }
 
 #[tokio::test]

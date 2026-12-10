@@ -21,9 +21,6 @@ pub struct CacheCapabilities {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct MooncakePoolConfig {
-    /// Router-global publisher, injected by the CLI for operator layouts.
-    #[serde(skip)]
-    pub endpoint: Option<String>,
     /// None selects the base chain; LoRA names require an explicit declaration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,

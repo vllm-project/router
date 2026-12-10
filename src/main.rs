@@ -601,7 +601,6 @@ impl CliArgs {
 
         let kv_sources = vllm_router_rs::config::KvSourceOptions {
             layout: self.kv_hybrid_layout.as_deref(),
-            mooncake_endpoint: self.mooncake_store_events.as_deref(),
             publishers: &self.kv_event_source,
             pd_publishers: &self.pd_kv_events,
             replay: &self.kv_event_replay_source,
