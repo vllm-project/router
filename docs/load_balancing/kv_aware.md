@@ -168,29 +168,14 @@ When one Router serves multiple transfer-compatible groups, add one `--pd-pair P
 
 ## Mooncake Store events
 
-Add the Master event address to your `kv_aware` Router command.
+Add `--mooncake-store-events tcp://mooncake-master:5557` to your `kv_aware`
+Router command.
 
-```bash
---mooncake-store-events tcp://mooncake-master:5557
-```
+- On Mooncake Master v0.3.14, [enable KV events with raw keys](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/deployment/mooncake-store-deployment-guide.md#kv-cache-event-publisher) on port `5557`. Set `--kv_events_backend_id` to the connector's `master_server_address`, such as `mooncake-master:50051`.
+- On workers using `MooncakeStoreConnector`, enable the [KV layout plugin](#automatic-layout-discovery-for-hybrid-attention). Automatic setup covers base-model requests on vLLM 0.34 HTTP and native gRPC builds that report the Store layout.
 
-Enable the [KV layout plugin](#automatic-layout-discovery-for-hybrid-attention)
-on workers using `MooncakeStoreConnector`. Automatic setup works for base-model
-requests on vLLM 0.34 HTTP or native gRPC builds that report the Store layout.
-Workers without a Store layout report use `--kv-hybrid-layout layout.json`
-with a `mooncake_pools` entry.
-
-On Mooncake Store Master v0.3.14 built with KV events, add these [publisher options](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/deployment/mooncake-store-deployment-guide.md#kv-cache-event-publisher).
-
-```bash
---enable_kv_events=true \
-  --kv_events_bind_endpoint=tcp://0.0.0.0:5557 \
-  --kv_events_backend_id=mooncake-master:50051
-```
-
-Match the backend ID to the connector's `master_server_address` and keep raw
-object keys enabled. Router starts crediting Store writes after a matching
-tenant `cleared` event.
+Workers without a Store layout report use `--kv-hybrid-layout layout.json` with
+`mooncake_pools`. Store credit starts after a matching tenant `cleared` event.
 
 ## Manual configuration
 
