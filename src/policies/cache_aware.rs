@@ -73,6 +73,7 @@ use crate::protocols::spec::cache_routing;
 use crate::tree::{PrefixMatchResult, Tree};
 use dashmap::DashMap;
 use rand::{Rng, SeedableRng};
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread;
@@ -104,9 +105,9 @@ pub(crate) struct PreparedCacheSelectionView<'a> {
     workers: &'a [Arc<dyn Worker>],
     prepared: Option<&'a PreparedCacheSelection>,
     indices: Vec<usize>,
-    loads: Vec<Option<usize>>,
+    loads: Option<Vec<Option<usize>>>,
     // Sample once per view. Re-evaluating the same view has no RNG side effects.
-    tie_seed: u64,
+    tie_seed: OnceCell<u64>,
 }
 
 impl PreparedCacheSelectionView<'_> {
@@ -114,8 +115,20 @@ impl PreparedCacheSelectionView<'_> {
         &self.indices
     }
 
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn load(&self, index: usize) -> Option<usize> {
-        self.loads.get(index).copied().flatten()
+        if self.indices.binary_search(&index).is_err() {
+            return None;
+        }
+        Some(self.eligible_load(index))
+    }
+
+    fn eligible_load(&self, index: usize) -> usize {
+        match &self.loads {
+            Some(loads) => loads[index].expect("captured eligible worker"),
+            None => self.workers[index].load(),
+        }
     }
 }
 
@@ -440,23 +453,35 @@ impl CacheAwarePolicy {
         self.commit_prepared(decision, stage)
     }
 
+    /// PD admission already froze these PolicyWorker loads under its lock.
+    pub(crate) fn projected_selection_view<'a>(
+        &self,
+        workers: &'a [Arc<dyn Worker>],
+        prepared: Option<&'a PreparedCacheSelection>,
+    ) -> PreparedCacheSelectionView<'a> {
+        PreparedCacheSelectionView {
+            workers,
+            prepared,
+            indices: get_healthy_worker_indices(workers),
+            loads: None,
+            tie_seed: OnceCell::new(),
+        }
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn selection_view<'a>(
         &self,
         workers: &'a [Arc<dyn Worker>],
         prepared: Option<&'a PreparedCacheSelection>,
     ) -> PreparedCacheSelectionView<'a> {
-        let indices = get_healthy_worker_indices(workers);
+        let mut view = self.projected_selection_view(workers, prepared);
         let mut loads = vec![None; workers.len()];
-        for &index in &indices {
+        for &index in view.indices() {
             loads[index] = Some(workers[index].load());
         }
-        PreparedCacheSelectionView {
-            workers,
-            prepared,
-            indices,
-            loads,
-            tie_seed: rand::rng().random(),
-        }
+        view.loads = Some(loads);
+        view
     }
 
     /// Recompute the baseline within this ordered subset, using only the view.
@@ -466,18 +491,31 @@ impl CacheAwarePolicy {
         view: &PreparedCacheSelectionView<'a>,
         indices: &[usize],
     ) -> PreparedCacheDecision<'a> {
-        let candidates: Vec<_> = indices
-            .iter()
-            .copied()
-            .filter(|&index| view.load(index).is_some())
-            .collect();
-        let mut rng = rand::rngs::StdRng::seed_from_u64(view.tie_seed);
+        let subset;
+        let candidates = if std::ptr::eq(indices, view.indices()) {
+            indices
+        } else {
+            subset = indices
+                .iter()
+                .copied()
+                .filter(|index| view.indices.binary_search(index).is_ok())
+                .collect::<Vec<_>>();
+            &subset
+        };
         self.evaluate_prepared_with_load(
             view.workers,
             view.prepared,
-            &candidates,
-            |index| view.load(index).expect("captured eligible candidate"),
-            |tied| (!tied.is_empty()).then(|| tied[rng.random_range(0..tied.len())]),
+            candidates,
+            |index| view.eligible_load(index),
+            |tied| match tied {
+                [] => None,
+                [only] => Some(*only),
+                _ => {
+                    let seed = *view.tie_seed.get_or_init(|| rand::rng().random());
+                    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+                    Some(tied[rng.random_range(0..tied.len())])
+                }
+            },
         )
     }
 
@@ -1121,8 +1159,8 @@ mod tests {
         for input in [None, prepared.as_ref()] {
             let mut selected = std::collections::HashSet::new();
             for seed in 0..64 {
-                let mut view = policy.selection_view(&workers, input);
-                view.tie_seed = seed;
+                let view = policy.selection_view(&workers, input);
+                view.tie_seed.set(seed).unwrap();
                 let target = policy
                     .evaluate_prepared(&view, view.indices())
                     .worker_index()
@@ -1248,6 +1286,20 @@ mod tests {
         let tied = policy.evaluate_prepared(&view, &[2, 1]);
         assert!(matches!(tied.worker_index(), Some(1 | 2)));
         assert_eq!(tied.outcome, Some("prefix_hit"));
+    }
+
+    #[test]
+    fn full_projected_pool_with_one_worker_needs_no_snapshot_or_random_seed() {
+        let (policy, workers) = cache_fixture(1, CacheAwareConfig::default());
+        let view = policy.projected_selection_view(&workers, None);
+        assert_eq!(
+            policy
+                .evaluate_prepared(&view, view.indices())
+                .worker_index(),
+            Some(0)
+        );
+        assert!(view.loads.is_none());
+        assert!(view.tie_seed.get().is_none());
     }
 
     #[test]
