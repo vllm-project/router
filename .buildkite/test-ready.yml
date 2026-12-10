@@ -3,8 +3,9 @@
 # CPU tests have no extra if. The NVIDIA smoke skips
 # when ROCM_ONLY=1, because a skipped image-build is treated as satisfied.
 # Full GSM8K is test-nightly.yml.
-# tests/python/e2e stays ignored on the CPU pytest job. kv_aware runs on
-# the H100 step below. regular-router, embeddings, and test_pd_router.py
+# General CPU tests exclude e2e. The same Python job then runs every
+# mock KV reliability acceptance case, including GDB timing.
+# GPU kv_aware runs on the H100 step below. regular-router, embeddings, and test_pd_router.py
 # are not wired to a GPU lane in this split.
 
 env:
@@ -64,12 +65,18 @@ steps:
           queue: "medium_cpu_queue_premerge"
 
       - label: ":python: Python Tests"
+        timeout_in_minutes: 25
+        env:
+          KV_RELIABILITY_ARTIFACTS: "1"
         plugins:
           - docker#v5.11.0:
               image: "$RUST_IMAGE"
               workdir: /workdir
               volumes:
                 - ".:/workdir"
+                - "/tmp/kv-reliability-$BUILDKITE_BUILD_ID:/tmp/kv-reliability"
+              add-caps:
+                - SYS_PTRACE
               environment:
                 - "CARGO_INCREMENTAL=0"
                 - "RUST_BACKTRACE=1"
@@ -78,8 +85,22 @@ steps:
                 - bash
                 - -c
                 - |
+                  source .buildkite/scripts/setup_kv_reliability.sh
                   source .buildkite/scripts/install_packages.sh python
                   pytest tests/python/ -v --ignore=tests/python/e2e -m "ready and cpu"
+                  prepare_kv_reliability
+                  pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v -n 4 \
+                    -m "not requires_gdb and not timing_sensitive" --basetemp=/tmp/kv-reliability/release \
+                    --junitxml=/tmp/kv-reliability/release/junit.xml
+                  pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v \
+                    -m "timing_sensitive and not requires_gdb" --basetemp=/tmp/kv-reliability/timing \
+                    --junitxml=/tmp/kv-reliability/timing/junit.xml
+                  prepare_kv_reliability_debug
+                  pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v \
+                    -m requires_gdb --basetemp=/tmp/kv-reliability/gdb \
+                    --junitxml=/tmp/kv-reliability/gdb/junit.xml
+        artifact_paths:
+          - "/tmp/kv-reliability-$BUILDKITE_BUILD_ID/**/*"
         agents:
           queue: "medium_cpu_queue_premerge"
 
@@ -116,6 +137,26 @@ steps:
     key: "kv-aware-hybrid-smoke"
     if: build.env("ROCM_ONLY") != "1"
     timeout_in_minutes: 60
+    # Standalone Rust integration and Python unit tests run in the ready CPU jobs.
+    source_file_dependencies:
+      - src/kv_index/
+      - src/policies/
+      - src/routers/
+      - src/config/
+      - src/core/
+      - src/backend/
+      - src/protocols/
+      - src/main.rs
+      - src/lib.rs
+      - src/server.rs
+      - src/logging.rs
+      - src/middleware.rs
+      - src/request_identity.rs
+      # vLLM/CUDA runtime versions used by this smoke.
+      - docker/Dockerfile.ci
+      - tests/python/e2e/function/kv_aware/
+      - tests/python/e2e/function/helpers/
+      - tests/python/helpers/
     mirror_hardwares: h100_1
     command: |
       bash <<'BASH'
