@@ -1,5 +1,5 @@
 use super::{
-    parser::{parse_queue, parse_usage},
+    parser::SeriesIndex,
     store::{EngineKey, Store},
     EnginePressureConfig, InvalidReason, PressureMapping, PressureStage, StageObservationConfig,
     StageSnapshot,
@@ -19,12 +19,17 @@ use std::{
 use tokio::{sync::watch, task::JoinHandle};
 
 pub struct EnginePressureRuntime {
-    config: EnginePressureConfig,
-    client: reqwest::Client,
-    store: Mutex<Store>,
+    collector: Arc<Collector>,
     started: AtomicBool,
     cancelled: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+// Tasks may retain scrape state, but never the owner of their abort handles.
+struct Collector {
+    config: EnginePressureConfig,
+    client: reqwest::Client,
+    store: Mutex<Store>,
 }
 
 struct ScrapeGroup {
@@ -38,8 +43,8 @@ impl fmt::Debug for EnginePressureRuntime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EnginePressureRuntime")
             .field("started", &self.started.load(Ordering::Acquire))
-            .field("prefill_enabled", &self.config.prefill.enabled)
-            .field("decode_enabled", &self.config.decode.enabled)
+            .field("prefill_enabled", &self.collector.config.prefill.enabled)
+            .field("decode_enabled", &self.collector.config.decode.enabled)
             .finish_non_exhaustive()
     }
 }
@@ -50,9 +55,11 @@ impl EnginePressureRuntime {
         config.validate()?;
         let (cancelled, _) = watch::channel(false);
         Ok(Arc::new(Self {
-            config,
-            client,
-            store: Mutex::new(Store::default()),
+            collector: Arc::new(Collector {
+                config,
+                client,
+                store: Mutex::new(Store::default()),
+            }),
             started: AtomicBool::new(false),
             cancelled,
             tasks: Mutex::new(Vec::new()),
@@ -60,7 +67,7 @@ impl EnginePressureRuntime {
     }
 
     pub fn config(&self, stage: PressureStage) -> &StageObservationConfig {
-        self.config.stage(stage)
+        self.collector.config.stage(stage)
     }
 
     pub fn start(self: &Arc<Self>, registry: Arc<WorkerRegistry>) {
@@ -73,7 +80,7 @@ impl EnginePressureRuntime {
                 continue;
             }
             let period = Duration::from_millis(config.poll_interval_ms);
-            let weak = Arc::downgrade(self);
+            let collector = self.collector.clone();
             let registry = registry.clone();
             let mut cancelled = self.cancelled.subscribe();
             let handle = tokio::spawn(async move {
@@ -94,13 +101,10 @@ impl EnginePressureRuntime {
                         _ = cancelled.changed() => break,
                         _ = interval.tick() => {},
                     }
-                    let Some(runtime) = weak.upgrade() else {
-                        break;
-                    };
                     tokio::select! {
                         biased;
                         _ = cancelled.changed() => break,
-                        _ = runtime.collect_round(stage, registry.clone()) => {},
+                        _ = collector.collect_round(stage, registry.clone()) => {},
                     }
                 }
             });
@@ -123,7 +127,8 @@ impl EnginePressureRuntime {
         eligible: &[usize],
         now: Instant,
     ) -> Result<StageSnapshot, InvalidReason> {
-        self.store
+        self.collector
+            .store
             .lock()
             .snapshot(stage, self.config(stage), workers, eligible, now)
     }
@@ -140,15 +145,49 @@ impl EnginePressureRuntime {
         if !config.enabled {
             return super::PressureObservation::Unknown(InvalidReason::Off);
         }
-        self.store
-            .lock()
-            .observe(key, worker, now, Duration::from_millis(config.max_age_ms))
+        self.collector.store.lock().observe(
+            key,
+            worker,
+            now,
+            Duration::from_millis(config.max_age_ms),
+        )
     }
 
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn inject_for_test(
+        &self,
+        stage: PressureStage,
+        worker: &Arc<dyn Worker>,
+        usage: f64,
+        started: Instant,
+    ) {
+        debug_assert!(super::store::stage_matches(stage, worker.as_ref()));
+        self.collector
+            .store
+            .lock()
+            .inject(stage, worker, usage, started);
+    }
+}
+
+// Keep scheduled starts inside both acceptance windows, leaving room for HTTP jitter.
+pub(super) fn source_offset(
+    config: &StageObservationConfig,
+    index: usize,
+    count: usize,
+) -> Duration {
+    let span_ms = config
+        .poll_interval_ms
+        .min(config.max_age_ms / 2)
+        .min(config.max_skew_ms / 2);
+    Duration::from_millis(span_ms * index as u64 / count as u64)
+}
+
+impl Collector {
     async fn collect_round(self: &Arc<Self>, stage: PressureStage, registry: Arc<WorkerRegistry>) {
         let workers = self.bound_workers(stage, &registry);
         self.store.lock().reconcile(stage, &workers);
-        let config = self.config(stage);
+        let config = self.config.stage(stage);
         let mut groups: BTreeMap<(String, Option<String>), Vec<PressureMapping>> = BTreeMap::new();
         for mapping in &config.mappings {
             groups
@@ -162,8 +201,7 @@ impl EnginePressureRuntime {
             .into_iter()
             .enumerate()
             .map(|(index, ((url, auth), mappings))| {
-                let offset =
-                    Duration::from_millis(config.poll_interval_ms * index as u64 / count as u64);
+                let offset = source_offset(config, index, count);
                 self.clone().collect_group(
                     stage,
                     registry.clone(),
@@ -190,7 +228,7 @@ impl EnginePressureRuntime {
     ) {
         // Spread source starts within a poll period; queued jobs never add another full delay.
         tokio::time::sleep_until(group.scheduled_start).await;
-        let config = self.config(stage);
+        let config = self.config.stage(stage);
         let started = Instant::now();
         let tickets: Vec<_> = {
             let mut store = self.store.lock();
@@ -230,14 +268,21 @@ impl EnginePressureRuntime {
         self.store
             .lock()
             .reconcile(stage, &self.bound_workers(stage, &registry));
+        let index = response.as_ref().map(|body| {
+            SeriesIndex::new(
+                body,
+                tickets.iter().map(|(mapping, _)| mapping),
+                config.collect_queue,
+            )
+        });
         for (mapping, ticket) in tickets {
-            let result = response
+            let result = index
                 .as_ref()
-                .map_err(|reason| *reason)
-                .and_then(|body| {
-                    let usage = parse_usage(body, stage, &mapping)?;
+                .map_err(|reason| **reason)
+                .and_then(|series| {
+                    let usage = series.usage(stage, &mapping)?;
                     let queue = if config.collect_queue {
-                        parse_queue(body, stage, &mapping)
+                        series.queue(stage, &mapping)
                     } else {
                         Err(InvalidReason::Off)
                     };
@@ -272,7 +317,7 @@ impl EnginePressureRuntime {
             .into_iter()
             .filter(|worker| {
                 super::store::stage_matches(stage, worker.as_ref())
-                    && self.config(stage).mappings.iter().any(|mapping| {
+                    && self.config.stage(stage).mappings.iter().any(|mapping| {
                         mapping.inference_endpoint == worker.base_url()
                             && mapping.dp_rank == worker.dp_rank()
                     })
@@ -317,19 +362,6 @@ impl EnginePressureRuntime {
             body.extend_from_slice(&chunk);
         }
         String::from_utf8(body).map_err(|_| InvalidReason::MalformedResponse)
-    }
-
-    #[cfg(all(test, feature = "cpu", feature = "ready"))]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    pub(crate) fn inject_for_test(
-        &self,
-        stage: PressureStage,
-        worker: &Arc<dyn Worker>,
-        usage: f64,
-        started: Instant,
-    ) {
-        debug_assert!(super::store::stage_matches(stage, worker.as_ref()));
-        self.store.lock().inject(stage, worker, usage, started);
     }
 }
 

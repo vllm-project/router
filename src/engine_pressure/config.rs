@@ -43,12 +43,24 @@ impl EnginePressureConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        let mut response_budget = 0;
         let mut mappings: Vec<(&PressureMapping, bool)> = Vec::new();
         for stage in [PressureStage::Prefill, PressureStage::Decode] {
             self.stage(stage)
                 .validate()
                 .map_err(|error| format!("engine_pressure.{}: {error}", stage.as_str()))?;
-            let collect_queue = self.stage(stage).collect_queue;
+            let config = self.stage(stage);
+            if config.enabled() {
+                let sources: HashSet<_> = config
+                    .mappings
+                    .iter()
+                    .map(|mapping| (&mapping.metrics_url, &mapping.auth_token_env))
+                    .collect();
+                // Stage validation bounds each factor. P and D can scrape concurrently.
+                response_budget +=
+                    sources.len().min(config.max_concurrent_scrapes) * config.max_response_bytes;
+            }
+            let collect_queue = config.collect_queue;
             for mapping in &self.stage(stage).mappings {
                 if mappings.iter().any(|(other, other_queue)| {
                     selectors_overlap(other, mapping, collect_queue || *other_queue)
@@ -60,6 +72,9 @@ impl EnginePressureConfig {
                 }
                 mappings.push((mapping, collect_queue));
             }
+        }
+        if response_budget > 64 * 1024 * 1024 {
+            return Err("engine_pressure: combined in-flight response limit exceeds 64 MiB; reduce scrape concurrency or max_response_bytes".into());
         }
         Ok(())
     }

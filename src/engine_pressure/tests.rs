@@ -1,6 +1,6 @@
 #![cfg(all(feature = "cpu", feature = "ready"))]
 
-use super::parser::parse_usage;
+use super::parser::SeriesIndex;
 use super::*;
 use crate::core::{BasicWorker, Worker, WorkerRegistry, WorkerType};
 use std::{
@@ -9,6 +9,22 @@ use std::{
     time::Duration,
 };
 use std::{sync::Arc, time::Instant};
+
+fn parse_usage(
+    body: &str,
+    stage: PressureStage,
+    mapping: &PressureMapping,
+) -> Result<f64, InvalidReason> {
+    SeriesIndex::new(body, [mapping], false).usage(stage, mapping)
+}
+
+fn parse_queue(
+    body: &str,
+    stage: PressureStage,
+    mapping: &PressureMapping,
+) -> Result<SchedulerQueue, InvalidReason> {
+    SeriesIndex::new(body, [mapping], true).queue(stage, mapping)
+}
 
 fn prefill() -> Arc<dyn Worker> {
     Arc::new(BasicWorker::new(
@@ -219,7 +235,7 @@ fn parser_requires_live_exact_identity_and_unique_series() {
 
 #[test]
 fn queue_pressure_requires_engine_scoped_integer_scheduler_counts() {
-    use crate::engine_pressure::{parser::parse_queue, store::SchedulerQueue};
+    use crate::engine_pressure::store::SchedulerQueue;
     let bind = mapping("http://d0", "http://metrics/d0");
     let stage = PressureStage::Decode;
     let series = |running: &str, waiting: &str, cap: &str| {
@@ -468,4 +484,93 @@ fn scheduler_counts_cannot_masquerade_as_occupancy_or_identity() {
             .unwrap_err()
             .contains("scheduler counts"));
     }
+}
+
+#[test]
+fn source_stagger_leaves_room_for_age_and_cross_engine_skew() {
+    use super::runtime::source_offset;
+    let mut config = StageObservationConfig {
+        poll_interval_ms: 10_000,
+        max_age_ms: 2_000,
+        max_skew_ms: 2_000,
+        ..Default::default()
+    };
+    assert_eq!(source_offset(&config, 1, 2), Duration::from_millis(500));
+    config.poll_interval_ms = 1_000;
+    config.max_skew_ms = 500;
+    assert!(source_offset(&config, 3, 4) < Duration::from_millis(500));
+    assert_eq!(source_offset(&config, 0, 4), Duration::ZERO);
+}
+
+#[test]
+fn response_budget_is_shared_by_both_active_stages() {
+    let mut config = EnginePressureConfig::default();
+    for (stage, count) in [(&mut config.prefill, 2), (&mut config.decode, 3)] {
+        stage.enabled = true;
+        stage.max_response_bytes = 16 * 1024 * 1024;
+        for i in 0..count {
+            let endpoint = format!("http://worker-{count}-{i}");
+            stage
+                .mappings
+                .push(mapping(&endpoint, &format!("{endpoint}/metrics")));
+        }
+    }
+    assert!(config.validate().unwrap_err().contains("64 MiB"));
+    config.decode.max_concurrent_scrapes = 2;
+    assert!(config.validate().is_ok());
+    config.decode.max_concurrent_scrapes = 3;
+    config.prefill.enabled = false;
+    assert!(config.validate().is_ok());
+}
+
+#[test]
+fn one_shared_exporter_keeps_matches_and_ambiguities_engine_scoped() {
+    let a = mapping("http://a", "http://exporter");
+    let mut b = mapping("http://b", "http://exporter");
+    for selector in [&mut b.usage, &mut b.identity] {
+        selector.labels.insert("engine".into(), "1".into());
+    }
+    let second = text(&b, "0.7").replace("engine=\"0\"", "engine=\"1\"");
+    let body = format!("{}{}{}", text(&a, "0.2"), second, second);
+    let index = SeriesIndex::new(&body, [&a, &b], false);
+    assert_eq!(index.usage(PressureStage::Prefill, &a), Ok(0.2));
+    assert_eq!(
+        index.usage(PressureStage::Prefill, &b),
+        Err(InvalidReason::AmbiguousSeries)
+    );
+}
+
+#[tokio::test]
+async fn dropping_last_owner_cancels_an_active_scrape() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/metrics", listener.local_addr().unwrap());
+    let worker = prefill();
+    let mut config = EnginePressureConfig::default();
+    config.prefill.enabled = true;
+    config
+        .prefill
+        .mappings
+        .push(mapping(worker.base_url(), &url));
+    let runtime = EnginePressureRuntime::new(
+        config,
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+    )
+    .unwrap();
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(worker);
+    runtime.start(registry.clone());
+    let (_connection, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let owner = Arc::downgrade(&runtime);
+    drop(runtime);
+    assert!(owner.upgrade().is_none());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while Arc::strong_count(&registry) > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }

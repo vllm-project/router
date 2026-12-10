@@ -347,7 +347,8 @@ fn pressure_candidates(
             .required_blocks(prompt_tokens)
             .ok_or("unknown_prompt_size")?;
         let original = baseline.queue.map_err(|e| e.as_str())?;
-        if original.capacity_waiting == 0 && layout.has_space(need, baseline.usage) {
+        if original.capacity_waiting == 0 && layout.can_fit(need, baseline.usage, original.running)
+        {
             return Err("original_fits");
         }
         let mut peers = Vec::new();
@@ -569,7 +570,7 @@ fn select_stage<'a>(
         // PD already supplies one immutable admission load snapshot. Any
         // alternative subset must be evaluated against this same ordered view;
         // only the actual decision becomes a commit ticket.
-        let view = cache.selection_view(&projected, prepared);
+        let view = cache.projected_selection_view(&projected, prepared);
         let mut decision = cache.evaluate_prepared(&view, view.indices());
         let mut picked = decision.worker_index()?;
         let pressure_stage = match stage {
@@ -4985,6 +4986,23 @@ mod admission_tests {
                 "decode_fit": {"usable_blocks": 35, "block_size": 128, "max_sequences": 32}
             }))
             .unwrap();
+            // The first capacity waiter has not appeared in the scrape yet.
+            for (running, expected) in [
+                (31, Err("original_fits")),
+                (32, Ok(vec![1])),
+                (33, Ok(vec![1])),
+            ] {
+                let snapshot = StageSnapshot {
+                    samples: vec![
+                        sample(4, queue(running, 0, 0), 0.2),
+                        sample(8, queue(0, 0, 0), 0.2),
+                    ],
+                };
+                assert_eq!(
+                    pressure_candidates(&config, &snapshot, 0, &[0, 1], Some(1280), |_| Some(0)),
+                    expected
+                );
+            }
             for (length, original, peer, running, waiting, booked, expected) in [
                 (Some(1280), 35, 7, 3, 0, 3, Ok(vec![1])),
                 (Some(1280), 24, 7, 3, 0, 3, Err("original_fits")),

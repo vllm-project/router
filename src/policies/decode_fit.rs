@@ -35,6 +35,12 @@ impl DecodeFit {
         required_blocks <= free_blocks
     }
 
+    /// A new request needs a scheduler slot as well as KV blocks on either worker.
+    pub fn can_fit(&self, required_blocks: usize, usage: f64, running: u64) -> bool {
+        usize::try_from(running).is_ok_and(|n| n < self.max_sequences.get())
+            && self.has_space(required_blocks, usage)
+    }
+
     /// Admit a peer only when there is a sequence slot and room for this prompt.
     /// A local dispatch absent from the engine snapshot makes its estimate stale.
     pub fn peer_can_admit(
@@ -45,13 +51,9 @@ impl DecodeFit {
         waiting: u64,
         router_in_flight: Option<usize>,
     ) -> bool {
-        let Ok(running) = usize::try_from(running) else {
-            return false;
-        };
         waiting == 0
-            && running < self.max_sequences.get()
-            && router_in_flight == Some(running)
-            && self.has_space(required_blocks, usage)
+            && self.can_fit(required_blocks, usage, running)
+            && router_in_flight.is_some_and(|local| usize::try_from(running) == Ok(local))
     }
 }
 
