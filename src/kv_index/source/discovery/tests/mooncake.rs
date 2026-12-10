@@ -61,6 +61,15 @@ fn mooncake_pool_access_comes_only_from_the_matching_operator_layout() {
 
 #[tokio::test]
 async fn mooncake_flag_binds_a_reported_rank_and_consumes_only_its_pool_events() {
+    assert_reported_mooncake_pool("http://127.0.0.1:8000", "model").await;
+}
+
+#[tokio::test]
+async fn mooncake_flag_binds_a_grpc_worker_report() {
+    assert_reported_mooncake_pool("grpc://127.0.0.1:50051", "served-model").await;
+}
+
+async fn assert_reported_mooncake_pool(worker_url: &str, layout_model: &str) {
     use crate::kv_index::{RequestHashCache, StorageTier};
     use crate::policies::TieredMatchProvider;
 
@@ -69,7 +78,7 @@ async fn mooncake_flag_binds_a_reported_rank_and_consumes_only_its_pool_events()
     publisher.bind("tcp://127.0.0.1:*").unwrap();
     supervisor.set_mooncake_endpoint(Some(publisher.get_last_endpoint().unwrap().unwrap()));
 
-    let mut report = plain_full_layout("model", "boot-0", 16);
+    let mut report = plain_full_layout(layout_model, "boot-0", 16);
     report.ranks[0].weight_version = "default".into();
     report.ranks[0].mooncake_store = Some(crate::kv_index::PoolAccess {
         data_master: "store:50051".into(),
@@ -91,7 +100,6 @@ async fn mooncake_flag_binds_a_reported_rank_and_consumes_only_its_pool_events()
         serde_json::from_value(unsupported).unwrap();
     assert!(rank_without_store.mooncake_store.is_none());
     report.ranks.push(rank_without_store);
-    let worker_url = "http://127.0.0.1:8000";
     let sockets = [layout_endpoints(), layout_endpoints()];
     let sources = sockets
         .iter()
@@ -115,13 +123,15 @@ async fn mooncake_flag_binds_a_reported_rank_and_consumes_only_its_pool_events()
             instance_id: Some("worker".into()),
             model_id: Some("model".into()),
             kv_block_size: Some(16),
+            served_model_aliases: vec!["served-model".into()],
             ..Default::default()
         }),
         Ok(sources),
         Ok(Some("model".into())),
         Ok(Some(report)),
     );
-    supervisor.install_worker(worker_url, discovery).unwrap();
+    let installed = supervisor.install_worker(worker_url, discovery).unwrap();
+    assert_eq!(&*installed.cache_key.unwrap().model, "model");
     let provider = supervisor.installed.workers.lock()[worker_url]
         .provider
         .clone();

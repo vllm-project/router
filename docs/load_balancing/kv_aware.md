@@ -22,7 +22,7 @@ The `kv_aware` policy routes requests using estimated KV prefix reuse and worker
 | KV events | Enable events with `--kv-events-config`. Keep incremental reporting and replay enabled so Router can track cache changes and recover missed events. |
 | HTTP text and chat | KV scoring uses the worker's render endpoint. Add `--enable-scale-out` if required. Simple text completions can use `/tokenize`. Router can score explicit prompt token IDs directly. |
 
-Router can derive the layout for single-group full attention with discoverable KV events, the default hash seed, and no sliding window or speculation. For hybrid attention, use [automatic layout discovery with HTTP workers](#automatic-layout-discovery-for-hybrid-attention) or [a layout file with native gRPC workers](#manual-configuration).
+Router can derive the layout for single-group full attention with discoverable KV events, the default hash seed, and no sliding window or speculation. For hybrid attention, use [automatic layout discovery](#automatic-layout-discovery-for-hybrid-attention) with workers that report their layout. Stock native gRPC workers use [a layout file](#manual-configuration).
 
 HTTP workers prepare token IDs under one shared `--prefix-preparation-timeout-ms` deadline per request (default 1000). A worker that has not answered by then is counted as `preparation_timeout` and skipped for cache scoring; if busy workers prepare slowly, raise the deadline, for example to `2000`.
 
@@ -207,11 +207,12 @@ For a manual layout, add only the fields the deployment needs.
 
 ### Mooncake Store events
 
-For vLLM 0.34 HTTP workers serving the base model, enable the
-[KV layout plugin](#automatic-layout-discovery-for-hybrid-attention)
-with the Mooncake Store connector. On Mooncake Store Master v0.3.14, publish
-raw keys and set `--kv_events_backend_id` to the same `HOST:PORT` as the
-connector's `master_server_address`.
+Enable the [KV layout plugin](#automatic-layout-discovery-for-hybrid-attention)
+on workers using `MooncakeStoreConnector`. Automatic discovery for base-model
+requests works with vLLM 0.34 HTTP workers and with native gRPC builds that
+include the Store layout in `GetKvEventSources`. On Mooncake Store Master
+v0.3.14, publish raw keys and set `--kv_events_backend_id` to the connector's
+`master_server_address`.
 
 Add one flag to your Router launch.
 
@@ -220,13 +221,16 @@ vllm-router --policy kv_aware --worker-urls http://127.0.0.1:8000 \
   --mooncake-store-events tcp://STORE_EVENT_HOST:5557
 ```
 
+For a gRPC worker that reports its layout, use `grpc://127.0.0.1:50051`
+as the worker URL. The Store flag is the same.
+
 Router starts crediting writes after it sees a matching tenant `cleared`.
 A disconnect or sequence gap requires a new `cleared`. To verify reuse in a
 test tenant, warm a prompt on one worker and repeat it on a worker with no
 local copy. Check `vllm:external_prefix_cache_hits_total` on the second worker.
 
 <details>
-<summary>Manual fallback for workers without a Store layout report</summary>
+<summary>Manual fallback for workers without a Store layout report, including stock native gRPC workers</summary>
 
 Pass `--kv-hybrid-layout layout.json` along with the Store flag. Add
 `mooncake_pools` beside `ranks` for each worker that can read the pool.

@@ -31,7 +31,7 @@ impl MooncakeRegistry {
     ) -> SourceBinding {
         let rank = binding.target.dp_rank;
         let mut pools = Self::operator_pools(sources, worker_url, rank);
-        if pools.is_empty() && !crate::backend::is_grpc_url(worker_url) {
+        if pools.is_empty() {
             if let (Some(endpoint), Some(access)) = (
                 self.endpoint.as_ref(),
                 capabilities

@@ -936,7 +936,26 @@ async fn discover_worker(
                     hash: Some(rank.hash_algorithm.clone()),
                 })
             });
+        // The layout plugin reports the served name, while GetModelInfo also
+        // exposes the checkpoint identity used as the index key.
+        let served_model_aliases: Vec<_> = model
+            .as_ref()
+            .ok()
+            .into_iter()
+            .flat_map(|model| {
+                std::iter::once(&model.served_model_name).chain(&model.served_model_aliases)
+            })
+            .filter(|name| !name.trim().is_empty())
+            .cloned()
+            .collect();
         let model_id = grpc_model_id(model);
+        let base_models = model_id
+            .as_ref()
+            .ok()
+            .into_iter()
+            .flat_map(|id| id.iter().cloned())
+            .chain(served_model_aliases.iter().cloned())
+            .collect();
         let server_info = server.map(|server| ServerInfo {
             model_id: model_id.as_ref().ok().and_then(Clone::clone),
             instance_id: (!server.instance_id.is_empty()).then_some(server.instance_id),
@@ -945,14 +964,9 @@ async fn discover_worker(
                 .effective_attention_block_size
                 .and_then(|size| u32::try_from(size).ok()),
             vllm_version: probe::parse_vllm_version(&server.engine_version),
+            served_model_aliases,
             ..Default::default()
         });
-        let base_models = model_id
-            .as_ref()
-            .ok()
-            .into_iter()
-            .flat_map(|id| id.iter().cloned())
-            .collect();
         let mut discovery =
             native_worker_discovery(worker_url, server_info, sources, model_id, layout);
         discovery.base_models = Some(base_models);
