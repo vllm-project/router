@@ -303,9 +303,9 @@ impl From<&crate::config::HealthCheckConfig> for HealthConfig {
     }
 }
 
-/// Append a health path to an HTTP worker URL, stripping any internal rank suffix.
-pub(crate) fn worker_health_url(worker_url: &str, endpoint: &str) -> String {
-    let base = crate::backend::strip_dp_suffix(worker_url).trim_end_matches('/');
+/// Append a health path to an HTTP worker's base URL.
+pub(crate) fn worker_health_url(base_url: &str, endpoint: &str) -> String {
+    let base = base_url.trim_end_matches('/');
     format!("{base}/{}", endpoint.trim_start_matches('/'))
 }
 
@@ -531,8 +531,8 @@ impl Worker for BasicWorker {
 
         let health_result: Result<(), String> = match &self.metadata.connection_mode {
             ConnectionMode::Http => {
-                let health_url =
-                    worker_health_url(self.url(), &self.metadata.health_config.endpoint);
+                let base_url = crate::backend::strip_dp_suffix(self.url());
+                let health_url = worker_health_url(base_url, &self.metadata.health_config.endpoint);
                 let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
 
                 // Use the shared client with a custom timeout for this request
@@ -1563,13 +1563,13 @@ mod tests {
     }
 
     #[test]
-    fn worker_health_url_normalizes_paths_and_dp_suffix() {
+    fn worker_health_url_preserves_the_base_path() {
         assert_eq!(
-            worker_health_url("http://worker@[::1]:8000/prefix/@2", "/readyz"),
-            "http://worker@[::1]:8000/prefix/readyz"
+            worker_health_url("http://worker@[::1]:8000/prefix@2", "/readyz"),
+            "http://worker@[::1]:8000/prefix@2/readyz"
         );
         assert_eq!(
-            worker_health_url("http://host:8000/prefix", "readyz"),
+            worker_health_url("http://host:8000/prefix/", "readyz"),
             "http://host:8000/prefix/readyz"
         );
     }

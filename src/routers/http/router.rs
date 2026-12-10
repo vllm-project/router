@@ -1501,7 +1501,7 @@ impl Router {
     /// An HTTP check applies no timeout of its own and inherits the client's
     /// `--request-timeout-secs`. A gRPC check is limited to 2 s.
     pub async fn send_health_check(&self, worker_url: &str) -> Response {
-        let health_url = if self.intra_node_data_parallel_size > 1 {
+        let base_url = if self.intra_node_data_parallel_size > 1 {
             // Need to extract the URL from "http://host:port@dp_rank"
             match dp_utils::extract_dp_rank(worker_url) {
                 Ok((worker_url_prefix, _dp_rank)) => worker_url_prefix,
@@ -1518,8 +1518,8 @@ impl Router {
             worker_url
         };
 
-        if crate::backend::is_grpc_url(health_url) {
-            return match check_grpc_health_within(health_url, Duration::from_secs(2)).await {
+        if crate::backend::is_grpc_url(base_url) {
+            return match check_grpc_health_within(base_url, Duration::from_secs(2)).await {
                 Ok(()) => StatusCode::OK.into_response(),
                 Err(e) => (StatusCode::BAD_GATEWAY, e).into_response(),
             };
@@ -1527,7 +1527,7 @@ impl Router {
 
         let request_builder = worker_get(
             &self.client,
-            &worker_health_url(health_url, &self.health_config.endpoint),
+            &worker_health_url(base_url, &self.health_config.endpoint),
             self.api_key.as_deref(),
         );
 
@@ -1540,7 +1540,7 @@ impl Router {
                     Ok(body) => (status, body).into_response(),
                     Err(e) => {
                         error!(
-                            worker_url = %health_url,
+                            worker_url = %base_url,
                             error = %e,
                             "Failed to read health response body"
                         );
@@ -1554,13 +1554,13 @@ impl Router {
             }
             Err(e) => {
                 error!(
-                    worker_url = %health_url,
+                    worker_url = %base_url,
                     error = %e,
                     "Failed to send health request to worker"
                 );
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to send request to worker {}: {}", health_url, e),
+                    format!("Failed to send request to worker {}: {}", base_url, e),
                 )
                     .into_response()
             }
@@ -3006,6 +3006,7 @@ impl Router {
             .build()
             .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
         let worker_api_key: Option<Arc<str>> = self.api_key.as_deref().map(Arc::from);
+        let base_url = crate::backend::strip_dp_suffix(worker_url);
         let mut last_health_error = String::from("none");
 
         loop {
@@ -3013,7 +3014,7 @@ impl Router {
                 let message = format!(
                     "Timeout {}s waiting for worker {} to become healthy (last health check: {}). Please set --router-worker-startup-timeout-secs (vllm_router.launch_server) or --worker-startup-timeout-secs (vllm_worker.router) to a larger value",
                     self.worker_startup_timeout_secs,
-                    health_diagnostic_target(crate::backend::strip_dp_suffix(worker_url)),
+                    health_diagnostic_target(base_url),
                     last_health_error
                 );
                 error!("{}", message);
@@ -3025,7 +3026,7 @@ impl Router {
                 // would hinge on a sub-second wall-clock bound.
                 check_grpc_health_within(worker_url, budget.probe(Duration::from_secs(2))).await
             } else {
-                let health_url = worker_health_url(worker_url, &self.health_config.endpoint);
+                let health_url = worker_health_url(base_url, &self.health_config.endpoint);
                 let target = || health_diagnostic_target(&health_url);
                 match worker_get(&client, &health_url, self.api_key.as_deref())
                     .timeout(budget.probe(health_timeout))
@@ -9441,15 +9442,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_wait_for_healthy_workers_dp_aware_dedup() {
-        // DP-aware URLs like http://host:port@0, @1, @2 should be deduplicated
-        // to a single /health check on http://host:port.
-        let (base_url, _handle) = start_healthy_mock_server("/health").await;
+        // All ranks share the same HTTP probe, including the numeric path suffix.
+        let (url, server) = start_healthy_mock_server("/prefix@42/readyz").await;
         let dp_urls: Vec<String> = (0..4)
-            .map(|rank| format!("{}@{}", base_url, rank))
+            .map(|rank| format!("{url}/prefix@42@{rank}"))
             .collect();
 
-        let result = Router::wait_for_healthy_workers(&dp_urls, 5, 1, "/health", None).await;
-        assert!(result.is_ok());
+        Router::wait_for_healthy_workers(&dp_urls, 1, 1, "/readyz", None)
+            .await
+            .expect("the startup probe must preserve /prefix@42");
+        server.abort();
     }
 
     #[tokio::test]
