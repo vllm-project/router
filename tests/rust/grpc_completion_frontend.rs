@@ -936,6 +936,104 @@ async fn grpc_completion_echo_only_stream_clears_later_frames() {
 }
 
 #[tokio::test]
+async fn grpc_completion_text_echo_with_token_ids() {
+    use axum::body::to_bytes;
+    use common::mock_vllm_rs::MockVllmRs;
+    use vllm_router_rs::config::{PolicyConfig, RouterConfig};
+    use vllm_router_rs::routers::http::router::Router;
+
+    // These IDs decode to "X" and "Y" in the fixture tokenizer.
+    let state = MockVllmRs {
+        frames: Some(vec![
+            ("X".to_string(), vec![88]),
+            ("Y".to_string(), vec![89]),
+        ]),
+        ..Default::default()
+    };
+    let model = fixture::model_fixture();
+    let worker = common::mock_vllm_rs::MockVllmRsServer::spawn_with_state(state).await;
+    let config = RouterConfig {
+        policy: PolicyConfig::KvAware {
+            router_temperature: 0.0,
+            kv_penalty_host: 0.8,
+            kv_penalty_external: 0.6,
+            kv_penalty_disk: 0.3,
+            static_kv_event_sources: Default::default(),
+        },
+        disable_circuit_breaker: true,
+        ..Default::default()
+    };
+    let context = common::create_test_context(config);
+    let router = Router::new(vec![worker.grpc_url.clone()], &context)
+        .await
+        .unwrap();
+
+    for stream in [false, true] {
+        for max_tokens in [2, 0] {
+            let request: CompletionRequest = serde_json::from_value(json!({
+                "model": model.path().to_str().unwrap(),
+                "prompt": "hello prefix",
+                "echo": true,
+                "return_token_ids": true,
+                "max_tokens": max_tokens,
+                "stream": stream,
+            }))
+            .unwrap();
+            let response = router
+                .route_typed_request(None, &request, "/v1/completions", None)
+                .await;
+            assert!(response.status().is_success());
+            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let captured = worker.captured();
+            let prompt_ids = &captured.last().unwrap().token_ids;
+            assert!(!prompt_ids.is_empty());
+            let expected_text = if max_tokens == 0 { "" } else { "XY" };
+
+            if stream {
+                let sse = std::str::from_utf8(&body).unwrap();
+                assert!(sse.trim_end().ends_with("data: [DONE]"), "{sse}");
+                let chunks: Vec<serde_json::Value> = sse
+                    .split("\n\n")
+                    .filter_map(|frame| frame.strip_prefix("data: "))
+                    .filter(|data| *data != "[DONE]")
+                    .map(|data| serde_json::from_str(data).unwrap())
+                    .collect();
+                assert_eq!(chunks.len(), 2, "{sse}");
+                let first = &chunks[0]["choices"][0];
+                let second = &chunks[1]["choices"][0];
+                assert_eq!(first["prompt_token_ids"], json!(prompt_ids));
+                assert!(first["finish_reason"].is_null(), "{sse}");
+                assert!(second["prompt_token_ids"].is_null(), "{sse}");
+                assert_eq!(second["finish_reason"], "stop");
+                let text = [first, second]
+                    .map(|choice| choice["text"].as_str().unwrap())
+                    .concat();
+                assert_eq!(text, expected_text, "{sse}");
+                if max_tokens == 0 {
+                    assert_eq!(first["token_ids"], json!([]));
+                    assert!(second["token_ids"].is_null(), "{sse}");
+                } else {
+                    assert_eq!(first["token_ids"], json!([88]));
+                    assert_eq!(second["token_ids"], json!([89]));
+                }
+            } else {
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let choice = &json["choices"][0];
+                assert_eq!(choice["text"], expected_text);
+                assert_eq!(choice["prompt_token_ids"], json!(prompt_ids));
+                let expected_ids = if max_tokens == 0 {
+                    json!([])
+                } else {
+                    json!([88, 89])
+                };
+                assert_eq!(choice["token_ids"], expected_ids);
+                assert_eq!(json["usage"]["completion_tokens"], max_tokens);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn grpc_completion_logprobs_echo_streams_per_chunk() {
     use axum::body::to_bytes;
     use common::mock_vllm_rs::{FrameLogprobs, MockVllmRs};
@@ -1905,7 +2003,9 @@ async fn grpc_completion_echo_standalone_prompt_logprobs_without_logprobs() {
     let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let choice = &json["choices"][0];
-    assert!(choice["text"].as_str().unwrap().starts_with(&echo_text));
+    let text = choice["text"].as_str().unwrap();
+    assert!(!text.is_empty());
+    assert!(!text.starts_with(&echo_text), "{text} vs {echo_text}");
     assert!(choice["logprobs"].is_null());
     let entries = choice["prompt_logprobs"].as_array().unwrap();
     assert_eq!(entries.len(), 3);
@@ -1939,7 +2039,7 @@ async fn grpc_completion_echo_standalone_prompt_logprobs_without_logprobs() {
     let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let choice = &json["choices"][0];
-    assert_eq!(choice["text"], echo_text);
+    assert_eq!(choice["text"], "");
     assert!(choice["logprobs"].is_null());
     let entries = choice["prompt_logprobs"].as_array().unwrap();
     assert_eq!(entries.len(), 3);

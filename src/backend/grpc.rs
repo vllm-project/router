@@ -1104,6 +1104,8 @@ async fn stream_openai(
         want_prompt_logprobs && echo,
         as_token_ids,
     );
+    // Token-ID replies carry the prompt in `prompt_token_ids`.
+    let echo_text = echo_text.filter(|_| !emit_token_ids);
     let header_stages = stages.clone();
     let stages_on = crate::backend::stages_enabled();
     let (tx, rx) = mpsc::unbounded_channel::<Result<String, std::io::Error>>();
@@ -2009,6 +2011,7 @@ fn completion_choice_parts(
     Option<PromptLogprobs>,
     Option<Vec<u32>>,
 ) {
+    let echo_text = echo_text.filter(|_| !emit_token_ids);
     // `max_tokens: 0` answers with the prompt only (or nothing without echo)
     // and drops the single token the engine had to generate.
     if echo_only {
@@ -3174,7 +3177,7 @@ mod tests {
         sequence.logprobs.top_logprobs = vec![None];
         sequence.logprobs.text_offset = vec![2];
 
-        // Echo: prompt text and prompt logprobs come first.
+        // Echo with token IDs: prompt logprobs come first.
         let (text, logprobs, field_prompt_logprobs, token_ids) = completion_choice_parts(
             &sequence,
             Some("hi"),
@@ -3185,7 +3188,7 @@ mod tests {
             Some(&prompt_logprobs_array),
             true,
         );
-        assert_eq!(text, "hi world");
+        assert_eq!(text, " world");
         let logprobs = logprobs.unwrap();
         assert_eq!(logprobs.tokens, vec!["token_id:1", "token_id:8"]);
         assert_eq!(logprobs.token_logprobs, vec![None, Some(-0.5)]);
@@ -3204,7 +3207,7 @@ mod tests {
             Some(&prompt_logprobs_array),
             true,
         );
-        assert_eq!(text, "hi");
+        assert_eq!(text, "");
         let logprobs = logprobs.unwrap();
         assert_eq!(logprobs.tokens, prompt_logprobs.tokens);
         assert_eq!(logprobs.token_logprobs, prompt_logprobs.token_logprobs);
@@ -3259,7 +3262,7 @@ mod tests {
             Some(&prompt_logprobs_array),
             true,
         );
-        assert_eq!(text, "hi world");
+        assert_eq!(text, " world");
         assert!(logprobs.is_none());
         assert_eq!(field_prompt_logprobs.unwrap(), prompt_logprobs_array);
 
@@ -3274,7 +3277,7 @@ mod tests {
             Some(&prompt_logprobs_array),
             true,
         );
-        assert_eq!(text, "hi");
+        assert_eq!(text, "");
         assert!(logprobs.is_none());
         assert_eq!(field_prompt_logprobs.unwrap(), prompt_logprobs_array);
     }
