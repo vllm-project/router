@@ -1623,7 +1623,7 @@ impl KvAwarePolicy {
                 let additional = match stage {
                     WorkStage::Prefill if !matches.is_empty() => {
                         let prefix = prefix_estimate(&candidate, &params);
-                        if tracks_prediction && placement.is_some() {
+                        if tracks_prediction {
                             predicted_cached_tokens = Some(prefix.predicted_cached_tokens);
                         }
                         prefix.remaining_work(tokens.len())
