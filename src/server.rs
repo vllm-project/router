@@ -211,10 +211,12 @@ async fn kv_prefetch(
     let host = extract_host_from_base_url(&base_url);
 
     // 端口参数与 UCM 侧 yaml 的 prefetch_http.base_port / tp_size 对齐,可用环境变量覆盖
-    let base_port: u32 = std::env::var("UCM_PREFETCH_BASE_PORT")
+    let default_base_port: u32 = std::env::var("UCM_PREFETCH_BASE_PORT")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(6997);
+    // 同机多实例时每个实例的 prefetch_http.base_port 不同,按选中的 worker 查表
+    let base_port = resolve_prefetch_base_port(&base_url, default_base_port);
     let tp_size: u32 = std::env::var("UCM_PREFETCH_TP_SIZE")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -309,6 +311,42 @@ fn extract_host_from_base_url(base_url: &str) -> String {
         .rsplit_once(':')
         .map(|(h, _)| h.to_string())
         .unwrap_or_else(|| no_scheme.to_string())
+}
+
+/// Resolve the UCM prefetch base port for the selected prefill worker.
+///
+/// Several vLLM instances can share one node, so a single global
+/// `UCM_PREFETCH_BASE_PORT` cannot address them. `UCM_PREFETCH_BASE_PORT_MAP`
+/// maps a worker address (`host:port`, bare `port`, or the full base URL) to
+/// that instance's `prefetch_http.base_port`, e.g.:
+/// `UCM_PREFETCH_BASE_PORT_MAP=7101=6997,7102=7001,7103=7005,7104=7009`
+fn resolve_prefetch_base_port(worker_base_url: &str, default_port: u32) -> u32 {
+    let map = match std::env::var("UCM_PREFETCH_BASE_PORT_MAP") {
+        Ok(value) if !value.trim().is_empty() => value,
+        _ => return default_port,
+    };
+    let no_scheme = worker_base_url
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
+    let port = no_scheme.rsplit_once(':').map(|(_, p)| p).unwrap_or("");
+    for entry in map.split([',', ';']) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = entry.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        let Ok(base) = value.parse::<u32>() else {
+            continue;
+        };
+        if key == no_scheme || key == format!("http://{no_scheme}") || key == port {
+            return base;
+        }
+    }
+    default_port
 }
 
 /// Transparent proxy handler for unmatched routes
