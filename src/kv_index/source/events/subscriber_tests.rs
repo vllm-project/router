@@ -2,6 +2,8 @@
 
 #![cfg(all(test, feature = "cpu", feature = "ready"))]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::*;
 use crate::kv_index::source::binding::tests::{qwen35_payload, qwen_index};
 use crate::kv_index::source::test_support::{event_payload, full_binding, full_store, gpu_remove};
@@ -245,7 +247,7 @@ async fn sustained_live_burst_lets_other_tasks_run() {
     let ctx = Arc::new(zmq::Context::new());
     let publisher = ctx.socket(zmq::XPUB).unwrap();
     publisher.set_linger(0).unwrap();
-    publisher.set_sndhwm(FRAMES as i32).unwrap();
+    publisher.set_sndhwm((FRAMES * 2) as i32).unwrap();
     // Inproc sends land in the subscriber's queue without an I/O thread.
     let endpoint = "inproc://live-burst-fairness";
     publisher.bind(endpoint).unwrap();
@@ -255,7 +257,7 @@ async fn sustained_live_burst_lets_other_tasks_run() {
         pub_endpoint: endpoint.into(),
         replay_endpoint: None,
         topic: "kv".into(),
-        hwm: Some(FRAMES as i32),
+        hwm: Some((FRAMES * 2) as i32),
     };
     let (tx, mut signals) = mpsc::channel(FRAMES);
     let _handle = spawn_observer(source, ctx.clone(), tx);
@@ -268,31 +270,68 @@ async fn sustained_live_burst_lets_other_tasks_run() {
     .expect("observer did not subscribe");
 
     // Every clear emits one signal, so the other task wakes on the first frame.
-    let other = tokio::spawn(async move {
-        let (mut seen, mut turns) = (0, 0);
-        while seen < FRAMES {
-            let received = signals.recv_many(&mut Vec::new(), FRAMES).await;
-            assert_ne!(received, 0, "observer stopped during the burst");
-            seen += received;
-            turns += 1;
+    let seen = Arc::new(AtomicUsize::new(0));
+    let other = tokio::spawn({
+        let seen = seen.clone();
+        async move {
+            let mut turns = 0;
+            while seen.load(Ordering::Relaxed) < FRAMES {
+                let received = signals.recv_many(&mut Vec::new(), FRAMES).await;
+                assert_ne!(received, 0, "observer stopped during the burst");
+                seen.fetch_add(received, Ordering::Relaxed);
+                turns += 1;
+            }
+            turns
         }
-        turns
     });
     // No await while sending: the whole burst is ready before the observer runs.
     let clear = batch_payload(&[KVEvent::AllBlocksCleared(Default::default())]);
     for seq in 0..FRAMES as i64 {
         publisher
-            .send_multipart([b"kv".as_slice(), &seq.to_be_bytes(), &clear], 0)
-            .unwrap();
+            .send_multipart(
+                [b"kv".as_slice(), &seq.to_be_bytes(), &clear],
+                zmq::DONTWAIT,
+            )
+            .expect("inproc publisher send must not block or drop");
     }
-    let turns = tokio::time::timeout(Duration::from_secs(5), other)
-        .await
-        .expect("burst was not fully received")
-        .unwrap();
+    let Ok(turns) = tokio::time::timeout(Duration::from_secs(5), other).await else {
+        panic!(
+            "burst was not fully received: {}/{FRAMES}",
+            seen.load(Ordering::Relaxed)
+        );
+    };
+    let turns = turns.unwrap();
+    assert_eq!(seen.load(Ordering::Relaxed), FRAMES);
     assert!(
         turns > 1,
         "the burst ran to completion before another task got a turn"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn frames_slower_than_max_hold_each_yield() {
+    let turns = Arc::new(AtomicUsize::new(0));
+    let other = tokio::spawn({
+        let turns = turns.clone();
+        async move {
+            loop {
+                turns.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    let mut pacer = HoldPacer::new();
+    for frame in 0..8 {
+        let before = turns.load(Ordering::Relaxed);
+        // A frame whose decode and index update outlast the cap.
+        std::thread::sleep(MAX_HOLD + Duration::from_millis(1));
+        pacer.frame_applied().await;
+        assert!(
+            turns.load(Ordering::Relaxed) > before,
+            "frame {frame} kept the worker past MAX_HOLD"
+        );
+    }
+    other.abort();
 }
 
 #[tokio::test]
