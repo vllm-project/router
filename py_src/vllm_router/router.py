@@ -89,6 +89,8 @@ class Router:
             served it, in front of a stateless policy. Default: 'off'
         session_affinity_ttl_secs: Idle seconds before a hard session pin is
             forgotten (1-31536000). Default: 7200
+        prefix_preparation_timeout_ms: Milliseconds to wait for HTTP workers to
+            prepare token IDs for cache_aware and kv_aware (1-60000). Default: 1000
         pd_kv_events: Static prefill KV sources as URL=ENDPOINT[,ENDPOINT...],
             one entry per worker. Endpoints are ordered by DP rank; block size is 16.
             Requires PD mode and a kv_aware prefill policy. Default: []

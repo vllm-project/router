@@ -33,6 +33,7 @@ struct TargetRegistration {
 pub(super) struct PdKvState {
     client: reqwest::Client,
     api_key: Option<String>,
+    prefix_preparation_timeout: Duration,
     supervisor: KvIndexSupervisor,
     registry: Option<Arc<WorkerRegistry>>,
     prefill_policy: Option<Arc<dyn LoadBalancingPolicy>>,
@@ -60,6 +61,7 @@ impl PdKvState {
     pub(super) async fn start(
         client: reqwest::Client,
         api_key: Option<String>,
+        prefix_preparation_timeout: Duration,
         sources: HashMap<String, crate::config::types::PdKvEventSources>,
         connector: KvConnector,
         pairs: HashMap<String, Vec<String>>,
@@ -78,6 +80,7 @@ impl PdKvState {
                 .collect()
         });
         state.api_key = api_key;
+        state.prefix_preparation_timeout = prefix_preparation_timeout;
         state.allow_hybrid_layouts = allow_hybrid_layouts;
         state.render_images = render_images;
         state.nixl_decode_replay = connector == KvConnector::Nixl;
@@ -122,6 +125,9 @@ impl PdKvState {
         Self {
             client,
             api_key: None,
+            prefix_preparation_timeout: Duration::from_millis(
+                crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
+            ),
             supervisor,
             registry: None,
             prefill_policy: None,
@@ -428,7 +434,7 @@ impl PdKvState {
                     route,
                     headers,
                     self.api_key.as_deref(),
-                    Duration::from_secs(1),
+                    self.prefix_preparation_timeout,
                     self.render_images,
                 )
                 .await
@@ -872,7 +878,7 @@ mod kv_input_tests {
                 inputs[&base].prompts.as_deref(),
                 Some([vec![7, 8, 9]].as_slice())
             );
-            let work = kv_aware_ops(policy.as_ref())
+            let work = &kv_aware_ops(policy.as_ref())
                 .unwrap()
                 .estimate_prefill_work(
                     &[(workers[0].as_ref(), &[vec![7, 8, 9]], true)],
@@ -1090,7 +1096,7 @@ mod kv_input_tests {
                 .await;
             tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
-                    let work = ops.estimate_prefill_work(
+                    let work = &ops.estimate_prefill_work(
                         &[(workers[0].as_ref(), std::slice::from_ref(&tokens), true)],
                         &mut PromptHashes::new(),
                     )[0];
@@ -1232,6 +1238,7 @@ mod kv_input_tests {
         let state = PdKvState::start(
             reqwest::Client::new(),
             None,
+            Duration::from_millis(crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS),
             HashMap::from([
                 (p_base.clone(), prefill_publisher.static_source("m")),
                 (d_base.clone(), decode_publisher.static_source("m")),
