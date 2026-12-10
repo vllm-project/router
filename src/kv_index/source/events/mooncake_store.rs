@@ -35,12 +35,10 @@ const CLEAR_WARN_INTERVAL: Duration = Duration::from_secs(60);
 
 struct StoreEvent {
     event_type: EventType,
-    backend_id: String,
-    tenant_id: String,
-    object_key: Option<String>,
-    medium: Option<String>,
+    fields: EventFields,
 }
 
+#[derive(Clone, Copy)]
 enum EventType {
     Stored,
     Removed,
@@ -77,13 +75,7 @@ impl WireEvent {
                 return None;
             }
         };
-        Some(StoreEvent {
-            event_type,
-            backend_id: fields.backend_id,
-            tenant_id: fields.tenant_id,
-            object_key: fields.object_key,
-            medium: fields.medium,
-        })
+        Some(StoreEvent { event_type, fields })
     }
 }
 
@@ -373,7 +365,12 @@ impl MooncakeKvEventAdapter {
             let gap = expected.is_some_and(|next| seq > next);
             if gap {
                 record_event("sequence_gap");
-                adapter.invalidate_gap();
+                adapter.invalidate();
+                if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                {
+                    metrics::gauge!("vllm_router_mooncake_last_gap_timestamp_seconds")
+                        .set(now.as_secs_f64());
+                }
                 tracing::warn!("Mooncake event sequence gap; waiting for a tenant clear");
             }
             *expected = Some(seq + 1);
@@ -382,7 +379,7 @@ impl MooncakeKvEventAdapter {
                 Err(error) => {
                     record_event("invalid_batch");
                     if !gap {
-                        adapter.invalidate_gap();
+                        adapter.invalidate();
                     }
                     tracing::warn!(%error, "invalid Mooncake event batch; waiting for a tenant clear");
                     continue;
@@ -391,14 +388,6 @@ impl MooncakeKvEventAdapter {
             adapter.apply(seq, events.into_iter().filter_map(WireEvent::into_event));
         }
         true
-    }
-
-    fn invalidate_gap(&self) {
-        self.invalidate();
-        if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-            metrics::gauge!("vllm_router_mooncake_last_gap_timestamp_seconds")
-                .set(now.as_secs_f64());
-        }
     }
 
     fn invalidate(&self) {
@@ -419,19 +408,40 @@ impl MooncakeKvEventAdapter {
     }
 
     fn apply(&self, seq: u64, events: impl IntoIterator<Item = StoreEvent>) {
-        let events = events.into_iter().collect::<Vec<_>>();
+        let events = events
+            .into_iter()
+            .filter_map(|event| {
+                let medium = match (event.event_type, event.fields.medium.as_deref()) {
+                    (EventType::Cleared, _) => 0,
+                    (_, Some("cpu")) => RAM,
+                    (_, Some("disk")) => DISK,
+                    (kind, medium) => {
+                        static WARN_UNKNOWN: std::sync::Once = std::sync::Once::new();
+                        record_event("unknown_medium");
+                        WARN_UNKNOWN.call_once(|| {
+                            tracing::warn!(?medium, "Mooncake Store reported an unknown medium");
+                        });
+                        if matches!(kind, EventType::Stored) {
+                            return None;
+                        }
+                        RAM | DISK
+                    }
+                };
+                Some((event, medium))
+            })
+            .collect::<Vec<_>>();
         if events.is_empty() {
             return;
         }
         let mut state = self.state.lock();
-        for event in events
+        for (event, _) in events
             .iter()
-            .filter(|event| matches!(event.event_type, EventType::Cleared))
+            .filter(|(event, _)| matches!(event.event_type, EventType::Cleared))
         {
             if let Some(cleared) = state
                 .tenant_clears
-                .get_mut(&event.backend_id)
-                .and_then(|tenants| tenants.get_mut(&event.tenant_id))
+                .get_mut(&event.fields.backend_id)
+                .and_then(|tenants| tenants.get_mut(&event.fields.tenant_id))
             {
                 *cleared = true;
             }
@@ -439,9 +449,9 @@ impl MooncakeKvEventAdapter {
         for (source, chunks) in &mut state.sources {
             let mut events = events
                 .iter()
-                .filter(|event| {
-                    event.backend_id == source.access.backend_id
-                        && event.tenant_id == source.access.tenant_id
+                .filter(|(event, _)| {
+                    event.fields.backend_id == source.access.backend_id
+                        && event.fields.tenant_id == source.access.tenant_id
                 })
                 .peekable();
             if events.peek().is_none() {
@@ -454,7 +464,7 @@ impl MooncakeKvEventAdapter {
                 &source.control,
                 |state, batch| {
                     let mut withdrawn = false;
-                    for event in events {
+                    for (event, medium) in events {
                         if matches!(event.event_type, EventType::Cleared) {
                             batch.clear_owner_exact(&source.owner);
                             chunks.clear();
@@ -465,7 +475,7 @@ impl MooncakeKvEventAdapter {
                             );
                             state.reset(None, true);
                         } else if state.visible() {
-                            match source.apply_object(chunks, batch, event) {
+                            match source.apply_object(chunks, batch, event, *medium) {
                                 Ok(removed) => withdrawn |= removed,
                                 Err(()) => {
                                     record_event("invalid_object_event");
@@ -515,15 +525,10 @@ impl PoolSource {
         chunks: &mut ChunkCoverage,
         batch: &mut IndexBatch<'_>,
         event: &StoreEvent,
+        medium: u8,
     ) -> Result<bool, ()> {
         let stored = matches!(event.event_type, EventType::Stored);
-        let medium = match event.medium.as_deref() {
-            Some("cpu") => RAM,
-            Some("disk") => DISK,
-            _ if stored => return Ok(false),
-            _ => RAM | DISK,
-        };
-        let key = event.object_key.as_deref().ok_or(())?;
+        let key = event.fields.object_key.as_deref().ok_or(())?;
         let Some((prefix, suffix)) = key.rsplit_once('@') else {
             return Ok(false);
         };
@@ -542,13 +547,6 @@ impl PoolSource {
             tracing::debug!("ignoring a Mooncake key outside the connector's hash format");
             return Ok(false);
         };
-        if medium == RAM | DISK {
-            tracing::debug!(
-                medium = ?event.medium,
-                group = group.group_idx,
-                "withdrawing Mooncake object with unknown medium"
-            );
-        }
         let id = (group.group_idx, hash);
         if !chunks.contains_key(&id) {
             if !stored {
@@ -654,39 +652,28 @@ mod tests {
     use super::*;
     use crate::kv_index::layout::{CacheGroup, GroupRule, PoolGroup};
     use crate::kv_index::routing_provider::WorkerLayoutGrant;
+    use crate::kv_index::source::test_support::full_attention_pool;
     use crate::kv_index::{RequestHashCache, RoutableTarget, SourceBinding};
     use std::sync::atomic::AtomicBool;
 
-    impl SourceBinding {
-        pub(in crate::kv_index) fn with_pool_access(mut self, source: Arc<PoolSource>) -> Self {
-            assert!(self.accepts_pool(&source.access));
-            self.pool_access.push(source);
-            self
-        }
-    }
-
     fn access(chunk_tokens: u32) -> PoolAccess {
-        PoolAccess {
-            data_master: "pool:50051".into(),
-            backend_id: "test".into(),
-            tenant_id: "tenant".into(),
-            allow_mixed_media: true,
-            groups: vec![PoolGroup {
-                group_idx: 0,
-                chunk_tokens,
-                object_prefixes: vec!["a@".into(), "b@".into()],
-            }],
-        }
+        let mut pool = full_attention_pool("pool:50051", "tenant", 0, chunk_tokens);
+        pool.backend_id = "test".into();
+        pool.allow_mixed_media = true;
+        pool.groups[0].object_prefixes = vec!["a@".into(), "b@".into()];
+        pool
     }
 
     fn event(kind: EventType, prefix: &str, hash: SequenceHash, medium: &str) -> StoreEvent {
         let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
         StoreEvent {
             event_type: kind,
-            backend_id: "test".into(),
-            tenant_id: "tenant".into(),
-            object_key: Some(format!("{prefix}@{hex}")),
-            medium: Some(medium.into()),
+            fields: EventFields {
+                backend_id: "test".into(),
+                tenant_id: "tenant".into(),
+                object_key: Some(format!("{prefix}@{hex}")),
+                medium: Some(medium.into()),
+            },
         }
     }
 
@@ -879,7 +866,7 @@ mod tests {
             .register(layout, Arc::new(KvBlockIndexer::new()), None, 32)
             .unwrap();
         let mut unrelated_clear = clear();
-        unrelated_clear.tenant_id = "another-tenant".into();
+        unrelated_clear.fields.tenant_id = "another-tenant".into();
         adapter.apply(3, vec![unrelated_clear, store()]);
         assert_eq!(new_pool.control.generation(), 0);
         adapter.apply(4, vec![clear(), store()]);
@@ -1077,10 +1064,8 @@ mod tests {
         // A new medium leaves known replicas readable, while a removal with
         // an unknown medium must withdraw credit for the affected object.
         let future_store = event(EventType::Stored, "b", keys[1], "other");
-        let keyless_store = StoreEvent {
-            object_key: None,
-            ..event(EventType::Stored, "b", keys[1], "other")
-        };
+        let mut keyless_store = event(EventType::Stored, "b", keys[1], "other");
+        keyless_store.fields.object_key = None;
         adapter.apply(6, [future_store, keyless_store]);
         assert!(proofs.iter().all(|proof| !proof.is_revoked()));
         assert_eq!(

@@ -246,16 +246,9 @@ impl PdRequestContext<'_> {
         }
     }
 
-    pub(super) fn decode_pool_credits(&self) -> Option<&HashMap<String, u64>> {
+    pub(super) fn validated_decode_prices(&self) -> Option<&ValidatedWorkPrices<'_>> {
         match self.decode_pricing {
-            Some(StagePricing::Validated(prices)) => prices.decode_pool_credits(),
-            _ => None,
-        }
-    }
-
-    pub(super) fn marginal_decode_context(&self) -> Option<&HashMap<String, u64>> {
-        match self.decode_pricing {
-            Some(StagePricing::Validated(prices)) => Some(prices.tokens()),
+            Some(StagePricing::Validated(prices)) => Some(prices),
             _ => None,
         }
     }

@@ -359,10 +359,10 @@ fn select_stage(
         let decode_prices = if !decode_tokens_known {
             None
         } else {
-            context.marginal_decode_context().filter(|prices| {
+            context.validated_decode_prices().filter(|prices| {
                 projected
                     .iter()
-                    .all(|worker| prices.contains_key(worker.url()))
+                    .all(|worker| prices.tokens().contains_key(worker.url()))
             })
         };
         decode_prices_used = decode_prices.is_some();
@@ -371,8 +371,8 @@ fn select_stage(
             context.affinity_key.as_ref(),
             context.lora_name,
             context.cache_salt,
-            decode_prices,
-            context.decode_pool_credits(),
+            decode_prices.map(|prices| prices.tokens()),
+            decode_prices.and_then(|prices| prices.decode_pool_credits()),
         )?;
         (
             pick.index,
@@ -486,8 +486,8 @@ fn select_stage(
             Stage::Decode => {
                 let additional = if decode_prices_used {
                     context
-                        .marginal_decode_context()
-                        .and_then(|prices| prices.get(worker.url()))
+                        .validated_decode_prices()
+                        .and_then(|prices| prices.tokens().get(worker.url()))
                         .copied()
                         .unwrap_or(0)
                 } else {

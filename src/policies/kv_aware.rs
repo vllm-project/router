@@ -277,8 +277,15 @@ impl PdWorkPrices {
             };
             let mut additional = price.input_tokens;
             let proofs = self.evidence.get(&price.target).into_iter().flatten();
+            let pin = |include_pool| {
+                pin_credit(
+                    proofs
+                        .clone()
+                        .filter(|proof| include_pool || !proof.is_pool()),
+                )
+            };
             if price.decode_pool_credit != 0 {
-                if let Some(guards) = pin_credit(proofs.clone()) {
+                if let Some(guards) = pin(true) {
                     pins.extend(guards);
                     decode_pool_credits.insert(url.clone(), price.decode_pool_credit);
                     tokens.insert(url.clone(), price.additional_tokens);
@@ -290,24 +297,22 @@ impl PdWorkPrices {
             if price.additional_tokens < price.input_tokens || has_prediction {
                 let include_pool = has_prediction
                     || price.local_additional_tokens != Some(price.additional_tokens);
-                if let Some(guards) = pin_credit(
-                    proofs
-                        .clone()
-                        .filter(|proof| include_pool || !proof.is_pool()),
-                ) {
+                if let Some(guards) = pin(include_pool) {
                     pins.extend(guards);
                     additional = price.additional_tokens;
                 } else {
                     if has_prediction {
                         discarded_predictions.insert(url.as_str());
                     }
-                    if let Some(local) = price
-                        .local_additional_tokens
-                        .filter(|&local| include_pool && local < price.input_tokens)
-                    {
-                        if let Some(guards) = pin_credit(proofs.filter(|proof| !proof.is_pool())) {
-                            pins.extend(guards);
-                            additional = local;
+                    if include_pool {
+                        if let Some(local) = price
+                            .local_additional_tokens
+                            .filter(|&local| local < price.input_tokens)
+                        {
+                            if let Some(guards) = pin(false) {
+                                pins.extend(guards);
+                                additional = local;
+                            }
                         }
                     }
                 }

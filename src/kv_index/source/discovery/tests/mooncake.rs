@@ -1,6 +1,7 @@
 #![cfg(all(test, feature = "cpu", feature = "ready"))]
 
 use super::*;
+use crate::kv_index::source::test_support::full_attention_pool;
 
 #[tokio::test]
 async fn mooncake_pool_access_comes_only_from_the_matching_operator_layout() {
@@ -96,17 +97,7 @@ async fn assert_reported_mooncake_pool(worker_url: &str, layout_model: &str) {
 
     let mut report = plain_full_layout(layout_model, "boot-0", 16);
     report.ranks[0].weight_version = "default".into();
-    report.ranks[0].mooncake_store = Some(crate::kv_index::PoolAccess {
-        data_master: "store:50051".into(),
-        backend_id: "store:50051".into(),
-        tenant_id: "tenant-a".into(),
-        allow_mixed_media: false,
-        groups: vec![crate::kv_index::PoolGroup {
-            group_idx: 0,
-            chunk_tokens: 16,
-            object_prefixes: vec!["model@".into()],
-        }],
-    });
+    report.ranks[0].mooncake_store = Some(full_attention_pool("store:50051", "tenant-a", 0, 16));
     let mut rank_without_store = report.ranks[0].clone();
     rank_without_store.rank = 1;
     rank_without_store.publisher_topic = Some("boot-1".into());
@@ -238,17 +229,8 @@ fn mooncake_pool_chunks_must_align_to_the_verified_rank_layout() {
         1024,
     )
     .unwrap();
-    let mut access = crate::kv_index::PoolAccess {
-        data_master: "master".into(),
-        backend_id: "pool".into(),
-        tenant_id: "default".into(),
-        allow_mixed_media: false,
-        groups: vec![crate::kv_index::PoolGroup {
-            group_idx: 3,
-            chunk_tokens: 32,
-            object_prefixes: vec!["model@".into()],
-        }],
-    };
+    let mut access = full_attention_pool("master", "default", 3, 32);
+    access.backend_id = "pool".into();
     assert!(binding.accepts_pool(&access));
     for invalid in [0, 8, 48, 128] {
         access.groups[0].chunk_tokens = invalid;
@@ -311,9 +293,7 @@ async fn mooncake_pool_proof_expires_with_the_worker_layout() {
     use crate::kv_index::source::binding::SourceLease;
     use crate::kv_index::source::events::mooncake_store::MooncakeKvEventAdapter;
     use crate::kv_index::source::test_support::full_binding;
-    use crate::kv_index::{
-        PlacementEvidence, PlacementPinError, PoolAccess, PoolGroup, RequestHashCache, StorageTier,
-    };
+    use crate::kv_index::{PlacementEvidence, PlacementPinError, RequestHashCache, StorageTier};
     use crate::policies::TieredMatchProvider;
 
     let context = Arc::new(zmq::Context::new());
@@ -333,17 +313,8 @@ async fn mooncake_pool_proof_expires_with_the_worker_layout() {
         16,
     )
     .with_source_binding(SourceLease::new(lifecycle.active.clone()));
-    let access = PoolAccess {
-        data_master: "pool:50051".into(),
-        backend_id: "pool".into(),
-        tenant_id: "default".into(),
-        allow_mixed_media: false,
-        groups: vec![PoolGroup {
-            group_idx: 0,
-            chunk_tokens: 16,
-            object_prefixes: vec!["model@".into()],
-        }],
-    };
+    let mut access = full_attention_pool("pool:50051", "default", 0, 16);
+    access.backend_id = "pool".into();
     let adapter = MooncakeKvEventAdapter::start(&endpoint, context.clone(), [&access]).unwrap();
     let pool = adapter
         .register(access, rank.index.clone(), None, 32)

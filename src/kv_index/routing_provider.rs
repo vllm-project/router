@@ -130,7 +130,7 @@ impl SharedPrefixLookup {
 }
 
 impl SourceBinding {
-    pub(in crate::kv_index) fn plain_attention_match(&self) -> bool {
+    fn plain_attention_match(&self) -> bool {
         self.groups.len() == 1
             && self.groups[0].kind == crate::kv_index::GroupRule::FullAttention
             && !self.partial_hash_hits

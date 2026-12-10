@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use crate::kv_index::layout::{full_attention_matches, GroupRule, PoolAccess};
+use crate::kv_index::layout::{GroupRule, PoolAccess};
 use crate::kv_index::routing_provider::WorkerLayoutGrant;
 use crate::kv_index::storage::PageTiers;
 use crate::kv_index::types::TierBits;
@@ -181,35 +181,16 @@ impl SourceBinding {
                         }
                     })
                     .collect::<Vec<_>>();
-                if self.plain_attention_match() {
-                    let mut matches = full_attention_matches(
-                        &self.target,
-                        &self.groups[0],
-                        pages.into_iter().next().unwrap(),
-                        unit,
-                        block_size,
-                        cap as u64,
-                    );
-                    // Mooncake independently finds a Store prefix before
-                    // deducting already-computed local GPU tokens.
-                    for hit in &mut matches {
-                        hit.tier = tier;
-                        hit.segments.retain(|&(start, _)| start == 0);
-                    }
-                    matches.retain(|hit| !hit.segments.is_empty());
-                    pool_hits.extend(matches);
-                } else {
-                    let (tokens, _) = self.credit_for_pages(&pages, cap, self.replay_tokens);
-                    let Ok(blocks) = u32::try_from(tokens / u64::from(block_size)) else {
-                        continue;
-                    };
-                    if blocks != 0 {
-                        pool_hits.push(TierMatch {
-                            target: self.target.clone(),
-                            tier,
-                            segments: vec![(0, blocks)],
-                        });
-                    }
+                let (tokens, _) = self.credit_for_pages(&pages, cap, self.replay_tokens);
+                let Ok(blocks) = u32::try_from(tokens / u64::from(block_size)) else {
+                    continue;
+                };
+                if blocks != 0 {
+                    pool_hits.push(TierMatch {
+                        target: self.target.clone(),
+                        tier,
+                        segments: vec![(0, blocks)],
+                    });
                 }
             }
             // A disk-assisted restore can use the same pool's RAM prefix.
