@@ -224,11 +224,14 @@ async fn kv_prefetch(
         .collect();
 
     // 没有 token_ids 时,选路只能依赖 header(consistent_hash)或文本前缀;
-    // 此时仍要求 session 头,避免空哈希键恒落同一副本的静默退化。
-    if token_ids.is_none() && !request_headers.contains_key("x-session-id") {
+    // 没有 token_ids/prompt/messages 时,选路只能依赖 header;此时仍要求
+    // session 头,避免空哈希键恒落同一副本的静默退化。
+    let has_route_input =
+        token_ids.is_some() || prompt_text.is_some() || body.get("messages").is_some();
+    if !has_route_input && !request_headers.contains_key("x-session-id") {
         return (
             StatusCode::BAD_REQUEST,
-            "'x-session-id' header is required for KV prefetch routing (or pass 'token_ids')",
+            "'x-session-id' header is required for KV prefetch routing (or pass 'token_ids'/'prompt'/'messages')",
         )
             .into_response();
     }
@@ -253,10 +256,50 @@ async fn kv_prefetch(
     } else {
         state.context.policy_registry.get_default_policy()
     };
+
+    // 选路输入:显式 token_ids 直接构造;prompt/messages 走与推理相同的
+    // /render 路径(chat template / tokenize)取 token ids,保证前缀树 key 一致。
+    let token_inputs: Option<WorkerTokenInputs> = if let Some(ids) = token_ids.as_deref() {
+        let prompts: Arc<[Vec<u32>]> = Arc::from(vec![ids.to_vec()]);
+        let mut inputs = WorkerTokenInputs::new();
+        for worker in &workers {
+            inputs.insert(worker.base_url().to_string(), prompts.clone());
+        }
+        Some(inputs)
+    } else if prompt_text.is_some() || body.get("messages").is_some() {
+        let route = if body.get("messages").is_some() {
+            "/v1/chat/completions"
+        } else {
+            "/v1/completions"
+        };
+        let urls: Vec<String> = workers
+            .iter()
+            .map(|worker| worker.base_url().to_string())
+            .collect();
+        let results = crate::backend::preprocess::prepare_http_token_inputs(
+            &state.context.client,
+            urls,
+            &body,
+            route,
+            Some(&headers),
+            state.context.router_config.api_key.as_deref(),
+            Duration::from_secs(1),
+            false,
+        )
+        .await;
+        let inputs: WorkerTokenInputs = results
+            .into_iter()
+            .filter_map(|(base, result)| result.ok().map(|input| (base, input.prompts)))
+            .collect();
+        (!inputs.is_empty()).then_some(inputs)
+    } else {
+        None
+    };
+
     let idx = match select_prefetch_worker(
         policy.as_ref(),
         &workers,
-        token_ids.as_deref(),
+        token_inputs.as_ref(),
         prompt_text,
         model,
         &request_headers,
@@ -372,29 +415,24 @@ async fn kv_prefetch(
 
 /// Select a worker for `/kv/prefetch`.
 ///
-/// `token_ids` is the exact selection input used by PD inference: cache-aware
-/// builds the same token-id prefix keys and scores the same tree, so a prefetch
-/// with the same tokens lands on the worker that will serve the request.
-/// `prompt` is a text-only approximation for callers that cannot provide tokens.
-/// Everything else (consistent_hash, load-based policies) falls back to headers.
+/// `token_inputs` is the exact selection input used by PD inference: cache-aware
+/// scores the same token-id prefix tree, so a prefetch with the same tokens
+/// lands on the worker that will serve the request. `prompt` is a text-only
+/// approximation for callers that cannot provide tokens. Everything else
+/// (consistent_hash, load-based policies) falls back to headers.
 fn select_prefetch_worker(
     policy: &dyn LoadBalancingPolicy,
     workers: &[Arc<dyn Worker>],
-    token_ids: Option<&[u32]>,
+    token_inputs: Option<&WorkerTokenInputs>,
     prompt: Option<&str>,
     model: Option<&str>,
     headers: &RequestHeaders,
 ) -> Option<usize> {
-    if let (Some(ids), Some(cache)) = (
-        token_ids,
+    if let (Some(inputs), Some(cache)) = (
+        token_inputs,
         policy.as_any().downcast_ref::<CacheAwarePolicy>(),
     ) {
-        let prompts: Arc<[Vec<u32>]> = Arc::from(vec![ids.to_vec()]);
-        let mut inputs = WorkerTokenInputs::new();
-        for worker in workers {
-            inputs.insert(worker.base_url().to_string(), prompts.clone());
-        }
-        let prepared = policy.prepare_cache_selection(workers, &inputs, model, None, None);
+        let prepared = policy.prepare_cache_selection(workers, inputs, model, None, None);
         if let Some(idx) = cache.select_prepared(workers, prepared.as_ref(), "prefill") {
             return Some(idx);
         }
