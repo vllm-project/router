@@ -87,6 +87,18 @@ impl WireEvent {
     }
 }
 
+fn decode_batch(payload: &[u8]) -> Result<Vec<WireEvent>, rmp_serde::decode::Error> {
+    let mut decoder = rmp_serde::Deserializer::new(std::io::Cursor::new(payload));
+    let (_, events, _): (serde::de::IgnoredAny, Vec<WireEvent>, serde::de::IgnoredAny) =
+        Deserialize::deserialize(&mut decoder)?;
+    if decoder.position() != payload.len() as u64 {
+        return Err(rmp_serde::decode::Error::Syntax(
+            "trailing bytes after Mooncake event batch".into(),
+        ));
+    }
+    Ok(events)
+}
+
 fn record_event(result: &'static str) {
     metrics::counter!("vllm_router_mooncake_events_total", "result" => result).increment(1);
 }
@@ -301,7 +313,9 @@ impl MooncakeKvEventAdapter {
                     biased;
                     _ = checks.tick() => {
                         if let Some(adapter) = adapter.upgrade() {
-                            adapter.state.lock().warn_if_waiting();
+                            let mut state = adapter.state.lock();
+                            state.report_coverage();
+                            state.warn_if_waiting();
                         }
                         continue;
                     },
@@ -356,33 +370,35 @@ impl MooncakeKvEventAdapter {
             if expected.is_some_and(|next| seq < next) {
                 return false;
             }
-            if expected.is_some_and(|next| seq > next) {
+            let gap = expected.is_some_and(|next| seq > next);
+            if gap {
                 record_event("sequence_gap");
-                if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                {
-                    metrics::gauge!("vllm_router_mooncake_last_gap_timestamp_seconds")
-                        .set(now.as_secs_f64());
-                }
-                adapter.invalidate();
+                adapter.invalidate_gap();
                 tracing::warn!("Mooncake event sequence gap; waiting for a tenant clear");
             }
             *expected = Some(seq + 1);
-            let events = match rmp_serde::from_slice::<(
-                serde::de::IgnoredAny,
-                Vec<WireEvent>,
-                serde::de::IgnoredAny,
-            )>(payload)
-            {
-                Ok((_, events, _)) => events,
+            let events = match decode_batch(payload) {
+                Ok(events) => events,
                 Err(error) => {
                     record_event("invalid_batch");
-                    tracing::warn!(%error, "invalid Mooncake event batch");
-                    return false;
+                    if !gap {
+                        adapter.invalidate_gap();
+                    }
+                    tracing::warn!(%error, "invalid Mooncake event batch; waiting for a tenant clear");
+                    continue;
                 }
             };
             adapter.apply(seq, events.into_iter().filter_map(WireEvent::into_event));
         }
         true
+    }
+
+    fn invalidate_gap(&self) {
+        self.invalidate();
+        if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            metrics::gauge!("vllm_router_mooncake_last_gap_timestamp_seconds")
+                .set(now.as_secs_f64());
+        }
     }
 
     fn invalidate(&self) {
@@ -400,7 +416,6 @@ impl MooncakeKvEventAdapter {
                 *chunks = HashMap::new();
             }
         }
-        state.report_coverage();
     }
 
     fn apply(&self, seq: u64, events: impl IntoIterator<Item = StoreEvent>) {
@@ -470,7 +485,6 @@ impl MooncakeKvEventAdapter {
                 },
             );
         }
-        state.report_coverage();
     }
 }
 
@@ -502,6 +516,13 @@ impl PoolSource {
         batch: &mut IndexBatch<'_>,
         event: &StoreEvent,
     ) -> Result<bool, ()> {
+        let stored = matches!(event.event_type, EventType::Stored);
+        let medium = match event.medium.as_deref() {
+            Some("cpu") => RAM,
+            Some("disk") => DISK,
+            _ if stored => return Ok(false),
+            _ => RAM | DISK,
+        };
         let key = event.object_key.as_deref().ok_or(())?;
         let Some((prefix, suffix)) = key.rsplit_once('@') else {
             return Ok(false);
@@ -521,20 +542,13 @@ impl PoolSource {
             tracing::debug!("ignoring a Mooncake key outside the connector's hash format");
             return Ok(false);
         };
-        let stored = matches!(event.event_type, EventType::Stored);
-        let (stored, medium) = match event.medium.as_deref() {
-            Some("cpu") => (stored, RAM),
-            Some("disk") => (stored, DISK),
-            // The key is known. Withdraw all media for this object only.
-            medium => {
-                tracing::debug!(
-                    ?medium,
-                    group = group.group_idx,
-                    "withdrawing Mooncake object with unknown medium"
-                );
-                (false, RAM | DISK)
-            }
-        };
+        if medium == RAM | DISK {
+            tracing::debug!(
+                medium = ?event.medium,
+                group = group.group_idx,
+                "withdrawing Mooncake object with unknown medium"
+            );
+        }
         let id = (group.group_idx, hash);
         if !chunks.contains_key(&id) {
             if !stored {
@@ -709,11 +723,16 @@ mod tests {
                 "object_key": object_key, "medium": "cpu",
             })
         };
-        let send = |seq: u64, events: Vec<serde_json::Value>| {
-            let payload = rmp_serde::to_vec_named(&(0.0, events, None::<u32>)).unwrap();
+        let send_payload = |seq: u64, payload: &[u8]| {
             publisher
-                .send_multipart([&b""[..], &seq.to_be_bytes(), &payload], 0)
+                .send_multipart([&b""[..], &seq.to_be_bytes(), payload], 0)
                 .unwrap();
+        };
+        let encode = |events: Vec<serde_json::Value>| {
+            rmp_serde::to_vec_named(&(0.0, events, None::<u32>)).unwrap()
+        };
+        let send = |seq: u64, events: Vec<serde_json::Value>| {
+            send_payload(seq, &encode(events));
         };
         let timeout = Duration::from_secs(3);
         tokio::time::timeout(timeout, async {
@@ -760,6 +779,24 @@ mod tests {
         wait_for_hit(false).await;
         send(7, vec![event("cleared", None), event("stored", Some(&key))]);
         wait_for_hit(true).await;
+
+        send_payload(8, &[0xc1]);
+        wait_for_hit(false).await;
+        send(9, vec![event("stored", Some(&key))]);
+        send(
+            10,
+            vec![event("cleared", None), event("stored", Some(&key))],
+        );
+        wait_for_hit(true).await;
+
+        let clear_and_store = || vec![event("cleared", None), event("stored", Some(&key))];
+        let mut trailing = encode(clear_and_store());
+        trailing.push(0xc1);
+        send_payload(11, &trailing);
+        wait_for_hit(false).await;
+        send(12, clear_and_store());
+        wait_for_hit(true).await;
+        assert_eq!(publisher.recv_bytes(zmq::DONTWAIT), Err(zmq::Error::EAGAIN));
     }
 
     #[tokio::test]
@@ -790,6 +827,8 @@ mod tests {
             };
             waiting(2);
             first.apply(1, [event(EventType::Cleared, "", [0; 32], "")]);
+            waiting(2);
+            first.state.lock().report_coverage();
             waiting(1);
             drop(first);
             waiting(1);
@@ -1034,12 +1073,24 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].tier, StorageTier::Disk);
 
-        // Unknown media revoke this object. Restoring it alone recovers the hit.
         let proofs = cache.placement.take().unwrap();
-        adapter.apply(6, vec![event(EventType::Removed, "b", keys[1], "other")]);
+        // A new medium leaves known replicas readable, while a removal with
+        // an unknown medium must withdraw credit for the affected object.
+        let future_store = event(EventType::Stored, "b", keys[1], "other");
+        let keyless_store = StoreEvent {
+            object_key: None,
+            ..event(EventType::Stored, "b", keys[1], "other")
+        };
+        adapter.apply(6, [future_store, keyless_store]);
+        assert!(proofs.iter().all(|proof| !proof.is_revoked()));
+        assert_eq!(
+            query(&mut RequestHashCache::default())[0].tier,
+            StorageTier::Disk
+        );
+        adapter.apply(7, vec![event(EventType::Removed, "b", keys[1], "other")]);
         assert!(proofs.iter().all(|proof| proof.is_revoked()));
         assert!(query(&mut RequestHashCache::default()).is_empty());
-        adapter.apply(7, vec![event(EventType::Stored, "b", keys[1], "cpu")]);
+        adapter.apply(8, vec![event(EventType::Stored, "b", keys[1], "cpu")]);
         let hits = query(&mut RequestHashCache::default());
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].tier, StorageTier::External);
@@ -1049,7 +1100,7 @@ mod tests {
         const LONG_PROMPT: [u32; 65] = [7; 65];
         let long_keys = binding.keys.generate_block_keys(&LONG_PROMPT);
         adapter.apply(
-            8,
+            9,
             vec![
                 event(EventType::Removed, "a", keys[0], "cpu"),
                 event(EventType::Stored, "a", long_keys[2], "cpu"),

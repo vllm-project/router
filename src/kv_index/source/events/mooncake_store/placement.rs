@@ -213,15 +213,21 @@ impl SourceBinding {
                 }
             }
             // A disk-assisted restore can use the same pool's RAM prefix.
-            if source.access.allow_mixed_media && pool_hits.len() == 2 {
-                let (ram, disk) = pool_hits.split_at_mut(1);
-                let ram_end = ram[0].segments[0].1;
-                let tail = &mut disk[0];
-                if tail.segments[0].1 <= ram_end {
-                    pool_hits.pop();
-                } else {
-                    tail.segments[0].0 = ram_end;
-                    tail.tier = StorageTier::StoreDiskContinuation;
+            if let [ram, disk] = pool_hits.as_mut_slice() {
+                match (ram.segments.as_slice(), disk.segments.as_mut_slice()) {
+                    ([(0, ram_end)], [tail @ (0, _)])
+                        if source.access.allow_mixed_media
+                            && ram.tier == StorageTier::External
+                            && disk.tier == StorageTier::Disk =>
+                    {
+                        if tail.1 <= *ram_end {
+                            pool_hits.pop();
+                        } else {
+                            tail.0 = *ram_end;
+                            disk.tier = StorageTier::StoreDiskContinuation;
+                        }
+                    }
+                    _ => {}
                 }
             }
             if !pool_hits.is_empty() {

@@ -8,13 +8,13 @@ impl ConfigValidator {
     /// Validate a complete router configuration
     pub fn validate(config: &RouterConfig) -> ConfigResult<()> {
         if let Some(endpoint) = &config.mooncake_store_events {
-            if endpoint.trim() != endpoint
+            if !endpoint.starts_with("tcp://")
+                || endpoint
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '@')
                 || !url::Url::parse(endpoint).is_ok_and(|url| {
-                    url.scheme() == "tcp"
-                        && url.host_str().is_some_and(|host| host != "*")
+                    url.host_str().is_some_and(|host| host != "*")
                         && url.port().is_some_and(|port| port != 0)
-                        && url.username().is_empty()
-                        && url.password().is_none()
                         && url.path().is_empty()
                         && url.query().is_none()
                         && url.fragment().is_none()
@@ -1216,11 +1216,15 @@ mod tests {
         }
         for invalid in [
             "",
+            "TCP://mooncake-master:5557",
             "http://mooncake-master:5557",
             "tcp://mooncake-master",
             "tcp://mooncake-master:0",
             "tcp://*:5557",
+            "tcp://@mooncake-master:5557",
+            "tcp://mooncake-master:5557/",
             "tcp://mooncake-master:5557/events",
+            "tcp://mooncake-master:\t5557",
         ] {
             config.mooncake_store_events = Some(invalid.into());
             let error = ConfigValidator::validate(&config).unwrap_err();
