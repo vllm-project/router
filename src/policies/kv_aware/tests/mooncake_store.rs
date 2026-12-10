@@ -159,7 +159,10 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
         .prepare_decode_prices(&stage_inputs, &mut hashes, false)
         .unwrap();
     assert_eq!(plan.prefill_tokens[0], Some(26));
-    assert_eq!(single_plan.prefill_tokens[0], Some(13));
+    assert_eq!(
+        policy.candidate_views(all_workers, &single_plan)[0].prefill_tokens,
+        Some(13)
+    );
     assert_eq!(
         single_plan.prediction_at(0, None).unwrap().cached_tokens(),
         Some(32)
@@ -203,8 +206,8 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     plan.discard_revoked_credit();
     single_plan.discard_revoked_credit();
     assert_eq!(plan.prefill_tokens[0], Some(34));
-    assert_eq!(single_plan.prefill_tokens[0], None);
     let view = policy.candidate_views(all_workers, &single_plan);
+    assert_eq!(view[0].prefill_tokens, None);
     let prefix = prefix_estimate(&view[0], &policy.params);
     assert_eq!(prefix.remaining_work(33), 17);
     assert_eq!(

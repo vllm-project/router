@@ -1369,24 +1369,28 @@ struct SelectionPlan {
     prefill_tokens: Vec<Option<u64>>,
     prediction_shapes: Vec<PredictionShape>,
     placement: Vec<PlacementEvidence>,
-    local_only: HashMap<usize, LocalSelection>,
+    store: HashMap<usize, StoreSelection>,
     has_tokens: bool,
 }
 
-struct LocalSelection {
-    hits: Vec<TierMatch>,
-    prefill_tokens: Option<u64>,
+struct StoreSelection {
+    local_hits: Vec<TierMatch>,
+    local_prefill_tokens: Option<u64>,
+    mixed_prefix: Option<PrefixEstimate>,
 }
 
 #[derive(Clone, Copy)]
 enum PredictionShape {
     Unavailable,
-    /// A mixed Store restore can price and predict the single prompt before selection.
-    Single(Option<u64>),
+    Single,
     MultiPrompt,
 }
 
 impl SelectionPlan {
+    fn mixed_prefix(&self, position: usize) -> Option<&PrefixEstimate> {
+        self.store.get(&position)?.mixed_prefix.as_ref()
+    }
+
     fn prediction_at(
         &self,
         position: usize,
@@ -1395,16 +1399,18 @@ impl SelectionPlan {
         let target = &self.bindings[position].target;
         match self.prediction_shapes[position] {
             PredictionShape::Unavailable => None,
-            PredictionShape::Single(precomputed)
+            PredictionShape::Single
                 if self.placement.iter().any(|proof| proof.target() == target) =>
             {
                 Some(KvRoutePrediction::Single {
                     target: target.clone(),
-                    cached_tokens: precomputed
-                        .or_else(|| prefix.map(|p| p.predicted_cached_tokens))?,
+                    cached_tokens: self
+                        .mixed_prefix(position)
+                        .or(prefix)?
+                        .predicted_cached_tokens,
                 })
             }
-            PredictionShape::Single(_) => None,
+            PredictionShape::Single => None,
             PredictionShape::MultiPrompt => Some(KvRoutePrediction::MultiPrompt {
                 target: target.clone(),
             }),
@@ -1425,25 +1431,18 @@ impl SelectionPlan {
             };
             if self.grouped[position].is_empty()
                 && self.prefill_tokens[position].is_none()
-                && !matches!(self.prediction_shapes[position], PredictionShape::Single(_))
+                && !matches!(self.prediction_shapes[position], PredictionShape::Single)
             {
                 continue;
             }
             crate::metrics::RouterMetrics::record_kv_placement_lookup("credit_revoked");
-            if let Some(local) = self
-                .local_only
-                .remove(&position)
-                .filter(|_| only_pool_revoked)
-            {
-                self.grouped[position] = local.hits;
-                self.prefill_tokens[position] = local.prefill_tokens;
-                if let PredictionShape::Single(cached) = &mut self.prediction_shapes[position] {
-                    *cached = None;
-                }
+            if let Some(store) = self.store.remove(&position).filter(|_| only_pool_revoked) {
+                self.grouped[position] = store.local_hits;
+                self.prefill_tokens[position] = store.local_prefill_tokens;
             } else {
                 self.grouped[position].clear();
                 self.prefill_tokens[position] = None;
-                if matches!(self.prediction_shapes[position], PredictionShape::Single(_)) {
+                if matches!(self.prediction_shapes[position], PredictionShape::Single) {
                     self.prediction_shapes[position] = PredictionShape::Unavailable;
                 }
             }
@@ -2084,7 +2083,7 @@ impl KvAwarePolicy {
                     prefill_tokens: vec![None; count],
                     prediction_shapes: vec![PredictionShape::Unavailable; count],
                     placement: Vec::new(),
-                    local_only: HashMap::new(),
+                    store: HashMap::new(),
                     has_tokens: max_known_input > 0,
                 }
             } else {
@@ -2443,7 +2442,7 @@ impl KvAwarePolicy {
                 prefill_tokens: vec![None; size],
                 prediction_shapes: vec![PredictionShape::Unavailable; size],
                 placement: Vec::new(),
-                local_only: HashMap::new(),
+                store: HashMap::new(),
                 has_tokens,
             });
         }
@@ -2452,7 +2451,7 @@ impl KvAwarePolicy {
         let mut input_tokens = Vec::with_capacity(bindings.len());
         let mut prefill_tokens = Vec::with_capacity(bindings.len());
         let mut prediction_shapes = Vec::with_capacity(bindings.len());
-        let mut local_only = HashMap::new();
+        let mut store = HashMap::new();
         for (position, ((binding, prompts), &worker_index)) in
             bindings.iter().zip(prompts).zip(&healthy).enumerate()
         {
@@ -2461,7 +2460,6 @@ impl KvAwarePolicy {
             let mut local_prefill = 0u64;
             let mut has_pool = false;
             let mut single_matches = Vec::new();
-            let mut single_store_prefix = None;
             let prediction_eligible = observe
                 && has_tokens
                 && prompts.len() == 1
@@ -2503,37 +2501,35 @@ impl KvAwarePolicy {
                         input_tokens: ids.len(),
                         prefill_tokens: None,
                     };
+                    let estimate = || {
+                        prefix_estimate_with_store(
+                            &candidate,
+                            &params,
+                            &matches.store_disk_continuations,
+                        )
+                    };
                     if prompts.len() == 1 {
-                        if !matches.store_disk_continuations.is_empty() {
-                            single_store_prefix = Some(prefix_estimate_with_store(
-                                &candidate,
-                                &params,
-                                &matches.store_disk_continuations,
-                            ));
-                        }
+                        let mixed_prefix =
+                            (!matches.store_disk_continuations.is_empty()).then(estimate);
                         let MatchLookup {
                             hits,
                             local_only: local,
                             ..
                         } = matches.into_owned();
                         single_matches = hits;
-                        if let Some(hits) = local {
-                            local_only.insert(
+                        if let Some(local_hits) = local {
+                            store.insert(
                                 position,
-                                LocalSelection {
-                                    hits,
-                                    prefill_tokens: None,
+                                StoreSelection {
+                                    local_hits,
+                                    local_prefill_tokens: None,
+                                    mixed_prefix,
                                 },
                             );
                         }
                         continue;
                     }
-                    let additional = prefix_estimate_with_store(
-                        &candidate,
-                        &params,
-                        &matches.store_disk_continuations,
-                    )
-                    .remaining_work(ids.len());
+                    let additional = estimate().remaining_work(ids.len());
                     has_pool |= matches.local_only.is_some();
                     let local = matches.local_only.as_ref().map_or(additional, |hits| {
                         request_prefill_tokens(
@@ -2554,27 +2550,20 @@ impl KvAwarePolicy {
             prediction_shapes.push(if prompts.len() > 1 {
                 PredictionShape::MultiPrompt
             } else if prediction_eligible {
-                PredictionShape::Single(
-                    single_store_prefix
-                        .as_ref()
-                        .map(|prefix| prefix.predicted_cached_tokens),
-                )
+                PredictionShape::Single
             } else {
                 PredictionShape::Unavailable
             });
             grouped.push(single_matches);
             input_tokens.push(total_input);
-            prefill_tokens.push(
-                single_store_prefix
-                    .map(|prefix| prefix.remaining_work(total_input))
-                    .or_else(|| (has_tokens && prompts.len() > 1).then_some(total_prefill)),
-            );
+            prefill_tokens.push((has_tokens && prompts.len() > 1).then_some(total_prefill));
             if has_pool {
-                local_only.insert(
+                store.insert(
                     position,
-                    LocalSelection {
-                        hits: Vec::new(),
-                        prefill_tokens: Some(local_prefill),
+                    StoreSelection {
+                        local_hits: Vec::new(),
+                        local_prefill_tokens: Some(local_prefill),
+                        mixed_prefix: None,
                     },
                 );
             }
@@ -2587,7 +2576,7 @@ impl KvAwarePolicy {
             prefill_tokens,
             prediction_shapes,
             placement: query_cache.hashes.placement.unwrap_or_default(),
-            local_only,
+            store,
             has_tokens,
         })
     }
@@ -2613,7 +2602,10 @@ impl KvAwarePolicy {
                     matches,
                     load,
                     input_tokens: plan.input_tokens[position],
-                    prefill_tokens: plan.prefill_tokens[position],
+                    prefill_tokens: plan
+                        .mixed_prefix(position)
+                        .map(|prefix| prefix.remaining_work(plan.input_tokens[position]))
+                        .or(plan.prefill_tokens[position]),
                 }
             })
             .collect()

@@ -148,10 +148,13 @@ impl SourceBinding {
             };
             let fine_grained =
                 self.partial_hash_hits && self.supports_partial_store_restore(&source.access);
-            let mut pool_hits = Vec::new();
+            let (mut ram_end, mut disk_end) = (0, 0);
             // Compare a RAM-only restore with a disk-assisted restore. A pool
             // page in RAM can satisfy a chunk in either plan.
-            for tier in [StorageTier::External, StorageTier::Disk] {
+            for (tier, end) in [
+                (StorageTier::External, &mut ram_end),
+                (StorageTier::Disk, &mut disk_end),
+            ] {
                 let pages = self
                     .groups
                     .iter()
@@ -208,45 +211,36 @@ impl SourceBinding {
                     })
                     .collect::<Vec<_>>();
                 let (tokens, _) = self.credit_for_pages(&pages, cap, self.replay_tokens);
-                let Ok(blocks) = u32::try_from(tokens / u64::from(block_size)) else {
-                    continue;
-                };
-                if blocks != 0 {
-                    pool_hits.push(TierMatch {
-                        target: self.target.clone(),
-                        tier,
-                        segments: vec![(0, blocks)],
-                    });
-                }
+                *end = u32::try_from(tokens / u64::from(block_size)).unwrap_or_default();
             }
             // A disk-assisted restore can use the same pool's RAM prefix.
-            if let [ram, disk] = pool_hits.as_slice() {
-                match (ram.segments.as_slice(), disk.segments.as_slice()) {
-                    ([(0, ram_end)], [(0, disk_end)])
-                        if source.access.allow_mixed_media
-                            && ram.tier == StorageTier::External
-                            && disk.tier == StorageTier::Disk =>
-                    {
-                        if disk_end > ram_end {
-                            matches
-                                .store_disk_continuations
-                                .push(StoreDiskContinuation {
-                                    ram_end: *ram_end,
-                                    disk_end: *disk_end,
-                                });
-                        }
-                        pool_hits.pop();
-                    }
-                    _ => {}
+            if source.access.allow_mixed_media && ram_end != 0 {
+                if disk_end > ram_end {
+                    matches
+                        .store_disk_continuations
+                        .push(StoreDiskContinuation { ram_end, disk_end });
                 }
+                disk_end = 0;
             }
-            if !pool_hits.is_empty() {
+            if ram_end != 0 || disk_end != 0 {
                 proofs.push(PlacementEvidence::new(
                     pool.snapshot.clone(),
                     source.control.clone(),
                     self.binding.clone(),
                 ));
-                matches.hits.extend(pool_hits);
+                matches.hits.extend(
+                    [
+                        (StorageTier::External, ram_end),
+                        (StorageTier::Disk, disk_end),
+                    ]
+                    .into_iter()
+                    .filter(|&(_, end)| end != 0)
+                    .map(|(tier, end)| TierMatch {
+                        target: self.target.clone(),
+                        tier,
+                        segments: vec![(0, end)],
+                    }),
+                );
             }
         }
         (matches, proofs)

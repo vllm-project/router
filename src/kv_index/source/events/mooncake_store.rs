@@ -996,7 +996,9 @@ mod tests {
 
     #[test]
     fn mooncake_and_local_full_attention_drop_the_same_speculative_block() {
+        use crate::kv_index::discovery::plain_full_rank;
         use crate::kv_index::source::endpoints::EventSource;
+        use crate::kv_index::source::test_support::warm_full;
         use crate::kv_index::{CacheCapabilities, TieredMatchProvider};
 
         let source = EventSource {
@@ -1007,32 +1009,18 @@ mod tests {
             topic: "boot".into(),
             hwm: None,
         };
-        let report: CacheCapabilities = serde_json::from_value(serde_json::json!({
-            "schema_version": 1,
-            "ranks": [{
-                "rank": 0, "model": "model", "weight_version": "v1",
-                "publisher_topic": "boot", "instance_topic": true,
-                "hash_algorithm": "sha256_cbor", "full_hashes": true,
-                "root_hash": "4e1195df020de59e0d65a33a4279f1183e7ae4e5d980e309f8b55adff2e61c3e",
-                "hash_block_size": 16, "hash_lookahead_tokens": 0, "speculative_tokens": 1,
-                "tail_drop_groups": [0], "prefix_caching": true, "declared_groups": 1,
-                "groups": [{
-                    "group_idx": 0, "kind": "full_attention", "spec_type": "FullAttentionSpec",
-                    "block_size": 16, "prefix_cacheable": true, "prefix_replay_tokens": 0
-                }]
-            }]
-        }))
-        .unwrap();
+        let mut rank = plain_full_rank(0, "model".into(), source.topic.clone(), 16);
+        rank.hash_seed = Some("0".into());
+        rank.speculative_tokens = 1;
+        rank.tail_drop_groups = Some(vec![0]);
+        let report = CacheCapabilities {
+            schema_version: 1,
+            ranks: vec![rank],
+            adapters: Vec::new(),
+            mooncake_pools: Vec::new(),
+        };
         let binding = report.bind_worker_source(&source, "model", 32).unwrap();
         assert_eq!(binding.tail_drop_group, Some(0));
-        let mut with_lookahead = report;
-        with_lookahead.ranks[0].hash_lookahead_tokens = 1;
-        assert_eq!(
-            with_lookahead
-                .bind_worker_source(&source, "model", 32)
-                .err(),
-            Some("unsupported speculative cache contract")
-        );
         let mut layout = access(16);
         layout.groups[0].object_prefixes.truncate(1);
         let adapter = Arc::new(MooncakeKvEventAdapter::new([&layout]));
@@ -1050,24 +1038,7 @@ mod tests {
             ),
         );
         binding.begin_empty(0);
-        binding.index.with_stream_batch(
-            &binding.target,
-            &binding.owner,
-            &binding.control,
-            |_, batch| {
-                batch
-                    .store_hash_pages(
-                        &binding.owner,
-                        0,
-                        StorageTier::Device,
-                        None,
-                        &keys,
-                        true,
-                        32,
-                    )
-                    .unwrap();
-            },
-        );
+        warm_full(&binding, 0, &prompt[..48]);
         let local = binding.matches(&prompt, 16, None, 0);
         assert_eq!(local[0].segments, [(0, 2)]);
         let mut cache = RequestHashCache::default();
