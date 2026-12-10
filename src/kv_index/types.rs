@@ -81,8 +81,6 @@ pub enum StorageTier {
     HostPinned,
     Disk,
     External,
-    /// A disk tail whose preceding Store RAM prefix was proved by the same pool.
-    StoreDiskContinuation,
 }
 
 impl StorageTier {
@@ -93,7 +91,6 @@ impl StorageTier {
             Self::HostPinned => 1,
             Self::Disk => 2,
             Self::External => 3,
-            Self::StoreDiskContinuation => 4,
         }
     }
 

@@ -42,6 +42,7 @@ pub use source::events::decode::decode_batch;
 pub use source::events::event_stream::{
     EventStream, EventSubscriberHandle, StreamError, StreamLease,
 };
+pub(crate) use source::events::mooncake_store::StoreDiskContinuation;
 pub use source::SourceError;
 pub use storage::KvBlockIndexer;
 pub use types::{

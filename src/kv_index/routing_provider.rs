@@ -6,7 +6,9 @@ use crate::kv_index::source::binding::{PlacementSnapshot, SourceLease};
 use crate::kv_index::storage::source_transaction::StreamControl;
 use crate::kv_index::storage::{GroupPages, PageQuery, PageTiers, SourceReadGuard};
 use crate::kv_index::SourceBinding;
-use crate::kv_index::{KvBlockIndexer, ResidencyOwner, RoutableTarget, TierMatch};
+use crate::kv_index::{
+    KvBlockIndexer, ResidencyOwner, RoutableTarget, StoreDiskContinuation, TierMatch,
+};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,13 +87,14 @@ pub trait TieredMatchProvider: Send + Sync {
 pub struct MatchLookup {
     pub(crate) hits: Vec<TierMatch>,
     pub(crate) local_only: Option<Vec<TierMatch>>,
+    pub(crate) store_disk_continuations: Vec<StoreDiskContinuation>,
 }
 
 impl From<Vec<TierMatch>> for MatchLookup {
     fn from(hits: Vec<TierMatch>) -> Self {
         Self {
             hits,
-            local_only: None,
+            ..Self::default()
         }
     }
 }

@@ -10,6 +10,31 @@ use crate::kv_index::{
     MatchLookup, PlacementEvidence, RequestHashCache, SourceBinding, StorageTier, TierMatch,
 };
 
+/// A RAM prefix and disk tail proved together by one Store pool snapshot.
+#[derive(Clone, Copy)]
+pub(crate) struct StoreDiskContinuation {
+    pub(crate) ram_end: u32,
+    pub(crate) disk_end: u32,
+}
+
+impl StoreDiskContinuation {
+    pub(crate) fn after_device(
+        self,
+        device_blocks: u32,
+        ram_credit: f64,
+        disk_credit: f64,
+    ) -> (u32, f64) {
+        let ram_blocks = self.ram_end.saturating_sub(device_blocks);
+        let disk_blocks = self
+            .disk_end
+            .saturating_sub(self.ram_end.max(device_blocks));
+        (
+            self.disk_end.saturating_sub(device_blocks),
+            f64::from(ram_blocks) * ram_credit + f64::from(disk_blocks) * disk_credit,
+        )
+    }
+}
+
 impl SourceBinding {
     /// A Store chunk must align to this rank's verified hash and group layout.
     pub(crate) fn accepts_pool(&self, access: &PoolAccess) -> bool {
@@ -55,15 +80,15 @@ impl SourceBinding {
     pub(in crate::kv_index) fn append_pool_matches(
         &self,
         mut local: Vec<TierMatch>,
-        (hits, proofs): (Vec<TierMatch>, Vec<PlacementEvidence>),
+        (mut pool, proofs): (MatchLookup, Vec<PlacementEvidence>),
         worker_layout: WorkerLayoutGrant,
         cache: &mut RequestHashCache<'_>,
     ) -> MatchLookup {
-        if hits.is_empty() {
+        if pool.hits.is_empty() {
             return local.into();
         }
         let local_only = Some(local.clone());
-        local.extend(hits);
+        local.append(&mut pool.hits);
         if let Some(evidence) = &mut cache.placement {
             evidence.extend(
                 proofs
@@ -74,6 +99,7 @@ impl SourceBinding {
         MatchLookup {
             hits: local,
             local_only,
+            ..pool
         }
     }
 
@@ -84,7 +110,7 @@ impl SourceBinding {
         block_size: u32,
         namespace: Option<&str>,
         cache: &mut RequestHashCache<'a>,
-    ) -> (Vec<TierMatch>, Vec<PlacementEvidence>) {
+    ) -> (MatchLookup, Vec<PlacementEvidence>) {
         let cap = self.reusable_prompt_cap(tokens.len());
         let unit = self.keys.block_size();
         if !cache.allow_pool
@@ -93,21 +119,21 @@ impl SourceBinding {
             || unit == 0
             || cap < block_size as usize
         {
-            return (Vec::new(), Vec::new());
+            return (MatchLookup::default(), Vec::new());
         }
         if self
             .binding
             .as_ref()
             .is_some_and(|lease| !lease.is_active())
         {
-            return (Vec::new(), Vec::new());
+            return (MatchLookup::default(), Vec::new());
         }
         let Some(adapter) = namespace.map_or(Some(None), |name| {
             self.adapter_path(name).map(|path| Some((name, path)))
         }) else {
-            return (Vec::new(), Vec::new());
+            return (MatchLookup::default(), Vec::new());
         };
-        let mut hits = Vec::new();
+        let mut matches = MatchLookup::default();
         let mut proofs = Vec::new();
         for source in self
             .pool_access
@@ -194,19 +220,22 @@ impl SourceBinding {
                 }
             }
             // A disk-assisted restore can use the same pool's RAM prefix.
-            if let [ram, disk] = pool_hits.as_mut_slice() {
-                match (ram.segments.as_slice(), disk.segments.as_mut_slice()) {
-                    ([(0, ram_end)], [tail @ (0, _)])
+            if let [ram, disk] = pool_hits.as_slice() {
+                match (ram.segments.as_slice(), disk.segments.as_slice()) {
+                    ([(0, ram_end)], [(0, disk_end)])
                         if source.access.allow_mixed_media
                             && ram.tier == StorageTier::External
                             && disk.tier == StorageTier::Disk =>
                     {
-                        if tail.1 <= *ram_end {
-                            pool_hits.pop();
-                        } else {
-                            tail.0 = *ram_end;
-                            disk.tier = StorageTier::StoreDiskContinuation;
+                        if disk_end > ram_end {
+                            matches
+                                .store_disk_continuations
+                                .push(StoreDiskContinuation {
+                                    ram_end: *ram_end,
+                                    disk_end: *disk_end,
+                                });
                         }
+                        pool_hits.pop();
                     }
                     _ => {}
                 }
@@ -217,9 +246,9 @@ impl SourceBinding {
                     source.control.clone(),
                     self.binding.clone(),
                 ));
-                hits.extend(pool_hits);
+                matches.hits.extend(pool_hits);
             }
         }
-        (hits, proofs)
+        (matches, proofs)
     }
 }

@@ -1,6 +1,7 @@
 //! Project Mooncake Master object events into the existing hash-page index.
 
 mod placement;
+pub(crate) use placement::StoreDiskContinuation;
 
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -742,8 +743,8 @@ mod tests {
                 loop {
                     let mut cache = RequestHashCache::default();
                     cache.allow_pool = true;
-                    let (hits, _) = binding.pool_matches(&PROMPT, 16, None, &mut cache);
-                    let has_hit = !hits.is_empty();
+                    let (matches, _) = binding.pool_matches(&PROMPT, 16, None, &mut cache);
+                    let has_hit = !matches.hits.is_empty();
                     if has_hit == expected {
                         break;
                     }
@@ -851,7 +852,7 @@ mod tests {
         let query = || {
             let mut cache = RequestHashCache::default();
             cache.allow_pool = true;
-            binding.pool_matches(&PROMPT, 16, None, &mut cache).0
+            binding.pool_matches(&PROMPT, 16, None, &mut cache).0.hits
         };
         assert!(
             query().is_empty(),
@@ -912,12 +913,13 @@ mod tests {
         let second_pages = cache.pool_pages(&prompt, &second, None, &pool).unwrap().1 as *const _;
         assert_eq!(first_pages, second_pages);
         assert_eq!(
-            second.pool_matches(&prompt, 16, None, &mut cache).0[0].segments,
+            second.pool_matches(&prompt, 16, None, &mut cache).0.hits[0].segments,
             [(0, 1)]
         );
         assert!(second
             .pool_matches(&other, 16, None, &mut cache)
             .0
+            .hits
             .is_empty());
 
         adapter.apply(
@@ -931,7 +933,7 @@ mod tests {
         let mut fresh = RequestHashCache::default();
         fresh.allow_pool = true;
         assert_eq!(
-            second.pool_matches(&other, 16, None, &mut fresh).0[0].segments,
+            second.pool_matches(&other, 16, None, &mut fresh).0.hits[0].segments,
             [(0, 1)]
         );
     }
@@ -941,8 +943,13 @@ mod tests {
         let index = Arc::new(KvBlockIndexer::new());
         let mut layout = access(16);
         layout.groups[0].object_prefixes.truncate(1);
+        let mut disk_only_layout = layout.clone();
+        disk_only_layout.groups[0].object_prefixes = vec!["b@".into()];
         let adapter = Arc::new(MooncakeKvEventAdapter::new([&layout]));
         let pool = adapter.register(layout, index.clone(), None, 32).unwrap();
+        let disk_only_pool = adapter
+            .register(disk_only_layout, index.clone(), None, 32)
+            .unwrap();
         let binding = crate::kv_index::source::test_support::full_binding(
             RoutableTarget {
                 instance_id: "worker".into(),
@@ -951,7 +958,8 @@ mod tests {
             16,
         )
         .with_shared_index(index)
-        .with_pool_access(pool);
+        .with_pool_access(pool)
+        .with_pool_access(disk_only_pool);
         let prompt = [7; 65];
         let keys = binding.keys.generate_block_keys(&prompt);
         adapter.apply(
@@ -962,6 +970,8 @@ mod tests {
                 event(EventType::Stored, "a", keys[1], "cpu"),
                 event(EventType::Stored, "a", keys[2], "disk"),
                 event(EventType::Stored, "a", keys[3], "disk"),
+                event(EventType::Stored, "b", keys[2], "disk"),
+                event(EventType::Stored, "b", keys[3], "disk"),
             ],
         );
         let query = || {
@@ -969,16 +979,101 @@ mod tests {
             cache.allow_pool = true;
             binding.pool_matches(&prompt, 16, None, &mut cache).0
         };
-        let hits = query();
-        assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].tier, StorageTier::External);
-        assert_eq!(hits[0].segments, [(0, 2)]);
-        assert_eq!(hits[1].tier, StorageTier::StoreDiskContinuation);
-        assert_eq!(hits[1].segments, [(2, 4)]);
+        let matches = query();
+        assert_eq!(matches.hits.len(), 1);
+        assert_eq!(matches.hits[0].tier, StorageTier::External);
+        assert_eq!(matches.hits[0].segments, [(0, 2)]);
+        let [continuation] = matches.store_disk_continuations.as_slice() else {
+            panic!("expected one mixed restore");
+        };
+        assert_eq!((continuation.ram_end, continuation.disk_end), (2, 4));
         adapter.apply(2, [event(EventType::Removed, "a", keys[2], "disk")]);
-        let hits = query();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].segments, [(0, 2)]);
+        let matches = query();
+        assert_eq!(matches.hits.len(), 1);
+        assert_eq!(matches.hits[0].segments, [(0, 2)]);
+        assert!(matches.store_disk_continuations.is_empty());
+    }
+
+    #[test]
+    fn mooncake_and_local_full_attention_drop_the_same_speculative_block() {
+        use crate::kv_index::source::endpoints::EventSource;
+        use crate::kv_index::{CacheCapabilities, TieredMatchProvider};
+
+        let source = EventSource {
+            source: "worker".into(),
+            dp_rank: 0,
+            pub_endpoint: "tcp://127.0.0.1:5557".into(),
+            replay_endpoint: Some("tcp://127.0.0.1:5558".into()),
+            topic: "boot".into(),
+            hwm: None,
+        };
+        let report: CacheCapabilities = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "ranks": [{
+                "rank": 0, "model": "model", "weight_version": "v1",
+                "publisher_topic": "boot", "instance_topic": true,
+                "hash_algorithm": "sha256_cbor", "full_hashes": true,
+                "root_hash": "4e1195df020de59e0d65a33a4279f1183e7ae4e5d980e309f8b55adff2e61c3e",
+                "hash_block_size": 16, "hash_lookahead_tokens": 0, "speculative_tokens": 1,
+                "tail_drop_groups": [0], "prefix_caching": true, "declared_groups": 1,
+                "groups": [{
+                    "group_idx": 0, "kind": "full_attention", "spec_type": "FullAttentionSpec",
+                    "block_size": 16, "prefix_cacheable": true, "prefix_replay_tokens": 0
+                }]
+            }]
+        }))
+        .unwrap();
+        let binding = report.bind_worker_source(&source, "model", 32).unwrap();
+        assert_eq!(binding.tail_drop_group, Some(0));
+        let mut with_lookahead = report;
+        with_lookahead.ranks[0].hash_lookahead_tokens = 1;
+        assert_eq!(
+            with_lookahead
+                .bind_worker_source(&source, "model", 32)
+                .err(),
+            Some("unsupported speculative cache contract")
+        );
+        let mut layout = access(16);
+        layout.groups[0].object_prefixes.truncate(1);
+        let adapter = Arc::new(MooncakeKvEventAdapter::new([&layout]));
+        let pool = adapter
+            .register(layout, binding.index.clone(), None, 32)
+            .unwrap();
+        let binding = binding.with_pool_access(pool);
+        let prompt = [7; 49];
+        let keys = binding.keys.generate_block_keys(&prompt);
+        adapter.apply(
+            1,
+            std::iter::once(event(EventType::Cleared, "", [0; 32], "")).chain(
+                keys.iter()
+                    .map(|&hash| event(EventType::Stored, "a", hash, "cpu")),
+            ),
+        );
+        binding.begin_empty(0);
+        binding.index.with_stream_batch(
+            &binding.target,
+            &binding.owner,
+            &binding.control,
+            |_, batch| {
+                batch
+                    .store_hash_pages(
+                        &binding.owner,
+                        0,
+                        StorageTier::Device,
+                        None,
+                        &keys,
+                        true,
+                        32,
+                    )
+                    .unwrap();
+            },
+        );
+        let local = binding.matches(&prompt, 16, None, 0);
+        assert_eq!(local[0].segments, [(0, 2)]);
+        let mut cache = RequestHashCache::default();
+        cache.allow_pool = true;
+        let store = binding.pool_matches(&prompt, 16, None, &mut cache).0;
+        assert_eq!(store.hits[0].segments, local[0].segments);
     }
 
     #[test]
@@ -1099,6 +1194,7 @@ mod tests {
         assert!(binding
             .pool_matches(&LONG_PROMPT, 32, None, &mut cache)
             .0
+            .hits
             .is_empty());
 
         adapter.invalidate();
@@ -1148,7 +1244,7 @@ mod tests {
         let query = || {
             let mut cache = RequestHashCache::default();
             cache.allow_pool = true;
-            binding.pool_matches(&PROMPT, 16, None, &mut cache).0
+            binding.pool_matches(&PROMPT, 16, None, &mut cache).0.hits
         };
         adapter.apply(1, vec![event(Cleared, "", [0; 32], "")]);
         adapter.apply(
@@ -1226,7 +1322,8 @@ mod tests {
         let assert_boundary = |binding: &SourceBinding, tokens: u32| {
             let mut cache = RequestHashCache::default();
             cache.allow_pool = true;
-            let (hits, _) = binding.pool_matches(&PROMPT, 16, None, &mut cache);
+            let (matches, _) = binding.pool_matches(&PROMPT, 16, None, &mut cache);
+            let hits = matches.hits;
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].tier, StorageTier::External);
             assert_eq!(hits[0].segments, [(0, tokens / 16)]);

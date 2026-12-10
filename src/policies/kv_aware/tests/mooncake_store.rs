@@ -13,17 +13,29 @@ fn mixed_store_credit_prices_only_the_uncached_portion_of_each_tier() {
         let hits = [
             tier_match(&target, StorageTier::Device, &[(0, device)]),
             tier_match(&target, StorageTier::External, &[(0, 2)]),
-            tier_match(&target, StorageTier::StoreDiskContinuation, &[(2, 4)]),
+            tier_match(&target, StorageTier::Disk, &[(2, 4)]),
         ];
-        let result = prefix_estimate(
-            &CandidateView {
-                target: &target,
-                matches: &hits,
-                load: LoadSample::default(),
-                prefill_tokens: None,
-                input_tokens: 65,
-            },
+        let candidate = CandidateView {
+            target: &target,
+            matches: &hits,
+            load: LoadSample::default(),
+            prefill_tokens: None,
+            input_tokens: 65,
+        };
+        if device < 2 {
+            // Equal endpoints alone cannot prove that these two media can be spliced.
+            assert_eq!(
+                prefix_estimate(&candidate, &params).predicted_cached_tokens,
+                32
+            );
+        }
+        let result = prefix_estimate_with_store(
+            &candidate,
             &params,
+            &[StoreDiskContinuation {
+                ram_end: 2,
+                disk_end: 4,
+            }],
         );
         let expected = f64::from(device) * 16.0
             + f64::from(2_u32.saturating_sub(device)) * 16.0 * params.transfer_credits.external
@@ -61,24 +73,26 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
                 return hits.into();
             }
             let start = cache.placement.as_ref().unwrap().len();
-            let mut pool = self
+            let pool = self
                 .pool
                 .matches_with_cache(tokens, block_size, lora, rank, cache);
-            let local_only = if pool.is_empty() {
-                None
-            } else {
-                for proof in &mut cache.placement.as_mut().unwrap()[start..] {
-                    proof.set_pool_target_for_test(self.target.clone());
-                }
-                for hit in &mut pool {
-                    hit.target = self.target.clone();
-                    hit.tier = StorageTier::External;
-                }
-                let local = hits.clone();
-                hits.extend(pool);
-                Some(local)
-            };
-            MatchLookup { hits, local_only }
+            if pool.is_empty() {
+                return hits.into();
+            }
+            for proof in &mut cache.placement.as_mut().unwrap()[start..] {
+                proof.set_pool_target_for_test(self.target.clone());
+            }
+            assert_eq!(pool[0].segments, [(0, 2)]);
+            let local_only = Some(hits.clone());
+            hits.push(tier_match(&self.target, StorageTier::External, &[(0, 1)]));
+            MatchLookup {
+                hits,
+                local_only,
+                store_disk_continuations: vec![StoreDiskContinuation {
+                    ram_end: 1,
+                    disk_end: 2,
+                }],
+            }
         }
     }
 
@@ -117,6 +131,20 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     let mut plan = policy
         .prepare_selection(&workers, input, None, None, true, false)
         .unwrap();
+    let mut single_plan = policy
+        .prepare_selection(
+            &workers,
+            QualifiedKvInput {
+                tokens: KvRequestTokens::Shared(Some(&batch[0])),
+                eligibility: None,
+            },
+            None,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+    let all_workers = &workers;
     let workers = std::slice::from_ref(worker);
     let stage_inputs = [(worker.as_ref(), batch.as_slice(), true)];
     let single_input = [(worker.as_ref(), &batch[..1], true)];
@@ -130,8 +158,13 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     let decode = policy
         .prepare_decode_prices(&stage_inputs, &mut hashes, false)
         .unwrap();
-    assert_eq!(plan.prefill_tokens[0], Some(16));
-    assert_eq!(prefill.validate(workers).tokens()[worker.url()], 16);
+    assert_eq!(plan.prefill_tokens[0], Some(26));
+    assert_eq!(single_plan.prefill_tokens[0], Some(13));
+    assert_eq!(
+        single_plan.prediction_at(0, None).unwrap().cached_tokens(),
+        Some(32)
+    );
+    assert_eq!(prefill.validate(workers).tokens()[worker.url()], 26);
     assert_eq!(
         observed
             .validate(workers)
@@ -142,14 +175,14 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     {
         let priced = decode.validate(workers);
         assert_eq!(priced.tokens()[worker.url()], 34);
-        assert_eq!(priced.decode_pool_credits().unwrap()[worker.url()], 18);
+        assert_eq!(priced.decode_pool_credits().unwrap()[worker.url()], 8);
     }
     let decode_workers = decode_pool(&["http://ordinary", "http://store"]);
     let context = decode_workers
         .iter()
         .map(|worker| (worker.url().to_owned(), 34))
         .collect();
-    let pool_credits = [(decode_workers[1].url().to_owned(), 18)].into();
+    let pool_credits = [(decode_workers[1].url().to_owned(), 8)].into();
     let pick = || {
         policy
             .select_decode_with_pool(
@@ -168,7 +201,19 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
 
     source.pool.begin_empty(1);
     plan.discard_revoked_credit();
+    single_plan.discard_revoked_credit();
     assert_eq!(plan.prefill_tokens[0], Some(34));
+    assert_eq!(single_plan.prefill_tokens[0], None);
+    let view = policy.candidate_views(all_workers, &single_plan);
+    let prefix = prefix_estimate(&view[0], &policy.params);
+    assert_eq!(prefix.remaining_work(33), 17);
+    assert_eq!(
+        single_plan
+            .prediction_at(0, Some(&prefix))
+            .unwrap()
+            .cached_tokens(),
+        Some(16)
+    );
     assert!(pin_credit(
         plan.placement
             .iter()
@@ -191,5 +236,5 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     let pool_only = policy
         .prepare_prefill_prices(&stage_inputs, &mut hashes)
         .unwrap();
-    assert_eq!(pool_only.validate(workers).tokens()[worker.url()], 28);
+    assert_eq!(pool_only.validate(workers).tokens()[worker.url()], 38);
 }
