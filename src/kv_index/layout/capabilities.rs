@@ -59,9 +59,25 @@ pub struct AdapterCapability {
     pub path: String,
 }
 
+// An older or incompatible Store extension must not disable local KV reuse.
+fn reported_mooncake_store<'de, D>(deserializer: D) -> Result<Option<PoolAccess>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RankCapability {
     pub rank: u32,
+    /// Store lookup contract reported by the worker's connector.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "reported_mooncake_store"
+    )]
+    pub mooncake_store: Option<PoolAccess>,
     /// Number of group declarations in this layout, including listed groups
     /// that do not publish cache events.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -38,6 +38,7 @@ fn test_config(worker_urls: Vec<String>) -> RouterConfig {
         pd_kv_event_sources: Default::default(),
         pd_worker_pairs: Default::default(),
         kv_event_strict_recovery: false,
+        mooncake_store_events: None,
         policy: PolicyConfig::RoundRobin,
         host: "127.0.0.1".to_string(),
         port: 3002,

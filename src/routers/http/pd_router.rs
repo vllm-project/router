@@ -1456,6 +1456,7 @@ impl PdRouterBase {
                     ctx.router_config.api_key.clone(),
                     ctx.router_config.prefix_preparation_timeout(),
                     ctx.router_config.pd_kv_event_sources.clone(),
+                    ctx.router_config.mooncake_store_events.clone(),
                     ctx.router_config.kv_connector,
                     ctx.router_config.pd_worker_pairs.clone(),
                     Arc::clone(&ctx.worker_registry),

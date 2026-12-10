@@ -799,6 +799,7 @@ mod test_pd_routing {
                 pd_kv_event_sources: Default::default(),
                 pd_worker_pairs: Default::default(),
                 kv_event_strict_recovery: false,
+                mooncake_store_events: None,
                 policy,
                 host: "127.0.0.1".to_string(),
                 port: 3001,

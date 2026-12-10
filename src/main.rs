@@ -251,7 +251,7 @@ struct CliArgs {
     /// KV cache layouts for colocated or P/D workers, keyed by worker URL.
     #[arg(long)]
     kv_hybrid_layout: Option<std::path::PathBuf>,
-    /// Mooncake Store event publisher for explicitly configured pool bindings.
+    /// Mooncake Store event publisher for KV-aware routing.
     #[arg(long)]
     mooncake_store_events: Option<String>,
     /// Transfer credit for host-resident KV blocks.
@@ -680,6 +680,7 @@ impl CliArgs {
             pd_kv_event_sources: kv_sources.pd,
             pd_worker_pairs: vllm_router_rs::config::parse_pd_worker_pairs(&self.pd_pair)?,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
+            mooncake_store_events: self.mooncake_store_events.clone(),
             policy,
             connection_mode,
             host: self.host.clone(),

@@ -248,6 +248,7 @@ impl Router {
             pd_kv_event_sources: sources.pd,
             pd_worker_pairs: config::parse_pd_worker_pairs(&self.pd_pair)?,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
+            mooncake_store_events: self.mooncake_store_events.clone(),
             policy,
             host: self.host.clone(),
             port: self.port,

@@ -368,9 +368,13 @@ impl KvIndexSupervisor {
                 .expect("admitted rank has a source binding")
                 .with_shared_index(indexer.clone())
                 .with_source_binding(lease.clone());
-            let index = self
-                .mooncake
-                .attach(&self.static_sources, worker_url, index, &self.ctx);
+            let index = self.mooncake.attach(
+                &self.static_sources,
+                &capability,
+                worker_url,
+                index,
+                &self.ctx,
+            );
             let index = Arc::new(index);
             let stream = Arc::new(
                 EventStream::new(index.clone()).with_strict_recovery(self.strict_recovery),

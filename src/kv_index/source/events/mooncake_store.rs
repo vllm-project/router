@@ -55,7 +55,7 @@ enum EventType {
 #[derive(Default)]
 struct AdapterState {
     sources: Vec<(Arc<PoolSource>, Projection)>,
-    // Only operator-declared backend/tenant pairs are tracked.
+    // Only configured or discovered backend/tenant pairs are tracked.
     tenant_clears: HashMap<String, HashMap<String, bool>>,
 }
 
@@ -152,10 +152,11 @@ impl MooncakeKvEventAdapter {
         }
         let live = state
             .tenant_clears
-            .get(&access.backend_id)
-            .and_then(|tenants| tenants.get(&access.tenant_id))
-            .copied()
-            .unwrap_or(false);
+            .entry(access.backend_id.clone())
+            .or_default()
+            .entry(access.tenant_id.clone())
+            .or_default();
+        let live = *live;
         let incarnation = next_owner_incarnation();
         let slot = u32::try_from(incarnation).map_err(|_| "Mooncake index address exhausted")?;
         let source = Arc::new(PoolSource {

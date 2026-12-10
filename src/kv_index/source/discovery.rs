@@ -272,6 +272,10 @@ impl std::fmt::Debug for KvIndexSupervisor {
 }
 
 impl KvIndexSupervisor {
+    pub(crate) fn set_mooncake_endpoint(&mut self, endpoint: Option<String>) {
+        self.mooncake.endpoint = endpoint;
+    }
+
     /// Observe event continuity without decoding cache identities.
     pub(crate) fn new_observer(client: reqwest::Client) -> (Self, mpsc::Receiver<IngestionSignal>) {
         let (mut supervisor, signals) = Self::indexed(client);
@@ -1297,6 +1301,7 @@ pub(in crate::kv_index) fn plain_full_rank(
 ) -> RankCapability {
     RankCapability {
         rank,
+        mooncake_store: None,
         declared_groups: Some(1),
         model,
         weight_version: "default".into(),

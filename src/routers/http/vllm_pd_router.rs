@@ -4966,6 +4966,7 @@ mod tests {
                     crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
                 ),
                 HashMap::new(),
+                None,
                 router.kv_connector,
                 HashMap::new(),
                 router.pd_router.worker_registry.clone(),

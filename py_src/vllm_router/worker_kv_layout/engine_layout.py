@@ -7,6 +7,8 @@ from dataclasses import asdict
 import logging
 from typing import Any
 
+from .mooncake import capture_store_identity, report_store_lookup
+
 UTILITY_METHOD = "get_vllm_router_kv_capabilities"
 _logger = logging.getLogger(__name__)
 _MANAGER_KIND_MAP: dict[str, tuple[str, str]] = {
@@ -53,6 +55,7 @@ def init_kv_general_plugin() -> None:
     """Install one named layout utility without replacing engine methods."""
     from vllm.v1.engine.core import EngineCore
 
+    capture_store_identity()
     if not hasattr(EngineCore, UTILITY_METHOD):
         setattr(EngineCore, UTILITY_METHOD, _engine_routing_report)
 
@@ -339,6 +342,8 @@ def _engine_rank_capabilities(engine: Any, publisher: Any) -> dict[str, Any] | N
                 "min_tokens": min_tokens,
                 "checkpoint_alignment_tokens": alignment,
             }
+    if store := report_store_lookup(engine, report):
+        report["mooncake_store"] = store
     return report
 
 

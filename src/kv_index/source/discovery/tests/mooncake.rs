@@ -59,6 +59,142 @@ fn mooncake_pool_access_comes_only_from_the_matching_operator_layout() {
     assert!(pools[0].endpoint.is_none());
 }
 
+#[tokio::test]
+async fn mooncake_flag_binds_a_reported_rank_and_consumes_only_its_pool_events() {
+    use crate::kv_index::{RequestHashCache, StorageTier};
+    use crate::policies::TieredMatchProvider;
+
+    let (mut supervisor, _) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
+    let publisher = supervisor.ctx.socket(zmq::XPUB).unwrap();
+    publisher.bind("tcp://127.0.0.1:*").unwrap();
+    supervisor.set_mooncake_endpoint(Some(publisher.get_last_endpoint().unwrap().unwrap()));
+
+    let mut report = plain_full_layout("model", "boot-0", 16);
+    report.ranks[0].weight_version = "default".into();
+    report.ranks[0].mooncake_store = Some(crate::kv_index::PoolAccess {
+        data_master: "store:50051".into(),
+        backend_id: "store:50051".into(),
+        tenant_id: "tenant-a".into(),
+        allow_mixed_media: false,
+        groups: vec![crate::kv_index::PoolGroup {
+            group_idx: 0,
+            chunk_tokens: 16,
+            object_prefixes: vec!["model@".into()],
+        }],
+    });
+    let mut rank_without_store = report.ranks[0].clone();
+    rank_without_store.rank = 1;
+    rank_without_store.publisher_topic = Some("boot-1".into());
+    let mut unsupported = serde_json::to_value(rank_without_store).unwrap();
+    unsupported["mooncake_store"] = serde_json::json!({"incompatible_version": 2});
+    let rank_without_store: crate::kv_index::RankCapability =
+        serde_json::from_value(unsupported).unwrap();
+    assert!(rank_without_store.mooncake_store.is_none());
+    report.ranks.push(rank_without_store);
+    let worker_url = "http://127.0.0.1:8000";
+    let sockets = [layout_endpoints(), layout_endpoints()];
+    let sources = sockets
+        .iter()
+        .enumerate()
+        .map(|(rank, (endpoint, replay, _, _))| {
+            (
+                rank.to_string(),
+                KvEventSourceEntry {
+                    endpoint: endpoint.clone(),
+                    replay_endpoint: Some(replay.clone()),
+                    publisher: Some("zmq".into()),
+                    topic: format!("boot-{rank}"),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let discovery = native_worker_discovery(
+        worker_url,
+        Ok(ServerInfo {
+            instance_id: Some("worker".into()),
+            model_id: Some("model".into()),
+            kv_block_size: Some(16),
+            ..Default::default()
+        }),
+        Ok(sources),
+        Ok(Some("model".into())),
+        Ok(Some(report)),
+    );
+    supervisor.install_worker(worker_url, discovery).unwrap();
+    let provider = supervisor.installed.workers.lock()[worker_url]
+        .provider
+        .clone();
+    assert_eq!(provider.indexes[&0].pool_access.len(), 1);
+    assert!(provider.indexes[&1].pool_access.is_empty());
+
+    let prompt = [23; 17];
+    let hash = provider.indexes[&0].keys.generate_block_keys(&prompt)[0];
+    let key = format!(
+        "model@{}",
+        hash.iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    let event = |kind, backend, tenant, key| {
+        serde_json::json!({
+            "event_type": kind, "backend_id": backend, "tenant_id": tenant,
+            "object_key": key, "medium": "cpu",
+        })
+    };
+    let send = |seq: u64, events| {
+        let payload = rmp_serde::to_vec_named(&(0.0, events, None::<u32>)).unwrap();
+        publisher
+            .send_multipart([&b""[..], &seq.to_be_bytes(), &payload], 0)
+            .unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while publisher.recv_bytes(zmq::DONTWAIT) == Err(zmq::Error::EAGAIN) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        send(
+            1,
+            vec![
+                event("cleared", "store:50051", "tenant-a", None),
+                event("cleared", "other:50051", "tenant-a", None),
+                event("stored", "other:50051", "tenant-a", Some(key.as_str())),
+                event("cleared", "store:50051", "tenant-b", None),
+                event("stored", "store:50051", "tenant-b", Some(key.as_str())),
+            ],
+        );
+        while provider.indexes[&0].pool_access[0].control.generation() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let hits = |rank| {
+            let mut cache = RequestHashCache::for_single_target();
+            cache.allow_pool = true;
+            provider.matches_with_cache(&prompt, 16, None, rank, &mut cache)
+        };
+        assert!(hits(0).is_empty());
+        send(
+            2,
+            vec![event(
+                "stored",
+                "store:50051",
+                "tenant-a",
+                Some(key.as_str()),
+            )],
+        );
+        loop {
+            let found = hits(0);
+            if !found.is_empty() {
+                assert_eq!(found[0].tier, StorageTier::External);
+                assert_eq!(found[0].segments, [(0, 1)]);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(hits(1).is_empty());
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn mooncake_pool_chunks_must_align_to_the_verified_rank_layout() {
     let binding = crate::kv_index::SourceBinding::new(
