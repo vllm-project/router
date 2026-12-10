@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import copy
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -38,6 +39,13 @@ HARDWARE_PATH = BUILDKITE_DIR / "ci_mirror_hardwares.yml"
 CUDA_HF_TOKEN_ENV = "VLLM_CI_HF_TOKEN"
 CUDA_HF_TOKEN_EXPORT = (
     f'if [ -n "$${{{CUDA_HF_TOKEN_ENV}:-}}" ]; then export HF_TOKEN="$${{{CUDA_HF_TOKEN_ENV}}}"; fi'
+)
+SHARED_GPU_DEVICE_COUNT_CHECK = (
+    "import os, sys; from pathlib import Path; "
+    'expected = int(os.environ["AMD_CI_GPU_COUNT"]); '
+    'actual = len(list(Path("/dev/dri").glob("renderD*"))); '
+    "sys.exit(0 if actual == expected else "
+    'f"shared GPU device count mismatch: expected {expected}, got {actual}")'
 )
 
 
@@ -111,6 +119,105 @@ def _prepend_hf_token_export(merged: dict[str, Any]) -> None:
         merged[key] = [CUDA_HF_TOKEN_EXPORT, existing]
 
 
+def job_resources(step: dict[str, Any]) -> tuple[int, int, bool] | None:
+    """Read the job's sole resource declaration; absent means the original lane."""
+    if "shared_gpu_count" in step:
+        raise SystemExit("shared_gpu_count is unsupported; use resources")
+    if "resources" not in step:
+        return None
+    request = step.pop("resources")
+    if not isinstance(request, dict) or set(request) - {
+        "nodes",
+        "gpus_per_node",
+        "exclusive",
+    }:
+        raise SystemExit("resources supports nodes, gpus_per_node and exclusive only")
+    nodes, count = request.get("nodes", 1), request.get("gpus_per_node")
+    if type(nodes) is not int or nodes not in (1, 2):
+        raise SystemExit("resources.nodes must be 1 or 2")
+    if type(count) is not int or not 1 <= count <= 64 or "mirror_hardwares" not in step:
+        raise SystemExit(
+            "GPU count must be a positive integer on a hardware-preset step"
+        )
+    exclusive = request.get("exclusive", False)
+    if type(exclusive) is not bool:
+        raise SystemExit("resources.exclusive must be a boolean")
+    return nodes, count, exclusive
+
+
+def shared_pair_step(merged: dict[str, Any], count: int, minutes: int) -> None:
+    """The host hook owns allocation; a raw-host harness consumes the two grants."""
+    if merged.get("plugins"):
+        raise SystemExit(
+            "two-node sharing requires the paired host preset without plugins"
+        )
+    merged["env"] = {
+        **merged.get("env", {}),
+        "AMD_CI_NODES": "2",
+        "AMD_CI_GPU_COUNT": str(count),
+    }
+    wrap_shared_command(
+        merged,
+        minutes,
+        ': "$${AMD_CI_JOB_LEASE:?two-node admission hook is missing}" &&\n',
+    )
+
+
+def shared_rocm_step(
+    merged: dict[str, Any], count: int, execution_minutes: int
+) -> None:
+    """Opt-in client of the host's GPU lease hook; never allocate in a PR script."""
+    plugins = merged.get("plugins", [])
+    if len(plugins) != 1 or set(plugins[0]) != {"docker#v5.14.0"}:
+        raise SystemExit("shared GPU admission requires the Docker v5.14.0 preset")
+    plugin = plugins[0]["docker#v5.14.0"]
+    for key in ("devices", "privileged", "ipc", "shm-size"):
+        plugin.pop(key, None)
+    environment = plugin.get("environment", [])
+    if not isinstance(environment, list) or not all(
+        isinstance(e, str) for e in environment
+    ):
+        raise SystemExit("shared Docker environment must be a list of strings")
+    plugin["environment"] = list(
+        dict.fromkeys(
+            [
+                *environment,
+                "AMD_CI_GPU_LEASE_ID",
+                "AMD_CI_GPU_COUNT",
+            ]
+        )
+    )
+    merged["env"] = {
+        **merged.get("env", {}),
+        "AMD_CI_NODES": "1",
+        "AMD_CI_GPU_COUNT": str(count),
+    }
+    wrap_shared_command(
+        merged,
+        execution_minutes,
+        ': "$${AMD_CI_GPU_LEASE_ID:?shared GPU admission hook is missing}" &&\n'
+        f"python3 -c {shlex.quote(SHARED_GPU_DEVICE_COUNT_CHECK)} &&\n",
+    )
+
+
+def wrap_shared_command(merged: dict[str, Any], minutes: int, preflight: str) -> None:
+    if "command" in merged and "commands" in merged:
+        raise SystemExit("shared GPU step must use command or commands, not both")
+    command_key = "commands" if "commands" in merged else "command"
+    command = merged.pop(command_key, None)
+    if isinstance(command, list) and all(isinstance(c, str) for c in command):
+        command = "\n".join(command)
+    if not isinstance(command, str) or not command.strip():
+        raise SystemExit("shared GPU step requires a non-empty command")
+    # Keep execution separate from the six-hour lease wait and setup allowance.
+    merged["timeout_in_minutes"] = minutes + 360 + 30
+    merged["command"] = (
+        preflight
+        + f"timeout --signal=TERM --kill-after=60s {minutes * 60} "
+        + f"bash -euo pipefail -c {shlex.quote(command)}"
+    )
+
+
 def expand_steps(
     steps: list[Any],
     presets: dict[str, dict[str, Any]],
@@ -148,6 +255,18 @@ def expand_steps(
             step["steps"] = expand_steps(nested, presets, changed_files)
             if nested and not step["steps"]:
                 continue
+        request = job_resources(step)
+        nodes, shared_count, exclusive = request if request else (2, None, True)
+        execution_minutes = step.pop("shared_gpu_timeout_in_minutes", None)
+        if execution_minutes is not None and (
+            type(execution_minutes) is not int
+            or execution_minutes < 1
+            or shared_count is None
+        ):
+            raise SystemExit(
+                "shared_gpu_timeout_in_minutes must be a positive integer "
+                "on a resources step"
+            )
         if "mirror_hardwares" not in step:
             expanded.append(step)
             continue
@@ -168,10 +287,70 @@ def expand_steps(
 
         merged = {key: value for key, value in step.items() if key != "mirror_hardwares"}
         merged.update(copy.deepcopy(preset))
+        if "env" in preset:
+            step_env = step.get("env", {})
+            if not isinstance(step_env, dict):
+                raise SystemExit(f"step {label!r} env must be a mapping")
+            for key, value in preset["env"].items():
+                if key in step_env and step_env[key] != value:
+                    raise SystemExit(f"step {label!r} overrides hardware env {key!r}")
+            merged["env"] = {**step_env, **preset["env"]}
+        required_nodes = merged.pop("required_nodes", None)
+        if "required_nodes" in step:
+            raise SystemExit("required_nodes belongs to the hardware preset")
+        if required_nodes is not None and (
+            type(required_nodes) is not int or required_nodes not in (1, 2)
+        ):
+            raise SystemExit("preset required_nodes must be 1 or 2")
+        if request and required_nodes is not None and nodes != required_nodes:
+            raise SystemExit(
+                f"hardware preset {name!r} requires {required_nodes} nodes"
+            )
+        backend = preset.get("resource_backend")
+        merged.pop("resource_backend", None)
+        if "resource_backend" in step:
+            raise SystemExit("resource_backend belongs to the hardware preset")
+        env = merged.get("env", {})
+        if not isinstance(env, dict):
+            raise SystemExit("step env must be a mapping")
+        if any(
+            key in env
+            for key in (
+                "ROCM_CI_HOST_SCOPE",
+                "AMD_CI_NODES",
+                "AMD_CI_GPU_COUNT",
+                "AMD_CI_EXCLUSIVE",
+            )
+        ):
+            raise SystemExit(
+                "declare job resources instead of resource environment variables"
+            )
+        if backend == "rocm" and request is None:
+            merged["env"] = {**env, "AMD_CI_NODES": "2"}
+        if request:
+            if backend != "rocm":
+                raise SystemExit("hardware preset does not support job resources")
+            merged["env"] = {
+                **env,
+                "AMD_CI_NODES": str(request[0]),
+                "AMD_CI_GPU_COUNT": str(request[1]),
+                "AMD_CI_EXCLUSIVE": str(exclusive).lower(),
+            }
         if CUDA_HF_TOKEN_ENV in _preset_env_names(preset):
             _prepend_hf_token_export(merged)
         if "retry" in step:
             merged["retry"] = step["retry"]
+        if not exclusive and shared_count is not None:
+            if execution_minutes is None:
+                execution_minutes = merged.get("timeout_in_minutes", 60)
+            if type(execution_minutes) is not int or execution_minutes < 1:
+                raise SystemExit(
+                    "shared GPU execution timeout must be a positive integer"
+                )
+            if nodes == 1:
+                shared_rocm_step(merged, shared_count, execution_minutes)
+            else:
+                shared_pair_step(merged, shared_count, execution_minutes)
         expanded.append(merged)
     return expanded
 

@@ -37,6 +37,8 @@ steps:
             allowed: true
             reason: "Retry transient GPU-agent failures after inspecting the logs"
         mirror_hardwares: mi300_2
+        resources: {nodes: 1, gpus_per_node: 2}
+        shared_gpu_timeout_in_minutes: 60
         env:
           MORIIO_READ_MODE: "true"
           LM_EVAL_LIMIT: "20"
@@ -89,6 +91,8 @@ steps:
       bash tests/python/e2e/pd_disagg_vllm/run_moriio_rdma_accuracy_test.sh
       BASH
     mirror_hardwares: mi300_rdma
+    # Enable sharing only after concurrent two-host jobs and cancellation pass.
+    resources: {nodes: 2, gpus_per_node: 1, exclusive: true}
     depends_on: "upload-merge-pipeline"
     artifact_paths:
-      - "target/ci-logs/moriio-rdma-smoke/*"
+      - "target/ci-logs/moriio-rdma-smoke*/*.log"

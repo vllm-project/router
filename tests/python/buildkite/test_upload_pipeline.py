@@ -172,11 +172,13 @@ def test_render_inherits_shared_hardware_retry(name, upload_pipeline):
     registry = yaml.safe_load(upload_pipeline.HARDWARE_PATH.read_text(encoding="utf-8"))
     shared = registry["x-hardware-retry"]
     hardware_jobs = 0
-    for original, expanded in zip(
-        _leaf_steps(source["steps"]), _leaf_steps(rendered["steps"]), strict=True
-    ):
+    original_steps = list(_leaf_steps(source["steps"]))
+    expanded_steps = list(_leaf_steps(rendered["steps"]))
+    assert len(original_steps) == len(expanded_steps)
+    for original, expanded in zip(original_steps, expanded_steps):
         if "env" in original:
-            assert expanded["env"] == original["env"]
+            for key, value in original["env"].items():
+                assert expanded["env"][key] == value
             assert all(isinstance(value, str) for value in expanded["env"].values())
         if "mirror_hardwares" in original:
             hardware_jobs += 1
