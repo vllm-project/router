@@ -74,6 +74,9 @@ fn decoded_events(
                 engine_prompt_tokens = Some(prompt_tokens);
             }
             let Some(output) = &msg.outputs else { continue };
+            if output.num_tokens > 0 && output.token_ids.is_empty() {
+                Err::<(), _>(parser_error("gRPC worker omitted requested output token IDs for generated tokens"))?;
+            }
             output_tokens += output.num_tokens as usize;
             let terminal = output.finish_info.as_ref();
             let mut decoded = DecodedText::default();
@@ -400,33 +403,90 @@ mod tests {
     use super::*;
     use crate::backend::pb::{FinishInfo, GenerateResponse, PromptInfo, SequenceOutput};
 
+    fn test_reply(observer: Option<Arc<EngineOutcomeObserver>>) -> ChatReply {
+        ChatReply {
+            request_id: "usage-test".into(),
+            model: "test".into(),
+            created: 0,
+            tok: None,
+            prompt_ids: vec![1, 2, 3].into(),
+            skip_special: true,
+            prefer_worker_text: true,
+            include_usage: true,
+            shape: ResponseShape::Chat,
+            emit_token_ids: false,
+            request_timeout: Duration::from_secs(1),
+            stages: serde_json::json!({}),
+            t_req: Instant::now(),
+            on_first_output: None,
+            fail_on_abort: false,
+            abort: EngineAbortGuard {
+                target: None,
+                timeout: Duration::from_secs(1),
+                answered: false,
+            },
+            observer,
+        }
+    }
+
+    #[tokio::test]
+    async fn generated_tokens_require_ids_but_empty_finish_is_valid() {
+        for num_tokens in [0, 1] {
+            let reply = test_reply(None);
+            let response = GenerateResponse {
+                prompt_info: None,
+                outputs: Some(SequenceOutput {
+                    text: if num_tokens > 0 {
+                        "answer".into()
+                    } else {
+                        String::new()
+                    },
+                    token_ids: vec![],
+                    num_tokens,
+                    finish_info: Some(FinishInfo {
+                        finish_reason: FinishReason::Stop as i32,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            };
+            let mut events = decoded_events(
+                futures_util::stream::iter([Ok(response)]),
+                &reply,
+                Arc::new(AtomicU16::new(StatusCode::BAD_GATEWAY.as_u16())),
+            );
+            assert!(matches!(
+                events.next().await.unwrap().unwrap(),
+                DecodedTextEvent::Start { .. }
+            ));
+            let event = events.next().await.unwrap();
+            if num_tokens > 0 {
+                let error = event.expect_err(
+                    "missing requested token IDs must not become a successful empty reply",
+                );
+                assert!(error
+                    .to_string()
+                    .contains("omitted requested output token IDs"));
+            } else {
+                match event.unwrap() {
+                    DecodedTextEvent::TextDelta {
+                        finished: Some(finished),
+                        ..
+                    } => {
+                        assert_eq!(finished.usage.output_token_count, 0);
+                    }
+                    _ => panic!("expected a valid empty finish"),
+                }
+            }
+            assert!(events.next().await.is_none());
+        }
+    }
+
     #[tokio::test]
     async fn observed_prompt_usage_requires_engine_evidence() {
         for reported in [Some(7), None] {
             let observer = Arc::new(EngineOutcomeObserver::default());
-            let reply = ChatReply {
-                request_id: "usage-test".into(),
-                model: "test".into(),
-                created: 0,
-                tok: None,
-                prompt_ids: vec![1, 2, 3].into(),
-                skip_special: true,
-                prefer_worker_text: true,
-                include_usage: true,
-                shape: ResponseShape::Chat,
-                emit_token_ids: false,
-                request_timeout: Duration::from_secs(1),
-                stages: serde_json::json!({}),
-                t_req: Instant::now(),
-                on_first_output: None,
-                fail_on_abort: false,
-                abort: EngineAbortGuard {
-                    target: None,
-                    timeout: Duration::from_secs(1),
-                    answered: false,
-                },
-                observer: Some(observer.clone()),
-            };
+            let reply = test_reply(Some(observer.clone()));
             let response = GenerateResponse {
                 prompt_info: reported.map(|count| PromptInfo {
                     num_prompt_tokens: count,

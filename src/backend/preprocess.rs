@@ -2443,4 +2443,21 @@ mod tests {
             "unexpected error: {err}"
         );
     }
+    #[test]
+    fn documents_preserve_strings_and_reject_non_string_values() {
+        let mut request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role":"user", "content":"Question"}],
+            "documents": [{"title":"Fact", "text":"北京"}]
+        }))
+        .unwrap();
+        let documents = upstream_chat_request(&request).unwrap().documents.unwrap();
+        assert_eq!(documents[0]["title"], "Fact");
+        assert_eq!(documents[0]["text"], "北京");
+        request
+            .other
+            .insert("documents".into(), serde_json::json!([{"text": 4}]));
+        let error = upstream_chat_request(&request).unwrap_err().to_string();
+        assert!(error.contains("invalid documents"), "{error}");
+        assert!(error.contains("expected a string"), "{error}");
+    }
 }

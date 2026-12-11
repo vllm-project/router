@@ -241,7 +241,9 @@ tekken tokenizers, boundaries inside long messages, and HTTP worker pools.
 ## Capability Boundaries
 
 Reasoning/tool history, tool definitions, tool choice, template kwargs,
-documents, and response format are preserved while rendering.
+documents, and response format are preserved while rendering. `documents`
+follows the upstream chat schema: an array of objects with string values.
+Non-string document values return 400; they are not converted to strings.
 
 Active tool calling and explicit `reasoning_effort` use the pinned `vllm-chat`
 output processor to produce `tool_calls` and `reasoning` in JSON and SSE replies.
@@ -249,8 +251,9 @@ Parser selection is automatic from the loaded model source name, not the served
 alias; unrecognized tool/reasoning parsers return 400 before dispatch. There is
 no parser override in this adapter. Native Harmony reasoning is not yet enabled.
 
-Parser adjustments happen before rendering/tokenization, including preserving
-special tokens and forwarding generated structural-tag constraints. Required,
+Parser decoding options are applied before rendering/tokenization to preserve
+special tokens. Output constraints are built from the final prompt token IDs,
+after truncation. Required,
 named, and strict tools need a parser with constraint support; an explicit client
 output constraint cannot be combined with a parser-generated constraint. `auto`
 tools may still produce ordinary text, and `tool_choice: "none"` without
@@ -261,6 +264,12 @@ Parser-generated structural-tag constraints need a worker containing
 workers select the guidance backend for each request, which cannot compile the
 parser's current structural-tag format. Setting the engine's backend to xgrammar
 does not override that request-level selection; upgrade the worker.
+
+Constraints that cover generation from the first token also require the worker
+to advertise protocol schema 0.6.0 or newer through `GetServerInfo`. The router
+checks this before dispatch; requests without this requirement remain usable
+with unversioned workers. Structured replies require the requested output token
+IDs for parser attribution; worker text alone is not sufficient.
 
 L0/L1 encoding caches remain in use. Output parser state is fresh per generation
 attempt; P/D parses only D's output. CPU integration tests exercise Qwen and Kimi
