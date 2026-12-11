@@ -437,7 +437,6 @@ mod tests {
                     }),
                     ..Default::default()
                 }),
-                ..Default::default()
             };
             let mut events = decoded_events(
                 futures_util::stream::iter([Ok(response)]),
