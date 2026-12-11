@@ -390,6 +390,7 @@ async fn stream_events(
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::backend::pb::{FinishInfo, GenerateResponse, PromptInfo, SequenceOutput};
