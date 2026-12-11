@@ -265,9 +265,12 @@ workers select the guidance backend for each request, which cannot compile the
 parser's current structural-tag format. Setting the engine's backend to xgrammar
 does not override that request-level selection; upgrade the worker.
 
-Constraints that cover generation from the first token also require the worker
-to advertise protocol schema 0.6.0 or newer through `GetServerInfo`. The router
-checks this before dispatch; requests without this requirement remain usable
+Constraints that cover generation from the first token, and explicit answer
+constraints combined with reasoning, require the worker to advertise protocol
+schema 0.6.0 or newer through `GetServerInfo`. For explicit answer constraints,
+the worker must have the matching reasoning parser configured. The router
+forwards the effective template kwargs from rendering so that parser observes
+the same thinking mode as the prompt. Schema support is checked before dispatch; requests without this requirement remain usable
 with unversioned workers. Structured replies require the requested output token
 IDs for parser attribution; worker text alone is not sufficient.
 

@@ -320,13 +320,7 @@ impl GrpcEngineBackend {
             engine_request_id.clone(),
         )
         .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response())?;
-        proto.engine_reasoning_gate =
-            prepared
-                .engine_reasoning_ended
-                .map(|ended| super::pb::EngineReasoningGate {
-                    reasoning_ended: Some(ended),
-                    ..Default::default()
-                });
+        proto.engine_reasoning_gate = prepared.engine_reasoning_gate.clone();
         limit_to_prefill(&mut proto);
         set_kv_transfer_params(&mut proto, kv_transfer_params)
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error).into_response())?;
@@ -399,7 +393,7 @@ impl GrpcEngineBackend {
             shape,
             emit_token_ids,
             output_chat,
-            engine_reasoning_ended,
+            engine_reasoning_gate,
         } = prepared;
         let request = request.as_ref();
         let n_prompt_tokens = tokenized.token_ids.len();
@@ -430,11 +424,7 @@ impl GrpcEngineBackend {
             Ok(proto) => proto,
             Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
         };
-        proto.engine_reasoning_gate =
-            engine_reasoning_ended.map(|ended| super::pb::EngineReasoningGate {
-                reasoning_ended: Some(ended),
-                ..Default::default()
-            });
+        proto.engine_reasoning_gate = engine_reasoning_gate;
         if let Some(params) = &handoff.kv_transfer_params {
             if let Err(error) = set_kv_transfer_params(&mut proto, params) {
                 return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();

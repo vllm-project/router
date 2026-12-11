@@ -23,6 +23,15 @@ pub use vllm_chat::ChatMessage as UpstreamChatMessage;
 pub use vllm_tokenizer::DynTokenizer;
 pub use vllm_tokenizer::IncrementalDecoder as IncrementalDecoderTrait;
 
+/// Encoded prompt and metadata from the same upstream rendering.
+pub struct TokenizedChat {
+    pub token_ids: Arc<[u32]>,
+    pub cached_tokens: usize,
+    pub template_ms: f64,
+    pub encode_ms: f64,
+    pub effective_template_kwargs: HashMap<String, Value>,
+}
+
 #[derive(Clone)]
 pub struct VllmFrontend {
     backends: Arc<LoadedModelBackends>,
@@ -132,11 +141,8 @@ impl VllmFrontend {
         )
     }
 
-    /// Returns IDs, cached token count, template ms and encode ms.
-    pub fn chat_tokenize_timed(
-        &self,
-        request: &ChatRequest,
-    ) -> vllm_chat::Result<(Arc<[u32]>, usize, f64, f64)> {
+    /// Render once, retaining the effective kwargs used by the engine reasoning gate.
+    pub fn chat_tokenize_timed(&self, request: &ChatRequest) -> vllm_chat::Result<TokenizedChat> {
         let t0 = Instant::now();
         let rendered = self.backends.chat_backend.chat_renderer().render(request)?;
         let template_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -150,7 +156,13 @@ impl VllmFrontend {
             )
             .map_err(|error| vllm_chat::Error::ChatTemplate(error.to_string()))?;
         let encode_ms = t1.elapsed().as_secs_f64() * 1000.0;
-        Ok((encoded.ids, encoded.cached_tokens, template_ms, encode_ms))
+        Ok(TokenizedChat {
+            token_ids: encoded.ids,
+            cached_tokens: encoded.cached_tokens,
+            template_ms,
+            encode_ms,
+            effective_template_kwargs: rendered.effective_template_kwargs,
+        })
     }
 
     /// Encode one plain-text `/v1/completions` prompt through the same

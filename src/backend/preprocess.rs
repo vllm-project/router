@@ -1043,6 +1043,8 @@ pub struct TokenizeOut {
     pub encode_backend: &'static str,
     /// Prompt tokens served by L0 or L1 instead of the tokenizer.
     pub cached_tokens: usize,
+    /// Effective rendering parameters, empty for plain-text/token-ID completions.
+    pub effective_template_kwargs: std::collections::HashMap<String, serde_json::Value>,
 }
 
 impl TokenizeOut {
@@ -1075,6 +1077,7 @@ fn pinned_test_tokenize(frontend: &FrontendHandle) -> Option<Result<TokenizeOut>
                 template_ms: 0.0,
                 encode_ms: 0.0,
                 encode_backend: "test-pin",
+                effective_template_kwargs: Default::default(),
                 cached_tokens: 0,
             })
         }),
@@ -1157,6 +1160,7 @@ pub fn tokenize_completion_text(
                 template_ms: 0.0,
                 encode_ms: 0.0,
                 encode_backend: "test-pin",
+                effective_template_kwargs: Default::default(),
                 cached_tokens: 0,
             })
         }
@@ -1170,6 +1174,7 @@ pub fn tokenize_completion_text(
                 template_ms: 0.0,
                 encode_ms,
                 encode_backend: "vllm-tokenizer",
+                effective_template_kwargs: Default::default(),
                 cached_tokens,
             })
         }
@@ -1259,19 +1264,20 @@ fn tokenize_upstream(
     frontend: &VllmFrontend,
     adapt_ms: f64,
 ) -> Result<TokenizeOut> {
-    let (token_ids, cached_tokens, template_ms, encode_ms) = frontend
+    let encoded = frontend
         .chat_tokenize_timed(upstream)
         .map_err(|e| anyhow!("vllm-chat tokenize: {e}"))?;
-    if token_ids.is_empty() {
+    if encoded.token_ids.is_empty() {
         return Err(anyhow!("vllm-chat produced empty token_ids"));
     }
     Ok(TokenizeOut {
-        token_ids,
+        token_ids: encoded.token_ids,
         adapt_ms,
-        template_ms,
-        encode_ms,
+        template_ms: encoded.template_ms,
+        encode_ms: encoded.encode_ms,
         encode_backend: "vllm-tokenizer",
-        cached_tokens,
+        effective_template_kwargs: encoded.effective_template_kwargs,
+        cached_tokens: encoded.cached_tokens,
     })
 }
 

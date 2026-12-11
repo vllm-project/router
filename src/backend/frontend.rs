@@ -59,7 +59,7 @@ pub struct PreparedRequest {
     /// Client opted in with `return_token_ids`; ids are withheld otherwise.
     pub emit_token_ids: bool,
     pub(crate) output_chat: Option<Arc<vllm_chat::ChatRequest>>,
-    pub(crate) engine_reasoning_ended: Option<bool>,
+    pub(crate) engine_reasoning_gate: Option<super::pb::EngineReasoningGate>,
 }
 
 /// Load-once tokenizer + tonic client. One replica per router process.
@@ -167,11 +167,32 @@ impl EngineFrontend {
             .map_err(|e| PrepareError::Invalid(format!("preprocess: {e}")))?;
         truncate_grpc_prompt(&request, &mut tokenized)?;
         let started = Instant::now();
-        let engine_reasoning_ended = match output_chat.as_ref() {
+        let reasoning_ended = match output_chat.as_ref() {
             Some(chat) => handle
                 .apply_chat_output_grammar(&mut request, chat, &tokenized.token_ids)
                 .map_err(|e| PrepareError::Invalid(format!("preprocess: {e}")))?,
             None => None,
+        };
+        // Explicit answer constraints need the same thinking mode as rendering,
+        // even when the output parser did not construct a tool grammar. Keep
+        // the initial state unset unless the grammar covers token zero.
+        let engine_reasoning_gate = if output_chat.is_some()
+            && super::convert::structured_output(&request)
+                .map_err(PrepareError::Invalid)?
+                .is_some()
+            && (reasoning_ended.is_some() || !tokenized.effective_template_kwargs.is_empty())
+        {
+            Some(super::pb::EngineReasoningGate {
+                reasoning_ended,
+                chat_template_kwargs: Some(
+                    super::convert::json_to_proto_struct(&serde_json::json!(
+                        tokenized.effective_template_kwargs
+                    ))
+                    .map_err(PrepareError::Invalid)?,
+                ),
+            })
+        } else {
+            None
         };
         tokenized.adapt_ms += started.elapsed().as_secs_f64() * 1000.0;
         Ok(PreparedRequest {
@@ -183,7 +204,7 @@ impl EngineFrontend {
             shape: ResponseShape::Chat,
             emit_token_ids: false,
             output_chat,
-            engine_reasoning_ended,
+            engine_reasoning_gate,
         })
     }
 
@@ -207,7 +228,7 @@ impl EngineFrontend {
             shape: ResponseShape::Chat,
             emit_token_ids: false,
             output_chat: None,
-            engine_reasoning_ended: None,
+            engine_reasoning_gate: None,
         })
     }
 
@@ -255,6 +276,7 @@ impl EngineFrontend {
                     template_ms: 0.0,
                     encode_ms: 0.0,
                     encode_backend: "completions-token-ids",
+                    effective_template_kwargs: Default::default(),
                     cached_tokens: 0,
                 },
                 CompletionPrompt::Text(text) => tokenize_completion_text(
@@ -282,7 +304,7 @@ impl EngineFrontend {
                 shape: ResponseShape::Completion,
                 emit_token_ids,
                 output_chat: None,
-                engine_reasoning_ended: None,
+                engine_reasoning_gate: None,
             });
         }
         Ok(prepared)
@@ -304,6 +326,7 @@ impl EngineFrontend {
             template_ms: 0.0,
             encode_ms: 0.0,
             encode_backend: "completions-token-ids",
+            effective_template_kwargs: Default::default(),
             cached_tokens: 0,
         };
         truncate_grpc_prompt(&request, &mut tokenized)?;
@@ -316,7 +339,7 @@ impl EngineFrontend {
             shape: ResponseShape::Completion,
             emit_token_ids,
             output_chat: None,
-            engine_reasoning_ended: None,
+            engine_reasoning_gate: None,
         })
     }
 
@@ -444,6 +467,7 @@ mod tests {
                 template_ms: 0.0,
                 encode_ms: 0.0,
                 encode_backend: "test",
+                effective_template_kwargs: Default::default(),
                 cached_tokens,
             };
             truncate_grpc_prompt(&request, &mut tokenized).unwrap();

@@ -730,19 +730,26 @@ async fn constrained_chat_rejects_unversioned_worker_before_generation() {
     let frontend = EngineFrontend::new();
     let mut required = request(&model, false);
     required.tool_choice = Some(serde_json::from_value(json!("required")).unwrap());
-    let prepared = frontend.prepare(required).await.unwrap();
-    let prefill_error = frontend
-        .prefill(&worker.grpc_url, &prepared, "old-p".into(), &json!({}))
-        .await
-        .unwrap_err();
-    assert_eq!(prefill_error.status(), 502);
-    let response = frontend.dispatch(&worker.grpc_url, prepared).await;
-    assert_eq!(response.status(), 502);
-    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    assert!(std::str::from_utf8(&bytes)
-        .unwrap()
-        .contains("worker schema >=0.6.0"));
-    assert!(worker.captured().is_empty());
+    let mut explicit = request(&model, false);
+    explicit.tools = None;
+    explicit.tool_choice = None;
+    explicit.reasoning_effort = Some(vllm_router_rs::protocols::spec::ReasoningEffort::High);
+    explicit.response_format = Some(serde_json::from_value(json!({"type":"json_object"})).unwrap());
+    for req in [required, explicit] {
+        let prepared = frontend.prepare(req).await.unwrap();
+        let prefill_error = frontend
+            .prefill(&worker.grpc_url, &prepared, "old-p".into(), &json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(prefill_error.status(), 502);
+        let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+        assert_eq!(response.status(), 502);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(std::str::from_utf8(&bytes)
+            .unwrap()
+            .contains("worker schema >=0.6.0"));
+        assert!(worker.captured().is_empty());
+    }
     // Auto tools without a grammar still work with the old wire contract.
     let prepared = frontend.prepare(request(&model, false)).await.unwrap();
     let response = frontend.dispatch(&worker.grpc_url, prepared).await;
@@ -751,4 +758,78 @@ async fn constrained_chat_rejects_unversioned_worker_before_generation() {
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
     assert_eq!(worker.captured().len(), 1);
+}
+
+#[tokio::test]
+async fn explicit_answer_constraints_use_rendered_reasoning_kwargs_on_both_pd_legs() {
+    let model = model();
+    let frontend = EngineFrontend::new();
+    for (field, constraint, thinking) in [
+        ("response_format", json!({"type":"json_object"}), true),
+        ("structured_outputs", json!({"regex":".*"}), false),
+    ] {
+        let mut value = serde_json::to_value(request(&model, false)).unwrap();
+        value["tools"] = Value::Null;
+        value["tool_choice"] = Value::Null;
+        value["reasoning_effort"] = json!("high");
+        value[field] = constraint;
+        // No raw kwargs in the first case: enable_thinking must come from
+        // rendering typed reasoning_effort. Explicit overrides still win.
+        if !thinking {
+            value["chat_template_kwargs"] = json!({"enable_thinking":false});
+        }
+        let output = if thinking {
+            "<think>Think.</think>{\"ok\":true}"
+        } else {
+            "{\"ok\":true}"
+        };
+        let prefill = MockVllmRsServer::spawn().await;
+        let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            frames: Some(frames(&model, output)),
+            ..Default::default()
+        })
+        .await;
+        let prepared = frontend
+            .prepare(serde_json::from_value(value).unwrap())
+            .await
+            .unwrap();
+        let handoff = frontend
+            .prefill(
+                &prefill.grpc_url,
+                &prepared,
+                "reasoning-json".into(),
+                &json!({}),
+            )
+            .await
+            .unwrap();
+        let response = frontend
+            .dispatch_decode(&decode.grpc_url, prepared, "reasoning-json".into(), handoff)
+            .await;
+        assert_eq!(response.status(), 200);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(body["choices"][0]["message"]["content"], "{\"ok\":true}");
+        for captured in [prefill.captured(), decode.captured()] {
+            let gate = captured[0]
+                .engine_reasoning_gate
+                .as_ref()
+                .expect("explicit answer constraints need the rendered thinking mode");
+            assert_eq!(
+                gate.reasoning_ended, None,
+                "the engine must infer the prompt's reasoning boundary"
+            );
+            let kwargs = vllm_router_rs::backend::convert::proto_struct_to_json(
+                gate.chat_template_kwargs.as_ref().unwrap(),
+            );
+            assert_eq!(kwargs["reasoning_effort"], "high");
+            assert_eq!(kwargs["enable_thinking"], thinking);
+            assert!(captured[0]
+                .decoding
+                .as_ref()
+                .unwrap()
+                .structured_output
+                .is_some());
+        }
+    }
 }
