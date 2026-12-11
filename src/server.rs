@@ -889,9 +889,10 @@ pub fn build_app_with_wasm_middleware(
     enable_request_tracing: bool,
     wasm_runtime: Option<Arc<crate::wasm_middleware::WasmMiddlewareRuntime>>,
 ) -> Router {
-    // Layer order on the request path (outer → inner):
-    //   concurrency_limit → optional WASM OnRequest → handler
-    let mut protected_routes = Router::new()
+    // Layer order on generation routes (outer → inner):
+    //   request_metrics::middleware → concurrency_limit → request_metrics::admitted
+    //   → optional WASM OnRequest → handler
+    let mut generation_routes = Router::new()
         .route("/generate", post(generate))
         .route("/inference/v1/generate", post(inference_generate))
         .route(
@@ -903,9 +904,11 @@ pub fn build_app_with_wasm_middleware(
             },
         )
         .route("/v1/completions", post(v1_completions))
+        .route("/v1/responses", post(v1_responses));
+
+    let mut other_protected_routes = Router::new()
         .route("/rerank", post(rerank))
         .route("/v1/rerank", post(v1_rerank))
-        .route("/v1/responses", post(v1_responses))
         .route("/v1/embeddings", post(v1_embeddings))
         .route("/v1/responses/{response_id}", get(v1_responses_get))
         .route(
@@ -919,19 +922,43 @@ pub fn build_app_with_wasm_middleware(
         );
 
     if let Some(runtime) = wasm_runtime {
-        protected_routes = protected_routes.route_layer(axum::middleware::from_fn_with_state(
+        generation_routes = generation_routes.route_layer(axum::middleware::from_fn_with_state(
             crate::wasm_middleware::WasmRouteMiddlewareState {
-                runtime,
+                runtime: runtime.clone(),
                 max_payload_size,
             },
             crate::wasm_middleware::wasm_on_request_middleware,
         ));
+        other_protected_routes =
+            other_protected_routes.route_layer(axum::middleware::from_fn_with_state(
+                crate::wasm_middleware::WasmRouteMiddlewareState {
+                    runtime,
+                    max_payload_size,
+                },
+                crate::wasm_middleware::wasm_on_request_middleware,
+            ));
     }
 
-    let protected_routes = protected_routes.route_layer(axum::middleware::from_fn_with_state(
-        app_state.clone(),
-        middleware::concurrency_limit_middleware,
-    ));
+    let generation_routes = generation_routes
+        .route_layer(axum::middleware::from_fn(
+            crate::routers::http::request_metrics::admitted,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            app_state.clone(),
+            middleware::concurrency_limit_middleware,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            app_state.clone(),
+            crate::routers::http::request_metrics::middleware,
+        ));
+
+    let other_protected_routes =
+        other_protected_routes.route_layer(axum::middleware::from_fn_with_state(
+            app_state.clone(),
+            middleware::concurrency_limit_middleware,
+        ));
+
+    let protected_routes = generation_routes.merge(other_protected_routes);
 
     let public_routes = Router::new()
         .route("/liveness", get(liveness))
