@@ -330,6 +330,10 @@ path = "tests/rust/tokenizer_cache_metrics.rs"
 name = "tokenizer_integration"
 path = "tests/rust/tokenizer_integration.rs"
 
+[[test]]
+name = "http_request_metrics"
+path = "tests/rust/http_request_metrics.rs"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
