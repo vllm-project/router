@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 mod cache_aware;
 mod consistent_hash;
+mod decode_fit;
 mod factory;
 pub(crate) mod hash_key;
 mod kv_aware;
@@ -22,11 +23,12 @@ mod rendezvous_hash;
 mod round_robin;
 mod sticky_least_loaded;
 
-pub(crate) use cache_aware::cache_aware_policy;
 pub use cache_aware::PreparedCacheSelection;
+pub(crate) use cache_aware::{cache_aware_policy, PreparedCacheDecision};
 pub use cache_aware::{CacheAwareCandidate, CacheAwarePlacement, CacheAwarePolicy};
 pub use consistent_hash::ConsistentHashPolicy;
 pub use consistent_hash::VIRTUAL_NODES_PER_WORKER;
+pub use decode_fit::DecodeFit;
 pub use factory::PolicyFactory;
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 pub(crate) use kv_aware::kv_aware_policy;

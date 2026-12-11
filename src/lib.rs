@@ -8,7 +8,9 @@ use std::collections::HashMap;
 
 pub mod core;
 pub mod data_connector;
+pub mod engine_pressure;
 pub mod kv_index;
+pub mod kv_pressure;
 pub mod metrics;
 pub mod middleware;
 pub mod otel_http;
@@ -132,6 +134,7 @@ struct Router {
     // Explicit Program-level scheduling feature switch and optional overrides.
     enable_program_scheduling: bool,
     program_scheduling_config_json: Option<String>,
+    pd_pressure_config: Option<String>,
 }
 
 impl Router {
@@ -242,6 +245,7 @@ impl Router {
 
         Ok(config::RouterConfig {
             epd: None,
+            pd_pressure: config::parse_pd_pressure_config(self.pd_pressure_config.as_deref())?,
             mode,
             pd_kv_event_sources: sources.pd,
             pd_worker_pairs: config::parse_pd_worker_pairs(&self.pd_pair)?,
@@ -417,7 +421,8 @@ impl Router {
         // `pd_kv_events` in the slot it had before these two existed.
         session_affinity = String::from("off"),
         session_affinity_ttl_secs = 7200,
-        prefix_preparation_timeout_ms = 1000
+        prefix_preparation_timeout_ms = 1000,
+        pd_pressure_config = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -502,6 +507,7 @@ impl Router {
         session_affinity: String,
         session_affinity_ttl_secs: u64,
         prefix_preparation_timeout_ms: u64,
+        pd_pressure_config: Option<String>,
     ) -> PyResult<Self> {
         let session_affinity = match session_affinity.as_str() {
             "off" => config::SessionAffinityMode::Off,
@@ -512,6 +518,9 @@ impl Router {
                 )))
             }
         };
+        config::parse_pd_pressure_config(pd_pressure_config.as_deref()).map_err(|error| {
+            pyo3::exceptions::PyValueError::new_err(format!("Configuration error: {error}"))
+        })?;
         if wasm_middleware_sha256
             .as_deref()
             .map(str::trim)
@@ -609,6 +618,7 @@ impl Router {
             otlp_traces_endpoint,
             kv_connector,
             program_scheduling_config_json,
+            pd_pressure_config,
         })
     }
 

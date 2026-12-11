@@ -77,6 +77,7 @@ fn test_config(worker_urls: Vec<String>) -> RouterConfig {
         profile_timeout_secs: 10,
         kv_connector: vllm_router_rs::config::KvConnector::Nixl,
         program_scheduling: None,
+        pd_pressure: None,
     }
 }
 
