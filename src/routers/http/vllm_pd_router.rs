@@ -1195,12 +1195,15 @@ impl VllmPDRouter {
             };
             for rank in ranks {
                 let worker: Arc<dyn Worker> = match rank {
-                    Some(rank) => {
-                        Arc::new(DPAwareWorker::new(url.clone(), rank, dp_size, role.clone()))
-                    }
-                    None => {
-                        Arc::new(BasicWorker::new(url.clone(), role.clone()).with_dp_size(dp_size))
-                    }
+                    Some(rank) => Arc::new(
+                        DPAwareWorker::new(url.clone(), rank, dp_size, role.clone())
+                            .with_discovery_metrics(),
+                    ),
+                    None => Arc::new(
+                        BasicWorker::new(url.clone(), role.clone())
+                            .with_dp_size(dp_size)
+                            .with_discovery_metrics(),
+                    ),
                 };
                 workers.push(worker);
             }
@@ -7976,6 +7979,36 @@ mod tests {
             assert_eq!(calls.load(Ordering::Relaxed), 0);
             assert!(router.pd_router.pd_load.snapshot().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn engine_discovered_workers_keep_url_labelled_metrics() {
+        let router = test_vllm_pd_router().await;
+        let workers = router
+            .discovery_candidates(
+                vec![("worker:8000@1".into(), String::new(), Some(2))],
+                ServiceType::Prefill,
+            )
+            .unwrap();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let policy = crate::policies::RoundRobinPolicy::new();
+        assert_eq!(policy.select_worker(&workers, None), Some(0));
+        workers[0].increment_load();
+        let scrape = handle.render();
+        for line in [
+            r#"vllm_router_worker_load{worker="http://worker:8000@1"} 1"#,
+            r#"vllm_router_processed_requests_total{worker="http://worker:8000@1"} 1"#,
+            r#"vllm_router_policy_decisions_total{policy="round_robin",worker="http://worker:8000@1"} 1"#,
+        ] {
+            assert!(scrape.lines().any(|sample| sample == line), "{line}");
+        }
+        workers[0].decrement_load();
+        assert!(handle
+            .render()
+            .lines()
+            .any(|line| line == r#"vllm_router_worker_load{worker="http://worker:8000@1"} 0"#));
     }
 
     #[tokio::test]

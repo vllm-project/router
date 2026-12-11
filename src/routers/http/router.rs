@@ -135,11 +135,22 @@ pub(super) struct RequestLoadGuard {
 
 impl RequestLoadGuard {
     pub(super) fn new(worker: Option<Arc<dyn Worker>>, kv_slot: Option<KvRequestSlot>) -> Self {
+        Self::with_attempt(worker, kv_slot, None)
+    }
+
+    fn with_attempt(
+        worker: Option<Arc<dyn Worker>>,
+        kv_slot: Option<KvRequestSlot>,
+        kv_attempt: Option<Arc<KvRouteAttempt>>,
+    ) -> Self {
+        if let Some(load) = worker.as_ref().and_then(|w| w.load_state()) {
+            load.track_running_requests();
+        }
         Self {
             state: Arc::new(RequestLoadState {
                 worker,
                 kv_slot,
-                kv_attempt: None,
+                kv_attempt,
                 released: AtomicBool::new(false),
             }),
         }
@@ -151,11 +162,8 @@ impl RequestLoadGuard {
         tracked: bool,
     ) -> Self {
         let tracked = tracked || receipt.is_some();
-        if tracked {
-            if receipt.is_none() {
-                worker.increment_load();
-            }
-            RouterMetrics::set_running_requests(worker.url(), worker.load());
+        if tracked && receipt.is_none() {
+            worker.increment_load();
         }
         let (kv_slot, kv_attempt) = match receipt {
             Some((receipt, prediction)) => {
@@ -164,14 +172,7 @@ impl RequestLoadGuard {
             }
             None => (None, None),
         };
-        Self {
-            state: Arc::new(RequestLoadState {
-                worker: tracked.then_some(worker),
-                kv_slot,
-                kv_attempt,
-                released: AtomicBool::new(false),
-            }),
-        }
+        Self::with_attempt(tracked.then_some(worker), kv_slot, kv_attempt)
     }
 
     fn tracks_worker(&self) -> bool {
@@ -218,7 +219,6 @@ impl RequestLoadGuard {
         }
         if let Some(worker) = &self.state.worker {
             worker.decrement_load();
-            RouterMetrics::set_running_requests(worker.url(), worker.load());
         }
     }
 }
@@ -1822,8 +1822,7 @@ impl Router {
             {
                 cache.record_prompt(&worker, token_ids, model_id, lora_name, cache_salt);
             }
-            RouterMetrics::record_processed_request(worker.url());
-            RouterMetrics::record_policy_decision(policy.name(), worker.url());
+            worker.record_processed_policy_decision(policy.name());
         }
         Some(worker)
     }
@@ -9225,6 +9224,9 @@ mod tests {
     fn a_pinned_cache_aware_turn_still_records_its_prompt() {
         use crate::core::{BasicWorker, WorkerType};
         use crate::policies::{CacheAwareConfig, CacheAwarePolicy};
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
         let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
             eviction_interval_secs: 0,
             ..CacheAwareConfig::default()
@@ -9237,6 +9239,10 @@ mod tests {
                 )) as Arc<dyn Worker>
             })
             .collect();
+        let registry = crate::core::WorkerRegistry::new();
+        for worker in &workers {
+            registry.register(worker.clone());
+        }
         let affinity = crate::session_affinity::SessionAffinity::hard(7200);
         let pick = |key: &str, ids: &[u32]| {
             Router::select_with_session_affinity(
@@ -9260,6 +9266,20 @@ mod tests {
         let second: Vec<u32> = (1..=16).collect();
         let pinned = pick("a", &first);
         assert_eq!(pick("a", &second), pinned);
+        let slot = registry.list_with_load_slots().1[&pinned];
+        let scrape = handle.render();
+        assert!(scrape
+            .lines()
+            .any(|line| line
+                == format!(r#"vllm_router_processed_requests_total{{worker="{slot}"}} 2"#)));
+        assert!(scrape.lines().any(|line| line
+            == format!(
+                r#"vllm_router_policy_decisions_total{{policy="cache_aware",worker="{slot}"}} 2"#
+            )));
+        assert!(!scrape.lines().any(|line| {
+            line.starts_with("vllm_router_policy_decisions_total{")
+                && line.contains(r#"worker="unregistered""#)
+        }));
         // The other worker is idle: only the second turn's recorded prefix
         // sends a new session that shares it to the pinned worker.
         workers
