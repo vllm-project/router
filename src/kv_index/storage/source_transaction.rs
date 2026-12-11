@@ -189,7 +189,7 @@ impl IndexBatch<'_> {
         hashes: &[SequenceHash],
         incremental: bool,
         max_entries: usize,
-    ) -> Result<(), PageWriteError> {
+    ) -> Result<PageWriteOutcome, PageWriteError> {
         self.check_target(&owner.target());
         self.index.hash_pages.store(
             self.active_pages,
@@ -209,7 +209,7 @@ impl IndexBatch<'_> {
         tier: StorageTier,
         hashes: &[SequenceHash],
         incremental: bool,
-    ) -> Result<(), PageWriteError> {
+    ) -> Result<PageWriteOutcome, PageWriteError> {
         self.check_target(&owner.target());
         self.write.mark_removal();
         self.index
