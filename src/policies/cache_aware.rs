@@ -63,7 +63,7 @@
 */
 
 use super::{
-    get_healthy_worker_indices, CacheAwareConfig, KvRequestTokens, LoadBalancingPolicy,
+    get_healthy_worker_indices, pick_tied, CacheAwareConfig, KvRequestTokens, LoadBalancingPolicy,
     RequestHeaders, SelectionContext, WorkerTokenInputs,
 };
 use crate::core::{Worker, WorkerLoadGuard};
@@ -236,6 +236,23 @@ impl CacheAwarePolicy {
         }
     }
 
+    /// Test-only read of the affinity credit `tenant` holds for the chars of
+    /// `request_text`, scanned across every model tree. Zero means the tenant
+    /// holds no credit anywhere (evicted, or never inserted). Does not touch
+    /// LRU state.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn tenant_prefix_credit(&self, request_text: &str, tenant: &str) -> usize {
+        self.trees
+            .iter()
+            .map(|tree| {
+                tree.value()
+                    .prefix_match_tenant_char_count(request_text, tenant)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Run cache eviction to prevent unbounded growth
     pub fn evict_cache(&self, max_size: usize) {
         for tree_ref in self.trees.iter() {
@@ -261,6 +278,29 @@ impl CacheAwarePolicy {
     ) -> Option<usize> {
         let prepared = self.prepare_selection(workers, tokens, model_id, lora_name, cache_salt);
         self.select_prepared(workers, prepared.as_ref(), stage)
+    }
+
+    /// Record a prompt on a worker that was chosen without a cache decision,
+    /// such as a session pin. Inserts the keys `select_prepared` would insert.
+    pub fn record_prompt(
+        &self,
+        worker: &Arc<dyn Worker>,
+        tokens: KvRequestTokens<'_>,
+        model_id: Option<&str>,
+        lora_name: Option<&str>,
+        cache_salt: Option<&str>,
+    ) {
+        let workers = std::slice::from_ref(worker);
+        let Some(prepared) =
+            self.prepare_selection(workers, tokens, model_id, lora_name, cache_salt)
+        else {
+            return;
+        };
+        if let Some((keys, _)) = prepared.candidates.get(worker.url()) {
+            for key in keys {
+                prepared.tree.insert(key, worker.url());
+            }
+        }
     }
 
     pub(crate) fn prepare_selection(
@@ -302,7 +342,7 @@ impl CacheAwarePolicy {
                 continue;
             }
             let keys: Vec<_> = prompts
-                .into_iter()
+                .iter()
                 .map(|ids| {
                     encoded
                         .entry(ids)
@@ -363,9 +403,11 @@ impl CacheAwarePolicy {
             .map(|(_, rate)| *rate)
             .fold(0.0_f64, f64::max);
         let use_prefix = !imbalanced && best_rate > self.config.cache_threshold as f64;
-        let position = (0..healthy.len())
-            .filter(|&i| !use_prefix || matches[i].1 == best_rate)
-            .min_by_key(|&i| workers[healthy[i]].load())?;
+        let position = Self::pick_least_loaded(
+            (0..healthy.len())
+                .filter(|&i| !use_prefix || matches[i].1 == best_rate)
+                .map(|i| (i, workers[healthy[i]].load())),
+        )?;
         let index = healthy[position];
         for key in &matches[position].0 {
             prepared.tree.insert(key, workers[index].url());
@@ -446,10 +488,30 @@ impl CacheAwarePolicy {
     }
 
     fn least_loaded(workers: &[Arc<dyn Worker>], healthy: &[usize]) -> Option<usize> {
-        healthy
-            .iter()
-            .min_by_key(|&&idx| workers[idx].load())
-            .copied()
+        Self::pick_least_loaded(healthy.iter().map(|&idx| (idx, workers[idx].load())))
+    }
+
+    /// Picks uniformly among the `(id, load)` candidates with the lowest load
+    /// and returns the `id` of the chosen candidate.
+    ///
+    /// The `id` is opaque here: `least_loaded()` passes worker indices, while
+    /// `select_prepared()` passes indices into `healthy`.
+    ///
+    /// Each load is read once so that concurrent updates cannot change
+    /// which candidates count as tied.
+    fn pick_least_loaded(candidates: impl Iterator<Item = (usize, usize)>) -> Option<usize> {
+        let mut min_load = usize::MAX;
+        let mut tied = Vec::new();
+        for (id, load) in candidates {
+            if load < min_load {
+                min_load = load;
+                tied.clear();
+            }
+            if load == min_load {
+                tied.push(id);
+            }
+        }
+        pick_tied(&tied)
     }
 
     /// Choose using an approximate affinity observation, but current eligibility
@@ -476,7 +538,7 @@ impl CacheAwarePolicy {
             {
                 return Some((idx, false));
             }
-            return healthy.first().copied().map(|idx| (idx, true));
+            return Self::least_loaded(workers, healthy).map(|idx| (idx, true));
         }
         Self::least_loaded(workers, healthy).map(|idx| (idx, false))
     }
@@ -584,19 +646,20 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         // Preserve legacy selection without adding a reservation or a second
         // load check. Only the atomic admission hook rechecks after preparation.
         let text = request_text.unwrap_or("");
-        let tree = self.trees.get(model_id).map(|entry| entry.value().clone());
-        let affinity = tree
-            .as_ref()
-            .map(|tree| tree.prefix_match_with_counts(text));
-        let (idx, stale) = self.choose_from_affinity(workers, &healthy, affinity.as_ref(), text)?;
-        if let Some(tree) = tree {
-            if stale {
-                if let Some(result) = affinity {
-                    tree.remove_tenant(result.tenant.as_ref());
-                }
-            } else {
-                tree.insert(text, workers[idx].url());
-            }
+        let tree = match self.trees.get(model_id) {
+            Some(entry) => entry.value().clone(),
+            None => self
+                .trees
+                .entry(model_id.to_owned())
+                .or_insert_with(|| Arc::new(Tree::new()))
+                .clone(),
+        };
+        let affinity = tree.prefix_match_with_counts(text);
+        let (idx, stale) = self.choose_from_affinity(workers, &healthy, Some(&affinity), text)?;
+        if stale {
+            tree.remove_tenant(affinity.tenant.as_ref());
+        } else {
+            tree.insert(text, workers[idx].url());
         }
         Self::record_selection(workers, idx);
         Some(idx)
@@ -708,7 +771,7 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
 
     fn init_workers(&self, workers: &[Arc<dyn Worker>]) {
         // Group workers by model
-        info!(
+        debug!(
             "Initializing workers for cache-aware policy: {}",
             workers
                 .iter()
@@ -760,6 +823,13 @@ impl Drop for CacheAwarePolicy {
             drop(handle);
         }
     }
+}
+
+/// Resolve the CacheAwarePolicy at the policy boundary, mirroring
+/// `kv_aware_policy`. The downcast yields `None` for every other policy, so
+/// call sites need no separate `name()` string check beside it.
+pub(crate) fn cache_aware_policy(policy: &dyn LoadBalancingPolicy) -> Option<&CacheAwarePolicy> {
+    policy.as_any().downcast_ref::<CacheAwarePolicy>()
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -1089,7 +1159,10 @@ mod tests {
                 counts[idx] += 1;
                 sessions.push((ids, idx));
             }
-            assert_eq!(counts, [8, 8, 7, 7], "shared tokens: {common_tokens}");
+            // Load ties pick a random worker, so only the balance is fixed.
+            let mut sorted = counts;
+            sorted.sort_unstable_by(|a, b| b.cmp(a));
+            assert_eq!(sorted, [8, 8, 7, 7], "shared tokens: {common_tokens}");
 
             // A new turn must distinguish histories beyond the old 2048-token window.
             for (mut ids, owner) in sessions {
@@ -1120,13 +1193,77 @@ mod tests {
             )
         };
         let first = chat_key("甲");
-        assert_eq!(policy.select_worker(&workers, Some(&first)), Some(0));
-        workers[0].increment_load();
+        let owner = policy.select_worker(&workers, Some(&first)).unwrap();
+        workers[owner].increment_load();
         assert_eq!(
             policy.select_worker(&workers, Some(&chat_key("乙"))),
-            Some(1)
+            Some(1 - owner)
         );
-        assert_eq!(policy.select_worker(&workers, Some(&first)), Some(0));
+        assert_eq!(policy.select_worker(&workers, Some(&first)), Some(owner));
+    }
+
+    fn select_tokens(policy: &CacheAwarePolicy, workers: &[Arc<dyn Worker>], ids: &[u32]) -> usize {
+        policy
+            .select_worker_with_inputs(
+                workers,
+                KvRequestTokens::Shared(Some(ids)),
+                Some("model"),
+                None,
+                None,
+                "regular",
+            )
+            .unwrap()
+    }
+
+    /// Selects 64 times and records which workers were chosen.
+    /// A two-way tie misses a given candidate with probability 2^-64; the two
+    /// events are disjoint, so this check fails with probability 2^-63.
+    fn reached(worker_count: usize, mut select: impl FnMut(u32) -> usize) -> Vec<bool> {
+        let mut seen = vec![false; worker_count];
+        for round in 0..64 {
+            seen[select(round)] = true;
+        }
+        seen
+    }
+
+    #[test]
+    fn least_load_ties_spread_without_letting_a_busier_worker_win() {
+        let imbalanced = CacheAwareConfig {
+            balance_abs_threshold: 0,
+            balance_rel_threshold: 1.0,
+            ..Default::default()
+        };
+        for (path, config) in [
+            ("prefix_miss", CacheAwareConfig::default()),
+            ("missing_tokens", CacheAwareConfig::default()),
+            ("load_imbalance", imbalanced),
+        ] {
+            let (policy, workers) = cache_fixture(3, config);
+            workers[2].increment_load();
+            if path == "load_imbalance" {
+                // Only the imbalance guard may move this prompt off worker 2.
+                select_tokens(&policy, std::slice::from_ref(&workers[2]), &[7; 8]);
+            }
+            let seen = reached(3, |round| match path {
+                "prefix_miss" => select_tokens(&policy, &workers, &[round + 100; 8]),
+                "missing_tokens" => policy.select_prepared(&workers, None, "regular").unwrap(),
+                _ => select_tokens(&policy, &workers, &[7; 8]),
+            });
+            assert_eq!(seen, [true, true, false], "{path}");
+        }
+    }
+
+    #[test]
+    fn equal_prefix_matches_spread_ties_and_keep_the_match() {
+        let (policy, workers) = cache_fixture(3, CacheAwareConfig::default());
+        let ids = [7; 8];
+        // Worker 2 is idle but has no history, so it must never outrank a match.
+        for worker in &workers[..2] {
+            select_tokens(&policy, std::slice::from_ref(worker), &ids);
+            worker.increment_load();
+        }
+        let seen = reached(3, |_| select_tokens(&policy, &workers, &ids));
+        assert_eq!(seen, [true, true, false]);
     }
 
     #[test]
@@ -1359,6 +1496,32 @@ mod tests {
         // Similar request should also go to same worker
         let idx3 = policy.select_worker(&workers, Some("hello")).unwrap();
         assert_eq!(idx1, idx3);
+    }
+
+    #[test]
+    fn uninitialized_model_without_routing_text_selects_and_builds_tree() {
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        });
+        let workers: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://w{i}:8000"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+
+        for text in [None, Some("")] {
+            for _ in 0..3 {
+                let idx = policy.select_worker(&workers, text).unwrap();
+                assert!(idx < workers.len());
+            }
+        }
+        assert!(policy
+            .trees
+            .contains_key(normalize_model_key(workers[0].model_id())));
     }
 
     #[test]

@@ -16,6 +16,22 @@ impl ConfigValidator {
                 });
             }
         }
+        if config.session_affinity == SessionAffinityMode::Hard
+            && !(1..=31_536_000).contains(&config.session_affinity_ttl_secs)
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "session_affinity_ttl_secs".to_string(),
+                value: config.session_affinity_ttl_secs.to_string(),
+                reason: "Must be between 1 and 31536000 seconds".to_string(),
+            });
+        }
+        if !(1..=60_000).contains(&config.prefix_preparation_timeout_ms) {
+            return Err(ConfigError::InvalidValue {
+                field: "prefix_preparation_timeout_ms".to_string(),
+                value: config.prefix_preparation_timeout_ms.to_string(),
+                reason: "Must be between 1 and 60000 milliseconds".to_string(),
+            });
+        }
         // Check if service discovery is enabled (either via discovery config or vLLM mode)
         let has_service_discovery = config.discovery.as_ref().is_some_and(|d| d.enabled)
             || matches!(
@@ -509,6 +525,9 @@ impl ConfigValidator {
                 // Session expiration is sourced from the environment; no
                 // structured config to validate here.
             }
+            PolicyConfig::LeastLoad => {
+                // In-flight load is read from the worker. No extra config.
+            }
             PolicyConfig::RendezvousHash => {
                 // No specific validation needed
             }
@@ -717,6 +736,13 @@ impl ConfigValidator {
                         .to_string(),
                 });
             }
+            if pd_mode && program.prediction_profile.mode == PredictionMode::Active {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason:
+                        "active return-time prediction does not support vLLM PD mode; use off or shadow"
+                            .to_string(),
+                });
+            }
             if pd_mode {
                 program
                     .pd
@@ -774,39 +800,9 @@ impl ConfigValidator {
             return Ok(());
         }
 
-        if let PolicyConfig::KvAware {
-            static_kv_event_sources,
-            ..
-        } = &config.policy
-        {
-            if !static_kv_event_sources.is_empty() {
-                let RoutingMode::Regular { worker_urls } = &config.mode else {
-                    return Err(ConfigError::IncompatibleConfig {
-                        reason: "static --kv-event-source is only supported in regular mode"
-                            .to_string(),
-                    });
-                };
-                if !config
-                    .discovery
-                    .as_ref()
-                    .is_some_and(|discovery| discovery.enabled)
-                {
-                    for worker in static_kv_event_sources.keys() {
-                        if !worker_urls.contains(worker) {
-                            return Err(ConfigError::ValidationFailed {
-                                reason: format!(
-                                    "static KV event source worker '{worker}' is not in --worker-urls"
-                                ),
-                            });
-                        }
-                    }
-                }
-            }
-        }
+        crate::kv_index::config::validate_regular_sources(config)?;
 
-        // Check if service discovery is enabled for worker count validation.
-        // This covers both K8s service discovery (config.discovery) and vLLM ZMQ
-        // service discovery (VllmPrefillDecode { discovery_address: Some(_) }).
+        // Check whether vLLM supplies the P/D worker list dynamically.
         let has_vllm_discovery = matches!(
             &config.mode,
             RoutingMode::VllmPrefillDecode {
@@ -814,6 +810,7 @@ impl ConfigValidator {
                 ..
             }
         );
+        // Either K8s or vLLM discovery can supply the worker list.
         let has_service_discovery =
             config.discovery.as_ref().is_some_and(|d| d.enabled) || has_vllm_discovery;
 
@@ -874,90 +871,8 @@ impl ConfigValidator {
             });
         }
 
-        // Static KV event sources are only meaningful with a KV-aware
-        // prefill policy; anything else would silently ignore them.
-        if !config.pd_kv_event_sources.is_empty() {
-            if let RoutingMode::VllmPrefillDecode {
-                prefill_urls,
-                decode_urls,
-                ..
-            } = &config.mode
-            {
-                for (url, sources) in &config.pd_kv_event_sources {
-                    // Sources are keyed by base URL; any KV-aware stage serving
-                    // a base with disjoint P/D ranks consumes its events.
-                    let prefill_keyed = prefill_urls
-                        .iter()
-                        .any(|(prefill, _)| base_url_without_rank(prefill) == url);
-                    let decode_keyed = decode_urls
-                        .iter()
-                        .any(|decode| base_url_without_rank(decode) == url);
-                    if !prefill_keyed && !decode_keyed {
-                        return Err(ConfigError::IncompatibleConfig {
-                            reason: format!(
-                                "pd_kv_event_sources key '{url}' is not a configured prefill or \
-                                 decode URL (use the base URL without the '@rank' suffix)"
-                            ),
-                        });
-                    }
-                    let prefill_kv = prefill_keyed
-                        && matches!(
-                            config.mode.get_prefill_policy(&config.policy),
-                            PolicyConfig::KvAware { .. }
-                        );
-                    let decode_kv = decode_keyed
-                        && matches!(
-                            config.mode.get_decode_policy(&config.policy),
-                            PolicyConfig::KvAware { .. }
-                        );
-                    if !prefill_kv && !decode_kv {
-                        let stage = match (prefill_keyed, decode_keyed) {
-                            (true, true) => "prefill and decode",
-                            (true, false) => "prefill",
-                            _ => "decode",
-                        };
-                        return Err(ConfigError::IncompatibleConfig {
-                            reason: format!(
-                                "pd_kv_event_sources['{url}'] belongs to the {stage} stage, \
-                                 whose policy is not kv_aware; its subscribers would never start"
-                            ),
-                        });
-                    }
-                    if sources.endpoints.is_empty() {
-                        return Err(ConfigError::IncompatibleConfig {
-                            reason: format!("pd_kv_event_sources['{url}'] has no endpoints"),
-                        });
-                    }
-                    if sources.block_size == 0 {
-                        return Err(ConfigError::IncompatibleConfig {
-                            reason: format!("pd_kv_event_sources['{url}'] block_size must be > 0"),
-                        });
-                    }
-                    for endpoint in sources
-                        .endpoints
-                        .iter()
-                        .chain(sources.replay_endpoints.iter().flatten())
-                    {
-                        if !is_reachable_tcp_endpoint(endpoint)
-                            && endpoint
-                                .strip_prefix("ipc://")
-                                .is_none_or(|path| path.is_empty())
-                        {
-                            return Err(ConfigError::IncompatibleConfig {
-                                reason: format!(
-                                    "pd_kv_event_sources['{url}'] endpoint '{endpoint}' must be \
-                                     a reachable ZMQ address (tcp://HOST:PORT or ipc://PATH)"
-                                ),
-                            });
-                        }
-                    }
-                }
-            } else {
-                return Err(ConfigError::IncompatibleConfig {
-                    reason: "pd_kv_event_sources requires vllm_prefill_decode mode".to_string(),
-                });
-            }
-        }
+        crate::kv_index::config::validate_pd_sources(config)?;
+        validate_pd_worker_pairs(config)?;
 
         Ok(())
     }
@@ -1035,22 +950,64 @@ fn strictly_increasing_f64(values: &[f64]) -> bool {
         && values.windows(2).all(|pair| pair[0] < pair[1])
 }
 
+fn validate_pd_worker_pairs(config: &RouterConfig) -> ConfigResult<()> {
+    if config.pd_worker_pairs.is_empty() {
+        return Ok(());
+    }
+    let invalid = |reason| ConfigError::IncompatibleConfig { reason };
+    let RoutingMode::VllmPrefillDecode {
+        prefill_urls,
+        decode_urls,
+        ..
+    } = &config.mode
+    else {
+        return Err(invalid("--pd-pair requires P/D disaggregation".into()));
+    };
+    if config.program_scheduling.is_some()
+        || !matches!(
+            config.mode.get_prefill_policy(&config.policy),
+            PolicyConfig::KvAware { .. }
+        )
+    {
+        return Err(invalid(
+            "--pd-pair requires a KV-aware Prefill policy with Program scheduling disabled".into(),
+        ));
+    }
+    let base_url = crate::backend::strip_dp_suffix;
+    if prefill_urls
+        .iter()
+        .any(|(url, _)| !config.pd_worker_pairs.contains_key(base_url(url)))
+    {
+        return Err(invalid(
+            "--pd-pair requires an entry for each configured Prefill".into(),
+        ));
+    }
+    for (prefill, decodes) in &config.pd_worker_pairs {
+        if !prefill_urls
+            .iter()
+            .any(|(url, _)| base_url(url) == *prefill)
+        {
+            return Err(invalid(format!(
+                "--pd-pair Prefill '{prefill}' is not a configured Prefill base URL"
+            )));
+        }
+        if decodes.is_empty()
+            || decodes
+                .iter()
+                .any(|decode| !decode_urls.iter().any(|url| base_url(url) == *decode))
+        {
+            return Err(invalid(format!(
+                "--pd-pair for '{prefill}' requires configured Decode base URLs"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn strictly_increasing_usize(values: &[usize]) -> bool {
     !values.is_empty()
         && values.iter().all(|value| *value > 0)
         && values.windows(2).all(|pair| pair[0] < pair[1])
-}
-
-/// Base URL without the optional `@dp_rank` suffix.
-///
-/// Mirrors `Worker::normalised_url()`: static KV event sources are looked up by
-/// `Worker::base_url()`, so a `http://host:port@1` prefill URL is keyed as
-/// `http://host:port`.
-fn base_url_without_rank(url: &str) -> &str {
-    match url.split_once('@') {
-        Some((base, rank)) if rank.parse::<usize>().is_ok() => base,
-        _ => url,
-    }
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -1074,6 +1031,37 @@ mod tests {
         for ttl in [0, 31_536_001] {
             config.kv_aware_session_affinity_ttl_secs = Some(ttl);
             assert!(ConfigValidator::validate(&config).is_err());
+        }
+
+        config.kv_aware_session_affinity_ttl_secs = None;
+        config.session_affinity = SessionAffinityMode::Hard;
+        config.session_affinity_ttl_secs = 7200;
+        assert!(ConfigValidator::validate(&config).is_ok());
+        for ttl in [0, 31_536_001] {
+            config.session_affinity_ttl_secs = ttl;
+            assert!(ConfigValidator::validate(&config).is_err());
+        }
+    }
+
+    #[test]
+    fn prefix_preparation_timeout_defaults_to_one_second_and_is_bounded() {
+        let mut config = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker:8000".to_string()],
+            },
+            PolicyConfig::Random,
+        );
+        assert_eq!(
+            config.prefix_preparation_timeout(),
+            std::time::Duration::from_secs(1)
+        );
+        for ms in [1, 2500, 60_000] {
+            config.prefix_preparation_timeout_ms = ms;
+            assert!(ConfigValidator::validate(&config).is_ok(), "{ms}");
+        }
+        for ms in [0, 60_001] {
+            config.prefix_preparation_timeout_ms = ms;
+            assert!(ConfigValidator::validate(&config).is_err(), "{ms}");
         }
     }
 
@@ -1158,6 +1146,30 @@ mod tests {
             Some("/definitely/missing/prediction-profile.json".to_string());
 
         assert!(ConfigValidator::validate_program_scheduling(&config).is_ok());
+    }
+
+    #[test]
+    fn active_return_prediction_rejects_pd_mode() {
+        let mut config = RouterConfig::new(
+            RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![("http://prefill:8000".to_string(), Some(8081))],
+                decode_urls: vec!["http://decode:8000".to_string()],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            PolicyConfig::Random,
+        );
+        let mut program = ProgramSchedulingConfig {
+            token_capacity_per_dp_rank: Some(1_000),
+            enable_batch_gain_admission: false,
+            ..Default::default()
+        };
+        program.prediction_profile.mode = PredictionMode::Active;
+        config.program_scheduling = Some(program);
+
+        let error = ConfigValidator::validate(&config).unwrap_err().to_string();
+        assert!(error.contains("active return-time prediction does not support vLLM PD mode"));
     }
 
     #[test]
@@ -1706,6 +1718,7 @@ mod tests {
                 replay_endpoints: None,
                 block_size: 16,
                 model: None,
+                hybrid: None,
             },
         );
         config
@@ -1714,6 +1727,120 @@ mod tests {
     #[test]
     fn test_pd_kv_event_sources_valid() {
         assert!(ConfigValidator::validate(&pd_config_with_static_kv_sources()).is_ok());
+    }
+
+    #[test]
+    fn hybrid_pd_checks_static_replay_independently_of_worker_pairs() {
+        let mut config = pd_config_with_static_kv_sources();
+        let source = config
+            .pd_kv_event_sources
+            .get_mut("http://prefill:8000")
+            .unwrap();
+        source.model = Some("model".into());
+        source.replay_endpoints = Some(vec!["tcp://prefill:5558".into()]);
+        source.hybrid = Some(serde_json::from_value(serde_json::json!({"schema_version":1,"ranks":[{
+            "rank":0,"model":"model","weight_version":"v1","publisher_topic":"boot-1",
+            "instance_topic":true,"hash_algorithm":"sha256_cbor","full_hashes":true,
+            "root_hash":"4e1195df020de59e0d65a33a4279f1183e7ae4e5d980e309f8b55adff2e61c3e",
+            "hash_block_size":16,"hash_lookahead_tokens":0,
+            "speculative_tokens":0,"prefix_caching":true,"groups":[
+                {"group_idx":0,"kind":"mamba","spec_type":"MambaSpec","block_size":16,
+                 "prefix_cacheable":true,"prefix_replay_tokens":0,"mamba_cache_mode":"align"},
+                {"group_idx":1,"kind":"full_attention","spec_type":"FullAttentionSpec","block_size":16,
+                 "prefix_cacheable":true,"prefix_replay_tokens":0}
+            ]
+        }]})).unwrap());
+        assert!(ConfigValidator::validate(&config).is_ok());
+        config.pd_worker_pairs.insert(
+            "http://prefill:8000".into(),
+            vec!["http://decode:8000".into()],
+        );
+        assert!(ConfigValidator::validate(&config).is_ok());
+        let mut bad_pair = config.clone();
+        bad_pair
+            .pd_worker_pairs
+            .get_mut("http://prefill:8000")
+            .unwrap()[0] = "http://unlisted:8000".into();
+        assert!(ConfigValidator::validate(&bad_pair)
+            .unwrap_err()
+            .to_string()
+            .contains("configured Decode base URLs"));
+        let mut decode_layout = config.clone();
+        let source = decode_layout
+            .pd_kv_event_sources
+            .remove("http://prefill:8000")
+            .unwrap();
+        decode_layout
+            .pd_kv_event_sources
+            .insert("http://decode:8000".into(), source);
+        assert!(ConfigValidator::validate(&decode_layout).is_ok());
+        if let RoutingMode::VllmPrefillDecode { decode_policy, .. } = &mut decode_layout.mode {
+            *decode_policy = Some(PolicyConfig::RoundRobin);
+        }
+        assert!(ConfigValidator::validate(&decode_layout)
+            .unwrap_err()
+            .to_string()
+            .contains("whose policy is not kv_aware"));
+        for (case, expected) in [
+            ("replay", "one replay endpoint per rank"),
+            ("model", "model must not be empty"),
+            ("rank", "rank 0: missing rank capability"),
+            ("rank-model", "model does not match source model"),
+            ("empty-replay", "invalid capability or source binding"),
+            ("missing-topic", "invalid capability or source binding"),
+            ("hash-root", "invalid root hash"),
+            ("group-size", "invalid group layout"),
+            ("duplicate-rank", "invalid capability or source binding"),
+        ] {
+            let mut invalid = config.clone();
+            let source = invalid
+                .pd_kv_event_sources
+                .get_mut("http://prefill:8000")
+                .unwrap();
+            match case {
+                "replay" => source.replay_endpoints = None,
+                "model" => source.model = None,
+                "rank" => source.hybrid.as_mut().unwrap().ranks[0].rank = 1,
+                "rank-model" => source.hybrid.as_mut().unwrap().ranks[0].model = "other".into(),
+                "empty-replay" => source.replay_endpoints = Some(vec![String::new()]),
+                "missing-topic" => source.hybrid.as_mut().unwrap().ranks[0].publisher_topic = None,
+                "hash-root" => {
+                    source.hybrid.as_mut().unwrap().ranks[0].root_hash = Some("bad".into())
+                }
+                "group-size" => source.hybrid.as_mut().unwrap().ranks[0].groups[0].block_size = 17,
+                "duplicate-rank" => {
+                    source.endpoints.push("tcp://prefill:5559".into());
+                    source
+                        .replay_endpoints
+                        .as_mut()
+                        .unwrap()
+                        .push("tcp://prefill:5560".into());
+                    let ranks = &mut source.hybrid.as_mut().unwrap().ranks;
+                    ranks.push(ranks[0].clone());
+                }
+                _ => unreachable!(),
+            }
+            let error = ConfigValidator::validate(&invalid).unwrap_err().to_string();
+            assert!(error.contains(expected), "{case}: {error}");
+        }
+        let source = config
+            .pd_kv_event_sources
+            .get_mut("http://prefill:8000")
+            .unwrap();
+        source.endpoints.push("tcp://prefill:5559".into());
+        source
+            .replay_endpoints
+            .as_mut()
+            .unwrap()
+            .push("tcp://prefill:5560".into());
+        let ranks = &mut source.hybrid.as_mut().unwrap().ranks;
+        let mut second = ranks[0].clone();
+        second.rank = 1;
+        second.publisher_topic = Some("boot-2".into());
+        ranks.insert(0, second);
+        assert!(ConfigValidator::validate(&config).is_ok());
+        config.program_scheduling = Some(ProgramSchedulingConfig::default());
+        assert!(ConfigValidator::validate(&config).is_err());
     }
 
     /// A rank-pinned prefill URL is keyed by its base URL at runtime.
@@ -1811,6 +1938,7 @@ mod tests {
                 replay_endpoints: None,
                 block_size: 16,
                 model: Some("m".to_string()),
+                hybrid: None,
             },
         );
         ConfigValidator::validate(&config).unwrap();
@@ -1849,14 +1977,46 @@ mod tests {
             (
                 vec!["http://prefill:5557".to_string()],
                 16,
-                "must be a reachable ZMQ address",
+                "without credentials or paths",
             ),
-            (vec!["tcp://*:5557".into()], 16, "reachable ZMQ"),
-            (vec!["tcp://0.0.0.0:5557".into()], 16, "reachable ZMQ"),
-            (vec!["tcp://[::]:5557".into()], 16, "reachable ZMQ"),
-            (vec!["tcp://prefill:0".into()], 16, "reachable ZMQ"),
-            (vec!["tcp://prefill".into()], 16, "reachable ZMQ"),
-            (vec!["ipc://".into()], 16, "reachable ZMQ"),
+            (vec!["tcp://*:5557".into()], 16, "cannot be a wildcard"),
+            (
+                vec!["tcp://0.0.0.0:5557".into()],
+                16,
+                "cannot be unspecified",
+            ),
+            (vec!["tcp://[::]:5557".into()], 16, "cannot be unspecified"),
+            (
+                vec!["tcp://prefill:0".into()],
+                16,
+                "without credentials or paths",
+            ),
+            (
+                vec!["tcp://prefill".into()],
+                16,
+                "without credentials or paths",
+            ),
+            (
+                vec!["tcp://prefill:5557/x".into()],
+                16,
+                "without credentials or paths",
+            ),
+            (
+                vec!["tcp://prefill:5557?rank=1".into()],
+                16,
+                "without credentials or paths",
+            ),
+            (
+                vec!["tcp://prefill:5557#rank".into()],
+                16,
+                "without credentials or paths",
+            ),
+            (
+                vec!["tcp://user:pass@prefill:5557".into()],
+                16,
+                "without credentials or paths",
+            ),
+            (vec!["ipc://".into()], 16, "requires a non-empty path"),
             (vec![], 16, "no endpoints"),
             (vec!["tcp://prefill:5557".to_string()], 0, "block_size"),
         ] {
@@ -1887,6 +2047,12 @@ mod tests {
             .get_mut("http://prefill:8000")
             .unwrap()
             .replay_endpoints = Some(vec!["tcp://[::]:5558".into()]);
+        assert!(ConfigValidator::validate(&config).is_err());
+        config
+            .pd_kv_event_sources
+            .get_mut("http://prefill:8000")
+            .unwrap()
+            .replay_endpoints = Some(vec!["tcp://prefill:5558/x".into()]);
         assert!(ConfigValidator::validate(&config).is_err());
     }
 

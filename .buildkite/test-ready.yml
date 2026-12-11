@@ -3,8 +3,9 @@
 # CPU tests have no extra if. The NVIDIA smoke skips
 # when ROCM_ONLY=1, because a skipped image-build is treated as satisfied.
 # Full GSM8K is test-nightly.yml.
-# tests/python/e2e stays ignored on the CPU pytest job. kv_aware runs on
-# the 2x L4 step below. regular-router, embeddings, and test_pd_router.py
+# General CPU tests exclude e2e. The same Python job then runs every
+# mock KV reliability acceptance case, including GDB timing.
+# GPU kv_aware runs on the H100 step below. regular-router, embeddings, and test_pd_router.py
 # are not wired to a GPU lane in this split.
 
 env:
@@ -64,12 +65,18 @@ steps:
           queue: "medium_cpu_queue_premerge"
 
       - label: ":python: Python Tests"
+        timeout_in_minutes: 25
+        env:
+          KV_RELIABILITY_ARTIFACTS: "1"
         plugins:
           - docker#v5.11.0:
               image: "$RUST_IMAGE"
               workdir: /workdir
               volumes:
                 - ".:/workdir"
+                - "/tmp/kv-reliability-$BUILDKITE_BUILD_ID:/tmp/kv-reliability"
+              add-caps:
+                - SYS_PTRACE
               environment:
                 - "CARGO_INCREMENTAL=0"
                 - "RUST_BACKTRACE=1"
@@ -78,8 +85,22 @@ steps:
                 - bash
                 - -c
                 - |
+                  source .buildkite/scripts/setup_kv_reliability.sh
                   source .buildkite/scripts/install_packages.sh python
                   pytest tests/python/ -v --ignore=tests/python/e2e -m "ready and cpu"
+                  prepare_kv_reliability
+                  pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v -n 4 \
+                    -m "not requires_gdb and not timing_sensitive" --basetemp=/tmp/kv-reliability/release \
+                    --junitxml=/tmp/kv-reliability/release/junit.xml
+                  pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v \
+                    -m "timing_sensitive and not requires_gdb" --basetemp=/tmp/kv-reliability/timing \
+                    --junitxml=/tmp/kv-reliability/timing/junit.xml
+                  prepare_kv_reliability_debug
+                  pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v \
+                    -m requires_gdb --basetemp=/tmp/kv-reliability/gdb \
+                    --junitxml=/tmp/kv-reliability/gdb/junit.xml
+        artifact_paths:
+          - "/tmp/kv-reliability-$BUILDKITE_BUILD_ID/**/*"
         agents:
           queue: "medium_cpu_queue_premerge"
 
@@ -95,79 +116,82 @@ steps:
     # an image that was never pushed.
     if: build.env("ROCM_ONLY") != "1"
     timeout_in_minutes: 60
-    retry:
-      automatic:
-        - exit_status: "*"
-          limit: 2
-      manual:
-        allowed: true
-        reason: "GPU tests can be flaky - retry if needed"
     mirror_hardwares: l4_4
-    # agent-stack-k8s invokes the step with /bin/sh. Dash rejects
-    # `set -o pipefail`, so run the job body under bash.
-    command: |
-      bash <<'BASH'
-      set -euo pipefail
-
-      # vLLM, NIXL, lm-eval, and vllm-router are on PATH in the CI image.
-
-      # L1 smoke: /health, /v1/models, and one completion. Not full GSM8K.
-      cd tests/python/e2e/pd_disagg_vllm
-      export SKIP_LM_EVAL=true
-      export NUM_SANITY_REQUESTS=1
-      bash ./run_accuracy_test.sh
-      BASH
+    # vLLM, NIXL, lm-eval, and vllm-router are on PATH in the CI image.
+    # L1 smoke: /health, /v1/models, and one completion. Not full GSM8K.
+    env:
+      SKIP_LM_EVAL: "true"
+      NUM_SANITY_REQUESTS: "1"
+    command: cd tests/python/e2e/pd_disagg_vllm && bash ./run_accuracy_test.sh
     depends_on:
       - "upload-ready-pipeline"
       - "image-build"
     artifact_paths:
       - "/tmp/router.log"
 
-  # kv_aware functional e2e. Two vllm-rs workers, default model
-  # Qwen/Qwen3-0.6B.
-  - label: ":satellite: kv_aware e2e"
-    key: "kv-aware-e2e"
+  # ============================================================================
+  # Run the Qwen and DeepSeek hybrid scenarios sequentially on one H100.
+  # The remaining H20 cases stay explicit manual acceptance.
+  # ============================================================================
+  - label: ":satellite: Hybrid KV-aware smoke (Qwen + DeepSeek tiny, 1 H100 GPU)"
+    key: "kv-aware-hybrid-smoke"
     if: build.env("ROCM_ONLY") != "1"
     timeout_in_minutes: 60
-    retry:
-      manual:
-        allowed: true
-        reason: "GPU tests can be flaky - retry if needed"
-    mirror_hardwares: l4_2
+    # Standalone Rust integration and Python unit tests run in the ready CPU jobs.
+    source_file_dependencies:
+      - src/kv_index/
+      - src/policies/
+      - src/routers/
+      - src/config/
+      - src/core/
+      - src/backend/
+      - src/protocols/
+      - src/main.rs
+      - src/lib.rs
+      - src/server.rs
+      - src/logging.rs
+      - src/middleware.rs
+      - src/request_identity.rs
+      # vLLM/CUDA runtime versions used by this smoke.
+      - docker/Dockerfile.ci
+      - tests/python/e2e/function/kv_aware/
+      - tests/python/e2e/function/helpers/
+      - tests/python/helpers/
+    mirror_hardwares: h100_1
     command: |
-      pytest tests/python/e2e/function/kv_aware/test_kv_aware_prefix_cache.py \
+      bash <<'BASH'
+      set -euo pipefail
+      python -c 'from importlib.metadata import version; assert version("vllm") == "0.30.0", version("vllm")'
+      mkdir -p /tmp/kv-aware-hybrid
+      python -m pytest -q -s -p no:cacheprovider \
         --confcutdir=tests/python/e2e/function/kv_aware \
-        -m e2e -v -s
+        --require-gpu-platform=cuda \
+        -m 'ready and H100 and cuda and cards_1' \
+        --basetemp=/tmp/kv-aware-hybrid/pytest \
+        --junitxml=/tmp/kv-aware-hybrid/results.xml \
+        tests/python/e2e/function/kv_aware/test_kv_aware_hybrid_prefix_cache.py
+      BASH
     depends_on:
       - "upload-ready-pipeline"
       - "image-build"
+    artifact_paths:
+      - "/tmp/kv-aware-hybrid/**/*.log"
+      - "/tmp/kv-aware-hybrid/results.xml"
+      - "/tmp/kv-aware-hybrid/**/cache_layout.json"
 
-  # ============================================================================
-  # L1 Rust gRPC P/D smoke — chat only on EKS l4-k8s (4x L4). gRPC P/D
-  # returns 400 for /v1/completions. Full GSM8K is test-nightly.yml.
-  # ============================================================================
+  # L1 Rust gRPC P/D smoke returns 400 for /v1/completions; use chat.
   - label: ":satellite: gRPC P/D Disaggregation Smoke (4 GPUs)"
     key: "grpc-pd-disagg-smoke"
     if: build.env("ROCM_ONLY") != "1"
     timeout_in_minutes: 60
-    retry:
-      automatic:
-        - exit_status: "*"
-          limit: 2
-      manual:
-        allowed: true
-        reason: "GPU tests can be flaky - retry if needed"
     mirror_hardwares: l4_4
     # vLLM 0.30.0, NIXL, lm-eval, and vllm-router are in the CI image.
-    command: |
-      bash <<'BASH'
-      set -euo pipefail
-      export RUN_LM_EVAL=0
-      export NUM_REQUESTS=4
-      export NUM_STREAMING_REQUESTS=1
-      export LOG_DIR=/tmp/vllm-router-grpc-pd
-      pytest tests/python/integration/test_grpc_pd_disagg.py -v -m "ready and L4 and cards_4"
-      BASH
+    env:
+      RUN_LM_EVAL: "0"
+      NUM_REQUESTS: "4"
+      NUM_STREAMING_REQUESTS: "1"
+      LOG_DIR: "/tmp/vllm-router-grpc-pd"
+    command: pytest tests/python/integration/test_grpc_pd_disagg.py -v -m "ready and L4 and cards_4"
     depends_on:
       - "upload-ready-pipeline"
       - "image-build"
