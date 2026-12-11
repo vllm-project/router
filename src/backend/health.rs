@@ -9,19 +9,38 @@ use tonic::transport::Channel;
 use tonic_health::pb::health_check_response::ServingStatus;
 use tonic_health::pb::health_client::HealthClient;
 use tonic_health::pb::HealthCheckRequest;
+use url::{Position, Url};
 
-use super::detect::grpc_connect_uri;
+use super::detect::{grpc_connect_uri, is_grpc_url, strip_dp_suffix};
+
+/// Keep only the scheme, host, port and path in health diagnostics.
+pub(crate) fn health_diagnostic_target(raw_url: &str) -> String {
+    let url = if is_grpc_url(raw_url) {
+        strip_dp_suffix(raw_url)
+    } else {
+        raw_url
+    };
+    match Url::parse(url) {
+        Ok(url) if url.has_host() => format!(
+            "{}://{}",
+            url.scheme(),
+            &url[Position::BeforeHost..Position::AfterPath]
+        ),
+        _ => "<invalid worker URL>".to_owned(),
+    }
+}
 
 /// `Ok(())` when `grpc.health.v1` reports `SERVING`.
 pub async fn check_grpc_health(worker_url: &str, timeout: Duration) -> Result<(), String> {
     let uri = grpc_connect_uri(worker_url)?;
+    let target = || health_diagnostic_target(&uri);
     let channel = Channel::from_shared(uri.clone())
-        .map_err(|e| format!("invalid grpc uri {uri}: {e}"))?
+        .map_err(|e| format!("invalid grpc uri {}: {e}", target()))?
         .connect_timeout(timeout)
         .timeout(timeout)
         .connect()
         .await
-        .map_err(|e| format!("grpc health connect {uri}: {e}"))?;
+        .map_err(|e| format!("grpc health connect {}: {e}", target()))?;
     let mut client = HealthClient::new(channel);
     let resp = tokio::time::timeout(
         timeout,
@@ -30,12 +49,12 @@ pub async fn check_grpc_health(worker_url: &str, timeout: Duration) -> Result<()
         }),
     )
     .await
-    .map_err(|_| format!("grpc health check timeout {uri}"))?
-    .map_err(|e| format!("grpc health check {uri}: {e}"))?;
+    .map_err(|_| format!("grpc health check timeout {}", target()))?
+    .map_err(|e| format!("grpc health check {}: {e}", target()))?;
     match ServingStatus::try_from(resp.into_inner().status) {
         Ok(ServingStatus::Serving) => Ok(()),
-        Ok(other) => Err(format!("grpc health {uri}: {other:?}")),
-        Err(_) => Err(format!("grpc health {uri}: unknown status")),
+        Ok(other) => Err(format!("grpc health {}: {other:?}", target())),
+        Err(_) => Err(format!("grpc health {}: unknown status", target())),
     }
 }
 
@@ -48,5 +67,28 @@ pub(crate) async fn check_grpc_health_within(
 ) -> Result<(), String> {
     tokio::time::timeout(limit, check_grpc_health(worker_url, limit))
         .await
-        .unwrap_or_else(|_| Err(format!("grpc health check timed out: {worker_url}")))
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "grpc health check timed out: {}",
+                health_diagnostic_target(worker_url)
+            ))
+        })
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::health_diagnostic_target;
+
+    #[test]
+    fn health_diagnostic_target_preserves_grpc_worker_address() {
+        assert_eq!(
+            health_diagnostic_target("grpc://[::1]:50051@2"),
+            "grpc://[::1]:50051"
+        );
+        assert_eq!(
+            health_diagnostic_target("http://probe-user:probe-password@[::1]:8000/ready@2"),
+            "http://[::1]:8000/ready@2"
+        );
+    }
 }

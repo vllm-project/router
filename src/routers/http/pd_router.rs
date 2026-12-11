@@ -583,6 +583,7 @@ pub struct PdRouterBase {
     pub load_monitor_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     pub client: Client,
     api_key: Option<String>,
+    health_config: HealthConfig,
     prefix_preparation_timeout: Duration,
     pub circuit_breaker_config: CircuitBreakerConfig,
     // Fallback DP size for servers that report no engine metrics
@@ -595,7 +596,7 @@ fn build_dp_workers(
     dp_size: usize,
     worker_type: WorkerType,
     circuit_breaker_config: &CircuitBreakerConfig,
-    health_config: Option<&HealthConfig>,
+    health_config: &HealthConfig,
     api_key: Option<&str>,
 ) -> Result<Vec<Arc<dyn Worker>>, String> {
     let (base_url, _) = dp_utils::parse_worker_url(url);
@@ -606,11 +607,8 @@ fn build_dp_workers(
     let dp_worker = |rank: usize| -> Arc<dyn Worker> {
         let worker = DPAwareWorker::new(base_url.clone(), rank, dp_size, worker_type.clone())
             .with_worker_api_key(api_key.clone())
-            .with_circuit_breaker_config(circuit_breaker_config.clone());
-        let worker = match health_config {
-            Some(config) => worker.with_health_config(config.clone()),
-            None => worker,
-        };
+            .with_circuit_breaker_config(circuit_breaker_config.clone())
+            .with_health_config(health_config.clone());
         Arc::new(worker)
     };
 
@@ -622,11 +620,8 @@ fn build_dp_workers(
                 let worker = BasicWorker::new(url.to_string(), worker_type.clone())
                     .with_worker_api_key(api_key.clone())
                     .with_dp_size(dp_size)
-                    .with_circuit_breaker_config(circuit_breaker_config.clone());
-                let worker = match health_config {
-                    Some(config) => worker.with_health_config(config.clone()),
-                    None => worker,
-                };
+                    .with_circuit_breaker_config(circuit_breaker_config.clone())
+                    .with_health_config(health_config.clone());
                 Arc::new(worker) as Arc<dyn Worker>
             }
         })
@@ -872,6 +867,7 @@ impl PdRouterBase {
             &[url.to_string()],
             self.worker_startup_timeout_secs,
             self.worker_startup_check_interval_secs,
+            &self.health_config.endpoint,
             self.api_key.as_deref(),
         )
         .await
@@ -1088,7 +1084,7 @@ impl PdRouterBase {
             dp_size,
             worker_type,
             &self.circuit_breaker_config,
-            None,
+            &self.health_config,
             self.api_key.as_deref(),
         )
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
@@ -1345,6 +1341,7 @@ impl PdRouterBase {
                     urls,
                     ctx.router_config.worker_startup_timeout_secs,
                     ctx.router_config.worker_startup_check_interval_secs,
+                    &ctx.router_config.health_check.endpoint,
                     ctx.router_config.api_key.as_deref(),
                 )
                 .await?;
@@ -1352,13 +1349,7 @@ impl PdRouterBase {
         }
 
         let fallback_dp_size = ctx.router_config.intra_node_data_parallel_size.max(1);
-        let health_config = HealthConfig {
-            timeout_secs: ctx.router_config.health_check.timeout_secs,
-            check_interval_secs: ctx.router_config.health_check.check_interval_secs,
-            endpoint: ctx.router_config.health_check.endpoint.clone(),
-            failure_threshold: ctx.router_config.health_check.failure_threshold,
-            success_threshold: ctx.router_config.health_check.success_threshold,
-        };
+        let health_config = HealthConfig::from(&ctx.router_config.health_check);
 
         let prefill_workers = prefill_urls.iter().map(|(url, bootstrap_port)| {
             (
@@ -1376,7 +1367,7 @@ impl PdRouterBase {
                 dp_size,
                 worker_type,
                 &core_cb_config,
-                Some(&health_config),
+                &health_config,
                 ctx.router_config.api_key.as_deref(),
             )? {
                 ctx.worker_registry.register(worker);
@@ -1486,6 +1477,7 @@ impl PdRouterBase {
             load_monitor_handle,
             client: ctx.client.clone(),
             api_key: ctx.router_config.api_key.clone(),
+            health_config,
             prefix_preparation_timeout: ctx.router_config.prefix_preparation_timeout(),
             circuit_breaker_config: core_cb_config,
             dp_size: fallback_dp_size,
@@ -2021,6 +2013,7 @@ mod tests {
             load_monitor_handle: None,
             client: Client::new(),
             api_key: None,
+            health_config: HealthConfig::default(),
             prefix_preparation_timeout: Duration::from_secs(1),
             circuit_breaker_config: CircuitBreakerConfig::default(),
             dp_size: 1,
@@ -2043,6 +2036,7 @@ mod tests {
             load_monitor_handle: None,
             client: Client::new(),
             api_key: None,
+            health_config: HealthConfig::default(),
             prefix_preparation_timeout: Duration::from_secs(1),
             circuit_breaker_config: CircuitBreakerConfig::default(),
             dp_size,
