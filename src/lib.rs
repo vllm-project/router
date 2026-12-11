@@ -1,8 +1,5 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
-#[cfg(test)]
-extern crate self as vllm_router_rs;
-
 use pyo3::prelude::*;
 pub mod backend;
 pub mod config;

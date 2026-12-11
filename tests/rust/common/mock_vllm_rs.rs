@@ -73,8 +73,6 @@ pub struct MockVllmRs {
     /// After `hold_after` recorded requests, wait until [`HoldGate::release`].
     pub hold: Option<HoldGate>,
     pub kv_block_size: u32,
-    /// Simulate workers that do not report authoritative input-token usage.
-    pub omit_prompt_info: bool,
 }
 
 /// Blocks requests after the first `hold_after` ones until [`HoldGate::release`].
@@ -138,7 +136,6 @@ impl Default for MockVllmRs {
             aborts: Arc::new(Mutex::new(Vec::new())),
             hold: None,
             kv_block_size: 0,
-            omit_prompt_info: false,
         }
     }
 }
@@ -345,7 +342,6 @@ impl Inference for MockVllmRs {
             .clone()
             .unwrap_or_else(|| vec![(self.reply_text.clone(), vec![7, 8, 9])]);
         let n_prompt = token_ids.len() as u32;
-        let omit_prompt_info = self.omit_prompt_info;
         let finish_kv = self
             .finish_kv_transfer_params
             .as_ref()
@@ -375,7 +371,7 @@ impl Inference for MockVllmRs {
             }
             let _ = tx
                 .send(Ok(GenerateResponse {
-                    prompt_info: (!omit_prompt_info).then_some(PromptInfo {
+                    prompt_info: Some(PromptInfo {
                         num_prompt_tokens: n_prompt,
                         ..Default::default()
                     }),

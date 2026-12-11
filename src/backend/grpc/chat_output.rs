@@ -14,7 +14,10 @@ fn parser_error(message: impl ToString) -> vllm_chat::Error {
 }
 
 fn decoded_events(
-    mut stream: tonic::Streaming<super::super::pb::GenerateResponse>,
+    mut stream: impl futures_util::Stream<Item = Result<super::super::pb::GenerateResponse, tonic::Status>>
+        + Send
+        + Unpin
+        + 'static,
     reply: &ChatReply,
     error_status: Arc<AtomicU16>,
 ) -> BoxStream<'static, vllm_chat::Result<DecodedTextEvent>> {
@@ -387,81 +390,79 @@ async fn stream_events(
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
-#[path = "../../../tests/rust/common/grpc_frontend_fixture.rs"]
-mod fixture;
-#[cfg(all(test, feature = "cpu", feature = "ready"))]
-#[path = "../../../tests/rust/common/mock_vllm_rs.rs"]
-mod mock_worker;
-
-#[cfg(all(test, feature = "cpu", feature = "ready"))]
 mod tests {
-    use super::{
-        fixture,
-        mock_worker::{MockVllmRs, MockVllmRsServer},
-    };
-    use crate::backend::{EngineFrontend, EngineOutcomeObserver};
-    use axum::body::to_bytes;
-    use serde_json::{json, Value};
-    use std::sync::Arc;
-    use vllm_tokenizer::{HuggingFaceTokenizer, Tokenizer};
+    use super::*;
+    use crate::backend::pb::{FinishInfo, GenerateResponse, PromptInfo, SequenceOutput};
 
     #[tokio::test]
     async fn observed_prompt_usage_requires_engine_evidence() {
-        let source = fixture::qwen_model_fixture();
-        let model = tempfile::Builder::new().prefix("Qwen3-").tempdir().unwrap();
-        for file in ["config.json", "tokenizer.json", "tokenizer_config.json"] {
-            std::fs::copy(source.path().join(file), model.path().join(file)).unwrap();
-        }
-        let tokenizer = HuggingFaceTokenizer::new(&model.path().join("tokenizer.json")).unwrap();
-        let ids = tokenizer.encode("plain answer", false).unwrap();
-        let frontend = EngineFrontend::new();
-        for omit_prompt_info in [false, true] {
-            let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
-                frames: Some(vec![("plain answer".into(), ids.clone())]),
-                omit_prompt_info,
+        for reported in [Some(7), None] {
+            let observer = Arc::new(EngineOutcomeObserver::default());
+            let reply = ChatReply {
+                request_id: "usage-test".into(),
+                model: "test".into(),
+                created: 0,
+                tok: None,
+                prompt_ids: vec![1, 2, 3].into(),
+                skip_special: true,
+                prefer_worker_text: true,
+                include_usage: true,
+                shape: ResponseShape::Chat,
+                emit_token_ids: false,
+                request_timeout: Duration::from_secs(1),
+                stages: serde_json::json!({}),
+                t_req: Instant::now(),
+                on_first_output: None,
+                fail_on_abort: false,
+                abort: EngineAbortGuard {
+                    target: None,
+                    timeout: Duration::from_secs(1),
+                    answered: false,
+                },
+                observer: Some(observer.clone()),
+            };
+            let response = GenerateResponse {
+                prompt_info: reported.map(|count| PromptInfo {
+                    num_prompt_tokens: count,
+                    ..Default::default()
+                }),
+                outputs: Some(SequenceOutput {
+                    text: "answer".into(),
+                    token_ids: vec![4, 5],
+                    num_tokens: 2,
+                    finish_info: Some(FinishInfo {
+                        finish_reason: FinishReason::Stop as i32,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            })
-            .await;
-            for stream in [false, true] {
-                let request = serde_json::from_value(json!({
-                    "model":model.path().to_str().unwrap(),
-                    "messages":[{"role":"user","content":"hello"}],
-                    "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],
-                    "tool_choice":"auto", "stream":stream, "stream_options":{"include_usage":true}
-                })).unwrap();
-                let prepared = frontend.prepare(request).await.unwrap();
-                let prompt_tokens = prepared.tokenized.token_ids.len();
-                let observer = Arc::new(EngineOutcomeObserver::default());
-                let response = frontend
-                    .dispatch_with_first_output(
-                        &worker.grpc_url,
-                        prepared,
-                        None,
-                        Some(observer.clone()),
-                    )
-                    .await;
-                assert_eq!(response.status(), 200);
-                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-                let body = String::from_utf8(bytes.to_vec()).unwrap();
-                let client_usage: Value = if stream {
-                    assert!(body.contains("[DONE]"));
-                    body.lines()
-                        .filter_map(|line| line.strip_prefix("data: "))
-                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                        .find_map(|value| value.get("usage").filter(|u| !u.is_null()).cloned())
-                        .unwrap()
-                } else {
-                    serde_json::from_str::<Value>(&body).unwrap()["usage"].clone()
-                };
-                assert_eq!(client_usage["prompt_tokens"], prompt_tokens);
-                let observed = observer.usage().unwrap();
-                assert_eq!(
-                    observed.prompt_tokens,
-                    (!omit_prompt_info).then_some(prompt_tokens)
-                );
-                assert_eq!(observed.completion_tokens, ids.len());
-                assert!(!observer.failed());
+            };
+            let mut events = decoded_events(
+                futures_util::stream::iter([Ok(response)]),
+                &reply,
+                Arc::new(AtomicU16::new(StatusCode::BAD_GATEWAY.as_u16())),
+            );
+            let mut client_usage = None;
+            while let Some(event) = events.next().await {
+                if let DecodedTextEvent::TextDelta {
+                    finished: Some(finished),
+                    ..
+                } = event.unwrap()
+                {
+                    client_usage = Some(finished.usage);
+                }
             }
+            let client_usage = client_usage.unwrap();
+            assert_eq!(
+                client_usage.prompt_token_count,
+                reported.unwrap_or(3) as usize
+            );
+            assert_eq!(client_usage.output_token_count, 2);
+            let usage = observer.usage().unwrap();
+            assert_eq!(usage.prompt_tokens, reported.map(|count| count as usize));
+            assert_eq!(usage.completion_tokens, 2);
+            assert!(!observer.failed());
         }
     }
 }
