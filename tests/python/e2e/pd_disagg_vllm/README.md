@@ -276,4 +276,4 @@ For a manual default-branch build, also set `RUN_ROCM_RDMA=1` and `NIGHTLY=1`.
 
 - [vLLM P/D Disaggregation Documentation](https://docs.vllm.ai/en/latest/serving/disaggregated_prefill_decode.html)
 - [NixlConnector KV Transfer](https://github.com/vllm-project/vllm/tree/main/vllm/distributed/kv_transfer)
-- [vLLM Router Documentation](../../README.md)
+- [vLLM Router Documentation](../../../../README.md)
