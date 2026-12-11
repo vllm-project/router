@@ -1718,37 +1718,34 @@ mod tests {
             )
             .route(
                 "/slow/v1/completions/render",
-                post(|| async {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    Json(json!([{"token_ids":[1,2,3]}]))
-                }),
+                post(std::future::pending::<axum::http::StatusCode>),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let closed = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("http://{}", listener.local_addr().unwrap())
-        };
+        let closed_socket = tokio::net::TcpSocket::new_v4().unwrap();
+        closed_socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let closed = format!("http://{}", closed_socket.local_addr().unwrap());
         let (fast, slow) = (format!("{base}/fast"), format!("{base}/slow"));
         let body = json!({"model":"m","prompt":"hello"});
-        let client = reqwest::Client::new();
-        let prepare = |budget| {
-            prepare_http_token_inputs(
-                &client,
-                vec![fast.clone(), slow.clone(), closed.clone()],
-                &body,
-                "/v1/completions",
-                None,
-                None,
-                budget,
-                false,
-            )
-        };
-
-        let results = prepare(Duration::from_millis(100)).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let results = prepare_http_token_inputs(
+            &client,
+            vec![fast.clone(), slow.clone(), closed.clone()],
+            &body,
+            "/v1/completions",
+            None,
+            None,
+            Duration::from_secs(1),
+            false,
+        )
+        .await;
         assert_eq!(
-            results[&fast].as_ref().ok().unwrap().prompts.as_ref(),
+            results[&fast]
+                .as_ref()
+                .expect("fast worker should prepare tokens within the shared budget")
+                .prompts
+                .as_ref(),
             &[vec![1, 2, 3]]
         );
         assert_eq!(results[&slow].as_ref().err(), Some(&"preparation_timeout"));
@@ -1762,22 +1759,26 @@ mod tests {
     #[tokio::test]
     async fn http_preparation_times_out_queued_probes_without_contacting_them() {
         use super::prepare_http_token_inputs;
-        use axum::{routing::post, Json, Router};
+        use axum::{http::StatusCode, routing::post, Router};
         use serde_json::json;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
-        // Nine slow workers: eight probes start at once and run past the
-        // budget, so the ninth (last in sorted order) is only polled after it.
+        use tokio::sync::Notify;
+
         let hits = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(Notify::new());
         let counter = hits.clone();
+        let started = in_flight.clone();
         let app = Router::new().route(
             "/{worker}/v1/completions/render",
             post(move || {
                 let counter = counter.clone();
+                let started = started.clone();
                 async move {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    Json(json!([{"token_ids":[1]}]))
+                    if counter.fetch_add(1, Ordering::SeqCst) == 7 {
+                        started.notify_one();
+                    }
+                    std::future::pending::<StatusCode>().await
                 }
             }),
         );
@@ -1786,19 +1787,28 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let urls: Vec<String> = (0..9).map(|i| format!("{base}/w{i}")).collect();
         let body = json!({"model":"m","prompt":"hello"});
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let budget = Duration::from_secs(10);
 
-        let results = prepare_http_token_inputs(
+        let preparation = prepare_http_token_inputs(
             &client,
             urls.clone(),
             &body,
             "/v1/completions",
             None,
             None,
-            Duration::from_millis(100),
+            budget,
             false,
-        )
-        .await;
+        );
+        tokio::pin!(preparation);
+        tokio::select! {
+            () = in_flight.notified() => {},
+            _ = &mut preparation => panic!("shared deadline expired before eight probes arrived"),
+        }
+        // Expire the shared deadline once all eight slots are occupied.
+        tokio::time::pause();
+        tokio::time::advance(budget).await;
+        let results = preparation.await;
         for url in &urls {
             assert_eq!(results[url].as_ref().err(), Some(&"preparation_timeout"));
         }
@@ -1814,26 +1824,36 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
         use std::time::Duration;
+        use tokio::sync::Notify;
+
         let hits = Arc::new(AtomicUsize::new(0));
+        let second_prompt = Arc::new(Notify::new());
         let counter = hits.clone();
+        let started = second_prompt.clone();
         let app = Router::new().route(
             "/w/tokenize",
             post(move |Json(request): Json<serde_json::Value>| {
                 let counter = counter.clone();
+                let started = started.clone();
                 async move {
                     counter.fetch_add(1, Ordering::SeqCst);
-                    // The first prompt answers but uses part of the budget;
-                    // the second would outlast any budget.
-                    let delay = if request["prompt"] == "a" { 100 } else { 5000 };
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
-                    Json(json!({"tokens":[1],"count":1}))
+                    if request["prompt"] == "a" {
+                        // Spend part of the budget before returning the first answer.
+                        tokio::time::pause();
+                        tokio::time::advance(Duration::from_secs(5)).await;
+                        tokio::time::resume();
+                        Json(json!({"tokens":[1],"count":1}))
+                    } else {
+                        started.notify_one();
+                        std::future::pending().await
+                    }
                 }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/w", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let requests = [
             encode_request(&json!({"prompt":"a"})).unwrap(),
             encode_request(&json!({"prompt":"b"})).unwrap(),
@@ -1845,13 +1865,20 @@ mod tests {
         assert_eq!(result.err(), Some("preparation_timeout"));
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-        // The second prompt is sent with what the first one left, not a fresh budget.
-        let started = std::time::Instant::now();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-        let result = http_tokenize_prompts(&client, &url, &requests, None, None, deadline).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let preparation = http_tokenize_prompts(&client, &url, &requests, None, None, deadline);
+        tokio::pin!(preparation);
+        tokio::select! {
+            () = second_prompt.notified() => {},
+            _ = &mut preparation => panic!("shared deadline expired before the second prompt arrived"),
+        }
+        tokio::time::pause();
+        tokio::time::advance(deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+        let result = tokio::time::timeout(Duration::from_secs(1), preparation)
+            .await
+            .expect("second prompt should use the original deadline");
         assert_eq!(result.err(), Some("preparation_timeout"));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
-        assert!(started.elapsed() < Duration::from_secs(2));
         server.abort();
     }
 
