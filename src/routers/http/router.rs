@@ -1,4 +1,6 @@
+use super::completion_output::{CompletionOutputObserver, PeerFetchOutput};
 use super::completion_route::{prepare_completion_route, reject_full_report, CompletionRoute};
+use super::peer_fetch::{apply_peer_fetch, wants_prompt_logprobs, PeerFetchApply};
 use super::program_adapter::{
     prepare_stream_usage_body, settle_grpc_response, ProgramCompletion, SseUsageStripper, StreamEnd,
 };
@@ -11,7 +13,7 @@ use crate::backend::token_count::{
     client_token_ids_fingerprint, exact_prompt_tokens_from_json, prepared_chat_fingerprint,
 };
 use crate::backend::{
-    stream_output::{output_frame_tracking, OutputFrameConsumer, OutputFrameProducer},
+    stream_output::{output_frame_tracking, FrameSink, OutputFrameConsumer, OutputFrameProducer},
     PrepareError,
 };
 use crate::config::types::RetryConfig;
@@ -27,11 +29,12 @@ use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 use crate::policies::kv_aware_policy;
-use crate::policies::KvRequestTokens;
+use crate::policies::PeerFetchRequestOutcome;
 use crate::policies::{
     kv_aware_ops, select_with_kv_observation, AffinityKey, KvRequestSlot, LoadBalancingPolicy,
-    ObservedKvSelection, PolicyRegistry, QualifiedKvInput,
+    ObservedKvSelection, PeerEndpoint, PeerFetchPermit, PolicyRegistry,
 };
+use crate::policies::{KvRequestTokens, QualifiedKvInput};
 use crate::program_scheduling::{
     ArrivalTokenFacts, BackendObservationProvider, ProgramIdentity, ProgramScheduler,
     ProgramSchedulerConfig, ProgramTarget, ScheduleError, TokenFacts,
@@ -57,7 +60,6 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use futures_util::StreamExt;
 use parking_lot::Mutex;
 use reqwest::Client;
 use std::collections::HashMap;
@@ -66,13 +68,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio_stream::wrappers::UnboundedReceiverStream;
+
+use super::relay::{relay, EngineRead, RELAY_LOOKAHEAD_BYTES, RELAY_QUEUE_BYTES};
 use tracing::{debug, error, info, warn};
 
 pub(super) fn prepare_error_status(error: &PrepareError) -> StatusCode {
     match error {
         PrepareError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         PrepareError::Invalid(_) => StatusCode::BAD_REQUEST,
+    }
+}
+
+/// How much the relay may hold before the task stops reading the engine: the
+/// queue bound, or, while a peer-fetch slot waits for the first output, the
+/// lookahead cap, so a stalled client cannot keep the slot held.
+fn relay_limit(awaiting_peer_output: bool) -> usize {
+    if awaiting_peer_output {
+        RELAY_LOOKAHEAD_BYTES
+    } else {
+        RELAY_QUEUE_BYTES
     }
 }
 
@@ -96,7 +110,7 @@ fn http_stages_json(http_ttfb_ms: f64, first_sse_ms: f64) -> serde_json::Value {
 }
 
 fn emit_http_first_sse<E>(
-    tx: &tokio::sync::mpsc::UnboundedSender<Result<bytes::Bytes, E>>,
+    tx: &impl FrameSink<bytes::Bytes, E>,
     stages: &serde_json::Value,
     output_frame: Option<&mut OutputFrameProducer>,
 ) -> bool {
@@ -104,7 +118,7 @@ fn emit_http_first_sse<E>(
     info!(%stages, "http proxy stages");
     match output_frame {
         Some(output_frame) => output_frame.send(tx, comment, false),
-        None => tx.send(Ok(comment)).is_ok(),
+        None => tx.push(Ok(comment)),
     }
 }
 
@@ -122,6 +136,15 @@ struct LoadTrackedBody {
 struct RequestLoadState {
     worker: Option<Arc<dyn Worker>>,
     kv_slot: Option<KvRequestSlot>,
+    /// Active-mode peer fetch slot against the source. Freed at the route's
+    /// first output event, seen by the task that reads the engine's stream (the
+    /// fetch ends during prefill), or, for any other response, with the load.
+    /// Transport chunks alone, such as SSE heartbeats, do not free it, and a
+    /// client that reads slowly does not hold it.
+    peer_permit: Option<PeerFetchPermit>,
+    /// How the request's route shows engine output; `None` holds the permit
+    /// until the response ends.
+    peer_output: Option<PeerFetchOutput>,
     kv_attempt: Option<Arc<KvRouteAttempt>>,
     released: AtomicBool,
 }
@@ -135,20 +158,33 @@ pub(super) struct RequestLoadGuard {
 
 impl RequestLoadGuard {
     pub(super) fn new(worker: Option<Arc<dyn Worker>>, kv_slot: Option<KvRequestSlot>) -> Self {
+        Self::with_peer_permit(worker, kv_slot, None, None)
+    }
+
+    fn with_peer_permit(
+        worker: Option<Arc<dyn Worker>>,
+        kv_slot: Option<KvRequestSlot>,
+        peer_permit: Option<PeerFetchPermit>,
+        peer_output: Option<PeerFetchOutput>,
+    ) -> Self {
         Self {
             state: Arc::new(RequestLoadState {
                 worker,
                 kv_slot,
+                peer_permit,
+                peer_output,
                 kv_attempt: None,
                 released: AtomicBool::new(false),
             }),
         }
     }
 
+    /// `route` is the request's path; it picks how a peer fetch slot is freed.
     fn from_selection(
         worker: Arc<dyn Worker>,
         receipt: Option<ObservedKvSelection>,
         tracked: bool,
+        route: &str,
     ) -> Self {
         let tracked = tracked || receipt.is_some();
         if tracked {
@@ -157,21 +193,57 @@ impl RequestLoadGuard {
             }
             RouterMetrics::set_running_requests(worker.url(), worker.load());
         }
-        let (kv_slot, kv_attempt) = match receipt {
+        let (kv_slot, peer_permit, kv_attempt) = match receipt {
             Some((receipt, prediction)) => {
                 let attempt = KvRouteAttempt::for_http(prediction, worker.url());
-                (receipt.slot, attempt)
+                (
+                    receipt.slot,
+                    receipt.peer_fetch.map(|grant| grant.permit),
+                    attempt,
+                )
             }
-            None => (None, None),
+            None => (None, None, None),
         };
+        let peer_output = peer_permit
+            .as_ref()
+            .and_then(|_| PeerFetchOutput::for_route(route));
         Self {
             state: Arc::new(RequestLoadState {
                 worker: tracked.then_some(worker),
                 kv_slot,
+                peer_permit,
+                peer_output,
                 kv_attempt,
                 released: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Free the peer fetch slot before the request ends (the fetch was not
+    /// requested after all). Idempotent; `release` frees it too.
+    fn release_peer_fetch(&self) {
+        if let Some(permit) = &self.state.peer_permit {
+            permit.release();
+        }
+    }
+
+    /// Watches the engine's stream for the route's first output event, which
+    /// frees this request's peer fetch slot (call `release_peer_fetch` when
+    /// `observe` returns true). Run it where the engine's stream is read, not in
+    /// the client's body, so a slow client cannot hold the slot. `None` when the
+    /// request holds no slot, its route has no such event, or the response is
+    /// not a successful SSE stream: the slot is then freed with the load.
+    fn peer_output_observer(
+        &self,
+        status: StatusCode,
+        headers: &HeaderMap,
+    ) -> Option<CompletionOutputObserver> {
+        self.state
+            .peer_permit
+            .as_ref()
+            .and(self.state.peer_output)
+            .filter(|_| status.is_success() && is_sse(headers))
+            .map(CompletionOutputObserver::peer_fetch)
     }
 
     fn tracks_worker(&self) -> bool {
@@ -203,6 +275,9 @@ impl RequestLoadGuard {
         }
     }
 
+    /// Move the KV slot to decode. The peer fetch slot is not freed here: some
+    /// callers see only transport chunks, so the engine stream's reader frees
+    /// it on the first engine output instead (`peer_output_observer`).
     fn begin_decode(&self) {
         if let Some(slot) = &self.state.kv_slot {
             slot.begin_decode();
@@ -216,6 +291,7 @@ impl RequestLoadGuard {
         if let Some(slot) = &self.state.kv_slot {
             slot.release();
         }
+        self.release_peer_fetch();
         if let Some(worker) = &self.state.worker {
             worker.decrement_load();
             RouterMetrics::set_running_requests(worker.url(), worker.load());
@@ -314,6 +390,14 @@ fn hold_request_load_with_output_frame(
     Response::from_parts(parts, Body::from_stream(stream))
 }
 
+fn is_sse(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
 struct TypedDispatch<'a> {
     headers: Option<&'a HeaderMap>,
     route: &'a str,
@@ -322,6 +406,8 @@ struct TypedDispatch<'a> {
     completion: Option<&'a CompletionRoute>,
     load: RequestLoadGuard,
     prepared: Option<crate::backend::PreparedRequest>,
+    /// Active mode: the source this attempt's destination should fetch from.
+    peer_fetch: Option<PeerEndpoint>,
     /// Body to forward instead of `typed_req` (usage-injected HTTP stream).
     request_body: Option<serde_json::Value>,
 }
@@ -1836,8 +1922,7 @@ impl Router {
         available: &[Arc<dyn Worker>],
         text: Option<&str>,
         headers: Option<&HeaderMap>,
-        token_ids: KvRequestTokens<'_>,
-        eligibility: Option<&[bool]>,
+        input: QualifiedKvInput<'_>,
         lora_name: Option<&str>,
         cache_salt: Option<&str>,
         affinity_key: Option<&AffinityKey>,
@@ -1847,6 +1932,7 @@ impl Router {
         if available.is_empty() {
             return None;
         }
+        let token_ids = input.tokens;
 
         let policy = self.policy_for_model(model_id);
 
@@ -1881,10 +1967,7 @@ impl Router {
             let receipt = select_with_kv_observation(
                 policy.as_ref(),
                 available,
-                QualifiedKvInput {
-                    tokens: token_ids,
-                    eligibility,
-                },
+                input,
                 lora_name,
                 cache_salt,
                 affinity_key,
@@ -1901,7 +1984,12 @@ impl Router {
             .downcast_ref::<crate::policies::CacheAwarePolicy>()
         {
             cache.select_worker_with_inputs(
-                available, token_ids, model_id, lora_name, cache_salt, "regular",
+                available,
+                input.tokens,
+                model_id,
+                lora_name,
+                cache_salt,
+                "regular",
             )?
         } else {
             policy.select_worker_with_headers(available, text, request_headers.as_ref())?
@@ -2293,6 +2381,9 @@ impl Router {
                         .map(KvRequestTokens::PerWorker)
                         .unwrap_or(KvRequestTokens::Shared(None))
                 };
+                // The engine computes every prompt token for these requests, so
+                // a peer fetch could not help: keep placement, plan no fetch.
+                let allow_transfer_plan = !wants_prompt_logprobs(typed_req.grpc_request());
                 let selected_worker = if let Some(target) = forced_worker_url {
                     let worker = self
                         .worker_registry
@@ -2316,7 +2407,11 @@ impl Router {
                         select_with_kv_observation(
                             policy.as_ref(),
                             std::slice::from_ref(&worker),
-                            QualifiedKvInput { tokens: request_tokens, eligibility: eligibility.as_deref() },
+                            QualifiedKvInput {
+                                tokens: request_tokens,
+                                eligibility: eligibility.as_deref(),
+                                allow_transfer_plan,
+                            },
                             lora_name,
                             cache_salt,
                             affinity_key.as_ref(),
@@ -2340,8 +2435,11 @@ impl Router {
                             text
                         }),
                         headers,
-                        request_tokens,
-                        eligibility.as_deref(),
+                        QualifiedKvInput {
+                            tokens: request_tokens,
+                            eligibility: eligibility.as_deref(),
+                            allow_transfer_plan,
+                        },
                         lora_name,
                         cache_salt,
                         affinity_key.as_ref(),
@@ -2368,10 +2466,17 @@ impl Router {
                     };
                     debug!(attempt, worker_url = worker.url(), target = %receipt.decision.target.instance_id, rank = receipt.decision.target.dp_rank, new_prefill_tokens = receipt.new_prefill_tokens, input_known = input_tokens.is_some(), input_tokens, "KV request selected");
                 }
+                // The permit rides in the load guard; the dispatch only needs
+                // the address.
+                let peer_fetch = kv_receipt
+                    .as_ref()
+                    .and_then(|(receipt, _)| receipt.peer_fetch.as_ref())
+                    .map(|grant| grant.endpoint.clone());
                 let load = RequestLoadGuard::from_selection(
                     worker.clone(),
                     kv_receipt,
                     policy.tracks_request_load() || program_completion.is_some(),
+                    route,
                 );
 
                 let response = self
@@ -2385,6 +2490,7 @@ impl Router {
                             completion,
                             load,
                             prepared: (*prepared).clone(),
+                            peer_fetch,
                             request_body: injected_body.clone(),
                         },
                         program_completion.clone(),
@@ -2557,6 +2663,39 @@ impl Router {
             .await
     }
 
+    /// Count an active-mode outcome; anything but `Applied` means the request
+    /// goes out without a fetch, so its source slot is freed right away.
+    fn record_peer_fetch(outcome: PeerFetchApply, load: &RequestLoadGuard) {
+        PeerFetchRequestOutcome::from(outcome).record();
+        if outcome != PeerFetchApply::Applied {
+            load.release_peer_fetch();
+        }
+    }
+
+    /// The body to send to the destination with peer fetch params added, built
+    /// from the client's original body for this attempt only. `None` when the
+    /// params were not added; the caller then sends the original body.
+    fn peer_fetch_body<T: serde::Serialize>(
+        typed_req: &T,
+        completion: Option<&CompletionRoute>,
+        source: &PeerEndpoint,
+        load: &RequestLoadGuard,
+    ) -> Option<serde_json::Value> {
+        // A raw Completion body is what the client sent byte for byte; parse
+        // that rather than the typed copy so nothing else about it changes.
+        let body = match completion.and_then(|completion| completion.raw_body.as_ref()) {
+            Some(raw) => serde_json::from_slice::<serde_json::Value>(raw).ok(),
+            None => serde_json::to_value(typed_req).ok(),
+        };
+        let Some(mut body) = body else {
+            Self::record_peer_fetch(PeerFetchApply::InvalidBody, load);
+            return None;
+        };
+        let outcome = apply_peer_fetch(&mut body, source);
+        Self::record_peer_fetch(outcome, load);
+        (outcome == PeerFetchApply::Applied).then_some(body)
+    }
+
     // Send typed request directly without conversion
     #[allow(clippy::too_many_arguments)]
     async fn send_typed_request<T: serde::Serialize>(
@@ -2573,6 +2712,7 @@ impl Router {
             completion,
             load,
             prepared,
+            peer_fetch,
             request_body,
         } = dispatch;
         let completion_echo = completion.map(|input| input.echo);
@@ -2595,11 +2735,18 @@ impl Router {
                 )
                     .into_response();
             };
-            let on_first_output = if is_stream {
-                None
-            } else {
+            // Runs in the task that reads the engine's stream, at the first
+            // generated output: the peer fetch is over then, however fast the
+            // client reads. A stream moves to decode at the frame the client
+            // receives (its output frame tracking), a unary reply here.
+            let on_first_output = {
                 let load = load.clone();
-                Some(Arc::new(move || load.begin_decode())
+                Some(Arc::new(move || {
+                    load.release_peer_fetch();
+                    if !is_stream {
+                        load.begin_decode();
+                    }
+                })
                     as crate::backend::grpc::FirstOutputCallback)
             };
             let engine_observer = program_completion
@@ -2653,7 +2800,10 @@ impl Router {
                     }
                 };
 
-                // Use the original json_val without modification
+                let mut json_val = json_val;
+                if let Some(source) = &peer_fetch {
+                    Self::record_peer_fetch(apply_peer_fetch(&mut json_val, source), &load);
+                }
 
                 let request_url = format!("{}{}", worker_url_prefix, route);
                 (
@@ -2663,8 +2813,20 @@ impl Router {
                 )
             } else {
                 let request_url = format!("{}{}", worker_url, route);
+                // A usage-injected body replaces `typed_req`, so the fetch params
+                // go on top of it; if they cannot be applied it is still sent.
+                let peer_body = peer_fetch
+                    .as_ref()
+                    .and_then(|source| match request_body.clone() {
+                        Some(mut body) => {
+                            let outcome = apply_peer_fetch(&mut body, source);
+                            Self::record_peer_fetch(outcome, &load);
+                            (outcome == PeerFetchApply::Applied).then_some(body)
+                        }
+                        None => Self::peer_fetch_body(typed_req, completion, source, &load),
+                    });
                 (
-                    if let Some(body) = request_body.as_ref() {
+                    if let Some(body) = peer_body.as_ref().or(request_body.as_ref()) {
                         self.client.post(&request_url).json(body)
                     } else if let Some(completion) = completion {
                         completion.forward_request(&self.client, &request_url, headers, typed_req)
@@ -2839,7 +3001,7 @@ impl Router {
 
             let stream =
                 super::usage_stream::observe_sse_stream(res.bytes_stream(), kv_attempt, status);
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, rx) = relay();
             let (mut producer_output_frame, output_frame) = if completion_echo.is_some() {
                 let (producer, consumer) = output_frame_tracking();
                 (Some(producer), Some(consumer))
@@ -2849,14 +3011,33 @@ impl Router {
 
             // Spawn task to forward stream and detect completion
             let producer_load = load.clone();
+            let mut peer_output = load.peer_output_observer(status, &response_headers);
             let producer = tokio::spawn(async move {
                 let mut stream = stream;
                 let mut usage_stripper = strip_usage.then(SseUsageStripper::default);
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
-                while let Some(chunk) = stream.next().await {
+                loop {
+                    let chunk = match tx
+                        .read_next(&mut stream, relay_limit(peer_output.is_some()))
+                        .await
+                    {
+                        EngineRead::Chunk(chunk) => chunk,
+                        EngineRead::End => break,
+                        EngineRead::ClientGone => {
+                            stream_succeeded = false;
+                            break;
+                        }
+                    };
                     match chunk {
                         Ok(bytes) => {
+                            if peer_output
+                                .as_mut()
+                                .is_some_and(|observer| observer.observe(&bytes))
+                            {
+                                peer_output = None;
+                                producer_load.release_peer_fetch();
+                            }
                             if completion_echo.is_none() {
                                 producer_load.begin_decode();
                             }
@@ -2912,7 +3093,7 @@ impl Router {
                             };
                             let sent = match producer_output_frame.as_mut() {
                                 Some(output_frame) => output_frame.send(&tx, outgoing, has_output),
-                                None => tx.send(Ok(outgoing)).is_ok(),
+                                None => tx.send(Ok(outgoing)),
                             };
                             if !sent {
                                 stream_succeeded = false;
@@ -2939,8 +3120,7 @@ impl Router {
                 }
             });
 
-            let stream = UnboundedReceiverStream::new(rx);
-            let body = Body::from_stream(stream);
+            let body = Body::from_stream(rx);
 
             let mut response = Response::new(body);
             *response.status_mut() = status;
@@ -2958,7 +3138,7 @@ impl Router {
             }
 
             let stream = res.bytes_stream();
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, rx) = relay();
             let completion = if status.is_success() {
                 program_completion
             } else {
@@ -2970,7 +3150,15 @@ impl Router {
                 let mut stream = stream;
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
-                while let Some(chunk) = stream.next().await {
+                loop {
+                    let chunk = match tx.read_next(&mut stream, relay_limit(false)).await {
+                        EngineRead::Chunk(chunk) => chunk,
+                        EngineRead::End => break,
+                        EngineRead::ClientGone => {
+                            stream_succeeded = false;
+                            break;
+                        }
+                    };
                     match chunk {
                         Ok(bytes) => {
                             if first_sse {
@@ -2984,7 +3172,7 @@ impl Router {
                             if let Some(completion) = &completion {
                                 completion.observe_sse_chunk(&bytes);
                             }
-                            if tx.send(Ok(bytes)).is_err() {
+                            if !tx.send(Ok(bytes)) {
                                 stream_succeeded = false;
                                 break;
                             }
@@ -3001,8 +3189,7 @@ impl Router {
                 }
             });
 
-            let stream = UnboundedReceiverStream::new(rx);
-            let body = Body::from_stream(stream);
+            let body = Body::from_stream(rx);
 
             let mut response = Response::new(body);
             *response.status_mut() = status;
@@ -3964,6 +4151,9 @@ impl RouterTrait for Router {
                             QualifiedKvInput {
                                 tokens: request_tokens,
                                 eligibility: eligibility.as_deref(),
+                                // The proxy path does not inspect the body for prompt logprobs;
+                                // `apply_peer_fetch` catches them before the request is sent.
+                                allow_transfer_plan: true,
                             },
                             lora_name,
                             cache_salt,
@@ -4014,6 +4204,9 @@ impl RouterTrait for Router {
                 QualifiedKvInput {
                     tokens: request_tokens,
                     eligibility: eligibility.as_deref(),
+                    // The proxy path does not inspect the body for prompt logprobs;
+                    // `apply_peer_fetch` catches them before the request is sent.
+                    allow_transfer_plan: true,
                 },
                 lora_name,
                 cache_salt,
@@ -4072,8 +4265,12 @@ impl RouterTrait for Router {
 
         let load_tracked =
             policy.tracks_request_load() || program_completion.is_some() || kv_receipt.is_some();
+        let peer_fetch = kv_receipt
+            .as_ref()
+            .and_then(|(receipt, _)| receipt.peer_fetch.as_ref())
+            .map(|grant| grant.endpoint.clone());
         let load = load_tracked
-            .then(|| RequestLoadGuard::from_selection(worker.clone(), kv_receipt, true));
+            .then(|| RequestLoadGuard::from_selection(worker.clone(), kv_receipt, true, path));
         let kv_attempt = load.as_ref().and_then(RequestLoadGuard::kv_attempt);
 
         let (body, mut transfers) = if let Some(epd) = &self.epd {
@@ -4100,6 +4297,20 @@ impl RouterTrait for Router {
         } else {
             (body, None)
         };
+
+        // Active mode: only POST bodies on the generation routes carry
+        // `kv_transfer_params`, and the permit lives in `load` (freed at the
+        // first output frame, or when the response body ends), so without a
+        // guard there is no slot to hold.
+        let mut body = body;
+        if let (Some(source), Some(load)) = (&peer_fetch, &load) {
+            if *method == Method::POST {
+                Self::record_peer_fetch(apply_peer_fetch(&mut body, source), load);
+            } else {
+                debug_assert!(false, "peer fetch planned for a non-POST request");
+                load.release_peer_fetch();
+            }
+        }
 
         debug!("Transparent proxy: forwarding to {}", url);
 
@@ -4210,9 +4421,16 @@ impl RouterTrait for Router {
                     }
                 }
 
+                // A stream that holds a peer fetch slot is read by a task, which
+                // frees the slot at the first output whatever the client's pace.
                 // Only Program completion needs a full JSON buffer. Ordinary KV
                 // observation stays on the forwarding stream with a bounded copy.
-                if Self::should_proxy_transparent_directly(program_completion.is_some()) {
+                let mut peer_output = load
+                    .as_ref()
+                    .and_then(|load| load.peer_output_observer(status, response.headers()));
+                if peer_output.is_none()
+                    && Self::should_proxy_transparent_directly(program_completion.is_some())
+                {
                     let stream = response.bytes_stream();
                     let body = match kv_attempt {
                         Some(attempt) if is_stream => Body::from_stream(
@@ -4281,19 +4499,40 @@ impl RouterTrait for Router {
                         kv_attempt,
                         status,
                     );
-                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    let (tx, rx) = relay();
                     let completion = status.is_success().then_some(program_completion).flatten();
                     let stream_end = StreamEnd::for_http_route(path);
+                    let producer_load = load.clone();
                     tokio::spawn(async move {
                         let mut stream = stream;
                         let mut stream_ok = true;
-                        while let Some(chunk) = stream.next().await {
+                        loop {
+                            let chunk = match tx
+                                .read_next(&mut stream, relay_limit(peer_output.is_some()))
+                                .await
+                            {
+                                EngineRead::Chunk(chunk) => chunk,
+                                EngineRead::End => break,
+                                EngineRead::ClientGone => {
+                                    stream_ok = false;
+                                    break;
+                                }
+                            };
                             match chunk {
                                 Ok(bytes) => {
+                                    if peer_output
+                                        .as_mut()
+                                        .is_some_and(|observer| observer.observe(&bytes))
+                                    {
+                                        peer_output = None;
+                                        if let Some(load) = &producer_load {
+                                            load.release_peer_fetch();
+                                        }
+                                    }
                                     if let Some(completion) = &completion {
                                         completion.observe_sse_chunk(&bytes);
                                     }
-                                    if tx.send(Ok(bytes)).is_err() {
+                                    if !tx.send(Ok(bytes)) {
                                         stream_ok = false;
                                         break;
                                     }
@@ -4310,7 +4549,7 @@ impl RouterTrait for Router {
                         }
                     });
                     response_builder
-                        .body(Body::from_stream(UnboundedReceiverStream::new(rx)))
+                        .body(Body::from_stream(rx))
                         .unwrap_or_else(|error| {
                             (
                                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -4371,7 +4610,148 @@ mod tests {
     use crate::backend::outcome::EngineUsage;
     use crate::kv_index::KvRoutePrediction;
     use crate::routers::http::program_adapter::MAX_SSE_LINE_BYTES;
+    use futures_util::StreamExt;
     use std::collections::HashMap;
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+
+    #[test]
+    fn load_guard_frees_the_peer_fetch_slot_on_release_early_release_and_drop() {
+        let limiter = crate::policies::PeerFetchLimiter::new(1);
+        let guard = |limiter: &Arc<crate::policies::PeerFetchLimiter>| {
+            let permit = limiter.try_acquire("http://a").expect("slot");
+            RequestLoadGuard::with_peer_permit(None, None, Some(permit), None)
+        };
+
+        let held = guard(&limiter);
+        assert!(limiter.try_acquire("http://a").is_none());
+        held.release();
+        assert_eq!(limiter.inflight("http://a"), 0);
+
+        // The client sent its own params: the slot goes back before the request ends.
+        let early = guard(&limiter);
+        early.release_peer_fetch();
+        assert_eq!(limiter.inflight("http://a"), 0);
+        drop(early);
+
+        // A cancelled request drops the guard without ever calling release.
+        let dropped = guard(&limiter);
+        assert_eq!(limiter.inflight("http://a"), 1);
+        drop(dropped);
+        assert_eq!(limiter.inflight("http://a"), 0);
+
+        // Transport-level decode start (any chunk) does not free the slot;
+        // only engine output on the body does (see the next test).
+        let decoding = guard(&limiter);
+        decoding.begin_decode();
+        assert_eq!(limiter.inflight("http://a"), 1);
+        decoding.release();
+        assert_eq!(limiter.inflight("http://a"), 0);
+    }
+
+    /// Each route frees the slot at its own first output event, never at a
+    /// heartbeat or a lifecycle event: the first `choices` event on chat and
+    /// completions (vLLM's role-only delta comes after the engine's first
+    /// output), the first `*.delta` event on Responses. A route without an
+    /// output event, a body that is not SSE, or an error status gets no
+    /// observer and keeps the slot until the load ends.
+    #[test]
+    fn peer_fetch_slot_waits_for_the_routes_output_event() {
+        const SSE: &str = "text/event-stream; charset=utf-8";
+        const CHAT_ROLE: &str =
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n";
+        // (route, status, content type, frames that keep the slot, frame that
+        // frees it; `None`: no observer, the slot is freed with the load)
+        type Case<'a> = (&'a str, StatusCode, &'a str, &'a [&'a str], Option<&'a str>);
+        let cases: [Case<'_>; 6] = [
+            (
+                "/v1/chat/completions",
+                StatusCode::OK,
+                SSE,
+                &[": keepalive\n\n", "event: ping\ndata: {}\n\n"],
+                Some(CHAT_ROLE),
+            ),
+            (
+                "/v1/completions",
+                StatusCode::OK,
+                SSE,
+                &[
+                    ": keepalive\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"completion_tokens\":0}}\n\n",
+                ],
+                Some("data: {\"choices\":[{\"index\":0,\"text\":\"Autumn\"}]}\n\n"),
+            ),
+            (
+                "/v1/responses",
+                StatusCode::OK,
+                SSE,
+                &[
+                    ": keepalive\n\n",
+                    "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+                    "event: response.in_progress\ndata: {\"type\":\"response.in_progress\"}\n\n",
+                    "data: {\"type\":\"response.output_item.added\"}\n\n",
+                    "data: {\"type\":\"response.content_part.added\"}\n\n",
+                    CHAT_ROLE,
+                ],
+                Some(
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Paris\"}\n\n",
+                ),
+            ),
+            ("/generate", StatusCode::OK, SSE, &[], None),
+            (
+                "/v1/chat/completions",
+                StatusCode::OK,
+                "application/json",
+                &[],
+                None,
+            ),
+            (
+                "/v1/chat/completions",
+                StatusCode::SERVICE_UNAVAILABLE,
+                SSE,
+                &[],
+                None,
+            ),
+        ];
+
+        let limiter = crate::policies::PeerFetchLimiter::new(1);
+        for (route, status, content_type, held, frees) in cases {
+            let permit = limiter.try_acquire("http://a").expect("slot");
+            let load = RequestLoadGuard::with_peer_permit(
+                None,
+                None,
+                Some(permit),
+                PeerFetchOutput::for_route(route),
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+            let observer = load.peer_output_observer(status, &headers);
+            assert_eq!(
+                observer.is_some(),
+                frees.is_some(),
+                "{route} {status} {content_type}"
+            );
+            if let (Some(mut observer), Some(frame)) = (observer, frees) {
+                for held_frame in held {
+                    assert!(
+                        !observer.observe(held_frame.as_bytes()),
+                        "{route}: {held_frame:?} must not free the slot"
+                    );
+                }
+                assert!(
+                    observer.observe(frame.as_bytes()),
+                    "{route}: {frame:?} must free the slot"
+                );
+                load.release_peer_fetch();
+                assert_eq!(limiter.inflight("http://a"), 0, "{route}");
+            }
+            drop(load);
+            assert_eq!(
+                limiter.inflight("http://a"),
+                0,
+                "{route}: the load's end frees the slot"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn non_kv_policy_does_not_probe_model_metadata_on_worker_add() {
@@ -4455,13 +4835,18 @@ mod tests {
                 components: Default::default(),
             },
             slot: None,
+            peer_fetch: None,
         };
         let prediction = Some(KvRoutePrediction::Single {
             target: receipt.decision.target.clone(),
             cached_tokens: 16,
         });
-        let guard =
-            RequestLoadGuard::from_selection(worker.clone(), Some((receipt, prediction)), false);
+        let guard = RequestLoadGuard::from_selection(
+            worker.clone(),
+            Some((receipt, prediction)),
+            false,
+            "/v1/completions",
+        );
         assert!(guard.kv_attempt().is_none());
         assert_eq!(worker.load(), 1);
         drop(guard);
@@ -4486,6 +4871,7 @@ mod tests {
                         worker_index: 0,
                         new_prefill_tokens: 4,
                         slot: None,
+                        peer_fetch: None,
                         decision: crate::policies::CostDecision {
                             target: crate::kv_index::RoutableTarget {
                                 instance_id: url.into(),
@@ -4504,6 +4890,7 @@ mod tests {
                     }),
                 )),
                 true,
+                "/v1/completions",
             );
             assert_eq!(
                 guard
@@ -4583,6 +4970,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                peer_fetch: None,
             },
             worker_startup_timeout_secs: 5,
             ..Default::default()
@@ -4796,6 +5184,7 @@ mod tests {
                     }}))
                     .unwrap(),
                 ),
+                peer_fetch: None,
             },
             worker_startup_timeout_secs: 5,
             ..Default::default()
@@ -5029,6 +5418,7 @@ mod tests {
                     kv_penalty_external: 0.6,
                     kv_penalty_disk: 0.3,
                     static_kv_event_sources: Default::default(),
+                    peer_fetch: None,
                 },
                 worker_startup_timeout_secs: 5,
                 worker_startup_check_interval_secs: 1,
@@ -5503,6 +5893,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                peer_fetch: None,
             },
             worker_startup_timeout_secs: 5,
             ..Default::default()
@@ -5758,6 +6149,7 @@ mod tests {
                     kv_penalty_external: 0.6,
                     kv_penalty_disk: 0.3,
                     static_kv_event_sources: Default::default(),
+                    peer_fetch: None,
                 }
             }));
             router.policy_registry.on_worker_added(
@@ -5890,6 +6282,7 @@ mod tests {
                     // a worker's load — the same state the old `load_incremented:
                     // false` expressed before the field became a guard.
                     load: RequestLoadGuard::new(None, None),
+                    peer_fetch: None,
                     prepared: None,
                     request_body: None,
                 },
@@ -6170,6 +6563,7 @@ mod tests {
             fixture.workers[0].clone(),
             Some((receipt, None)),
             true,
+            "/v1/completions",
         ));
         assert!(kv_aware_ops(policy.as_ref()).unwrap().has_affinity(
             &fixture.workers,
@@ -6856,6 +7250,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                peer_fetch: None,
             }));
         router
     }
@@ -7608,6 +8003,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                peer_fetch: None,
             }));
         let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
             "messages": [{"role": "user", "content": "hello"}]
@@ -7655,6 +8051,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                peer_fetch: None,
             }));
 
         let request = serde_json::json!({"messages": []});
@@ -7833,6 +8230,7 @@ mod tests {
                     completion: Some(&completion),
                     load,
                     prepared: None,
+                    peer_fetch: None,
                     request_body: None,
                 },
                 None,
@@ -8017,6 +8415,7 @@ mod tests {
                         completion: Some(&completion),
                         load,
                         prepared: None,
+                        peer_fetch: None,
                         request_body: None,
                     },
                     None,
@@ -8467,6 +8866,7 @@ mod tests {
                     kv_penalty_external: 0.6,
                     kv_penalty_disk: 0.3,
                     static_kv_event_sources: Default::default(),
+                    peer_fetch: None,
                 }));
             let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
                 "messages": [{"role": "user", "content": "hello"}], "stream": streaming,
@@ -8536,6 +8936,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                peer_fetch: None,
             }));
         router.retry_config.max_retries = 0;
         worker.increment_load(); // An unrelated request must remain counted.
@@ -8813,8 +9214,11 @@ mod tests {
                     &router.available_workers(None),
                     Some(r#"{"prompt": "test"}"#),
                     Some(&header_map),
-                    KvRequestTokens::Shared(None),
-                    None,
+                    QualifiedKvInput {
+                        tokens: KvRequestTokens::Shared(None),
+                        eligibility: None,
+                        allow_transfer_plan: true,
+                    },
                     None,
                     None,
                     None,
@@ -8855,8 +9259,11 @@ mod tests {
                 &router.available_workers(None),
                 Some(r#"{"prompt": "test"}"#),
                 None,
-                KvRequestTokens::Shared(None),
-                None,
+                QualifiedKvInput {
+                    tokens: KvRequestTokens::Shared(None),
+                    eligibility: None,
+                    allow_transfer_plan: true,
+                },
                 None,
                 None,
                 None,
@@ -8888,8 +9295,11 @@ mod tests {
             &router.available_workers(None),
             Some(r#"{"prompt": "test"}"#),
             None,
-            KvRequestTokens::Shared(None),
-            None,
+            QualifiedKvInput {
+                tokens: KvRequestTokens::Shared(None),
+                eligibility: None,
+                allow_transfer_plan: true,
+            },
             None,
             None,
             None,
@@ -8912,8 +9322,11 @@ mod tests {
                     &router.available_workers(None),
                     Some(r#"{"prompt": "test"}"#),
                     None,
-                    KvRequestTokens::Shared(None),
-                    None,
+                    QualifiedKvInput {
+                        tokens: KvRequestTokens::Shared(None),
+                        eligibility: None,
+                        allow_transfer_plan: true,
+                    },
                     None,
                     None,
                     None,
@@ -8945,8 +9358,11 @@ mod tests {
                 &router.available_workers(None),
                 Some(r#"{"prompt": "test"}"#),
                 Some(&header_map),
-                KvRequestTokens::Shared(None),
-                None,
+                QualifiedKvInput {
+                    tokens: KvRequestTokens::Shared(None),
+                    eligibility: None,
+                    allow_transfer_plan: true,
+                },
                 None,
                 None,
                 None,
