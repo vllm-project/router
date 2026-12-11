@@ -213,6 +213,10 @@ struct CliArgs {
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=31_536_000))]
     kv_aware_session_affinity_ttl_secs: Option<u64>,
 
+    /// Use bounded prefix history to break eligible Regular kv_aware ties.
+    #[arg(long, default_value_t = false)]
+    kv_aware_completion_history: bool,
+
     /// Pin a session to the worker that served it. `off` leaves every current
     /// launch line unchanged. `hard` never moves a pin because of load.
     /// `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and
@@ -716,6 +720,7 @@ impl CliArgs {
             disable_retries: self.disable_retries,
             disable_circuit_breaker: self.disable_circuit_breaker,
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
+            kv_aware_completion_history: self.kv_aware_completion_history,
             session_affinity: match self.session_affinity.as_str() {
                 "hard" => vllm_router_rs::config::SessionAffinityMode::Hard,
                 _ => vllm_router_rs::config::SessionAffinityMode::Off,
@@ -911,6 +916,27 @@ mod tests {
         let args =
             CliArgs::try_parse_from(["vllm-router", "--kv-connector", "mooncake-v2"]).unwrap();
         assert_eq!(args.kv_connector, KvConnector::MooncakeV2);
+    }
+
+    #[test]
+    fn completion_history_is_opt_in() {
+        for enabled in [false, true] {
+            let mut argv = vec![
+                "vllm-router",
+                "--policy",
+                "kv_aware",
+                "--worker-urls",
+                "http://127.0.0.1:8000",
+            ];
+            if enabled {
+                argv.push("--kv-aware-completion-history");
+            }
+            let config = CliArgs::try_parse_from(argv)
+                .unwrap()
+                .to_router_config(vec![])
+                .unwrap();
+            assert_eq!(config.kv_aware_completion_history, enabled);
+        }
     }
 
     #[test]

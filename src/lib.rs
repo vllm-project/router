@@ -52,6 +52,7 @@ struct Router {
     kv_penalty_external: f64,
     kv_penalty_disk: f64,
     kv_aware_session_affinity_ttl_secs: Option<u64>,
+    kv_aware_completion_history: bool,
     session_affinity: config::SessionAffinityMode,
     session_affinity_ttl_secs: u64,
     prefix_preparation_timeout_ms: u64,
@@ -283,6 +284,7 @@ impl Router {
             disable_retries: self.disable_retries,
             disable_circuit_breaker: self.disable_circuit_breaker,
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
+            kv_aware_completion_history: self.kv_aware_completion_history,
             session_affinity: self.session_affinity,
             session_affinity_ttl_secs: self.session_affinity_ttl_secs,
             prefix_preparation_timeout_ms: self.prefix_preparation_timeout_ms,
@@ -413,11 +415,11 @@ impl Router {
         kv_hybrid_layout = None,
         kv_event_topic = vec![],
         pd_pair = vec![],
-        // After every existing parameter. Positional callers pass
-        // `pd_kv_events` in the slot it had before these two existed.
+        // Keep new options after existing positional parameters.
         session_affinity = String::from("off"),
         session_affinity_ttl_secs = 7200,
-        prefix_preparation_timeout_ms = 1000
+        prefix_preparation_timeout_ms = 1000,
+        kv_aware_completion_history = false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -502,6 +504,7 @@ impl Router {
         session_affinity: String,
         session_affinity_ttl_secs: u64,
         prefix_preparation_timeout_ms: u64,
+        kv_aware_completion_history: bool,
     ) -> PyResult<Self> {
         let session_affinity = match session_affinity.as_str() {
             "off" => config::SessionAffinityMode::Off,
@@ -537,6 +540,7 @@ impl Router {
             kv_penalty_external,
             kv_penalty_disk,
             kv_aware_session_affinity_ttl_secs,
+            kv_aware_completion_history,
             session_affinity,
             session_affinity_ttl_secs,
             prefix_preparation_timeout_ms,

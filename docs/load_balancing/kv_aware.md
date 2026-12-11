@@ -293,6 +293,10 @@ Use `vllm_router_kv_route_outcomes_total` to see which attempts contributed to t
 | `request_error`, `response_error`, `attempt_cancelled` | Dispatch failed, handling the response failed, or the attempt was dropped before recording a result. |
 | `request_rejected`, `backend_error` | The HTTP response reported a client error or another unsuccessful status. |
 
+## Optional prefix history
+
+`--kv-aware-completion-history` is off by default and experimental; APC, TTFT and throughput benefits have not been measured. Enable it on a Regular `--policy kv_aware --router-temperature 0` Router to prefer a worker that recently produced output for the same token prefix when workers otherwise tie. It requires a current, usable KV event source: a confirmed zero match can use history, but a worker with no registered source cannot. HTTP workers support single-prompt Completion and qualified Chat through existing input preparation; gRPC workers support token-ID Completion. Other requests keep ordinary routing. Hints expire 60 seconds after the latest qualifying generated-output observation and do not guarantee that KV is still cached.
+
 ## Troubleshooting
 
 | Symptom | Check |
@@ -305,6 +309,18 @@ Use `vllm_router_kv_route_outcomes_total` to see which attempts contributed to t
 | Worker reports `Address already in use` | Check HTTP, gRPC, event and connector ports. Reserve separate ranges for DP ranks. |
 | Worker or Router restarted | If you set a worker topic manually, generate a fresh one on worker restart and update `--kv-event-topic` for static sources. Router uses the available replay history on restart. |
 | Decode has no remote read | Check whether the prompt was already cached on Decode, the connector and role settings, and Decode's transfer log. |
+
+For history, inspect `vllm_router_history_decisions_total{phase="regular_history",reason}`. It counts policy selection decisions/attempts, not distinct user requests or worker APC hits.
+
+| History reason | Meaning |
+| --- | --- |
+| `override` | A history hint changed the ordinary worker pick. |
+| `eligible_ordinary` | The ordinary worker already has an equal-longest eligible history match. |
+| `no_overlap` | None of the tied candidates has a matching history prefix. |
+| `no_tie` | Fewer than two candidates meet the exact cost/component tie conditions. |
+| `positive_credit` | A feasible candidate has positive event-backed credit, which takes precedence over history. |
+| `missing_evidence` | No usable history input/registration, or a required zero-credit read is unknown, invalidated or cannot be pinned. |
+| `session_binding` | An existing usable session binding takes precedence over history. |
 
 ## Router options
 
@@ -351,6 +367,7 @@ Transfer credits are fractions of reusable tokens counted as work avoided. `0` i
 | `--kv-penalty-external` | Float in `[0, 1]` | `0.6` | Set credit for confirmed external KV. Stock worker events alone cannot establish shared-pool residency. |
 | `--kv-penalty-disk` | Float in `[0, 1]` | `0.3` | Set credit for reusable KV on disk. |
 | `--kv-aware-session-affinity-ttl-secs` | Integer from `1` to `31536000` seconds | Off | Enable session affinity with an idle expiration. In P/D, apply a soft preference to the session's Decode worker. |
+| `--kv-aware-completion-history` | Flag | Off | Prefer a recent token prefix in [eligible colocated load ties](#optional-prefix-history). |
 | `--prefix-preparation-timeout-ms` | Integer from `1` to `60000` | `1000` | Deadline shared by the HTTP workers of one preparation fan-out to prepare token IDs through `/render` or `/tokenize`. Workers that miss it are skipped for scoring. |
 | `--kv-event-strict-recovery` | Flag | Off | After loss of event history, require complete recovery or a worker KV cache clear before restoring cache credit. Requests continue routing by load during recovery. |
 

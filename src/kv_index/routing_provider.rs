@@ -241,10 +241,11 @@ impl SourceBinding {
             return if track_misses {
                 let (_, snapshot) =
                     self.page_snapshot(lora_name, tokens, cache.stop_at_gap, cache)?;
-                Some(PlacementMatch {
-                    hits: Vec::new(),
-                    snapshot,
-                })
+                self.snapshot_is_current(&snapshot)
+                    .then_some(PlacementMatch {
+                        hits: Vec::new(),
+                        snapshot,
+                    })
             } else {
                 None
             };

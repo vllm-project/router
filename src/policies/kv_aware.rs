@@ -3,8 +3,9 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -23,6 +24,37 @@ use crate::kv_index::{
 use crate::request_identity::StableIdentity;
 
 pub use crate::kv_index::TieredMatchProvider;
+
+mod history;
+mod store;
+pub use store::HistoryObservation;
+use store::{CompletionHistory, HistoryHit, PREFIX_TOKENS};
+
+/// Confirms that a rank still belongs to the owner captured at registration.
+/// Temporary loss of placement trust does not end that registration.
+pub trait RegistrationCurrent: Send + Sync {
+    /// Perform a short, synchronous check. The policy may hold selection or
+    /// reservation locks or a targets read guard when calling this method.
+    /// A short provider lifecycle mutex is allowed, but implementations must
+    /// not reenter the policy, perform blocking I/O, or wait for external async
+    /// work. Keep lock acquisition ordered from consumer to provider: never
+    /// call the consumer while holding the provider lock.
+    fn current(&self, rank: u32) -> bool;
+}
+
+/// Registrations captured before input preparation. A retry must not attach
+/// their tokens to another Worker object or a replacement at the same address.
+pub struct CompletionHistoryRequest {
+    registrations: HashSet<u64>,
+}
+
+impl CompletionHistoryRequest {
+    fn registration_id(&self, worker: &dyn Worker, binding: &TargetBinding) -> Option<u64> {
+        let history = binding.history.as_ref()?;
+        (self.registrations.contains(&history.id) && binding.is_history_worker(worker))
+            .then_some(history.id)
+    }
+}
 
 /// Exact prompt sequences rendered by each HTTP backend. DP ranks share their
 /// base URL's input; separate prompts in a batch never form one prefix chain.
@@ -94,6 +126,14 @@ pub enum KvRequestTokens<'a> {
 pub(crate) struct QualifiedKvInput<'a> {
     pub(crate) tokens: KvRequestTokens<'a>,
     pub(crate) eligibility: Option<&'a [bool]>,
+}
+
+/// Cache and affinity scope of the actual request being selected.
+#[derive(Default)]
+pub struct SelectionIdentity<'a> {
+    pub lora_name: Option<&'a str>,
+    pub cache_salt: Option<&'a str>,
+    pub affinity_key: Option<&'a AffinityKey>,
 }
 
 impl QualifiedKvInput<'_> {
@@ -377,6 +417,57 @@ pub trait KvAwareOps: Send + Sync {
         matches: Option<Arc<dyn TieredMatchProvider>>,
     );
     fn unregister_worker(&self, worker_url: &str);
+    /// Register the actual Worker object atomically with its generation.
+    /// Implementations without history retain ordinary registration behavior.
+    /// A supplied guard must obey the locking contract of
+    /// [`RegistrationCurrent::current`].
+    fn register_history_worker(
+        &self,
+        worker: &Arc<dyn Worker>,
+        info: Option<&WorkerKvInfo>,
+        matches: Option<Arc<dyn TieredMatchProvider>>,
+        _current: Option<Arc<dyn RegistrationCurrent>>,
+    ) {
+        self.register_worker(worker.as_ref(), info, matches);
+    }
+
+    /// Capture the eligible registrations before any input preparation RPC.
+    fn capture_completion_history(
+        &self,
+        _workers: &[Arc<dyn Worker>],
+        _requested_model: &str,
+    ) -> Option<CompletionHistoryRequest> {
+        None
+    }
+
+    /// Commit once at the first verified generated output, without owning load.
+    /// HTTP and gRPC both require output evidence, not response headers or stream opening.
+    fn observe_completion_milestone(&self, _worker: &dyn Worker, _observation: HistoryObservation) {
+    }
+
+    /// Ordinary and history-assisted requests share selection and reservation.
+    /// History applies only to requests without a LoRA or cache-salt identity.
+    /// Implementers without history keep their existing qualification behavior.
+    fn select_with_history(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        tokens: KvRequestTokens<'_>,
+        eligibility: Option<&[bool]>,
+        _history: Option<&CompletionHistoryRequest>,
+        identity: SelectionIdentity<'_>,
+        excluded_workers: &[String],
+    ) -> Option<(KvSelectionReceipt, Option<HistoryObservation>)> {
+        self.select_worker_with_qualified_inputs(
+            workers,
+            tokens,
+            identity.lora_name,
+            identity.cache_salt,
+            identity.affinity_key,
+            excluded_workers,
+            eligibility,
+        )
+        .map(|receipt| (receipt, None))
+    }
     /// Preparation hint only; selection revalidates the binding before reserving.
     fn has_affinity(
         &self,
@@ -756,6 +847,11 @@ pub struct KvSelectionReceipt {
 }
 
 pub(crate) type ObservedKvSelection = (KvSelectionReceipt, Option<KvRoutePrediction>);
+type HistoryKvSelection = (
+    KvSelectionReceipt,
+    Option<KvRoutePrediction>,
+    Option<HistoryObservation>,
+);
 
 pub(crate) fn select_with_kv_observation(
     policy: &dyn LoadBalancingPolicy,
@@ -773,6 +869,24 @@ pub(crate) fn select_with_kv_observation(
         cache_salt,
         affinity_key,
         excluded_workers,
+        true,
+    )
+}
+
+pub(crate) fn select_with_kv_observation_and_history(
+    policy: &dyn LoadBalancingPolicy,
+    workers: &[Arc<dyn Worker>],
+    input: QualifiedKvInput<'_>,
+    identity: SelectionIdentity<'_>,
+    excluded_workers: &[String],
+    history: Option<&CompletionHistoryRequest>,
+) -> Option<HistoryKvSelection> {
+    kv_aware_policy(policy)?.select_with_observations(
+        workers,
+        input,
+        identity,
+        excluded_workers,
+        history,
         true,
     )
 }
@@ -1196,13 +1310,51 @@ struct EmptyMatchProvider;
 
 impl TieredMatchProvider for EmptyMatchProvider {}
 
+struct HistoryRegistration {
+    id: u64,
+    // Keep this allocation's address from being recycled.
+    worker: Weak<dyn Worker>,
+    current: Arc<dyn RegistrationCurrent>,
+}
+
+impl HistoryRegistration {
+    fn new(worker: &Arc<dyn Worker>, current: Arc<dyn RegistrationCurrent>) -> Self {
+        // Process-wide and never reused, including on re-registration of the same Worker.
+        static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT_REGISTRATION
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("registration identity exhausted"),
+            worker: Arc::downgrade(worker),
+            current,
+        }
+    }
+}
+
 struct TargetBinding {
     target: RoutableTarget,
+    // Policy-local lifecycle fence used by selection and affinity.
     generation: u64,
     cache_key: Option<CacheKey>,
     matches: Arc<dyn TieredMatchProvider>,
     shared_prefix: Option<SharedPrefixLookup>,
     block_size: u32,
+    history: Option<HistoryRegistration>,
+}
+
+impl TargetBinding {
+    fn is_history_worker(&self, worker: &dyn Worker) -> bool {
+        self.history.as_ref().is_some_and(|history| {
+            std::ptr::addr_eq(history.worker.as_ptr(), worker)
+                && history.current.current(self.target.dp_rank)
+        })
+    }
+
+    fn history_registration_current(&self) -> bool {
+        self.history
+            .as_ref()
+            .is_some_and(|history| history.current.current(self.target.dp_rank))
+    }
 }
 
 /// Registered workers share a snapshot. An unregistered fallback lives in the request.
@@ -1249,8 +1401,17 @@ impl std::hash::Hash for ProviderIdentity {
 #[derive(Default)]
 pub struct PromptHashes<'a> {
     // Each stage scores a single adapter identity for the entire request.
-    matches: HashMap<(MatchScope, PromptKey<'a>), Vec<TierMatch>, foldhash::fast::RandomState>,
+    matches: MatchMemo<'a>,
     hashes: RequestHashCache<'a>,
+}
+
+type MatchMemo<'a> =
+    HashMap<(MatchScope, PromptKey<'a>, bool), CachedMatches, foldhash::fast::RandomState>;
+
+#[derive(Default)]
+struct CachedMatches {
+    hits: Vec<TierMatch>,
+    placement: Range<usize>,
 }
 
 impl<'a> PromptHashes<'a> {
@@ -1301,38 +1462,59 @@ struct SelectionPlan {
     prefill_tokens: Vec<Option<u64>>,
     prediction_shapes: Vec<PredictionShape>,
     placement: Vec<PlacementEvidence>,
+    // An integer token charge can hide fractional transfer credit.
+    // Populated only when an input history ticket is present.
+    history_credit: Vec<Option<HistoryCredit>>,
     has_tokens: bool,
 }
 
-#[derive(Clone, Copy)]
+struct HistoryCredit {
+    credited: bool,
+    placements: smallvec::SmallVec<[Range<usize>; 1]>,
+}
+
+#[derive(Clone)]
 enum PredictionShape {
     Unavailable,
-    Single,
+    Single(Range<usize>),
     MultiPrompt,
 }
 
 impl SelectionPlan {
+    fn placement_for(
+        &self,
+        position: usize,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = &PlacementEvidence> {
+        let target = &self.bindings[position].target;
+        self.placement[range]
+            .iter()
+            .filter(move |proof| proof.target() == target)
+    }
+
     fn prediction_at(
         &self,
         position: usize,
         prefix: Option<&PrefixEstimate>,
     ) -> Option<KvRoutePrediction> {
         let target = &self.bindings[position].target;
-        match self.prediction_shapes[position] {
+        match &self.prediction_shapes[position] {
             PredictionShape::Unavailable => None,
-            PredictionShape::Single
-                if self.placement.iter().any(|proof| proof.target() == target) =>
-            {
-                Some(KvRoutePrediction::Single {
-                    target: target.clone(),
-                    cached_tokens: prefix?.predicted_cached_tokens,
-                })
-            }
-            PredictionShape::Single => None,
+            PredictionShape::Single(_) => Some(KvRoutePrediction::Single {
+                target: target.clone(),
+                cached_tokens: prefix?.predicted_cached_tokens,
+            }),
             PredictionShape::MultiPrompt => Some(KvRoutePrediction::MultiPrompt {
                 target: target.clone(),
             }),
         }
+    }
+
+    fn history_placement(&self, position: usize) -> impl Iterator<Item = &PlacementEvidence> {
+        self.history_credit[position]
+            .iter()
+            .flat_map(|credit| credit.placements.iter().cloned())
+            .flat_map(move |range| self.placement_for(position, range))
     }
 
     fn discard_revoked_credit(&mut self) {
@@ -1345,7 +1527,10 @@ impl SelectionPlan {
                     crate::metrics::RouterMetrics::record_kv_placement_lookup("credit_revoked");
                     self.grouped[position].clear();
                     self.prefill_tokens[position] = None;
-                    if matches!(self.prediction_shapes[position], PredictionShape::Single) {
+                    if let Some(credit) = self.history_credit.get_mut(position) {
+                        *credit = None;
+                    }
+                    if matches!(self.prediction_shapes[position], PredictionShape::Single(_)) {
                         self.prediction_shapes[position] = PredictionShape::Unavailable;
                     }
                 }
@@ -1353,6 +1538,8 @@ impl SelectionPlan {
         }
     }
 }
+
+type HistoryCandidate<'a> = (u64, &'a [u32], Option<HistoryHit>);
 
 /// Registered `kv_aware` policy. Discovery binds each worker target to the
 /// placement provider for its cache identity.
@@ -1372,8 +1559,9 @@ pub struct KvAwarePolicy {
     affinity: Arc<KvAffinityTable>,
     /// Serializes load sampling, selection, and reservation.
     selection_lock: Mutex<()>,
-    /// Every registration gets a new generation, including load-only targets.
+    /// Policy-local lifecycle counter, also advanced for load-only targets.
     next_generation: AtomicU64,
+    completion_history: OnceLock<Arc<CompletionHistory>>,
 }
 
 impl std::fmt::Debug for KvAwarePolicy {
@@ -1422,10 +1610,9 @@ impl KvAwarePolicy {
                 if !identity_verified {
                     continue;
                 }
-                let evidence_start = hashes.hashes.placement.as_ref().map(Vec::len);
                 let tracks_prediction = matches!(stage, WorkStage::Prefill) && prompts.len() == 1;
-                hashes.hashes.track_misses = tracks_prediction && evidence_start.is_some();
-                let matches = Self::cached_matches(
+                hashes.hashes.track_misses = tracks_prediction && hashes.hashes.placement.is_some();
+                let (matches, placement) = Self::cached_matches(
                     hashes,
                     &mut lookups,
                     &binding,
@@ -1472,14 +1659,7 @@ impl KvAwarePolicy {
                         context.saturating_sub(reused)
                     }
                 };
-                if tracks_prediction
-                    && matches.is_empty()
-                    && hashes.hashes.placement.as_deref().is_some_and(|placement| {
-                        placement[evidence_start.unwrap_or_default()..]
-                            .iter()
-                            .any(|proof| proof.target() == &binding.target)
-                    })
-                {
+                if tracks_prediction && matches.is_empty() && placement.is_some() {
                     predicted_cached_tokens = Some(0);
                 }
                 additional_tokens = additional_tokens.saturating_add(additional);
@@ -1525,6 +1705,66 @@ impl KvAwarePolicy {
         Some(PdWorkPrices { workers, evidence })
     }
 
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn observed_completion_prefix(&self, worker: &dyn Worker, ids: &[u32]) -> usize {
+        let now = Instant::now();
+        let Some(store) = self.completion_history.get() else {
+            return 0;
+        };
+        let Some((registration_id, block_size)) = self
+            .targets
+            .get(worker.url())
+            .filter(|b| b.is_history_worker(worker))
+            .and_then(|b| Some((b.history.as_ref()?.id, b.block_size)))
+        else {
+            return 0;
+        };
+        store
+            .match_prefix(registration_id, ids, block_size, now)
+            .map_or(0, |hit| hit.len_at(now))
+    }
+
+    fn capture_history_registrations(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        requested_model: &str,
+    ) -> CompletionHistoryRequest {
+        let registrations = workers
+            .iter()
+            .filter_map(|worker| {
+                let b = self.targets.get(worker.url())?;
+                let history = b.history.as_ref()?;
+                (worker.worker_type() == crate::core::WorkerType::Regular
+                    && worker.dp_rank().is_none()
+                    && b.target.dp_rank == 0
+                    && b.is_history_worker(worker.as_ref())
+                    && requested_model != worker.base_url()
+                    && requested_model != worker.url()
+                    && b.cache_key.as_ref()?.model.as_ref() == requested_model)
+                    .then_some(history.id)
+            })
+            .collect();
+        self.completion_history.get_or_init(Default::default);
+        CompletionHistoryRequest { registrations }
+    }
+
+    fn commit_history_observation(&self, worker: &dyn Worker, observation: HistoryObservation) {
+        // Keep this read guard through publication so replacement either
+        // removes this insertion or makes its old registration fail the check.
+        let Some(binding) = self.targets.get(worker.url()) else {
+            return;
+        };
+        let Some(store) = self.completion_history.get() else {
+            return;
+        };
+        if binding.history.as_ref().map(|history| history.id) == Some(observation.registration_id)
+            && binding.is_history_worker(worker)
+        {
+            store.insert(observation, binding.block_size, Instant::now());
+        }
+    }
+
     pub fn new(params: CostParams) -> Self {
         let slots = Arc::new(InMemorySlotManager::new());
         let mut policy = Self::with_components(
@@ -1565,22 +1805,12 @@ impl KvAwarePolicy {
             affinity: Arc::new(KvAffinityTable::new()),
             selection_lock: Mutex::new(()),
             next_generation: AtomicU64::new(1),
+            completion_history: OnceLock::new(),
         }
     }
 
     pub fn register_target(&self, worker_url: impl Into<String>, target: RoutableTarget) {
-        let _guard = self.selection_lock.lock();
-        self.targets.insert(
-            worker_url.into(),
-            Arc::new(TargetBinding {
-                target,
-                generation: self.next_generation.fetch_add(1, Ordering::AcqRel),
-                cache_key: None,
-                matches: self.matches.clone(),
-                shared_prefix: None,
-                block_size: self.params.block_size,
-            }),
-        );
+        self.register_binding(worker_url.into(), target, None, self.matches.clone(), None);
     }
 
     pub fn register_target_with_cache_identity(
@@ -1590,25 +1820,63 @@ impl KvAwarePolicy {
         cache_key: CacheKey,
         matches: Arc<dyn TieredMatchProvider>,
     ) {
-        let shared_prefix = matches.shared_prefix_lookup(target.dp_rank);
+        self.register_binding(worker_url.into(), target, Some(cache_key), matches, None);
+    }
+
+    fn register_binding(
+        &self,
+        worker_url: String,
+        target: RoutableTarget,
+        cache_key: Option<CacheKey>,
+        matches: Arc<dyn TieredMatchProvider>,
+        history: Option<HistoryRegistration>,
+    ) {
+        let block_size = cache_key
+            .as_ref()
+            .map_or(self.params.block_size, |key| key.block_size);
+        let shared_prefix = cache_key
+            .as_ref()
+            .and_then(|_| matches.shared_prefix_lookup(target.dp_rank));
         let _guard = self.selection_lock.lock();
-        let block_size = cache_key.block_size;
-        self.targets.insert(
-            worker_url.into(),
+        let old = self.targets.insert(
+            worker_url,
             Arc::new(TargetBinding {
                 target,
                 generation: self.next_generation.fetch_add(1, Ordering::AcqRel),
-                cache_key: Some(cache_key),
+                cache_key,
                 matches,
                 shared_prefix,
                 block_size,
+                history,
             }),
         );
+        if let Some(old) = old {
+            self.remove_target_history(&old);
+        }
+    }
+
+    fn remove_target_history(&self, binding: &TargetBinding) {
+        if let (Some(registration), Some(store)) = (&binding.history, self.completion_history.get())
+        {
+            store.remove_registration(registration.id);
+        }
+    }
+
+    fn worker_target(worker: &dyn Worker, info: Option<&WorkerKvInfo>) -> RoutableTarget {
+        RoutableTarget {
+            instance_id: Arc::from(
+                info.map(|info| info.instance_id.as_str())
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or_else(|| worker.base_url()),
+            ),
+            dp_rank: worker.dp_rank().unwrap_or(0) as u32,
+        }
     }
 
     pub fn unregister_target(&self, worker_url: &str) {
         let _guard = self.selection_lock.lock();
         if let Some((_, binding)) = self.targets.remove(worker_url) {
+            self.remove_target_history(&binding);
             if let Some(slot_manager) = &self.slot_manager {
                 slot_manager.unregister_target(&binding.target);
             }
@@ -1664,15 +1932,13 @@ impl KvAwarePolicy {
             .map(|entry| WorkerBinding::Registered(entry.value().clone()))
             .unwrap_or_else(|| {
                 WorkerBinding::Unregistered(TargetBinding {
-                    target: RoutableTarget {
-                        instance_id: Arc::from(worker.base_url()),
-                        dp_rank: worker.dp_rank().unwrap_or(0) as u32,
-                    },
+                    target: Self::worker_target(worker, None),
                     generation: 0,
                     cache_key: None,
                     matches: self.matches.clone(),
                     shared_prefix: None,
                     block_size: self.params.block_size,
+                    history: None,
                 })
             })
     }
@@ -1687,16 +1953,16 @@ impl KvAwarePolicy {
         lora_name: Option<&str>,
         fallback: Option<&'static str>,
         single_use: impl FnOnce() -> bool,
-    ) -> Cow<'a, [TierMatch]> {
+    ) -> (Cow<'a, [TierMatch]>, Option<Range<usize>>) {
         let tokens = cache.hashes.canonical_prompt(tokens);
         let scoped = binding.matches.target_scoped();
         let mut lookup = |hashes: &mut RequestHashCache<'tokens>| {
             if let Some(reason) = fallback {
                 lookups.record(reason);
-                return Vec::new();
+                return CachedMatches::default();
             }
             if tokens.is_empty() {
-                return Vec::new();
+                return CachedMatches::default();
             }
             let evidence_start = hashes.placement.as_ref().map(Vec::len);
             let mut hits = binding.matches.matches_with_cache(
@@ -1707,16 +1973,19 @@ impl KvAwarePolicy {
                 hashes,
             );
             let hit_count = hits.len();
+            let mut placement = 0..0;
             if let Some(start) = evidence_start {
-                let evidence = hashes
-                    .placement
-                    .as_deref()
-                    .and_then(|placement| placement.get(start..))
-                    .unwrap_or_default();
+                let evidence = hashes.placement.as_deref().unwrap_or_default();
+                placement = start..evidence.len();
                 // Each lookup must prove its own hits before they enter the memo.
-                hits.retain(|hit| evidence.iter().any(|proof| proof.target() == &hit.target));
+                hits.retain(|hit| {
+                    evidence[placement.clone()]
+                        .iter()
+                        .any(|proof| proof.target() == &hit.target)
+                });
             }
-            lookups.record(if hit_count != hits.len() {
+            let unevidenced = hit_count != hits.len();
+            lookups.record(if unevidenced {
                 "unevidenced"
             } else if binding.cache_key.is_none() {
                 "index_unavailable"
@@ -1728,10 +1997,22 @@ impl KvAwarePolicy {
             if scoped {
                 hits.retain(|hit| hit.target == binding.target);
             }
-            hits
+            CachedMatches { hits, placement }
+        };
+        let target_placement = |range: &Range<usize>, hashes: &RequestHashCache<'_>| {
+            hashes.placement.as_deref().and_then(|proofs| {
+                proofs[range.clone()]
+                    .iter()
+                    .any(|proof| proof.target() == &binding.target)
+                    .then(|| range.clone())
+            })
         };
         if scoped && binding.generation != 0 && single_use() {
-            return Cow::Owned(lookup(&mut cache.hashes));
+            let CachedMatches { hits, placement } = lookup(&mut cache.hashes);
+            return (
+                Cow::Owned(hits),
+                target_placement(&placement, &cache.hashes),
+            );
         }
         let scope = if !scoped {
             MatchScope::Shared(
@@ -1743,18 +2024,22 @@ impl KvAwarePolicy {
         } else {
             MatchScope::Unregistered(binding.target.clone())
         };
-        let hits = cache
+        let CachedMatches { hits, placement } = cache
             .matches
-            .entry((scope, PromptKey(tokens)))
+            .entry((scope, PromptKey(tokens), cache.hashes.track_misses))
             .or_insert_with(|| lookup(&mut cache.hashes));
+        let placement = target_placement(placement, &cache.hashes);
         if scoped || hits.is_empty() {
-            Cow::Borrowed(hits)
+            (Cow::Borrowed(hits), placement)
         } else {
-            Cow::Owned(
-                hits.iter()
-                    .filter(|hit| hit.target == binding.target)
-                    .cloned()
-                    .collect(),
+            (
+                Cow::Owned(
+                    hits.iter()
+                        .filter(|hit| hit.target == binding.target)
+                        .cloned()
+                        .collect(),
+                ),
+                placement,
             )
         }
     }
@@ -1783,8 +2068,12 @@ impl KvAwarePolicy {
                 tokens: KvRequestTokens::Shared(token_ids),
                 eligibility: None,
             },
-            lora_name,
-            cache_salt,
+            &SelectionIdentity {
+                lora_name,
+                cache_salt,
+                affinity_key: None,
+            },
+            false,
             false,
             false,
         )?;
@@ -1863,6 +2152,18 @@ impl KvAwarePolicy {
         .map(|(receipt, _)| receipt)
     }
 
+    fn select_with_context(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        input: QualifiedKvInput<'_>,
+        identity: SelectionIdentity<'_>,
+        excluded_workers: &[String],
+        history: Option<&CompletionHistoryRequest>,
+    ) -> Option<(KvSelectionReceipt, Option<HistoryObservation>)> {
+        self.select_with_observations(workers, input, identity, excluded_workers, history, false)
+            .map(|(receipt, _, history)| (receipt, history))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn select_worker_inner(
         &self,
@@ -1874,12 +2175,45 @@ impl KvAwarePolicy {
         excluded_workers: &[String],
         observe: bool,
     ) -> Option<ObservedKvSelection> {
+        self.select_with_observations(
+            workers,
+            input,
+            SelectionIdentity {
+                lora_name,
+                cache_salt,
+                affinity_key,
+            },
+            excluded_workers,
+            None,
+            observe,
+        )
+        .map(|(receipt, prediction, _)| (receipt, prediction))
+    }
+
+    fn select_with_observations(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        input: QualifiedKvInput<'_>,
+        identity: SelectionIdentity<'_>,
+        excluded_workers: &[String],
+        history: Option<&CompletionHistoryRequest>,
+        observe: bool,
+    ) -> Option<HistoryKvSelection> {
+        let SelectionIdentity {
+            lora_name,
+            cache_salt,
+            affinity_key,
+        } = identity;
+        let history = history.filter(|_| {
+            self.params.router_temperature == 0.0 && lora_name.is_none() && cache_salt.is_none()
+        });
         let digest = affinity_key.map(|key| key.scoped_digest(lora_name, cache_salt));
         let reserve_prefill = self.slot_manager.is_some();
         let mut pin_failed = false;
         // After three stale placement snapshots, score live load and full input
         // work without querying the index or granting KV credit.
         for attempt in 0..=3 {
+            let history = history.filter(|_| attempt != 3);
             let fallback_guard = (attempt == 3).then(|| self.selection_lock.lock());
             let mut plan = if fallback_guard.is_some() {
                 let (healthy, bindings) = self.selection_targets(workers)?;
@@ -1905,18 +2239,23 @@ impl KvAwarePolicy {
                     prefill_tokens: vec![None; count],
                     prediction_shapes: vec![PredictionShape::Unavailable; count],
                     placement: Vec::new(),
+                    history_credit: Vec::new(),
                     has_tokens: max_known_input > 0,
                 }
             } else {
                 self.prepare_selection(
                     workers,
                     input,
-                    lora_name,
-                    cache_salt,
+                    &identity,
                     reserve_prefill,
                     observe,
+                    history.is_some(),
                 )?
             };
+            // Token comparisons happen outside the reservation lock.
+            let history_inputs = history
+                .map(|request| self.history_candidates(workers, input, &plan, request))
+                .unwrap_or_default();
             let guard = fallback_guard.unwrap_or_else(|| self.selection_lock.lock());
             let stale = plan
                 .healthy
@@ -1943,6 +2282,9 @@ impl KvAwarePolicy {
             };
             let candidates = self.candidate_views(workers, &plan);
             let (costs, components) = self.score_candidates(&plan, &candidates)?;
+            let mut used_history = false;
+            let mut history_reason = "missing_evidence";
+            let mut history_pins = None;
 
             // Recheck the table inside the critical section. Affinity selects
             // a worker; cache credit still comes from that worker's evidence.
@@ -1961,12 +2303,78 @@ impl KvAwarePolicy {
                         record.release_ref();
                     }
                     let eligible = Self::eligible_positions(workers, &plan, excluded_workers);
-                    let position = self.pick_position(
+                    let mut position = self.pick_position(
                         plan.has_tokens,
                         &costs,
                         &components,
                         eligible.as_deref(),
                     )?;
+                    if history.is_some() && history_inputs.iter().any(Option::is_some) {
+                        let feasible: Vec<usize> =
+                            eligible.unwrap_or_else(|| (0..plan.healthy.len()).collect());
+                        let base = position;
+                        let minimum = feasible
+                            .iter()
+                            .map(|&index| costs[index])
+                            .reduce(f64::min)?;
+                        let now = Instant::now();
+                        // The source can retire without replacing the policy
+                        // snapshot. Its empty result is then unknown, not zero.
+                        (position, history_reason) = history::prefer(
+                            base,
+                            feasible.iter().map(|&i| {
+                                let binding = &plan.bindings[i];
+                                plan.history_credit
+                                    .get(i)
+                                    .and_then(Option::as_ref)
+                                    .filter(|_| {
+                                        binding.is_history_worker(workers[plan.healthy[i]].as_ref())
+                                    })
+                                    .filter(|_| {
+                                        !plan
+                                            .history_placement(i)
+                                            .any(PlacementEvidence::is_revoked)
+                                    })
+                                    .map(|credit| credit.credited)
+                            }),
+                            feasible
+                                .iter()
+                                .copied()
+                                .filter(|&index| {
+                                    Self::history_tied(
+                                        base,
+                                        index,
+                                        minimum,
+                                        &costs,
+                                        &components,
+                                        &candidates,
+                                    )
+                                })
+                                .map(|index| {
+                                    let length = history_inputs[index]
+                                        .as_ref()
+                                        .and_then(|(_, _, hit)| hit.as_ref())
+                                        .map_or(0, |hit| hit.len_at(now));
+                                    (index, length)
+                                }),
+                        );
+                        if position != base {
+                            // Every feasible worker must have proved zero for its own
+                            // prompts. Keep those snapshots valid until commit.
+                            match PlacementEvidence::try_pin_all(
+                                feasible.iter().flat_map(|&i| plan.history_placement(i)),
+                            ) {
+                                Ok(pins) => {
+                                    history_pins = Some(pins);
+                                    used_history = true;
+                                }
+                                Err(_) => {
+                                    position = base;
+                                    history_reason = "missing_evidence";
+                                }
+                            }
+                        }
+                    }
                     (position, None)
                 }
             };
@@ -1990,6 +2398,7 @@ impl KvAwarePolicy {
                     .remaining_work(candidate.input_tokens)
             });
             let placement_pins = if reserve_prefill
+                && history_pins.is_none()
                 && (!plan.grouped[position].is_empty()
                     || new_prefill_tokens < plan.input_tokens[position] as u64)
             {
@@ -2011,25 +2420,23 @@ impl KvAwarePolicy {
             let mut prediction = observe
                 .then(|| plan.prediction_at(position, prefix.as_ref()))
                 .flatten();
-            let _observation_pins = if placement_pins.is_none()
-                && prediction
-                    .as_ref()
-                    .and_then(KvRoutePrediction::cached_tokens)
-                    .is_some()
-            {
-                match PlacementEvidence::try_pin_all(
-                    plan.placement
-                        .iter()
-                        .filter(|proof| proof.target() == &target),
-                ) {
-                    Ok(pins) => Some(pins),
-                    Err(_) => {
-                        prediction = None;
-                        None
+            let observation_pins = match &plan.prediction_shapes[position] {
+                PredictionShape::Single(range)
+                    if prediction.is_some()
+                        && placement_pins.is_none()
+                        && history_pins.is_none() =>
+                {
+                    match PlacementEvidence::try_pin_all(
+                        plan.placement_for(position, range.clone()),
+                    ) {
+                        Ok(pins) => Some(pins),
+                        Err(_) => {
+                            prediction = None;
+                            None
+                        }
                     }
                 }
-            } else {
-                None
+                _ => None,
             };
             // Retry exclusions preserve a valid binding. Bind a new target
             // only once the selected placement is ready to commit.
@@ -2045,6 +2452,8 @@ impl KvAwarePolicy {
                 "placement_pin_failed"
             } else if attempt == 3 {
                 "registration_churn"
+            } else if used_history {
+                "history_hint"
             } else if !plan.has_tokens {
                 "missing_tokens"
             } else if let Some(reason) = Self::credit_fallback(cache_salt, true) {
@@ -2057,6 +2466,16 @@ impl KvAwarePolicy {
             crate::metrics::RouterMetrics::record_prefix_routing_decision(
                 "kv_aware", "regular", outcome,
             );
+            if history.is_some() {
+                crate::metrics::RouterMetrics::record_history_decision(
+                    "regular_history",
+                    if used_binding {
+                        "session_binding"
+                    } else {
+                        history_reason
+                    },
+                );
+            }
             tracing::debug!(
                 outcome,
                 worker = workers[worker_index].url(),
@@ -2081,6 +2500,16 @@ impl KvAwarePolicy {
             if let Some(worker) = workers.get(worker_index) {
                 worker.increment_load();
             }
+            // Lifecycle checks can take a mutex that precedes source locks.
+            drop((placement_pins, observation_pins, history_pins));
+            let observation_input = history_inputs
+                .get(position)
+                .and_then(Option::as_ref)
+                .filter(|_| plan.bindings[position].history_registration_current())
+                .map(|(registration_id, ids, _)| (*registration_id, *ids));
+            drop(guard);
+            let observation = observation_input
+                .map(|(registration_id, ids)| HistoryObservation::new(registration_id, ids));
             return Some((
                 KvSelectionReceipt {
                     worker_index,
@@ -2089,9 +2518,61 @@ impl KvAwarePolicy {
                     slot,
                 },
                 prediction,
+                observation,
             ));
         }
         None
+    }
+
+    fn history_candidates<'a>(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        input: QualifiedKvInput<'a>,
+        plan: &SelectionPlan,
+        request: &CompletionHistoryRequest,
+    ) -> Vec<Option<HistoryCandidate<'a>>> {
+        // Keep positions aligned with the plan. Only a single qualified,
+        // backend-rendered prompt can establish history.
+        plan.healthy
+            .iter()
+            .zip(&plan.bindings)
+            .map(|(&index, binding)| {
+                if !input.allows_credit(index, workers.len()) {
+                    return None;
+                }
+                let worker = workers[index].as_ref();
+                if input.tokens.image_for(worker).is_some() {
+                    return None;
+                }
+                let ids = input.tokens.prompts_for(worker).single()?;
+                let block = binding.block_size as usize;
+                let len = ids.len().min(PREFIX_TOKENS).checked_div(block)? * block;
+                if len == 0 {
+                    return None;
+                }
+                let ids = &ids[..len];
+                let registration_id = request.registration_id(worker, binding)?;
+                let hit = self.completion_history.get().and_then(|store| {
+                    store.match_prefix(registration_id, ids, binding.block_size, Instant::now())
+                });
+                Some((registration_id, ids, hit))
+            })
+            .collect()
+    }
+
+    fn history_tied(
+        base: usize,
+        index: usize,
+        minimum: f64,
+        costs: &[f64],
+        components: &[CostComponents],
+        candidates: &[CandidateView<'_>],
+    ) -> bool {
+        costs[base] == minimum
+            && costs[index] == costs[base]
+            && components[index] == components[base]
+            && candidates[index].load.active_prefill_tokens
+                <= candidates[base].load.active_prefill_tokens
     }
 
     /// Position of a record's target among the plan's healthy bindings while
@@ -2164,11 +2645,16 @@ impl KvAwarePolicy {
         &self,
         workers: &[Arc<dyn Worker>],
         input: QualifiedKvInput<'_>,
-        lora_name: Option<&str>,
-        cache_salt: Option<&str>,
+        identity: &SelectionIdentity<'_>,
         reserve_prefill: bool,
         observe: bool,
+        collect_history_credit: bool,
     ) -> Option<SelectionPlan> {
+        let SelectionIdentity {
+            lora_name,
+            cache_salt,
+            ..
+        } = *identity;
         let (healthy, bindings) = {
             let _guard = self.selection_lock.lock();
             self.selection_targets(workers)?
@@ -2195,7 +2681,8 @@ impl KvAwarePolicy {
         }
         let mut lookups = crate::metrics::PlacementLookups::default();
         let mut query_cache = PromptHashes::default();
-        query_cache.hashes.placement = (reserve_prefill || observe).then(Vec::new);
+        query_cache.hashes.placement =
+            (reserve_prefill || observe || collect_history_credit).then(Vec::new);
         query_cache.hashes.stop_at_gap = self.prefix_scoring;
         for (&index, prompt) in healthy.iter().zip(&prompts) {
             if let (Some(tokens), Some(image)) = (
@@ -2211,10 +2698,11 @@ impl KvAwarePolicy {
             .filter(|(index, ids)| !ids.is_empty() && input.allows_credit(**index, workers.len()))
             .nth(1)
             .is_none();
-        // A negative page observation covers every eligible rank with the same
-        // domain and hash contract at this cutoff. Hits still require rank trust.
+        // A shared miss suffices for ordinary full-cost scoring; prediction
+        // and history require each rank's own snapshot.
         let shared_miss = if self.prefix_scoring
             && !observe
+            && !collect_history_credit
             && has_tokens
             && !query_cache.hashes.single_target
             && !query_cache.hashes.has_images()
@@ -2262,6 +2750,7 @@ impl KvAwarePolicy {
                 prefill_tokens: vec![None; size],
                 prediction_shapes: vec![PredictionShape::Unavailable; size],
                 placement: Vec::new(),
+                history_credit: Vec::new(),
                 has_tokens,
             });
         }
@@ -2269,26 +2758,44 @@ impl KvAwarePolicy {
         let mut grouped = Vec::with_capacity(bindings.len());
         let mut input_tokens = Vec::with_capacity(bindings.len());
         let mut prefill_tokens = Vec::with_capacity(bindings.len());
+        let mut history_credit = Vec::new();
         let mut prediction_shapes = Vec::with_capacity(bindings.len());
         for ((binding, prompts), &worker_index) in bindings.iter().zip(prompts).zip(&healthy) {
+            let allows_credit = input.allows_credit(worker_index, workers.len());
+            let can_verify = has_tokens
+                && allows_credit
+                && credit_fallback.is_none()
+                && binding.cache_key.is_some();
+            let history_evidence_needed = collect_history_credit
+                && can_verify
+                && !prompts.is_empty()
+                && input
+                    .tokens
+                    .image_for(workers[worker_index].as_ref())
+                    .is_none();
+            let mut credit = history_evidence_needed.then(|| HistoryCredit {
+                credited: false,
+                placements: smallvec::SmallVec::new(),
+            });
             let mut total_input = 0usize;
             let mut total_prefill = 0u64;
             let mut single_matches = Vec::new();
-            let prediction_eligible = observe
-                && has_tokens
-                && prompts.len() == 1
-                && input.allows_credit(worker_index, workers.len())
-                && credit_fallback.is_none()
-                && binding.cache_key.is_some();
-            query_cache.hashes.track_misses = prediction_eligible;
+            let single = prompts.len() == 1;
+            let prediction_eligible = observe && can_verify && single;
+            let mut prediction_shape = if prompts.len() > 1 {
+                PredictionShape::MultiPrompt
+            } else {
+                PredictionShape::Unavailable
+            };
+            query_cache.hashes.track_misses = prediction_eligible || history_evidence_needed;
             if has_tokens {
                 for ids in prompts.iter() {
-                    if !input.allows_credit(worker_index, workers.len()) {
-                        total_input = total_input.saturating_add(ids.len());
+                    total_input = total_input.saturating_add(ids.len());
+                    if !allows_credit {
                         total_prefill = total_prefill.saturating_add(ids.len() as u64);
                         continue;
                     }
-                    let matches = Self::cached_matches(
+                    let (matches, placement) = Self::cached_matches(
                         &mut query_cache,
                         &mut lookups,
                         binding,
@@ -2296,44 +2803,57 @@ impl KvAwarePolicy {
                         lora_name,
                         credit_fallback,
                         || {
-                            prompts.len() == 1
+                            single
                                 && *unique.get_or_insert_with(|| {
                                     all_unique(bindings.iter().map(|b| b.generation))
                                 })
                         },
                     );
-                    total_input = total_input.saturating_add(ids.len());
-                    if prompts.len() == 1 {
-                        single_matches = matches.into_owned();
-                        continue;
+                    if prediction_eligible {
+                        if let Some(range) = placement.clone() {
+                            prediction_shape = PredictionShape::Single(range);
+                        }
                     }
-                    let params = CostParams {
-                        block_size: binding.block_size,
-                        ..self.params
-                    };
-                    total_prefill = total_prefill.saturating_add(request_prefill_tokens(
-                        &CandidateView {
-                            target: &binding.target,
-                            matches: &matches,
-                            load: LoadSample::default(),
-                            input_tokens: ids.len(),
-                            prefill_tokens: None,
-                        },
-                        &params,
-                    ));
+                    if placement.is_none() {
+                        credit = None;
+                    }
+                    if !single || credit.is_some() {
+                        let params = CostParams {
+                            block_size: binding.block_size,
+                            ..self.params
+                        };
+                        let estimate = prefix_estimate(
+                            &CandidateView {
+                                target: &binding.target,
+                                matches: &matches,
+                                load: LoadSample::default(),
+                                input_tokens: ids.len(),
+                                prefill_tokens: None,
+                            },
+                            &params,
+                        );
+                        if let (Some(credit), Some(range)) = (&mut credit, placement) {
+                            credit.credited |= estimate.credited_tokens > 0.0;
+                            credit.placements.push(range);
+                        }
+                        if !single {
+                            total_prefill =
+                                total_prefill.saturating_add(estimate.remaining_work(ids.len()));
+                        }
+                    }
+                    if single {
+                        single_matches = matches.into_owned();
+                    }
                 }
             }
             if prompts.is_empty() {
                 total_input = known_input_tokens;
             }
-            prediction_shapes.push(if prompts.len() > 1 {
-                PredictionShape::MultiPrompt
-            } else if prediction_eligible {
-                PredictionShape::Single
-            } else {
-                PredictionShape::Unavailable
-            });
+            prediction_shapes.push(prediction_shape);
             grouped.push(single_matches);
+            if collect_history_credit {
+                history_credit.push(credit);
+            }
             input_tokens.push(total_input);
             prefill_tokens.push((has_tokens && prompts.len() > 1).then_some(total_prefill));
         }
@@ -2345,6 +2865,7 @@ impl KvAwarePolicy {
             prefill_tokens,
             prediction_shapes,
             placement: query_cache.hashes.placement.unwrap_or_default(),
+            history_credit,
             has_tokens,
         })
     }
@@ -2541,6 +3062,64 @@ impl LoadBalancingPolicy for KvAwarePolicy {
 }
 
 impl KvAwareOps for KvAwarePolicy {
+    fn register_history_worker(
+        &self,
+        worker: &Arc<dyn Worker>,
+        info: Option<&WorkerKvInfo>,
+        matches: Option<Arc<dyn TieredMatchProvider>>,
+        current: Option<Arc<dyn RegistrationCurrent>>,
+    ) {
+        let target = Self::worker_target(worker.as_ref(), info);
+        match (info.and_then(|info| info.cache_key.clone()), matches) {
+            (Some(cache_key), Some(matches)) => {
+                let history = current
+                    .filter(|_| info.is_some_and(|info| info.ranks.as_slice() == [0]))
+                    .map(|owner| HistoryRegistration::new(worker, owner));
+                self.register_binding(
+                    worker.url().to_owned(),
+                    target,
+                    Some(cache_key),
+                    matches,
+                    history,
+                );
+            }
+            _ => self.register_target(worker.url(), target),
+        }
+    }
+
+    fn capture_completion_history(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        requested_model: &str,
+    ) -> Option<CompletionHistoryRequest> {
+        Some(self.capture_history_registrations(workers, requested_model))
+    }
+
+    fn observe_completion_milestone(&self, worker: &dyn Worker, observation: HistoryObservation) {
+        self.commit_history_observation(worker, observation);
+    }
+
+    fn select_with_history(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        tokens: KvRequestTokens<'_>,
+        eligibility: Option<&[bool]>,
+        history: Option<&CompletionHistoryRequest>,
+        identity: SelectionIdentity<'_>,
+        excluded_workers: &[String],
+    ) -> Option<(KvSelectionReceipt, Option<HistoryObservation>)> {
+        self.select_with_context(
+            workers,
+            QualifiedKvInput {
+                tokens,
+                eligibility,
+            },
+            identity,
+            excluded_workers,
+            history,
+        )
+    }
+
     fn has_affinity(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -2787,14 +3366,7 @@ impl KvAwareOps for KvAwarePolicy {
         info: Option<&WorkerKvInfo>,
         matches: Option<Arc<dyn TieredMatchProvider>>,
     ) {
-        let target = RoutableTarget {
-            instance_id: Arc::from(
-                info.map(|info| info.instance_id.as_str())
-                    .filter(|id| !id.is_empty())
-                    .unwrap_or_else(|| worker.base_url()),
-            ),
-            dp_rank: worker.dp_rank().unwrap_or(0) as u32,
-        };
+        let target = Self::worker_target(worker, info);
         match (info.and_then(|info| info.cache_key.clone()), matches) {
             (Some(cache_key), Some(matches)) => {
                 self.register_target_with_cache_identity(worker.url(), target, cache_key, matches);
@@ -2962,7 +3534,8 @@ mod tests {
 
     use crate::core::{BasicWorker, DPAwareWorker, WorkerType};
     use crate::kv_index::source::test_support::{
-        event_batch, full_binding, full_binding_with_adapter, full_store, warm_full,
+        current_registration, event_batch, full_binding, full_binding_with_adapter, full_store,
+        warm_full,
     };
     use crate::kv_index::{KVEvent, SourceBinding};
     use crate::policies::RoundRobinPolicy;
@@ -2976,7 +3549,7 @@ mod tests {
 
     #[test]
     fn shared_first_page_miss_skips_rank_matching_only_for_one_contract() {
-        struct Counted(SourceBinding, AtomicUsize);
+        struct Counted(Arc<SourceBinding>, AtomicUsize);
 
         impl TieredMatchProvider for Counted {
             fn target_scoped(&self) -> bool {
@@ -3001,7 +3574,10 @@ mod tests {
             }
         }
 
-        let policy = KvAwarePolicy::default();
+        let policy = KvAwarePolicy {
+            picker: Arc::new(FirstPicker),
+            ..Default::default()
+        };
         let domain = Arc::new(crate::kv_index::KvBlockIndexer::new());
         let workers: Vec<Arc<dyn Worker>> = ["http://a:8000", "http://b:8000"]
             .into_iter()
@@ -3009,30 +3585,27 @@ mod tests {
                 Arc::new(BasicWorker::new(url.into(), WorkerType::Regular)) as Arc<dyn Worker>
             })
             .collect();
-        let register = |worker: &dyn Worker, domain: &Arc<crate::kv_index::KvBlockIndexer>| {
+        let register = |worker: &Arc<dyn Worker>, domain: &Arc<crate::kv_index::KvBlockIndexer>| {
             let target = target(worker.url(), 0);
             let source = full_binding(target.clone(), 16).with_shared_index(domain.clone());
             source.begin_empty(0);
-            let provider = Arc::new(Counted(source, AtomicUsize::new(0)));
-            policy.register_target_with_cache_identity(
-                worker.url(),
-                target,
-                CacheKey {
-                    model: "model".into(),
-                    block_size: 16,
-                },
-                provider.clone(),
+            let provider = Arc::new(Counted(Arc::new(source), AtomicUsize::new(0)));
+            policy.register_history_worker(
+                worker,
+                Some(&history_worker_info(&target.instance_id, 16)),
+                Some(provider.clone()),
+                Some(current_registration()),
             );
             provider
         };
-        let first = register(workers[0].as_ref(), &domain);
-        let second = register(workers[1].as_ref(), &domain);
+        let first = register(&workers[0], &domain);
+        let second = register(&workers[1], &domain);
         let tokens = [42; 33];
         let inputs: WorkerTokenInputs = workers
             .iter()
             .map(|worker| (worker.base_url().into(), Arc::from([tokens.to_vec()])))
             .collect();
-        let plan = |inputs: &WorkerTokenInputs, observe| {
+        let plan = |inputs: &WorkerTokenInputs, observe, collect_history_credit| {
             policy
                 .prepare_selection(
                     &workers,
@@ -3040,17 +3613,24 @@ mod tests {
                         tokens: KvRequestTokens::PerWorker(inputs),
                         eligibility: None,
                     },
-                    None,
-                    None,
+                    &SelectionIdentity::default(),
                     true,
                     observe,
+                    collect_history_credit,
                 )
                 .unwrap()
         };
-        let cold = plan(&inputs, false);
-        assert!(cold.grouped.iter().all(Vec::is_empty));
+        let ordinary = plan(&inputs, false, false);
+        assert!(ordinary.grouped.iter().all(Vec::is_empty));
+        assert!(ordinary.history_credit.is_empty());
         assert_eq!(first.1.load(Ordering::Relaxed), 0);
         assert_eq!(second.1.load(Ordering::Relaxed), 0);
+        let credits = |plan: &SelectionPlan| {
+            plan.history_credit
+                .iter()
+                .map(|credit| credit.as_ref().map(|credit| credit.credited))
+                .collect::<Vec<_>>()
+        };
         let prediction_for = |plan: &SelectionPlan, position: usize| {
             let candidates = policy.candidate_views(&workers, plan);
             let params = CostParams {
@@ -3060,16 +3640,68 @@ mod tests {
             let prefix = prefix_estimate(&candidates[position], &params);
             plan.prediction_at(position, Some(&prefix))
         };
-        let cold = plan(&inputs, true);
-        for (position, (binding, worker)) in cold.bindings.iter().zip(&workers).enumerate() {
-            let prediction = prediction_for(&cold, position).unwrap();
-            assert_eq!(prediction.target(), &binding.target);
-            assert_eq!(prediction.target().instance_id.as_ref(), worker.url());
-            assert_eq!(prediction.cached_tokens(), Some(0));
+        for (calls, observe, history) in [(1, false, true), (2, true, false), (3, true, true)] {
+            let cold = plan(&inputs, observe, history);
+            assert!(cold.grouped.iter().all(Vec::is_empty));
+            if history {
+                assert_eq!(credits(&cold), [Some(false), Some(false)]);
+            } else {
+                assert!(cold.history_credit.is_empty());
+            }
+            for (position, worker) in workers.iter().enumerate() {
+                let prediction = prediction_for(&cold, position);
+                if observe {
+                    let prediction = prediction.unwrap();
+                    assert_eq!(prediction.target(), &cold.bindings[position].target);
+                    assert_eq!(prediction.target().instance_id.as_ref(), worker.url());
+                    assert_eq!(prediction.cached_tokens(), Some(0));
+                } else {
+                    assert!(prediction.is_none());
+                }
+            }
+            assert_eq!(first.1.load(Ordering::Relaxed), calls);
+            assert_eq!(second.1.load(Ordering::Relaxed), calls);
         }
+
+        let history = policy
+            .capture_completion_history(&workers, "model")
+            .unwrap();
+        let select = |excluded: &[String], expected_worker: usize| {
+            let (receipt, observation) = policy
+                .select_with_history(
+                    &workers,
+                    KvRequestTokens::PerWorker(&inputs),
+                    None,
+                    Some(&history),
+                    SelectionIdentity::default(),
+                    excluded,
+                )
+                .unwrap();
+            assert_eq!(receipt.worker_index, expected_worker);
+            assert_eq!(receipt.new_prefill_tokens, 33);
+            let target = &receipt.decision.target;
+            assert_eq!(policy.load.sample(target).active_prefill_tokens, 33);
+            release_receipt(&workers, &receipt);
+            assert_eq!(policy.load.sample(target), LoadSample::default());
+            assert_eq!(workers[expected_worker].load(), 0);
+            observation
+        };
+        let seed = select(&[workers[0].url().to_owned()], 1).unwrap();
+        policy.observe_completion_milestone(workers[1].as_ref(), seed);
+        select(&[], 1); // Two accepted misses permit the warmed peer to refine the tie.
+
+        let stream = crate::kv_index::EventStream::new(first.0.clone());
+        let lease = stream.begin_replay().unwrap();
+        let paused = plan(&inputs, true, true);
+        assert_eq!(credits(&paused), [None, Some(false)]);
+        assert!(prediction_for(&paused, 0).is_none());
+        select(&[], 0); // The admitted but paused ordinary target is not a measured zero.
+        stream.finish_replay(lease, 0).unwrap();
+
         warm_full(&second.0, 0, &tokens[..32]);
-        let warm = plan(&inputs, true);
+        let warm = plan(&inputs, true, true);
         assert!(!warm.grouped[1].is_empty());
+        assert_eq!(credits(&warm), [Some(false), Some(true)]);
         assert_eq!(prediction_for(&warm, 1).unwrap().cached_tokens(), Some(32));
 
         let mut different = inputs.clone();
@@ -3077,7 +3709,7 @@ mod tests {
             workers[0].base_url().into(),
             Arc::from([vec![7; tokens.len()]]),
         );
-        assert!(!plan(&different, false).grouped[1].is_empty());
+        assert!(!plan(&different, false, false).grouped[1].is_empty());
 
         // A separate index can have the same policy key and still hold
         // different pages. A miss on the first index must not mask this hit.
@@ -3085,8 +3717,8 @@ mod tests {
         let unlisted =
             full_binding(target("unlisted", 0), 16).with_shared_index(other_domain.clone());
         unlisted.begin_empty(0);
-        register(workers[0].as_ref(), &other_domain);
-        let plan = plan(&inputs, false);
+        register(&workers[0], &other_domain);
+        let plan = plan(&inputs, false, false);
         assert!(plan.grouped[0].is_empty());
         assert!(!plan.grouped[1].is_empty());
     }
@@ -4427,11 +5059,14 @@ mod tests {
                 &self,
                 _workers: &[Arc<dyn Worker>],
                 _tokens: KvRequestTokens<'_>,
-                _lora_name: Option<&str>,
-                _cache_salt: Option<&str>,
-                _affinity_key: Option<&AffinityKey>,
+                lora_name: Option<&str>,
+                cache_salt: Option<&str>,
+                key: Option<&AffinityKey>,
                 _excluded_workers: &[String],
             ) -> Option<KvSelectionReceipt> {
+                assert_eq!(lora_name, Some("adapter"));
+                assert_eq!(cache_salt, Some("tenant-salt"));
+                assert_eq!(key, Some(&affinity_key("ordinary")));
                 self.selections.fetch_add(1, Ordering::Relaxed);
                 None
             }
@@ -4446,16 +5081,20 @@ mod tests {
             WorkerType::Regular,
         ))];
         let denied = [false];
+        let key = affinity_key("ordinary");
         for eligibility in [None, Some(denied.as_slice())] {
             assert!(ops
-                .select_worker_with_qualified_inputs(
+                .select_with_history(
                     &workers,
                     KvRequestTokens::Shared(Some(&[1, 2])),
-                    None,
-                    None,
-                    None,
-                    &[],
                     eligibility,
+                    None,
+                    SelectionIdentity {
+                        lora_name: Some("adapter"),
+                        cache_salt: Some("tenant-salt"),
+                        affinity_key: Some(&key),
+                    },
+                    &[],
                 )
                 .is_none());
         }
@@ -4482,6 +5121,1273 @@ mod tests {
             "default",
         )
         .unwrap()
+    }
+
+    #[derive(Debug)]
+    struct FirstPicker;
+
+    impl Picker for FirstPicker {
+        fn pick(&self, costs: &[f64]) -> Option<usize> {
+            (!costs.is_empty()).then_some(0)
+        }
+    }
+
+    fn history_worker_info(instance_id: &str, block_size: u32) -> WorkerKvInfo {
+        WorkerKvInfo {
+            instance_id: instance_id.into(),
+            ranks: vec![0],
+            cache_key: Some(CacheKey {
+                model: "model".into(),
+                block_size,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn register_empty_history_worker(
+        policy: &KvAwarePolicy,
+        worker: &Arc<dyn Worker>,
+        target: &RoutableTarget,
+        block_size: u32,
+    ) -> Arc<SourceBinding> {
+        let source = Arc::new(full_binding(target.clone(), block_size));
+        source.begin_empty(0);
+        policy.register_history_worker(
+            worker,
+            Some(&history_worker_info(&target.instance_id, block_size)),
+            Some(source.clone()),
+            Some(current_registration()),
+        );
+        source
+    }
+
+    // One explicit attempt on an already-registered worker; callers that need
+    // late output keep this observation and choose when to commit it.
+    fn history_attempt_for_worker(
+        policy: &KvAwarePolicy,
+        workers: &[Arc<dyn Worker>],
+        tokens: KvRequestTokens<'_>,
+        request: &CompletionHistoryRequest,
+        index: usize,
+    ) -> (KvSelectionReceipt, HistoryObservation) {
+        let excluded: Vec<_> = workers
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .map(|(_, worker)| worker.url().to_owned())
+            .collect();
+        let (receipt, observation) = policy
+            .select_with_history(
+                workers,
+                tokens,
+                None,
+                Some(request),
+                SelectionIdentity::default(),
+                &excluded,
+            )
+            .unwrap();
+        assert_eq!(receipt.worker_index, index);
+        (receipt, observation.unwrap())
+    }
+
+    fn seed_history(
+        policy: &KvAwarePolicy,
+        workers: &[Arc<dyn Worker>],
+        tokens: KvRequestTokens<'_>,
+        request: &CompletionHistoryRequest,
+        index: usize,
+    ) {
+        let (receipt, observation) =
+            history_attempt_for_worker(policy, workers, tokens, request, index);
+        policy.observe_completion_milestone(workers[index].as_ref(), observation);
+        release_receipt(workers, &receipt);
+    }
+
+    fn completion_history_fixture() -> (KvAwarePolicy, Vec<Arc<dyn Worker>>, WorkerTokenInputs) {
+        completion_history_fixture_with_block_size(2)
+    }
+
+    fn completion_history_fixture_with_block_size(
+        block_size: u32,
+    ) -> (KvAwarePolicy, Vec<Arc<dyn Worker>>, WorkerTokenInputs) {
+        let policy = KvAwarePolicy {
+            picker: Arc::new(FirstPicker),
+            ..Default::default()
+        };
+        let workers = registered_worker_pair(&policy);
+        let mut inputs = WorkerTokenInputs::new();
+        for (index, worker) in workers.iter().enumerate() {
+            // One incumbent per worker keeps the cost positive so FirstPicker
+            // makes a deterministic baseline before the advisory tie-break.
+            worker.increment_load();
+            register_empty_history_worker(&policy, worker, &target(worker.url(), 0), block_size);
+            inputs.insert(
+                worker.base_url().to_owned(),
+                Arc::from(vec![if index == 0 {
+                    vec![9, 8, 7, 6]
+                } else {
+                    vec![1, 2, 3, 4]
+                }]),
+            );
+        }
+        (policy, workers, inputs)
+    }
+
+    #[test]
+    fn completion_history_equal_overlap_keeps_ordinary_selection_and_full_cost() {
+        let (policy, workers, inputs) = completion_history_fixture();
+        let request = policy
+            .capture_completion_history(&workers, "model")
+            .unwrap();
+        let select = |excluded: &[String]| {
+            policy
+                .select_with_history(
+                    &workers,
+                    KvRequestTokens::PerWorker(&inputs),
+                    None,
+                    Some(&request),
+                    SelectionIdentity::default(),
+                    excluded,
+                )
+                .unwrap()
+        };
+        for index in 0..2 {
+            seed_history(
+                &policy,
+                &workers,
+                KvRequestTokens::PerWorker(&inputs),
+                &request,
+                index,
+            );
+        }
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let (receipt, observation) = metrics::with_local_recorder(&recorder, || select(&[]));
+        assert_eq!(receipt.worker_index, 0);
+        assert_eq!(receipt.new_prefill_tokens, 4);
+        assert!(observation.is_some());
+        let target = &receipt.decision.target;
+        assert_eq!(
+            policy.load.sample(target),
+            LoadSample {
+                active_prefill_tokens: 4,
+                active_requests: 1,
+            }
+        );
+        assert_eq!(workers[0].load(), 2);
+        release_receipt(&workers, &receipt);
+        assert_eq!(policy.load.sample(target), LoadSample::default());
+        assert_eq!(workers[0].load(), 1);
+        assert_eq!(workers[1].load(), 1);
+
+        let rendered = recorder.handle().render();
+        assert!(
+            rendered.contains("reason=\"eligible_ordinary\""),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("reason=\"override\""), "{rendered}");
+        assert!(!rendered.contains("outcome=\"history_hint\""), "{rendered}");
+    }
+
+    #[test]
+    fn completion_history_is_advisory_with_worker_specific_inputs() {
+        let (policy, workers, inputs) = completion_history_fixture();
+        let ops: &dyn KvAwareOps = &policy;
+        let request = policy
+            .capture_completion_history(&workers, "model")
+            .unwrap();
+        let tokens = KvRequestTokens::PerWorker(&inputs);
+        let exclude_first = [workers[0].url().to_owned()];
+        seed_history(&policy, &workers, tokens, &request, 1);
+        let (receipt, observation) = ops
+            .select_with_history(
+                &workers,
+                tokens,
+                None,
+                Some(&request),
+                SelectionIdentity::default(),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(receipt.worker_index, 1);
+        assert_eq!(receipt.new_prefill_tokens, 4);
+        assert!(observation.is_some());
+        release_receipt(&workers, &receipt);
+        assert_eq!(
+            policy.observed_completion_prefix(workers[1].as_ref(), &[9, 8, 7, 6]),
+            0
+        );
+
+        let key = affinity_key("scoped-history");
+        for (case, lora_name, cache_salt) in [
+            ("LoRA", Some("adapter"), None),
+            ("salt", None, Some("tenant-salt")),
+        ] {
+            // Ordinary selection establishes a scoped binding to the peer
+            // that the unbound FirstPicker would not choose on its own.
+            let ordinary = ops
+                .select_worker_with_qualified_inputs(
+                    &workers,
+                    tokens,
+                    lora_name,
+                    cache_salt,
+                    Some(&key),
+                    &exclude_first,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(ordinary.worker_index, 1, "{case}");
+            release_receipt(&workers, &ordinary);
+            let binding = policy
+                .affinity
+                .get(&key.scoped_digest(lora_name, cache_salt))
+                .unwrap();
+
+            let (receipt, observation) = ops
+                .select_with_history(
+                    &workers,
+                    tokens,
+                    None,
+                    Some(&request),
+                    SelectionIdentity {
+                        lora_name,
+                        cache_salt,
+                        affinity_key: Some(&key),
+                    },
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(receipt.worker_index, ordinary.worker_index, "{case}");
+            assert_eq!(receipt.decision, ordinary.decision, "{case}");
+            assert_eq!(receipt.new_prefill_tokens, 4, "{case}");
+            assert!(observation.is_none(), "{case}");
+            let target = &receipt.decision.target;
+            assert_eq!(
+                policy.load.sample(target),
+                LoadSample {
+                    active_prefill_tokens: 4,
+                    active_requests: 1,
+                },
+                "{case}",
+            );
+            assert_eq!(workers[1].load(), 2, "{case}");
+            assert_eq!(binding.in_flight(), 1, "{case}");
+            release_receipt(&workers, &receipt);
+            assert_eq!(policy.load.sample(target), LoadSample::default(), "{case}");
+            assert_eq!(workers[1].load(), 1, "{case}");
+            assert_eq!(binding.in_flight(), 0, "{case}");
+        }
+
+        // Equal scalar costs do not make different work splits a history tie:
+        // worker 0 has 400 * (0 + 1), worker 1 has 200 * (1 + 1).
+        let unequal_inputs: WorkerTokenInputs = [
+            (
+                workers[0].base_url().to_owned(),
+                Arc::from(vec![[9, 8, 7, 6].repeat(100)]),
+            ),
+            (
+                workers[1].base_url().to_owned(),
+                Arc::from(vec![[1, 2, 3, 4].repeat(50)]),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        workers[0].decrement_load();
+        let select = |excluded: &[String]| {
+            ops.select_with_history(
+                &workers,
+                KvRequestTokens::PerWorker(&unequal_inputs),
+                None,
+                Some(&request),
+                SelectionIdentity::default(),
+                excluded,
+            )
+            .unwrap()
+        };
+        let (peer, _) = select(&exclude_first);
+        assert_eq!(peer.worker_index, 1);
+        assert_eq!(peer.decision.cost, 400.0);
+        assert_eq!(
+            peer.decision.components,
+            CostComponents {
+                ptoken: 200,
+                batchsize: 1,
+            }
+        );
+        release_receipt(&workers, &peer);
+
+        let (receipt, observation) = select(&[]);
+        assert_eq!(receipt.worker_index, 0);
+        assert_eq!(receipt.decision.cost, peer.decision.cost);
+        assert_ne!(receipt.decision.components, peer.decision.components);
+        assert_eq!(receipt.new_prefill_tokens, 400);
+        assert!(observation.is_some());
+        let target = &receipt.decision.target;
+        assert_eq!(
+            policy.load.sample(target),
+            LoadSample {
+                active_prefill_tokens: 400,
+                active_requests: 1,
+            }
+        );
+        assert_eq!(workers[0].load(), 1);
+        release_receipt(&workers, &receipt);
+        assert_eq!(policy.load.sample(target), LoadSample::default());
+        assert_eq!(workers[0].load(), 0);
+        assert_eq!(workers[1].load(), 1);
+    }
+
+    #[test]
+    fn completion_history_rechecks_every_feasible_provider_before_using_history() {
+        use std::sync::atomic::AtomicBool;
+
+        struct RetiringProvider {
+            source: Arc<crate::kv_index::SourceBinding>,
+            current: Arc<AtomicBool>,
+        }
+        impl TieredMatchProvider for RetiringProvider {
+            fn target_scoped(&self) -> bool {
+                true
+            }
+
+            fn matches_with_cache<'a>(
+                &self,
+                tokens: &'a [u32],
+                block: u32,
+                lora: Option<&str>,
+                rank: u32,
+                cache: &mut RequestHashCache<'a>,
+            ) -> Vec<TierMatch> {
+                self.source
+                    .matches_with_cache(tokens, block, lora, rank, cache)
+            }
+        }
+        impl RegistrationCurrent for RetiringProvider {
+            fn current(&self, rank: u32) -> bool {
+                rank == 0 && self.current.load(Ordering::Acquire)
+            }
+        }
+
+        #[derive(Debug)]
+        struct RetireOnPick {
+            current: Arc<AtomicBool>,
+            ordinary: Arc<dyn Picker>,
+        }
+        impl Picker for RetireOnPick {
+            fn pick(&self, costs: &[f64]) -> Option<usize> {
+                // Both candidates were prepared with known misses, but the
+                // ordinary winner loses its source before history refines the tie.
+                self.current.store(false, Ordering::Release);
+                self.ordinary.pick(costs)
+            }
+        }
+
+        let (mut policy, workers, inputs) = completion_history_fixture();
+        let binding = policy.binding_for_worker(workers[0].as_ref());
+        let source = Arc::new(full_binding(binding.target.clone(), binding.block_size));
+        source.begin_empty(0);
+        let provider = Arc::new(RetiringProvider {
+            source,
+            current: Arc::new(AtomicBool::new(true)),
+        });
+        policy.register_history_worker(
+            &workers[0],
+            Some(&history_worker_info(
+                &binding.target.instance_id,
+                binding.block_size,
+            )),
+            Some(provider.clone()),
+            Some(provider.clone()),
+        );
+        let request = policy
+            .capture_completion_history(&workers, "model")
+            .unwrap();
+        let select = |policy: &KvAwarePolicy, excluded: &[String]| {
+            policy
+                .select_with_history(
+                    &workers,
+                    KvRequestTokens::PerWorker(&inputs),
+                    None,
+                    Some(&request),
+                    SelectionIdentity::default(),
+                    excluded,
+                )
+                .unwrap()
+        };
+        let tokens = KvRequestTokens::PerWorker(&inputs);
+        let (receipt, late) = history_attempt_for_worker(&policy, &workers, tokens, &request, 0);
+        release_receipt(&workers, &receipt);
+        seed_history(&policy, &workers, tokens, &request, 1);
+
+        let (receipt, _) = select(&policy, &[]);
+        assert_eq!(receipt.worker_index, 1);
+        assert_eq!(receipt.new_prefill_tokens, 4);
+        release_receipt(&workers, &receipt);
+
+        policy.picker = Arc::new(RetireOnPick {
+            current: provider.current.clone(),
+            ordinary: policy.picker.clone(),
+        });
+        let (receipt, observation) = select(&policy, &[]);
+        assert_eq!(receipt.worker_index, 0);
+        assert_eq!(receipt.new_prefill_tokens, 4);
+        assert!(observation.is_none());
+        release_receipt(&workers, &receipt);
+
+        let retired_registration = late.registration_id;
+        policy.observe_completion_milestone(workers[0].as_ref(), late);
+        assert!(policy
+            .completion_history
+            .get()
+            .unwrap()
+            .match_prefix(retired_registration, &[9, 8, 7, 6], 2, Instant::now())
+            .is_none());
+    }
+
+    #[test]
+    fn completion_history_rejects_cross_policy_observations_for_the_same_worker() {
+        let (policy, workers, inputs) = completion_history_fixture();
+        let request = policy
+            .capture_completion_history(&workers, "model")
+            .unwrap();
+        let (receipt, observation) = history_attempt_for_worker(
+            &policy,
+            &workers,
+            KvRequestTokens::PerWorker(&inputs),
+            &request,
+            1,
+        );
+        release_receipt(&workers, &receipt);
+        // Identical local generations and the same Worker object in another
+        // policy do not make that policy the origin of this capture or ticket.
+        let other = KvAwarePolicy::default();
+        // Advance the initial pair's generations, as in the original fixture.
+        for worker in &workers {
+            other.register_target(worker.url(), other.target_for_worker(worker.as_ref()));
+        }
+        for worker in &workers {
+            let binding = policy.binding_for_worker(worker.as_ref());
+            register_empty_history_worker(&other, worker, &binding.target, binding.block_size);
+            assert_eq!(
+                other.binding_for_worker(worker.as_ref()).generation,
+                binding.generation,
+            );
+        }
+        let other_capture = other.capture_completion_history(&workers, "model").unwrap();
+        assert!(request
+            .registration_id(
+                workers[0].as_ref(),
+                &other.binding_for_worker(workers[0].as_ref())
+            )
+            .is_none());
+        assert!(other_capture
+            .registration_id(
+                workers[0].as_ref(),
+                &policy.binding_for_worker(workers[0].as_ref())
+            )
+            .is_none());
+        other.observe_completion_milestone(workers[1].as_ref(), observation);
+        assert_eq!(
+            other.observed_completion_prefix(workers[1].as_ref(), &[1, 2, 3, 4]),
+            0
+        );
+    }
+
+    #[test]
+    fn completion_history_requires_qualified_single_worker_input() {
+        let (policy, workers, inputs) = completion_history_fixture();
+        let request = policy
+            .capture_completion_history(&workers, "model")
+            .unwrap();
+        seed_history(
+            &policy,
+            &workers,
+            KvRequestTokens::PerWorker(&inputs),
+            &request,
+            1,
+        );
+        // Missing qualification, batch inputs, and wrong request model cannot
+        // produce observations, even if their generation has stored history.
+        let wrong_model = policy
+            .capture_completion_history(&workers, "other-model")
+            .unwrap();
+        let mut batch = inputs.clone();
+        batch.insert(
+            workers[1].base_url().to_owned(),
+            Arc::from(vec![vec![1, 2], vec![3, 4]]),
+        );
+        for (name, tokens, mask, captured) in [
+            (
+                "ineligible",
+                KvRequestTokens::PerWorker(&inputs),
+                Some([false, false]),
+                &request,
+            ),
+            ("batch", KvRequestTokens::PerWorker(&batch), None, &request),
+            (
+                "model",
+                KvRequestTokens::PerWorker(&inputs),
+                None,
+                &wrong_model,
+            ),
+        ] {
+            let (receipt, observation) = policy
+                .select_with_context(
+                    &workers,
+                    QualifiedKvInput {
+                        tokens,
+                        eligibility: mask.as_ref().map(|m| m.as_slice()),
+                    },
+                    SelectionIdentity::default(),
+                    &[workers[0].url().to_owned()],
+                    Some(captured),
+                )
+                .unwrap();
+            assert_eq!(receipt.worker_index, 1, "{name}");
+            assert!(observation.is_none(), "{name}");
+            release_receipt(&workers, &receipt);
+        }
+        // Identical text with image content must neither refine the tie nor
+        // train the selected image candidate. It remains eligible to route.
+        for image_hash in ["a".repeat(64), "b".repeat(64)] {
+            let peer = workers[1].base_url();
+            let mut image_inputs = inputs.clone();
+            image_inputs.insert_image(
+                peer.to_owned(),
+                inputs[peer].clone(),
+                ImagePrefix::new(&image_hash, 1, 1, 4).unwrap(),
+            );
+            let excluded = [workers[0].url().to_owned()];
+            for (worker, excluded) in [(0, &[][..]), (1, excluded.as_slice())] {
+                let (receipt, observation) = policy
+                    .select_with_history(
+                        &workers,
+                        KvRequestTokens::PerWorker(&image_inputs),
+                        None,
+                        Some(&request),
+                        SelectionIdentity::default(),
+                        excluded,
+                    )
+                    .unwrap();
+                assert_eq!(receipt.worker_index, worker);
+                assert_eq!(receipt.new_prefill_tokens, 4);
+                assert_eq!(observation.is_some(), worker == 0);
+                release_receipt(&workers, &receipt);
+                assert_eq!(
+                    policy.load.sample(&receipt.decision.target),
+                    LoadSample::default()
+                );
+            }
+        }
+        // A missing or empty prompt is unknown. A nonempty prompt shorter
+        // than a block has known zero credit, but still cannot override cost.
+        for (case, ids, charge, observed, reason) in [
+            ("missing", None, 4, false, "missing_evidence"),
+            ("empty", Some(vec![]), 0, false, "missing_evidence"),
+            ("short", Some(vec![9]), 1, false, "no_tie"),
+        ] {
+            let mut per_worker = inputs.clone();
+            let peer = workers[0].base_url();
+            if let Some(ids) = ids {
+                per_worker.insert(peer.to_owned(), Arc::from(vec![ids]));
+            } else {
+                per_worker.prompts.remove(peer);
+            }
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let (receipt, observation) = metrics::with_local_recorder(&recorder, || {
+                policy.select_with_context(
+                    &workers,
+                    QualifiedKvInput {
+                        tokens: KvRequestTokens::PerWorker(&per_worker),
+                        eligibility: None,
+                    },
+                    SelectionIdentity::default(),
+                    &[],
+                    Some(&request),
+                )
+            })
+            .unwrap();
+            assert_eq!(receipt.worker_index, 0, "{case}");
+            assert_eq!(receipt.new_prefill_tokens, charge, "{case}");
+            assert_eq!(observation.is_some(), observed, "{case}");
+            release_receipt(&workers, &receipt);
+            let rendered = recorder.handle().render();
+            let mut decisions = rendered
+                .lines()
+                .filter(|line| line.starts_with("vllm_router_history_decisions_total{"));
+            assert!(
+                decisions.next().is_some_and(|line| {
+                    line.contains(&format!("reason=\"{reason}\"")) && line.ends_with(" 1")
+                }) && decisions.next().is_none(),
+                "{case}: {rendered}",
+            );
+        }
+    }
+
+    #[test]
+    fn completion_history_shared_grpc_input_keeps_identity_and_full_charge() {
+        struct SharedMatches {
+            sources: Vec<Arc<crate::kv_index::SourceBinding>>,
+            lookups: AtomicUsize,
+        }
+
+        impl TieredMatchProvider for SharedMatches {
+            fn matches_with_cache<'a>(
+                &self,
+                tokens: &'a [u32],
+                block: u32,
+                lora: Option<&str>,
+                rank: u32,
+                cache: &mut RequestHashCache<'a>,
+            ) -> Vec<TierMatch> {
+                self.lookups.fetch_add(1, Ordering::Relaxed);
+                self.sources
+                    .iter()
+                    .flat_map(|source| source.matches_with_cache(tokens, block, lora, rank, cache))
+                    .collect()
+            }
+        }
+
+        let policy = KvAwarePolicy {
+            picker: Arc::new(FirstPicker),
+            slot_manager: None,
+            ..Default::default()
+        };
+        let workers: Vec<Arc<dyn Worker>> = ["grpc://a", "grpc://b"]
+            .into_iter()
+            .map(|url| {
+                Arc::new(BasicWorker::with_connection_mode(
+                    url.into(),
+                    WorkerType::Regular,
+                    crate::core::ConnectionMode::Grpc,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let matches = Arc::new(SharedMatches {
+            sources: workers
+                .iter()
+                .map(|worker| {
+                    let source = Arc::new(full_binding(target(worker.url(), 0), 16));
+                    source.begin_empty(0);
+                    source
+                })
+                .collect(),
+            lookups: AtomicUsize::new(0),
+        });
+        for worker in &workers {
+            worker.increment_load();
+            policy.register_history_worker(
+                worker,
+                Some(&history_worker_info(worker.url(), 16)),
+                Some(matches.clone()),
+                Some(current_registration()),
+            );
+        }
+        let request = policy
+            .capture_completion_history(&workers, "model")
+            .unwrap();
+        let ids = [7; 33];
+        let input = QualifiedKvInput {
+            tokens: KvRequestTokens::Shared(Some(&ids)),
+            eligibility: None,
+        };
+        let (seed, observation) = policy
+            .select_with_context(
+                &workers,
+                input,
+                SelectionIdentity::default(),
+                &[workers[0].url().into()],
+                Some(&request),
+            )
+            .unwrap();
+        assert_eq!(seed.new_prefill_tokens, 33);
+        assert_eq!(
+            policy.observed_completion_prefix(workers[1].as_ref(), &ids),
+            0
+        );
+        policy.observe_completion_milestone(workers[1].as_ref(), observation.unwrap());
+        release_receipt(&workers, &seed);
+        assert_eq!(
+            policy.observed_completion_prefix(workers[1].as_ref(), &ids),
+            32
+        );
+        // The second candidate reuses the first one's placement lookup.
+        let previous_lookups = matches.lookups.load(Ordering::Relaxed);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let (next, observation) = metrics::with_local_recorder(&recorder, || {
+            policy.select_with_context(
+                &workers,
+                input,
+                SelectionIdentity::default(),
+                &[],
+                Some(&request),
+            )
+        })
+        .unwrap();
+        assert_eq!(next.worker_index, 1);
+        assert_eq!(
+            matches.lookups.load(Ordering::Relaxed),
+            previous_lookups + 1
+        );
+        assert_eq!(next.new_prefill_tokens, 33);
+        assert!(next.slot.is_none());
+        assert!(observation.is_some());
+        release_receipt(&workers, &next);
+        let rendered = recorder.handle().render();
+        let mut decisions = rendered
+            .lines()
+            .filter(|line| line.starts_with("vllm_router_history_decisions_total{"));
+        assert!(
+            decisions.next().is_some_and(|line| {
+                line.contains("reason=\"override\"") && line.ends_with(" 1")
+            }) && decisions.next().is_none(),
+            "{rendered}",
+        );
+
+        // The same memo still proves B's miss, but cannot certify an invisible A.
+        let stream = crate::kv_index::EventStream::new(matches.sources[0].clone());
+        let lease = stream.begin_replay().unwrap();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let (next, _) = metrics::with_local_recorder(&recorder, || {
+            policy.select_with_context(
+                &workers,
+                input,
+                SelectionIdentity::default(),
+                &[],
+                Some(&request),
+            )
+        })
+        .unwrap();
+        assert_eq!(next.worker_index, 0);
+        assert_eq!(next.new_prefill_tokens, 33);
+        release_receipt(&workers, &next);
+        assert!(recorder
+            .handle()
+            .render()
+            .contains("reason=\"missing_evidence\""));
+        stream.finish_replay(lease, 0).unwrap();
+        for worker in &workers {
+            assert_eq!(worker.load(), 1, "background load remains");
+            worker.decrement_load();
+        }
+    }
+
+    #[test]
+    fn completion_history_respects_binding_load_exclusions_and_credit() {
+        let (policy, workers, inputs) = completion_history_fixture();
+        let request = policy
+            .capture_completion_history(&workers, "model")
+            .unwrap();
+        let input = QualifiedKvInput {
+            tokens: KvRequestTokens::PerWorker(&inputs),
+            eligibility: None,
+        };
+        seed_history(&policy, &workers, input.tokens, &request, 1);
+        let key = affinity_key("history-cannot-rebind");
+        let bound = policy
+            .select_worker_with_qualified_inputs(
+                &workers,
+                input,
+                None,
+                None,
+                Some(&key),
+                &[workers[1].url().to_owned()],
+            )
+            .unwrap();
+        release_receipt(&workers, &bound);
+        let (receipt, _) = policy
+            .select_with_context(
+                &workers,
+                input,
+                SelectionIdentity {
+                    lora_name: None,
+                    cache_salt: None,
+                    affinity_key: Some(&key),
+                },
+                &[],
+                Some(&request),
+            )
+            .unwrap();
+        assert_eq!(receipt.worker_index, 0);
+        release_receipt(&workers, &receipt);
+        workers[1].increment_load();
+        let (receipt, _) = policy
+            .select_with_context(
+                &workers,
+                input,
+                SelectionIdentity::default(),
+                &[],
+                Some(&request),
+            )
+            .unwrap();
+        assert_eq!(receipt.worker_index, 0);
+        release_receipt(&workers, &receipt);
+        workers[1].decrement_load();
+        for (excluded, expected) in [
+            (vec![workers[1].url().to_owned()], 0),
+            (
+                workers
+                    .iter()
+                    .map(|worker| worker.url().to_owned())
+                    .collect(),
+                1,
+            ),
+        ] {
+            let (receipt, _) = policy
+                .select_with_context(
+                    &workers,
+                    input,
+                    SelectionIdentity::default(),
+                    &excluded,
+                    Some(&request),
+                )
+                .unwrap();
+            assert_eq!(receipt.worker_index, expected);
+            release_receipt(&workers, &receipt);
+        }
+        use crate::kv_index::source::test_support::{event_batch, full_binding, full_store};
+        use crate::kv_index::KVEvent;
+        let binding = policy.targets.get(workers[0].url()).unwrap().clone();
+        // At B2 the disk tier supplies 0.6 token of credit: the bill remains
+        // four, but this must still suppress the warm peer's history override.
+        for (medium, expected_charge, reason) in [
+            (Some("GPU"), 2, "positive_credit"),
+            (Some("STORAGE"), 4, "positive_credit"),
+            (None, 4, "missing_evidence"),
+        ] {
+            let provider: Arc<dyn TieredMatchProvider> = if let Some(medium) = medium {
+                let source = full_binding(binding.target.clone(), 2);
+                source.begin_empty(0);
+                let mut store = full_store(&[9, 8], 2, None);
+                store.medium = Some(medium.into());
+                source
+                    .apply_batch(0, &event_batch(vec![KVEvent::BlockStored(store)]))
+                    .unwrap();
+                Arc::new(source)
+            } else {
+                Arc::new(PlacementTestProvider {
+                    hits: vec![tier_match(&binding.target, StorageTier::Device, &[(0, 1)])],
+                    hybrid: true,
+                    queries: AtomicUsize::new(0),
+                })
+            };
+            policy.register_history_worker(
+                &workers[0],
+                Some(&history_worker_info(
+                    &binding.target.instance_id,
+                    binding.block_size,
+                )),
+                Some(provider),
+                Some(current_registration()),
+            );
+            let current = policy
+                .capture_completion_history(&workers, "model")
+                .unwrap();
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let (receipt, _) = metrics::with_local_recorder(&recorder, || {
+                policy
+                    .select_with_context(
+                        &workers,
+                        input,
+                        SelectionIdentity::default(),
+                        &[],
+                        Some(&current),
+                    )
+                    .unwrap()
+            });
+            assert_eq!(receipt.worker_index, 0);
+            assert_eq!(receipt.new_prefill_tokens, expected_charge);
+            release_receipt(&workers, &receipt);
+            assert!(recorder
+                .handle()
+                .render()
+                .contains(&format!("reason=\"{reason}\"")));
+        }
+    }
+
+    #[test]
+    fn completion_history_production_picker_stays_within_eligible_set() {
+        let (mut policy, workers, inputs) = completion_history_fixture();
+        policy.picker = Arc::new(TemperaturePicker::new(0.0));
+        let captured = policy
+            .capture_completion_history(&workers, "model")
+            .unwrap();
+        let input = QualifiedKvInput {
+            tokens: KvRequestTokens::PerWorker(&inputs),
+            eligibility: None,
+        };
+        for target in 0..2 {
+            seed_history(&policy, &workers, input.tokens, &captured, target);
+        }
+        for excluded in [None, Some(0), Some(1)] {
+            let excluded_urls = excluded
+                .map(|i| vec![workers[i].url().to_owned()])
+                .unwrap_or_default();
+            let (receipt, _) = policy
+                .select_with_context(
+                    &workers,
+                    input,
+                    SelectionIdentity::default(),
+                    &excluded_urls,
+                    Some(&captured),
+                )
+                .unwrap();
+            assert!(receipt.worker_index < workers.len());
+            assert_ne!(Some(receipt.worker_index), excluded);
+            assert_eq!(receipt.new_prefill_tokens, 4);
+            release_receipt(&workers, &receipt);
+        }
+    }
+
+    #[test]
+    fn completion_history_requires_complete_binding_block() {
+        for (block_size, cases) in [
+            (16, &[(15, 0), (16, 16), (17, 16), (33, 32)][..]),
+            (24, &[(256, 240), (280, 240)][..]),
+        ] {
+            let (policy, workers, _) = completion_history_fixture_with_block_size(block_size);
+            let worker = workers[1].as_ref();
+            let captured = policy
+                .capture_completion_history(&workers, "model")
+                .unwrap();
+            let excluded = [workers[0].url().to_owned()];
+            for &(length, expected) in cases {
+                let ids = vec![42; length];
+                let (receipt, observation) = policy
+                    .select_with_history(
+                        &workers,
+                        KvRequestTokens::Shared(Some(&ids)),
+                        None,
+                        Some(&captured),
+                        SelectionIdentity::default(),
+                        &excluded,
+                    )
+                    .unwrap();
+                assert_eq!(receipt.new_prefill_tokens, length as u64);
+                assert_eq!(observation.is_some(), expected > 0, "{block_size}/{length}");
+                if let Some(observation) = observation {
+                    policy.observe_completion_milestone(worker, observation);
+                }
+                release_receipt(&workers, &receipt);
+                assert_eq!(
+                    policy.load.sample(&receipt.decision.target),
+                    LoadSample::default()
+                );
+                assert_eq!(policy.observed_completion_prefix(worker, &ids), expected);
+                if expected >= 2 * block_size as usize {
+                    let mut changed = ids;
+                    changed[block_size as usize] ^= 1;
+                    assert_eq!(
+                        policy.observed_completion_prefix(worker, &changed),
+                        block_size as usize,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn completion_history_partial_block_tails_do_not_evict_seed() {
+        let (policy, workers, _) = completion_history_fixture_with_block_size(16);
+        let worker = &workers[1];
+        let captured = policy
+            .capture_completion_history(&workers, "model")
+            .unwrap();
+        let excluded = [workers[0].url().to_owned()];
+        let seed = vec![42; 17];
+        let probe = |ids: Vec<u32>, commit: bool| {
+            let prompts = Arc::from(vec![ids]);
+            let inputs: WorkerTokenInputs = workers
+                .iter()
+                .map(|worker| (worker.base_url().to_owned(), Arc::clone(&prompts)))
+                .collect();
+            let (receipt, observation) = policy
+                .select_with_history(
+                    &workers,
+                    KvRequestTokens::PerWorker(&inputs),
+                    None,
+                    Some(&captured),
+                    SelectionIdentity::default(),
+                    if commit { &excluded } else { &[] },
+                )
+                .unwrap();
+            let selected = &workers[receipt.worker_index];
+            let target = &receipt.decision.target;
+            assert_eq!(receipt.new_prefill_tokens, 17);
+            assert_eq!(
+                policy.load.sample(target),
+                LoadSample {
+                    active_prefill_tokens: 17,
+                    active_requests: 1,
+                }
+            );
+            assert_eq!(selected.load(), 2);
+            if commit {
+                assert_eq!(receipt.worker_index, 1);
+                policy.observe_completion_milestone(selected.as_ref(), observation.unwrap());
+            }
+            release_receipt(&workers, &receipt);
+            assert_eq!(policy.load.sample(target), LoadSample::default());
+            assert_eq!(selected.load(), 1);
+            receipt.worker_index
+        };
+        probe(seed.clone(), true);
+        assert_eq!(
+            policy.observed_completion_prefix(worker.as_ref(), &seed),
+            16
+        );
+        for tail in 0..128 {
+            let mut ids = vec![7; 17];
+            ids[16] = tail;
+            probe(ids, true);
+        }
+        assert_eq!(
+            probe(seed, false),
+            1,
+            "partial tails must not evict the seed's history tie-break"
+        );
+    }
+
+    #[test]
+    fn completion_history_capture_cannot_cross_registration_or_worker_replacement() {
+        let (policy, workers, inputs) = completion_history_fixture();
+        let captured = policy
+            .capture_completion_history(&workers, "model")
+            .unwrap();
+        let input = QualifiedKvInput {
+            tokens: KvRequestTokens::PerWorker(&inputs),
+            eligibility: None,
+        };
+        let mut pending = Vec::new();
+        for index in 0..2 {
+            let (receipt, observation) =
+                history_attempt_for_worker(&policy, &workers, input.tokens, &captured, index);
+            let binding = policy.targets.get(workers[index].url()).unwrap().clone();
+            let registration_id = captured
+                .registration_id(workers[index].as_ref(), &binding)
+                .unwrap();
+            // One old successful observation plus one still in flight.
+            policy.observe_completion_milestone(
+                workers[index].as_ref(),
+                HistoryObservation::new(registration_id, &[1, 2, 3, 4]),
+            );
+            pending.push((observation, binding));
+            release_receipt(&workers, &receipt);
+        }
+        // A same-URL replacement cannot donate the old Worker's zero-credit
+        // proof to a history override on the untouched peer.
+        let replaced_a: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            workers[0].url().to_owned(),
+            WorkerType::Regular,
+        ));
+        replaced_a.increment_load();
+        let replaced_workers = vec![replaced_a.clone(), workers[1].clone()];
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let (receipt, observation) = metrics::with_local_recorder(&recorder, || {
+            policy.select_with_context(
+                &replaced_workers,
+                input,
+                SelectionIdentity::default(),
+                &[],
+                Some(&captured),
+            )
+        })
+        .unwrap();
+        assert_eq!(receipt.new_prefill_tokens, 4);
+        release_receipt(&replaced_workers, &receipt);
+        assert_eq!(
+            policy.load.sample(&receipt.decision.target),
+            LoadSample::default()
+        );
+        assert_eq!(replaced_a.load(), 1);
+        assert_eq!(workers[1].load(), 1);
+        replaced_a.decrement_load();
+        assert_eq!(receipt.worker_index, 0, "stale Worker proof is unknown");
+        assert!(observation.is_none());
+        assert!(recorder
+            .handle()
+            .render()
+            .contains("reason=\"missing_evidence\""));
+        let (old_observation, old_binding) = pending.remove(0);
+        let old_id = old_binding.history.as_ref().unwrap().id;
+        let store = policy.completion_history.get().unwrap();
+        assert!(store
+            .match_prefix(
+                old_id,
+                &[1, 2, 3, 4],
+                old_binding.block_size,
+                Instant::now()
+            )
+            .is_some());
+        policy.unregister_target(workers[0].url());
+        assert!(store
+            .match_prefix(
+                old_id,
+                &[1, 2, 3, 4],
+                old_binding.block_size,
+                Instant::now()
+            )
+            .is_none());
+        register_empty_history_worker(
+            &policy,
+            &workers[0],
+            &old_binding.target,
+            old_binding.block_size,
+        );
+        policy.observe_completion_milestone(workers[0].as_ref(), old_observation);
+        let new_binding = policy.targets.get(workers[0].url()).unwrap().clone();
+        assert!(captured
+            .registration_id(workers[0].as_ref(), &new_binding)
+            .is_none());
+        assert!(
+            policy
+                .completion_history
+                .get()
+                .unwrap()
+                .match_prefix(
+                    old_id,
+                    &inputs[workers[0].base_url()][0],
+                    new_binding.block_size,
+                    Instant::now(),
+                )
+                .is_none(),
+            "late output must not recreate history under the retired registration"
+        );
+        assert!(policy
+            .completion_history
+            .get()
+            .unwrap()
+            .match_prefix(
+                new_binding.history.as_ref().unwrap().id,
+                &[1, 2, 3, 4],
+                new_binding.block_size,
+                Instant::now()
+            )
+            .is_none());
+        let (receipt, observation) = policy
+            .select_with_context(
+                &workers,
+                input,
+                SelectionIdentity::default(),
+                &[workers[1].url().to_owned()],
+                Some(&captured),
+            )
+            .unwrap();
+        assert_eq!(receipt.new_prefill_tokens, 4);
+        assert!(observation.is_none());
+        release_receipt(&workers, &receipt);
+        // A different Worker object at the unchanged URL cannot use captured
+        // preparation evidence; the untouched peer still retains its hint.
+        let replacement: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            workers[1].url().to_owned(),
+            WorkerType::Regular,
+        ));
+        let peer = policy.targets.get(workers[1].url()).unwrap();
+        assert!(captured
+            .registration_id(replacement.as_ref(), &peer)
+            .is_none());
+        assert!(captured
+            .registration_id(workers[1].as_ref(), &peer)
+            .is_some());
+        let peer_registration_id = peer.history.as_ref().unwrap().id;
+        assert!(policy
+            .completion_history
+            .get()
+            .unwrap()
+            .match_prefix(
+                peer_registration_id,
+                &[1, 2, 3, 4],
+                peer.block_size,
+                Instant::now()
+            )
+            .is_some());
+        drop(peer);
+        let replaced_workers = vec![workers[0].clone(), replacement.clone()];
+        let fresh = policy
+            .capture_completion_history(&replaced_workers, "model")
+            .unwrap();
+        let binding = policy.targets.get(replacement.url()).unwrap();
+        assert!(fresh
+            .registration_id(replacement.as_ref(), &binding)
+            .is_none());
+        drop(binding);
+        let (receipt, observation) = policy
+            .select_with_context(
+                &replaced_workers,
+                input,
+                SelectionIdentity::default(),
+                &[workers[0].url().to_owned()],
+                Some(&fresh),
+            )
+            .unwrap();
+        assert_eq!(receipt.worker_index, 1);
+        assert_eq!(receipt.new_prefill_tokens, 4);
+        assert!(observation.is_none());
+        release_receipt(&replaced_workers, &receipt);
+        policy.observe_completion_milestone(
+            replacement.as_ref(),
+            HistoryObservation::new(peer_registration_id, &[77, 88]),
+        );
+        assert!(policy
+            .completion_history
+            .get()
+            .unwrap()
+            .match_prefix(peer_registration_id, &[77, 88], 2, Instant::now())
+            .is_none());
+        // The registry replacement attempt did not invalidate the real peer.
+        let (receipt, _) = policy
+            .select_with_context(
+                &workers,
+                input,
+                SelectionIdentity::default(),
+                &[],
+                Some(&captured),
+            )
+            .unwrap();
+        assert_eq!(receipt.worker_index, 1);
+        release_receipt(&workers, &receipt);
+
+        // Ordinary registration still clears the old history without an
+        // explicit unregister, even when it keeps the target and provider.
+        let peer = policy.binding_for_worker(workers[1].as_ref());
+        policy.register_worker(
+            workers[1].as_ref(),
+            Some(&history_worker_info(
+                &peer.target.instance_id,
+                peer.block_size,
+            )),
+            Some(peer.matches.clone()),
+        );
+        assert!(store
+            .match_prefix(
+                peer_registration_id,
+                &[1, 2, 3, 4],
+                peer.block_size,
+                Instant::now()
+            )
+            .is_none());
+        assert!(policy
+            .binding_for_worker(workers[1].as_ref())
+            .history
+            .is_none());
+        let (receipt, observation) = policy
+            .select_with_context(
+                &workers,
+                input,
+                SelectionIdentity::default(),
+                &[workers[0].url().to_owned()],
+                Some(&captured),
+            )
+            .unwrap();
+        assert_eq!(receipt.worker_index, 1);
+        assert_eq!(receipt.new_prefill_tokens, 4);
+        assert!(observation.is_none());
+        release_receipt(&workers, &receipt);
+        assert_eq!(
+            policy.load.sample(&receipt.decision.target),
+            LoadSample::default()
+        );
+        assert_eq!(workers[1].load(), 1);
     }
 
     #[test]
@@ -5303,14 +7209,211 @@ mod tests {
         }
     }
 
+    type Mutation = Mutex<Option<Box<dyn FnMut() + Send>>>;
+
+    struct RevokingLoad {
+        slots: Arc<dyn SlotManager>,
+        trigger: RoutableTarget,
+        after_lookup: Mutation,
+        revocations: AtomicUsize,
+    }
+
+    impl LoadProvider for RevokingLoad {
+        fn sample(&self, target: &RoutableTarget) -> LoadSample {
+            if *target == self.trigger {
+                if let Some(action) = self.after_lookup.lock().as_mut() {
+                    action();
+                    self.revocations.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            self.slots.sample(target)
+        }
+    }
+
+    #[test]
+    fn completion_history_rechecks_an_accepted_miss_after_same_stream_replay() {
+        use crate::kv_index::source::test_support::replay_same_stream;
+
+        let mut policy = KvAwarePolicy {
+            picker: Arc::new(FirstPicker),
+            ..Default::default()
+        };
+        let workers = decode_pool(&["http://a", "http://b", "http://c"]);
+        let targets = [
+            target("instance-a", 0),
+            target("instance-b", 0),
+            target("instance-c", 0),
+        ];
+        let manager = policy.slot_manager().unwrap();
+        let load = Arc::new(RevokingLoad {
+            slots: manager.clone(),
+            trigger: targets[0].clone(),
+            after_lookup: Mutex::new(None),
+            revocations: AtomicUsize::new(0),
+        });
+        policy.load = load.clone();
+        let sources: Vec<_> = workers
+            .iter()
+            .zip(&targets)
+            .map(|(worker, target)| register_empty_history_worker(&policy, worker, target, 16))
+            .collect();
+        let prompt = [42; 33];
+        let inputs = WorkerTokenInputs::from_iter(
+            workers
+                .iter()
+                .map(|worker| (worker.base_url().to_owned(), Arc::from([prompt.to_vec()]))),
+        );
+        let request = policy
+            .capture_completion_history(&workers, "model")
+            .unwrap();
+        let select = |history, excluded: &[String], observe| {
+            policy
+                .select_with_observations(
+                    &workers,
+                    QualifiedKvInput {
+                        tokens: KvRequestTokens::PerWorker(&inputs),
+                        eligibility: None,
+                    },
+                    SelectionIdentity::default(),
+                    excluded,
+                    history,
+                    observe,
+                )
+                .unwrap()
+        };
+        let (ordinary, _, _) = select(None, &[], false);
+        assert_eq!(ordinary.decision.target, targets[0]);
+        release_receipt(&workers, &ordinary);
+
+        let (seed, _, observation) = select(Some(&request), &[workers[0].url().to_owned()], false);
+        assert_eq!(seed.decision.target, targets[1]);
+        policy.observe_completion_milestone(workers[1].as_ref(), observation.unwrap());
+        release_receipt(&workers, &seed);
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let (stable, _, _) =
+            metrics::with_local_recorder(&recorder, || select(Some(&request), &[], false));
+        assert_eq!(stable.decision.target, targets[1]);
+        assert_eq!(stable.decision.cost, ordinary.decision.cost);
+        assert_eq!(stable.decision.components, ordinary.decision.components);
+        let rendered = recorder.handle().render();
+        assert!(
+            rendered.contains("reason=\"override\"")
+                && rendered.contains("outcome=\"history_hint\""),
+            "{rendered}"
+        );
+        release_receipt(&workers, &stable);
+
+        for (case, revoke, observe, exclude, expected) in [
+            ("ordinary history-only", 0, false, false, 0),
+            ("ordinary and prediction", 0, true, false, 0),
+            ("non-winner", 2, true, false, 0),
+            ("excluded non-winner", 2, true, true, 1),
+        ] {
+            let before = policy.binding_for_worker(workers[revoke].as_ref());
+            assert!(before.history_registration_current(), "{case}");
+            let mut replay_source = Some(sources[revoke].clone());
+            *load.after_lookup.lock() = Some(Box::new(move || {
+                // Load sampling follows prepare_selection on this same request.
+                replay_same_stream(&replay_source.take().expect("only one replay"));
+            }));
+            let exclusions = exclude.then(|| workers[revoke].url().to_owned());
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let count = load.revocations.load(Ordering::Relaxed);
+            let (receipt, prediction, observation) =
+                metrics::with_local_recorder(&recorder, || {
+                    select(Some(&request), exclusions.as_slice(), observe)
+                });
+            *load.after_lookup.lock() = None;
+            assert_eq!(
+                load.revocations.load(Ordering::Relaxed),
+                count + 1,
+                "{case}"
+            );
+            let after = policy.binding_for_worker(workers[revoke].as_ref());
+            assert_eq!(
+                after.history.as_ref().unwrap().id,
+                before.history.as_ref().unwrap().id,
+                "{case}"
+            );
+            assert_eq!(after.generation, before.generation, "{case}");
+            assert!(after.history_registration_current(), "{case}");
+            let rendered = recorder.handle().render();
+            assert_eq!(
+                receipt.decision.target, targets[expected],
+                "{case}: {rendered}"
+            );
+            assert_eq!(receipt.new_prefill_tokens, 33, "{case}");
+            assert!(receipt.slot.is_some(), "{case}");
+            assert_eq!(
+                observation.unwrap().registration_id,
+                policy
+                    .binding_for_worker(workers[expected].as_ref())
+                    .history
+                    .as_ref()
+                    .unwrap()
+                    .id,
+                "{case}"
+            );
+            if observe && revoke != expected {
+                let prediction = prediction.unwrap();
+                assert_eq!(prediction.target(), &targets[expected], "{case}");
+                assert_eq!(prediction.cached_tokens(), Some(0), "{case}");
+            } else {
+                assert!(prediction.is_none(), "{case}");
+            }
+            for (index, (worker, target)) in workers.iter().zip(&targets).enumerate() {
+                let selected = index == expected;
+                assert_eq!(worker.load(), usize::from(selected), "{case}");
+                assert_eq!(
+                    manager.sample(target),
+                    if selected {
+                        LoadSample {
+                            active_prefill_tokens: 33,
+                            active_requests: 1,
+                        }
+                    } else {
+                        LoadSample::default()
+                    },
+                    "{case}"
+                );
+            }
+            release_receipt(&workers, &receipt);
+            for (worker, target) in workers.iter().zip(&targets) {
+                assert_eq!(worker.load(), 0, "{case}");
+                assert_eq!(manager.sample(target), LoadSample::default(), "{case}");
+            }
+            assert_eq!(
+                rendered.contains("reason=\"missing_evidence\""),
+                !exclude,
+                "{case}: {rendered}"
+            );
+            assert_eq!(
+                rendered.contains("reason=\"override\""),
+                exclude,
+                "{case}: {rendered}"
+            );
+            assert_eq!(
+                rendered.contains("outcome=\"history_hint\""),
+                exclude,
+                "{case}: {rendered}"
+            );
+        }
+
+        let (fresh, prediction, _) = select(Some(&request), &[], true);
+        assert_eq!(fresh.decision.target, targets[1]);
+        let prediction = prediction.unwrap();
+        assert_eq!(prediction.target(), &targets[1]);
+        assert_eq!(prediction.cached_tokens(), Some(0));
+        release_receipt(&workers, &fresh);
+    }
+
     #[test]
     fn regular_reservation_rechecks_revoked_kv_credit() {
         use crate::kv_index::source::test_support::{
             event_batch, full_binding, full_store, warm_full,
         };
         use crate::kv_index::{KVEvent, SourceBinding};
-
-        type Mutation = Mutex<Option<Box<dyn FnMut() + Send>>>;
 
         struct Peer {
             index: Arc<SourceBinding>,
@@ -5338,26 +7441,10 @@ mod tests {
             }
         }
 
-        struct RevokingLoad {
-            slots: Arc<dyn SlotManager>,
-            trigger: RoutableTarget,
-            after_lookup: Mutation,
-            revocations: AtomicUsize,
-        }
-
-        impl LoadProvider for RevokingLoad {
-            fn sample(&self, target: &RoutableTarget) -> LoadSample {
-                if *target == self.trigger {
-                    if let Some(action) = self.after_lookup.lock().as_mut() {
-                        action();
-                        self.revocations.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                self.slots.sample(target)
-            }
-        }
-
-        let mut policy = KvAwarePolicy::default();
+        let mut policy = KvAwarePolicy {
+            picker: Arc::new(FirstPicker),
+            ..Default::default()
+        };
         let workers = registered_worker_pair(&policy);
         let targets = [target("first", 0), target("peer", 0)];
         let manager = policy.slot_manager().unwrap();
@@ -5377,18 +7464,20 @@ mod tests {
             model: Arc::from("model"),
             block_size: 16,
         };
-        policy.register_target_with_cache_identity(
-            workers[0].url(),
-            targets[0].clone(),
-            key.clone(),
-            first.clone(),
-        );
-        policy.register_target_with_cache_identity(
-            workers[1].url(),
-            targets[1].clone(),
-            key,
-            peer.clone(),
-        );
+        let providers: [Arc<dyn TieredMatchProvider>; 2] = [first.clone(), peer.clone()];
+        for ((worker, target), provider) in workers.iter().zip(&targets).zip(providers) {
+            policy.register_history_worker(
+                worker,
+                Some(&WorkerKvInfo {
+                    instance_id: target.instance_id.to_string(),
+                    ranks: vec![0],
+                    cache_key: Some(key.clone()),
+                    ..WorkerKvInfo::default()
+                }),
+                Some(provider),
+                Some(current_registration()),
+            );
+        }
 
         let prompt = [7; 33];
         for index in [&first, &peer.index] {
@@ -5469,9 +7558,12 @@ mod tests {
             KVEvent::BlockStored(full_store(&prompt[..32], 16, None)),
         ]);
         let mut seq = 3;
-        *peer.before_lookup.lock() = Some(Box::new(move || {
-            first.apply_batch(seq, &replace).unwrap();
-            seq += 1;
+        *peer.before_lookup.lock() = Some(Box::new({
+            let first = first.clone();
+            move || {
+                first.apply_batch(seq, &replace).unwrap();
+                seq += 1;
+            }
         }));
         select(single_tokens, 1, 1, Some(32));
         select(single_tokens, 0, 33, None);
@@ -5487,6 +7579,42 @@ mod tests {
         assert!(rendered.contains("outcome=\"placement_pin_failed\""));
         assert!(!rendered.contains("registration_churn"));
         assert_eq!(load.revocations.load(Ordering::Relaxed), 4);
+
+        // With history enabled, revocation before scoring is unknown, not a
+        // zero-credit tie that the trained peer can override.
+        *load.after_lookup.lock() = None;
+        peer.index.begin_empty(0);
+        let captured = policy
+            .capture_completion_history(&workers, "model")
+            .unwrap();
+        let select_history = |excluded: &[String]| {
+            policy
+                .select_with_history(
+                    &workers,
+                    single_tokens,
+                    None,
+                    Some(&captured),
+                    SelectionIdentity::default(),
+                    excluded,
+                )
+                .unwrap()
+        };
+        let (seed, observation) = select_history(&[workers[0].url().to_owned()]);
+        policy.observe_completion_milestone(workers[1].as_ref(), observation.unwrap());
+        release_receipt(&workers, &seed);
+        *peer.before_lookup.lock() = Some(Box::new(move || first.begin_empty(0)));
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let (receipt, _) = metrics::with_local_recorder(&recorder, || select_history(&[]));
+        assert_eq!(receipt.worker_index, 0);
+        assert_eq!(receipt.new_prefill_tokens, 33);
+        release_receipt(&workers, &receipt);
+        assert_eq!(manager.sample(&targets[0]), LoadSample::default());
+        let rendered = recorder.handle().render();
+        assert!(rendered.contains("result=\"credit_revoked\""), "{rendered}");
+        assert!(
+            rendered.contains("reason=\"missing_evidence\""),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -5503,39 +7631,9 @@ mod tests {
                 Vec::new()
             }
         }
-        let policy = Arc::new(KvAwarePolicy::new(CostParams {
-            router_temperature: 0.0,
-            ..CostParams::default()
-        }));
-        let workers = registered_worker_pair(&policy);
-        let matches = Arc::new(Churn::default());
-        let info = WorkerKvInfo {
-            cache_key: Some(CacheKey {
-                model: Arc::from("model"),
-                block_size: 16,
-            }),
-            ..WorkerKvInfo::default()
-        };
-        for worker in &workers {
-            policy.register_worker(worker.as_ref(), Some(&info), Some(matches.clone()));
-        }
-        let weak_policy = Arc::downgrade(&policy);
-        let weak_matches = Arc::downgrade(&matches);
-        let registered = workers.clone();
-        // Every query replaces both registrations, forcing selection to reach
-        // the final, query-free attempt rather than reserve a stale snapshot.
-        *matches.replace.lock() = Some(Box::new(move || {
-            for worker in &registered {
-                weak_policy.upgrade().unwrap().register_worker(
-                    worker.as_ref(),
-                    Some(&info),
-                    Some(weak_matches.upgrade().unwrap()),
-                );
-            }
-        }));
         let both_known: [Option<&[usize]>; 2] = [Some(&[33]), Some(&[17])];
         let missing_second = [both_known[0], None];
-        for (case, lengths, excluded, chosen, expected, queries) in [
+        let cases = [
             ("known and missing", missing_second, None, None, 33, 3),
             ("both known", both_known, None, Some(1), 17, 6),
             ("forced longer", both_known, Some(1), Some(0), 33, 6),
@@ -5551,99 +7649,163 @@ mod tests {
             ),
             ("all unknown", [None, None], None, None, 0, 0),
             ("two prompts", [Some(&[17, 16]); 2], None, None, 33, 6),
-        ] {
-            let inputs: WorkerTokenInputs = workers
-                .iter()
-                .zip(lengths)
-                .filter_map(|(worker, lengths)| {
-                    lengths.map(|lengths| {
-                        (
-                            worker.base_url().to_owned(),
-                            Arc::from(
-                                lengths
-                                    .iter()
-                                    .map(|&length| vec![7; length])
-                                    .collect::<Vec<_>>(),
-                            ),
-                        )
-                    })
-                })
-                .collect();
-            let excluded: Vec<_> = excluded
-                .map(|index: usize| workers[index].url().to_owned())
-                .into_iter()
-                .collect();
-            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-            let queries_before = matches.queries.load(Ordering::Relaxed);
-            let (receipt, prediction) = metrics::with_local_recorder(&recorder, || {
-                policy.select_worker_inner(
-                    &workers,
-                    QualifiedKvInput {
-                        tokens: KvRequestTokens::PerWorker(&inputs),
-                        eligibility: None,
-                    },
-                    None,
-                    None,
-                    None,
-                    &excluded,
-                    true,
-                )
-            })
-            .unwrap();
-            assert_eq!(
-                matches.queries.load(Ordering::Relaxed) - queries_before,
-                queries,
-                "{case}",
-            );
-            if let Some(chosen) = chosen {
-                assert_eq!(receipt.worker_index, chosen, "{case}");
-            }
-            let worker = &workers[receipt.worker_index];
-            let target = &receipt.decision.target;
-            let reserved = policy.load.sample(target);
-            assert_eq!(
-                receipt.new_prefill_tokens,
-                expected,
-                "{case}: {} (cost {}, reserved {reserved:?})",
-                worker.url(),
-                receipt.decision.cost,
-            );
-            assert_eq!(receipt.decision.components.ptoken, expected, "{case}");
-            assert_eq!(receipt.decision.cost, expected as f64, "{case}");
-            if queries > 0 {
-                assert!(
-                    prediction.is_none(),
-                    "{case}: churn fallback must charge input without claiming a KV prediction"
-                );
-            }
-            assert_eq!(
-                reserved,
-                LoadSample {
-                    active_prefill_tokens: expected,
-                    active_requests: 1,
-                },
-                "{case}",
-            );
-            assert_eq!(worker.load(), 1, "{case}");
-            release_receipt(&workers, &receipt);
-            assert_eq!(policy.load.sample(target), LoadSample::default(), "{case}");
-            assert_eq!(worker.load(), 0, "{case}");
-
-            let rendered = recorder.handle().render();
-            let mut outcomes = rendered
-                .lines()
-                .filter(|line| line.starts_with("vllm_router_prefix_routing_decisions_total{"));
-            let reason = if queries == 0 {
-                "missing_tokens"
-            } else {
-                "registration_churn"
+        ];
+        for history_enabled in [false, true] {
+            let policy = Arc::new(KvAwarePolicy::new(CostParams {
+                router_temperature: 0.0,
+                ..CostParams::default()
+            }));
+            let workers = registered_worker_pair(&policy);
+            let matches = Arc::new(Churn::default());
+            let info = WorkerKvInfo {
+                ranks: vec![0],
+                cache_key: Some(CacheKey {
+                    model: Arc::from("model"),
+                    block_size: 16,
+                }),
+                ..WorkerKvInfo::default()
             };
-            assert!(
-                outcomes.next().is_some_and(|line| {
-                    line.contains(&format!("outcome=\"{reason}\"")) && line.ends_with(" 1")
-                }) && outcomes.next().is_none(),
-                "{case}: {rendered}",
-            );
+            let register =
+                move |policy: &KvAwarePolicy, worker: &Arc<dyn Worker>, matches: Arc<Churn>| {
+                    if history_enabled {
+                        policy.register_history_worker(
+                            worker,
+                            Some(&info),
+                            Some(matches),
+                            Some(current_registration()),
+                        );
+                    } else {
+                        policy.register_worker(worker.as_ref(), Some(&info), Some(matches));
+                    }
+                };
+            for worker in &workers {
+                register(&policy, worker, matches.clone());
+            }
+            let weak_policy = Arc::downgrade(&policy);
+            let weak_matches = Arc::downgrade(&matches);
+            let registered = workers.clone();
+            // Every query replaces both registrations, forcing selection to reach
+            // the final, query-free attempt rather than reserve a stale snapshot.
+            *matches.replace.lock() = Some(Box::new(move || {
+                let policy = weak_policy.upgrade().unwrap();
+                let matches = weak_matches.upgrade().unwrap();
+                for worker in &registered {
+                    register(&policy, worker, matches.clone());
+                }
+            }));
+            for (case, lengths, excluded, chosen, expected, queries) in cases {
+                let case = format!("{case} (history={history_enabled})");
+                let inputs: WorkerTokenInputs = workers
+                    .iter()
+                    .zip(lengths)
+                    .filter_map(|(worker, lengths)| {
+                        lengths.map(|lengths| {
+                            (
+                                worker.base_url().to_owned(),
+                                Arc::from(
+                                    lengths
+                                        .iter()
+                                        .map(|&length| vec![7; length])
+                                        .collect::<Vec<_>>(),
+                                ),
+                            )
+                        })
+                    })
+                    .collect();
+                let excluded: Vec<_> = excluded
+                    .map(|index: usize| workers[index].url().to_owned())
+                    .into_iter()
+                    .collect();
+                let recorder =
+                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                let queries_before = matches.queries.load(Ordering::Relaxed);
+                let (receipt, prediction, observation) =
+                    metrics::with_local_recorder(&recorder, || {
+                        let request = history_enabled.then(|| {
+                            let request = policy
+                                .capture_completion_history(&workers, "model")
+                                .unwrap();
+                            assert_eq!(request.registrations.len(), workers.len(), "{case}");
+                            request
+                        });
+                        policy
+                            .select_with_observations(
+                                &workers,
+                                QualifiedKvInput {
+                                    tokens: KvRequestTokens::PerWorker(&inputs),
+                                    eligibility: None,
+                                },
+                                SelectionIdentity::default(),
+                                &excluded,
+                                request.as_ref(),
+                                true,
+                            )
+                            .unwrap()
+                    });
+                assert!(observation.is_none(), "{case}");
+                if queries > 0 {
+                    assert!(
+                        prediction.is_none(),
+                        "{case}: churn fallback must not claim a prediction"
+                    );
+                }
+                assert_eq!(
+                    matches.queries.load(Ordering::Relaxed) - queries_before,
+                    queries,
+                    "{case}",
+                );
+                if let Some(chosen) = chosen {
+                    assert_eq!(receipt.worker_index, chosen, "{case}");
+                }
+                let worker = &workers[receipt.worker_index];
+                let target = &receipt.decision.target;
+                let reserved = policy.load.sample(target);
+                assert_eq!(
+                    receipt.new_prefill_tokens,
+                    expected,
+                    "{case}: {} (cost {}, reserved {reserved:?})",
+                    worker.url(),
+                    receipt.decision.cost,
+                );
+                assert_eq!(receipt.decision.components.ptoken, expected, "{case}");
+                assert_eq!(receipt.decision.cost, expected as f64, "{case}");
+                assert_eq!(
+                    reserved,
+                    LoadSample {
+                        active_prefill_tokens: expected,
+                        active_requests: 1,
+                    },
+                    "{case}",
+                );
+                assert_eq!(worker.load(), 1, "{case}");
+                release_receipt(&workers, &receipt);
+                assert_eq!(policy.load.sample(target), LoadSample::default(), "{case}");
+                assert_eq!(worker.load(), 0, "{case}");
+
+                let rendered = recorder.handle().render();
+                let mut outcomes = rendered
+                    .lines()
+                    .filter(|line| line.starts_with("vllm_router_prefix_routing_decisions_total{"));
+                let reason = if queries == 0 {
+                    "missing_tokens"
+                } else {
+                    "registration_churn"
+                };
+                assert!(
+                    outcomes.next().is_some_and(|line| {
+                        line.contains(&format!("outcome=\"{reason}\"")) && line.ends_with(" 1")
+                    }) && outcomes.next().is_none(),
+                    "{case}: {rendered}",
+                );
+                if history_enabled && queries != 0 {
+                    assert!(
+                        !rendered
+                            .lines()
+                            .any(|line| line.starts_with("vllm_router_history_decisions_total{")),
+                        "{case}: churn fallback recorded a history decision: {rendered}",
+                    );
+                }
+            }
         }
     }
 
@@ -5720,7 +7882,7 @@ mod tests {
             workers[0].set_healthy(true);
         }
         // Every placement query changes the target generation. Selection must
-        // terminate with a current full-input reservation after three queries.
+        // terminate after three queries with full-input work and no KV credit.
         let weak_policy = Arc::downgrade(&policy);
         let weak_matches = Arc::downgrade(&matches);
         let churn_worker = workers[0].clone();
