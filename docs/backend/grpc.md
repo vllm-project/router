@@ -22,7 +22,7 @@ Support status of the OpenAI HTTP surface when the worker pool is `grpc://`:
 | API | Status | Behavior |
 |---|---|---|
 | `/v1/chat/completions` | Supported | The router renders the chat template and tokenizes, then sends `TokenIds`. |
-| `/v1/completions` | Supported, single prompt | On the regular gRPC pool, `prompt` may be `str`, `list[int]`, or single-element `list[str]` / `list[list[int]]`; a text prompt is tokenized once with the model tokenizer (`add_special_tokens` defaults to `true`) and ids go straight to the wire. `logprobs` (0–20), `prompt_logprobs`, `logprob_token_ids`, `return_tokens_as_token_ids`, `echo`, and `echo` + `max_tokens: 0` are served on the regular gRPC pool. On a static P/D gRPC pool only a single token-id prompt (`list[int]`) is accepted — text prompts are rejected with `400`. Batched prompts and fields the chat shape cannot express (`suffix`, `best_of`, `n > 1`, `json_schema`, `return_hidden_states`, `documents`) are rejected with `400`. |
+| `/v1/completions` | Supported, single prompt | Regular pools accept text or token IDs. Static P/D pools accept token IDs only. See [prompt formats and options](#v1completions-on-a-grpc-pool). |
 | `/v1/responses`, `/v1/embeddings`, `/v1/rerank`, `/generate`, `/inference/v1/generate` | Not supported | Rejected with `400` before dispatch, so they are client errors and never reach a worker. |
 | `/v1/models`, `/health` | Supported | Answered through the gRPC control/health services. |
 | `/health_generate` | Not supported | Returns `501`; use `/health` for gRPC readiness. |
@@ -32,75 +32,109 @@ listed under [Capability Boundaries](#capability-boundaries).
 
 ### `/v1/completions` on a gRPC pool
 
-A gRPC pool also serves `/v1/completions` with single prompts:
-`prompt: [int]` skips the chat template (step 2 above) and the client's ids go
-straight to the worker, and `prompt: "text"` is tokenized once through the
-same encoding cache chat uses — L0 always applies, while L1 prefix reuse
-applies only when `add_special_tokens` is false (`add_special_tokens` defaults
-to `true`; chat defaults to `false`). Batched prompts (`list[str]`, `list[list[int]]` with
-more than one entry) are rejected with 400 before any tokenization: lowering
-produces one prepared request per prompt sequence, and dispatching more than
-one is Stage 3's fan-out.
-Text lowering lives on the regular-pool path only (`prepare_completions`); the
-token-id lower (`prepare_grpc_completion`) is shared with the gRPC P/D route,
-which reads its `token_ids` directly.
-Routing honors `session_params.session_id` like chat; without one, token-id
-prompts create no prefix-cache affinity (cache_aware balances them on load alone).
-For colocated `kv_aware` routing, the router can score prefix reuse from
-prepared token IDs and worker KV events independently of session affinity.
+#### Prompt formats and routing
 
-The reply is shaped for completion clients — `text_completion` chunks and body
-with `choices[].text`, `cmpl-` ids — while reusing the chat pipeline internally.
-`return_token_ids` gates whether the reply writes `choices[].token_ids`; chat
-responses never carry them. Streaming emits every id even from frames whose
-text is empty. The non-streaming choice also carries `prompt_token_ids` (the
-client's ids) under the same flag; streaming carries the prompt ids in the
-separate `prompt_token_ids` field on the first emitted chunk, when `return_token_ids`
-is set — `token_ids` holds generated ids only,
-matching vLLM HTTP.
+- **Regular gRPC pools** accept one prompt as a string (`str`), a list of
+  token IDs (`list[int]`), or a single-element `list[str]` or
+  `list[list[int]]`.
+- **Static prefill/decode (P/D) gRPC pools** accept only one token-ID prompt
+  as `list[int]`. Text prompts return HTTP `400`.
 
-`logprobs` maps onto the proto `ResponseOptions` (`output_logprobs` plus a
-top-N or `logprob_token_ids` candidate selection; `prompt_logprobs`, explicit
-or implied by `echo` + `logprobs`, onto `prompt_logprobs` + candidates, with
-`-1` selecting all candidates per prompt position), and
-the reply rebuilds OpenAI `logprobs` per sequence (`tokens`,
-`token_logprobs`, `top_logprobs`, `text_offset`, `-inf` clamped to `-9999`,
-first prompt position `null`). Under a `logprob_token_ids` selection, a
-sampled token outside the selection is omitted from `top_logprobs` (its
-scalar logprob is still reported). An explicit `prompt_logprobs` stands alone
-on the non-streaming path, matching vLLM: the prompt entries go to the
-separate `choices[].prompt_logprobs` field, echo or not, in vLLM's array
-shape — one entry per prompt position, `null` first, then a map from
-token id to `{logprob, rank, decoded_token}`. They merge in
-front of `choices[].logprobs` only under `echo` when output logprobs were
-requested; with echo but no `logprobs` request, `choices[].logprobs` stays
-null. Without echo,
-`choices[].logprobs` holds output entries only, with `text_offset`
-relative to the generated text.
-Streaming prompt logprobs need `logprobs` and `echo` on this path (the
-`echo` requirement is the router's: vLLM allows `prompt_logprobs: 0` in a
-stream without echo), and an explicit value above 0 (or `-1`) is rejected
-with 400, following vLLM;
-only 0 is allowed there, asking for the sampled token per prompt
-position with no extra candidates. `logprobs` is
-0–20; the 20 cap is a router limit (vLLM's is `--max-logprobs`, default 20,
-set on the server). vLLM's `-1` (all tokens) is not a valid value here — the field is
-an unsigned count, so `-1` fails request parsing with 422. `echo` prefixes the prompt text and shifts
-`text_offset`; `echo` + `max_tokens: 0` answers with the prompt only, the one
-token the engine had to generate being dropped. Known difference from vLLM
-HTTP: that answer reports empty `token_ids` and 0 completion tokens here,
-while vLLM reports the hidden generated token and usage 1 — a maintainer
-call, left as is. Logprobs and echo live on
-the regular-pool path only, as a deliberate Stage 2 scope choice: the
-gRPC P/D route still rejects them with 400. The P/D decode path shares
-the regular pool's response code — per-sequence accumulator included —
-so enabling them there is follow-up work (threading the completion
-options through the P/D preparation and dropping the guard), not a
-response-layer rewrite.
+Batched prompts (more than one entry in `list[str]` or `list[list[int]]`)
+return HTTP `400` before tokenization. Preparation produces one request per
+prompt sequence, and dispatch currently supports only one sequence.
 
-`suffix`, `best_of`, `n > 1`, `json_schema`,
-`return_hidden_states`, `documents`, negative prompt ids, and unknown
-passthrough keys return 400 instead of being dropped.
+Token-ID prompts bypass the chat template. The router sends the IDs directly
+to the worker. On regular pools, the router tokenizes a text prompt once
+with the model tokenizer, using the same encoding caches as chat. L0
+applies to text prompts when enabled. L1 prefix reuse also requires
+`add_special_tokens: false`. This option defaults to `true` for completions
+and `false` for chat.
+
+`prepare_completions` handles text preparation on the regular pool.
+`prepare_grpc_completion` handles token-ID preparation and is shared with
+the gRPC P/D route, which reads its `token_ids` directly.
+
+Routing honors `session_params.session_id` as it does for chat. Without a
+session ID, token-ID prompts have no prefix-cache affinity under
+`cache_aware`, which routes them by load alone. Colocated `kv_aware` routing
+can score prefix reuse from the prepared token IDs and worker KV events
+independently of session affinity.
+
+#### Response format and token IDs
+
+The router reuses the chat pipeline internally and returns a
+`text_completion` body or stream chunks with `choices[].text` and a
+`cmpl-` ID.
+
+When `return_token_ids` is set, `choices[].token_ids` contains only generated
+IDs, including IDs from streaming frames with empty text. The non-streaming
+choice also includes `prompt_token_ids`. Streaming includes the separate
+`prompt_token_ids` field on the first emitted chunk, matching vLLM HTTP.
+Chat responses never include `choices[].token_ids`.
+
+#### Logprobs and echo
+
+Regular gRPC pools support `logprobs`, `prompt_logprobs`, `logprob_token_ids`,
+`return_tokens_as_token_ids`, and `echo`, including `echo` with
+`max_tokens: 0`. The gRPC P/D route rejects logprobs and echo with HTTP
+`400`.
+
+**Request options**
+
+- `logprobs` accepts an unsigned count from 0 through 20. The router caps
+  the count at 20. vLLM uses the server's `--max-logprobs` setting, which
+  defaults to 20. For `logprobs`, vLLM accepts `-1` to request all tokens.
+  The router fails to parse that value and returns HTTP `422`.
+- `prompt_logprobs` can be requested explicitly and is implied by `echo`
+  together with `logprobs`. A value of `-1` requests all candidates at each
+  prompt position.
+- Streaming prompt logprobs require both `logprobs` and `echo`. The only
+  accepted explicit `prompt_logprobs` value for streaming is `0`, which
+  returns each prompt token's own logprob with no extra candidates.
+  Values above 0 and `-1` return HTTP `400`, as in vLLM.
+  vLLM also allows `prompt_logprobs: 0` in a stream without `echo`.
+- `return_tokens_as_token_ids` renders logprob token text as `token_id:<id>`
+  instead of decoded text.
+
+The router maps these options to protobuf `ResponseOptions`. It uses
+`output_logprobs` with either a top-N or `logprob_token_ids` candidate
+selection, and `prompt_logprobs` with its prompt candidate selection.
+
+**Response fields**
+
+- The router builds OpenAI `logprobs` for each sequence with `tokens`,
+  `token_logprobs`, `top_logprobs`, and `text_offset`. It clamps `-inf` to
+  `-9999` and represents the first prompt position as `null`. With
+  `logprob_token_ids`, a sampled token outside the selection still has a
+  scalar logprob and is omitted from `top_logprobs`.
+- In non-streaming responses, an explicit `prompt_logprobs` request fills
+  `choices[].prompt_logprobs` independently of `logprobs` and `echo`,
+  matching vLLM. The array has one entry per prompt position. The first
+  entry is `null`, and each later entry maps token IDs to
+  `{logprob, rank, decoded_token}`.
+- With `echo`, the response prefixes the prompt text and shifts
+  `text_offset` accordingly. If the request also includes `logprobs`,
+  prompt entries precede generated entries in `choices[].logprobs`. With
+  `echo` and no `logprobs` request, `choices[].logprobs` stays `null`.
+  Without `echo`, it contains only generated entries, with offsets relative
+  to the generated text.
+- With `echo` and `max_tokens: 0`, the router returns only the prompt and
+  discards the one token the engine generates. The router reports empty
+  `token_ids` and 0 completion tokens. vLLM HTTP reports the hidden
+  generated token and counts it as 1 completion token.
+
+P/D decode already shares the regular pool's response code, including
+per-sequence logprob accumulation. Enabling logprobs and echo for P/D
+requires passing the completion options through P/D preparation and
+removing the current guard.
+
+#### Rejected inputs
+
+The router returns HTTP `400` for `suffix`, `best_of`, `n > 1`,
+`json_schema`, `return_hidden_states`, and `documents`, which the chat
+request shape cannot express. Negative prompt IDs and unknown passthrough
+keys also return HTTP `400`.
 
 ## Pool Behavior
 
