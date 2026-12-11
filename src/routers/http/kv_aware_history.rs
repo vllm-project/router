@@ -45,8 +45,10 @@ impl KvAwareHistoryHook {
             return None;
         }
         let echo = match (pool, request.grpc_request()) {
-            (Some(_), Some(GrpcRequestRef::Completion(request)))
-                if completion_history_input(request) =>
+            (Some(pool), Some(GrpcRequestRef::Completion(request)))
+                if completion_history_input(request)
+                    && (pool == WorkerPoolKind::Http
+                        || matches!(request.prompt, PromptInput::IntArray(_))) =>
             {
                 request.echo
             }
@@ -94,13 +96,8 @@ impl HistoryCapture {
         fallback.is_none().then_some(self)
     }
 
-    pub(super) fn request(
-        &self,
-        lora_name: Option<&str>,
-        cache_salt: Option<&str>,
-    ) -> Option<&CompletionHistoryRequest> {
-        // Same allocation guard as capture; the policy owns history eligibility.
-        (lora_name.is_none() && cache_salt.is_none()).then_some(&self.request)
+    pub(super) fn request(&self) -> &CompletionHistoryRequest {
+        &self.request
     }
 
     // Only the actual policy selection can mint the observation for an attempt.
@@ -287,6 +284,31 @@ impl HistoryOutput {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_capture_limits_grpc_to_token_ids() {
+        use crate::policies::KvAwarePolicy;
+        use serde_json::json;
+
+        for (case, pool, prompt, expected) in [
+            ("HTTP text", WorkerPoolKind::Http, json!("prompt"), true),
+            ("HTTP IDs", WorkerPoolKind::Http, json!([1, 2]), true),
+            ("gRPC IDs", WorkerPoolKind::Grpc, json!([1, 2]), true),
+            ("gRPC text", WorkerPoolKind::Grpc, json!("prompt"), false),
+        ] {
+            let request: CompletionRequest =
+                serde_json::from_value(json!({"model": "model", "prompt": prompt})).unwrap();
+            let capture = KvAwareHistoryHook::capture(
+                true,
+                Some(pool),
+                &request,
+                Some("model"),
+                || Arc::new(KvAwarePolicy::default()),
+                Vec::new,
+            );
+            assert_eq!(capture.is_some(), expected, "{case}");
+        }
+    }
 
     #[test]
     fn completion_stream_load_and_history_end_independently() {

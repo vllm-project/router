@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -50,14 +50,11 @@ pub struct CompletionHistoryRequest {
 
 impl CompletionHistoryRequest {
     fn registration_id(&self, worker: &dyn Worker, binding: &TargetBinding) -> Option<u64> {
-        (self.registrations.contains(&binding.registration_id) && binding.is_history_worker(worker))
-            .then_some(binding.registration_id)
+        let history = binding.history.as_ref()?;
+        (self.registrations.contains(&history.id) && binding.is_history_worker(worker))
+            .then_some(history.id)
     }
 }
-
-// Process-wide identity, allocated for every registration including load-only
-// targets. Never reuse an ID: even unreachable overflow fails closed.
-static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(1);
 
 /// Exact prompt sequences rendered by each HTTP backend. DP ranks share their
 /// base URL's input; separate prompts in a batch never form one prefix chain.
@@ -1313,34 +1310,50 @@ struct EmptyMatchProvider;
 
 impl TieredMatchProvider for EmptyMatchProvider {}
 
+struct HistoryRegistration {
+    id: u64,
+    // Keep this allocation's address from being recycled.
+    worker: Weak<dyn Worker>,
+    current: Arc<dyn RegistrationCurrent>,
+}
+
+impl HistoryRegistration {
+    fn new(worker: &Arc<dyn Worker>, current: Arc<dyn RegistrationCurrent>) -> Self {
+        // Process-wide and never reused, including on re-registration of the same Worker.
+        static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT_REGISTRATION
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("registration identity exhausted"),
+            worker: Arc::downgrade(worker),
+            current,
+        }
+    }
+}
+
 struct TargetBinding {
     target: RoutableTarget,
     // Policy-local lifecycle fence used by selection and affinity.
     generation: u64,
-    // Process-wide registration identity used by advisory history.
-    registration_id: u64,
     cache_key: Option<CacheKey>,
     matches: Arc<dyn TieredMatchProvider>,
     shared_prefix: Option<SharedPrefixLookup>,
     block_size: u32,
-    history_worker: Option<std::sync::Weak<dyn Worker>>,
-    history_current: Option<Arc<dyn RegistrationCurrent>>,
+    history: Option<HistoryRegistration>,
 }
 
 impl TargetBinding {
     fn is_history_worker(&self, worker: &dyn Worker) -> bool {
-        // Keep this allocation's address from being recycled. Registration ID
-        // additionally fences re-registration of the same Worker object.
-        self.history_worker
-            .as_ref()
-            .is_some_and(|registered| std::ptr::addr_eq(registered.as_ptr(), worker))
-            && self.history_registration_current()
+        self.history.as_ref().is_some_and(|history| {
+            std::ptr::addr_eq(history.worker.as_ptr(), worker)
+                && history.current.current(self.target.dp_rank)
+        })
     }
 
     fn history_registration_current(&self) -> bool {
-        self.history_current
+        self.history
             .as_ref()
-            .is_some_and(|owner| owner.current(self.target.dp_rank))
+            .is_some_and(|history| history.current.current(self.target.dp_rank))
     }
 }
 
@@ -1703,7 +1716,7 @@ impl KvAwarePolicy {
             .targets
             .get(worker.url())
             .filter(|b| b.is_history_worker(worker))
-            .map(|b| (b.registration_id, b.block_size))
+            .and_then(|b| Some((b.history.as_ref()?.id, b.block_size)))
         else {
             return 0;
         };
@@ -1721,6 +1734,7 @@ impl KvAwarePolicy {
             .iter()
             .filter_map(|worker| {
                 let b = self.targets.get(worker.url())?;
+                let history = b.history.as_ref()?;
                 (worker.worker_type() == crate::core::WorkerType::Regular
                     && worker.dp_rank().is_none()
                     && b.target.dp_rank == 0
@@ -1728,7 +1742,7 @@ impl KvAwarePolicy {
                     && requested_model != worker.base_url()
                     && requested_model != worker.url()
                     && b.cache_key.as_ref()?.model.as_ref() == requested_model)
-                    .then_some(b.registration_id)
+                    .then_some(history.id)
             })
             .collect();
         self.completion_history.get_or_init(Default::default);
@@ -1744,7 +1758,7 @@ impl KvAwarePolicy {
         let Some(store) = self.completion_history.get() else {
             return;
         };
-        if binding.registration_id == observation.registration_id
+        if binding.history.as_ref().map(|history| history.id) == Some(observation.registration_id)
             && binding.is_history_worker(worker)
         {
             store.insert(observation, binding.block_size, Instant::now());
@@ -1796,14 +1810,7 @@ impl KvAwarePolicy {
     }
 
     pub fn register_target(&self, worker_url: impl Into<String>, target: RoutableTarget) {
-        self.register_binding(
-            worker_url.into(),
-            target,
-            None,
-            self.matches.clone(),
-            None,
-            None,
-        );
+        self.register_binding(worker_url.into(), target, None, self.matches.clone(), None);
     }
 
     pub fn register_target_with_cache_identity(
@@ -1813,14 +1820,7 @@ impl KvAwarePolicy {
         cache_key: CacheKey,
         matches: Arc<dyn TieredMatchProvider>,
     ) {
-        self.register_binding(
-            worker_url.into(),
-            target,
-            Some(cache_key),
-            matches,
-            None,
-            None,
-        );
+        self.register_binding(worker_url.into(), target, Some(cache_key), matches, None);
     }
 
     fn register_binding(
@@ -1829,8 +1829,7 @@ impl KvAwarePolicy {
         target: RoutableTarget,
         cache_key: Option<CacheKey>,
         matches: Arc<dyn TieredMatchProvider>,
-        history_worker: Option<std::sync::Weak<dyn Worker>>,
-        history_current: Option<Arc<dyn RegistrationCurrent>>,
+        history: Option<HistoryRegistration>,
     ) {
         let block_size = cache_key
             .as_ref()
@@ -1844,60 +1843,40 @@ impl KvAwarePolicy {
             Arc::new(TargetBinding {
                 target,
                 generation: self.next_generation.fetch_add(1, Ordering::AcqRel),
-                registration_id: NEXT_REGISTRATION
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-                    .expect("registration identity exhausted"),
                 cache_key,
                 matches,
                 shared_prefix,
                 block_size,
-                history_worker,
-                history_current,
+                history,
             }),
         );
-        if let (Some(old), Some(history)) = (old, self.completion_history.get()) {
-            history.remove_registration(old.registration_id);
+        if let Some(old) = old {
+            self.remove_target_history(&old);
         }
     }
 
-    fn register_worker_binding(
-        &self,
-        worker: &dyn Worker,
-        info: Option<&WorkerKvInfo>,
-        matches: Option<Arc<dyn TieredMatchProvider>>,
-        history_worker: Option<std::sync::Weak<dyn Worker>>,
-        history_current: Option<Arc<dyn RegistrationCurrent>>,
-    ) {
-        let target = RoutableTarget {
+    fn remove_target_history(&self, binding: &TargetBinding) {
+        if let (Some(registration), Some(store)) = (&binding.history, self.completion_history.get())
+        {
+            store.remove_registration(registration.id);
+        }
+    }
+
+    fn worker_target(worker: &dyn Worker, info: Option<&WorkerKvInfo>) -> RoutableTarget {
+        RoutableTarget {
             instance_id: Arc::from(
                 info.map(|info| info.instance_id.as_str())
                     .filter(|id| !id.is_empty())
                     .unwrap_or_else(|| worker.base_url()),
             ),
             dp_rank: worker.dp_rank().unwrap_or(0) as u32,
-        };
-        let (cache_key, matches) = match (info.and_then(|info| info.cache_key.clone()), matches) {
-            (Some(cache_key), Some(matches)) => (Some(cache_key), matches),
-            _ => (None, self.matches.clone()),
-        };
-        let history_worker = cache_key.as_ref().and(history_worker);
-        let history_current = cache_key.as_ref().and(history_current);
-        self.register_binding(
-            worker.url().to_owned(),
-            target,
-            cache_key,
-            matches,
-            history_worker,
-            history_current,
-        );
+        }
     }
 
     pub fn unregister_target(&self, worker_url: &str) {
         let _guard = self.selection_lock.lock();
         if let Some((_, binding)) = self.targets.remove(worker_url) {
-            if let Some(history) = self.completion_history.get() {
-                history.remove_registration(binding.registration_id);
-            }
+            self.remove_target_history(&binding);
             if let Some(slot_manager) = &self.slot_manager {
                 slot_manager.unregister_target(&binding.target);
             }
@@ -1953,18 +1932,13 @@ impl KvAwarePolicy {
             .map(|entry| WorkerBinding::Registered(entry.value().clone()))
             .unwrap_or_else(|| {
                 WorkerBinding::Unregistered(TargetBinding {
-                    target: RoutableTarget {
-                        instance_id: Arc::from(worker.base_url()),
-                        dp_rank: worker.dp_rank().unwrap_or(0) as u32,
-                    },
+                    target: Self::worker_target(worker, None),
                     generation: 0,
-                    registration_id: 0,
                     cache_key: None,
                     matches: self.matches.clone(),
                     shared_prefix: None,
                     block_size: self.params.block_size,
-                    history_worker: None,
-                    history_current: None,
+                    history: None,
                 })
             })
     }
@@ -3095,14 +3069,22 @@ impl KvAwareOps for KvAwarePolicy {
         matches: Option<Arc<dyn TieredMatchProvider>>,
         current: Option<Arc<dyn RegistrationCurrent>>,
     ) {
-        self.register_worker_binding(
-            worker.as_ref(),
-            info,
-            matches,
-            info.is_some_and(|i| i.ranks.as_slice() == [0])
-                .then(|| Arc::downgrade(worker)),
-            current,
-        );
+        let target = Self::worker_target(worker.as_ref(), info);
+        match (info.and_then(|info| info.cache_key.clone()), matches) {
+            (Some(cache_key), Some(matches)) => {
+                let history = current
+                    .filter(|_| info.is_some_and(|info| info.ranks.as_slice() == [0]))
+                    .map(|owner| HistoryRegistration::new(worker, owner));
+                self.register_binding(
+                    worker.url().to_owned(),
+                    target,
+                    Some(cache_key),
+                    matches,
+                    history,
+                );
+            }
+            _ => self.register_target(worker.url(), target),
+        }
     }
 
     fn capture_completion_history(
@@ -3384,7 +3366,13 @@ impl KvAwareOps for KvAwarePolicy {
         info: Option<&WorkerKvInfo>,
         matches: Option<Arc<dyn TieredMatchProvider>>,
     ) {
-        self.register_worker_binding(worker, info, matches, None, None);
+        let target = Self::worker_target(worker, info);
+        match (info.and_then(|info| info.cache_key.clone()), matches) {
+            (Some(cache_key), Some(matches)) => {
+                self.register_target_with_cache_identity(worker.url(), target, cache_key, matches);
+            }
+            _ => self.register_target(worker.url(), target),
+        }
     }
 
     fn unregister_worker(&self, worker_url: &str) {
@@ -3604,15 +3592,7 @@ mod tests {
             let provider = Arc::new(Counted(Arc::new(source), AtomicUsize::new(0)));
             policy.register_history_worker(
                 worker,
-                Some(&WorkerKvInfo {
-                    instance_id: target.instance_id.to_string(),
-                    ranks: vec![0],
-                    cache_key: Some(CacheKey {
-                        model: "model".into(),
-                        block_size: 16,
-                    }),
-                    ..Default::default()
-                }),
+                Some(&history_worker_info(&target.instance_id, 16)),
                 Some(provider.clone()),
                 Some(current_registration()),
             );
@@ -5152,6 +5132,77 @@ mod tests {
         }
     }
 
+    fn history_worker_info(instance_id: &str, block_size: u32) -> WorkerKvInfo {
+        WorkerKvInfo {
+            instance_id: instance_id.into(),
+            ranks: vec![0],
+            cache_key: Some(CacheKey {
+                model: "model".into(),
+                block_size,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn register_empty_history_worker(
+        policy: &KvAwarePolicy,
+        worker: &Arc<dyn Worker>,
+        target: &RoutableTarget,
+        block_size: u32,
+    ) -> Arc<SourceBinding> {
+        let source = Arc::new(full_binding(target.clone(), block_size));
+        source.begin_empty(0);
+        policy.register_history_worker(
+            worker,
+            Some(&history_worker_info(&target.instance_id, block_size)),
+            Some(source.clone()),
+            Some(current_registration()),
+        );
+        source
+    }
+
+    // One explicit attempt on an already-registered worker; callers that need
+    // late output keep this observation and choose when to commit it.
+    fn history_attempt_for_worker(
+        policy: &KvAwarePolicy,
+        workers: &[Arc<dyn Worker>],
+        tokens: KvRequestTokens<'_>,
+        request: &CompletionHistoryRequest,
+        index: usize,
+    ) -> (KvSelectionReceipt, HistoryObservation) {
+        let excluded: Vec<_> = workers
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .map(|(_, worker)| worker.url().to_owned())
+            .collect();
+        let (receipt, observation) = policy
+            .select_with_history(
+                workers,
+                tokens,
+                None,
+                Some(request),
+                SelectionIdentity::default(),
+                &excluded,
+            )
+            .unwrap();
+        assert_eq!(receipt.worker_index, index);
+        (receipt, observation.unwrap())
+    }
+
+    fn seed_history(
+        policy: &KvAwarePolicy,
+        workers: &[Arc<dyn Worker>],
+        tokens: KvRequestTokens<'_>,
+        request: &CompletionHistoryRequest,
+        index: usize,
+    ) {
+        let (receipt, observation) =
+            history_attempt_for_worker(policy, workers, tokens, request, index);
+        policy.observe_completion_milestone(workers[index].as_ref(), observation);
+        release_receipt(workers, &receipt);
+    }
+
     fn completion_history_fixture() -> (KvAwarePolicy, Vec<Arc<dyn Worker>>, WorkerTokenInputs) {
         completion_history_fixture_with_block_size(2)
     }
@@ -5169,22 +5220,7 @@ mod tests {
             // One incumbent per worker keeps the cost positive so FirstPicker
             // makes a deterministic baseline before the advisory tie-break.
             worker.increment_load();
-            let source = Arc::new(full_binding(target(worker.url(), 0), block_size));
-            source.begin_empty(0);
-            policy.register_history_worker(
-                worker,
-                Some(&WorkerKvInfo {
-                    instance_id: worker.url().to_owned(),
-                    ranks: vec![0],
-                    cache_key: Some(CacheKey {
-                        model: Arc::from("model"),
-                        block_size,
-                    }),
-                    ..WorkerKvInfo::default()
-                }),
-                Some(source),
-                Some(current_registration()),
-            );
+            register_empty_history_worker(&policy, worker, &target(worker.url(), 0), block_size);
             inputs.insert(
                 worker.base_url().to_owned(),
                 Arc::from(vec![if index == 0 {
@@ -5216,10 +5252,13 @@ mod tests {
                 .unwrap()
         };
         for index in 0..2 {
-            let (seed, observation) = select(&[workers[1 - index].url().to_owned()]);
-            assert_eq!(seed.worker_index, index);
-            policy.observe_completion_milestone(workers[index].as_ref(), observation.unwrap());
-            release_receipt(&workers, &seed);
+            seed_history(
+                &policy,
+                &workers,
+                KvRequestTokens::PerWorker(&inputs),
+                &request,
+                index,
+            );
         }
 
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -5259,19 +5298,7 @@ mod tests {
             .unwrap();
         let tokens = KvRequestTokens::PerWorker(&inputs);
         let exclude_first = [workers[0].url().to_owned()];
-        let (seed, observation) = ops
-            .select_with_history(
-                &workers,
-                tokens,
-                None,
-                Some(&request),
-                SelectionIdentity::default(),
-                &exclude_first,
-            )
-            .unwrap();
-        assert_eq!(seed.worker_index, 1);
-        ops.observe_completion_milestone(workers[1].as_ref(), observation.unwrap());
-        release_receipt(&workers, &seed);
+        seed_history(&policy, &workers, tokens, &request, 1);
         let (receipt, observation) = ops
             .select_with_history(
                 &workers,
@@ -5465,15 +5492,10 @@ mod tests {
         });
         policy.register_history_worker(
             &workers[0],
-            Some(&WorkerKvInfo {
-                instance_id: workers[0].url().to_owned(),
-                ranks: vec![0],
-                cache_key: policy
-                    .binding_for_worker(workers[0].as_ref())
-                    .cache_key
-                    .clone(),
-                ..WorkerKvInfo::default()
-            }),
+            Some(&history_worker_info(
+                &binding.target.instance_id,
+                binding.block_size,
+            )),
             Some(provider.clone()),
             Some(provider.clone()),
         );
@@ -5492,15 +5514,10 @@ mod tests {
                 )
                 .unwrap()
         };
-        let (receipt, late) = select(&policy, &[workers[1].url().to_owned()]);
-        assert_eq!(receipt.worker_index, 0);
-        let late = late.unwrap();
+        let tokens = KvRequestTokens::PerWorker(&inputs);
+        let (receipt, late) = history_attempt_for_worker(&policy, &workers, tokens, &request, 0);
         release_receipt(&workers, &receipt);
-
-        let (receipt, seed) = select(&policy, &[workers[0].url().to_owned()]);
-        assert_eq!(receipt.worker_index, 1);
-        policy.observe_completion_milestone(workers[1].as_ref(), seed.unwrap());
-        release_receipt(&workers, &receipt);
+        seed_history(&policy, &workers, tokens, &request, 1);
 
         let (receipt, _) = select(&policy, &[]);
         assert_eq!(receipt.worker_index, 1);
@@ -5533,18 +5550,13 @@ mod tests {
         let request = policy
             .capture_completion_history(&workers, "model")
             .unwrap();
-        let (receipt, observation) = policy
-            .select_with_context(
-                &workers,
-                QualifiedKvInput {
-                    tokens: KvRequestTokens::PerWorker(&inputs),
-                    eligibility: None,
-                },
-                SelectionIdentity::default(),
-                &[workers[0].url().to_owned()],
-                Some(&request),
-            )
-            .unwrap();
+        let (receipt, observation) = history_attempt_for_worker(
+            &policy,
+            &workers,
+            KvRequestTokens::PerWorker(&inputs),
+            &request,
+            1,
+        );
         release_receipt(&workers, &receipt);
         // Identical local generations and the same Worker object in another
         // policy do not make that policy the origin of this capture or ticket.
@@ -5555,17 +5567,7 @@ mod tests {
         }
         for worker in &workers {
             let binding = policy.binding_for_worker(worker.as_ref());
-            other.register_history_worker(
-                worker,
-                Some(&WorkerKvInfo {
-                    instance_id: binding.target.instance_id.to_string(),
-                    ranks: vec![0],
-                    cache_key: binding.cache_key.clone(),
-                    ..WorkerKvInfo::default()
-                }),
-                Some(Arc::new(EmptyMatchProvider)),
-                Some(current_registration()),
-            );
+            register_empty_history_worker(&other, worker, &binding.target, binding.block_size);
             assert_eq!(
                 other.binding_for_worker(worker.as_ref()).generation,
                 binding.generation,
@@ -5584,7 +5586,7 @@ mod tests {
                 &policy.binding_for_worker(workers[0].as_ref())
             )
             .is_none());
-        other.observe_completion_milestone(workers[1].as_ref(), observation.unwrap());
+        other.observe_completion_milestone(workers[1].as_ref(), observation);
         assert_eq!(
             other.observed_completion_prefix(workers[1].as_ref(), &[1, 2, 3, 4]),
             0
@@ -5597,21 +5599,13 @@ mod tests {
         let request = policy
             .capture_completion_history(&workers, "model")
             .unwrap();
-        let input = QualifiedKvInput {
-            tokens: KvRequestTokens::PerWorker(&inputs),
-            eligibility: None,
-        };
-        let (seed, observation) = policy
-            .select_with_context(
-                &workers,
-                input,
-                SelectionIdentity::default(),
-                &[workers[0].url().to_owned()],
-                Some(&request),
-            )
-            .unwrap();
-        policy.observe_completion_milestone(workers[1].as_ref(), observation.unwrap());
-        release_receipt(&workers, &seed);
+        seed_history(
+            &policy,
+            &workers,
+            KvRequestTokens::PerWorker(&inputs),
+            &request,
+            1,
+        );
         // Missing qualification, batch inputs, and wrong request model cannot
         // produce observations, even if their generation has stored history.
         let wrong_model = policy
@@ -5784,15 +5778,7 @@ mod tests {
             worker.increment_load();
             policy.register_history_worker(
                 worker,
-                Some(&WorkerKvInfo {
-                    instance_id: worker.url().into(),
-                    ranks: vec![0],
-                    cache_key: Some(CacheKey {
-                        model: Arc::from("model"),
-                        block_size: 16,
-                    }),
-                    ..Default::default()
-                }),
+                Some(&history_worker_info(worker.url(), 16)),
                 Some(matches.clone()),
                 Some(current_registration()),
             );
@@ -5896,17 +5882,7 @@ mod tests {
             tokens: KvRequestTokens::PerWorker(&inputs),
             eligibility: None,
         };
-        let (seed, observation) = policy
-            .select_with_context(
-                &workers,
-                input,
-                SelectionIdentity::default(),
-                &[workers[0].url().to_owned()],
-                Some(&request),
-            )
-            .unwrap();
-        policy.observe_completion_milestone(workers[1].as_ref(), observation.unwrap());
-        release_receipt(&workers, &seed);
+        seed_history(&policy, &workers, input.tokens, &request, 1);
         let key = affinity_key("history-cannot-rebind");
         let bound = policy
             .select_worker_with_qualified_inputs(
@@ -5997,12 +5973,10 @@ mod tests {
             };
             policy.register_history_worker(
                 &workers[0],
-                Some(&WorkerKvInfo {
-                    instance_id: binding.target.instance_id.to_string(),
-                    ranks: vec![0],
-                    cache_key: binding.cache_key.clone(),
-                    ..WorkerKvInfo::default()
-                }),
+                Some(&history_worker_info(
+                    &binding.target.instance_id,
+                    binding.block_size,
+                )),
                 Some(provider),
                 Some(current_registration()),
             );
@@ -6043,18 +6017,7 @@ mod tests {
             eligibility: None,
         };
         for target in 0..2 {
-            let (receipt, observation) = policy
-                .select_with_context(
-                    &workers,
-                    input,
-                    SelectionIdentity::default(),
-                    &[workers[1 - target].url().to_owned()],
-                    Some(&captured),
-                )
-                .unwrap();
-            assert_eq!(receipt.worker_index, target);
-            policy.observe_completion_milestone(workers[target].as_ref(), observation.unwrap());
-            release_receipt(&workers, &receipt);
+            seed_history(&policy, &workers, input.tokens, &captured, target);
         }
         for excluded in [None, Some(0), Some(1)] {
             let excluded_urls = excluded
@@ -6197,15 +6160,8 @@ mod tests {
         };
         let mut pending = Vec::new();
         for index in 0..2 {
-            let (receipt, observation) = policy
-                .select_with_context(
-                    &workers,
-                    input,
-                    SelectionIdentity::default(),
-                    &[workers[1 - index].url().to_owned()],
-                    Some(&captured),
-                )
-                .unwrap();
+            let (receipt, observation) =
+                history_attempt_for_worker(&policy, &workers, input.tokens, &captured, index);
             let binding = policy.targets.get(workers[index].url()).unwrap().clone();
             let registration_id = captured
                 .registration_id(workers[index].as_ref(), &binding)
@@ -6215,7 +6171,7 @@ mod tests {
                 workers[index].as_ref(),
                 HistoryObservation::new(registration_id, &[1, 2, 3, 4]),
             );
-            pending.push((observation.unwrap(), binding));
+            pending.push((observation, binding));
             release_receipt(&workers, &receipt);
         }
         // A same-URL replacement cannot donate the old Worker's zero-credit
@@ -6253,22 +6209,30 @@ mod tests {
             .render()
             .contains("reason=\"missing_evidence\""));
         let (old_observation, old_binding) = pending.remove(0);
+        let old_id = old_binding.history.as_ref().unwrap().id;
+        let store = policy.completion_history.get().unwrap();
+        assert!(store
+            .match_prefix(
+                old_id,
+                &[1, 2, 3, 4],
+                old_binding.block_size,
+                Instant::now()
+            )
+            .is_some());
         policy.unregister_target(workers[0].url());
-        let source = Arc::new(full_binding(
-            old_binding.target.clone(),
-            old_binding.block_size,
-        ));
-        source.begin_empty(0);
-        policy.register_history_worker(
+        assert!(store
+            .match_prefix(
+                old_id,
+                &[1, 2, 3, 4],
+                old_binding.block_size,
+                Instant::now()
+            )
+            .is_none());
+        register_empty_history_worker(
+            &policy,
             &workers[0],
-            Some(&WorkerKvInfo {
-                instance_id: old_binding.target.instance_id.to_string(),
-                ranks: vec![0],
-                cache_key: old_binding.cache_key.clone(),
-                ..WorkerKvInfo::default()
-            }),
-            Some(source),
-            Some(current_registration()),
+            &old_binding.target,
+            old_binding.block_size,
         );
         policy.observe_completion_milestone(workers[0].as_ref(), old_observation);
         let new_binding = policy.targets.get(workers[0].url()).unwrap().clone();
@@ -6281,7 +6245,7 @@ mod tests {
                 .get()
                 .unwrap()
                 .match_prefix(
-                    old_binding.registration_id,
+                    old_id,
                     &inputs[workers[0].base_url()][0],
                     new_binding.block_size,
                     Instant::now(),
@@ -6294,7 +6258,7 @@ mod tests {
             .get()
             .unwrap()
             .match_prefix(
-                new_binding.registration_id,
+                new_binding.history.as_ref().unwrap().id,
                 &[1, 2, 3, 4],
                 new_binding.block_size,
                 Instant::now()
@@ -6325,18 +6289,18 @@ mod tests {
         assert!(captured
             .registration_id(workers[1].as_ref(), &peer)
             .is_some());
+        let peer_registration_id = peer.history.as_ref().unwrap().id;
         assert!(policy
             .completion_history
             .get()
             .unwrap()
             .match_prefix(
-                peer.registration_id,
+                peer_registration_id,
                 &[1, 2, 3, 4],
                 peer.block_size,
                 Instant::now()
             )
             .is_some());
-        let peer_registration_id = peer.registration_id;
         drop(peer);
         let replaced_workers = vec![workers[0].clone(), replacement.clone()];
         let fresh = policy
@@ -6382,6 +6346,48 @@ mod tests {
             .unwrap();
         assert_eq!(receipt.worker_index, 1);
         release_receipt(&workers, &receipt);
+
+        // Ordinary registration still clears the old history without an
+        // explicit unregister, even when it keeps the target and provider.
+        let peer = policy.binding_for_worker(workers[1].as_ref());
+        policy.register_worker(
+            workers[1].as_ref(),
+            Some(&history_worker_info(
+                &peer.target.instance_id,
+                peer.block_size,
+            )),
+            Some(peer.matches.clone()),
+        );
+        assert!(store
+            .match_prefix(
+                peer_registration_id,
+                &[1, 2, 3, 4],
+                peer.block_size,
+                Instant::now()
+            )
+            .is_none());
+        assert!(policy
+            .binding_for_worker(workers[1].as_ref())
+            .history
+            .is_none());
+        let (receipt, observation) = policy
+            .select_with_context(
+                &workers,
+                input,
+                SelectionIdentity::default(),
+                &[workers[0].url().to_owned()],
+                Some(&captured),
+            )
+            .unwrap();
+        assert_eq!(receipt.worker_index, 1);
+        assert_eq!(receipt.new_prefill_tokens, 4);
+        assert!(observation.is_none());
+        release_receipt(&workers, &receipt);
+        assert_eq!(
+            policy.load.sample(&receipt.decision.target),
+            LoadSample::default()
+        );
+        assert_eq!(workers[1].load(), 1);
     }
 
     #[test]
@@ -7246,26 +7252,11 @@ mod tests {
             revocations: AtomicUsize::new(0),
         });
         policy.load = load.clone();
-        let sources = targets
-            .clone()
-            .map(|target| Arc::new(full_binding(target, 16)));
-        for ((worker, target), source) in workers.iter().zip(&targets).zip(&sources) {
-            source.begin_empty(0);
-            policy.register_history_worker(
-                worker,
-                Some(&WorkerKvInfo {
-                    instance_id: target.instance_id.to_string(),
-                    ranks: vec![target.dp_rank],
-                    cache_key: Some(CacheKey {
-                        model: "model".into(),
-                        block_size: 16,
-                    }),
-                    ..Default::default()
-                }),
-                Some(source.clone()),
-                Some(current_registration()),
-            );
-        }
+        let sources: Vec<_> = workers
+            .iter()
+            .zip(&targets)
+            .map(|(worker, target)| register_empty_history_worker(&policy, worker, target, 16))
+            .collect();
         let prompt = [42; 33];
         let inputs = WorkerTokenInputs::from_iter(
             workers
@@ -7340,7 +7331,11 @@ mod tests {
                 "{case}"
             );
             let after = policy.binding_for_worker(workers[revoke].as_ref());
-            assert_eq!(after.registration_id, before.registration_id, "{case}");
+            assert_eq!(
+                after.history.as_ref().unwrap().id,
+                before.history.as_ref().unwrap().id,
+                "{case}"
+            );
             assert_eq!(after.generation, before.generation, "{case}");
             assert!(after.history_registration_current(), "{case}");
             let rendered = recorder.handle().render();
@@ -7354,7 +7349,10 @@ mod tests {
                 observation.unwrap().registration_id,
                 policy
                     .binding_for_worker(workers[expected].as_ref())
-                    .registration_id,
+                    .history
+                    .as_ref()
+                    .unwrap()
+                    .id,
                 "{case}"
             );
             if observe && revoke != expected {

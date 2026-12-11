@@ -295,13 +295,7 @@ Use `vllm_router_kv_route_outcomes_total` to see which attempts contributed to t
 
 ## Optional prefix history
 
-This is a default-off, unmeasured experiment; real-Worker APC, TTFT and throughput benefits have not been established. Add `--kv-aware-completion-history` to a Regular `--policy kv_aware --router-temperature 0` invocation. With no usable session binding or positive event credit, a recently observed whole-block token prefix can break a load tie. History cannot override the ordinary choice if any eligible worker's zero-credit lookup cannot be confirmed or its evidence has been invalidated.
-
-A hint expires 60 seconds after its latest successful output observation; reads do not refresh it, but a new successful observation may. Removal/clear within an active registration does not yet invalidate these hints. This is a preference, not evidence that KV is still resident.
-
-When session affinity is enabled and the request carries a usable session identity, a history-assisted pick creates the ordinary session binding, subject to the same capacity limits. The bounded `vllm_router_history_decisions_total{phase,reason}` counter distinguishes history overrides from eligible ordinary picks; it is not a worker APC-hit counter.
-
-It requires a registered single-rank worker with a verified model, block size and KV source, and one eligible prompt with backend-effective IDs. HTTP workers support single-prompt Completion and Chat through the existing input preparation; gRPC workers support token-ID Completion. History is recorded only after verified generated output; HTTP echo or compressed responses are forwarded without training history. Responses, native generation and gRPC Chat keep ordinary routing without history.
+`--kv-aware-completion-history` is off by default and experimental; APC, TTFT and throughput benefits have not been measured. Enable it on a Regular `--policy kv_aware --router-temperature 0` Router to prefer a worker that recently produced output for the same token prefix when workers otherwise tie. It requires a current, usable KV event source: a confirmed zero match can use history, but a worker with no registered source cannot. HTTP workers support single-prompt Completion and qualified Chat through existing input preparation; gRPC workers support token-ID Completion. Other requests keep ordinary routing. Hints expire 60 seconds after the latest qualifying generated-output observation and do not guarantee that KV is still cached.
 
 ## Troubleshooting
 
@@ -315,6 +309,18 @@ It requires a registered single-rank worker with a verified model, block size an
 | Worker reports `Address already in use` | Check HTTP, gRPC, event and connector ports. Reserve separate ranges for DP ranks. |
 | Worker or Router restarted | If you set a worker topic manually, generate a fresh one on worker restart and update `--kv-event-topic` for static sources. Router uses the available replay history on restart. |
 | Decode has no remote read | Check whether the prompt was already cached on Decode, the connector and role settings, and Decode's transfer log. |
+
+For history, inspect `vllm_router_history_decisions_total{phase="regular_history",reason}`. It counts policy selection decisions/attempts, not distinct user requests or worker APC hits.
+
+| History reason | Meaning |
+| --- | --- |
+| `override` | A history hint changed the ordinary worker pick. |
+| `eligible_ordinary` | The ordinary worker already has an equal-longest eligible history match. |
+| `no_overlap` | None of the tied candidates has a matching history prefix. |
+| `no_tie` | Fewer than two candidates meet the exact cost/component tie conditions. |
+| `positive_credit` | A feasible candidate has positive event-backed credit, which takes precedence over history. |
+| `missing_evidence` | No usable history input/registration, or a required zero-credit read is unknown, invalidated or cannot be pinned. |
+| `session_binding` | An existing usable session binding takes precedence over history. |
 
 ## Router options
 

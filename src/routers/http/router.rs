@@ -484,8 +484,8 @@ impl Router {
             && ctx.router_config.regular_history_support().is_ok();
         if kv_aware_completion_history {
             match pool_kind {
-                Some(_) => info!("Prefix history enabled for eligible Regular requests"),
-                None => info!("Prefix history pending until a worker pool is resolved"),
+                Some(_) => info!("Completion history enabled for eligible Regular requests"),
+                None => info!("Completion history pending until a worker pool is resolved"),
             }
         }
         let pending_kv_supervisor = if kv_aware_ops(default_policy.as_ref()).is_some() {
@@ -1919,7 +1919,7 @@ impl Router {
                     affinity_key,
                 },
                 excluded_workers,
-                history.and_then(|capture| capture.request(lora_name, cache_salt)),
+                history.map(HistoryCapture::request),
             )?;
             let worker = available.get(receipt.worker_index)?.clone();
             let attempt = history.zip(observation).map(|(capture, observation)| {
@@ -4653,12 +4653,14 @@ mod tests {
         }
     }
 
-    async fn completion_response_fixture() -> CompletionResponseFixture {
+    async fn spawn_mock_http_worker(app: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
-            format!("http://{}", listener.local_addr().unwrap()),
-            WorkerType::Regular,
-        ));
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, server)
+    }
+
+    async fn completion_response_fixture() -> CompletionResponseFixture {
         let (captured, requests) = tokio::sync::mpsc::unbounded_channel();
         let (responses, pending) = tokio::sync::mpsc::unbounded_channel::<Response>();
         let pending = Arc::new(tokio::sync::Mutex::new(pending));
@@ -4677,7 +4679,8 @@ mod tests {
                     }
                 }),
             );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (url, server) = spawn_mock_http_worker(app).await;
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
         let mut router = create_test_kv_router();
         router.worker_registry.register(worker.clone());
         router.retry_config.max_retries = 0;
@@ -4692,7 +4695,7 @@ mod tests {
 
     #[tokio::test]
     async fn unauthenticated_metadata_does_not_register_a_provider() {
-        use crate::config::{PolicyConfig, RouterConfig};
+        use crate::config::RouterConfig;
         use axum::routing::get;
 
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -4712,17 +4715,9 @@ mod tests {
                     StatusCode::UNAUTHORIZED
                 }
             }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let worker = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (worker, server) = spawn_mock_http_worker(app).await;
         let config = RouterConfig {
-            policy: PolicyConfig::KvAware {
-                router_temperature: 0.0,
-                kv_penalty_host: 0.8,
-                kv_penalty_external: 0.6,
-                kv_penalty_disk: 0.3,
-                static_kv_event_sources: Default::default(),
-            },
+            policy: test_kv_policy_config(),
             worker_startup_timeout_secs: 5,
             ..Default::default()
         };
@@ -4753,6 +4748,169 @@ mod tests {
         assert!(requests
             .iter()
             .all(|(_, authorization)| authorization.is_none()));
+    }
+
+    #[tokio::test]
+    async fn completion_history_http_without_event_source_stays_ordinary() {
+        use crate::config::RouterConfig;
+        use crate::policies::LoadSample;
+        use axum::routing::get;
+        use serde_json::json;
+
+        let mut urls = Vec::new();
+        let mut servers = Vec::new();
+        let instances = ["no-source-a", "no-source-b"];
+        for instance in instances {
+            // Model and block metadata are available, but /kv_event_sources is unsupported.
+            let app = axum::Router::new()
+                .route("/health", get(|| async { "ok" }))
+                .route(
+                    "/v1/models",
+                    get(|| async { Json(json!({"data": [{"id": "model"}]})) }),
+                )
+                .route(
+                    "/get_server_info",
+                    get(move || async move {
+                        Json(json!({
+                            "model_id": "model", "block_size": 16, "instance_id": instance
+                        }))
+                    }),
+                );
+            let (url, server) = spawn_mock_http_worker(app).await;
+            urls.push(url);
+            servers.push(server);
+        }
+        let config = RouterConfig {
+            policy: test_kv_policy_config(),
+            kv_aware_completion_history: true,
+            worker_startup_timeout_secs: 5,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
+        );
+        let router = Router::new(urls.clone(), &ctx).await.unwrap();
+        assert!(router.kv_aware_completion_history);
+        let supervisor = router.kv_index_supervisor.as_ref().unwrap();
+        let request: CompletionRequest =
+            serde_json::from_value(json!({"model": "model", "prompt": vec![42; 33]})).unwrap();
+        let model = request.get_model();
+        let model_id = model.filter(|model| router.worker_registry.has_model(model));
+        let workers = router.available_workers(model_id);
+        assert_eq!(workers.len(), 2);
+        let policy = router.policy_for_model(model_id);
+        assert_eq!(policy.name(), "kv_aware");
+        let kv = kv_aware_policy(policy.as_ref()).unwrap();
+        for (url, instance) in urls.iter().zip(instances) {
+            let registration = supervisor.worker_registration_for_worker(url).unwrap();
+            assert!(registration.provider.is_none() && registration.current.is_none());
+            assert!(supervisor.match_provider_for_worker(url).is_none());
+            let worker = router.worker_registry.get_by_url(url).unwrap();
+            assert_eq!(
+                kv.target_for_worker(worker.as_ref()).instance_id.as_ref(),
+                instance
+            );
+        }
+        let pool = crate::backend::classify_worker_urls(&router.get_worker_urls()).unwrap();
+        assert_eq!(pool, Some(crate::backend::WorkerPoolKind::Http));
+        let history = KvAwareHistoryHook::capture(
+            router.kv_aware_completion_history,
+            pool,
+            &request,
+            model_id,
+            || policy.clone(),
+            || workers.clone(),
+        )
+        .unwrap()
+        .allow_cache_read(prepare_completion_route(&request, None).cache_read_fallback)
+        .unwrap();
+        let inputs = prepare_completion_direct_inputs(&request, &workers).unwrap();
+        assert!(
+            router
+                .kv_placement_eligibility(&workers, model, None, false)
+                .is_none(),
+            "both workers serve the requested base model"
+        );
+        let input = QualifiedKvInput {
+            tokens: KvRequestTokens::PerWorker(&inputs),
+            eligibility: None,
+        };
+        let slots = kv.slot_manager().unwrap();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        // Test both candidates' exact tie before allowing the production picker to break it.
+        for (excluded, expected) in [
+            (std::slice::from_ref(&urls[1]), Some(&urls[0])),
+            (std::slice::from_ref(&urls[0]), Some(&urls[1])),
+            (&[][..], None),
+        ] {
+            let (SelectedWorker { worker, kv_receipt }, attempt) =
+                metrics::with_local_recorder(&recorder, || {
+                    router.select_worker_for_model(
+                        model_id,
+                        &workers,
+                        None,
+                        None,
+                        input,
+                        Some(&history),
+                        None,
+                        None,
+                        None,
+                        excluded,
+                        None,
+                    )
+                })
+                .unwrap();
+            if let Some(expected) = expected {
+                assert_eq!(worker.url(), expected);
+            }
+            let (receipt, prediction) = kv_receipt.unwrap();
+            assert!(attempt.is_none() && prediction.is_none());
+            assert_eq!(receipt.new_prefill_tokens, 33);
+            assert_eq!(receipt.decision.cost, 33.0);
+            let components = receipt.decision.components;
+            assert_eq!((components.ptoken, components.batchsize), (33, 0));
+            let target = kv.target_for_worker(worker.as_ref());
+            assert_eq!(receipt.decision.target, target);
+            assert_eq!(worker.load(), 1);
+            let sample = slots.sample(&target);
+            assert_eq!(
+                (sample.active_prefill_tokens, sample.active_requests),
+                (33, 1)
+            );
+            drop(RequestLoadGuard::from_selection(
+                worker,
+                Some((receipt, prediction)),
+                true,
+            ));
+            for worker in &workers {
+                assert_eq!(worker.load(), 0);
+                assert_eq!(
+                    slots.sample(&kv.target_for_worker(worker.as_ref())),
+                    LoadSample::default()
+                );
+            }
+        }
+        let metrics = recorder.handle().render();
+        assert!(
+            metrics.lines().any(
+                |line| line.starts_with("vllm_router_history_decisions_total{")
+                    && line.contains("phase=\"regular_history\"")
+                    && line.contains("reason=\"missing_evidence\"")
+                    && line.ends_with(" 3")
+            ),
+            "{metrics}"
+        );
+        assert!(
+            !metrics.contains("reason=\"override\"")
+                && !metrics.contains("outcome=\"history_hint\"")
+        );
+        supervisor.shutdown();
+        if let Some(task) = &router._load_monitor_handle {
+            task.abort();
+        }
+        for server in servers {
+            server.abort();
+        }
     }
 
     #[tokio::test]
@@ -6409,11 +6567,8 @@ mod tests {
                     Json(serde_json::json!({"worker": worker_index, "choices": [choice]})).into_response()
                 }
             }));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            servers.push(tokio::spawn(async move {
-                axum::serve(listener, app).await.unwrap()
-            }));
+            let (url, server) = spawn_mock_http_worker(app).await;
+            servers.push(server);
             let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
             router.worker_registry.register(worker.clone());
             let policy = router.policy_registry.get_default_policy();
@@ -6891,12 +7046,7 @@ mod tests {
             let router = f.router.clone();
             tokio::spawn(async move {
                 router
-                    .route_typed_request(
-                        None,
-                        &completion_history_request(id, true, false),
-                        "/v1/completions",
-                        None,
-                    )
+                    .route_completion(None, &completion_history_request(id, true, false), None)
                     .await
             })
         };
@@ -7211,7 +7361,7 @@ mod tests {
             f.responses.send(upstream.body(Body::from(upstream_bytes.clone())).unwrap()).unwrap();
             let response = tokio::time::timeout(
                 Duration::from_secs(5),
-                f.router.route_typed_request(None, &request, "/v1/completions", None),
+                f.router.route_completion(None, &request, None),
             ).await.unwrap();
             assert_eq!(response.status(), status, "{case}");
             assert_eq!(response.headers()[CONTENT_TYPE], content_type, "{case}");
@@ -7246,12 +7396,7 @@ mod tests {
         let router = f.router.clone();
         let dispatch = tokio::spawn(async move {
             router
-                .route_typed_request(
-                    None,
-                    &completion_history_request(7, false, false),
-                    "/v1/completions",
-                    None,
-                )
+                .route_completion(None, &completion_history_request(7, false, false), None)
                 .await
         });
         let timeout = Duration::from_secs(5);
@@ -7300,12 +7445,8 @@ mod tests {
             .unwrap();
         let response = tokio::time::timeout(
             Duration::from_secs(5),
-            f.router.route_typed_request(
-                None,
-                &completion_history_request(7, true, false),
-                "/v1/completions",
-                None,
-            ),
+            f.router
+                .route_completion(None, &completion_history_request(7, true, false), None),
         )
         .await
         .unwrap();
@@ -8059,17 +8200,20 @@ mod tests {
         assert_eq!(fixture.workers[0].load(), 1);
     }
 
+    fn test_kv_policy_config() -> crate::config::PolicyConfig {
+        crate::config::PolicyConfig::KvAware {
+            router_temperature: 0.0,
+            kv_penalty_host: 0.8,
+            kv_penalty_external: 0.6,
+            kv_penalty_disk: 0.3,
+            static_kv_event_sources: Default::default(),
+        }
+    }
+
     fn create_test_kv_router() -> Router {
         let mut router = create_test_regular_router();
         router.worker_registry = Arc::new(WorkerRegistry::new());
-        router.policy_registry =
-            Arc::new(PolicyRegistry::new(crate::config::PolicyConfig::KvAware {
-                router_temperature: 0.0,
-                kv_penalty_host: 0.8,
-                kv_penalty_external: 0.6,
-                kv_penalty_disk: 0.3,
-                static_kv_event_sources: Default::default(),
-            }));
+        router.policy_registry = Arc::new(PolicyRegistry::new(test_kv_policy_config()));
         router
     }
 
