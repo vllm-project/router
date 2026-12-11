@@ -92,6 +92,7 @@ impl EnginePressureRuntime {
                 let mut interval =
                     tokio::time::interval_at(tokio::time::Instant::now() + delay, period);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut last_skew_warning = None;
                 loop {
                     if *cancelled.borrow() {
                         break;
@@ -104,7 +105,7 @@ impl EnginePressureRuntime {
                     tokio::select! {
                         biased;
                         _ = cancelled.changed() => break,
-                        _ = collector.collect_round(stage, registry.clone()) => {},
+                        _ = collector.collect_round(stage, registry.clone(), &mut last_skew_warning) => {},
                     }
                 }
             });
@@ -184,7 +185,12 @@ pub(super) fn source_offset(
 }
 
 impl Collector {
-    async fn collect_round(self: &Arc<Self>, stage: PressureStage, registry: Arc<WorkerRegistry>) {
+    async fn collect_round(
+        self: &Arc<Self>,
+        stage: PressureStage,
+        registry: Arc<WorkerRegistry>,
+        last_skew_warning: &mut Option<Instant>,
+    ) {
         let workers = self.bound_workers(stage, &registry);
         self.store.lock().reconcile(stage, &workers);
         let config = self.config.stage(stage);
@@ -197,27 +203,58 @@ impl Collector {
         }
         let count = groups.len();
         let round_start = tokio::time::Instant::now();
-        let jobs: Vec<_> = groups
+        // Construct a job only when buffer_unordered admits it. A later group
+        // was held past its scheduled start if it missed that time before admission.
+        let jobs = groups
             .into_iter()
             .enumerate()
             .map(|(index, ((url, auth), mappings))| {
-                let offset = source_offset(config, index, count);
-                self.clone().collect_group(
+                let scheduled_start = round_start + source_offset(config, index, count);
+                let delayed = index >= config.max_concurrent_scrapes
+                    && tokio::time::Instant::now() > scheduled_start;
+                let scrape = self.clone().collect_group(
                     stage,
                     registry.clone(),
                     ScrapeGroup {
                         url,
                         auth,
                         mappings,
-                        scheduled_start: round_start + offset,
+                        scheduled_start,
                     },
-                )
-            })
-            .collect();
-        stream::iter(jobs)
-            .buffer_unordered(config.max_concurrent_scrapes)
-            .collect::<Vec<_>>()
-            .await;
+                );
+                async move { (delayed, scrape.await) }
+            });
+        let mut scrapes = stream::iter(jobs).buffer_unordered(config.max_concurrent_scrapes);
+        let mut range: Option<(Instant, Instant)> = None;
+        let mut delayed_sources = 0usize;
+        while let Some((delayed, started)) = scrapes.next().await {
+            if let Some(started) = started {
+                let (first, last) = range.get_or_insert((started, started));
+                *first = (*first).min(started);
+                *last = (*last).max(started);
+                delayed_sources += usize::from(delayed);
+            }
+        }
+        if let Some((first, last)) = range {
+            let spread = last.duration_since(first);
+            let now = Instant::now();
+            if delayed_sources > 0
+                && spread > Duration::from_millis(config.max_skew_ms)
+                && last_skew_warning
+                    .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(60))
+            {
+                tracing::warn!(
+                    stage = stage.as_str(),
+                    sources = count,
+                    delayed_sources,
+                    max_concurrent_scrapes = config.max_concurrent_scrapes,
+                    observed_skew_ms = spread.as_secs_f64() * 1000.0,
+                    max_skew_ms = config.max_skew_ms,
+                    "scrape concurrency delayed engine pressure samples; a snapshot spanning these starts would exceed max_skew_ms"
+                );
+                *last_skew_warning = Some(now);
+            }
+        }
     }
 
     async fn collect_group(
@@ -225,7 +262,7 @@ impl Collector {
         stage: PressureStage,
         registry: Arc<WorkerRegistry>,
         group: ScrapeGroup,
-    ) {
+    ) -> Option<Instant> {
         // Spread source starts within a poll period; queued jobs never add another full delay.
         tokio::time::sleep_until(group.scheduled_start).await;
         let config = self.config.stage(stage);
@@ -246,7 +283,7 @@ impl Collector {
                 .collect()
         };
         if tickets.is_empty() {
-            return;
+            return None;
         }
         let response = tokio::time::timeout(
             Duration::from_millis(config.timeout_ms),
@@ -275,6 +312,7 @@ impl Collector {
                 config.collect_queue,
             )
         });
+        let mut published_usage = false;
         for (mapping, ticket) in tickets {
             let result = index
                 .as_ref()
@@ -292,12 +330,14 @@ impl Collector {
                 .as_ref()
                 .err()
                 .map_or("valid", |reason| reason.as_str());
+            let valid = result.is_ok();
             let accepted = self.store.lock().publish_observation(
                 ticket,
                 completed,
                 &mapping.expected_layout_fingerprint,
                 result,
             );
+            published_usage |= accepted && valid;
             metrics::counter!("vllm_router_engine_pressure_scrapes_total",
                 "stage" => stage.as_str(), "result" => if accepted { reason } else { "superseded" })
             .increment(1);
@@ -305,6 +345,7 @@ impl Collector {
         metrics::histogram!("vllm_router_engine_pressure_scrape_duration_seconds",
             "stage" => stage.as_str())
         .record(completed.duration_since(started).as_secs_f64());
+        published_usage.then_some(started)
     }
 
     fn bound_workers(

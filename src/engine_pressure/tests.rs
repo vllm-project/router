@@ -574,3 +574,112 @@ async fn dropping_last_owner_cancels_an_active_scrape() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn multi_wave_scrapes_warn_once_and_preserve_snapshot_skew() {
+    use axum::{routing::get, Router};
+    let stage = PressureStage::Prefill;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut workers = Vec::new();
+    let mut app = Router::new();
+    let mut config = EnginePressureConfig::default();
+    config.prefill.enabled = true;
+    config.prefill.poll_interval_ms = 900;
+    config.prefill.max_skew_ms = 100;
+    for i in 0..4 {
+        let path = format!("/metrics/{i}");
+        let binding = mapping(
+            &format!("http://worker-{i}"),
+            &format!("http://{address}{path}"),
+        );
+        let body = text(&binding, "0.5");
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            binding.inference_endpoint.clone(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        registry.register(worker.clone());
+        workers.push(worker);
+        config.prefill.mappings.push(binding);
+        app = app.route(
+            &path,
+            get(move || {
+                let body = body.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                    body
+                }
+            }),
+        );
+    }
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for slots in [2, 4] {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        config.prefill.max_concurrent_scrapes = slots;
+        let runtime = EnginePressureRuntime::new(
+            config.clone(),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        )
+        .unwrap();
+        let mut after = Instant::now();
+        runtime.start(registry.clone());
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                loop {
+                    let now = Instant::now();
+                    let all_updated = workers.iter().all(|worker| {
+                        let key = EngineKey::for_worker(stage, worker.as_ref());
+                        matches!(runtime.observe(&key, worker, now),
+                            PressureObservation::Known(sample) if sample.scrape_started_at > after)
+                    });
+                    if all_updated {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("all four sources should publish a fresh observation");
+            after = Instant::now();
+            let snapshot = runtime.snapshot(stage, &workers, &[0, 1, 2, 3], after);
+            if slots == 2 {
+                assert_eq!(snapshot.unwrap_err(), InvalidReason::Skew);
+            } else {
+                assert_eq!(snapshot.unwrap().samples.len(), 4);
+            }
+        }
+        runtime.shutdown();
+        let logs = std::fs::read_to_string(log.path()).unwrap();
+        let warnings: Vec<_> = logs
+            .lines()
+            .filter(|line| line.contains("scrape concurrency delayed engine pressure samples"))
+            .collect();
+        assert_eq!(
+            warnings.len(),
+            usize::from(slots == 2),
+            "slots={slots}: {logs}"
+        );
+        if slots == 2 {
+            for field in [
+                "prefill",
+                "sources=4",
+                "max_concurrent_scrapes=2",
+                "observed_skew_ms=",
+                "max_skew_ms=100",
+            ] {
+                assert!(warnings[0].contains(field), "{}", warnings[0]);
+            }
+        }
+    }
+    server.abort();
+}
