@@ -195,17 +195,24 @@ Before enabling `active`, verify all of the following:
    Program per request.
 3. `return_prediction_support` reaches the configured minimum, and
    `return_prediction_backoff_level` is not unexpectedly broad.
-4. DEBUG `return_time_prediction` events show plausible
-   `predicted_ttl_seconds`, `baseline_ttl_seconds`, and support.
+4. In DEBUG `return_time_prediction` events, check `support` and compare
+   `predicted_ttl_seconds` with `baseline_ttl_seconds`. For a zero suggestion, check
+   `effective_ttl_cap_seconds` to see whether a positive TTL was allowed.
+   The `modeled_cache_benefit_seconds`, `modeled_expected_retention_seconds`,
+   and `modeled_utility_seconds` fields explain the score of the chosen TTL.
 5. In `active` mode, `prediction_ttl_applied=true` and
    `vllm_router_agent_aware_armed_ttl_seconds{source="return_prediction"}`
-   appears for eligible completions.
+   appears for eligible completions. Check both `ttl_armed=true` and
+   `applied_ttl_seconds > 0` in the DEBUG event to confirm a positive
+   retention window at completion.
 6. Backend `cached_prompt_tokens` confirms that retained Programs actually
    preserve reusable KV.
 
-The diagnostics endpoint exposes predicted TTL, support, backoff level, and
-prediction source. Baseline and applied TTLs are structured log fields; they
-are not additional fields on the diagnostics endpoint.
+The diagnostics endpoint exposes predicted TTL, support, backoff level,
+prediction source, and the optional `return_prediction_utility` object. Read
+the baseline TTL, applied TTL, and `ttl_armed` from the structured log.
+See [Return-time utility observations](program-scheduling.md#return-time-utility-observations)
+for the two return probabilities and the meaning of a zero TTL.
 
 Useful aggregate metrics include
 `vllm_router_workflow_return_prediction_total`,
