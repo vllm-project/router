@@ -79,6 +79,10 @@ impl Observer {
         matches!(self, Self::Sse(sse) if sse.terminal || sse.failed)
     }
 
+    pub(super) fn failed(&self) -> bool {
+        matches!(self, Self::Sse(sse) if sse.failed)
+    }
+
     pub(super) fn finish(self, route: &'static str, hidden_usage: Option<Usage>) -> Option<bool> {
         let observed = match self {
             Self::Sse(sse) if sse.failed => return Some(false),

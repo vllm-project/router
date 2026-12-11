@@ -1,5 +1,6 @@
 //! Explicitly gated, exact-token NIXL multi-turn orchestration.
 //! Metadata is engine-owned and single-use. Neither leases nor cost estimates grant capacity.
+use super::request_metrics::{self, Handoff, Phase, Stage};
 use super::{dp_utils, pd_program_adapter::PdProgramRuntime, program_adapter::ProgramCompletion};
 use crate::config::types::PdProgramSchedulingConfig;
 use crate::core::Worker;
@@ -81,6 +82,25 @@ pub(super) struct PdWarmRemoteRuntime {
     loss_epoch: std::sync::atomic::AtomicU64,
     event_tracking: std::sync::atomic::AtomicBool,
 }
+/// Single mapping from internal warm-remote diagnostic counters to the bounded
+/// `vllm_router_warm_remote_total{result}` Prometheus label set so the two
+/// accounting views cannot drift.
+fn warm_remote_result(counter: &str) -> Option<&'static str> {
+    match counter {
+        "warm_external_read" => Some("hit"),
+        "candidate_miss"
+        | "candidate_rejected"
+        | "source_epoch_rejected"
+        | "expired_before_read"
+        | "warm_skipped_pressure"
+        | "calibrated_cold_preferred"
+        | "warm_local_cache_hit"
+        | "warm_read_cold_retry" => Some("miss"),
+        "candidate_invalidated" => Some("invalidated"),
+        _ => None,
+    }
+}
+
 impl PdWarmRemoteRuntime {
     pub fn new(config: PdProgramSchedulingConfig) -> Self {
         Self {
@@ -104,9 +124,17 @@ impl PdWarmRemoteRuntime {
             self.invalidate_all();
         }
     }
+    fn record_counter(warm_enabled: bool, state: &mut WarmRemoteState, key: &'static str) {
+        *state.counters.entry(key).or_default() += 1;
+        if warm_enabled {
+            if let Some(result) = warm_remote_result(key) {
+                metrics::counter!("vllm_router_warm_remote_total", "result" => result).increment(1);
+            }
+        }
+    }
     fn count(&self, key: &'static str) {
         let mut s = self.state.lock();
-        *s.counters.entry(key).or_default() += 1;
+        Self::record_counter(self.config.warm_remote, &mut s, key);
     }
     pub fn diagnostics(&self) -> Value {
         let s = self.state.lock();
@@ -159,17 +187,24 @@ impl PdWarmRemoteRuntime {
             .entry((base.to_string(), rank))
             .or_default();
         *revision = revision.wrapping_add(1);
+        let before = s.candidates.len();
         s.candidates.retain(|_, c| {
             c.source.base_url != base || rank.is_some_and(|r| c.source.dp_rank.unwrap_or(0) != r)
         });
-        *s.counters.entry("source_invalidated").or_default() += 1;
+        if s.candidates.len() < before {
+            Self::record_counter(self.config.warm_remote, &mut s, "candidate_invalidated");
+        }
+        Self::record_counter(self.config.warm_remote, &mut s, "source_invalidated");
     }
     pub fn invalidate_all(&self) {
         let mut s = self.state.lock();
         s.invalidation_revision = s.invalidation_revision.wrapping_add(1);
+        if !s.candidates.is_empty() {
+            Self::record_counter(self.config.warm_remote, &mut s, "candidate_invalidated");
+        }
         s.candidates.clear();
         s.identities.clear();
-        *s.counters.entry("event_loss").or_default() += 1;
+        Self::record_counter(self.config.warm_remote, &mut s, "event_loss");
     }
     fn revision_for(&self, target: &ProgramTarget) -> (u64, u64, u64) {
         let state = self.state.lock();
@@ -187,8 +222,21 @@ impl PdWarmRemoteRuntime {
     }
     pub fn retain_sources(&self, targets: &[ProgramTarget]) {
         let mut s = self.state.lock();
-        s.candidates
-            .retain(|_, c| c.expires > Instant::now() && targets.contains(&c.source));
+        let now = Instant::now();
+        let mut removed_live_source = false;
+        s.candidates.retain(|_, c| {
+            if c.expires <= now {
+                return false;
+            }
+            let retain = targets.contains(&c.source);
+            removed_live_source |= !retain;
+            retain
+        });
+        // Both the sweep and KV events remove candidates under this lock.
+        // Only the path that actually removes candidate state records it.
+        if removed_live_source {
+            Self::record_counter(self.config.warm_remote, &mut s, "candidate_invalidated");
+        }
         s.source_revisions.retain(|(base, rank), _| {
             targets
                 .iter()
@@ -209,7 +257,10 @@ impl PdWarmRemoteRuntime {
     ) -> Option<Candidate> {
         self.refresh_loss();
         let mut s = self.state.lock();
-        let c = s.candidates.remove(dispatch.program())?;
+        let Some(c) = s.candidates.remove(dispatch.program()) else {
+            Self::record_counter(self.config.warm_remote, &mut s, "candidate_miss");
+            return None;
+        };
         let expiry_ok = c.expires
             > Instant::now()
                 + Duration::from_secs_f64(
@@ -233,11 +284,11 @@ impl PdWarmRemoteRuntime {
             } else {
                 "candidate_rejected_placement"
             };
-            *s.counters.entry(reason).or_default() += 1;
-            *s.counters.entry("candidate_rejected").or_default() += 1;
+            Self::record_counter(self.config.warm_remote, &mut s, reason);
+            Self::record_counter(self.config.warm_remote, &mut s, "candidate_rejected");
             return None;
         }
-        *s.counters.entry("candidate_claimed").or_default() += 1;
+        Self::record_counter(self.config.warm_remote, &mut s, "candidate_claimed");
         Some(c)
     }
     fn read_outcome(&self, success: bool) {
@@ -516,10 +567,16 @@ async fn read_bounded(
     let mut body = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|_| "PD body transport failure")?;
+        let chunk = chunk.map_err(|error| {
+            if stage.is_some() {
+                Handoff::from_error(&error).observed();
+            }
+            "PD body transport failure"
+        })?;
         if bytes.len().saturating_add(chunk.len()) > max {
             if let Some(stage) = stage {
                 RouterMetrics::record_pd_body_over_limit(stage);
+                Handoff::Failed.observed();
             }
             return Err("PD response exceeded bounded metadata envelope".into());
         }
@@ -550,29 +607,43 @@ async fn prefill(
     r["kv_transfer_params"] = params
         .cloned()
         .unwrap_or_else(|| json!({"do_remote_prefill":false,"do_remote_decode":true}));
-    let response = builder(client, p, "/v1/completions", headers)
-        .json(&r)
-        .send()
-        .await
-        .map_err(|_| PrefillError::Failed("PD prefill transport failure".into()))?;
-    if !response.status().is_success() {
-        return Err(PrefillError::Upstream(response));
+    request_metrics::phase(Phase::Prefill);
+    let _prefill_stage = request_metrics::stage(Stage::PrefillDispatch);
+    let outcome = async {
+        let response = builder(client, p, "/v1/completions", headers)
+            .json(&r)
+            .send()
+            .await
+            .map_err(|error| {
+                Handoff::from_error(&error).observed();
+                PrefillError::Failed("PD prefill transport failure".into())
+            })?;
+        if !response.status().is_success() {
+            Handoff::http_failure(response.status());
+            return Err(PrefillError::Upstream(response));
+        }
+        let bytes = read_bounded(response, max_response, Some("prefill"))
+            .await
+            .map_err(PrefillError::Failed)?;
+        let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            Handoff::Failed.observed();
+            PrefillError::Failed("Invalid PD prefill JSON".into())
+        })?;
+        if value.get("error").is_some()
+            || !value
+                .get("kv_transfer_params")
+                .is_some_and(|p| bounded_metadata(p, max_metadata))
+        {
+            Handoff::Failed.observed();
+            return Err(PrefillError::Failed(
+                "Missing verified P transfer metadata".into(),
+            ));
+        }
+        Ok(value)
     }
-    let bytes = read_bounded(response, max_response, Some("prefill"))
-        .await
-        .map_err(PrefillError::Failed)?;
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| PrefillError::Failed("Invalid PD prefill JSON".into()))?;
-    if value.get("error").is_some()
-        || !value
-            .get("kv_transfer_params")
-            .is_some_and(|p| bounded_metadata(p, max_metadata))
-    {
-        return Err(PrefillError::Failed(
-            "Missing verified P transfer metadata".into(),
-        ));
-    }
-    Ok(value)
+    .await;
+    request_metrics::phase(Phase::Routing);
+    outcome
 }
 
 async fn local_prefix(
@@ -645,6 +716,7 @@ pub(super) async fn execute(
     policy_prefill: usize,
     pd_load: &Arc<super::pd_types::PdLoadManager>,
     decode_worker: Arc<dyn Worker>,
+    routing_stage: &mut Option<request_metrics::StageTimer>,
 ) -> Option<Result<(Response, Option<PdResponseContext>), String>> {
     // Discovery lacks a registration incarnation fence for this protocol.
     if runtime.discovery {
@@ -816,6 +888,9 @@ pub(super) async fn execute(
             }
         }
     }
+    // A handled turn is done routing. Early fallbacks leave the same timer
+    // with the caller so the native path does not record a second sample.
+    drop(routing_stage.take());
     let event_revision = warm_remote.revision_for(d);
     let started = Instant::now();
     // Charge the same native P/D accounting the native two-stage path uses so
@@ -878,6 +953,7 @@ pub(super) async fn execute(
                     Ok(_) => false,
                 };
             if retry_cold {
+                request_metrics::retrying();
                 dispatch = completion
                     .restart_pd_attempt()
                     .ok_or("Cold retry resource recheck failed")?;
@@ -916,21 +992,21 @@ pub(super) async fn execute(
                 != Some(pe.instance_epoch.as_str())
             {
                 warm_remote.invalidate_target(&p.base_url, p.dp_rank);
+                Handoff::Failed.observed();
                 return Err("P response instance epoch mismatch".into());
             }
             if let Some(f) = value.pointer("/kv_transfer_params/pd_feedback") {
-                let external = f
-                    .get("external_cached_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
                 if route == PdPath::WarmRemote {
-                    warm_remote.count(if external > 0 {
-                        "warm_external_read"
-                    } else {
-                        "warm_local_cache_hit"
-                    });
-                    if external > 0 {
-                        warm_remote.read_outcome_in_profile(true, &de.profile);
+                    if let Some(external) = f.get("external_cached_tokens").and_then(Value::as_u64)
+                    {
+                        warm_remote.count(if external > 0 {
+                            "warm_external_read"
+                        } else {
+                            "warm_local_cache_hit"
+                        });
+                        if external > 0 {
+                            warm_remote.read_outcome_in_profile(true, &de.profile);
+                        }
                     }
                 }
             }
@@ -951,21 +1027,36 @@ pub(super) async fn execute(
         let d_started = Instant::now();
         RouterMetrics::record_pd_decode_request(d_metric);
         attempt.begin_decode();
+        request_metrics::phase(Phase::Decode);
+        let decode_stage = request_metrics::stage(Stage::DecodeDispatch);
         let response = builder(client, d, path, headers)
             .json(&dr)
             .send()
             .await
-            .map_err(|_| "PD decode transport failure")?;
+            .map_err(|error| {
+                if route != PdPath::LocalAppend {
+                    Handoff::from_error(&error).observed();
+                }
+                "PD decode transport failure"
+            })?;
         let streaming = request.get("stream") == Some(&Value::Bool(true));
-        match gate_response(
+        if route != PdPath::LocalAppend {
+            Handoff::http_failure(response.status());
+        }
+        let gate = gate_response(
             response,
             streaming,
             warm_remote.config.max_metadata_bytes,
             warm_remote.config.max_response_bytes,
+            route != PdPath::LocalAppend,
         )
-        .await?
-        {
-            GateOutcome::Ready(response) => Ok(TurnResult::Dispatch(response, d_started)),
+        .await;
+        drop(decode_stage);
+        match gate? {
+            GateOutcome::Ready(response) => {
+                Handoff::pending(route != PdPath::LocalAppend);
+                Ok(TurnResult::Dispatch(response, d_started))
+            },
             GateOutcome::Forward(response) => {
                 RouterMetrics::record_pd_decode_error(d_metric);
                 Ok(TurnResult::Forward(response))
@@ -1013,6 +1104,7 @@ pub(super) async fn execute(
         }
         Err(error) if route == PdPath::LocalAppend => {
             drop(local_permit);
+            request_metrics::retrying();
             dispatch = match completion.restart_pd_attempt() {
                 Some(d) => d,
                 None => return Some(Err("Cold retry resource recheck failed".into())),
@@ -1083,20 +1175,30 @@ pub(super) async fn execute(
                 RouterMetrics::record_pd_decode_request(d_metric);
                 // The first local attempt may have failed before decode began.
                 attempt.begin_decode();
+                request_metrics::phase(Phase::Decode);
+                let _decode_stage = request_metrics::stage(Stage::DecodeDispatch);
                 let response = builder(client, d, path, headers)
                     .json(&dr)
                     .send()
                     .await
-                    .map_err(|_| "Cold fallback transport failure")?;
+                    .map_err(|error| {
+                        Handoff::from_error(&error).observed();
+                        "Cold fallback transport failure"
+                    })?;
+                Handoff::http_failure(response.status());
                 let gate = gate_response(
                     response,
                     request.get("stream") == Some(&Value::Bool(true)),
                     warm_remote.config.max_metadata_bytes,
                     warm_remote.config.max_response_bytes,
+                    true,
                 )
                 .await?;
                 match gate {
-                    GateOutcome::Ready(response) => Ok(TurnResult::Dispatch(response, d_started)),
+                    GateOutcome::Ready(response) => {
+                        Handoff::pending(true);
+                        Ok(TurnResult::Dispatch(response, d_started))
+                    }
                     GateOutcome::Forward(response) => {
                         RouterMetrics::record_pd_decode_error(d_metric);
                         Ok(TurnResult::Forward(response))
@@ -1149,6 +1251,7 @@ async fn gate_response(
     streaming: bool,
     max_metadata: usize,
     max_response: usize,
+    track_handoff: bool,
 ) -> Result<GateOutcome, String> {
     let status = response.status();
     if !status.is_success() {
@@ -1156,6 +1259,18 @@ async fn gate_response(
         // overload with Retry-After) instead of collapsing them into a 503.
         return Ok(GateOutcome::Forward(forward_backend_response(response)));
     }
+    let fail = |message: &'static str| {
+        if track_handoff {
+            Handoff::Failed.observed();
+        }
+        message.to_string()
+    };
+    let transport = |error: reqwest::Error, message: &'static str| {
+        if track_handoff {
+            Handoff::from_error(&error).observed();
+        }
+        message.to_string()
+    };
     let headers = header_utils::preserve_response_headers(response.headers());
     let mut stream: ByteStream = Box::pin(response.bytes_stream());
     let mut prefix = Vec::new();
@@ -1163,10 +1278,10 @@ async fn gate_response(
     if streaming {
         let mut saw_output = false;
         'read: while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|_| "Pre-output D stream failed")?;
+            let chunk = chunk.map_err(|error| transport(error, "Pre-output D stream failed"))?;
             if prefix.len().saturating_add(chunk.len()) > max_metadata {
                 RouterMetrics::record_pd_body_over_limit("decode");
-                return Err("PD pre-output envelope too large".into());
+                return Err(fail("PD pre-output envelope too large"));
             }
             prefix.extend_from_slice(&chunk);
             while let Some(n) = prefix[offset..].iter().position(|b| *b == b'\n') {
@@ -1179,7 +1294,7 @@ async fn gate_response(
                         }
                         if let Ok(v) = serde_json::from_str::<Value>(data) {
                             if v.get("error").is_some() {
-                                return Err("PD initial stream error".into());
+                                return Err(fail("PD initial stream error"));
                             }
                             if v.get("choices").and_then(Value::as_array).is_some_and(|c| {
                                 c.iter().any(|c| {
@@ -1200,19 +1315,19 @@ async fn gate_response(
             }
         }
         if !saw_output {
-            return Err("PD stream ended before generated output".into());
+            return Err(fail("PD stream ended before generated output"));
         }
     } else {
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|_| "Pre-output D response failed")?;
+            let chunk = chunk.map_err(|error| transport(error, "Pre-output D response failed"))?;
             if prefix.len().saturating_add(chunk.len()) > max_response {
                 RouterMetrics::record_pd_body_over_limit("decode");
-                return Err("PD response envelope too large".into());
+                return Err(fail("PD response envelope too large"));
             }
             prefix.extend_from_slice(&chunk);
         }
         let value: Value =
-            serde_json::from_slice(&prefix).map_err(|_| "Invalid D response JSON")?;
+            serde_json::from_slice(&prefix).map_err(|_| fail("Invalid D response JSON"))?;
         let output = value
             .get("choices")
             .and_then(Value::as_array)
@@ -1227,7 +1342,7 @@ async fn gate_response(
                 })
             });
         if value.get("error").is_some() || !output {
-            return Err("PD response completed before generated output".into());
+            return Err(fail("PD response completed before generated output"));
         }
     }
     let body = Body::from_stream(
@@ -1678,6 +1793,85 @@ mod tests {
             },
         );
         (runtime, next)
+    }
+
+    #[test]
+    fn source_sweep_and_kv_event_count_the_same_removal_once() {
+        for event_first in [true, false] {
+            let (mut runtime, _) = runtime_with_candidate();
+            runtime.config.warm_remote = true;
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            metrics::with_local_recorder(&recorder, || {
+                if event_first {
+                    runtime.invalidate_target("http://d", Some(0));
+                }
+                runtime.retain_sources(&[]);
+                runtime.retain_sources(&[]);
+                runtime.invalidate_target("http://d", Some(0));
+            });
+            assert!(runtime.state.lock().candidates.is_empty());
+            assert!(recorder
+                .handle()
+                .render()
+                .lines()
+                .any(|line| line == "vllm_router_warm_remote_total{result=\"invalidated\"} 1"));
+        }
+    }
+
+    #[test]
+    fn rejected_and_skipped_candidates_map_to_miss_not_invalidated() {
+        let (mut runtime, dispatch) = runtime_with_candidate();
+        runtime.config.warm_remote = true;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            // Prefix mismatch rejects the candidate in claim() -> miss.
+            assert!(runtime.claim(&dispatch, &[9, 9, 9], [7; 32]).is_none());
+            // Lookup with no candidate -> miss.
+            assert!(runtime.claim(&dispatch, &[1, 2, 3], [7; 32]).is_none());
+            // Source epoch rejection, expiry before read, pressure/cost skip -> miss.
+            runtime.count("source_epoch_rejected");
+            runtime.count("expired_before_read");
+            runtime.count("warm_skipped_pressure");
+            runtime.count("calibrated_cold_preferred");
+            runtime.count("warm_local_cache_hit");
+            runtime.count("warm_read_cold_retry");
+            // Verified external read -> hit.
+            runtime.count("warm_external_read");
+        });
+        let scrape = recorder.handle().render();
+        assert!(
+            scrape
+                .lines()
+                .any(|line| line == r#"vllm_router_warm_remote_total{result="miss"} 8"#),
+            "{scrape}"
+        );
+        assert!(
+            scrape
+                .lines()
+                .any(|line| line == r#"vllm_router_warm_remote_total{result="hit"} 1"#),
+            "{scrape}"
+        );
+        assert!(!scrape.contains(r#"result="invalidated""#), "{scrape}");
+    }
+
+    #[test]
+    fn sweep_does_not_count_expiry_as_source_invalidation() {
+        let (mut runtime, dispatch) = runtime_with_candidate();
+        runtime.config.warm_remote = true;
+        runtime
+            .state
+            .lock()
+            .candidates
+            .get_mut(dispatch.program())
+            .unwrap()
+            .expires = Instant::now();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || runtime.retain_sources(&[]));
+        assert!(runtime.state.lock().candidates.is_empty());
+        assert!(!recorder
+            .handle()
+            .render()
+            .contains("vllm_router_warm_remote_total"));
     }
     #[test]
     fn lease_is_single_use_and_prefix_must_be_exact() {

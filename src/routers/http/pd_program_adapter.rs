@@ -2,6 +2,7 @@
 use super::dp_utils;
 use super::pd_warm_remote::{PdResponseContext, PdWarmRemoteRuntime};
 use super::program_adapter::ProgramCompletion;
+use super::request_metrics;
 use super::vllm_service_discovery::{ServiceRegistry, ServiceType};
 use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerRegistry, WorkerType};
 use crate::kv_index::KvIndexSupervisor;
@@ -312,10 +313,13 @@ impl PdProgramRuntime {
             .entry(worker_id.to_string())
             .or_insert_with(|| Arc::new(Semaphore::new(self.prefill_limit)))
             .clone();
-        tokio::time::timeout(self.queue_timeout, gate.acquire_owned())
-            .await
-            .map_err(|_| ScheduleError::QueueTimeout)?
-            .map_err(|_| ScheduleError::NoTargets)
+        request_metrics::admission_wait(
+            tokio::time::timeout(self.queue_timeout, gate.acquire_owned()),
+            None,
+        )
+        .await
+        .map_err(|_| ScheduleError::QueueTimeout)?
+        .map_err(|_| ScheduleError::NoTargets)
     }
 }
 
@@ -689,7 +693,10 @@ fn track_response_inner(
         .map_or(PdTrackedBody::MAX_BUFFER, |context| {
             context.response_buffer_limit()
         });
-    let (parts, body) = response.into_parts();
+    let (mut parts, body) = response.into_parts();
+    if success_status {
+        parts.extensions.insert(request_metrics::RequiresBodyEof);
+    }
     Response::from_parts(
         parts,
         Body::from_stream(PdTrackedBody {
