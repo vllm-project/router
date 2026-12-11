@@ -460,10 +460,7 @@ async fn generate(client: &reqwest::Client, worker: &dyn Worker, timeout: Durati
                         choices[0].get("finish_reason").and_then(Value::as_str),
                         Some("length" | "stop")
                     )
-                    && (choices[0]
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.is_empty())
+                    && (choices[0].get("text").is_some_and(Value::is_string)
                         || choices[0]
                             .get("token_ids")
                             .and_then(Value::as_array)
@@ -858,18 +855,37 @@ mod tests {
                 worker.check_health_async().await.unwrap();
                 assert!(!worker.is_healthy());
             }
-            // Generation may recover first; it cannot clear passive health.
-            worker.set_healthy(false);
-            for attempt in 0..2 {
+            // Aborted or zero-token empty-text replies still fail, while a
+            // 1-token EOS/special-token reply with empty text counts as Ok.
+            for bad in [
+                json!({"choices":[{"text":"","finish_reason":"abort"}],"usage":{"completion_tokens":1}}),
+                json!({"choices":[{"text":"","finish_reason":"stop"}],"usage":{"completion_tokens":0}}),
+            ] {
                 probe_and_reply(
                     &registry,
                     &client,
                     &id,
                     &worker,
                     &mut mock,
-                    served_one_token(),
+                    Json(bad).into_response(),
                 )
                 .await;
+                assert!(!worker.canary_state().unwrap().healthy());
+            }
+            // Generation may recover first; it cannot clear passive health.
+            worker.set_healthy(false);
+            for (attempt, reply) in [
+                Json(json!({
+                    "choices": [{"text": "", "finish_reason": "stop"}],
+                    "usage": {"completion_tokens": 1}
+                }))
+                .into_response(),
+                served_one_token(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                probe_and_reply(&registry, &client, &id, &worker, &mut mock, reply).await;
                 assert_eq!(worker.canary_state().unwrap().healthy(), attempt == 1);
                 assert!(!worker.is_healthy());
             }

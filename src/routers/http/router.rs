@@ -2860,6 +2860,7 @@ impl Router {
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
                 while let Some(chunk) = tokio::select! {
+                    biased;
                     chunk = stream.next() => chunk,
                     _ = tx.closed(), if _traffic.is_some() => { stream_succeeded = false; None }
                 } {
@@ -2980,6 +2981,7 @@ impl Router {
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
                 while let Some(chunk) = tokio::select! {
+                    biased;
                     chunk = stream.next() => chunk,
                     _ = tx.closed(), if _traffic.is_some() => { stream_succeeded = false; None }
                 } {
@@ -4307,6 +4309,7 @@ impl RouterTrait for Router {
                         let mut stream = stream;
                         let mut stream_ok = true;
                         while let Some(chunk) = tokio::select! {
+                            biased;
                             chunk = stream.next() => chunk,
                             _ = tx.closed(), if _traffic.is_some() => { stream_ok = false; None }
                         } {

@@ -199,7 +199,7 @@ async fn worker_canary_cli_controls_readiness_after_threshold_and_exports_result
                         .starts_with("vllm_router_requests_total{route=\"/v1/completions\"")));
                     break;
                 }
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let response = client.get(&readiness_url).send().await.unwrap();
             assert_eq!(response.status().is_success(), healthy);
