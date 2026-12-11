@@ -39,7 +39,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Once, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedSemaphorePermit};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -48,6 +48,15 @@ type ProgramPrefillCandidate = (String, Arc<dyn Worker>);
 type MooncakePrefillTable = HashMap<u16, HashMap<String, MooncakePrefillInfo>>;
 
 const MOONCAKE_DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
+/// Startup may race engines that are still launching, so the static path
+/// retries for minutes. Runtime adds have already passed the worker health
+/// check, so they retry briefly instead of stalling the discovery event loop.
+const MOONCAKE_STARTUP_BOOTSTRAP_RETRIES: u32 = 30;
+const MOONCAKE_RUNTIME_BOOTSTRAP_RETRIES: u32 = 3;
+/// Per-request cap for runtime bootstrap queries. The shared client's request
+/// timeout defaults to 30 minutes, which would let one unresponsive bootstrap
+/// server stall the serial Kubernetes watcher far beyond the retry budget.
+const MOONCAKE_RUNTIME_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Mooncake prefill bootstrap info (engine_id per dp_rank)
 #[derive(Debug, Clone)]
@@ -56,6 +65,15 @@ struct MooncakePrefillInfo {
     dp_engine_ids: HashMap<usize, String>,
     /// Share diagnostic suppression across clones; bootstrap values stay immutable.
     fallback_warning: Arc<Once>,
+}
+
+/// Bootstrap data for a dynamically added prefill, ready to install into
+/// the metadata table while holding its write lock.
+struct MooncakeRegistration {
+    bootstrap_port: u16,
+    base_url: String,
+    bootstrap_addr: String,
+    dp_engine_ids: HashMap<usize, String>,
 }
 
 /// Request-scoped facts threaded into decode-response handling: the route,
@@ -120,10 +138,11 @@ pub struct VllmPDRouter {
     intra_node_data_parallel_size: usize,
     /// KV connector type
     kv_connector: KvConnector,
-    /// Startup-only bootstrap table keyed by port and transport base URL.
+    /// Bootstrap table keyed by port and transport base URL.
     /// Ranks sharing both keys use the engine IDs reported by that bootstrap.
-    /// Runtime registration and per-request snapshots are tracked in #209.
-    mooncake_prefill_info: Arc<MooncakePrefillTable>,
+    /// Populated at startup for static `--prefill` URLs and at runtime for
+    /// prefill workers added by service discovery (#209, #641).
+    mooncake_prefill_info: Arc<RwLock<MooncakePrefillTable>>,
     /// NIXL push identity per prefill base_url and dp_rank; never held across an await.
     nixl_prefill_info: RwLock<HashMap<String, HashMap<usize, Value>>>,
     /// Tokenizer and tonic clients for `grpc://` prefill and decode pools.
@@ -548,12 +567,37 @@ impl VllmPDRouter {
         client: &reqwest::Client,
         bootstrap_addr: &str,
     ) -> Result<HashMap<usize, String>, String> {
+        Self::query_mooncake_bootstrap_with_retries(
+            client,
+            bootstrap_addr,
+            MOONCAKE_STARTUP_BOOTSTRAP_RETRIES,
+            None,
+            &[],
+        )
+        .await
+    }
+
+    /// `query_mooncake_bootstrap` with an explicit retry budget and per-request
+    /// timeout, for callers that must not block for the startup budget. A 200
+    /// response missing any of `expected_dp_ranks` is a retryable failure, so
+    /// a mid-startup bootstrap server cannot publish a worker with unusable
+    /// metadata for the ranks it did not report.
+    async fn query_mooncake_bootstrap_with_retries(
+        client: &reqwest::Client,
+        bootstrap_addr: &str,
+        max_retries: u32,
+        request_timeout: Option<Duration>,
+        expected_dp_ranks: &[usize],
+    ) -> Result<HashMap<usize, String>, String> {
         let url = format!("{}/query", bootstrap_addr);
-        let max_retries = 30;
         let mut backoff_secs = 1u64;
 
         for attempt in 1..=max_retries {
-            match client.get(&url).send().await {
+            let mut request = client.get(&url);
+            if let Some(timeout) = request_timeout {
+                request = request.timeout(timeout);
+            }
+            match request.send().await {
                 Ok(response) => {
                     if !response.status().is_success() {
                         if attempt == max_retries {
@@ -591,6 +635,28 @@ impl VllmPDRouter {
                                 .to_string();
                             dp_engine_ids.insert(dp_rank, engine_id);
                         }
+                    }
+                    let missing: Vec<String> = expected_dp_ranks
+                        .iter()
+                        .filter(|rank| !dp_engine_ids.contains_key(*rank))
+                        .map(|rank| rank.to_string())
+                        .collect();
+                    if !missing.is_empty() {
+                        if attempt == max_retries {
+                            return Err(format!(
+                                "Mooncake bootstrap query to {} still missing dp rank(s) {} after {} attempts",
+                                url,
+                                missing.join(", "),
+                                max_retries
+                            ));
+                        }
+                        warn!(
+                            "Mooncake bootstrap query attempt {}/{} to {} missing dp rank(s) {}, retrying in {}s",
+                            attempt, max_retries, url, missing.join(", "), backoff_secs
+                        );
+                        tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                        backoff_secs = (backoff_secs * 2).min(10);
+                        continue;
                     }
                     info!(
                         "Queried Mooncake bootstrap at {}: {} dp ranks found",
@@ -749,8 +815,8 @@ impl VllmPDRouter {
                 };
                 Some(self.build_mooncake_decode_kv_transfer_params(
                     transfer_id.unwrap_or(""),
-                    bootstrap_addr,
-                    engine_id,
+                    &bootstrap_addr,
+                    &engine_id,
                 ))
             }
             KvConnector::MoriIO => {
@@ -880,15 +946,19 @@ impl VllmPDRouter {
         prefill_url: &str,
         bootstrap_port: Option<u16>,
         dp_rank: Option<usize>,
-    ) -> Option<(&str, &str)> {
+    ) -> Option<(String, String)> {
         let bootstrap_port = bootstrap_port.unwrap_or(MOONCAKE_DEFAULT_BOOTSTRAP_PORT);
-        let prefill_info = self
-            .mooncake_prefill_info
-            .get(&bootstrap_port)?
-            .get(prefill_url)?;
+        let table = self.mooncake_prefill_info.read().unwrap();
+        let prefill_info = table.get(&bootstrap_port)?.get(prefill_url)?;
         let rank = dp_rank.unwrap_or(0);
         if let Some(engine_id) = prefill_info.dp_engine_ids.get(&rank) {
-            return Some((&prefill_info.bootstrap_addr, engine_id));
+            return Some((prefill_info.bootstrap_addr.clone(), engine_id.clone()));
+        }
+        if dp_rank.is_some() {
+            // A rank-pinned worker whose rank has no live registration must
+            // not borrow a sibling rank's engine: after a replacement the
+            // sibling may belong to a different pod.
+            return None;
         }
         // Legacy compatibility only: #209 replaces this with missing-rank rejection.
         let (&fallback_rank, engine_id) = prefill_info
@@ -915,7 +985,7 @@ impl VllmPDRouter {
                 "Mooncake DP rank missing; using the lowest available rank"
             );
         }
-        Some((&prefill_info.bootstrap_addr, engine_id))
+        Some((prefill_info.bootstrap_addr.clone(), engine_id.clone()))
     }
 
     fn is_nixl_push_mode(kvt: &Value) -> bool {
@@ -1023,6 +1093,150 @@ impl VllmPDRouter {
                 info.remove(&base_url);
             }
         }
+    }
+
+    /// Query a dynamically added prefill's Mooncake bootstrap server,
+    /// mirroring the static `--prefill` initialization path. The response
+    /// must cover every rank in `expected_dp_ranks`; a partial response is
+    /// retried and never installed. Lock-free: the retried query is slow
+    /// and must not run under the metadata table's write lock.
+    async fn query_mooncake_registration(
+        &self,
+        url: &str,
+        bootstrap_port: Option<u16>,
+        expected_dp_ranks: &[usize],
+    ) -> Result<MooncakeRegistration, String> {
+        let bootstrap_port = bootstrap_port.unwrap_or(MOONCAKE_DEFAULT_BOOTSTRAP_PORT);
+        let (base_url, bootstrap_addr) = Self::mooncake_prefill_target(url, bootstrap_port)?;
+        let dp_engine_ids = Self::query_mooncake_bootstrap_with_retries(
+            &self.http_client,
+            &bootstrap_addr,
+            MOONCAKE_RUNTIME_BOOTSTRAP_RETRIES,
+            Some(MOONCAKE_RUNTIME_BOOTSTRAP_TIMEOUT),
+            expected_dp_ranks,
+        )
+        .await?;
+        Ok(MooncakeRegistration {
+            bootstrap_port,
+            base_url,
+            bootstrap_addr,
+            dp_engine_ids,
+        })
+    }
+
+    /// Install a queried registration into the metadata table. The caller
+    /// must hold the table's write lock, which is the registration
+    /// lifecycle guard shared with `evict_mooncake_info`.
+    fn install_mooncake_prefill(table: &mut MooncakePrefillTable, reg: MooncakeRegistration) {
+        let MooncakeRegistration {
+            bootstrap_port,
+            base_url,
+            bootstrap_addr,
+            dp_engine_ids,
+        } = reg;
+        table.entry(bootstrap_port).or_default().insert(
+            base_url.clone(),
+            MooncakePrefillInfo {
+                bootstrap_addr,
+                dp_engine_ids,
+                fallback_warning: Arc::new(Once::new()),
+            },
+        );
+        info!(
+            prefill = %base_url,
+            bootstrap_port,
+            "Registered Mooncake bootstrap info for dynamically added prefill"
+        );
+    }
+
+    /// Drop a removed prefill's cached Mooncake bootstrap info. The removed
+    /// worker is already out of the registry when this runs, so retention is
+    /// decided by live ownership: a replacement that published fresh
+    /// metadata between the unregister and this eviction is a live owner
+    /// and keeps its IDs.
+    ///
+    /// The table's write lock is taken before the survivor snapshot: it is
+    /// the registration lifecycle guard shared with `add_prefill_server`,
+    /// so the snapshot and the removals observe one registry-plus-metadata
+    /// state and cannot race a concurrent replacement's install + publish.
+    fn evict_mooncake_info(&self, worker_url: &str) {
+        let (base_url, _) = dp_utils::parse_worker_url(worker_url);
+        let mut table = self.mooncake_prefill_info.write().unwrap();
+        self.retain_live_mooncake_registrations(&mut table, &base_url);
+    }
+
+    /// Remove a worker's ranks from every bucket of `base_url`: a
+    /// rank-pinned worker owns only its own rank, a bare URL owns all of
+    /// them. Empty entries and buckets are dropped. Callers must hold the
+    /// table's write lock (the publication lifecycle guard).
+    fn remove_mooncake_ranks(
+        table: &mut MooncakePrefillTable,
+        base_url: &str,
+        dp_rank: Option<usize>,
+    ) {
+        for per_url in table.values_mut() {
+            let Some(info) = per_url.get_mut(base_url) else {
+                continue;
+            };
+            match dp_rank {
+                Some(rank) => {
+                    info.dp_engine_ids.remove(&rank);
+                }
+                None => info.dp_engine_ids.clear(),
+            }
+        }
+        table.retain(|_, per_url| {
+            per_url.retain(|_, info| !info.dp_engine_ids.is_empty());
+            !per_url.is_empty()
+        });
+    }
+
+    /// Retain only the bootstrap IDs that live registered prefill workers
+    /// still own: a rank-pinned worker owns its own rank, a bare URL owns
+    /// every rank at its `(base_url, bootstrap_port)`. The removed worker is
+    /// already out of the registry when this runs, so a replacement that
+    /// published fresh metadata between the unregister and this eviction is
+    /// a live owner and keeps its IDs. Callers must hold the table's write
+    /// lock (the publication lifecycle guard).
+    fn retain_live_mooncake_registrations(&self, table: &mut MooncakePrefillTable, base_url: &str) {
+        let live: Vec<(u16, Option<usize>)> = self
+            .pd_router
+            .worker_registry
+            .get_prefill_workers()
+            .iter()
+            .filter(|worker| worker.base_url() == base_url)
+            .filter_map(|worker| {
+                let WorkerType::Prefill { bootstrap_port } = worker.worker_type() else {
+                    return None;
+                };
+                Some((
+                    bootstrap_port.unwrap_or(MOONCAKE_DEFAULT_BOOTSTRAP_PORT),
+                    worker.dp_rank(),
+                ))
+            })
+            .collect();
+        for (port, per_url) in table.iter_mut() {
+            let Some(info) = per_url.get_mut(base_url) else {
+                continue;
+            };
+            if live
+                .iter()
+                .any(|(live_port, rank)| *live_port == *port && rank.is_none())
+            {
+                continue;
+            }
+            let live_ranks: Vec<usize> = live
+                .iter()
+                .filter(|(live_port, _)| *live_port == *port)
+                .filter_map(|(_, rank)| *rank)
+                .collect();
+            info.dp_engine_ids
+                .retain(|rank, _| live_ranks.contains(rank));
+        }
+        table.retain(|_, per_url| {
+            per_url.retain(|_, info| !info.dp_engine_ids.is_empty());
+            !per_url.is_empty()
+        });
     }
 
     /// Generate vLLM-specific request ID with prefill/decode addressing
@@ -3436,9 +3650,9 @@ impl VllmPDRouter {
                 profiling_tasks: Arc::new(Mutex::new(HashMap::new())),
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                 kv_connector,
-                // No static prefills in discovery mode; this stays empty.
-                // Runtime Mooncake registration is tracked in #209.
-                mooncake_prefill_info: Arc::new(HashMap::new()),
+                // No static prefills in discovery mode; runtime adds populate
+                // this table (see register_mooncake_prefill).
+                mooncake_prefill_info: Arc::new(RwLock::new(HashMap::new())),
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend: crate::backend::EngineFrontend::new(),
             })
@@ -3493,7 +3707,8 @@ impl VllmPDRouter {
             info!("Initializing prefill and decode policies with workers.");
 
             // Populate static Mooncake metadata before publishing the router.
-            // No request-time writers; runtime registration is tracked in #209.
+            // No request-time writers for static URLs; runtime adds go through
+            // register_mooncake_prefill.
             let mut mooncake_prefill_info = MooncakePrefillTable::new();
             if matches!(kv_connector, KvConnector::Mooncake) {
                 info!("Mooncake connector enabled, querying prefill bootstrap servers...");
@@ -3555,7 +3770,7 @@ impl VllmPDRouter {
                 profiling_tasks: Arc::new(Mutex::new(HashMap::new())),
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                 kv_connector,
-                mooncake_prefill_info: Arc::new(mooncake_prefill_info),
+                mooncake_prefill_info: Arc::new(RwLock::new(mooncake_prefill_info)),
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend,
             })
@@ -3570,7 +3785,74 @@ impl VllmPDRouter {
         bootstrap_port: Option<u16>,
     ) -> Result<String, PDRouterError> {
         self.evict_nixl_info(&url);
-        self.pd_router.add_prefill_server(url, bootstrap_port).await
+        // Fallible checks first: a failed add must not leave bootstrap
+        // metadata behind for a replacement at the same URL and port to
+        // inherit.
+        let prepared = self
+            .pd_router
+            .prepare_server(&url, "prefill", WorkerType::Prefill { bootstrap_port })
+            .await?;
+        // Metadata is installed after the checks but before the workers
+        // become selectable: admitted requests must find kv_transfer_params.
+        // A prefill without bootstrap info cannot supply those params, but
+        // health remains the membership gate: a failed query keeps the
+        // worker with a loud error.
+        // The bootstrap response must cover every rank this server will
+        // publish; a partial response is retried, not installed.
+        let expected_dp_ranks = PdRouterBase::prepared_dp_ranks(&prepared);
+        let registration = if matches!(self.kv_connector, KvConnector::Mooncake) {
+            // Query without holding the table lock: the retried bootstrap
+            // query is slow and must not block metadata readers.
+            match self
+                .query_mooncake_registration(&url, bootstrap_port, &expected_dp_ranks)
+                .await
+            {
+                Ok(registration) => Some(registration),
+                Err(e) => {
+                    error!(
+                        prefill = %url,
+                        "Mooncake bootstrap registration failed for dynamically added prefill; \
+                         decode requests will proceed without kv_transfer_params: {}",
+                        e
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        // The table's write lock is the publication lifecycle guard shared
+        // with `evict_mooncake_info` and with overlapping adds: install +
+        // publish and snapshot + evict are mutually exclusive, and the
+        // duplicate recheck runs under it because `prepare_server`'s check
+        // races a concurrent add of the same URL — without the recheck, the
+        // slower add would replace the live worker and its metadata.
+        let mut table = self.mooncake_prefill_info.write().unwrap();
+        if self.pd_router.already_published(&prepared) {
+            return Err(PDRouterError::WorkerAlreadyExists { url });
+        }
+        match registration {
+            Some(registration) => Self::install_mooncake_prefill(&mut table, registration),
+            None if matches!(self.kv_connector, KvConnector::Mooncake) => {
+                // A failed bootstrap query must not inherit the retired
+                // worker's entry: publishing between the old worker's
+                // registry removal and its eviction would otherwise let the
+                // later eviction retain the stale entry with this
+                // replacement as the "survivor". Drop the buckets no
+                // registered prefill still owns, and strip this
+                // replacement's own rank so a live sibling's bucket cannot
+                // serve the retired rank's engine ID; the worker still
+                // joins fail-open.
+                for (base, rank) in PdRouterBase::prepared_worker_targets(&prepared) {
+                    if let Some(rank) = rank {
+                        Self::remove_mooncake_ranks(&mut table, &base, Some(rank));
+                    }
+                    self.retain_live_mooncake_registrations(&mut table, &base);
+                }
+            }
+            None => {}
+        }
+        Ok(self.pd_router.publish_server(prepared))
     }
 
     /// Add a decode server to the router
@@ -3584,7 +3866,11 @@ impl VllmPDRouter {
     pub async fn remove_prefill_server(&self, url: &str) -> Result<String, PDRouterError> {
         self.evict_nixl_info(url);
         self.grpc_frontend.remove_worker(url);
-        self.pd_router.remove_prefill_server(url).await
+        let result = self.pd_router.remove_prefill_server(url).await?;
+        // After removal, so the registry no longer counts the removed worker
+        // when deciding whether sibling ranks still need the metadata.
+        self.evict_mooncake_info(url);
+        Ok(result)
     }
 
     /// Remove a decode server from the router
@@ -4087,6 +4373,10 @@ impl WorkerManagement for VllmPDRouter {
     fn remove_worker(&self, worker_url: &str) {
         self.evict_nixl_info(worker_url);
         self.pd_router.remove_worker(worker_url);
+        // Match remove_prefill_server: a plain removal must also drop
+        // Mooncake metadata, or a replacement at the same URL whose
+        // bootstrap query fails would inherit this worker's engine IDs.
+        self.evict_mooncake_info(worker_url);
     }
 
     fn get_worker_urls(&self) -> Vec<String> {
@@ -4225,8 +4515,10 @@ mod tests {
                 },
             ),
         ]);
-        router.mooncake_prefill_info =
-            Arc::new(HashMap::from([(MOONCAKE_DEFAULT_BOOTSTRAP_PORT, metadata)]));
+        router.mooncake_prefill_info = Arc::new(RwLock::new(HashMap::from([(
+            MOONCAKE_DEFAULT_BOOTSTRAP_PORT,
+            metadata,
+        )])));
         router
     }
 
@@ -4328,7 +4620,7 @@ mod tests {
                         },
                     );
                 }
-                router.mooncake_prefill_info = Arc::new(metadata);
+                router.mooncake_prefill_info = Arc::new(RwLock::new(metadata));
                 for (prefill, bootstrap_port, engine) in &workers {
                     let worker = BasicWorker::new(
                         prefill.clone(),
@@ -4351,34 +4643,949 @@ mod tests {
     }
 
     #[test]
-    fn mooncake_legacy_missing_rank_fallback_uses_lowest_rank() {
-        let mut router = mooncake_test_router();
+    fn mooncake_missing_rank_fallback_only_applies_to_unpinned_workers() {
+        let router = mooncake_test_router();
         for ranks in [[9, 3, 7], [7, 3, 9]] {
-            let metadata = Arc::make_mut(&mut router.mooncake_prefill_info)
+            // The write guard must drop before the asserts below take read
+            // locks: std RwLock is not reentrant.
+            router
+                .mooncake_prefill_info
+                .write()
+                .unwrap()
                 .get_mut(&MOONCAKE_DEFAULT_BOOTSTRAP_PORT)
-                .unwrap();
-            metadata.insert(
-                "http://fallback:8000".to_string(),
-                MooncakePrefillInfo {
-                    bootstrap_addr: "http://fallback:8998".to_string(),
-                    dp_engine_ids: ranks
-                        .into_iter()
-                        .map(|rank| (rank, format!("engine-{rank}")))
-                        .collect(),
-                    fallback_warning: Arc::new(Once::new()),
-                },
-            );
-            for rank in [None, Some(99)] {
-                assert_eq!(
-                    router.get_mooncake_info("http://fallback:8000", None, rank),
-                    Some(("http://fallback:8998", "engine-3"))
+                .unwrap()
+                .insert(
+                    "http://fallback:8000".to_string(),
+                    MooncakePrefillInfo {
+                        bootstrap_addr: "http://fallback:8998".to_string(),
+                        dp_engine_ids: ranks
+                            .into_iter()
+                            .map(|rank| (rank, format!("engine-{rank}")))
+                            .collect(),
+                        fallback_warning: Arc::new(Once::new()),
+                    },
                 );
-            }
+            // A non-rank-pinned worker may use any rank, so it keeps the
+            // legacy lowest-rank fallback...
+            assert_eq!(
+                router.get_mooncake_info("http://fallback:8000", None, None),
+                Some(("http://fallback:8998".to_string(), "engine-3".to_string()))
+            );
+            // ...but a rank-pinned worker whose rank is missing is
+            // suppressed instead of borrowing a sibling rank's engine.
+            assert_eq!(
+                router.get_mooncake_info("http://fallback:8000", None, Some(99)),
+                None
+            );
             assert_eq!(
                 router.get_mooncake_info("http://fallback:8000", None, Some(9)),
-                Some(("http://fallback:8998", "engine-9"))
+                Some(("http://fallback:8998".to_string(), "engine-9".to_string()))
             );
         }
+    }
+
+    // Runtime (service-discovery) prefill lifecycle: the dynamic add path must
+    // query the pod's Mooncake bootstrap server and cache its engine IDs, and
+    // the remove path must evict them (#641, #209).
+
+    async fn spawn_mock_prefill_worker() -> String {
+        spawn_test_server(axum::Router::new().route(
+            "/health",
+            axum::routing::get(|| async { axum::http::StatusCode::OK }),
+        ))
+        .await
+    }
+
+    async fn spawn_mock_prefill_worker_dp2() -> String {
+        spawn_test_server(
+            axum::Router::new()
+                .route(
+                    "/health",
+                    axum::routing::get(|| async { axum::http::StatusCode::OK }),
+                )
+                .route(
+                    "/metrics",
+                    axum::routing::get(|| async {
+                        "vllm:num_requests_running{engine=\"0\",model_name=\"m\"} 1\n\
+                         vllm:num_requests_running{engine=\"1\",model_name=\"m\"} 1\n"
+                    }),
+                ),
+        )
+        .await
+    }
+
+    async fn spawn_mock_mooncake_bootstrap() -> (String, u16) {
+        let url = spawn_test_server(axum::Router::new().route(
+            "/query",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "0": {"engine_id": "engine-0"},
+                    "1": {"engine_id": "engine-1"},
+                }))
+            }),
+        ))
+        .await;
+        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        (url, port)
+    }
+
+    /// A bootstrap server whose `/query` starts failing once the flag is set,
+    /// so a re-add at the same port exercises the failed-query path.
+    async fn spawn_flippable_mooncake_bootstrap(
+        engine_id: &str,
+    ) -> (u16, Arc<std::sync::atomic::AtomicBool>) {
+        spawn_flippable_mooncake_bootstrap_rank(0, engine_id).await
+    }
+
+    /// A flippable bootstrap server reporting one DP rank, so a rank-pinned
+    /// worker's bucket is keyed by its own rank.
+    async fn spawn_flippable_mooncake_bootstrap_rank(
+        rank: usize,
+        engine_id: &str,
+    ) -> (u16, Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let failing = Arc::new(AtomicBool::new(false));
+        let flag = failing.clone();
+        let engine_id = engine_id.to_string();
+        let url = spawn_test_server(axum::Router::new().route(
+            "/query",
+            axum::routing::get(move || {
+                let flag = flag.clone();
+                let engine_id = engine_id.clone();
+                async move {
+                    if flag.load(Ordering::SeqCst) {
+                        (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            "down".to_string(),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            format!(r#"{{"{rank}": {{"engine_id": "{engine_id}"}}}}"#),
+                        )
+                    }
+                }
+            }),
+        ))
+        .await;
+        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        (port, failing)
+    }
+
+    /// A bootstrap server whose first `partial_count` queries return
+    /// `partial` and later queries return `complete`, plus a counter of
+    /// served queries, so tests can pin retry-on-partial behavior.
+    async fn spawn_sequenced_mooncake_bootstrap(
+        partial: &'static str,
+        partial_count: usize,
+        complete: &'static str,
+    ) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let served = Arc::new(AtomicUsize::new(0));
+        let counter = served.clone();
+        let url = spawn_test_server(axum::Router::new().route(
+            "/query",
+            axum::routing::get(move || {
+                let counter = counter.clone();
+                async move {
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    let body = if n < partial_count { partial } else { complete };
+                    (axum::http::StatusCode::OK, body.to_string())
+                }
+            }),
+        ))
+        .await;
+        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        (port, served)
+    }
+
+    /// A bootstrap server reporting two DP ranks whose engine IDs switch
+    /// from `engine-*` to `fresh-*` once the flag is set, so a test can tell
+    /// a replacement's fresh registration from the retired one.
+    async fn spawn_switchable_mooncake_bootstrap_dp2() -> (u16, Arc<std::sync::atomic::AtomicBool>)
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fresh = Arc::new(AtomicBool::new(false));
+        let flag = fresh.clone();
+        let url = spawn_test_server(axum::Router::new().route(
+            "/query",
+            axum::routing::get(move || {
+                let flag = flag.clone();
+                async move {
+                    let body = if flag.load(Ordering::SeqCst) {
+                        r#"{"0": {"engine_id": "fresh-0"}, "1": {"engine_id": "fresh-1"}}"#
+                    } else {
+                        r#"{"0": {"engine_id": "engine-0"}, "1": {"engine_id": "engine-1"}}"#
+                    };
+                    (axum::http::StatusCode::OK, body.to_string())
+                }
+            }),
+        ))
+        .await;
+        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        (port, fresh)
+    }
+
+    /// A flippable bootstrap server reporting two DP ranks, so tests can
+    /// pin per-rank retention within one shared bucket.
+    async fn spawn_flippable_mooncake_bootstrap_dp2() -> (u16, Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let failing = Arc::new(AtomicBool::new(false));
+        let flag = failing.clone();
+        let url = spawn_test_server(axum::Router::new().route(
+            "/query",
+            axum::routing::get(move || {
+                let flag = flag.clone();
+                async move {
+                    if flag.load(Ordering::SeqCst) {
+                        (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            "down".to_string(),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            r#"{"0": {"engine_id": "engine-0"}, "1": {"engine_id": "engine-1"}}"#
+                                .to_string(),
+                        )
+                    }
+                }
+            }),
+        ))
+        .await;
+        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        (port, failing)
+    }
+
+    /// A bootstrap server whose `/query` parks while the gate is shut, so a
+    /// replacement add can be held between its health checks and its
+    /// metadata install.
+    async fn spawn_gated_mooncake_bootstrap() -> (u16, tokio::sync::watch::Sender<bool>) {
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
+        let url = spawn_test_server(axum::Router::new().route(
+            "/query",
+            axum::routing::get(move || {
+                let mut gate = gate_rx.clone();
+                async move {
+                    while !*gate.borrow() {
+                        if gate.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        r#"{"0": {"engine_id": "engine-0"}, "1": {"engine_id": "engine-1"}}"#
+                            .to_string(),
+                    )
+                }
+            }),
+        ))
+        .await;
+        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        (port, gate_tx)
+    }
+
+    /// A bootstrap server whose first `/query` parks until the gate opens;
+    /// later requests are answered immediately. Used to hold one of two
+    /// overlapping adds between its health checks and its publication.
+    async fn spawn_first_request_gated_mooncake_bootstrap(
+    ) -> (u16, tokio::sync::watch::Sender<bool>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        let served = Arc::new(AtomicUsize::new(0));
+        let url = spawn_test_server(axum::Router::new().route(
+            "/query",
+            axum::routing::get(move || {
+                let mut gate = gate_rx.clone();
+                let served = served.clone();
+                async move {
+                    if served.fetch_add(1, Ordering::SeqCst) == 0 {
+                        while !*gate.borrow() {
+                            if gate.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        r#"{"0": {"engine_id": "engine-0"}, "1": {"engine_id": "engine-1"}}"#
+                            .to_string(),
+                    )
+                }
+            }),
+        ))
+        .await;
+        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        (port, gate_tx)
+    }
+
+    #[tokio::test]
+    async fn mooncake_bootstrap_registered_for_runtime_added_prefill() {
+        let worker_url = spawn_mock_prefill_worker().await;
+        let (bootstrap_url, bootstrap_port) = spawn_mock_mooncake_bootstrap().await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+
+        router
+            .add_prefill_server(worker_url.clone(), Some(bootstrap_port))
+            .await
+            .expect("adding a healthy prefill at runtime should succeed");
+
+        // Decode requests for the dynamically added prefill must receive
+        // kv_transfer_params built from its bootstrap server.
+        let worker = BasicWorker::new(
+            worker_url.clone(),
+            WorkerType::Prefill {
+                bootstrap_port: Some(bootstrap_port),
+            },
+        );
+        assert_eq!(
+            router.build_decode_kv_transfer_params(&worker, None, Some("xfer-1"), None),
+            Some(json!({
+                "do_remote_decode": false,
+                "do_remote_prefill": true,
+                "transfer_id": "xfer-1",
+                "remote_bootstrap_addr": bootstrap_url,
+                "remote_engine_id": "engine-0",
+            }))
+        );
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
+            .is_some());
+
+        // Removing the prefill evicts its bootstrap info...
+        router.remove_prefill_server(&worker_url).await.unwrap();
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
+            .is_none());
+        assert!(router
+            .build_decode_kv_transfer_params(&worker, None, Some("xfer-2"), None)
+            .is_none());
+
+        // ...and re-adding it re-registers from the bootstrap server.
+        router
+            .add_prefill_server(worker_url.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn mooncake_metadata_not_left_behind_by_failed_add() {
+        // A prefill whose health check fails must not leave bootstrap
+        // metadata behind: a replacement at the same URL and port would
+        // inherit the dead worker's engine IDs instead of taking the
+        // no-metadata fallback.
+        let worker_url = spawn_test_server(axum::Router::new().route(
+            "/health",
+            axum::routing::get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+        ))
+        .await;
+        let (_bootstrap_url, bootstrap_port) = spawn_mock_mooncake_bootstrap().await;
+
+        let config = crate::config::RouterConfig {
+            worker_startup_timeout_secs: 2,
+            worker_startup_check_interval_secs: 1,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
+                .unwrap(),
+        );
+        let mut router = VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap();
+        router.kv_connector = KvConnector::Mooncake;
+
+        let added = router
+            .add_prefill_server(worker_url.clone(), Some(bootstrap_port))
+            .await;
+        assert!(added.is_err(), "unhealthy prefill must fail to join");
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), None)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn mooncake_metadata_not_inherited_after_remove_worker_and_failed_readd() {
+        // Found in review: the plain WorkerManagement::remove_worker path
+        // evicted only NIXL metadata, so a replacement at the same URL and
+        // port whose bootstrap query fails inherited the previous worker's
+        // engine IDs instead of taking the no-metadata fallback.
+        let worker_url = spawn_mock_prefill_worker().await;
+        let (bootstrap_port, failing) = spawn_flippable_mooncake_bootstrap("engine-0").await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+
+        router
+            .add_prefill_server(worker_url.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), None)
+            .is_some());
+
+        // Plain worker removal must drop the Mooncake metadata too.
+        router.remove_worker(&worker_url);
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), None)
+            .is_none());
+
+        // A replacement at the same URL and port whose bootstrap server is
+        // now failing still joins (fail-open) but must not serve the
+        // previous worker's engine IDs.
+        failing.store(true, std::sync::atomic::Ordering::SeqCst);
+        router
+            .add_prefill_server(worker_url.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        let worker = BasicWorker::new(
+            worker_url.clone(),
+            WorkerType::Prefill {
+                bootstrap_port: Some(bootstrap_port),
+            },
+        );
+        assert!(router
+            .build_decode_kv_transfer_params(&worker, None, Some("xfer-1"), None)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn mooncake_bootstrap_failure_keeps_runtime_added_prefill() {
+        let worker_url = spawn_mock_prefill_worker().await;
+
+        // Reserve then release a port so nothing listens on it.
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = reserved.local_addr().unwrap().port();
+        drop(reserved);
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+
+        let added = router
+            .add_prefill_server(worker_url.clone(), Some(dead_port))
+            .await;
+        assert!(
+            added.is_ok(),
+            "a prefill whose bootstrap server is unreachable must still join the pool: {added:?}"
+        );
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(dead_port), None)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn mooncake_metadata_survives_rank_removal_until_last_rank_leaves() {
+        // Rank-pinned workers (base@0, base@1) share one bootstrap entry;
+        // removing one rank must not strip the metadata the survivor needs.
+        let worker_url = spawn_mock_prefill_worker_dp2().await;
+        let (_bootstrap_url, bootstrap_port) = spawn_mock_mooncake_bootstrap().await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+
+        router
+            .add_prefill_server(worker_url.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        // dp_size=2 expands the bare URL into base@0 and base@1 workers.
+        let rank0 = format!("{worker_url}@0");
+        let rank1 = format!("{worker_url}@1");
+
+        router.remove_prefill_server(&rank0).await.unwrap();
+        let survivor = BasicWorker::new(
+            worker_url.clone(),
+            WorkerType::Prefill {
+                bootstrap_port: Some(bootstrap_port),
+            },
+        );
+        assert!(router
+            .build_decode_kv_transfer_params(&survivor, None, Some("xfer-1"), None)
+            .is_some());
+
+        router.remove_prefill_server(&rank1).await.unwrap();
+        assert!(router
+            .build_decode_kv_transfer_params(&survivor, None, Some("xfer-2"), None)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn mooncake_metadata_not_inherited_across_ranks_on_separate_ports() {
+        // Review follow-up: retention was decided per base URL, so a
+        // surviving rank on a different bootstrap port kept the removed
+        // rank's bucket alive; a replacement at that port whose bootstrap
+        // query failed then inherited the dead rank's engine IDs.
+        let worker_url = spawn_mock_prefill_worker_dp2().await;
+        let rank0 = format!("{worker_url}@0");
+        let rank1 = format!("{worker_url}@1");
+        let (port_a, failing_a) = spawn_flippable_mooncake_bootstrap_rank(0, "engine-a").await;
+        let (port_b, _failing_b) = spawn_flippable_mooncake_bootstrap_rank(1, "engine-b").await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+
+        router
+            .add_prefill_server(rank0.clone(), Some(port_a))
+            .await
+            .unwrap();
+        router
+            .add_prefill_server(rank1.clone(), Some(port_b))
+            .await
+            .unwrap();
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(port_a), Some(0))
+            .is_some());
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(port_b), Some(1))
+            .is_some());
+
+        // Removing rank0 must drop its own port bucket even though rank1
+        // still serves the same base URL on another port.
+        router.remove_prefill_server(&rank0).await.unwrap();
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(port_a), Some(0))
+            .is_none());
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(port_b), Some(1))
+            .is_some());
+
+        // A replacement for rank0 at the same port whose bootstrap query
+        // fails still joins (fail-open) but must not inherit engine-a.
+        failing_a.store(true, std::sync::atomic::Ordering::SeqCst);
+        router
+            .add_prefill_server(rank0.clone(), Some(port_a))
+            .await
+            .unwrap();
+        let replacement = BasicWorker::new(
+            worker_url.clone(),
+            WorkerType::Prefill {
+                bootstrap_port: Some(port_a),
+            },
+        );
+        assert!(router
+            .build_decode_kv_transfer_params(&replacement, None, Some("xfer-1"), None)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn mooncake_replacement_registration_survives_concurrent_removal() {
+        // Review follow-up: eviction snapshotted survivors before taking the
+        // metadata table lock, so a concurrent replacement could install
+        // fresh bootstrap metadata and then have it removed by the stale
+        // snapshot. Install + publish and snapshot + evict are now mutually
+        // exclusive under the table's write lock. This test pins the
+        // interleaving that can be controlled end to end: the replacement's
+        // bootstrap query is still in flight when the old rank is removed,
+        // and the replacement must still publish with its own metadata.
+        let worker_url = spawn_mock_prefill_worker_dp2().await;
+        let rank0 = format!("{worker_url}@0");
+        let rank1 = format!("{worker_url}@1");
+        let (bootstrap_port, gate) = spawn_gated_mooncake_bootstrap().await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+        let router = Arc::new(router);
+
+        router
+            .add_prefill_server(rank0.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
+            .is_some());
+
+        // Hold the replacement's bootstrap query while the old rank is
+        // removed and its metadata bucket is evicted.
+        gate.send(false).unwrap();
+        let add_router = router.clone();
+        let add_url = rank1.clone();
+        let replacement = tokio::spawn(async move {
+            add_router
+                .add_prefill_server(add_url, Some(bootstrap_port))
+                .await
+                .unwrap()
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        router.remove_prefill_server(&rank0).await.unwrap();
+        // Rank1 is not published yet, so eviction drops rank0's bucket.
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
+            .is_none());
+
+        // Releasing the query lets the replacement install fresh metadata
+        // and publish; it must end up serving its own registration.
+        gate.send(true).unwrap();
+        replacement.await.unwrap();
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
+            .is_some());
+        let worker = BasicWorker::new(
+            worker_url.clone(),
+            WorkerType::Prefill {
+                bootstrap_port: Some(bootstrap_port),
+            },
+        );
+        assert!(router
+            .build_decode_kv_transfer_params(&worker, None, Some("xfer-1"), None)
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn mooncake_overlapping_adds_do_not_replace_published_worker() {
+        // Review follow-up: the duplicate check ran in prepare_server,
+        // before the publication lifecycle guard, so two overlapping adds
+        // of the same prefill could both pass it; the slower add then
+        // replaced the live worker and its bootstrap metadata. The
+        // recheck now runs under the guard: exactly one add wins.
+        let worker_url = spawn_mock_prefill_worker_dp2().await;
+        let (bootstrap_port, gate) = spawn_first_request_gated_mooncake_bootstrap().await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+        let router = Arc::new(router);
+
+        // Both adds pass prepare_server while the registry is empty; one
+        // parks in its bootstrap query, the other publishes.
+        let add = |url: String| {
+            let router = router.clone();
+            tokio::spawn(async move { router.add_prefill_server(url, Some(bootstrap_port)).await })
+        };
+        let a = add(worker_url.clone());
+        let b = add(worker_url.clone());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
+            .is_some());
+
+        // Releasing the parked add must not replace the published worker:
+        // it fails the duplicate recheck under the guard.
+        gate.send(true).unwrap();
+        let results = [a.await.unwrap(), b.await.unwrap()];
+        let winners = results.iter().filter(|r| r.is_ok()).count();
+        let losers = results
+            .iter()
+            .filter(|r| matches!(r, Err(PDRouterError::WorkerAlreadyExists { .. })))
+            .count();
+        assert_eq!(
+            (winners, losers),
+            (1, 1),
+            "exactly one add must win and the loser must report a duplicate: {results:?}"
+        );
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
+            .is_some());
+        let worker = BasicWorker::new(
+            worker_url.clone(),
+            WorkerType::Prefill {
+                bootstrap_port: Some(bootstrap_port),
+            },
+        );
+        assert!(router
+            .build_decode_kv_transfer_params(&worker, None, Some("xfer-1"), None)
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn mooncake_failed_requery_readd_between_removal_and_eviction() {
+        // Review follow-up: a replacement whose bootstrap query fails could
+        // publish between the retired worker's registry removal and its
+        // eviction; the later eviction then saw the replacement as a
+        // survivor and retained the retired worker's stale entry. A failed
+        // query now drops unowned buckets before publishing. This builds
+        // the interleaving directly: the removal's registry step, then the
+        // failed-query re-add, then the removal's eviction step.
+        let worker_url = spawn_mock_prefill_worker().await;
+        let (bootstrap_port, failing) = spawn_flippable_mooncake_bootstrap("engine-old").await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+
+        router
+            .add_prefill_server(worker_url.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), None)
+            .is_some());
+
+        // The removal path removes the worker from the registry first...
+        router.pd_router.worker_registry.remove_by_url(&worker_url);
+        // ...and a dead pod's bootstrap server now fails the query.
+        failing.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // The replacement passes the now-clean registry checks, fails its
+        // bootstrap query, and publishes fail-open between the two removal
+        // steps.
+        router
+            .add_prefill_server(worker_url.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+
+        // The removal's eviction finally runs, with the replacement live.
+        router.evict_mooncake_info(&worker_url);
+
+        let replacement = BasicWorker::new(
+            worker_url.clone(),
+            WorkerType::Prefill {
+                bootstrap_port: Some(bootstrap_port),
+            },
+        );
+        assert!(
+            router
+                .build_decode_kv_transfer_params(&replacement, None, Some("xfer-1"), None)
+                .is_none(),
+            "a failed-query replacement must not inherit the retired worker's engine IDs"
+        );
+    }
+
+    #[tokio::test]
+    async fn mooncake_retired_rank_evicted_from_shared_bucket() {
+        // Review follow-up: retention was per (base_url, bootstrap_port)
+        // bucket, so a live rank kept its retired sibling's engine ID in
+        // the shared bucket. Eviction now drops only the removed worker's
+        // rank, keeping the live sibling's metadata.
+        let worker_url = spawn_mock_prefill_worker_dp2().await;
+        let rank0 = format!("{worker_url}@0");
+        let rank1 = format!("{worker_url}@1");
+        let (bootstrap_port, _failing) = spawn_flippable_mooncake_bootstrap_dp2().await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+        router
+            .add_prefill_server(rank0.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        router
+            .add_prefill_server(rank1.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+
+        // Retire rank1: the shared bucket must keep rank0's live metadata
+        // but drop rank1's engine ID.
+        router.remove_prefill_server(&rank1).await.unwrap();
+
+        assert_eq!(
+            router
+                .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
+                .map(|(_, engine)| engine),
+            Some("engine-0".to_string())
+        );
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn mooncake_failed_requery_readd_suppresses_retired_rank() {
+        // Review follow-up: a replacement whose bootstrap query fails could
+        // still be served the retired sibling's engine ID from the shared
+        // bucket. The failed replacement's own rank is now stripped at
+        // publication time (before the removal's eviction even runs), and a
+        // rank-pinned lookup never falls back to a sibling's engine.
+        let worker_url = spawn_mock_prefill_worker_dp2().await;
+        let rank0 = format!("{worker_url}@0");
+        let rank1 = format!("{worker_url}@1");
+        let (bootstrap_port, failing) = spawn_flippable_mooncake_bootstrap_dp2().await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+        router
+            .add_prefill_server(rank0.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        router
+            .add_prefill_server(rank1.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+
+        // The removal path drops the worker from the registry first...
+        router.pd_router.worker_registry.remove_by_url(&rank1);
+        // ...the replacement is a new pod whose bootstrap server is down...
+        failing.store(true, std::sync::atomic::Ordering::SeqCst);
+        // ...so the replacement publishes fail-open between the removal's
+        // registry step and its eviction step.
+        router
+            .add_prefill_server(rank1.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+
+        // The window the publish-time strip closes: even before the
+        // removal's eviction runs, the replacement must not be served the
+        // retired rank's engine ID, while the live sibling keeps its own.
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
+            .is_none());
+        assert_eq!(
+            router
+                .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
+                .map(|(_, engine)| engine),
+            Some("engine-0".to_string())
+        );
+
+        // The removal's eviction finally runs, with the replacement live.
+        router.evict_mooncake_info(&rank1);
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
+            .is_none());
+        assert_eq!(
+            router
+                .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
+                .map(|(_, engine)| engine),
+            Some("engine-0".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn mooncake_successful_readd_between_unregister_and_eviction() {
+        // Review follow-up: eviction stripped the removed worker's rank
+        // unconditionally, so a replacement that published fresh bootstrap
+        // IDs between the registry removal and the eviction had them
+        // deleted by the stale eviction. Eviction now retains only ranks
+        // owned by live registered workers.
+        let worker_url = spawn_mock_prefill_worker_dp2().await;
+        let rank0 = format!("{worker_url}@0");
+        let rank1 = format!("{worker_url}@1");
+        let (bootstrap_port, fresh) = spawn_switchable_mooncake_bootstrap_dp2().await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+        router
+            .add_prefill_server(rank0.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        router
+            .add_prefill_server(rank1.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+
+        // The removal path drops the worker from the registry first...
+        router.pd_router.worker_registry.remove_by_url(&rank1);
+        // ...the replacement's pod comes up with new engine IDs and
+        // publishes fresh metadata before the removal's eviction runs...
+        fresh.store(true, std::sync::atomic::Ordering::SeqCst);
+        router
+            .add_prefill_server(rank1.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        // ...and only then does the old removal's eviction acquire the lock.
+        router.evict_mooncake_info(&rank1);
+
+        assert_eq!(
+            router
+                .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
+                .map(|(_, engine)| engine),
+            Some("fresh-0".to_string())
+        );
+        assert_eq!(
+            router
+                .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
+                .map(|(_, engine)| engine),
+            Some("fresh-1".to_string()),
+            "the stale eviction must not delete the live replacement's IDs"
+        );
+    }
+
+    #[tokio::test]
+    async fn mooncake_partial_bootstrap_response_retried_until_complete() {
+        // Review follow-up: a 200 response reporting only some of the
+        // prepared DP ranks counted as success, so the router skipped its
+        // remaining retries and published the worker without usable
+        // metadata for the missing ranks. A partial response is now a
+        // retryable failure.
+        let worker_url = spawn_mock_prefill_worker_dp2().await;
+        let rank1 = format!("{worker_url}@1");
+        let (bootstrap_port, served) = spawn_sequenced_mooncake_bootstrap(
+            r#"{"0": {"engine_id": "engine-0"}}"#,
+            1,
+            r#"{"0": {"engine_id": "engine-0"}, "1": {"engine_id": "engine-1"}}"#,
+        )
+        .await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+        router
+            .add_prefill_server(rank1, Some(bootstrap_port))
+            .await
+            .unwrap();
+
+        assert!(
+            served.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "a partial response must be retried, not installed"
+        );
+        assert_eq!(
+            router
+                .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
+                .map(|(_, engine)| engine),
+            Some("engine-1".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn mooncake_empty_bootstrap_response_retries_then_fails_open() {
+        // Review follow-up: a 200 with an empty rank map also counted as
+        // success and skipped the retries; it now consumes the retry budget
+        // and, if it never completes, is treated like a failed query: the
+        // worker still joins fail-open with no metadata.
+        let worker_url = spawn_mock_prefill_worker().await;
+        let (bootstrap_port, served) =
+            spawn_sequenced_mooncake_bootstrap("{}", usize::MAX, "{}").await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+        router
+            .add_prefill_server(worker_url.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            served.load(std::sync::atomic::Ordering::SeqCst),
+            MOONCAKE_RUNTIME_BOOTSTRAP_RETRIES as usize,
+            "an empty response must consume the retry budget"
+        );
+        assert!(router
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), None)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn mooncake_runtime_bootstrap_query_is_bounded() {
+        // A bootstrap socket that accepts but never responds must not hold
+        // the query for the shared client's request timeout (30 minutes by
+        // default): the Kubernetes watcher processes add events serially.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // Hold every accepted socket open without replying, so the
+            // query can only fail by timing out, not by connection closure.
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let bootstrap_addr = format!("http://{addr}");
+
+        // A bare client has no default timeout, so only the per-request
+        // timeout can bound this call.
+        let client = reqwest::Client::new();
+        let started = std::time::Instant::now();
+        let result = VllmPDRouter::query_mooncake_bootstrap_with_retries(
+            &client,
+            &bootstrap_addr,
+            1,
+            Some(Duration::from_secs(1)),
+            &[],
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(result.is_err());
+        assert!(
+            elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(10),
+            "bootstrap query must be bounded by its per-request timeout, took {elapsed:?}"
+        );
     }
 
     #[test]
@@ -4427,12 +5634,41 @@ mod tests {
         }
 
         let router = Arc::new(mooncake_test_router());
+        // The legacy fallback only applies to non-rank-pinned lookups, so
+        // give the fallback prefills rank maps without rank 0.
+        {
+            let mut table = router.mooncake_prefill_info.write().unwrap();
+            let per_url = table.get_mut(&MOONCAKE_DEFAULT_BOOTSTRAP_PORT).unwrap();
+            per_url.insert(
+                "http://fallback:8000".to_string(),
+                MooncakePrefillInfo {
+                    bootstrap_addr: "http://fallback:8998".to_string(),
+                    dp_engine_ids: HashMap::from([
+                        (9, "engine-9".to_string()),
+                        (3, "engine-3".to_string()),
+                        (7, "engine-7".to_string()),
+                    ]),
+                    fallback_warning: Arc::new(Once::new()),
+                },
+            );
+            per_url.insert(
+                "grpc://fallback:8000".to_string(),
+                MooncakePrefillInfo {
+                    bootstrap_addr: "http://fallback:8998".to_string(),
+                    dp_engine_ids: HashMap::from([
+                        (5, "grpc-engine-5".to_string()),
+                        (2, "grpc-engine-2".to_string()),
+                    ]),
+                    fallback_warning: Arc::new(Once::new()),
+                },
+            );
+        }
         let counts = Counts::default();
         let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(counts.clone()));
         tracing::dispatcher::with_default(&dispatch, || {
             assert_eq!(
                 router.get_mooncake_info("http://prefill:8000", None, Some(1)),
-                Some(("http://prefill:8998", "engine-1"))
+                Some(("http://prefill:8998".to_string(), "engine-1".to_string()))
             );
         });
         assert_eq!(counts.warnings.load(Ordering::Relaxed), 0);
@@ -4440,21 +5676,17 @@ mod tests {
 
         let barrier = Arc::new(std::sync::Barrier::new(8));
         std::thread::scope(|scope| {
-            for i in 0..8 {
+            for _ in 0..8 {
                 let router = router.clone();
                 let barrier = barrier.clone();
                 let dispatch = &dispatch;
                 scope.spawn(move || {
                     tracing::dispatcher::with_default(dispatch, || {
                         barrier.wait();
-                        for j in 0..16 {
+                        for _ in 0..16 {
                             assert_eq!(
-                                router.get_mooncake_info(
-                                    "http://prefill:8000",
-                                    None,
-                                    Some(99 + (i + j) % 2)
-                                ),
-                                Some(("http://prefill:8998", "engine-0"))
+                                router.get_mooncake_info("http://fallback:8000", None, None),
+                                Some(("http://fallback:8998".to_string(), "engine-3".to_string()))
                             );
                         }
                     });
@@ -4467,8 +5699,11 @@ mod tests {
         tracing::dispatcher::with_default(&dispatch, || {
             for _ in 0..2 {
                 assert_eq!(
-                    router.get_mooncake_info("grpc://prefill:8000", None, Some(99)),
-                    Some(("http://prefill:8998", "grpc-engine-0"))
+                    router.get_mooncake_info("grpc://fallback:8000", None, None),
+                    Some((
+                        "http://fallback:8998".to_string(),
+                        "grpc-engine-2".to_string()
+                    ))
                 );
             }
         });
