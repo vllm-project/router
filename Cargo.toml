@@ -40,7 +40,7 @@ dashmap = "6.1.0"
 scc = "3.8.8"
 http = "1.1.0"
 mime = "0.3"
-tokio = { version = "1.42.0", features = ["full"] }
+tokio = { version = "1.54.1", features = ["full"] }
 async-trait = "0.1"
 async-stream = "0.3"
 tracing = "0.1"
@@ -128,7 +128,7 @@ ready = []
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)', 'cfg(coverage_nightly)'] }
 
 [dev-dependencies]
-tokio = { version = "1.42.0", features = ["test-util"] }
+tokio = { version = "1.54.1", features = ["test-util"] }
 libc = "0.2"
 criterion = { version = "0.5", features = ["html_reports"] }
 tower = { version = "0.5", features = ["util"] }
