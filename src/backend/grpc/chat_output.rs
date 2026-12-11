@@ -13,6 +13,27 @@ fn parser_error(message: impl ToString) -> vllm_chat::Error {
     vllm_chat::Error::ChatTemplate(message.to_string())
 }
 
+// Worker stop-string buffering can lag local decoding. Keep its visible
+// boundary while retaining the token anchors required by upstream parsers.
+fn worker_visible_prefix(
+    decoded: &mut DecodedText,
+    visible: &mut String,
+    terminal: bool,
+) -> vllm_chat::Result<DecodedText> {
+    if decoded.text.starts_with(visible.as_str()) {
+        let prefix = decoded.drain_prefix(visible.len());
+        visible.clear();
+        Ok(prefix)
+    } else if !terminal && visible.starts_with(decoded.text.as_str()) {
+        // The local decoder may need a later token to complete a character.
+        Ok(DecodedText::default())
+    } else {
+        Err(parser_error(
+            "gRPC worker text does not match local token decoding",
+        ))
+    }
+}
+
 fn decoded_events(
     mut stream: impl futures_util::Stream<Item = Result<super::super::pb::GenerateResponse, tonic::Status>>
         + Send
@@ -34,7 +55,9 @@ fn decoded_events(
         let mut engine_prompt_tokens = None;
         let mut output_tokens = 0;
         let mut first = false;
-        yield DecodedTextEvent::Start { prompt_token_ids: prompt_ids.clone(), prompt_logprobs: None };
+        let mut pending_decoded = DecodedText::default();
+        let mut pending_visible = String::new();
+        yield DecodedTextEvent::Start { prompt_token_ids: prompt_ids.clone(), prompt_logprobs: None, prompt_token_id_logprobs: None };
         loop {
             let msg = tokio::time::timeout(timeout, stream.next()).await
                 .map_err(|_| {
@@ -54,19 +77,22 @@ fn decoded_events(
             output_tokens += output.num_tokens as usize;
             let terminal = output.finish_info.as_ref();
             let mut decoded = DecodedText::default();
-            if prefer_worker_text || detok.is_none() || output.token_ids.is_empty() {
-                decoded.text = output.text.clone();
-            } else if let Some(decoder) = detok.as_mut() {
+            if let Some(decoder) = detok.as_mut() {
                 for id in &output.token_ids {
                     decoder.push_token(*id).map_err(parser_error)?;
                     if let Some(chunk) = decoder.next_chunk() { decoded.append(chunk); }
                 }
-            }
-            if !prefer_worker_text && terminal.is_some() {
-                if let Some(decoder) = detok.as_mut() {
+                if terminal.is_some() {
                     let (tail, _) = decoder.flush(None).map_err(parser_error)?;
                     if let Some(tail) = tail { decoded.append(tail); }
                 }
+                if prefer_worker_text {
+                    pending_decoded.append(decoded);
+                    pending_visible.push_str(&output.text);
+                    decoded = worker_visible_prefix(&mut pending_decoded, &mut pending_visible, terminal.is_some())?;
+                }
+            } else {
+                decoded.text = output.text.clone();
             }
             notify_first_output(&msg, &decoded.text, &mut first, on_first_output.as_ref());
             let finished = if let Some(info) = terminal {
@@ -79,14 +105,14 @@ fn decoded_events(
                 if let Some(observer) = &observer {
                     observer.record_usage(EngineUsage { prompt_tokens: engine_prompt_tokens, completion_tokens: output_tokens });
                 }
-                let mut finished = Finished { usage: Default::default(), finish_reason, kv_transfer_params: None, ec_transfer_params: None };
+                let mut finished = Finished { usage: Default::default(), finish_reason, kv_transfer_params: None, ec_transfer_params: None, spec_decode_metrics: None, weight_versions: None, routed_experts: None, timestamps: Default::default() };
                 finished.usage.prompt_token_count = prompt_tokens;
                 finished.usage.output_token_count = output_tokens;
                 Some(Box::new(finished))
             } else { None };
             yield DecodedTextEvent::TextDelta {
                 decoded,
-                sampled: SampledDelta { token_ids: output.token_ids.clone(), logprobs: None },
+                sampled: SampledDelta { token_ids: output.token_ids.clone(), ..Default::default() },
                 finished,
             };
             if terminal.is_some() { break; }
@@ -118,7 +144,6 @@ pub(super) async fn respond(
     mut reply: ChatReply,
     processor: DynChatOutputProcessor,
     streaming: bool,
-    allow_tools: bool,
 ) -> Response {
     // Streaming P/D commitment is recorded when the response frame is consumed,
     // through GrpcStreamTask; the raw engine callback is for collected replies.
@@ -139,26 +164,6 @@ pub(super) async fn respond(
                 .into_response();
         }
     };
-    // Unified parsers may recognize tool syntax even when the request disables
-    // tools. Fail the response instead of exposing an unrequested call.
-    let events = events
-        .map(move |event| {
-            let has_tools = match &event {
-                Ok(ChatEvent::ToolCallStart { .. } | ChatEvent::ToolCallArgumentsDelta { .. }) => {
-                    true
-                }
-                Ok(ChatEvent::Done { message, .. }) => message.has_tool_calls(),
-                _ => false,
-            };
-            if has_tools && !allow_tools {
-                Err(parser_error(
-                    "model returned a tool call when tool calling is disabled",
-                ))
-            } else {
-                event
-            }
-        })
-        .boxed();
     if streaming {
         stream_events(events, reply).await
     } else {

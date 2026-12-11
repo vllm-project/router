@@ -29,7 +29,7 @@ use crate::protocols::spec::{
 };
 use vllm_chat::{
     AssistantContentBlock, AssistantToolCall, ChatTool, ChatToolChoice,
-    ReasoningEffort as VllmReasoningEffort,
+    EffortValue as VllmReasoningEffort,
 };
 
 /// HTTP routing uses the worker's own render contract, not the gRPC model
@@ -966,13 +966,64 @@ impl FrontendHandle {
     pub(crate) fn chat_output_processor(
         &self,
         request: &vllm_chat::ChatRequest,
+        prompt_token_ids: &[u32],
     ) -> Result<vllm_chat::DynChatOutputProcessor> {
         match &self.0 {
-            Frontend::Vllm(frontend) => Ok(frontend.chat_output_processor(&mut request.clone())?),
+            Frontend::Vllm(frontend) => {
+                let mut processor = frontend.chat_output_processor(&mut request.clone())?;
+                processor.initialize(prompt_token_ids)?;
+                Ok(processor)
+            }
             Frontend::TestIds(_) => Err(anyhow!(
                 "structured gRPC chat requires model frontend assets"
             )),
         }
+    }
+
+    /// Build constraints from the final prompt, after any truncation.
+    pub(crate) fn apply_chat_output_grammar(
+        &self,
+        request: &mut ChatCompletionRequest,
+        chat: &vllm_chat::ChatRequest,
+        prompt_token_ids: &[u32],
+    ) -> Result<Option<bool>> {
+        let grammar = self
+            .chat_output_processor(chat, prompt_token_ids)?
+            .build_output_grammar()?;
+        let Some(grammar) = grammar else {
+            let required = !chat.tools().is_empty()
+                && !matches!(chat.tool_choice(), ChatToolChoice::None)
+                && (matches!(
+                    chat.tool_choice(),
+                    ChatToolChoice::Required | ChatToolChoice::Function { .. }
+                ) || chat.tools().iter().any(|tool| tool.strict == Some(true)));
+            if required {
+                return Err(anyhow!(
+                    "this model's gRPC parser cannot enforce required, named or strict tool calls"
+                ));
+            }
+            return Ok(None);
+        };
+        if super::convert::structured_output(request)
+            .map_err(|e| anyhow!(e))?
+            .is_some()
+        {
+            return Err(anyhow!(
+                "tool output constraints cannot be combined with explicit structured outputs"
+            ));
+        }
+        let reasoning_ended = matches!(
+            grammar.coverage,
+            vllm_parser::output_grammar::GrammarCoverage::FromTokenZero
+        )
+        .then_some(true);
+        let tag =
+            xgrammar_structural_tag::format::StructuralTag::new(grammar.format).to_json_string()?;
+        request.structured_outputs = Some(crate::protocols::spec::StructuredOutputsParams {
+            structural_tag: Some(tag),
+            ..Default::default()
+        });
+        Ok(reasoning_ended)
     }
 
     pub fn default_temperature(&self) -> Result<Option<f32>> {
@@ -1049,52 +1100,14 @@ pub(crate) fn prepare_chat_request_timed(
     };
     let started = Instant::now();
     let mut upstream = upstream_chat_request(request)?;
-    upstream.decode_options.skip_special_tokens = request.skip_special_tokens;
+    upstream.decode_options.skip_special_tokens = Some(request.skip_special_tokens);
     // Validate before dispatch; recreate state per generation attempt (including retries).
     let original = Arc::new(upstream.clone());
     let _processor = vllm.chat_output_processor(&mut upstream)?;
-    if upstream.sampling_params.structured_outputs != original.sampling_params.structured_outputs {
-        let params = upstream
-            .sampling_params
-            .structured_outputs
-            .as_ref()
-            .ok_or_else(|| anyhow!("gRPC chat parser removed an output constraint"))?;
-        let tag = params
-            .constraint
-            .as_structural_tag()
-            .ok_or_else(|| anyhow!("gRPC chat parser produced an unsupported output constraint"))?;
-        // Do not silently overwrite an explicit client constraint.
-        if super::convert::structured_output(request)
-            .map_err(|error| anyhow!(error))?
-            .is_some()
-        {
-            return Err(anyhow!(
-                "tool output constraints cannot be combined with explicit structured outputs"
-            ));
-        }
-        request.structured_outputs = Some(crate::protocols::spec::StructuredOutputsParams {
-            structural_tag: Some(tag.to_owned()),
-            ..Default::default()
-        });
-    }
-    let requires_constraint = !upstream.tools().is_empty()
-        && !matches!(upstream.tool_choice(), ChatToolChoice::None)
-        && (matches!(
-            upstream.tool_choice(),
-            ChatToolChoice::Required | ChatToolChoice::Function { .. }
-        ) || upstream
-            .tools()
-            .iter()
-            .any(|tool| tool.strict == Some(true)));
-    if requires_constraint
-        && upstream.sampling_params.structured_outputs
-            == original.sampling_params.structured_outputs
-    {
-        return Err(anyhow!(
-            "this model's gRPC parser cannot enforce required, named or strict tool calls"
-        ));
-    }
-    request.skip_special_tokens = upstream.decode_options.skip_special_tokens;
+    request.skip_special_tokens = upstream
+        .decode_options
+        .skip_special_tokens
+        .unwrap_or(request.skip_special_tokens);
     Ok((
         tokenize_upstream(&upstream, vllm, started.elapsed().as_secs_f64() * 1000.0)?,
         Some(original),
@@ -1359,6 +1372,7 @@ fn spec_tools_to_upstream(request: &ChatCompletionRequest) -> Result<Vec<ChatToo
                 description: tool.function.description.clone(),
                 parameters: tool.function.parameters.clone(),
                 strict: tool.function.strict,
+                defer_loading: None,
             })
         })
         .collect()

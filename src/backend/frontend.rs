@@ -59,6 +59,7 @@ pub struct PreparedRequest {
     /// Client opted in with `return_token_ids`; ids are withheld otherwise.
     pub emit_token_ids: bool,
     pub(crate) output_chat: Option<Arc<vllm_chat::ChatRequest>>,
+    pub(crate) engine_reasoning_ended: Option<bool>,
 }
 
 /// Load-once tokenizer + tonic client. One replica per router process.
@@ -165,6 +166,14 @@ impl EngineFrontend {
         let (mut tokenized, output_chat) = prepare_chat_request_timed(&mut request, &handle)
             .map_err(|e| PrepareError::Invalid(format!("preprocess: {e}")))?;
         truncate_grpc_prompt(&request, &mut tokenized)?;
+        let started = Instant::now();
+        let engine_reasoning_ended = match output_chat.as_ref() {
+            Some(chat) => handle
+                .apply_chat_output_grammar(&mut request, chat, &tokenized.token_ids)
+                .map_err(|e| PrepareError::Invalid(format!("preprocess: {e}")))?,
+            None => None,
+        };
+        tokenized.adapt_ms += started.elapsed().as_secs_f64() * 1000.0;
         Ok(PreparedRequest {
             request: Arc::new(request),
             tokenized,
@@ -174,6 +183,7 @@ impl EngineFrontend {
             shape: ResponseShape::Chat,
             emit_token_ids: false,
             output_chat,
+            engine_reasoning_ended,
         })
     }
 
@@ -197,6 +207,7 @@ impl EngineFrontend {
             shape: ResponseShape::Chat,
             emit_token_ids: false,
             output_chat: None,
+            engine_reasoning_ended: None,
         })
     }
 
@@ -271,6 +282,7 @@ impl EngineFrontend {
                 shape: ResponseShape::Completion,
                 emit_token_ids,
                 output_chat: None,
+                engine_reasoning_ended: None,
             });
         }
         Ok(prepared)
@@ -304,6 +316,7 @@ impl EngineFrontend {
             shape: ResponseShape::Completion,
             emit_token_ids,
             output_chat: None,
+            engine_reasoning_ended: None,
         })
     }
 

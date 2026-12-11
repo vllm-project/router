@@ -38,6 +38,7 @@ pub struct CapturedGrpcGenerate {
     pub max_new_tokens: u32,
     pub min_new_tokens: u32,
     pub decoding: Option<pb::DecodingParameters>,
+    pub engine_reasoning_gate: Option<pb::EngineReasoningGate>,
     pub response: Option<pb::ResponseOptions>,
     pub kv_transfer_params: Option<serde_json::Value>,
     /// Unary `Generate` rather than `GenerateStream`.
@@ -73,6 +74,7 @@ pub struct MockVllmRs {
     /// After `hold_after` recorded requests, wait until [`HoldGate::release`].
     pub hold: Option<HoldGate>,
     pub kv_block_size: u32,
+    pub proto_version: String,
 }
 
 /// Blocks requests after the first `hold_after` ones until [`HoldGate::release`].
@@ -136,6 +138,7 @@ impl Default for MockVllmRs {
             aborts: Arc::new(Mutex::new(Vec::new())),
             hold: None,
             kv_block_size: 0,
+            proto_version: "0.6.0".into(),
         }
     }
 }
@@ -313,6 +316,7 @@ impl Inference for MockVllmRs {
                     max_new_tokens: stopping.max_new_tokens,
                     min_new_tokens: stopping.min_new_tokens,
                     decoding: req.decoding,
+                    engine_reasoning_gate: req.engine_reasoning_gate,
                     response: req.response,
                     kv_transfer_params: req
                         .kv
@@ -448,6 +452,7 @@ macro_rules! mock_control {
             ) -> Result<Response<pb::ServerInfo>, Status> {
                 Ok(Response::new(pb::ServerInfo {
                     engine_version: "mock".into(),
+                    proto_version: self.proto_version.clone(),
                     kv_block_size: self.kv_block_size,
                     ..Default::default()
                 }))
@@ -466,6 +471,7 @@ macro_rules! mock_control {
 }
 
 mock_control! {
+    shutdown(ShutdownRequest) -> ShutdownResponse;
     load_lora(LoadLoraRequest) -> LoadLoraResponse;
     unload_lora(UnloadLoraRequest) -> UnloadLoraResponse;
     list_loras(ListLorasRequest) -> ListLorasResponse;

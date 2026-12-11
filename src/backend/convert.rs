@@ -149,9 +149,9 @@ pub fn chat_to_generate_request(
         temperature: Some(request.temperature.unwrap_or(1.0)),
         sampling: Some(pb::RandomSampling {
             num_sequences: request.n.unwrap_or(0),
-            top_k: request.top_k.unwrap_or(0) as u32,
-            top_p: request.top_p.unwrap_or(0.0),
-            min_p: request.min_p.unwrap_or(0.0),
+            top_k: request.top_k.map(|value| value as u32),
+            top_p: request.top_p,
+            min_p: request.min_p,
             seed: request.seed,
         }),
         decoding: Some(decoding),
@@ -162,6 +162,7 @@ pub fn chat_to_generate_request(
             stop_strings,
             include_stop_strings: request.no_stop_trim,
             ignore_eos: request.ignore_eos,
+            thinking_token_budget: None,
         }),
         response: Some(pb::ResponseOptions {
             // Worker text carries the exact character-level trim boundary for
@@ -704,6 +705,30 @@ mod tests {
             chat_to_generate_request(&prepared.chat, prepared.token_ids, "r".into()).unwrap();
         assert_eq!(proto.lora_name, "adapter");
         assert_eq!(proto.kv.unwrap().cache_salt, "tenant");
+    }
+
+    #[test]
+    fn sampling_preserves_omission_and_explicit_zero() {
+        let mut request = chat(serde_json::json!({"messages": []}));
+        let defaults = chat_to_generate_request(&request, vec![1], "r".into())
+            .unwrap()
+            .sampling
+            .unwrap();
+        assert_eq!(
+            (defaults.top_k, defaults.top_p, defaults.min_p),
+            (None, None, None)
+        );
+        request.top_k = Some(0);
+        request.top_p = Some(1.0);
+        request.min_p = Some(0.0);
+        let explicit = chat_to_generate_request(&request, vec![1], "r".into())
+            .unwrap()
+            .sampling
+            .unwrap();
+        assert_eq!(
+            (explicit.top_k, explicit.top_p, explicit.min_p),
+            (Some(0), Some(1.0), Some(0.0))
+        );
     }
 
     #[test]

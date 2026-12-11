@@ -224,6 +224,15 @@ async fn parser_constraints_are_sent_and_client_constraints_not_overwritten() {
             .unwrap()
             .structured_output
             .is_some());
+        assert_eq!(
+            captured
+                .last()
+                .unwrap()
+                .engine_reasoning_gate
+                .as_ref()
+                .and_then(|gate| gate.reasoning_ended),
+            Some(true)
+        );
         req.structured_outputs = Some(serde_json::from_value(json!({"regex":".*"})).unwrap());
         assert!(frontend.prepare(req).await.is_err());
     }
@@ -314,7 +323,9 @@ async fn pd_parses_only_decode_and_cancellation_aborts_that_attempt() {
         ..Default::default()
     })
     .await;
-    let prepared = frontend.prepare(request(&model, false)).await.unwrap();
+    let mut required = request(&model, false);
+    required.tool_choice = Some(serde_json::from_value(json!("required")).unwrap());
+    let prepared = frontend.prepare(required).await.unwrap();
     let handoff = frontend
         .prefill(&prefill.grpc_url, &prepared, "pd-tools".into(), &json!({}))
         .await
@@ -330,6 +341,15 @@ async fn pd_parses_only_decode_and_cancellation_aborts_that_attempt() {
     assert!(prefill.captured()[0].unary);
     assert_eq!(prefill.captured()[0].max_new_tokens, 1);
     assert_eq!(decode.captured()[0].kv_transfer_params, Some(kv));
+    for captured in [prefill.captured(), decode.captured()] {
+        assert_eq!(
+            captured[0]
+                .engine_reasoning_gate
+                .as_ref()
+                .and_then(|gate| gate.reasoning_ended),
+            Some(true)
+        );
+    }
 
     let delayed = MockVllmRsServer::spawn_with_state(MockVllmRs {
         frames: Some(frames(&model, OUTPUT)),
@@ -397,30 +417,53 @@ async fn reasoning_only_and_disabled_tool_parsing() {
 async fn hidden_stops_keep_worker_text_trim_boundary() {
     let model = model();
     let frontend = EngineFrontend::new();
-    let text = "<think>Think.</think>Answer.";
-    let ids = HuggingFaceTokenizer::new(&model.path().join("tokenizer.json"))
-        .unwrap()
-        .encode(&format!("{text}HIDDEN"), false)
-        .unwrap();
-    let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
-        frames: Some(vec![(text.into(), ids)]),
-        ..Default::default()
-    })
-    .await;
-    let mut req = request(&model, false);
-    req.stop = Some(serde_json::from_value(json!("HIDDEN")).unwrap());
-    let prepared = frontend.prepare(req).await.unwrap();
-    let response = frontend.dispatch(&worker.grpc_url, prepared).await;
-    assert_eq!(response.status(), 200);
-    let body: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
-    assert_eq!(body["choices"][0]["message"]["content"], "Answer.");
-    assert_eq!(body["choices"][0]["message"]["reasoning"], "Think.");
-    assert!(!body.to_string().contains("HIDDEN"));
-    assert_eq!(
-        worker.captured()[0].response.as_ref().unwrap().output_text,
-        Some(true)
-    );
+    let text = "<think>Think.</think>北京 Answer.";
+    let tokenizer = HuggingFaceTokenizer::new(&model.path().join("tokenizer.json")).unwrap();
+    for (chunks, valid) in [
+        (vec![(text.to_owned(), format!("{text}HIDDEN"))], true),
+        (
+            vec![
+                (text.to_owned(), format!("{text}HID")),
+                (String::new(), "DEN".into()),
+            ],
+            true,
+        ),
+        (
+            vec![("different worker text".into(), format!("{text}HIDDEN"))],
+            false,
+        ),
+    ] {
+        let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            frames: Some(
+                chunks
+                    .into_iter()
+                    .map(|(visible, raw)| (visible, tokenizer.encode(&raw, false).unwrap()))
+                    .collect(),
+            ),
+            ..Default::default()
+        })
+        .await;
+        let mut req = request(&model, false);
+        req.stop = Some(serde_json::from_value(json!("HIDDEN")).unwrap());
+        let prepared = frontend.prepare(req).await.unwrap();
+        let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+        assert_eq!(response.status().as_u16(), if valid { 200 } else { 502 });
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        if valid {
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["choices"][0]["message"]["content"], "北京 Answer.");
+            assert_eq!(body["choices"][0]["message"]["reasoning"], "Think.");
+            assert!(!body.to_string().contains("HIDDEN"));
+        } else {
+            assert!(std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains("does not match local token decoding"));
+        }
+        assert_eq!(
+            worker.captured()[0].response.as_ref().unwrap().output_text,
+            Some(true)
+        );
+    }
 }
 
 #[tokio::test]
@@ -484,8 +527,8 @@ async fn kimi_k3_initial_channel_and_tool_argument_attribution() {
         Some(false)
     );
 
-    // Unified parsers recognize tool syntax independently of the request's
-    // tool choice; neither response mode may expose an unrequested call.
+    // The shared output processor suppresses disabled calls in both response
+    // modes, including their control markers; reasoning remains available.
     for stream in [false, true] {
         for remove_tools in [false, true] {
             let mut disabled = serde_json::to_value(request(&model, stream)).unwrap();
@@ -501,12 +544,39 @@ async fn kimi_k3_initial_channel_and_tool_argument_attribution() {
                 .await
                 .unwrap();
             let response = frontend.dispatch(&worker.grpc_url, prepared).await;
-            assert_eq!(response.status(), if stream { 200 } else { 502 });
+            let status = response.status();
             let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
             let body = String::from_utf8(bytes.to_vec()).unwrap();
-            assert!(body.contains("tool calling is disabled"), "{body}");
-            assert!(!body.contains("\"tool_calls\""), "{body}");
-            assert!(!body.contains("[DONE]"), "{body}");
+            assert_eq!(status, 200, "{body}");
+            assert!(
+                !body.contains("<|open|>") && !body.contains("<|close|>"),
+                "{body}"
+            );
+            let events: Vec<Value> = if stream {
+                assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+                body.lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter(|line| *line != "[DONE]")
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect()
+            } else {
+                vec![serde_json::from_str(&body).unwrap()]
+            };
+            let mut reasoning = String::new();
+            let mut finish = None;
+            for event in events {
+                assert!(event.get("error").is_none(), "{event}");
+                for choice in event["choices"].as_array().into_iter().flatten() {
+                    let message = &choice[if stream { "delta" } else { "message" }];
+                    assert!(message["tool_calls"].is_null(), "{choice}");
+                    reasoning.push_str(message["reasoning"].as_str().unwrap_or_default());
+                    if let Some(reason) = choice["finish_reason"].as_str() {
+                        finish = Some(reason.to_owned());
+                    }
+                }
+            }
+            assert_eq!(reasoning, "Check weather.");
+            assert_eq!(finish.as_deref(), Some("stop"));
         }
     }
 }
@@ -526,4 +596,159 @@ async fn harmony_tools_are_rejected_by_model_type_not_path_name() {
         .err()
         .unwrap();
     assert!(format!("{error:?}").contains("Harmony"));
+}
+
+#[tokio::test]
+async fn deepseek_v41_streams_arguments_and_preserves_collected_output() {
+    let model = named_model("DeepSeek-V4.1-Flash-");
+    let path = model.path().join("tokenizer.json");
+    let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for token in tokenizer["added_tokens"].as_array_mut().unwrap() {
+        if ["<think>", "</think>"].contains(&token["content"].as_str().unwrap()) {
+            token["special"] = json!(true);
+        }
+    }
+    for (index, token) in [
+        "｜DSML｜",
+        "<｜begin▁of▁sentence｜>",
+        "<｜end▁of▁sentence｜>",
+        "<｜User｜>",
+        "<｜Assistant｜>",
+        "<｜System｜>",
+        "<｜deepseek_image｜>",
+        "<｜ref｜>",
+        "<｜/ref｜>",
+        "<｜box｜>",
+        "<｜/box｜>",
+        "<｜point｜>",
+        "<｜/point｜>",
+        "<｜polygon｜>",
+        "<｜/polygon｜>",
+    ]
+    .iter()
+    .enumerate()
+    {
+        tokenizer["added_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id":300+index, "content":token, "single_word":false, "lstrip":false,
+                "rstrip":false, "normalized":false, "special":true
+            }));
+    }
+    std::fs::write(path, tokenizer.to_string()).unwrap();
+    std::fs::write(
+        model.path().join("config.json"),
+        json!({
+            "model_type":"deepseek_v41", "vocab_size":315
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let wire = concat!(
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"weather\">\n",
+        "<｜DSML｜ parameter name=\"city\" string=\"true\">Paris\n北京 END_VALUE</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+    );
+    let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        frames: Some(frames(&model, wire)),
+        ..Default::default()
+    })
+    .await;
+    let frontend = EngineFrontend::new();
+    for stream in [false, true] {
+        let mut req = request(&model, stream);
+        req.reasoning_effort = Some(vllm_router_rs::protocols::spec::ReasoningEffort::None);
+        let prepared = frontend.prepare(req).await.unwrap();
+        let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+        assert_eq!(response.status(), 200);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let (name, arguments) = if stream {
+            let body = std::str::from_utf8(&bytes).unwrap();
+            assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+            let mut name = String::new();
+            let mut fragments = Vec::new();
+            let mut finish = None;
+            for line in body.lines().filter_map(|line| line.strip_prefix("data: ")) {
+                if line == "[DONE]" {
+                    continue;
+                }
+                let event: Value = serde_json::from_str(line).unwrap();
+                assert!(event.get("error").is_none(), "{event}");
+                for choice in event["choices"].as_array().into_iter().flatten() {
+                    if let Some(reason) = choice["finish_reason"].as_str() {
+                        finish = Some(reason.to_owned());
+                    }
+                    for call in choice["delta"]["tool_calls"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                    {
+                        assert_eq!(call["index"], 0);
+                        name.push_str(call["function"]["name"].as_str().unwrap_or_default());
+                        if let Some(fragment) = call["function"]["arguments"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                        {
+                            fragments.push(fragment.to_owned());
+                        }
+                    }
+                }
+            }
+            assert_eq!(finish.as_deref(), Some("tool_calls"));
+            // A whole-invoke parser returns one argument delta here. This pins
+            // incremental delivery through Router without a timing assertion.
+            assert!(fragments.len() > 1, "{fragments:?}");
+            assert!(!fragments[0].contains("END_VALUE"));
+            (name, fragments.concat())
+        } else {
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["choices"][0]["finish_reason"], "tool_calls", "{body}");
+            let call = &body["choices"][0]["message"]["tool_calls"][0];
+            (
+                call["function"]["name"].as_str().unwrap().to_owned(),
+                call["function"]["arguments"].as_str().unwrap().to_owned(),
+            )
+        };
+        assert_eq!(name, "weather");
+        assert_eq!(
+            serde_json::from_str::<Value>(&arguments).unwrap(),
+            json!({"city":"Paris\n北京 END_VALUE"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn constrained_chat_rejects_unversioned_worker_before_generation() {
+    let model = model();
+    let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        proto_version: String::new(),
+        frames: Some(frames(&model, OUTPUT)),
+        ..Default::default()
+    })
+    .await;
+    let frontend = EngineFrontend::new();
+    let mut required = request(&model, false);
+    required.tool_choice = Some(serde_json::from_value(json!("required")).unwrap());
+    let prepared = frontend.prepare(required).await.unwrap();
+    let prefill_error = frontend
+        .prefill(&worker.grpc_url, &prepared, "old-p".into(), &json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(prefill_error.status(), 502);
+    let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+    assert_eq!(response.status(), 502);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(std::str::from_utf8(&bytes)
+        .unwrap()
+        .contains("worker schema >=0.6.0"));
+    assert!(worker.captured().is_empty());
+    // Auto tools without a grammar still work with the old wire contract.
+    let prepared = frontend.prepare(request(&model, false)).await.unwrap();
+    let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+    assert_eq!(response.status(), 200);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(worker.captured().len(), 1);
 }

@@ -104,6 +104,44 @@ impl Drop for EngineAbortGuard {
     }
 }
 
+// Schema 0.6 first advertises its version; older peers silently ignore unknown fields.
+async fn require_reasoning_gate_support(
+    channel: &Channel,
+    request: &super::pb::GenerateRequest,
+    timeout: Duration,
+) -> Result<(), Response> {
+    if request.engine_reasoning_gate.is_none() {
+        return Ok(());
+    }
+    let info = tokio::time::timeout(
+        timeout,
+        ControlClient::new(channel.clone()).get_server_info(super::pb::GetServerInfoRequest {}),
+    )
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            "gRPC GetServerInfo timed out while checking constrained chat support",
+        )
+            .into_response()
+    })?
+    .map_err(|e| (grpc_status_code(&e), format!("gRPC GetServerInfo: {e}")).into_response())?
+    .into_inner();
+    if !semver::Version::parse(&info.proto_version)
+        .is_ok_and(|version| version >= semver::Version::new(0, 6, 0))
+    {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "constrained gRPC chat requires worker schema >=0.6.0; GetServerInfo reports {:?}",
+                info.proto_version
+            ),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
 async fn send_engine_abort(channel: &Channel, request_id: &str, timeout: Duration) {
     let request = AbortRequest {
         request_ids: vec![request_id.to_string()],
@@ -282,6 +320,13 @@ impl GrpcEngineBackend {
             engine_request_id.clone(),
         )
         .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response())?;
+        proto.engine_reasoning_gate =
+            prepared
+                .engine_reasoning_ended
+                .map(|ended| super::pb::EngineReasoningGate {
+                    reasoning_ended: Some(ended),
+                    ..Default::default()
+                });
         limit_to_prefill(&mut proto);
         set_kv_transfer_params(&mut proto, kv_transfer_params)
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error).into_response())?;
@@ -290,6 +335,7 @@ impl GrpcEngineBackend {
             error!(error = %error, "grpc prefill connect failed");
             (StatusCode::BAD_GATEWAY, error).into_response()
         })?;
+        require_reasoning_gate_support(&channel, &proto, self.connect_timeout).await?;
         let abort = EngineAbortGuard::new(&channel, Some(&engine_request_id), self.connect_timeout);
         let mut client = InferenceClient::new(channel);
         let mut tonic_req = tonic::Request::new(proto);
@@ -353,6 +399,7 @@ impl GrpcEngineBackend {
             shape,
             emit_token_ids,
             output_chat,
+            engine_reasoning_ended,
         } = prepared;
         let request = request.as_ref();
         let n_prompt_tokens = tokenized.token_ids.len();
@@ -383,6 +430,11 @@ impl GrpcEngineBackend {
             Ok(proto) => proto,
             Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
         };
+        proto.engine_reasoning_gate =
+            engine_reasoning_ended.map(|ended| super::pb::EngineReasoningGate {
+                reasoning_ended: Some(ended),
+                ..Default::default()
+            });
         if let Some(params) = &handoff.kv_transfer_params {
             if let Err(error) = set_kv_transfer_params(&mut proto, params) {
                 return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
@@ -391,7 +443,7 @@ impl GrpcEngineBackend {
 
         let output_processor = match output_chat
             .as_ref()
-            .map(|chat| handle.chat_output_processor(chat))
+            .map(|chat| handle.chat_output_processor(chat, &tokenized.token_ids))
             .transpose()
         {
             Ok(processor) => processor,
@@ -411,6 +463,11 @@ impl GrpcEngineBackend {
                 return (StatusCode::BAD_GATEWAY, e).into_response();
             }
         };
+        if let Err(response) =
+            require_reasoning_gate_support(&channel, &proto, self.connect_timeout).await
+        {
+            return response;
+        }
         let mut abort =
             EngineAbortGuard::new(&channel, abort_request_id.as_deref(), self.connect_timeout);
         let mut client = InferenceClient::new(channel);
@@ -492,12 +549,7 @@ impl GrpcEngineBackend {
             observer,
         };
         if let Some(processor) = output_processor {
-            let allow_tools = output_chat.as_ref().is_some_and(|chat| {
-                !chat.tools().is_empty()
-                    && !matches!(chat.tool_choice(), vllm_chat::ChatToolChoice::None)
-            });
-            return chat_output::respond(stream, reply, processor, request.stream, allow_tools)
-                .await;
+            return chat_output::respond(stream, reply, processor, request.stream).await;
         }
         if request.stream {
             stream_openai(stream, reply, n_prompt_tokens).await

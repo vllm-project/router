@@ -8,8 +8,8 @@ use anyhow::{bail, Result};
 use serde_json::Value;
 use vllm_chat::{
     load_model_backends, ChatContent, ChatMessage, ChatOptions, ChatRequest, ChatRole, ChatTool,
-    ChatToolChoice, GenerationPromptMode, LoadModelBackendsOptions, LoadedModelBackends,
-    ReasoningEffort, ResolvedToolContext, SamplingParams,
+    ChatToolChoice, EffortValue, GenerationPromptMode, LoadModelBackendsOptions,
+    LoadedModelBackends, ResolvedToolContext, SamplingParams,
 };
 use vllm_text::backend::hf::{load_model_config, ResolvedModelFiles};
 use vllm_text::{Prompt, TextDecodeOptions};
@@ -115,9 +115,7 @@ impl VllmFrontend {
         }
         let model_id = self.backends.text_backend.model_id();
         if request.chat_options.reasoning_effort.is_some()
-            && vllm_chat::ParserSelection::Auto
-                .resolve_reasoning_name(model_id)
-                .is_none()
+            && self.backends.chat_backend.reasoning_parser_name().is_none()
         {
             // The upstream optional reasoning parser otherwise silently falls
             // back to plain text. Do not claim reasoning support in that case.
@@ -129,8 +127,7 @@ impl VllmFrontend {
         self.backends.chat_backend.new_chat_output_processor(
             request,
             vllm_chat::NewChatOutputProcessorOptions {
-                tool_call_parser: &vllm_chat::ParserSelection::Auto,
-                reasoning_parser: &vllm_chat::ParserSelection::Auto,
+                tool_strict_level: None,
             },
         )
     }
@@ -187,10 +184,10 @@ pub struct OpenAiChatRequest {
     pub tools: Vec<ChatTool>,
     pub tool_choice: Option<ChatToolChoice>,
     pub parallel_tool_calls: bool,
-    pub reasoning_effort: Option<ReasoningEffort>,
+    pub reasoning_effort: Option<EffortValue>,
     pub response_format: Option<Value>,
     pub add_special_tokens: bool,
-    pub documents: Option<Vec<Value>>,
+    pub documents: Option<Vec<vllm_chat::ChatDocument>>,
     pub priority: i32,
     pub cache_salt: Option<String>,
     pub data_parallel_rank: Option<u32>,
@@ -198,7 +195,7 @@ pub struct OpenAiChatRequest {
 }
 
 pub fn chat_request_from_openai(input: OpenAiChatRequest) -> Result<ChatRequest> {
-    // Keep this lowering aligned with vLLM 0.30
+    // Keep this lowering aligned with vLLM 0.35
     // server/routes/openai/chat_completions/convert.rs::prepare_chat_request.
     // That function is pub(super) and route-owned, so importing it would
     // require vllm-server. Replace this adapter if upstream exposes a public,
@@ -237,6 +234,7 @@ pub fn chat_request_from_openai(input: OpenAiChatRequest) -> Result<ChatRequest>
         tool_context,
         decode_options: TextDecodeOptions::default(),
         intermediate: true,
+        return_prompt_text: false,
         prompt_truncation: None,
         priority: input.priority,
         documents: input.documents,
