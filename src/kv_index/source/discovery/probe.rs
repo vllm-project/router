@@ -323,7 +323,7 @@ pub(super) fn grpc_model_id(
     })
 }
 
-/// Event source response with the optional layout field absent from `vllm-proto` 0.2.
+/// Event source response with the optional layout field absent from `vllm-proto` 0.5.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct GrpcKvEventSourcesResponse {
     #[prost(message, repeated, tag = "1")]

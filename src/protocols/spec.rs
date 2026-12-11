@@ -2004,6 +2004,11 @@ pub struct Usage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub total_tokens: u32,
+    /// GPU prefix-cache tokens the worker served for this prompt.
+    /// Absent when the worker did not report `FinishInfo.num_cached_tokens`
+    /// (vLLM 0.30 and 0.31). A reported zero is `Some(0)`, not absence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_details: Option<PromptTokenUsageInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completion_tokens_details: Option<CompletionTokensDetails>,
 }
