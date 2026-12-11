@@ -4971,7 +4971,7 @@ mod tests {
                 false,
                 true,
                 true,
-                1,
+                std::time::Duration::from_secs(1),
             )
             .await,
         );

@@ -71,7 +71,7 @@ struct Router {
     balance_rel_threshold: f32,
     eviction_interval_secs: u64,
     max_tree_size: usize,
-    preparation_timeout_secs: u64,
+    preparation_timeout_secs: Option<u64>,
     max_payload_size: usize,
     wasm_middleware: Option<String>,
     wasm_middleware_sha256: Option<String>,
@@ -420,7 +420,7 @@ impl Router {
         session_affinity = String::from("off"),
         session_affinity_ttl_secs = 7200,
         prefix_preparation_timeout_ms = 1000,
-        preparation_timeout_secs = 1
+        preparation_timeout_secs = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -505,7 +505,7 @@ impl Router {
         session_affinity: String,
         session_affinity_ttl_secs: u64,
         prefix_preparation_timeout_ms: u64,
-        preparation_timeout_secs: u64,
+        preparation_timeout_secs: Option<u64>,
     ) -> PyResult<Self> {
         let session_affinity = match session_affinity.as_str() {
             "off" => config::SessionAffinityMode::Off,

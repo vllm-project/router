@@ -91,6 +91,10 @@ class Router:
             forgotten (1-31536000). Default: 7200
         prefix_preparation_timeout_ms: Milliseconds to wait for HTTP workers to
             prepare token IDs for cache_aware and kv_aware (1-60000). Default: 1000
+        preparation_timeout_secs: PD-only pre-dispatch preparation budget in
+            seconds (1-3600). None inherits prefix_preparation_timeout_ms;
+            setting it opens a separate /render+/tokenize window for PD.
+            Default: None
         pd_kv_events: Static prefill KV sources as URL=ENDPOINT[,ENDPOINT...],
             one entry per worker. Endpoints are ordered by DP rank; block size is 16.
             Requires PD mode and a kv_aware prefill policy. Default: []

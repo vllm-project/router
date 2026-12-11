@@ -43,8 +43,9 @@ pub(super) struct PdKvState {
     allow_hybrid_layouts: bool,
     render_images: bool,
     nixl_decode_replay: bool,
-    // Per-call budget for pre-dispatch token preparation, resolved by
-    // start() from `RouterConfig::preparation_timeout_secs`.
+    // Per-call budget for pre-dispatch token preparation; resolved on the
+    // caller side (explicit `preparation_timeout_secs` or the inherited
+    // prefix budget) so ms granularity is preserved.
     preparation_timeout: Duration,
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
     credit_gate: Mutex<()>,
@@ -72,7 +73,7 @@ impl PdKvState {
         strict_recovery: bool,
         allow_hybrid_layouts: bool,
         render_images: bool,
-        preparation_timeout_secs: u64,
+        preparation_timeout: Duration,
     ) -> Arc<Self> {
         let mut state = Self::new_with_statics(client, sources);
         state.worker_pairs = (!pairs.is_empty()).then(|| {
@@ -85,8 +86,7 @@ impl PdKvState {
         state.allow_hybrid_layouts = allow_hybrid_layouts;
         state.render_images = render_images;
         state.nixl_decode_replay = connector == KvConnector::Nixl;
-        state.preparation_timeout =
-            crate::backend::preprocess::preparation_budget(preparation_timeout_secs);
+        state.preparation_timeout = preparation_timeout;
         state.supervisor.set_api_key(state.api_key.clone());
         state.supervisor.set_strict_recovery(strict_recovery);
         state.supervisor.set_pd_connector(connector);
@@ -1252,7 +1252,7 @@ mod kv_input_tests {
             false,
             true,
             true,
-            1,
+            Duration::from_secs(1),
         )
         .await;
         tokio::join!(

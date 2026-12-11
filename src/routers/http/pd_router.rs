@@ -1468,7 +1468,7 @@ impl PdRouterBase {
                     ctx.router_config.kv_event_strict_recovery,
                     ctx.router_config.program_scheduling.is_none(),
                     ctx.router_config.epd.is_none(),
-                    ctx.router_config.preparation_timeout_secs,
+                    crate::backend::preprocess::preparation_budget_for(&ctx.router_config),
                 )
                 .await,
             )
@@ -1490,8 +1490,8 @@ impl PdRouterBase {
             api_key: ctx.router_config.api_key.clone(),
             circuit_breaker_config: core_cb_config,
             dp_size: fallback_dp_size,
-            preparation_timeout: crate::backend::preprocess::preparation_budget(
-                ctx.router_config.preparation_timeout_secs,
+            preparation_timeout: crate::backend::preprocess::preparation_budget_for(
+                &ctx.router_config,
             ),
         })
     }

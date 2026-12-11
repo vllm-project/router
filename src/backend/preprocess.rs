@@ -1,6 +1,7 @@
 //! HTTP input preparation and gRPC chat rendering/tokenization.
 //! Loaded models share optional L0 (exact) and L1 (prefix) encoding caches.
 
+use crate::config::RouterConfig;
 use crate::core::Worker;
 use crate::kv_index::request_hash::ImagePrefix;
 use crate::metrics::RouterMetrics;
@@ -634,7 +635,8 @@ async fn http_input_json(
 }
 
 /// Per-call budget for pre-dispatch token preparation (/render, then the
-/// /tokenize fallback), resolved from `RouterConfig::preparation_timeout_secs`.
+/// /tokenize fallback); the config-level entry point is
+/// [`preparation_budget_for`].
 /// The same deadline bounds both layers: each /render and /tokenize request
 /// times out on the remaining budget, and the outer prepare loop stops
 /// waiting when it passes.
@@ -655,6 +657,20 @@ const MAX_PREPARATION_TIMEOUT_SECS: u64 = 3600;
 
 pub(crate) fn preparation_budget(secs: u64) -> Duration {
     Duration::from_secs(secs.clamp(1, MAX_PREPARATION_TIMEOUT_SECS))
+}
+
+/// Resolves the effective PD preparation budget from the router config. An
+/// explicit `preparation_timeout_secs` wins (clamped); while it is unset the
+/// PD budget inherits `prefix_preparation_timeout_ms`, so a deployment that
+/// already raised that knob keeps its budget instead of silently reverting
+/// to 1s. The `.max(1)` only guards configs assembled programmatically
+/// without validation; validated configs already bound the field to
+/// 1..=60000 ms.
+pub(crate) fn preparation_budget_for(config: &RouterConfig) -> Duration {
+    match config.preparation_timeout_secs {
+        Some(secs) => preparation_budget(secs),
+        None => Duration::from_millis(config.prefix_preparation_timeout_ms.max(1)),
+    }
 }
 
 pub(crate) fn http_tokenize_fallback(
@@ -1704,6 +1720,49 @@ mod tests {
             started.elapsed()
         );
         server.abort();
+    }
+
+    #[test]
+    fn resolves_pd_budget_from_config_by_inheritance_or_override() {
+        // An omitted knob inherits the prefix budget at ms granularity, so a
+        // deployment that raised --prefix-preparation-timeout-ms keeps it as
+        // the PD budget.
+        let inherit = || RouterConfig {
+            prefix_preparation_timeout_ms: 2500,
+            ..RouterConfig::default()
+        };
+        assert_eq!(
+            super::preparation_budget_for(&inherit()),
+            Duration::from_millis(2500)
+        );
+        // An explicit knob opens a separate PD window with the usual
+        // floor/cap, independent of the prefix budget.
+        let explicit = RouterConfig {
+            preparation_timeout_secs: Some(8),
+            ..inherit()
+        };
+        assert_eq!(
+            super::preparation_budget_for(&explicit),
+            Duration::from_secs(8)
+        );
+        let floored = RouterConfig {
+            preparation_timeout_secs: Some(0),
+            ..inherit()
+        };
+        assert_eq!(
+            super::preparation_budget_for(&floored),
+            Duration::from_secs(1)
+        );
+        // An unvalidated zero-ms prefix budget is floored rather than
+        // expiring every probe instantly.
+        let degenerate = RouterConfig {
+            prefix_preparation_timeout_ms: 0,
+            ..RouterConfig::default()
+        };
+        assert_eq!(
+            super::preparation_budget_for(&degenerate),
+            Duration::from_millis(1)
+        );
     }
 
     #[tokio::test]
