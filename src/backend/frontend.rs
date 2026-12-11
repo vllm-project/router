@@ -13,7 +13,7 @@ use super::convert::{prepare_grpc_completion_prompts, CompletionPrompt};
 use super::grpc::{FirstOutputCallback, GrpcEngineBackend, KvHandoff};
 use super::l1_encode_cache::{L1CacheConfig, L1CacheStats};
 use super::preprocess::{
-    tokenize_chat_request_timed, tokenize_completion_text, FrontendHandle, TokenizeOut,
+    prepare_chat_request_timed, tokenize_completion_text, FrontendHandle, TokenizeOut,
     TokenizerCache,
 };
 use crate::protocols::spec::{ChatCompletionRequest, CompletionRequest};
@@ -58,6 +58,7 @@ pub struct PreparedRequest {
     pub shape: ResponseShape,
     /// Client opted in with `return_token_ids`; ids are withheld otherwise.
     pub emit_token_ids: bool,
+    pub(crate) output_chat: Option<Arc<vllm_chat::ChatRequest>>,
 }
 
 /// Load-once tokenizer + tonic client. One replica per router process.
@@ -161,7 +162,7 @@ impl EngineFrontend {
         mut request: ChatCompletionRequest,
     ) -> Result<PreparedRequest, PrepareError> {
         let (handle, t_req, resolve_ms) = self.resolve_with_defaults(&mut request).await?;
-        let mut tokenized = tokenize_chat_request_timed(&request, &handle)
+        let (mut tokenized, output_chat) = prepare_chat_request_timed(&mut request, &handle)
             .map_err(|e| PrepareError::Invalid(format!("preprocess: {e}")))?;
         truncate_grpc_prompt(&request, &mut tokenized)?;
         Ok(PreparedRequest {
@@ -172,6 +173,7 @@ impl EngineFrontend {
             t_req,
             shape: ResponseShape::Chat,
             emit_token_ids: false,
+            output_chat,
         })
     }
 
@@ -194,6 +196,7 @@ impl EngineFrontend {
             t_req,
             shape: ResponseShape::Chat,
             emit_token_ids: false,
+            output_chat: None,
         })
     }
 
@@ -267,6 +270,7 @@ impl EngineFrontend {
                 t_req,
                 shape: ResponseShape::Completion,
                 emit_token_ids,
+                output_chat: None,
             });
         }
         Ok(prepared)
@@ -299,6 +303,7 @@ impl EngineFrontend {
             t_req,
             shape: ResponseShape::Completion,
             emit_token_ids,
+            output_chat: None,
         })
     }
 

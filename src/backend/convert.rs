@@ -190,7 +190,7 @@ pub fn chat_to_generate_request(
     })
 }
 
-fn structured_output(
+pub(crate) fn structured_output(
     request: &ChatCompletionRequest,
 ) -> Result<Option<pb::decoding_parameters::StructuredOutput>, String> {
     use pb::decoding_parameters::StructuredOutput;

@@ -27,7 +27,7 @@ Support status of the OpenAI HTTP surface when the worker pool is `grpc://`:
 | `/v1/models`, `/health` | Supported | Answered through the gRPC control/health services. |
 | `/health_generate` | Not supported | Returns `501`; use `/health` for gRPC readiness. |
 
-Chat-level gaps (tool calling, `reasoning_effort`, multimodal content) are
+Tool/reasoning support and remaining chat-level gaps are
 listed under [Capability Boundaries](#capability-boundaries).
 
 ### `/v1/completions` on a gRPC pool
@@ -243,13 +243,29 @@ tekken tokenizers, boundaries inside long messages, and HTTP worker pools.
 Reasoning/tool history, tool definitions, tool choice, template kwargs,
 documents, and response format are preserved while rendering.
 
-Active tool calling and `reasoning_effort` currently return 400 on the gRPC
-path. vLLM HTTP works because its OpenAI server owns the model-specific
-tool-call parser and response shaping. The current vLLM gRPC/proto path does
-not expose structured tool-call output from `GenerateStream`, so returning raw
-text as `content` would silently violate OpenAI tool/reasoning semantics.
-Full support needs vLLM gRPC/proto support for structured tool-call output, or
-an equivalent parser/response adapter in this router.
+Active tool calling and explicit `reasoning_effort` use the pinned `vllm-chat`
+output processor to produce `tool_calls` and `reasoning` in JSON and SSE replies.
+Parser selection is automatic from the loaded model source name, not the served
+alias; unrecognized tool/reasoning parsers return 400 before dispatch. There is
+no parser override in this adapter. Native Harmony reasoning is not yet enabled.
+
+Parser adjustments happen before rendering/tokenization, including preserving
+special tokens and forwarding generated structural-tag constraints. Required,
+named, and strict tools need a parser with constraint support; an explicit client
+output constraint cannot be combined with a parser-generated constraint. `auto`
+tools may still produce ordinary text, and `tool_choice: "none"` without
+`reasoning_effort` retains the plain-text response path.
+
+Parser-generated structural-tag constraints need a worker containing
+[vLLM #61892](https://github.com/vllm-project/vllm/pull/61892). Older Rust gRPC
+workers select the guidance backend for each request, which cannot compile the
+parser's current structural-tag format. Setting the engine's backend to xgrammar
+does not override that request-level selection; upgrade the worker.
+
+L0/L1 encoding caches remain in use. Output parser state is fresh per generation
+attempt; P/D parses only D's output. CPU integration tests exercise Qwen and Kimi
+K3 formats with real parsers/tokenizers and a mock gRPC worker. They do not
+establish full-model accuracy or an AgentX latency improvement.
 
 Multimodal content also currently returns 400 on the gRPC path. The proto has
 `GenerateRequest.media`, but the router does not yet populate it from OpenAI

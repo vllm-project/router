@@ -37,6 +37,8 @@ pub struct CapturedGrpcGenerate {
     pub request_id: String,
     pub max_new_tokens: u32,
     pub min_new_tokens: u32,
+    pub decoding: Option<pb::DecodingParameters>,
+    pub response: Option<pb::ResponseOptions>,
     pub kv_transfer_params: Option<serde_json::Value>,
     /// Unary `Generate` rather than `GenerateStream`.
     pub unary: bool,
@@ -310,6 +312,8 @@ impl Inference for MockVllmRs {
                     request_id: req.request_id,
                     max_new_tokens: stopping.max_new_tokens,
                     min_new_tokens: stopping.min_new_tokens,
+                    decoding: req.decoding,
+                    response: req.response,
                     kv_transfer_params: req
                         .kv
                         .and_then(|kv| kv.kv_transfer_params)

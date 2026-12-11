@@ -97,6 +97,33 @@ impl VllmFrontend {
             .default_temperature)
     }
 
+    /// Build request-local parsing state. Never cache or share it across attempts.
+    pub(crate) fn chat_output_processor(
+        &self,
+        request: &mut ChatRequest,
+    ) -> vllm_chat::Result<vllm_chat::DynChatOutputProcessor> {
+        let model_id = self.backends.text_backend.model_id();
+        if request.chat_options.reasoning_effort.is_some()
+            && vllm_chat::ParserSelection::Auto
+                .resolve_reasoning_name(model_id)
+                .is_none()
+        {
+            // The upstream optional reasoning parser otherwise silently falls
+            // back to plain text. Do not claim reasoning support in that case.
+            return Err(vllm_chat::Error::ParserUnavailableForModel {
+                kind: "reasoning",
+                model_id: model_id.to_owned(),
+            });
+        }
+        self.backends.chat_backend.new_chat_output_processor(
+            request,
+            vllm_chat::NewChatOutputProcessorOptions {
+                tool_call_parser: &vllm_chat::ParserSelection::Auto,
+                reasoning_parser: &vllm_chat::ParserSelection::Auto,
+            },
+        )
+    }
+
     /// Returns IDs, cached token count, template ms and encode ms.
     pub fn chat_tokenize_timed(
         &self,

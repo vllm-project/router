@@ -963,6 +963,18 @@ impl FrontendHandle {
         }
     }
 
+    pub(crate) fn chat_output_processor(
+        &self,
+        request: &vllm_chat::ChatRequest,
+    ) -> Result<vllm_chat::DynChatOutputProcessor> {
+        match &self.0 {
+            Frontend::Vllm(frontend) => Ok(frontend.chat_output_processor(&mut request.clone())?),
+            Frontend::TestIds(_) => Err(anyhow!(
+                "structured gRPC chat requires model frontend assets"
+            )),
+        }
+    }
+
     pub fn default_temperature(&self) -> Result<Option<f32>> {
         match &self.0 {
             Frontend::Vllm(frontend) => frontend.default_temperature(),
@@ -988,32 +1000,17 @@ impl TokenizeOut {
     }
 }
 
-/// Reject request shapes whose output the gRPC response adapter cannot parse.
-///
-/// This governs *dispatch* for a `grpc://` pool, where the Router has to parse
-/// the Engine stream into the client response. It does not affect rendering or
-/// tokenization: `tokenize_chat_request_for_count_timed` deliberately skips it,
-/// because an exact input-token count only needs the rendered prompt.
-pub(crate) fn check_output_adapter_support(request: &ChatCompletionRequest) -> Result<()> {
-    if request
+/// Whether this chat needs structured output rather than the legacy text adapter.
+pub(crate) fn needs_chat_output(request: &ChatCompletionRequest) -> bool {
+    (request
         .tools
         .as_ref()
         .is_some_and(|tools| !tools.is_empty())
         && !matches!(
             request.tool_choice,
             Some(SpecToolChoice::Value(ToolChoiceValue::None))
-        )
-    {
-        return Err(anyhow!(
-            "active tool calling requires vllm-chat output parsing, which the gRPC response adapter does not yet expose; tool history and tool_choice=none are supported"
-        ));
-    }
-    if request.reasoning_effort.is_some() {
-        return Err(anyhow!(
-            "reasoning_effort requires vllm-chat output parsing, which the gRPC response adapter does not yet expose"
-        ));
-    }
-    Ok(())
+        ))
+        || request.reasoning_effort.is_some()
 }
 
 fn pinned_test_tokenize(frontend: &FrontendHandle) -> Option<Result<TokenizeOut>> {
@@ -1034,19 +1031,74 @@ fn pinned_test_tokenize(frontend: &FrontendHandle) -> Option<Result<TokenizeOut>
     }
 }
 
-/// Tokenize for gRPC dispatch: output-adapter support is a precondition.
-pub fn tokenize_chat_request_timed(
-    request: &ChatCompletionRequest,
+/// Prepare structured parsing before rendering, retaining the existing encoder caches.
+pub(crate) fn prepare_chat_request_timed(
+    request: &mut ChatCompletionRequest,
     frontend: &FrontendHandle,
-) -> Result<TokenizeOut> {
-    if let Some(pinned) = pinned_test_tokenize(frontend) {
-        return pinned;
+) -> Result<(TokenizeOut, Option<Arc<vllm_chat::ChatRequest>>)> {
+    if !needs_chat_output(request) {
+        return Ok((
+            tokenize_chat_request_for_count_timed(request, frontend)?,
+            None,
+        ));
     }
-    check_output_adapter_support(request)?;
-    match &frontend.0 {
-        Frontend::TestIds(_) => unreachable!("pinned frontend handled above"),
-        Frontend::Vllm(vllm) => tokenize_vllm(request, vllm),
+    let Frontend::Vllm(vllm) = &frontend.0 else {
+        return Err(anyhow!(
+            "structured gRPC chat requires model frontend assets"
+        ));
+    };
+    let started = Instant::now();
+    let mut upstream = upstream_chat_request(request)?;
+    upstream.decode_options.skip_special_tokens = request.skip_special_tokens;
+    // Validate before dispatch; recreate state per generation attempt (including retries).
+    let original = Arc::new(upstream.clone());
+    let _processor = vllm.chat_output_processor(&mut upstream)?;
+    if upstream.sampling_params.structured_outputs != original.sampling_params.structured_outputs {
+        let params = upstream
+            .sampling_params
+            .structured_outputs
+            .as_ref()
+            .ok_or_else(|| anyhow!("gRPC chat parser removed an output constraint"))?;
+        let tag = params
+            .constraint
+            .as_structural_tag()
+            .ok_or_else(|| anyhow!("gRPC chat parser produced an unsupported output constraint"))?;
+        // Do not silently overwrite an explicit client constraint.
+        if super::convert::structured_output(request)
+            .map_err(|error| anyhow!(error))?
+            .is_some()
+        {
+            return Err(anyhow!(
+                "tool output constraints cannot be combined with explicit structured outputs"
+            ));
+        }
+        request.structured_outputs = Some(crate::protocols::spec::StructuredOutputsParams {
+            structural_tag: Some(tag.to_owned()),
+            ..Default::default()
+        });
     }
+    let requires_constraint = !upstream.tools().is_empty()
+        && !matches!(upstream.tool_choice(), ChatToolChoice::None)
+        && (matches!(
+            upstream.tool_choice(),
+            ChatToolChoice::Required | ChatToolChoice::Function { .. }
+        ) || upstream
+            .tools()
+            .iter()
+            .any(|tool| tool.strict == Some(true)));
+    if requires_constraint
+        && upstream.sampling_params.structured_outputs
+            == original.sampling_params.structured_outputs
+    {
+        return Err(anyhow!(
+            "this model's gRPC parser cannot enforce required, named or strict tool calls"
+        ));
+    }
+    request.skip_special_tokens = upstream.decode_options.skip_special_tokens;
+    Ok((
+        tokenize_upstream(&upstream, vllm, started.elapsed().as_secs_f64() * 1000.0)?,
+        Some(original),
+    ))
 }
 
 /// Tokenize only, for an exact input-token count.
@@ -1054,7 +1106,7 @@ pub fn tokenize_chat_request_timed(
 /// The HTTP passthrough path never parses the Engine output in the Router, so a
 /// request with active tool calling (or `reasoning_effort`) can still be counted
 /// exactly; only the rendered prompt matters here. Dispatch paths that do parse
-/// the output must use `tokenize_chat_request_timed`.
+/// the output must use `prepare_chat_request_timed`.
 pub fn tokenize_chat_request_for_count_timed(
     request: &ChatCompletionRequest,
     frontend: &FrontendHandle,
@@ -1111,8 +1163,7 @@ pub fn tokenize_completion_text(
     }
 }
 
-fn tokenize_vllm(request: &ChatCompletionRequest, frontend: &VllmFrontend) -> Result<TokenizeOut> {
-    let t0 = Instant::now();
+fn upstream_chat_request(request: &ChatCompletionRequest) -> Result<vllm_chat::ChatRequest> {
     let kwargs = request.chat_template_kwargs.clone().unwrap_or_default();
     if request.other.contains_key("chat_template") {
         return Err(anyhow!(
@@ -1177,9 +1228,26 @@ fn tokenize_vllm(request: &ChatCompletionRequest, frontend: &VllmFrontend) -> Re
         data_parallel_rank,
         session_id,
     })?;
-    let adapt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(upstream)
+}
+
+fn tokenize_vllm(request: &ChatCompletionRequest, frontend: &VllmFrontend) -> Result<TokenizeOut> {
+    let started = Instant::now();
+    let upstream = upstream_chat_request(request)?;
+    tokenize_upstream(
+        &upstream,
+        frontend,
+        started.elapsed().as_secs_f64() * 1000.0,
+    )
+}
+
+fn tokenize_upstream(
+    upstream: &vllm_chat::ChatRequest,
+    frontend: &VllmFrontend,
+    adapt_ms: f64,
+) -> Result<TokenizeOut> {
     let (token_ids, cached_tokens, template_ms, encode_ms) = frontend
-        .chat_tokenize_timed(&upstream)
+        .chat_tokenize_timed(upstream)
         .map_err(|e| anyhow!("vllm-chat tokenize: {e}"))?;
     if token_ids.is_empty() {
         return Err(anyhow!("vllm-chat produced empty token_ids"));
@@ -1290,7 +1358,7 @@ fn spec_tools_to_upstream(request: &ChatCompletionRequest) -> Result<Vec<ChatToo
                 name: tool.function.name.clone(),
                 description: tool.function.description.clone(),
                 parameters: tool.function.parameters.clone(),
-                strict: None,
+                strict: tool.function.strict,
             })
         })
         .collect()

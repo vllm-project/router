@@ -42,6 +42,7 @@ http = "1.1.0"
 mime = "0.3"
 tokio = { version = "1.42.0", features = ["full"] }
 async-trait = "0.1"
+async-stream = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = [
     "env-filter",
@@ -196,6 +197,10 @@ path = "tests/rust/grpc_frontend_bench.rs"
 [[test]]
 name = "grpc_frontend_l0"
 path = "tests/rust/grpc_frontend_l0.rs"
+
+[[test]]
+name = "grpc_chat_output"
+path = "tests/rust/grpc_chat_output.rs"
 
 [[test]]
 name = "grpc_frontend_l1"

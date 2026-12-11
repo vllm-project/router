@@ -38,6 +38,8 @@ use super::stream_output::{output_frame_tracking, OutputFrameConsumer, OutputFra
 use super::vllm_frontend::{decode_stream, emit_detok, DynTokenizer, IncrementalDecoderTrait};
 use crate::protocols::spec::Usage;
 
+mod chat_output;
+
 const DP_RANK_METADATA: &str = "x-data-parallel-rank";
 const ENGINE_ABORT_RETRY_DELAY: Duration = Duration::from_millis(500);
 
@@ -350,6 +352,7 @@ impl GrpcEngineBackend {
             t_req,
             shape,
             emit_token_ids,
+            output_chat,
         } = prepared;
         let request = request.as_ref();
         let n_prompt_tokens = tokenized.token_ids.len();
@@ -386,6 +389,20 @@ impl GrpcEngineBackend {
             }
         }
 
+        let output_processor = match output_chat
+            .as_ref()
+            .map(|chat| handle.chat_output_processor(chat))
+            .transpose()
+        {
+            Ok(processor) => processor,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("chat output parser: {error}"),
+                )
+                    .into_response()
+            }
+        };
         let t_connect = Instant::now();
         let channel = match self.channel_for(worker_url).await {
             Ok(c) => c,
@@ -474,6 +491,9 @@ impl GrpcEngineBackend {
             abort,
             observer,
         };
+        if let Some(processor) = output_processor {
+            return chat_output::respond(stream, reply, processor, request.stream).await;
+        }
         if request.stream {
             stream_openai(stream, reply, n_prompt_tokens).await
         } else {
