@@ -5,7 +5,9 @@
 //! - Multi-Router Mode (enable_igw=true): RouterManager coordinates everything
 
 use crate::config::RouterConfig;
-use crate::core::{CircuitBreakerConfig, Worker, WorkerFactory, WorkerRegistry, WorkerType};
+use crate::core::{
+    BasicWorker, CircuitBreakerConfig, Worker, WorkerFactory, WorkerRegistry, WorkerType,
+};
 use crate::policies::kv_aware_ops;
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest,
@@ -63,7 +65,6 @@ pub struct RouterManager {
     client: reqwest::Client,
 
     /// Configuration
-    #[allow(dead_code)] // May be used in future enhancements
     config: RouterConfig,
 }
 
@@ -260,11 +261,19 @@ impl RouterManager {
                 labels.clone(),
                 CircuitBreakerConfig::default(),
             ),
-            _ => WorkerFactory::create_regular_with_labels(
-                config.url.clone(),
-                labels.clone(),
-                CircuitBreakerConfig::default(),
-            ),
+            _ => {
+                let worker = BasicWorker::new(config.url.clone(), WorkerType::Regular)
+                    .with_labels(labels.clone())
+                    .with_circuit_breaker_config(CircuitBreakerConfig::default());
+                let dp_size = self.config.intra_node_data_parallel_size;
+                // IGW does not create rank-pinned instances here. Keep the
+                // configured size so an unpinned group cannot be probed.
+                Box::new(if dp_size > 1 {
+                    worker.with_dp_size(dp_size)
+                } else {
+                    worker
+                })
+            }
         };
 
         // Register worker

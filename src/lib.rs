@@ -119,6 +119,7 @@ struct Router {
     health_check_timeout_secs: u64,
     health_check_interval_secs: u64,
     health_check_endpoint: String,
+    worker_canary_interval_secs: u64,
     // IGW (Inference Gateway) configuration
     enable_igw: bool,
     queue_size: usize,
@@ -413,11 +414,11 @@ impl Router {
         kv_hybrid_layout = None,
         kv_event_topic = vec![],
         pd_pair = vec![],
-        // After every existing parameter. Positional callers pass
-        // `pd_kv_events` in the slot it had before these two existed.
+        // Append new parameters to preserve the existing positional slots.
         session_affinity = String::from("off"),
         session_affinity_ttl_secs = 7200,
-        prefix_preparation_timeout_ms = 1000
+        prefix_preparation_timeout_ms = 1000,
+        worker_canary_interval_secs = 0,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -502,6 +503,7 @@ impl Router {
         session_affinity: String,
         session_affinity_ttl_secs: u64,
         prefix_preparation_timeout_ms: u64,
+        worker_canary_interval_secs: u64,
     ) -> PyResult<Self> {
         let session_affinity = match session_affinity.as_str() {
             "off" => config::SessionAffinityMode::Off,
@@ -601,6 +603,7 @@ impl Router {
             health_check_timeout_secs,
             health_check_interval_secs,
             health_check_endpoint,
+            worker_canary_interval_secs,
             enable_igw,
             queue_size,
             queue_timeout_secs,
@@ -672,6 +675,7 @@ impl Router {
                 service_discovery_config,
                 prometheus_config,
                 request_timeout_secs: self.request_timeout_secs,
+                worker_canary_interval_secs: self.worker_canary_interval_secs,
                 pool_idle_timeout_secs: server::DEFAULT_POOL_IDLE_TIMEOUT_SECS,
                 request_id_headers: self.request_id_headers.clone(),
                 trace_config: if self.enable_trace {

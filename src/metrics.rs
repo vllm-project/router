@@ -83,6 +83,14 @@ pub fn init_metrics() {
         "Total number of circuit breaker outcomes by worker and outcome type (success/failure)"
     );
 
+    describe_counter!(
+        "vllm_router_worker_canary_total",
+        "One-token generation checks of idle HTTP workers by result"
+    );
+    describe_gauge!(
+        "vllm_router_worker_idle_seconds",
+        "Longest Router-observed idle duration among workers eligible for generation checks, in seconds"
+    );
     // Worker metrics
     describe_gauge!(
         "vllm_router_active_workers",
