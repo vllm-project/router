@@ -207,6 +207,14 @@ struct CliArgs {
     #[arg(long, default_value_t = 0.0)]
     router_temperature: f64,
 
+    /// PD-only override (seconds) for the pre-dispatch token preparation
+    /// budget (/render, then the /tokenize fallback). Omitting it inherits
+    /// `--prefix-preparation-timeout-ms`, so an existing non-default budget
+    /// keeps applying; setting it opens a separate PD window, floored at 1s
+    /// and capped at 3600s.
+    #[arg(long = "preparation-timeout-secs")]
+    preparation_timeout_secs: Option<u64>,
+
     /// Enable kv_aware session affinity and set its idle TTL in seconds.
     /// P/D uses decode-only soft affinity based on pending plus active requests.
     /// Omit to disable session affinity while keeping KV-aware routing enabled.
@@ -681,6 +689,7 @@ impl CliArgs {
             host: self.host.clone(),
             port: self.port,
             max_payload_size: self.max_payload_size,
+            preparation_timeout_secs: self.preparation_timeout_secs,
             request_timeout_secs: self.request_timeout_secs,
             worker_startup_timeout_secs: self.worker_startup_timeout_secs,
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
@@ -1089,6 +1098,52 @@ mod tests {
                 value
             ])
             .is_err());
+        }
+    }
+
+    #[test]
+    fn parses_preparation_timeout_secs_inheritance() {
+        // An omitted knob stays None so the resolved PD budget inherits the
+        // prefix budget instead of silently reverting to 1s.
+        let args = CliArgs::try_parse_from(["vllm-router", "--worker-urls", "http://worker:8000"])
+            .unwrap();
+        assert_eq!(args.preparation_timeout_secs, None);
+        let config = args.to_router_config(vec![]).unwrap();
+        assert_eq!(config.preparation_timeout_secs, None);
+        config.validate().unwrap();
+
+        let args = CliArgs::try_parse_from([
+            "vllm-router",
+            "--worker-urls",
+            "http://worker:8000",
+            "--preparation-timeout-secs",
+            "8",
+        ])
+        .unwrap();
+        let config = args.to_router_config(vec![]).unwrap();
+        assert_eq!(config.preparation_timeout_secs, Some(8));
+        config.validate().unwrap();
+
+        // Out-of-range explicit values are rejected (1-3600 when set), with
+        // every other rule satisfied so the error is attributable.
+        for value in ["0", "3601"] {
+            let args = CliArgs::try_parse_from([
+                "vllm-router",
+                "--worker-urls",
+                "http://worker:8000",
+                "--preparation-timeout-secs",
+                value,
+            ])
+            .unwrap();
+            let err = args
+                .to_router_config(vec![])
+                .unwrap()
+                .validate()
+                .unwrap_err();
+            assert!(
+                format!("{err:?}").contains("preparation_timeout_secs"),
+                "{err:?}"
+            );
         }
     }
 

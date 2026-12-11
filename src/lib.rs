@@ -71,6 +71,7 @@ struct Router {
     balance_rel_threshold: f32,
     eviction_interval_secs: u64,
     max_tree_size: usize,
+    preparation_timeout_secs: Option<u64>,
     max_payload_size: usize,
     wasm_middleware: Option<String>,
     wasm_middleware_sha256: Option<String>,
@@ -255,6 +256,7 @@ impl Router {
             worker_startup_timeout_secs: self.worker_startup_timeout_secs,
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
+            preparation_timeout_secs: self.preparation_timeout_secs,
             api_key: self.api_key.clone(),
             api_key_validation_urls: self.api_key_validation_urls.clone(),
             discovery,
@@ -417,7 +419,8 @@ impl Router {
         // `pd_kv_events` in the slot it had before these two existed.
         session_affinity = String::from("off"),
         session_affinity_ttl_secs = 7200,
-        prefix_preparation_timeout_ms = 1000
+        prefix_preparation_timeout_ms = 1000,
+        preparation_timeout_secs = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -502,6 +505,7 @@ impl Router {
         session_affinity: String,
         session_affinity_ttl_secs: u64,
         prefix_preparation_timeout_ms: u64,
+        preparation_timeout_secs: Option<u64>,
     ) -> PyResult<Self> {
         let session_affinity = match session_affinity.as_str() {
             "off" => config::SessionAffinityMode::Off,
@@ -556,6 +560,7 @@ impl Router {
             balance_rel_threshold,
             eviction_interval_secs,
             max_tree_size,
+            preparation_timeout_secs,
             max_payload_size,
             wasm_middleware,
             wasm_middleware_sha256,

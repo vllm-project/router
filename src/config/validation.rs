@@ -32,6 +32,15 @@ impl ConfigValidator {
                 reason: "Must be between 1 and 60000 milliseconds".to_string(),
             });
         }
+        if let Some(secs) = config.preparation_timeout_secs {
+            if !(1..=3600).contains(&secs) {
+                return Err(ConfigError::InvalidValue {
+                    field: "preparation_timeout_secs".to_string(),
+                    value: secs.to_string(),
+                    reason: "Must be between 1 and 3600 seconds when set".to_string(),
+                });
+            }
+        }
         // Check if service discovery is enabled (either via discovery config or vLLM mode)
         let has_service_discovery = config.discovery.as_ref().is_some_and(|d| d.enabled)
             || matches!(

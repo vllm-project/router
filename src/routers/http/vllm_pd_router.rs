@@ -4962,9 +4962,6 @@ mod tests {
             super::super::pd_kv_state::PdKvState::start(
                 reqwest::Client::new(),
                 None,
-                std::time::Duration::from_millis(
-                    crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
-                ),
                 HashMap::new(),
                 router.kv_connector,
                 HashMap::new(),
@@ -4974,6 +4971,7 @@ mod tests {
                 false,
                 true,
                 true,
+                std::time::Duration::from_secs(1),
             )
             .await,
         );
