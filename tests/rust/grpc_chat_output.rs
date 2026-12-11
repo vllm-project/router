@@ -1,0 +1,835 @@
+#![cfg(all(feature = "cpu", feature = "ready"))]
+
+//! Real upstream parsers and tokenizers against the existing mock gRPC worker.
+mod common;
+#[path = "common/grpc_frontend_fixture.rs"]
+mod fixture;
+
+use std::sync::{atomic::AtomicUsize, Arc};
+use std::time::Duration;
+
+use axum::body::to_bytes;
+use common::mock_vllm_rs::{MockVllmRs, MockVllmRsServer};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use vllm_router_rs::backend::EngineFrontend;
+use vllm_router_rs::protocols::spec::ChatCompletionRequest;
+use vllm_tokenizer::{HuggingFaceTokenizer, Tokenizer};
+
+fn model() -> TempDir {
+    named_model("Qwen3-")
+}
+
+fn named_model(prefix: &str) -> TempDir {
+    // Auto selection uses the model source, not the served alias.
+    let source = fixture::qwen_model_fixture();
+    let dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+    for name in ["tokenizer.json", "tokenizer_config.json", "config.json"] {
+        std::fs::copy(source.path().join(name), dir.path().join(name)).unwrap();
+    }
+    // The shared L1 fixture marks every added token special. Qwen's parser
+    // expects its think/tool delimiters to remain ordinary added tokens.
+    let path = dir.path().join("tokenizer.json");
+    let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for token in tokenizer["added_tokens"].as_array_mut().unwrap() {
+        if ["<think>", "</think>", "<tool_call>", "</tool_call>"]
+            .contains(&token["content"].as_str().unwrap())
+        {
+            token["special"] = json!(false);
+        }
+    }
+    std::fs::write(path, tokenizer.to_string()).unwrap();
+    dir
+}
+
+fn request(model: &TempDir, stream: bool) -> ChatCompletionRequest {
+    serde_json::from_value(json!({
+        "model": model.path().to_str().unwrap(),
+        "messages": [{"role":"user", "content":"Weather in 北京 and Paris?"}],
+        "tools": [{"type":"function", "function": {
+            "name":"weather", "parameters": {"type":"object", "properties": {
+                "city":{"type":"string"}}, "required":["city"], "additionalProperties":false}
+        }}],
+        "tool_choice":"auto", "stream":stream, "stream_options":{"include_usage":true},
+        "max_tokens":256
+    }))
+    .unwrap()
+}
+
+fn frames(model: &TempDir, text: &str) -> Vec<(String, Vec<u32>)> {
+    let tokenizer = HuggingFaceTokenizer::new(&model.path().join("tokenizer.json")).unwrap();
+    // Single tokens split XML/JSON markers and multibyte characters. Worker text
+    // is deliberately wrong: output must come from the local incremental decoder.
+    tokenizer
+        .encode(text, false)
+        .unwrap()
+        .into_iter()
+        .map(|id| ("wrong worker text".into(), vec![id]))
+        .collect()
+}
+
+const OUTPUT: &str = "<think>Check weather.</think><tool_call>\n{\"name\":\"weather\",\"arguments\":{\"city\":\"北京\"}}\n</tool_call>\n<tool_call>\n{\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"}}\n</tool_call>";
+
+#[tokio::test]
+async fn collected_tools_reasoning_reuse_cache_and_fresh_attempt_state() {
+    let model = model();
+    let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        frames: Some(frames(&model, OUTPUT)),
+        ..Default::default()
+    })
+    .await;
+    let frontend =
+        EngineFrontend::with_tokenizer_cache(Duration::from_secs(30), Default::default()).unwrap();
+    let prepared = frontend.prepare(request(&model, false)).await.unwrap();
+    let cached = frontend.prepare(request(&model, false)).await.unwrap();
+    assert!(Arc::ptr_eq(
+        &prepared.tokenized.token_ids,
+        &cached.tokenized.token_ids
+    ));
+    worker
+        .state
+        .stream_failures_remaining
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        frontend
+            .dispatch(&worker.grpc_url, prepared.clone())
+            .await
+            .status(),
+        502
+    );
+    for attempt in [prepared.clone(), prepared, cached] {
+        let response = frontend.dispatch(&worker.grpc_url, attempt).await;
+        assert_eq!(response.status(), 200);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value["choices"][0]["finish_reason"], "tool_calls",
+            "{value}"
+        );
+        let msg = &value["choices"][0]["message"];
+        assert_eq!(msg["reasoning"], "Check weather.");
+        let calls = msg["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        for (call, city) in calls.iter().zip(["北京", "Paris"]) {
+            assert_eq!(call["function"]["name"], "weather");
+            let args: Value =
+                serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+            assert_eq!(args["city"], city);
+            assert!(!call["id"].as_str().unwrap().is_empty());
+        }
+        assert!(value["usage"]["completion_tokens"].as_u64().unwrap() > 0);
+        let mut next: Value = serde_json::to_value(request(&model, false)).unwrap();
+        next["messages"].as_array_mut().unwrap().push(msg.clone());
+        for call in calls {
+            next["messages"].as_array_mut().unwrap().push(json!({
+                "role":"tool", "tool_call_id":call["id"], "content":"sunny"
+            }));
+        }
+        // Returned calls must also round-trip as the next Agent turn's history.
+        frontend
+            .prepare(serde_json::from_value(next).unwrap())
+            .await
+            .unwrap();
+    }
+    assert!(worker
+        .captured()
+        .iter()
+        .all(|r| r.response.as_ref().unwrap().skip_special_tokens == Some(true)));
+}
+
+#[tokio::test]
+async fn streamed_tools_have_contiguous_indices_usage_and_no_raw_markers() {
+    let model = model();
+    let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        frames: Some(frames(&model, OUTPUT)),
+        ..Default::default()
+    })
+    .await;
+    let frontend = EngineFrontend::new();
+    let prepared = frontend.prepare(request(&model, true)).await.unwrap();
+    let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+    assert_eq!(response.status(), 200);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body = std::str::from_utf8(&bytes).unwrap();
+    assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+    assert!(!body.contains("<tool_call>") && !body.contains("wrong worker text"));
+    let mut reasoning = String::new();
+    let mut args = [String::new(), String::new()];
+    let mut starts = Vec::new();
+    let mut finish = None;
+    let mut usage = None;
+    for line in body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|line| *line != "[DONE]")
+    {
+        let event: Value = serde_json::from_str(line).unwrap();
+        assert!(event.get("error").is_none(), "{event}");
+        let choice = &event["choices"][0];
+        if let Some(text) = choice["delta"]["reasoning"].as_str() {
+            reasoning.push_str(text);
+        }
+        if let Some(calls) = choice["delta"]["tool_calls"].as_array() {
+            for call in calls {
+                let index = call["index"].as_u64().unwrap() as usize;
+                assert!(index < 2);
+                if call["id"].is_string() {
+                    starts.push(index);
+                }
+                if let Some(text) = call["function"]["arguments"].as_str() {
+                    args[index].push_str(text);
+                }
+            }
+        }
+        if choice["finish_reason"].is_string() {
+            finish = Some(choice["finish_reason"].clone());
+        }
+        if event["usage"].is_object() {
+            usage = Some(event["usage"].clone());
+        }
+    }
+    assert_eq!(reasoning, "Check weather.");
+    assert_eq!(starts, vec![0, 1]);
+    assert_eq!(finish, Some(json!("tool_calls")));
+    for (args, city) in args.iter().zip(["北京", "Paris"]) {
+        assert_eq!(serde_json::from_str::<Value>(args).unwrap()["city"], city);
+    }
+    assert!(usage.unwrap()["completion_tokens"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn parser_constraints_are_sent_and_client_constraints_not_overwritten() {
+    let model = model();
+    let frontend = EngineFrontend::new();
+    let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        frames: Some(frames(&model, OUTPUT)),
+        ..Default::default()
+    })
+    .await;
+    for choice in [
+        json!("required"),
+        json!({"type":"function","function":{"name":"weather"}}),
+    ] {
+        let mut req = request(&model, false);
+        req.tool_choice = Some(serde_json::from_value(choice).unwrap());
+        let prepared = frontend.prepare(req.clone()).await.unwrap();
+        let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+        assert_eq!(response.status(), 200);
+        let captured = worker.captured();
+        assert!(captured
+            .last()
+            .unwrap()
+            .decoding
+            .as_ref()
+            .unwrap()
+            .structured_output
+            .is_some());
+        assert_eq!(
+            captured
+                .last()
+                .unwrap()
+                .engine_reasoning_gate
+                .as_ref()
+                .and_then(|gate| gate.reasoning_ended),
+            Some(true)
+        );
+        req.structured_outputs = Some(serde_json::from_value(json!({"regex":".*"})).unwrap());
+        assert!(frontend.prepare(req).await.is_err());
+    }
+    let unknown = fixture::model_fixture();
+    let mut req = request(&model, false);
+    req.model = Some(unknown.path().to_str().unwrap().into());
+    assert!(frontend.prepare(req).await.is_err());
+    let mut req = request(&model, false);
+    req.tools = None;
+    req.tool_choice = None;
+    req.model = Some(unknown.path().to_str().unwrap().into());
+    req.reasoning_effort = Some(vllm_router_rs::protocols::spec::ReasoningEffort::High);
+    assert!(frontend.prepare(req).await.is_err());
+
+    let mut strict = serde_json::to_value(request(&model, false)).unwrap();
+    strict["tools"][0]["function"]["strict"] = json!(true);
+    let req = serde_json::from_value(strict).unwrap();
+    let prepared = frontend.prepare(req).await.unwrap();
+    assert!(prepared
+        .request
+        .structured_outputs
+        .as_ref()
+        .unwrap()
+        .structural_tag
+        .is_some());
+}
+
+#[tokio::test]
+async fn failed_or_truncated_engine_stream_is_not_success() {
+    let model = model();
+    let frontend = EngineFrontend::new();
+    for state in [
+        MockVllmRs {
+            frames: Some(vec![]),
+            ..Default::default()
+        },
+        MockVllmRs {
+            stream_failures_remaining: Arc::new(AtomicUsize::new(2)),
+            ..Default::default()
+        },
+        MockVllmRs {
+            frames: Some(frames(&model, OUTPUT)),
+            aborted_finishes_remaining: Arc::new(AtomicUsize::new(2)),
+            ..Default::default()
+        },
+    ] {
+        let worker = MockVllmRsServer::spawn_with_state(state).await;
+        for stream in [false, true] {
+            let prepared = frontend.prepare(request(&model, stream)).await.unwrap();
+            let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+            assert_eq!(response.status().as_u16(), if stream { 200 } else { 502 });
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body = std::str::from_utf8(&bytes).unwrap();
+            assert!(!body.contains("[DONE]"));
+            if stream {
+                assert!(body.contains("error"), "{body}");
+            }
+        }
+    }
+    let delayed = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        reply_delay: Duration::from_secs(30),
+        ..Default::default()
+    })
+    .await;
+    let frontend = EngineFrontend::with_request_timeout(Duration::from_millis(100));
+    let prepared = frontend.prepare(request(&model, false)).await.unwrap();
+    assert_eq!(
+        frontend
+            .dispatch(&delayed.grpc_url, prepared)
+            .await
+            .status(),
+        504
+    );
+}
+
+#[tokio::test]
+async fn pd_parses_only_decode_and_cancellation_aborts_that_attempt() {
+    let model = model();
+    let frontend = EngineFrontend::new();
+    let kv = json!({"remote_engine_id":"P", "remote_block_ids":[[1,2]]});
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        finish_kv_transfer_params: Some(kv.clone()),
+        ..Default::default()
+    })
+    .await;
+    let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        frames: Some(frames(&model, OUTPUT)),
+        ..Default::default()
+    })
+    .await;
+    let mut required = request(&model, false);
+    required.tool_choice = Some(serde_json::from_value(json!("required")).unwrap());
+    let prepared = frontend.prepare(required).await.unwrap();
+    let handoff = frontend
+        .prefill(&prefill.grpc_url, &prepared, "pd-tools".into(), &json!({}))
+        .await
+        .unwrap();
+    assert_eq!(handoff, Some(kv.clone()));
+    let response = frontend
+        .dispatch_decode(&decode.grpc_url, prepared, "pd-tools".into(), handoff)
+        .await;
+    assert_eq!(response.status(), 200);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+    assert!(prefill.captured()[0].unary);
+    assert_eq!(prefill.captured()[0].max_new_tokens, 1);
+    assert_eq!(decode.captured()[0].kv_transfer_params, Some(kv));
+    for captured in [prefill.captured(), decode.captured()] {
+        assert_eq!(
+            captured[0]
+                .engine_reasoning_gate
+                .as_ref()
+                .and_then(|gate| gate.reasoning_ended),
+            Some(true)
+        );
+    }
+
+    let delayed = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        frames: Some(frames(&model, OUTPUT)),
+        reply_delay: Duration::from_secs(30),
+        ..Default::default()
+    })
+    .await;
+    let prepared = frontend.prepare(request(&model, true)).await.unwrap();
+    let response = frontend
+        .dispatch_decode(&delayed.grpc_url, prepared, "pd-cancel".into(), None)
+        .await;
+    let task = response
+        .extensions()
+        .get::<vllm_router_rs::backend::grpc::GrpcStreamTask>()
+        .unwrap()
+        .take()
+        .unwrap();
+    task.abort();
+    let _ = task.await;
+    drop(response);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !delayed.aborts().iter().any(|id| id == "pd-cancel") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(decode.aborts().is_empty());
+}
+
+#[tokio::test]
+async fn reasoning_only_and_disabled_tool_parsing() {
+    let model = model();
+    let frontend = EngineFrontend::new();
+    let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        frames: Some(frames(&model, "<think>Think.</think>Answer.")),
+        ..Default::default()
+    })
+    .await;
+    let mut req = request(&model, false);
+    req.tools = None;
+    req.tool_choice = None;
+    req.reasoning_effort = Some(vllm_router_rs::protocols::spec::ReasoningEffort::High);
+    let prepared = frontend.prepare(req).await.unwrap();
+    let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+    assert_eq!(response.status(), 200);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(body["choices"][0]["message"]["reasoning"], "Think.");
+    assert_eq!(body["choices"][0]["message"]["content"], "Answer.");
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+
+    let mut req = request(&model, false);
+    req.tool_choice = Some(serde_json::from_value(json!("none")).unwrap());
+    let prepared = frontend.prepare(req).await.unwrap();
+    let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+    assert_eq!(response.status(), 200);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert!(body["choices"][0]["message"]["tool_calls"].is_null());
+    assert!(body["choices"][0]["message"]["reasoning"].is_null());
+}
+
+#[tokio::test]
+async fn hidden_stops_keep_worker_text_trim_boundary() {
+    let model = model();
+    let frontend = EngineFrontend::new();
+    let text = "<think>Think.</think>北京 Answer.";
+    let tokenizer = HuggingFaceTokenizer::new(&model.path().join("tokenizer.json")).unwrap();
+    for (chunks, valid) in [
+        (vec![(text.to_owned(), format!("{text}HIDDEN"))], true),
+        (
+            vec![
+                (text.to_owned(), format!("{text}HID")),
+                (String::new(), "DEN".into()),
+            ],
+            true,
+        ),
+        (
+            vec![("different worker text".into(), format!("{text}HIDDEN"))],
+            false,
+        ),
+    ] {
+        let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            frames: Some(
+                chunks
+                    .into_iter()
+                    .map(|(visible, raw)| (visible, tokenizer.encode(&raw, false).unwrap()))
+                    .collect(),
+            ),
+            ..Default::default()
+        })
+        .await;
+        let mut req = request(&model, false);
+        req.stop = Some(serde_json::from_value(json!("HIDDEN")).unwrap());
+        let prepared = frontend.prepare(req).await.unwrap();
+        let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+        assert_eq!(response.status().as_u16(), if valid { 200 } else { 502 });
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        if valid {
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["choices"][0]["message"]["content"], "北京 Answer.");
+            assert_eq!(body["choices"][0]["message"]["reasoning"], "Think.");
+            assert!(!body.to_string().contains("HIDDEN"));
+        } else {
+            assert!(std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains("does not match local token decoding"));
+        }
+        assert_eq!(
+            worker.captured()[0].response.as_ref().unwrap().output_text,
+            Some(true)
+        );
+    }
+}
+
+#[tokio::test]
+async fn kimi_k3_initial_channel_and_tool_argument_attribution() {
+    let model = named_model("Kimi-K3-");
+    let tokenizer_path = model.path().join("tokenizer.json");
+    let mut tokenizer: Value =
+        serde_json::from_slice(&std::fs::read(&tokenizer_path).unwrap()).unwrap();
+    for (i, token) in ["<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>"]
+        .iter()
+        .enumerate()
+    {
+        tokenizer["added_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id":300+i, "content":token, "single_word":false, "lstrip":false,
+                "rstrip":false, "normalized":false, "special":true
+            }));
+    }
+    std::fs::write(tokenizer_path, tokenizer.to_string()).unwrap();
+    // As in K3 serving, generation starts inside a channel opened by the prompt.
+    std::fs::write(model.path().join("tokenizer_config.json"), json!({
+        "eos_token":"<|end_of_msg|>",
+        "chat_template":"{% for message in messages %}{{ message['content'] }}{% endfor %}<|open|>think<|sep|>"
+    }).to_string()).unwrap();
+    let text = concat!(
+        "Check weather.<|close|>think<|sep|><|open|>tools<|sep|>",
+        "<|open|>call tool=\"weather\" index=\"1\"<|sep|>",
+        "<|open|>argument key=\"city\" type=\"string\"<|sep|>北京<|close|>argument<|sep|>",
+        "<|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>"
+    );
+    let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        frames: Some(frames(&model, text)),
+        ..Default::default()
+    })
+    .await;
+    let frontend = EngineFrontend::new();
+    let prepared = frontend.prepare(request(&model, false)).await.unwrap();
+    let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+    assert_eq!(response.status(), 200);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(body["choices"][0]["finish_reason"], "tool_calls", "{body}");
+    let message = &body["choices"][0]["message"];
+    assert_eq!(message["reasoning"], "Check weather.");
+    assert_eq!(message["tool_calls"][0]["function"]["name"], "weather");
+    let args: Value = serde_json::from_str(
+        message["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(args["city"], "北京");
+    assert_eq!(
+        worker.captured()[0]
+            .response
+            .as_ref()
+            .unwrap()
+            .skip_special_tokens,
+        Some(false)
+    );
+
+    // The shared output processor suppresses disabled calls in both response
+    // modes, including their control markers; reasoning remains available.
+    for stream in [false, true] {
+        for remove_tools in [false, true] {
+            let mut disabled = serde_json::to_value(request(&model, stream)).unwrap();
+            disabled["reasoning_effort"] = json!("high");
+            if remove_tools {
+                disabled.as_object_mut().unwrap().remove("tools");
+                disabled.as_object_mut().unwrap().remove("tool_choice");
+            } else {
+                disabled["tool_choice"] = json!("none");
+            }
+            let prepared = frontend
+                .prepare(serde_json::from_value(disabled).unwrap())
+                .await
+                .unwrap();
+            let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body = String::from_utf8(bytes.to_vec()).unwrap();
+            assert_eq!(status, 200, "{body}");
+            assert!(
+                !body.contains("<|open|>") && !body.contains("<|close|>"),
+                "{body}"
+            );
+            let events: Vec<Value> = if stream {
+                assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+                body.lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter(|line| *line != "[DONE]")
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect()
+            } else {
+                vec![serde_json::from_str(&body).unwrap()]
+            };
+            let mut reasoning = String::new();
+            let mut finish = None;
+            for event in events {
+                assert!(event.get("error").is_none(), "{event}");
+                for choice in event["choices"].as_array().into_iter().flatten() {
+                    let message = &choice[if stream { "delta" } else { "message" }];
+                    assert!(message["tool_calls"].is_null(), "{choice}");
+                    reasoning.push_str(message["reasoning"].as_str().unwrap_or_default());
+                    if let Some(reason) = choice["finish_reason"].as_str() {
+                        finish = Some(reason.to_owned());
+                    }
+                }
+            }
+            assert_eq!(reasoning, "Check weather.");
+            assert_eq!(finish.as_deref(), Some("stop"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn harmony_tools_are_rejected_by_model_type_not_path_name() {
+    let model = model();
+    let path = model.path().join("config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["model_type"] = json!("gpt_oss");
+    std::fs::write(path, config.to_string()).unwrap();
+    let frontend = EngineFrontend::new();
+    // The Qwen-looking directory must not override the actual native parser.
+    let error = frontend
+        .prepare(request(&model, false))
+        .await
+        .err()
+        .unwrap();
+    assert!(format!("{error:?}").contains("Harmony"));
+}
+
+#[tokio::test]
+async fn deepseek_v41_streams_arguments_and_preserves_collected_output() {
+    let model = named_model("DeepSeek-V4.1-Flash-");
+    let path = model.path().join("tokenizer.json");
+    let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for token in tokenizer["added_tokens"].as_array_mut().unwrap() {
+        if ["<think>", "</think>"].contains(&token["content"].as_str().unwrap()) {
+            token["special"] = json!(true);
+        }
+    }
+    for (index, token) in [
+        "｜DSML｜",
+        "<｜begin▁of▁sentence｜>",
+        "<｜end▁of▁sentence｜>",
+        "<｜User｜>",
+        "<｜Assistant｜>",
+        "<｜System｜>",
+        "<｜deepseek_image｜>",
+        "<｜ref｜>",
+        "<｜/ref｜>",
+        "<｜box｜>",
+        "<｜/box｜>",
+        "<｜point｜>",
+        "<｜/point｜>",
+        "<｜polygon｜>",
+        "<｜/polygon｜>",
+    ]
+    .iter()
+    .enumerate()
+    {
+        tokenizer["added_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id":300+index, "content":token, "single_word":false, "lstrip":false,
+                "rstrip":false, "normalized":false, "special":true
+            }));
+    }
+    std::fs::write(path, tokenizer.to_string()).unwrap();
+    std::fs::write(
+        model.path().join("config.json"),
+        json!({
+            "model_type":"deepseek_v41", "vocab_size":315
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let wire = concat!(
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"weather\">\n",
+        "<｜DSML｜ parameter name=\"city\" string=\"true\">Paris\n北京 END_VALUE</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+    );
+    let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        frames: Some(frames(&model, wire)),
+        ..Default::default()
+    })
+    .await;
+    let frontend = EngineFrontend::new();
+    for stream in [false, true] {
+        let mut req = request(&model, stream);
+        req.reasoning_effort = Some(vllm_router_rs::protocols::spec::ReasoningEffort::None);
+        let prepared = frontend.prepare(req).await.unwrap();
+        let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+        assert_eq!(response.status(), 200);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let (name, arguments) = if stream {
+            let body = std::str::from_utf8(&bytes).unwrap();
+            assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+            let mut name = String::new();
+            let mut fragments = Vec::new();
+            let mut finish = None;
+            for line in body.lines().filter_map(|line| line.strip_prefix("data: ")) {
+                if line == "[DONE]" {
+                    continue;
+                }
+                let event: Value = serde_json::from_str(line).unwrap();
+                assert!(event.get("error").is_none(), "{event}");
+                for choice in event["choices"].as_array().into_iter().flatten() {
+                    if let Some(reason) = choice["finish_reason"].as_str() {
+                        finish = Some(reason.to_owned());
+                    }
+                    for call in choice["delta"]["tool_calls"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                    {
+                        assert_eq!(call["index"], 0);
+                        name.push_str(call["function"]["name"].as_str().unwrap_or_default());
+                        if let Some(fragment) = call["function"]["arguments"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                        {
+                            fragments.push(fragment.to_owned());
+                        }
+                    }
+                }
+            }
+            assert_eq!(finish.as_deref(), Some("tool_calls"));
+            // A whole-invoke parser returns one argument delta here. This pins
+            // incremental delivery through Router without a timing assertion.
+            assert!(fragments.len() > 1, "{fragments:?}");
+            assert!(!fragments[0].contains("END_VALUE"));
+            (name, fragments.concat())
+        } else {
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["choices"][0]["finish_reason"], "tool_calls", "{body}");
+            let call = &body["choices"][0]["message"]["tool_calls"][0];
+            (
+                call["function"]["name"].as_str().unwrap().to_owned(),
+                call["function"]["arguments"].as_str().unwrap().to_owned(),
+            )
+        };
+        assert_eq!(name, "weather");
+        assert_eq!(
+            serde_json::from_str::<Value>(&arguments).unwrap(),
+            json!({"city":"Paris\n北京 END_VALUE"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn constrained_chat_rejects_unversioned_worker_before_generation() {
+    let model = model();
+    let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        proto_version: String::new(),
+        frames: Some(frames(&model, OUTPUT)),
+        ..Default::default()
+    })
+    .await;
+    let frontend = EngineFrontend::new();
+    let mut required = request(&model, false);
+    required.tool_choice = Some(serde_json::from_value(json!("required")).unwrap());
+    let mut explicit = request(&model, false);
+    explicit.tools = None;
+    explicit.tool_choice = None;
+    explicit.reasoning_effort = Some(vllm_router_rs::protocols::spec::ReasoningEffort::High);
+    explicit.response_format = Some(serde_json::from_value(json!({"type":"json_object"})).unwrap());
+    for req in [required, explicit] {
+        let prepared = frontend.prepare(req).await.unwrap();
+        let prefill_error = frontend
+            .prefill(&worker.grpc_url, &prepared, "old-p".into(), &json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(prefill_error.status(), 502);
+        let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+        assert_eq!(response.status(), 502);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(std::str::from_utf8(&bytes)
+            .unwrap()
+            .contains("worker schema >=0.6.0"));
+        assert!(worker.captured().is_empty());
+    }
+    // Auto tools without a grammar still work with the old wire contract.
+    let prepared = frontend.prepare(request(&model, false)).await.unwrap();
+    let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+    assert_eq!(response.status(), 200);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(worker.captured().len(), 1);
+}
+
+#[tokio::test]
+async fn explicit_answer_constraints_use_rendered_reasoning_kwargs_on_both_pd_legs() {
+    let model = model();
+    let frontend = EngineFrontend::new();
+    for (field, constraint, thinking) in [
+        ("response_format", json!({"type":"json_object"}), true),
+        ("structured_outputs", json!({"regex":".*"}), false),
+    ] {
+        let mut value = serde_json::to_value(request(&model, false)).unwrap();
+        value["tools"] = Value::Null;
+        value["tool_choice"] = Value::Null;
+        value["reasoning_effort"] = json!("high");
+        value[field] = constraint;
+        // No raw kwargs in the first case: enable_thinking must come from
+        // rendering typed reasoning_effort. Explicit overrides still win.
+        if !thinking {
+            value["chat_template_kwargs"] = json!({"enable_thinking":false});
+        }
+        let output = if thinking {
+            "<think>Think.</think>{\"ok\":true}"
+        } else {
+            "{\"ok\":true}"
+        };
+        let prefill = MockVllmRsServer::spawn().await;
+        let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            frames: Some(frames(&model, output)),
+            ..Default::default()
+        })
+        .await;
+        let prepared = frontend
+            .prepare(serde_json::from_value(value).unwrap())
+            .await
+            .unwrap();
+        let handoff = frontend
+            .prefill(
+                &prefill.grpc_url,
+                &prepared,
+                "reasoning-json".into(),
+                &json!({}),
+            )
+            .await
+            .unwrap();
+        let response = frontend
+            .dispatch_decode(&decode.grpc_url, prepared, "reasoning-json".into(), handoff)
+            .await;
+        assert_eq!(response.status(), 200);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(body["choices"][0]["message"]["content"], "{\"ok\":true}");
+        for captured in [prefill.captured(), decode.captured()] {
+            let gate = captured[0]
+                .engine_reasoning_gate
+                .as_ref()
+                .expect("explicit answer constraints need the rendered thinking mode");
+            assert_eq!(
+                gate.reasoning_ended, None,
+                "the engine must infer the prompt's reasoning boundary"
+            );
+            let kwargs = vllm_router_rs::backend::convert::proto_struct_to_json(
+                gate.chat_template_kwargs.as_ref().unwrap(),
+            );
+            assert_eq!(kwargs["reasoning_effort"], "high");
+            assert_eq!(kwargs["enable_thinking"], thinking);
+            assert!(captured[0]
+                .decoding
+                .as_ref()
+                .unwrap()
+                .structured_output
+                .is_some());
+        }
+    }
+}

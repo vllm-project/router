@@ -8,9 +8,10 @@ use anyhow::{bail, Result};
 use serde_json::Value;
 use vllm_chat::{
     load_model_backends, ChatContent, ChatMessage, ChatOptions, ChatRequest, ChatRole, ChatTool,
-    ChatToolChoice, GenerationPromptMode, LoadModelBackendsOptions, LoadedModelBackends,
-    ReasoningEffort, ResolvedToolContext, SamplingParams,
+    ChatToolChoice, EffortValue, GenerationPromptMode, LoadModelBackendsOptions,
+    LoadedModelBackends, ResolvedToolContext, SamplingParams,
 };
+use vllm_text::backend::hf::{load_model_config, ResolvedModelFiles};
 use vllm_text::{Prompt, TextDecodeOptions};
 
 use super::encode_cache::{FrontendCache, PromptEncoder};
@@ -22,10 +23,20 @@ pub use vllm_chat::ChatMessage as UpstreamChatMessage;
 pub use vllm_tokenizer::DynTokenizer;
 pub use vllm_tokenizer::IncrementalDecoder as IncrementalDecoderTrait;
 
+/// Encoded prompt and metadata from the same upstream rendering.
+pub struct TokenizedChat {
+    pub token_ids: Arc<[u32]>,
+    pub cached_tokens: usize,
+    pub template_ms: f64,
+    pub encode_ms: f64,
+    pub effective_template_kwargs: HashMap<String, Value>,
+}
+
 #[derive(Clone)]
 pub struct VllmFrontend {
     backends: Arc<LoadedModelBackends>,
     encoder: PromptEncoder,
+    uses_harmony: bool,
 }
 
 impl VllmFrontend {
@@ -44,6 +55,11 @@ impl VllmFrontend {
             },
         )
         .await?;
+        // The trait-object backend does not expose its parser mode. Read the
+        // cached config once, using the same resolver as the upstream backend.
+        let files = ResolvedModelFiles::new(model_id, None).await?;
+        let uses_harmony =
+            load_model_config(files.config_path.as_deref())?.model_type() == Some("gpt_oss");
         let cache = if cache.is_some() {
             match deterministic_model(model_id).await {
                 Ok(true) => cache,
@@ -82,6 +98,7 @@ impl VllmFrontend {
         Ok(Self {
             backends: Arc::new(backends),
             encoder,
+            uses_harmony,
         })
     }
 
@@ -97,11 +114,35 @@ impl VllmFrontend {
             .default_temperature)
     }
 
-    /// Returns IDs, cached token count, template ms and encode ms.
-    pub fn chat_tokenize_timed(
+    /// Build request-local parsing state. Never cache or share it across attempts.
+    pub(crate) fn chat_output_processor(
         &self,
-        request: &ChatRequest,
-    ) -> vllm_chat::Result<(Arc<[u32]>, usize, f64, f64)> {
+        request: &mut ChatRequest,
+    ) -> vllm_chat::Result<vllm_chat::DynChatOutputProcessor> {
+        if self.uses_harmony {
+            return Err(vllm_chat::Error::ParserDisabled { kind: "Harmony" });
+        }
+        let model_id = self.backends.text_backend.model_id();
+        if request.chat_options.reasoning_effort.is_some()
+            && self.backends.chat_backend.reasoning_parser_name().is_none()
+        {
+            // The upstream optional reasoning parser otherwise silently falls
+            // back to plain text. Do not claim reasoning support in that case.
+            return Err(vllm_chat::Error::ParserUnavailableForModel {
+                kind: "reasoning",
+                model_id: model_id.to_owned(),
+            });
+        }
+        self.backends.chat_backend.new_chat_output_processor(
+            request,
+            vllm_chat::NewChatOutputProcessorOptions {
+                tool_strict_level: None,
+            },
+        )
+    }
+
+    /// Render once, retaining the effective kwargs used by the engine reasoning gate.
+    pub fn chat_tokenize_timed(&self, request: &ChatRequest) -> vllm_chat::Result<TokenizedChat> {
         let t0 = Instant::now();
         let rendered = self.backends.chat_backend.chat_renderer().render(request)?;
         let template_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -115,7 +156,13 @@ impl VllmFrontend {
             )
             .map_err(|error| vllm_chat::Error::ChatTemplate(error.to_string()))?;
         let encode_ms = t1.elapsed().as_secs_f64() * 1000.0;
-        Ok((encoded.ids, encoded.cached_tokens, template_ms, encode_ms))
+        Ok(TokenizedChat {
+            token_ids: encoded.ids,
+            cached_tokens: encoded.cached_tokens,
+            template_ms,
+            encode_ms,
+            effective_template_kwargs: rendered.effective_template_kwargs,
+        })
     }
 
     /// Encode one plain-text `/v1/completions` prompt through the same
@@ -149,10 +196,10 @@ pub struct OpenAiChatRequest {
     pub tools: Vec<ChatTool>,
     pub tool_choice: Option<ChatToolChoice>,
     pub parallel_tool_calls: bool,
-    pub reasoning_effort: Option<ReasoningEffort>,
+    pub reasoning_effort: Option<EffortValue>,
     pub response_format: Option<Value>,
     pub add_special_tokens: bool,
-    pub documents: Option<Vec<Value>>,
+    pub documents: Option<Vec<vllm_chat::ChatDocument>>,
     pub priority: i32,
     pub cache_salt: Option<String>,
     pub data_parallel_rank: Option<u32>,
@@ -160,7 +207,7 @@ pub struct OpenAiChatRequest {
 }
 
 pub fn chat_request_from_openai(input: OpenAiChatRequest) -> Result<ChatRequest> {
-    // Keep this lowering aligned with vLLM 0.30
+    // Keep this lowering aligned with vLLM 0.35
     // server/routes/openai/chat_completions/convert.rs::prepare_chat_request.
     // That function is pub(super) and route-owned, so importing it would
     // require vllm-server. Replace this adapter if upstream exposes a public,
@@ -199,6 +246,7 @@ pub fn chat_request_from_openai(input: OpenAiChatRequest) -> Result<ChatRequest>
         tool_context,
         decode_options: TextDecodeOptions::default(),
         intermediate: true,
+        return_prompt_text: false,
         prompt_truncation: None,
         priority: input.priority,
         documents: input.documents,

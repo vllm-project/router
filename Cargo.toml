@@ -40,8 +40,9 @@ dashmap = "6.1.0"
 scc = "3.8.8"
 http = "1.1.0"
 mime = "0.3"
-tokio = { version = "1.42.0", features = ["full"] }
+tokio = { version = "1.54.1", features = ["full"] }
 async-trait = "0.1"
+async-stream = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = [
     "env-filter",
@@ -103,16 +104,19 @@ async-channel = "2"
 tonic = { version = "0.14", features = ["transport"] }
 tonic-health = "0.14"
 tonic-prost = "0.14"
-vllm-proto = "0.2"
+vllm-proto = "0.6"
 prost = "0.14"
 # `kv_transfer_params` is a protobuf `Struct`.
 prost-types = "0.14"
 # Rust crates in the vLLM tree (not pip). Unpublished on crates.io; Cargo
 # finds the package by name under rust/src/. Override with a path patch
 # to a local checkout if you already have the rust workspace.
-vllm-chat = { git = "https://github.com/vllm-project/vllm", tag = "v0.30.0" }
-vllm-tokenizer = { git = "https://github.com/vllm-project/vllm", tag = "v0.30.0" }
-vllm-text = { git = "https://github.com/vllm-project/vllm", tag = "v0.30.0" }
+vllm-chat = { git = "https://github.com/vllm-project/vllm", tag = "v0.35.0" }
+vllm-parser = { git = "https://github.com/vllm-project/vllm", tag = "v0.35.0" }
+xgrammar-structural-tag = "0.5.1"
+semver = "1"
+vllm-tokenizer = { git = "https://github.com/vllm-project/vllm", tag = "v0.35.0" }
+vllm-text = { git = "https://github.com/vllm-project/vllm", tag = "v0.35.0" }
 
 [features]
 # Every Rust test file is gated on these. `cargo test` compiles a group
@@ -124,7 +128,7 @@ ready = []
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)', 'cfg(coverage_nightly)'] }
 
 [dev-dependencies]
-tokio = { version = "1.42.0", features = ["test-util"] }
+tokio = { version = "1.54.1", features = ["test-util"] }
 libc = "0.2"
 criterion = { version = "0.5", features = ["html_reports"] }
 tower = { version = "0.5", features = ["util"] }
@@ -196,6 +200,10 @@ path = "tests/rust/grpc_frontend_bench.rs"
 [[test]]
 name = "grpc_frontend_l0"
 path = "tests/rust/grpc_frontend_l0.rs"
+
+[[test]]
+name = "grpc_chat_output"
+path = "tests/rust/grpc_chat_output.rs"
 
 [[test]]
 name = "grpc_frontend_l1"
@@ -347,3 +355,7 @@ codegen-units = 1
 [profile.dev-opt]
 inherits = "dev"
 opt-level = 1
+
+# Match the parser dependency override required by the pinned vLLM release.
+[patch.crates-io]
+pcre2 = { git = "https://github.com/vllm-project/rust-pcre2", rev = "bb2f377c9f919c881860c210fad8375945c90d43" }
