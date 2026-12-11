@@ -140,6 +140,7 @@ mod tests {
             false,
             &mut receiver,
             b"topic",
+            &super::super::liveness::SourceAge::new("test", 0, "inproc://transport-test"),
             |frames, _topic| {
                 received.push(frames);
                 false
@@ -434,6 +435,7 @@ pub(super) async fn while_connected<T>(
     watch: bool,
     sub: &mut ReadableSocket,
     topic: &[u8],
+    age: &super::liveness::SourceAge,
     mut queue_live: impl FnMut(Vec<Vec<u8>>, &[u8]) -> bool,
 ) -> io::Result<ReplayPoll<T>> {
     tokio::pin!(replay);
@@ -449,7 +451,7 @@ pub(super) async fn while_connected<T>(
             }
             _ = tokio::time::sleep(Duration::from_millis(1)) => {
                 for _ in 0..64 {
-                    let frames = match sub.socket().recv_multipart(zmq::DONTWAIT) {
+                    let frames = match age.recv(sub.socket(), topic) {
                         Ok(frames) => frames,
                         Err(zmq::Error::EAGAIN) => break,
                         Err(error) => return Err(io::Error::other(error)),

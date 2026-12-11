@@ -223,6 +223,19 @@ In P/D, use `--pd-kv-events` for the live address. List publishers, replay addre
 
 Router placement metrics estimate reuse from KV events. Worker metrics report actual cache hits.
 
+The Router serves Prometheus metrics on a dedicated listener at `http://127.0.0.1:29000/metrics` by default. Configure its address with `--prometheus-host` and `--prometheus-port`. The following metrics help diagnose a publisher whose cache view stops advancing.
+
+| Metric | What it tells you |
+| --- | --- |
+| `vllm_router_kv_source_last_event_age_seconds{source}` | Time since Router last read a matching live frame from the socket, or since the subscriber started. A rejected live frame still refreshes it. |
+| `vllm_router_kv_batch_rejections_total{reason}` | Batches rejected before event admission, grouped by decode error or rank mismatch. |
+| `vllm_router_kv_events_total{event_type,status}` | Admitted store, remove, and clear events, including replay. An event that rejects a batch is counted once per attempt. |
+| `vllm_router_kv_event_warnings_total{kind}` | Duplicate non-device stores, unknown removals, capacity rejections, and stale sequence observations. |
+| `vllm_router_kv_index_requests_total{op="lookup",result}` | Index lookups and their hit or miss outcome. |
+| `vllm_router_kv_index_request_duration_seconds{op}` | Duration of index lookups and shared prefix probes that fall back to per-rank lookups. |
+
+The event and batch counters are totals per Router instance. For an age series such as `source="3"`, find the latest `assigned KV source age metric` message with `metric_slot=3` in that instance's info log. It contains the worker instance ID, DP rank, and publisher endpoint. Slots can be reused, and an inactive slot reports `NaN`.
+
 Use an idle pool with one scored worker and a fresh token-ID prompt. Set `SERVED_MODEL` to the ID returned by `/v1/models`. Set `WORKER_HTTP_URL` to the worker's HTTP metrics address, using Prefill for P/D. The example uses a 129-token prompt for a full-attention worker with 16-token blocks. Choose `PROMPT_TOKENS` above the cache-hit alignment for your layout and leave room for one output token.
 
 Start Router with `RUST_LOG=info,vllm_router_rs::kv_index=debug`. After the warm-up, wait for `kv_index live sequence advanced` or `kv_index replay sequence advanced` in the Router log before pressing Enter.

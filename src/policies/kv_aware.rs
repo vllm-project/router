@@ -1698,6 +1698,7 @@ impl KvAwarePolicy {
             if tokens.is_empty() {
                 return Vec::new();
             }
+            let start = binding.cache_key.as_ref().map(|_| Instant::now());
             let evidence_start = hashes.placement.as_ref().map(Vec::len);
             let mut hits = binding.matches.matches_with_cache(
                 tokens,
@@ -1715,6 +1716,12 @@ impl KvAwarePolicy {
                     .unwrap_or_default();
                 // Each lookup must prove its own hits before they enter the memo.
                 hits.retain(|hit| evidence.iter().any(|proof| proof.target() == &hit.target));
+            }
+            if let Some(start) = start {
+                crate::metrics::RouterMetrics::record_kv_index_lookup(
+                    !hits.is_empty(),
+                    start.elapsed(),
+                );
             }
             lookups.record(if hit_count != hits.len() {
                 "unevidenced"
@@ -2231,7 +2238,8 @@ impl KvAwarePolicy {
                     else {
                         return false;
                     };
-                    shared.confirms_miss(tokens, &mut query_cache.hashes)
+                    let start = Instant::now();
+                    let confirmed = shared.confirms_miss(tokens, &mut query_cache.hashes)
                         && bindings.iter().zip(&prompts).all(|(binding, prompts)| {
                             binding
                                 .shared_prefix
@@ -2240,7 +2248,17 @@ impl KvAwarePolicy {
                                 && prompts
                                     .single()
                                     .is_some_and(|ids| std::ptr::eq(tokens, ids) || tokens == ids)
-                        })
+                        });
+                    let elapsed = start.elapsed();
+                    if confirmed {
+                        crate::metrics::RouterMetrics::record_kv_index_lookup(false, elapsed);
+                    } else {
+                        crate::metrics::RouterMetrics::record_kv_index_duration(
+                            "shared_prefix_probe_fallback",
+                            elapsed,
+                        );
+                    }
+                    confirmed
                 })
         } else {
             None
@@ -3025,6 +3043,25 @@ mod tests {
             );
             provider
         };
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let metrics = recorder.handle();
+        let assert_samples = |lookups, fallback_probes| {
+            let text = metrics.render();
+            for (op, count) in [
+                ("lookup", lookups),
+                ("shared_prefix_probe_fallback", fallback_probes),
+            ] {
+                let prefix =
+                    format!(r#"vllm_router_kv_index_request_duration_seconds_count{{op="{op}"}} "#);
+                let actual: u64 = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix(&prefix))
+                    .map(|value| value.parse().unwrap())
+                    .unwrap_or(0);
+                assert_eq!(actual, count, "op={op}");
+            }
+        };
         let first = register(workers[0].as_ref(), &domain);
         let second = register(workers[1].as_ref(), &domain);
         let tokens = [42; 33];
@@ -3051,6 +3088,13 @@ mod tests {
         assert!(cold.grouped.iter().all(Vec::is_empty));
         assert_eq!(first.1.load(Ordering::Relaxed), 0);
         assert_eq!(second.1.load(Ordering::Relaxed), 0);
+        assert_samples(1, 0);
+
+        // Prediction observation forces rank lookups. Scope those samples
+        // separately from the fast-path counters checked by assert_samples.
+        let prediction_recorder =
+            metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let observe = || metrics::with_local_recorder(&prediction_recorder, || plan(&inputs, true));
         let prediction_for = |plan: &SelectionPlan, position: usize| {
             let candidates = policy.candidate_views(&workers, plan);
             let params = CostParams {
@@ -3060,7 +3104,7 @@ mod tests {
             let prefix = prefix_estimate(&candidates[position], &params);
             plan.prediction_at(position, Some(&prefix))
         };
-        let cold = plan(&inputs, true);
+        let cold = observe();
         for (position, (binding, worker)) in cold.bindings.iter().zip(&workers).enumerate() {
             let prediction = prediction_for(&cold, position).unwrap();
             assert_eq!(prediction.target(), &binding.target);
@@ -3068,7 +3112,9 @@ mod tests {
             assert_eq!(prediction.cached_tokens(), Some(0));
         }
         warm_full(&second.0, 0, &tokens[..32]);
-        let warm = plan(&inputs, true);
+        assert!(!plan(&inputs, false).grouped[1].is_empty());
+        assert_samples(3, 1);
+        let warm = observe();
         assert!(!warm.grouped[1].is_empty());
         assert_eq!(prediction_for(&warm, 1).unwrap().cached_tokens(), Some(32));
 
@@ -3078,6 +3124,7 @@ mod tests {
             Arc::from([vec![7; tokens.len()]]),
         );
         assert!(!plan(&different, false).grouped[1].is_empty());
+        assert_samples(5, 2);
 
         // A separate index can have the same policy key and still hold
         // different pages. A miss on the first index must not mask this hit.
@@ -3089,6 +3136,7 @@ mod tests {
         let plan = plan(&inputs, false);
         assert!(plan.grouped[0].is_empty());
         assert!(!plan.grouped[1].is_empty());
+        assert_samples(7, 3);
     }
 
     #[test]
@@ -5051,6 +5099,8 @@ mod tests {
         }
         let prompts = [vec![1, 2, 3, 4]];
         for shared in [false, true] {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let _guard = metrics::set_default_local_recorder(&recorder);
             if shared {
                 policy.register_worker(
                     workers[1].as_ref(),
@@ -5130,14 +5180,26 @@ mod tests {
                 [None, expected_cached],
                 "shared={shared}: Prefill predictions must not leak across providers"
             );
+            let expected_calls = [3, if shared { 0 } else { 3 }];
             assert_eq!(
                 [
                     first.calls.load(Ordering::Relaxed) - calls_before[0],
                     second.calls.load(Ordering::Relaxed) - calls_before[1],
                 ],
-                [3, if shared { 0 } else { 3 }],
+                expected_calls,
                 "each request-local memo reuses only the same provider Arc"
             );
+            let scrape = recorder.handle().render();
+            let lookups: usize = scrape
+                .lines()
+                .filter(|line| line.starts_with("vllm_router_kv_index_requests_total{"))
+                .map(|line| line.rsplit_once(' ').unwrap().1.parse::<usize>().unwrap())
+                .sum();
+            assert_eq!(lookups, expected_calls.iter().sum::<usize>());
+            let samples = format!(
+                "vllm_router_kv_index_request_duration_seconds_count{{op=\"lookup\"}} {lookups}"
+            );
+            assert!(scrape.lines().any(|line| line == samples));
             assert_eq!(
                 policy.load.sample(&receipt.decision.target),
                 LoadSample::default()
@@ -5287,10 +5349,17 @@ mod tests {
             });
             let rendered = recorder.handle().render();
             let unevidenced = "vllm_router_kv_placement_lookups_total{result=\"unevidenced\"}";
+            let indexed_hits = r#"vllm_router_kv_index_requests_total{op="lookup",result="hit"}"#;
+            let indexed_misses =
+                r#"vllm_router_kv_index_requests_total{op="lookup",result="miss"}"#;
             if reserve_prefill {
                 assert!(rendered.contains(&format!("{unevidenced} 1")));
+                assert!(rendered.contains(&format!("{indexed_hits} 1")));
+                assert!(rendered.contains(&format!("{indexed_misses} 1")));
             } else {
                 assert!(!rendered.contains(unevidenced));
+                assert!(rendered.contains(&format!("{indexed_hits} 2")));
+                assert!(!rendered.contains(indexed_misses));
             }
             assert_eq!(receipt.new_prefill_tokens, expected);
             assert_eq!(receipt.slot.is_some(), reserve_prefill);
