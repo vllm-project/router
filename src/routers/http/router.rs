@@ -3315,18 +3315,18 @@ impl Router {
 
         match self
             .client
-            .get(format!("{}/get_load", worker_url))
+            .get(super::worker_load::worker_load_url(worker_url))
             .send()
             .await
         {
             Ok(res) if res.status().is_success() => match res.bytes().await {
-                Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    Ok(data) => data
-                        .get("load")
-                        .and_then(|v| v.as_i64())
-                        .map(|v| v as isize),
-                    Err(e) => {
-                        debug!("Failed to parse load response from {}: {}", worker_url, e);
+                Ok(bytes) => match super::worker_load::parse_worker_load(&bytes) {
+                    Some(load) => Some(load),
+                    None => {
+                        debug!(
+                            "Failed to parse load response from {}: missing server_load",
+                            worker_url
+                        );
                         None
                     }
                 },
@@ -3371,7 +3371,9 @@ impl Router {
             }
 
             if !loads.is_empty() {
-                // Update policy with new loads
+                // An all-zero poll is tracking disabled, not a real sample.
+                // Publish an empty map so selection keeps the local counter.
+                let loads = super::worker_load::loads_for_policy(loads);
                 policy.update_loads(&loads);
 
                 // Send to watchers
@@ -3398,15 +3400,19 @@ impl Router {
             worker_url
         };
 
-        match client.get(format!("{}/get_load", worker_url)).send().await {
+        match client
+            .get(super::worker_load::worker_load_url(worker_url))
+            .send()
+            .await
+        {
             Ok(res) if res.status().is_success() => match res.bytes().await {
-                Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    Ok(data) => data
-                        .get("load")
-                        .and_then(|v| v.as_i64())
-                        .map(|v| v as isize),
-                    Err(e) => {
-                        debug!("Failed to parse load response from {}: {}", worker_url, e);
+                Ok(bytes) => match super::worker_load::parse_worker_load(&bytes) {
+                    Some(load) => Some(load),
+                    None => {
+                        debug!(
+                            "Failed to parse load response from {}: missing server_load",
+                            worker_url
+                        );
                         None
                     }
                 },

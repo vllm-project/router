@@ -19,3 +19,4 @@ mod usage_merge;
 mod usage_stream;
 pub mod vllm_pd_router;
 pub mod vllm_service_discovery;
+mod worker_load;

@@ -282,7 +282,7 @@ The info endpoints behave as in colocated gRPC mode: `/v1/models`,
 worker's gRPC control service, and `/health_generate` returns `501`.
 `/flush_cache` also returns `501`, because vLLM's gRPC control service has no
 cache reset. `power_of_two` uses the router's own in-flight counts, since
-`grpc://` workers serve no HTTP `/get_load`.
+`grpc://` workers serve no HTTP `/load`.
 
 `--prefill-policy kv_aware` and `cache_aware` score the token ids the router
 sends P, so gRPC P/D needs no HTTP `/tokenize`. KV event sources come from

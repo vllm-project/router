@@ -11,7 +11,7 @@ pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 @pytest.mark.integration
 def test_power_of_two_prefers_less_loaded(mock_worker_manager, router_manager):
     # Start two workers: one slow (higher inflight), one fast
-    # Router monitors /get_load and Power-of-Two uses cached loads to choose
+    # Router monitors /load and Power-of-Two uses cached loads to choose
     # Start one slow and one fast worker using the fixture factory
     procs_slow, urls_slow, ids_slow = mock_worker_manager.start_workers(
         n=1, args=["--latency-ms", "200"]

@@ -97,9 +97,10 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
     }
 
     fn tracks_request_load(&self) -> bool {
-        // `/get_load` is the steady-state source. Until that cache is filled
-        // (gRPC workers never expose it), selection falls back to the local
-        // in-flight counter, which only moves when the router tracks load.
+        // A positive `/load` sample is the steady-state source. An all-zero
+        // poll is what vLLM returns with server-load tracking disabled, and
+        // the monitor leaves this cache empty so selection uses the local
+        // in-flight counter. gRPC workers never expose `/load`.
         true
     }
 
@@ -194,6 +195,44 @@ mod tests {
 
         // Worker2 should be selected significantly more often
         assert!(w2_selected > 35); // Should win most of the time
+    }
+
+    #[test]
+    fn empty_cache_keeps_the_local_counter() {
+        let policy = PowerOfTwoPolicy::new();
+        let busy = BasicWorker::new("http://busy:8000".to_string(), WorkerType::Regular);
+        for _ in 0..50 {
+            busy.increment_load();
+        }
+        let idle = BasicWorker::new("http://idle:8000".to_string(), WorkerType::Regular);
+        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(busy), Arc::new(idle)];
+
+        // What the monitor publishes for an all-zero /load poll.
+        policy.update_loads(&HashMap::new());
+
+        for _ in 0..20 {
+            assert_eq!(policy.select_worker(&workers, None), Some(1));
+        }
+    }
+
+    #[test]
+    fn cached_zero_beats_a_positive_server_load() {
+        let policy = PowerOfTwoPolicy::new();
+        let idle = BasicWorker::new("http://idle:8000".to_string(), WorkerType::Regular);
+        for _ in 0..50 {
+            idle.increment_load();
+        }
+        let busy = BasicWorker::new("http://busy:8000".to_string(), WorkerType::Regular);
+        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(idle), Arc::new(busy)];
+
+        let mut loads = HashMap::new();
+        loads.insert("http://idle:8000".to_string(), 0);
+        loads.insert("http://busy:8000".to_string(), 4);
+        policy.update_loads(&loads);
+
+        for _ in 0..20 {
+            assert_eq!(policy.select_worker(&workers, None), Some(0));
+        }
     }
 
     #[test]
