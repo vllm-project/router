@@ -44,10 +44,16 @@ async fn mooncake_pool_access_comes_only_from_the_matching_operator_layout() {
     .unwrap()
     .regular;
     let (mut supervisor, _) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
+    supervisor.static_sources = sources;
     let layout = plain_full_layout("model", "boot", 16);
+    let key = CacheKey {
+        model: "model".into(),
+        block_size: 16,
+    };
     let attach = |supervisor: &KvIndexSupervisor, worker, rank| {
-        supervisor.mooncake.attach(
-            &sources,
+        let index = supervisor.installed.acquire_identity(&key);
+        let binding = supervisor.attach_mooncake(
+            &key,
             &layout,
             worker,
             full_binding(
@@ -56,9 +62,11 @@ async fn mooncake_pool_access_comes_only_from_the_matching_operator_layout() {
                     dp_rank: rank,
                 },
                 16,
-            ),
-            &supervisor.ctx,
-        )
+            )
+            .with_shared_index(index),
+        );
+        supervisor.installed.release_identity(&key);
+        binding
     };
 
     let worker = "http://worker:8000";
@@ -241,21 +249,66 @@ fn mooncake_pool_chunks_must_align_to_the_verified_rank_layout() {
     assert!(!binding.accepts_pool(&access));
 }
 
-#[test]
-fn mooncake_pool_index_survives_the_last_worker_and_is_released_on_shutdown() {
-    let (supervisor, _) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
+#[tokio::test(start_paused = true)]
+async fn mooncake_pool_index_survives_brief_idle_periods_and_then_expires() {
+    use crate::kv_index::source::test_support::full_binding;
+
+    let (mut supervisor, _) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
+    let publisher = supervisor.ctx.socket(zmq::PUB).unwrap();
+    publisher.bind("tcp://127.0.0.1:*").unwrap();
+    supervisor.set_mooncake_endpoint(Some(publisher.get_last_endpoint().unwrap().unwrap()));
     let key = CacheKey {
         model: "model".into(),
         block_size: 16,
     };
-    let index = supervisor.installed.acquire_identity(&key);
-    supervisor.mooncake.pin(&key, &index, &supervisor.installed);
-    supervisor.mooncake.pin(&key, &index, &supervisor.installed);
-    // Removing the only worker must leave the Store's index domain available.
-    supervisor.installed.release_identity(&key);
-    let later_worker_index = supervisor.installed.acquire_identity(&key);
-    assert!(Arc::ptr_eq(&index, &later_worker_index));
-    supervisor.installed.release_identity(&key);
+    let mut layout = plain_full_layout("model", "boot", 16);
+    layout.ranks[0].mooncake_store = Some(full_attention_pool("store:50051", "tenant", 0, 16));
+    let attach = || {
+        let index = supervisor.installed.acquire_identity(&key);
+        let binding = supervisor.attach_mooncake(
+            &key,
+            &layout,
+            "http://worker:8000",
+            full_binding(
+                crate::kv_index::RoutableTarget {
+                    instance_id: "worker".into(),
+                    dp_rank: 0,
+                },
+                16,
+            )
+            .with_shared_index(index),
+        );
+        supervisor.installed.release_identity(&key);
+        binding
+    };
+    async fn tick(seconds: u64) {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::task::yield_now().await;
+    }
+
+    let initial = attach();
+    let index = initial.index.clone();
+    let owner = initial.pool_access[0].owner.clone();
+    tick(61).await;
+    assert!(supervisor.installed.indexers.contains_key(&key));
+    drop(initial);
+    tick(1).await;
+    tick(30).await;
+
+    let replacement = attach();
+    assert!(Arc::ptr_eq(&index, &replacement.index));
+    assert_eq!(owner, replacement.pool_access[0].owner);
+    drop(replacement);
+    tick(1).await;
+    tick(30).await;
+    assert!(supervisor.installed.indexers.contains_key(&key));
+    tick(31).await;
+    assert!(!supervisor.installed.indexers.contains_key(&key));
+
+    let later = attach();
+    assert!(!Arc::ptr_eq(&index, &later.index));
+    assert_ne!(owner, later.pool_access[0].owner);
+    drop(later);
     supervisor.shutdown();
     assert!(!supervisor.installed.indexers.contains_key(&key));
 }
@@ -317,7 +370,7 @@ async fn mooncake_pool_proof_expires_with_the_worker_layout() {
     access.backend_id = "pool".into();
     let adapter = MooncakeKvEventAdapter::start(&endpoint, context.clone(), [&access]).unwrap();
     let pool = adapter
-        .register(access, rank.index.clone(), None, 32)
+        .register(access, rank.index.clone(), None, 32, None)
         .unwrap();
     let tokens = [42; 17];
     let keys = rank.keys.generate_block_keys(&tokens[..16]);

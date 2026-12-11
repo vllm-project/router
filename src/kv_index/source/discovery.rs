@@ -21,6 +21,7 @@ use crate::kv_index::{IngestionSignal, SourceId};
 
 mod lifecycle;
 mod mooncake;
+pub(super) use mooncake::StoreIndexPin;
 mod observer;
 mod probe;
 mod reconcile;

@@ -1,12 +1,12 @@
 //! Attach Store pools to verified worker ranks and retain their shared indexes.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 use tracing::{info, warn};
 
-use super::{split_worker_rank, CacheKey, InstalledWorkers};
+use super::{split_worker_rank, CacheKey, InstalledWorkers, KvIndexSupervisor};
 use crate::config::StaticKvEventSources;
 use crate::kv_index::source::events::mooncake_store::MooncakeKvEventAdapter;
 use crate::kv_index::{
@@ -17,27 +17,50 @@ use crate::kv_index::{
 pub(super) struct MooncakeRegistry {
     pub(super) endpoint: Option<String>,
     adapter: Mutex<Option<Arc<MooncakeKvEventAdapter>>>,
-    pins: Mutex<HashSet<CacheKey>>,
 }
 
-impl MooncakeRegistry {
-    pub(super) fn attach(
+/// Retain an index identity until its Store projection is retired.
+pub(in crate::kv_index) struct StoreIndexPin {
+    installed: Weak<InstalledWorkers>,
+    key: CacheKey,
+}
+
+impl StoreIndexPin {
+    fn new(installed: &Arc<InstalledWorkers>, key: &CacheKey, index: &Arc<KvBlockIndexer>) -> Self {
+        let pinned = installed.acquire_identity(key);
+        debug_assert!(Arc::ptr_eq(&pinned, index));
+        Self {
+            installed: Arc::downgrade(installed),
+            key: key.clone(),
+        }
+    }
+}
+
+impl Drop for StoreIndexPin {
+    fn drop(&mut self) {
+        if let Some(installed) = self.installed.upgrade() {
+            installed.release_identity(&self.key);
+        }
+    }
+}
+
+impl KvIndexSupervisor {
+    pub(super) fn attach_mooncake(
         &self,
-        sources: &HashMap<String, StaticKvEventSources>,
+        key: &CacheKey,
         capabilities: &CacheCapabilities,
         worker_url: &str,
         mut binding: SourceBinding,
-        ctx: &Arc<zmq::Context>,
     ) -> SourceBinding {
-        let Some(endpoint) = self.endpoint.as_deref() else {
+        let Some(endpoint) = self.mooncake.endpoint.as_deref() else {
             return binding;
         };
         let rank = binding.target.dp_rank;
-        let mut pools = Self::operator_pools(sources, worker_url, rank);
+        let mut pools = MooncakeRegistry::operator_pools(&self.static_sources, worker_url, rank);
         if pools.is_empty() {
             if let Some(access) = capabilities
                 .rank_capability(rank)
-                .and_then(Self::reported_access)
+                .and_then(MooncakeRegistry::reported_access)
             {
                 pools.push(MooncakePoolConfig {
                     namespace: None,
@@ -67,13 +90,15 @@ impl MooncakeRegistry {
                 );
             }
             let shared = self
-                .adapter(endpoint, ctx, sources, capabilities)
+                .mooncake
+                .adapter(endpoint, &self.ctx, &self.static_sources, capabilities)
                 .and_then(|adapter| {
                     adapter.register(
                         pool.access,
                         binding.index.clone(),
                         pool.namespace,
                         binding.max_entries,
+                        Some(StoreIndexPin::new(&self.installed, key, &binding.index)),
                     )
                 });
             match shared {
@@ -86,7 +111,9 @@ impl MooncakeRegistry {
         }
         binding
     }
+}
 
+impl MooncakeRegistry {
     /// The event publisher's configured backend ID must name the worker's
     /// data Master. Arbitrary backend aliases require an operator declaration.
     fn reported_access(rank: &crate::kv_index::RankCapability) -> Option<&PoolAccess> {
@@ -138,23 +165,7 @@ impl MooncakeRegistry {
         Ok(adapter)
     }
 
-    /// Store sources can remain live after the last worker using an identity.
-    pub(super) fn pin(
-        &self,
-        key: &CacheKey,
-        index: &Arc<KvBlockIndexer>,
-        installed: &InstalledWorkers,
-    ) {
-        if self.pins.lock().insert(key.clone()) {
-            let pinned = installed.acquire_identity(key);
-            debug_assert!(Arc::ptr_eq(&pinned, index));
-        }
-    }
-
-    pub(super) fn clear(&self, installed: &InstalledWorkers) {
+    pub(super) fn clear(&self) {
         *self.adapter.lock() = None;
-        for key in self.pins.lock().drain() {
-            installed.release_identity(&key);
-        }
     }
 }

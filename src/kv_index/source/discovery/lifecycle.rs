@@ -680,7 +680,7 @@ impl KvIndexSupervisor {
         for (_url, subs) in workers.drain() {
             self.installed.retire_worker(subs);
         }
-        self.mooncake.clear(&self.installed);
+        self.mooncake.clear();
         self.lifecycles.lock().clear();
         drop(workers);
         info!("kv_index supervisor shut down");
