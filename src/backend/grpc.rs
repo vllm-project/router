@@ -67,8 +67,9 @@ where
             // decision alive until the cached channel closes, also on reconnect.
             tokio::spawn(future);
         } else {
-            // Match the locked hyper-util executor's tracing-enabled behavior
-            // for ordinary logs when request OTel observation is disabled.
+            // kube-client enables hyper-util/tracing in the unified dependency
+            // graph. Its TokioExecutor inherits the span even when Router OTel
+            // is off, so preserve that behavior for ordinary logs.
             tokio::spawn(future.in_current_span());
         }
     }

@@ -19,7 +19,7 @@ impl<T> Drop for AbortOnDrop<T> {
 pub(crate) async fn send_request(
     request: reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, reqwest::Error> {
-    if !crate::otel_trace::is_otel_enabled() {
+    if !crate::otel_trace::is_otel_enabled() || Span::current().is_none() {
         return request.send().await;
     }
     // RequestBuilder::send also performs synchronous setup, so construct its

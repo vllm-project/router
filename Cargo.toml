@@ -1,6 +1,6 @@
 [package]
 name = "vllm_router_rs"
-version = "0.1.17"
+version = "0.1.18"
 edition = "2021"
 
 [lib]
@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 axum = { version = "0.8.4", features = ["macros", "ws", "tracing"] }
-hyper = { version = "=1.11.1", default-features = false }
+hyper = { version = "1", default-features = false }
 tower = { version = "0.5", features = ["full"] }
 tower-http = { version = "0.6", features = [
     "trace",
@@ -125,6 +125,7 @@ ready = []
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)', 'cfg(coverage_nightly)'] }
 
 [dev-dependencies]
+tokio = { version = "1.42.0", features = ["test-util"] }
 libc = "0.2"
 criterion = { version = "0.5", features = ["html_reports"] }
 tower = { version = "0.5", features = ["util"] }

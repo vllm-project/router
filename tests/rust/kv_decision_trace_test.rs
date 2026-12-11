@@ -46,8 +46,7 @@ type HttpCalls = Arc<Mutex<Vec<(Value, String)>>>;
 #[test]
 fn external_selection_can_attach_its_explicit_decision_receipt() {
     use vllm_router_rs::kv_decision::{
-        KvDecisionOutcome, KvDecisionPolicy, KvDecisionReceipt, KvDecisionSourceState,
-        KvDecisionStage, KvDecisionTrace,
+        KvDecisionOutcome, KvDecisionReceipt, KvDecisionStage, KvDecisionTrace,
     };
     use vllm_router_rs::kv_index::RoutableTarget;
     use vllm_router_rs::policies::{CostComponents, CostDecision, KvSelectionReceipt};
@@ -62,14 +61,14 @@ fn external_selection_can_attach_its_explicit_decision_receipt() {
         .unwrap();
     let new_prefill_tokens = input_tokens - credited;
     let facts = KvDecisionReceipt {
-        policy: KvDecisionPolicy::KvAware,
+        policy: "kv_aware",
         stage: KvDecisionStage::Regular,
         outcome: KvDecisionOutcome::PrefixCost,
         credited_tokens: Some(credited),
         new_prefill_tokens: Some(new_prefill_tokens),
         limiting_group: None,
         target_index: worker_index,
-        source_state: KvDecisionSourceState::Unavailable,
+        source_state: "unavailable",
         overhead_micros: 17,
     };
     let trace = KvDecisionTrace::new(facts);
@@ -350,8 +349,7 @@ fn attribute<'a>(span: &'a SpanData, key: &str) -> &'a OtelValue {
 
 fn assert_numeric_export_boundaries(exporter: &InMemorySpanExporter) {
     use vllm_router_rs::kv_decision::{
-        KvDecisionOutcome, KvDecisionPolicy, KvDecisionReceipt, KvDecisionSourceState,
-        KvDecisionStage, KvDecisionTrace,
+        KvDecisionOutcome, KvDecisionReceipt, KvDecisionStage, KvDecisionTrace,
     };
 
     let export = |facts: KvDecisionReceipt| {
@@ -376,14 +374,14 @@ fn assert_numeric_export_boundaries(exporter: &InMemorySpanExporter) {
         span
     };
     let zero = KvDecisionReceipt {
-        policy: KvDecisionPolicy::KvAware,
+        policy: "kv_aware",
         stage: KvDecisionStage::Regular,
         outcome: KvDecisionOutcome::NoReusablePrefix,
         credited_tokens: Some(0),
         new_prefill_tokens: Some(0),
         limiting_group: Some(0),
         target_index: 0,
-        source_state: KvDecisionSourceState::Unavailable,
+        source_state: "unavailable",
         overhead_micros: 0,
     };
     let signed_max = u64::try_from(i64::MAX).unwrap();

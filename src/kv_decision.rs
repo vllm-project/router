@@ -7,12 +7,6 @@ use tracing::{field::Empty, info_span, Span};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum KvDecisionPolicy {
-    KvAware,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum KvDecisionStage {
     Regular,
     Prefill,
@@ -118,27 +112,20 @@ impl KvDecisionOutcome {
     }
 }
 
-/// No source recovery state is inferred from a hit or a verified cache identity.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum KvDecisionSourceState {
-    #[default]
-    Unavailable,
-}
-
 /// The application field contract shared by traces and future log consumers.
 /// `None` means unavailable or inapplicable, and is distinct from measured zero.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct KvDecisionReceipt {
-    pub policy: KvDecisionPolicy,
+    /// Always `kv_aware`; this receipt only observes the KV policy.
+    pub policy: &'static str,
     pub stage: KvDecisionStage,
     pub outcome: KvDecisionOutcome,
     pub credited_tokens: Option<u64>,
     pub new_prefill_tokens: Option<u64>,
     pub limiting_group: Option<u32>,
     pub target_index: usize,
-    pub source_state: KvDecisionSourceState,
+    /// `unavailable` until the provider exposes authoritative recovery state.
+    pub source_state: &'static str,
     pub overhead_micros: u64,
 }
 
@@ -160,14 +147,14 @@ impl KvDecisionReceipt {
             outcome = KvDecisionOutcome::NoReusablePrefix;
         }
         Self {
-            policy: KvDecisionPolicy::KvAware,
+            policy: "kv_aware",
             stage,
             outcome,
             credited_tokens,
             new_prefill_tokens,
             limiting_group: None,
             target_index,
-            source_state: KvDecisionSourceState::Unavailable,
+            source_state: "unavailable",
             overhead_micros: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
         }
     }
@@ -185,8 +172,11 @@ impl KvDecisionTrace {
     /// Observe an explicitly supplied decision, creating its span only when
     /// OTel is enabled. This does not select a worker, query placement, or
     /// reserve load. The caller owns the decision facts; this factory does not
-    /// verify their provenance or replace unavailable values with defaults.
-    pub fn new(receipt: KvDecisionReceipt) -> Self {
+    /// verify their provenance or replace unavailable numeric values with defaults.
+    /// Policy and source state retain this producer's fixed string values.
+    pub fn new(mut receipt: KvDecisionReceipt) -> Self {
+        receipt.policy = "kv_aware";
+        receipt.source_state = "unavailable";
         let span = if crate::otel_trace::is_otel_enabled() {
             let span = info_span!(
                 target: "otel_trace",
@@ -308,9 +298,6 @@ mod tests {
         );
         assert_eq!(zero.outcome, KvDecisionOutcome::NoReusablePrefix);
         assert_eq!(serde_json::to_value(zero).unwrap()["credited_tokens"], 0);
-        let mut expanded = json;
-        expanded["prompt"] = "forbidden".into();
-        assert!(serde_json::from_value::<KvDecisionReceipt>(expanded).is_err());
     }
 
     #[test]
@@ -319,5 +306,23 @@ mod tests {
             KvDecisionOutcome::from_reason("http://private-worker/prompt"),
             KvDecisionOutcome::PreparationUnavailable
         );
+    }
+
+    #[test]
+    fn trace_factory_keeps_fixed_labels_in_the_exported_receipt() {
+        let mut receipt = KvDecisionReceipt::new(
+            KvDecisionStage::Prefill,
+            KvDecisionOutcome::MissingTokens,
+            0,
+            None,
+            Some(8),
+            std::time::Instant::now(),
+        );
+        receipt.policy = "caller_policy";
+        receipt.source_state = "caller_state";
+        let receipt = KvDecisionTrace::new(receipt).receipt;
+        assert_eq!(receipt.policy, "kv_aware");
+        assert_eq!(receipt.source_state, "unavailable");
+        assert_eq!(receipt.new_prefill_tokens, Some(8));
     }
 }

@@ -154,7 +154,7 @@ impl PlacementMatch {
     }
 }
 
-/// Trust evidence for a hit, carried to the routing commit boundary.
+/// Trust evidence for a placement lookup, carried to the routing commit boundary.
 pub(crate) struct PlacementEvidence {
     snapshot: PlacementSnapshot,
     control: Arc<StreamControl>,
@@ -284,8 +284,24 @@ impl SourceBinding {
         // Events, ownership and history are bound to one rank. A hit computed
         // from another rank's stream is never evidence for this one.
         let prompt_cap = self.reusable_prompt_cap(tokens.len());
-        if block_size == 0 || dp_rank != self.target.dp_rank || prompt_cap < block_size as usize {
+        if block_size == 0 || dp_rank != self.target.dp_rank {
             return (None, false);
+        }
+        let track_misses = cache.track_misses;
+        if prompt_cap < block_size as usize {
+            if !track_misses {
+                return (None, false);
+            }
+            let (view, available) =
+                self.observed_page_snapshot(lora_name, tokens, cache.stop_at_gap, cache);
+            return (
+                view.filter(|_| track_misses)
+                    .map(|(_, snapshot)| PlacementMatch {
+                        hits: Vec::new(),
+                        snapshot,
+                    }),
+                available,
+            );
         }
         if self.plain_attention_match() {
             let (view, available) =
@@ -308,7 +324,7 @@ impl SourceBinding {
                 return (None, false);
             }
             return (
-                (!hits.is_empty()).then_some(PlacementMatch { hits, snapshot }),
+                (track_misses || !hits.is_empty()).then_some(PlacementMatch { hits, snapshot }),
                 true,
             );
         }
@@ -321,7 +337,13 @@ impl SourceBinding {
         };
         let tokens = align_down(tokens, block_size);
         if tokens == 0 {
-            return (None, true);
+            return (
+                track_misses.then_some(PlacementMatch {
+                    hits: Vec::new(),
+                    snapshot,
+                }),
+                true,
+            );
         }
         let Ok(blocks) = u32::try_from(tokens / u64::from(block_size)) else {
             return (None, false);
@@ -332,7 +354,10 @@ impl SourceBinding {
             Some(PlacementMatch {
                 hits: vec![TierMatch {
                     target: self.target.clone(),
-                    tier,
+                    tier: match tier {
+                        Some(tier) => tier,
+                        None => return (None, true),
+                    },
                     segments: vec![(0, blocks)],
                 }],
                 snapshot,
@@ -366,6 +391,7 @@ impl Hash for PromptKey<'_> {
 #[derive(Default)]
 pub struct RequestHashCache<'a> {
     pub(crate) placement: Option<Vec<PlacementEvidence>>,
+    pub(crate) track_misses: bool,
     /// Lower bound used only for the initial trust check within this routing stage.
     pub(crate) first_trust_check: Option<std::time::Instant>,
     /// A single candidate reads its own source snapshot without collecting other ranks.

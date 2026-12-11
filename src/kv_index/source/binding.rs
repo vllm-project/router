@@ -44,7 +44,7 @@ use crate::config::KvConnector;
 use crate::kv_index::layout::valid_groups;
 use crate::kv_index::layout::{
     align_down, common_block_alignment, AlignedTailDrop, CacheGroup, DenseLookup, GroupRule,
-    TailDrop,
+    PrefillBackoff, TailDrop,
 };
 use crate::kv_index::request_hash::BlockKeyGenerator;
 use crate::kv_index::storage::source_transaction::{StreamControl, StreamPhase, StreamState};
@@ -70,7 +70,8 @@ pub struct SourceBinding {
     aligned_tail_drop: Option<AlignedTailDrop>,
     dense_lookups: Vec<DenseLookup>,
     tail_proof_within_cap: bool,
-    prefill_truncates_prompt: bool,
+    reported_prefill_backoff: Option<PrefillBackoff>,
+    prefill_backoff: PrefillBackoff,
     nixl_decode_alignment: Option<u32>,
     /// LoRA adapters this worker serves, as `(name, path)`. The engine seeds an
     /// adapter's chain with both, so a layout that does not declare an adapter
@@ -151,7 +152,8 @@ impl SourceBinding {
             aligned_tail_drop: None,
             dense_lookups: Vec::new(),
             tail_proof_within_cap: false,
-            prefill_truncates_prompt: false,
+            reported_prefill_backoff: None,
+            prefill_backoff: PrefillBackoff::default(),
             nixl_decode_alignment: None,
             adapters: Vec::new(),
             max_entries,
@@ -243,6 +245,10 @@ impl SourceBinding {
         nixl_truncates_replay: bool,
         truncates_compressed: Option<bool>,
     ) -> Self {
+        if let Some(backoff) = connector.and(self.reported_prefill_backoff) {
+            self.prefill_backoff = backoff;
+            return self;
+        }
         let has_checkpoint = self
             .groups
             .iter()
@@ -251,7 +257,7 @@ impl SourceBinding {
             .groups
             .iter()
             .any(|group| matches!(group.kind, GroupRule::CompressedFullAttention { .. }));
-        self.prefill_truncates_prompt = match connector {
+        let truncates_prompt = match connector {
             Some(KvConnector::Nixl) => {
                 // The pull handoff can forward parameters for a different engine connector.
                 has_checkpoint
@@ -275,12 +281,35 @@ impl SourceBinding {
             }
             _ => false,
         };
+        self.prefill_backoff = PrefillBackoff {
+            min_tokens: u32::from(truncates_prompt),
+            checkpoint_alignment_tokens: None,
+        };
         self
     }
 
     pub(in crate::kv_index) fn reusable_prompt_cap(&self, len: usize) -> usize {
-        // Prefill can remove the last token before looking up the prefix.
-        len.saturating_sub(1 + usize::from(self.prefill_truncates_prompt))
+        let min_backoff = self.prefill_backoff.min_tokens as usize;
+        if len <= min_backoff {
+            // NIXL skips truncation when it would remove the whole prompt.
+            return len.saturating_sub(1);
+        }
+        let shortened = len - min_backoff;
+        let reserved = self.keys.lookahead_tokens().max(1);
+        let Some(alignment) = self.prefill_backoff.checkpoint_alignment_tokens else {
+            return shortened.saturating_sub(if min_backoff == 0 { 1 } else { reserved });
+        };
+        let checkpoint = align_down(
+            shortened.saturating_add(1).saturating_sub(reserved) as u64,
+            alignment.get(),
+        ) as usize;
+        // The connector cuts to this checkpoint, then cache lookup reserves logits.
+        let prefill_len = if checkpoint > 0 {
+            checkpoint
+        } else {
+            shortened
+        };
+        prefill_len.saturating_sub(reserved)
     }
 
     pub(in crate::kv_index::source) fn with_tail_proof_limit(
@@ -469,6 +498,13 @@ impl CacheCapabilities {
         binding.aligned_tail_drop = layout.aligned_tail_drop;
         binding.dense_lookups = layout.dense_lookups;
         if let Some(rank) = self.rank_capability(source.dp_rank) {
+            binding.reported_prefill_backoff = rank.prefill_backoff.or_else(|| {
+                rank.prefill_truncates_prompt
+                    .map(|truncates_prompt| PrefillBackoff {
+                        min_tokens: u32::from(truncates_prompt),
+                        checkpoint_alignment_tokens: None,
+                    })
+            });
             binding.strict_event_block_size = rank.has_plain_full_attention_shape();
             if layout.partial_hash_hits
                 && layout.replay_tokens == 0
@@ -545,6 +581,7 @@ impl SourceBinding {
                 && group.kind == GroupRule::FullAttention
                 && group.block_size as usize == self.keys.block_size(),
         });
+        let track_misses = cache.track_misses;
         let (prepared, evidence) =
             cache.pages(tokens, &self.keys, adapter, &self.index, queries.clone());
         if let Some(matched) = PageEvidence::unchanged_groups(
@@ -554,19 +591,22 @@ impl SourceBinding {
             prepared,
             queries.clone().map(|query| evidence.get(&query)),
         ) {
-            return match matched {
-                PageMatch::Miss => (None, false),
-                PageMatch::Hit(claims, version) => (
-                    Some((
-                        claims,
-                        PlacementSnapshot {
-                            version,
-                            generation,
-                        },
-                    )),
-                    true,
-                ),
-            };
+            match matched {
+                PageMatch::Miss if !track_misses => return (None, false),
+                PageMatch::Miss => {}
+                PageMatch::Hit(claims, version) => {
+                    return (
+                        Some((
+                            claims,
+                            PlacementSnapshot {
+                                version,
+                                generation,
+                            },
+                        )),
+                        true,
+                    );
+                }
+            }
         }
         // Borrow unchanged evidence. Refresh all required groups together
         // when the source changed since collection.
@@ -596,7 +636,15 @@ impl SourceBinding {
                                 &prepared[..width],
                             )
                         {
-                            return None;
+                            return track_misses.then(|| {
+                                (
+                                    SmallVec::new(),
+                                    PlacementSnapshot {
+                                        version: view.source_version(),
+                                        generation: state.reset_generation,
+                                    },
+                                )
+                            });
                         }
                     }
                 }
@@ -629,8 +677,10 @@ impl SourceBinding {
         max_reusable_tokens: usize,
         cache: &mut RequestHashCache<'a>,
     ) -> Option<(u64, StorageTier, PlacementSnapshot)> {
-        self.observed_credit_parts(namespace, tokens, max_reusable_tokens, cache)
-            .0
+        let (tokens, tier, snapshot) = self
+            .observed_credit_parts(namespace, tokens, max_reusable_tokens, cache)
+            .0?;
+        Some((tokens, tier?, snapshot))
     }
 
     pub(in crate::kv_index) fn observed_credit_parts<'a>(
@@ -639,7 +689,7 @@ impl SourceBinding {
         tokens: &'a [u32],
         max_reusable_tokens: usize,
         cache: &mut RequestHashCache<'a>,
-    ) -> (Option<(u64, StorageTier, PlacementSnapshot)>, bool) {
+    ) -> (Option<(u64, Option<StorageTier>, PlacementSnapshot)>, bool) {
         let replay_tokens = if cache.count_replay_pages {
             0
         } else {
@@ -653,7 +703,8 @@ impl SourceBinding {
             .iter()
             .all(|pages| pages.prefix_len == 0 && pages.tail.is_empty())
         {
-            return (None, self.snapshot_is_current(&snapshot));
+            let available = self.snapshot_is_current(&snapshot);
+            return (available.then_some((0, None, snapshot)), available);
         }
         let (credited, tier) = crate::kv_index::layout::credit_from_pages(
             &self.groups,
@@ -670,15 +721,15 @@ impl SourceBinding {
                 dense_lookups: &self.dense_lookups,
             },
         );
-        let Some(tier) = tier else {
-            return (None, self.snapshot_is_current(&snapshot));
-        };
         if u32::try_from(credited / self.keys.block_size() as u64).is_err()
             || !self.snapshot_is_current(&snapshot)
         {
             return (None, false);
         }
-        (Some((credited, tier, snapshot)), true)
+        (
+            Some((if tier.is_some() { credited } else { 0 }, tier, snapshot)),
+            true,
+        )
     }
     pub(in crate::kv_index) fn snapshot_is_current(&self, snapshot: &PlacementSnapshot) -> bool {
         snapshot.is_current(&self.control, self.binding.as_ref())
