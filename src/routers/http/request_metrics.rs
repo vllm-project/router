@@ -1,4 +1,4 @@
-//! Request metrics scoped to one HTTP inference request, outside retry attempts.
+//! Request metrics scoped to one HTTP inference request, outside retry and P/D attempts.
 
 use std::{
     future::{poll_fn, Future},
@@ -29,6 +29,7 @@ use super::response_metrics::{Observer, Usage};
 pub(super) enum Phase {
     Queued,
     Routing,
+    Prefill,
     Decode,
     Streaming,
 }
@@ -38,6 +39,7 @@ impl Phase {
         match self {
             Self::Queued => "queued",
             Self::Routing => "routing",
+            Self::Prefill => "prefill",
             Self::Decode => "decode",
             Self::Streaming => "streaming",
         }
@@ -46,11 +48,13 @@ impl Phase {
 
 struct RequestState {
     phase: Phase,
+    prefill_pending: bool,
     model: Option<(String, Gauge)>,
     upstream_completed: bool,
     stream: bool,
     echo: bool,
     preprocess: Option<StageTimer>,
+    handoff_pending: Option<PendingHandoff>,
 }
 
 impl RequestState {
@@ -62,7 +66,14 @@ impl RequestState {
         if let Some((_, gauge)) = self.model.take() {
             gauge.decrement(1);
             if !self.upstream_completed {
-                counter!("vllm_router_requests_cancelled_total", "stage" => self.phase.label())
+                // When both P/D legs are outstanding, P gates the response
+                // and wins over D. Once P finishes, D owns the wait.
+                let stage = if self.prefill_pending {
+                    Phase::Prefill
+                } else {
+                    self.phase
+                };
+                counter!("vllm_router_requests_cancelled_total", "stage" => stage.label())
                     .increment(1);
             }
         }
@@ -77,6 +88,8 @@ tokio::task_local! {
 pub(super) enum Stage {
     Preprocess,
     Route,
+    PrefillDispatch,
+    DecodeDispatch,
 }
 
 impl Stage {
@@ -84,6 +97,8 @@ impl Stage {
         match self {
             Self::Preprocess => "preprocess",
             Self::Route => "route",
+            Self::PrefillDispatch => "prefill_dispatch",
+            Self::DecodeDispatch => "decode_dispatch",
         }
     }
 }
@@ -215,6 +230,142 @@ pub(super) fn end_preprocess() {
     let _ = REQUEST.try_with(|request| request.lock().preprocess.take());
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Handoff {
+    Ok,
+    Rejected,
+    Timeout,
+    Failed,
+}
+
+#[derive(Clone, Copy)]
+enum PendingHandoff {
+    Outcome,
+    FailureOnly,
+}
+
+impl Handoff {
+    fn record(self) {
+        let result = match self {
+            Self::Ok => "ok",
+            Self::Rejected => "rejected",
+            Self::Timeout => "timeout",
+            Self::Failed => "failed",
+        };
+        counter!("vllm_router_pd_handoff_total", "result" => result).increment(1);
+    }
+
+    pub(super) fn observed(self) {
+        let _ = REQUEST.try_with(|request| {
+            let mut state = request.lock();
+            if state.model.is_some() {
+                state.mark_upstream_completed();
+                self.record();
+            }
+        });
+    }
+
+    pub(super) fn http_failure(status: http::StatusCode) {
+        if let Some(failure) = Self::from_status(status) {
+            failure.observed();
+        }
+    }
+
+    pub(super) fn from_status(status: http::StatusCode) -> Option<Self> {
+        (!status.is_success()).then(|| {
+            if matches!(
+                status,
+                http::StatusCode::REQUEST_TIMEOUT | http::StatusCode::GATEWAY_TIMEOUT
+            ) {
+                Self::Timeout
+            } else if status.is_client_error() {
+                Self::Rejected
+            } else {
+                Self::Failed
+            }
+        })
+    }
+
+    pub(super) fn from_error(error: &(dyn std::error::Error + 'static)) -> Self {
+        let mut source = Some(error);
+        while let Some(error) = source {
+            if error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)
+            {
+                return Self::Timeout;
+            }
+            source = error.source();
+        }
+        Self::Failed
+    }
+
+    pub(super) fn pending(verified_envelope: bool) {
+        Self::pending_after_prefill(verified_envelope, true);
+    }
+
+    pub(super) fn pending_after_prefill(verified_envelope: bool, prefill_terminal: bool) {
+        let pending = verified_envelope.then_some(if prefill_terminal {
+            PendingHandoff::Outcome
+        } else {
+            PendingHandoff::FailureOnly
+        });
+        let _ = REQUEST.try_with(|request| request.lock().handoff_pending = pending);
+    }
+
+    pub(super) fn body_failure(error: &(dyn std::error::Error + 'static)) {
+        let _ = REQUEST.try_with(|request| request.lock().handoff_pending = None);
+        Self::from_error(error).observed();
+    }
+}
+
+/// Own failure evidence through the parallel join, even if the client drops
+/// it. Prefill wins if both legs have already reported a failure.
+pub(super) struct ParallelHandoff {
+    enabled: bool,
+    prefill: Mutex<Option<Handoff>>,
+    decode: Mutex<Option<Handoff>>,
+}
+
+impl ParallelHandoff {
+    pub(super) fn new() -> Self {
+        Self {
+            enabled: active(),
+            prefill: Mutex::new(None),
+            decode: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn prefill(&self, failure: Handoff) {
+        self.observe(&self.prefill, failure);
+    }
+
+    pub(super) fn decode(&self, failure: Handoff) {
+        self.observe(&self.decode, failure);
+    }
+
+    fn observe(&self, slot: &Mutex<Option<Handoff>>, failure: Handoff) {
+        if self.enabled {
+            slot.lock().get_or_insert(failure);
+            mark_upstream_completed();
+        }
+    }
+
+    /// Dropping here records the selected failure before the response body is
+    /// observed. A later body failure must not count a second handoff.
+    pub(super) fn finish(mut self) -> bool {
+        self.prefill.get_mut().is_some() || self.decode.get_mut().is_some()
+    }
+}
+
+impl Drop for ParallelHandoff {
+    fn drop(&mut self) {
+        if let Some(failure) = self.prefill.get_mut().or(*self.decode.get_mut()) {
+            failure.record();
+        }
+    }
+}
+
 pub(super) fn phase(phase: Phase) {
     let _ = REQUEST.try_with(|request| request.lock().phase = phase);
 }
@@ -231,6 +382,10 @@ pub(super) fn retrying() {
         state.phase = Phase::Routing;
         state.upstream_completed = false;
     });
+}
+
+pub(super) fn prefill_pending(pending: bool) {
+    let _ = REQUEST.try_with(|request| request.lock().prefill_pending = pending);
 }
 
 pub(super) fn stream(stream: bool) {
@@ -373,21 +528,33 @@ async fn measure(request: Request, next: Next) -> Response {
     gauge.increment(1);
     let state = Arc::new(Mutex::new(RequestState {
         phase: Phase::Queued,
+        prefill_pending: false,
         model: Some((UNRESOLVED.into(), gauge)),
         upstream_completed: false,
         stream: false,
         echo: false,
         preprocess: None,
+        handoff_pending: None,
     }));
     let guard = RequestGuard(state.clone());
     let response = REQUEST.scope(state.clone(), next.run(request)).await;
     let (mut parts, body) = response.into_parts();
-    let (is_stream, echo, enabled) = {
+    let (is_stream, echo, enabled, handoff_pending) = {
         let mut state = state.lock();
         state.preprocess.take();
-        (state.stream, state.echo, state.model.is_some())
+        (
+            state.stream,
+            state.echo,
+            state.model.is_some(),
+            state.handoff_pending,
+        )
     };
     if !enabled || body.is_end_stream() {
+        // Hyper need not poll an empty buffered body. A successful status
+        // without any response bytes cannot complete a pending handoff.
+        if enabled && handoff_pending.is_some() && parts.status.is_success() {
+            Handoff::Failed.record();
+        }
         guard.complete();
         return Response::from_parts(parts, body);
     }
@@ -452,7 +619,9 @@ async fn measure(request: Request, next: Next) -> Response {
             started,
             route,
             evidence,
+            handoff_pending,
             remaining_bytes,
+            saw_data: false,
         }),
     )
 }
@@ -482,7 +651,9 @@ struct MeasuredBody {
     started: Instant,
     route: &'static str,
     evidence: Option<ProducerEvidence>,
+    handoff_pending: Option<PendingHandoff>,
     remaining_bytes: Option<u64>,
+    saw_data: bool,
 }
 
 impl HttpBody for MeasuredBody {
@@ -497,6 +668,9 @@ impl HttpBody for MeasuredBody {
         let result = Pin::new(&mut this.body).poll_frame(cx);
         if let Poll::Ready(frame) = &result {
             if let Some(bytes) = frame.as_ref().and_then(|f| f.as_ref().ok()?.data_ref()) {
+                if !bytes.is_empty() {
+                    this.saw_data = true;
+                }
                 this.remaining_bytes = this
                     .remaining_bytes
                     .and_then(|remaining| remaining.checked_sub(bytes.len() as u64));
@@ -520,12 +694,30 @@ impl HttpBody for MeasuredBody {
                 || this.body.is_end_stream()
                 || this.remaining_bytes == Some(0)
             {
+                if let Some(Err(error)) = frame {
+                    if this.handoff_pending.take().is_some() {
+                        Handoff::from_error(error).record();
+                    }
+                }
                 if let Some(observer) = this.observer.take().filter(|_| !failed) {
                     let usage = this
                         .evidence
                         .as_ref()
                         .and_then(|evidence| *evidence.0.usage.lock());
-                    let _ = observer.finish(this.route, usage);
+                    let observed = observer.finish(this.route, usage);
+                    match (this.handoff_pending.take(), observed) {
+                        (Some(PendingHandoff::Outcome), Some(true)) => Handoff::Ok.record(),
+                        (Some(_), Some(false)) => Handoff::Failed.record(),
+                        _ => {}
+                    }
+                } else if !failed && !super::response_metrics::supports_route(this.route) {
+                    // Non-OpenAI generation routes (/generate, /inference/v1/generate) have no
+                    // OpenAI payload observer; settle pending handoffs on clean non-empty EOF.
+                    match (this.handoff_pending.take(), this.saw_data) {
+                        (Some(PendingHandoff::Outcome), true) => Handoff::Ok.record(),
+                        (Some(_), false) => Handoff::Failed.record(),
+                        _ => {}
+                    }
                 }
                 if let Some(guard) = this.guard.take() {
                     guard.complete();
@@ -546,6 +738,13 @@ impl HttpBody for MeasuredBody {
 
 impl Drop for MeasuredBody {
     fn drop(&mut self) {
+        // The client may stop reading as soon as it sees an upstream error.
+        // EOF and transport errors already settle the pending handoff in poll_frame.
+        if self.observer.as_ref().is_some_and(Observer::failed)
+            && self.handoff_pending.take().is_some()
+        {
+            Handoff::Failed.record();
+        }
         if self.body.is_end_stream() || self.evidence.as_ref().is_some_and(ProducerEvidence::failed)
         {
             if let Some(guard) = self.guard.take() {
@@ -660,6 +859,91 @@ mod tests {
             assert!(scrape
                 .lines()
                 .any(|line| line == "vllm_router_stage_duration_seconds_count{stage=\"route\"} 1"));
+        });
+    }
+
+    #[test]
+    fn parallel_handoff_prefers_prefill_and_suppresses_cancellation() {
+        let recorder = local_recorder();
+        let handle = recorder.handle();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let gauge = gauge!("vllm_router_active_requests", "model" => "m");
+                gauge.increment(1);
+                let state = Arc::new(Mutex::new(RequestState {
+                    phase: Phase::Decode,
+                    prefill_pending: true,
+                    model: Some(("m".into(), gauge)),
+                    upstream_completed: false,
+                    stream: false,
+                    echo: false,
+                    preprocess: None,
+                    handoff_pending: None,
+                }));
+                let guard = RequestGuard(state.clone());
+                REQUEST
+                    .scope(state, async {
+                        let handoff = ParallelHandoff::new();
+                        handoff.decode(Handoff::Timeout);
+                        handoff.prefill(Handoff::Rejected);
+                        // Dropping without finish (as on client disconnect) settles once with Prefill winning.
+                        drop(handoff);
+                    })
+                    .await;
+                drop(guard);
+                let scrape = handle.render();
+                assert!(scrape
+                    .lines()
+                    .any(|line| line == "vllm_router_pd_handoff_total{result=\"rejected\"} 1"));
+                assert!(!scrape.contains("result=\"timeout\""));
+                assert!(!scrape.contains("vllm_router_requests_cancelled_total"));
+                assert!(scrape
+                    .lines()
+                    .any(|line| line == "vllm_router_active_requests{model=\"m\"} 0"));
+            })
+        });
+    }
+
+    #[test]
+    fn empty_ok_body_settles_pending_handoff_as_failed() {
+        let recorder = local_recorder();
+        let handle = recorder.handle();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let app = Router::new()
+                    .route(
+                        "/v1/completions",
+                        post(|| async {
+                            Handoff::pending(true);
+                            (StatusCode::OK, Body::empty()).into_response()
+                        }),
+                    )
+                    .layer(axum::middleware::from_fn(measure));
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/v1/completions")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let scrape = handle.render();
+                assert!(scrape
+                    .lines()
+                    .any(|line| line == "vllm_router_pd_handoff_total{result=\"failed\"} 1"));
+                assert!(!scrape.contains("vllm_router_requests_cancelled_total"));
+            })
         });
     }
 
@@ -846,6 +1130,48 @@ mod tests {
                     .lines()
                     .any(|line| line
                         == "vllm_router_output_tokens_count{route=\"/v1/completions\"} 1"));
+            })
+        });
+    }
+
+    #[test]
+    fn native_generate_route_settles_pending_handoff_on_clean_nonempty_body() {
+        let recorder = local_recorder();
+        let handle = recorder.handle();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let app = Router::new()
+                    .route(
+                        "/generate",
+                        post(|| async {
+                            Handoff::pending(true);
+                            (StatusCode::OK, r#"{"text":"hello"}"#).into_response()
+                        }),
+                    )
+                    .layer(axum::middleware::from_fn(measure));
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/generate")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let _ = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let scrape = handle.render();
+                assert!(scrape
+                    .lines()
+                    .any(|line| line == "vllm_router_pd_handoff_total{result=\"ok\"} 1"));
+                assert!(!scrape.contains("vllm_router_ttft_seconds"));
+                assert!(!scrape.contains("vllm_router_input_tokens"));
             })
         });
     }
