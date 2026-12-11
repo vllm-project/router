@@ -56,7 +56,15 @@ mod test_pd_routing {
             .with_state(push)
             .route("/d/v1/chat/completions", decode.clone())
             .route("/d/v1/responses", decode.clone())
-            .route("/d/v1/completions", decode);
+            .route("/d/v1/completions", decode)
+            .route(
+                "/d/v1/kv_transfer/reject",
+                post(|| async { axum::http::StatusCode::ACCEPTED }),
+            )
+            .route(
+                "/d/kv_transfer/reject",
+                post(|| async { axum::http::StatusCode::ACCEPTED }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -858,5 +866,834 @@ mod test_pd_routing {
                 error_msg
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_cancellation_during_prefill_sends_rejection() {
+        use axum::{
+            extract::State,
+            http::{Method, StatusCode},
+            routing::{get, post},
+            Json, Router,
+        };
+        use serde_json::{json, Value};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let rejections = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let rejections_clone = rejections.clone();
+        let decode_calls = Arc::new(AtomicUsize::new(0));
+        let decode_calls_clone = decode_calls.clone();
+        let prefill_entered = Arc::new(tokio::sync::Notify::new());
+        let prefill_entered_clone = prefill_entered.clone();
+        let prefill_release = Arc::new(tokio::sync::Notify::new());
+        let prefill_release_clone = prefill_release.clone();
+        let reject_received = Arc::new(tokio::sync::Notify::new());
+        let reject_received_clone = reject_received.clone();
+
+        async fn slow_prefill(
+            State((entered, release)): State<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        ) -> Json<Value> {
+            entered.notify_one();
+            release.notified().await;
+            json!({
+                "kv_transfer_params": {
+                    "remote_engine_id": "P-engine",
+                    "do_remote_prefill": true,
+                    "remote_block_ids": [10, 20, 30]
+                },
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 1,
+                    "total_tokens": 11
+                }
+            })
+            .into()
+        }
+
+        async fn decode_gen(
+            State(calls): State<Arc<AtomicUsize>>,
+            Json(_body): Json<Value>,
+        ) -> Json<Value> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            json!({"choices": [{"text": "answer"}]}).into()
+        }
+
+        type RejectionState = (
+            Arc<tokio::sync::Mutex<Vec<Value>>>,
+            Arc<tokio::sync::Notify>,
+        );
+
+        async fn reject_handler(
+            State((rejections, notified)): State<RejectionState>,
+            Json(body): Json<Value>,
+        ) -> StatusCode {
+            rejections.lock().await.push(body);
+            notified.notify_one();
+            StatusCode::ACCEPTED
+        }
+
+        let app = Router::new()
+            .route("/p/health", get(|| async { "ok" }))
+            .route("/d/health", get(|| async { "ok" }))
+            .route(
+                "/p/v1/chat/completions",
+                post(slow_prefill).with_state((prefill_entered_clone, prefill_release_clone)),
+            )
+            .route(
+                "/d/v1/chat/completions",
+                post(decode_gen).with_state(decode_calls_clone),
+            )
+            .route(
+                "/d/v1/kv_transfer/reject",
+                post(reject_handler).with_state((rejections_clone, reject_received_clone)),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let config = RouterConfig {
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![(format!("{base}/p"), None)],
+                decode_urls: vec![format!("{base}/d")],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            policy: PolicyConfig::Random,
+            kv_connector: vllm_router_rs::config::KvConnector::Nixl,
+            disable_retries: true,
+            disable_circuit_breaker: true,
+            worker_startup_timeout_secs: 5,
+            ..RouterConfig::default()
+        };
+
+        let app_context = vllm_router_rs::server::AppContext::new(
+            config.clone(),
+            reqwest::Client::new(),
+            64,
+            None,
+            vec![],
+        )
+        .unwrap();
+        let router = Arc::new(
+            RouterFactory::create_router(&std::sync::Arc::new(app_context))
+                .await
+                .unwrap(),
+        );
+
+        let request = json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 16,
+            "stream": false
+        });
+
+        let req_router = router.clone();
+        let req_handle = tokio::spawn(async move {
+            req_router
+                .route_transparent(None, "/v1/chat/completions", &Method::POST, request)
+                .await
+        });
+
+        // Wait deterministically until mock Prefill handler has actually started
+        tokio::time::timeout(Duration::from_secs(5), prefill_entered.notified())
+            .await
+            .expect("Prefill handler did not start in time");
+
+        // Downstream client disconnects while Prefill is held in-flight
+        req_handle.abort();
+        let _ = req_handle.await;
+
+        // Release held Prefill response so background collection task completes and fires rejection
+        prefill_release.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(5), reject_received.notified())
+            .await
+            .expect("Rejection notification was not received in time");
+
+        // Verify Decode never received a generation POST
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 0);
+
+        // Verify Decode companion endpoint received the rejection notification with HTTP 202
+        let recorded = rejections.lock().await;
+        assert_eq!(
+            recorded.len(),
+            1,
+            "Expected exactly 1 rejection notification"
+        );
+        assert_eq!(recorded[0]["kv_transfer_params"]["do_remote_prefill"], true);
+        assert_eq!(
+            recorded[0]["kv_transfer_params"]["remote_engine_id"],
+            "P-engine"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_cancellation_during_prefill_explicit_false_skips_rejection() {
+        use axum::{
+            extract::State,
+            http::{Method, StatusCode},
+            routing::{get, post},
+            Json, Router,
+        };
+        use serde_json::{json, Value};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let rejections = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let rejections_clone = rejections.clone();
+        let decode_calls = Arc::new(AtomicUsize::new(0));
+        let decode_calls_clone = decode_calls.clone();
+        let prefill_entered = Arc::new(tokio::sync::Notify::new());
+        let prefill_entered_clone = prefill_entered.clone();
+        let prefill_release = Arc::new(tokio::sync::Notify::new());
+        let prefill_release_clone = prefill_release.clone();
+
+        async fn prefill_without_remote(
+            State((entered, release)): State<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        ) -> Json<Value> {
+            entered.notify_one();
+            release.notified().await;
+            json!({
+                "kv_transfer_params": {
+                    "remote_engine_id": "P-engine",
+                    "do_remote_prefill": false
+                },
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 1,
+                    "total_tokens": 11
+                }
+            })
+            .into()
+        }
+
+        async fn decode_gen(
+            State(calls): State<Arc<AtomicUsize>>,
+            Json(_body): Json<Value>,
+        ) -> Json<Value> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            json!({"choices": [{"text": "answer"}]}).into()
+        }
+
+        async fn reject_handler(
+            State(rejections): State<Arc<tokio::sync::Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> StatusCode {
+            rejections.lock().await.push(body);
+            StatusCode::ACCEPTED
+        }
+
+        let app = Router::new()
+            .route("/p/health", get(|| async { "ok" }))
+            .route("/d/health", get(|| async { "ok" }))
+            .route(
+                "/p/v1/chat/completions",
+                post(prefill_without_remote)
+                    .with_state((prefill_entered_clone, prefill_release_clone)),
+            )
+            .route(
+                "/d/v1/chat/completions",
+                post(decode_gen).with_state(decode_calls_clone),
+            )
+            .route(
+                "/d/v1/kv_transfer/reject",
+                post(reject_handler).with_state(rejections_clone),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let config = RouterConfig {
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![(format!("{base}/p"), None)],
+                decode_urls: vec![format!("{base}/d")],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            policy: PolicyConfig::Random,
+            kv_connector: vllm_router_rs::config::KvConnector::Nixl,
+            disable_retries: true,
+            disable_circuit_breaker: true,
+            worker_startup_timeout_secs: 5,
+            ..RouterConfig::default()
+        };
+
+        let app_context = vllm_router_rs::server::AppContext::new(
+            config.clone(),
+            reqwest::Client::new(),
+            64,
+            None,
+            vec![],
+        )
+        .unwrap();
+        let router = Arc::new(
+            RouterFactory::create_router(&std::sync::Arc::new(app_context))
+                .await
+                .unwrap(),
+        );
+
+        let request = json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 16,
+            "stream": false
+        });
+
+        let req_router = router.clone();
+        let req_handle = tokio::spawn(async move {
+            req_router
+                .route_transparent(None, "/v1/chat/completions", &Method::POST, request)
+                .await
+        });
+
+        // Wait deterministically until mock Prefill handler has actually started
+        tokio::time::timeout(Duration::from_secs(5), prefill_entered.notified())
+            .await
+            .expect("Prefill handler did not start in time");
+
+        // Downstream client disconnects while Prefill is held in-flight
+        req_handle.abort();
+        let _ = req_handle.await;
+
+        // Release held Prefill response so background collection task completes
+        prefill_release.notify_one();
+
+        // Give the background prefill collection task time to complete processing
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Verify Decode never received a generation POST
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 0);
+
+        // Verify NO rejection notification was sent because do_remote_prefill was false
+        let recorded = rejections.lock().await;
+        assert_eq!(
+            recorded.len(),
+            0,
+            "Rejection should not be sent when do_remote_prefill is false"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_prefill_invalid_json_with_transfer_id_fires_rejection() {
+        use axum::{
+            body::Body,
+            extract::State,
+            http::{Method, StatusCode},
+            routing::{get, post},
+            Json, Router,
+        };
+        use serde_json::{json, Value};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let rejections = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let rejections_clone = rejections.clone();
+        let decode_calls = Arc::new(AtomicUsize::new(0));
+        let decode_calls_clone = decode_calls.clone();
+
+        async fn prefill_invalid_json() -> (StatusCode, axum::response::Response) {
+            (
+                StatusCode::OK,
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Body::from("not-valid-json-response"))
+                    .unwrap(),
+            )
+        }
+
+        async fn decode_gen(
+            State(calls): State<Arc<AtomicUsize>>,
+            Json(_body): Json<Value>,
+        ) -> Json<Value> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            json!({"choices": [{"text": "answer"}]}).into()
+        }
+
+        async fn reject_handler(
+            State(rejections): State<Arc<tokio::sync::Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> StatusCode {
+            rejections.lock().await.push(body);
+            StatusCode::ACCEPTED
+        }
+
+        let app = Router::new()
+            .route("/p/health", get(|| async { "ok" }))
+            .route("/d/health", get(|| async { "ok" }))
+            .route("/p/v1/chat/completions", post(prefill_invalid_json))
+            .route(
+                "/d/v1/chat/completions",
+                post(decode_gen).with_state(decode_calls_clone),
+            )
+            .route(
+                "/d/v1/kv_transfer/reject",
+                post(reject_handler).with_state(rejections_clone),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let config = RouterConfig {
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![(format!("{base}/p"), None)],
+                decode_urls: vec![format!("{base}/d")],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            policy: PolicyConfig::Random,
+            kv_connector: vllm_router_rs::config::KvConnector::Mooncake,
+            disable_retries: true,
+            disable_circuit_breaker: true,
+            worker_startup_timeout_secs: 5,
+            ..RouterConfig::default()
+        };
+
+        let app_context = vllm_router_rs::server::AppContext::new(
+            config.clone(),
+            reqwest::Client::new(),
+            64,
+            None,
+            vec![],
+        )
+        .unwrap();
+        let router = RouterFactory::create_router(&std::sync::Arc::new(app_context))
+            .await
+            .unwrap();
+
+        let request = json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 16,
+            "stream": false
+        });
+
+        // Request fails during prefill JSON parsing
+        let response = router
+            .route_transparent(None, "/v1/chat/completions", &Method::POST, request)
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+
+        // Verify Decode never received generation POST
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 0);
+
+        // Verify rejection was sent using the known Mooncake transfer_id despite invalid JSON
+        let recorded = rejections.lock().await;
+        assert_eq!(
+            recorded.len(),
+            1,
+            "Rejection must be sent for Mooncake transfer_id on invalid JSON prefill response"
+        );
+        assert_eq!(recorded[0]["kv_transfer_params"]["do_remote_prefill"], true);
+        assert!(recorded[0]["kv_transfer_params"]["transfer_id"].is_string());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_prefill_2xx_body_read_failure_with_transfer_id_fires_rejection() {
+        use axum::{
+            body::Body,
+            extract::State,
+            http::{Method, StatusCode},
+            routing::{get, post},
+            Json, Router,
+        };
+        use serde_json::{json, Value};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let rejections = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let rejections_clone = rejections.clone();
+        let decode_calls = Arc::new(AtomicUsize::new(0));
+        let decode_calls_clone = decode_calls.clone();
+
+        // Prefill server responds with HTTP 200 headers,
+        // but stream aborts with error so read_prefill_body fails.
+        async fn prefill_truncated_body() -> axum::response::Response {
+            let chunks: Vec<std::io::Result<bytes::Bytes>> = vec![
+                Ok(bytes::Bytes::from("start")),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "premature stream EOF",
+                )),
+            ];
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Body::from_stream(futures_util::stream::iter(chunks)))
+                .unwrap()
+        }
+
+        async fn decode_gen(
+            State(calls): State<Arc<AtomicUsize>>,
+            Json(_body): Json<Value>,
+        ) -> Json<Value> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            json!({"choices": [{"text": "answer"}]}).into()
+        }
+
+        async fn reject_handler(
+            State(rejections): State<Arc<tokio::sync::Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> StatusCode {
+            rejections.lock().await.push(body);
+            StatusCode::ACCEPTED
+        }
+
+        let app = Router::new()
+            .route("/p/health", get(|| async { "ok" }))
+            .route("/d/health", get(|| async { "ok" }))
+            .route("/p/v1/chat/completions", post(prefill_truncated_body))
+            .route(
+                "/d/v1/chat/completions",
+                post(decode_gen).with_state(decode_calls_clone),
+            )
+            .route(
+                "/d/v1/kv_transfer/reject",
+                post(reject_handler).with_state(rejections_clone),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let config = RouterConfig {
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![(format!("{base}/p"), None)],
+                decode_urls: vec![format!("{base}/d")],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            policy: PolicyConfig::Random,
+            kv_connector: vllm_router_rs::config::KvConnector::Mooncake,
+            disable_retries: true,
+            disable_circuit_breaker: true,
+            worker_startup_timeout_secs: 5,
+            ..RouterConfig::default()
+        };
+
+        let app_context = vllm_router_rs::server::AppContext::new(
+            config.clone(),
+            reqwest::Client::new(),
+            64,
+            None,
+            vec![],
+        )
+        .unwrap();
+        let router = RouterFactory::create_router(&std::sync::Arc::new(app_context))
+            .await
+            .unwrap();
+
+        let request = json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 16,
+            "stream": false
+        });
+
+        // Request fails during prefill body read
+        let response = router
+            .route_transparent(None, "/v1/chat/completions", &Method::POST, request)
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+
+        // Verify Decode never received generation POST
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 0);
+
+        // Guard dropped on prefill body error must fire rejection to companion decode endpoint
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        let recorded = rejections.lock().await;
+        assert_eq!(
+            recorded.len(),
+            1,
+            "Rejection must be fired when prefill 2xx body read fails"
+        );
+        assert_eq!(recorded[0]["kv_transfer_params"]["do_remote_prefill"], true);
+        assert!(recorded[0]["kv_transfer_params"]["transfer_id"].is_string());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_explicit_false_followed_by_decode_non_2xx_skips_rejection() {
+        use axum::{
+            extract::State,
+            http::{Method, StatusCode},
+            routing::{get, post},
+            Json, Router,
+        };
+        use serde_json::{json, Value};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let rejections = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let rejections_clone = rejections.clone();
+        let decode_calls = Arc::new(AtomicUsize::new(0));
+        let decode_calls_clone = decode_calls.clone();
+
+        async fn prefill_explicit_false() -> Json<Value> {
+            json!({
+                "kv_transfer_params": {
+                    "remote_engine_id": "P-engine",
+                    "do_remote_prefill": false
+                },
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 1,
+                    "total_tokens": 11
+                }
+            })
+            .into()
+        }
+
+        async fn decode_rejects_503(
+            State(calls): State<Arc<AtomicUsize>>,
+            Json(_body): Json<Value>,
+        ) -> (StatusCode, Json<Value>) {
+            calls.fetch_add(1, Ordering::SeqCst);
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "decode overloaded"})),
+            )
+        }
+
+        async fn reject_handler(
+            State(rejections): State<Arc<tokio::sync::Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> StatusCode {
+            rejections.lock().await.push(body);
+            StatusCode::ACCEPTED
+        }
+
+        let app = Router::new()
+            .route("/p/health", get(|| async { "ok" }))
+            .route("/d/health", get(|| async { "ok" }))
+            .route("/p/v1/chat/completions", post(prefill_explicit_false))
+            .route(
+                "/d/v1/chat/completions",
+                post(decode_rejects_503).with_state(decode_calls_clone),
+            )
+            .route(
+                "/d/v1/kv_transfer/reject",
+                post(reject_handler).with_state(rejections_clone),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let config = RouterConfig {
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![(format!("{base}/p"), None)],
+                decode_urls: vec![format!("{base}/d")],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            policy: PolicyConfig::Random,
+            kv_connector: vllm_router_rs::config::KvConnector::Nixl,
+            disable_retries: true,
+            disable_circuit_breaker: true,
+            worker_startup_timeout_secs: 5,
+            ..RouterConfig::default()
+        };
+
+        let app_context = vllm_router_rs::server::AppContext::new(
+            config.clone(),
+            reqwest::Client::new(),
+            64,
+            None,
+            vec![],
+        )
+        .unwrap();
+        let router = RouterFactory::create_router(&std::sync::Arc::new(app_context))
+            .await
+            .unwrap();
+
+        let request = json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 16,
+            "stream": false
+        });
+
+        let response = router
+            .route_transparent(None, "/v1/chat/completions", &Method::POST, request)
+            .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 1);
+
+        // Allow any background drop task to run if one were mistakenly spawned
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let recorded = rejections.lock().await;
+        assert_eq!(
+            recorded.len(),
+            0,
+            "Rejection must NOT be sent when prefill explicitly returned do_remote_prefill: false"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_decode_non_2xx_headers_stalled_body_fires_rejection_immediately() {
+        use axum::{
+            body::Body,
+            extract::State,
+            http::{Method, StatusCode},
+            routing::{get, post},
+            Json, Router,
+        };
+        use bytes::Bytes;
+        use serde_json::{json, Value};
+        use std::{convert::Infallible, sync::Arc, task::Poll, time::Duration};
+
+        let rejections = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let rejections_clone = rejections.clone();
+        let reject_received = Arc::new(tokio::sync::Notify::new());
+        let reject_received_clone = reject_received.clone();
+
+        async fn prefill_remote_true() -> Json<Value> {
+            json!({
+                "kv_transfer_params": {
+                    "remote_engine_id": "P-engine",
+                    "do_remote_prefill": true,
+                    "remote_block_ids": [1, 2, 3]
+                },
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 1,
+                    "total_tokens": 11
+                }
+            })
+            .into()
+        }
+
+        async fn decode_503_stalled_body() -> axum::response::Response {
+            // Send 503 headers immediately, then stall the error body stream forever
+            let stream =
+                futures_util::stream::poll_fn(
+                    |_| Poll::Pending::<Option<Result<Bytes, Infallible>>>,
+                );
+            axum::response::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header("content-type", "application/json")
+                .body(Body::from_stream(stream))
+                .unwrap()
+        }
+
+        type RejectionState = (
+            Arc<tokio::sync::Mutex<Vec<Value>>>,
+            Arc<tokio::sync::Notify>,
+        );
+
+        async fn reject_handler(
+            State((rejections, notified)): State<RejectionState>,
+            Json(body): Json<Value>,
+        ) -> StatusCode {
+            rejections.lock().await.push(body);
+            notified.notify_one();
+            StatusCode::ACCEPTED
+        }
+
+        let app = Router::new()
+            .route("/p/health", get(|| async { "ok" }))
+            .route("/d/health", get(|| async { "ok" }))
+            .route("/p/v1/chat/completions", post(prefill_remote_true))
+            .route("/d/v1/chat/completions", post(decode_503_stalled_body))
+            .route(
+                "/d/v1/kv_transfer/reject",
+                post(reject_handler).with_state((rejections_clone, reject_received_clone)),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let config = RouterConfig {
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![(format!("{base}/p"), None)],
+                decode_urls: vec![format!("{base}/d")],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            policy: PolicyConfig::Random,
+            kv_connector: vllm_router_rs::config::KvConnector::Nixl,
+            disable_retries: true,
+            disable_circuit_breaker: true,
+            worker_startup_timeout_secs: 5,
+            ..RouterConfig::default()
+        };
+
+        let app_context = vllm_router_rs::server::AppContext::new(
+            config.clone(),
+            reqwest::Client::new(),
+            64,
+            None,
+            vec![],
+        )
+        .unwrap();
+        let router = Arc::new(
+            RouterFactory::create_router(&std::sync::Arc::new(app_context))
+                .await
+                .unwrap(),
+        );
+
+        let request = json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 16,
+            "stream": false
+        });
+
+        let req_router = router.clone();
+        let req_handle = tokio::spawn(async move {
+            req_router
+                .route_transparent(None, "/v1/chat/completions", &Method::POST, request)
+                .await
+        });
+
+        // Rejection must fire immediately upon receiving 503 headers, while error body is still stalled
+        tokio::time::timeout(Duration::from_secs(2), reject_received.notified())
+            .await
+            .expect("Rejection was not fired immediately on non-2xx headers");
+
+        let recorded = rejections.lock().await;
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0]["kv_transfer_params"]["do_remote_prefill"], true);
+
+        req_handle.abort();
+        server.abort();
     }
 }
