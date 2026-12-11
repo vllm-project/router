@@ -236,7 +236,7 @@ struct InstalledWorkers {
 /// Discovers workers and keeps one shared index per cache identity.
 pub struct KvIndexSupervisor {
     client: reqwest::Client,
-    api_key: Option<String>,
+    worker_auth: crate::backend::WorkerAuth,
     full_attention_http: bool,
     http_pd: bool,
     pd_connector: Option<KvConnector>,
@@ -279,7 +279,7 @@ impl KvIndexSupervisor {
         let (signal_tx, signal_rx) = mpsc::channel::<IngestionSignal>(256);
         let supervisor = KvIndexSupervisor {
             client,
-            api_key: None,
+            worker_auth: Default::default(),
             full_attention_http: false,
             http_pd: false,
             pd_connector: None,
@@ -341,8 +341,8 @@ impl KvIndexSupervisor {
             .collect()
     }
 
-    pub(crate) fn set_api_key(&mut self, api_key: Option<String>) {
-        self.api_key = api_key;
+    pub(crate) fn set_worker_auth(&mut self, worker_auth: crate::backend::WorkerAuth) {
+        self.worker_auth = worker_auth;
     }
 
     pub(crate) fn set_pd_connector(&mut self, connector: KvConnector) {
@@ -505,6 +505,7 @@ impl KvIndexSupervisor {
         worker_url: &str,
         prefill_connector: Option<KvConnector>,
     ) -> WorkerDiscovery {
+        let api_key = self.worker_auth.key_for(worker_url);
         let static_source = if self.http_pd {
             self.static_pd_sources
                 .get(worker_url)
@@ -517,14 +518,16 @@ impl KvIndexSupervisor {
         };
         let mut discovery = match static_source {
             Some(discovery) if layout_only(&discovery) => {
-                self.discover_declared_layout(worker_url, discovery).await
+                self.discover_declared_layout(worker_url, api_key.as_deref(), discovery)
+                    .await
             }
             Some(mut discovery) => {
                 if discovery.sources.is_err() {
                     return discovery;
                 }
-                if let Err((probe, reason)) =
-                    self.verify_static_source(worker_url, &discovery).await
+                if let Err((probe, reason)) = self
+                    .verify_static_source(worker_url, api_key.as_deref(), &discovery)
+                    .await
                 {
                     discovery.sources = Err(SourcesUnavailable {
                         probe,
@@ -547,7 +550,7 @@ impl KvIndexSupervisor {
                     &self.client,
                     worker_url,
                     self.http_pd || self.full_attention_http,
-                    self.api_key.as_deref(),
+                    api_key.as_deref(),
                     verify_grpc_instance,
                 )
                 .await;
@@ -597,7 +600,7 @@ impl KvIndexSupervisor {
             {
                 info.vllm_version = tokio::time::timeout(
                     lifecycle::OPTIONAL_METADATA_BUDGET,
-                    probe::query_vllm_version(&self.client, base, self.api_key.as_deref()),
+                    probe::query_vllm_version(&self.client, base, api_key.as_deref()),
                 )
                 .await
                 .ok()
@@ -629,7 +632,7 @@ impl KvIndexSupervisor {
                 };
             if let Ok(Ok((runtime, _))) = tokio::time::timeout(
                 metadata_timeout,
-                probe::query_server_info_json(&self.client, base, self.api_key.as_deref()),
+                probe::query_server_info_json(&self.client, base, api_key.as_deref()),
             )
             .await
             {
@@ -642,10 +645,10 @@ impl KvIndexSupervisor {
     async fn discover_declared_layout(
         &self,
         worker_url: &str,
+        api_key: Option<&str>,
         mut discovery: WorkerDiscovery,
     ) -> WorkerDiscovery {
         let (base, _) = split_worker_rank(worker_url);
-        let api_key = self.api_key.as_deref();
         let grpc = crate::backend::is_grpc_url(base);
         let (sources, (model, base_models)) =
             tokio::join!(fetch_kv_event_sources(&self.client, base, api_key), async {
@@ -659,7 +662,12 @@ impl KvIndexSupervisor {
                     (Some(model.clone()), None)
                 } else if grpc {
                     let model = grpc_model_id(
-                        crate::backend::control::get_grpc_model_info(base, CONTROL_TIMEOUT).await,
+                        crate::backend::control::get_grpc_model_info_with_auth(
+                            base,
+                            api_key,
+                            CONTROL_TIMEOUT,
+                        )
+                        .await,
                     )
                     .ok()
                     .flatten();
@@ -770,19 +778,13 @@ impl KvIndexSupervisor {
     async fn verify_static_source(
         &self,
         worker_url: &str,
+        api_key: Option<&str>,
         discovery: &WorkerDiscovery,
     ) -> Result<(), (SourcesProbe, &'static str)> {
         if discovery.hybrid.is_none() {
             return Ok(());
         }
-        match static_hybrid_sources_match(
-            &self.client,
-            worker_url,
-            self.api_key.as_deref(),
-            discovery,
-            None,
-        )
-        .await
+        match static_hybrid_sources_match(&self.client, worker_url, api_key, discovery, None).await
         {
             StaticHybridMatch::Differs
             | StaticHybridMatch::Unavailable(SourcesProbe::StaticMismatch) => Err((
@@ -888,13 +890,16 @@ async fn discover_worker(
     verify_grpc_instance: bool,
 ) -> WorkerDiscovery {
     if crate::backend::is_grpc_url(worker_url) {
-        use crate::backend::control::{get_grpc_model_info, get_grpc_server_info};
+        use crate::backend::control::{
+            get_grpc_model_info_with_auth, get_grpc_server_info_with_auth,
+        };
 
         // Explicit discovery has a per-RPC timeout. Background refresh caps the whole
         // probe at CONTROL_TIMEOUT and retries on the next refresh if that budget expires.
         let timeout = Duration::from_secs(10);
+        let get_server_info = || get_grpc_server_info_with_auth(worker_url, api_key, timeout);
         let metadata = async {
-            let server = get_grpc_server_info(worker_url, timeout);
+            let server = get_server_info();
             let sources = fetch_native_sources(client, worker_url, api_key, timeout);
             if verify_grpc_instance {
                 (server.await, sources.await)
@@ -902,8 +907,10 @@ async fn discover_worker(
                 tokio::join!(server, sources)
             }
         };
-        let ((server, (sources, layout)), model) =
-            tokio::join!(metadata, get_grpc_model_info(worker_url, timeout));
+        let ((server, (sources, layout)), model) = tokio::join!(
+            metadata,
+            get_grpc_model_info_with_auth(worker_url, api_key, timeout),
+        );
         let report = server
             .as_ref()
             .ok()
@@ -951,7 +958,7 @@ async fn discover_worker(
         if verify_grpc_instance && discovery.hybrid.is_some() {
             // Bracket the layout RPC with instance IDs across a same-address restart.
             if let Some(report) = &discovery.native_startup {
-                let instance = get_grpc_server_info(worker_url, timeout).await;
+                let instance = get_server_info().await;
                 if !instance.is_ok_and(|server| server.instance_id == report.instance_id) {
                     discovery.native_startup = None;
                     discovery.hybrid = None;
