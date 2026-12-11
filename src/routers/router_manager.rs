@@ -295,7 +295,6 @@ impl RouterManager {
                                 previous,
                             );
                         }
-                        self.policy_registry.detach_decode_kv(previous);
                     }
                     let policy = self.policy_registry.notify_consumer_registered(
                         worker,
@@ -396,7 +395,6 @@ impl RouterManager {
                         removed,
                     );
                 }
-                self.policy_registry.detach_decode_kv(removed);
                 self.policy_registry.notify_consumer_removed(removed);
             },
         ) {

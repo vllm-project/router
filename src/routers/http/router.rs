@@ -3226,7 +3226,6 @@ impl Router {
         self.worker_registry
             .remove_by_url_if_with_notification(url, predicate, |removed| {
                 Self::unregister_kv_target(&self.policy_registry, removed);
-                self.policy_registry.detach_decode_kv(removed);
                 self.policy_registry.notify_consumer_removed(removed);
             })
     }

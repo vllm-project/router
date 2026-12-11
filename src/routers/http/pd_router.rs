@@ -1132,18 +1132,6 @@ impl PdRouterBase {
     ) -> Option<Arc<dyn Worker>> {
         self.worker_registry
             .remove_by_url_if_with_notification(url, predicate, |removed| {
-                if self.kv_state.is_none() {
-                    let policy = match removed.worker_type() {
-                        WorkerType::Prefill { .. } => {
-                            Some(self.policy_registry.get_prefill_policy())
-                        }
-                        WorkerType::Decode => Some(self.policy_registry.get_decode_policy()),
-                        _ => None,
-                    };
-                    if let Some(kv) = policy.as_deref().and_then(kv_aware_ops) {
-                        kv.unregister_worker(removed.url());
-                    }
-                }
                 self.policy_registry.notify_consumer_removed(removed);
             })
     }
@@ -1516,7 +1504,6 @@ impl PdRouterBase {
             worker_url,
             |_| true,
             |removed| {
-                self.policy_registry.detach_decode_kv(removed);
                 self.policy_registry.notify_consumer_removed(removed);
             },
         ) {

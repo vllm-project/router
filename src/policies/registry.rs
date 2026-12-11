@@ -151,6 +151,7 @@ impl PolicyRegistry {
     ) -> Arc<dyn LoadBalancingPolicy> {
         let previous = previous.filter(|worker| worker.worker_type().is_consumer());
         if let Some(previous) = previous {
+            self.detach_pd_kv(previous);
             self.update_cache_aware_state(previous, false);
         }
         let model_id = worker.model_id();
@@ -169,21 +170,26 @@ impl PolicyRegistry {
         policy
     }
 
-    /// Retire cache-aware state and model accounting in the synchronous
+    /// Retire cache policy state and model accounting in the synchronous
     /// registry removal, before the URL can be reused or KV cleanup can await.
     pub(crate) fn notify_consumer_removed(&self, removed: &dyn Worker) {
         if removed.worker_type().is_consumer() {
+            self.detach_pd_kv(removed);
             self.update_cache_aware_state(removed, false);
             self.on_worker_removed(removed.model_id());
         }
     }
 
-    /// Synchronous plumbing for callers with no registration-aware PD KV state.
-    pub(crate) fn detach_decode_kv(&self, worker: &dyn Worker) {
-        if matches!(worker.worker_type(), WorkerType::Decode) {
-            if let Some(kv) = super::kv_aware_ops(self.get_decode_policy().as_ref()) {
-                kv.unregister_worker(worker.url());
-            }
+    /// Retire a PD policy binding while the worker registry serializes topology
+    /// changes, before another worker can be published at the same URL.
+    fn detach_pd_kv(&self, worker: &dyn Worker) {
+        let policy = match worker.worker_type() {
+            WorkerType::Prefill { .. } => self.get_prefill_policy(),
+            WorkerType::Decode => self.get_decode_policy(),
+            WorkerType::Regular => return,
+        };
+        if let Some(kv) = super::kv_aware_ops(policy.as_ref()) {
+            kv.unregister_worker(worker.url());
         }
     }
 
