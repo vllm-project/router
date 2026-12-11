@@ -1793,6 +1793,7 @@ impl KvAwarePolicy {
         let position = self.pick_position(plan.has_tokens, &costs, &components, None)?;
         let (worker_index, decision) =
             self.decision_for_position(&plan, &costs, &components, position);
+        workers[worker_index].record_policy_decision(self.name());
         Some((worker_index, decision))
     }
 
@@ -2080,6 +2081,7 @@ impl KvAwarePolicy {
             }
             if let Some(worker) = workers.get(worker_index) {
                 worker.increment_load();
+                worker.record_policy_decision(self.name());
             }
             return Some((
                 KvSelectionReceipt {
@@ -4482,6 +4484,39 @@ mod tests {
             "default",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn regular_policy_decisions_count_each_successful_selection_once() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let policy = KvAwarePolicy::default();
+        let workers = registered_worker_pair(&policy);
+        let workers = &workers[..1];
+        let registry = crate::core::WorkerRegistry::new();
+        registry.register(workers[0].clone());
+
+        assert_eq!(policy.select_worker(workers, None), Some(0));
+        let receipt = policy
+            .select_worker_with_receipt(workers, None, None, None, None, &[])
+            .unwrap();
+        release_receipt(workers, &receipt);
+        workers[0].set_healthy(false);
+        assert!(policy.select_worker(workers, None).is_none());
+        assert!(policy
+            .select_worker_with_receipt(workers, None, None, None, None, &[])
+            .is_none());
+
+        let rendered = handle.render();
+        let decisions: Vec<_> = rendered
+            .lines()
+            .filter(|line| line.starts_with("vllm_router_policy_decisions_total{"))
+            .collect();
+        assert_eq!(
+            decisions,
+            [r#"vllm_router_policy_decisions_total{policy="kv_aware",worker="0"} 2"#]
+        );
     }
 
     #[test]

@@ -5,6 +5,40 @@ The vLLM Router supports multiple load balancing policies for distributing reque
 Worker URLs may be `http(s)://` or `grpc://`. Examples below use HTTP;
 the policy is the same for `grpc://host:port`.
 
+## Worker metric labels
+
+For workers in the Router's worker registry, the `worker` label on these
+metrics is a reusable, process-local numeric slot. Update URL-based dashboard
+filters and alerts for those workers using `GET /list_workers` on the same
+Router instance.
+
+| Metric | Other labels | Value |
+| --- | --- | --- |
+| `vllm_router_worker_load` | — | In-flight load |
+| `vllm_router_running_requests` | — | Load for HTTP paths that track requests |
+| `vllm_router_worker_health` | — | Worker health |
+| `vllm_router_cb_state` | — | Circuit breaker state |
+| `vllm_router_cb_outcomes_total` | `outcome` | Circuit breaker outcomes |
+| `vllm_router_cb_state_transitions_total` | `from`, `to` | Circuit breaker state transitions |
+| `vllm_router_processed_requests_total` | — | Requests counted by placement paths |
+| `vllm_router_policy_decisions_total` | `policy` | Router placement decisions |
+
+For example, a response containing
+`"worker_load_slots":{"http://worker-a:8000":0}` maps this URL to
+`vllm_router_worker_load{worker="0"}`. The response also includes the
+existing `urls` list. A slot can point to a different URL after removal, so
+retain the mapping alongside historical scrapes if you need URL attribution.
+Counters accumulate across slot reuse. Late events from retired workers share
+`worker="unregistered"`. Engine-discovered P/D workers use the separate
+service registry and keep URL labels for load and placement metrics.
+
+Removing a worker clears load and tracked running requests to zero and sets
+health and breaker state to `NaN`. Replacing a worker at the same URL keeps
+its in-flight load until the original requests finish. Only the current
+instance publishes status. P/D policy counters include prefill and decode
+selections, including health probes that run the policy. A provisional decode
+choice does not run the policy.
+
 ## Available Policies
 
 | Policy | Best For | Session Affinity | Load Aware |

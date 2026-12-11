@@ -2,7 +2,6 @@
 
 use super::{get_healthy_worker_indices, LoadBalancingPolicy, RequestHeaders};
 use crate::core::Worker;
-use crate::metrics::RouterMetrics;
 use rand::Rng;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -52,6 +51,7 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
         }
 
         if healthy_indices.len() == 1 {
+            workers[healthy_indices[0]].record_policy_decision(self.name());
             return Some(healthy_indices[0]);
         }
 
@@ -90,8 +90,7 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
 
         // Increment processed counter
         workers[selected_idx].increment_processed();
-        RouterMetrics::record_processed_request(workers[selected_idx].url());
-        RouterMetrics::record_policy_decision(self.name(), workers[selected_idx].url());
+        workers[selected_idx].record_processed_policy_decision(self.name());
 
         Some(selected_idx)
     }

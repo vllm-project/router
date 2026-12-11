@@ -14,6 +14,7 @@ use crate::{
         worker_spec::{WorkerApiResponse, WorkerConfigRequest, WorkerErrorResponse},
     },
     routers::{
+        http::openai_router::OpenAIRouter,
         router_manager::{RouterId, RouterManager},
         RouterFactory, RouterTrait,
     },
@@ -574,8 +575,14 @@ async fn list_workers(State(state): State<Arc<AppState>>, headers: http::HeaderM
         return response;
     }
 
-    let worker_list = state.router.get_worker_urls();
-    Json(serde_json::json!({ "urls": worker_list })).into_response()
+    let (mut urls, mut worker_load_slots) = state.context.worker_registry.list_with_load_slots();
+    // The OpenAI backend advertises a fixed upstream URL outside the registry.
+    if state.router.as_any().is::<OpenAIRouter>() {
+        urls = state.router.get_worker_urls();
+        worker_load_slots.retain(|url, _| urls.contains(url));
+    }
+    Json(serde_json::json!({ "urls": urls, "worker_load_slots": worker_load_slots }))
+        .into_response()
 }
 
 async fn remove_worker(

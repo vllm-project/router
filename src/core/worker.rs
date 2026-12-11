@@ -87,6 +87,26 @@ pub trait Worker: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Attribute the choice to the worker's metric label.
+    fn record_policy_decision(&self, policy: &'static str) {
+        with_metric_label(self, |label| {
+            RouterMetrics::record_policy_decision_for_worker(
+                policy,
+                label.unwrap_or("unregistered"),
+            );
+        });
+    }
+
+    /// For policies that count a processed request as well as a decision,
+    /// attribute both increments to the same live registration.
+    fn record_processed_policy_decision(&self, policy: &'static str) {
+        with_metric_label(self, |label| {
+            let label = label.unwrap_or("unregistered");
+            RouterMetrics::record_processed_request_for_worker(label);
+            RouterMetrics::record_policy_decision_for_worker(policy, label);
+        });
+    }
+
     /// Get the number of processed requests
     fn processed_requests(&self) -> usize;
 
@@ -106,35 +126,24 @@ pub trait Worker: Send + Sync + fmt::Debug {
 
     /// Record the outcome of a request to this worker
     fn record_outcome(&self, success: bool) {
-        // Record outcome-level metric with worker label
-        let outcome_str = if success { "success" } else { "failure" };
-        RouterMetrics::record_cb_outcome(self.url(), outcome_str);
-
-        // Record into circuit breaker and infer state change for metrics
-        let before = self.circuit_breaker().state();
-        self.circuit_breaker().record_outcome(success);
-        let after = self.circuit_breaker().state();
-
-        if before != after {
-            let from = match before {
-                crate::core::CircuitState::Closed => "closed",
-                crate::core::CircuitState::Open => "open",
-                crate::core::CircuitState::HalfOpen => "half_open",
-            };
-            let to = match after {
-                crate::core::CircuitState::Closed => "closed",
-                crate::core::CircuitState::Open => "open",
-                crate::core::CircuitState::HalfOpen => "half_open",
-            };
-            RouterMetrics::record_cb_state_transition(self.url(), from, to);
-        }
-
-        let state_code = match self.circuit_breaker().state() {
-            crate::core::CircuitState::Closed => 0u8,
-            crate::core::CircuitState::Open => 1u8,
-            crate::core::CircuitState::HalfOpen => 2u8,
-        };
-        RouterMetrics::set_cb_state(self.url(), state_code);
+        with_metric_label(self, |label| {
+            let breaker = self.circuit_breaker();
+            let before = breaker.state();
+            breaker.record_outcome(success);
+            let after = breaker.state();
+            let worker = label.unwrap_or("unregistered");
+            RouterMetrics::record_cb_outcome(worker, if success { "success" } else { "failure" });
+            if before != after {
+                RouterMetrics::record_cb_state_transition(
+                    worker,
+                    before.metric_label(),
+                    after.metric_label(),
+                );
+            }
+            if label.is_some() {
+                RouterMetrics::set_cb_state(worker, after.metric_code());
+            }
+        });
     }
 
     // === DP-aware methods ===
@@ -306,25 +315,99 @@ pub struct WorkerMetadata {
     pub health_config: HealthConfig,
 }
 
-/// Per-instance load, with a gauge shared by registered generations of a URL.
-#[doc(hidden)]
-pub struct WorkerLoad {
-    counter: AtomicUsize,
-    key: metrics::Key,
-    // Serialize local transitions with attaching this instance to a URL gauge.
-    // None in the shared total means the URL was removed from the registry.
-    gauge: parking_lot::Mutex<Arc<parking_lot::Mutex<Option<usize>>>>,
+fn with_metric_label(worker: &(impl Worker + ?Sized), record: impl FnOnce(Option<&str>)) {
+    if let Some(load) = worker.load_state() {
+        let attached = load.gauge.lock();
+        if let Some(binding) = attached.as_ref() {
+            let active = binding.gauge.state.lock();
+            if active
+                .as_ref()
+                .is_some_and(|s| s.generation == binding.generation)
+            {
+                record(Some(&binding.gauge.label));
+                return;
+            }
+        } else if load.discovery_load_key.is_some() {
+            record(Some(worker.url()));
+            return;
+        }
+    }
+    record(None);
 }
 
-impl WorkerLoad {
-    fn new(url: &str) -> Self {
+pub(super) fn publish_worker_status(worker: &dyn Worker) {
+    with_metric_label(worker, |label| {
+        if let Some(label) = label {
+            RouterMetrics::set_worker_health(label, worker.is_healthy());
+            RouterMetrics::set_cb_state(
+                label,
+                worker.circuit_breaker().observed_state().metric_code(),
+            );
+        }
+    });
+}
+
+#[derive(Debug, Default)]
+struct SlotState {
+    total: usize,
+    generation: u64,
+    reports_running: bool,
+}
+
+#[derive(Debug)]
+struct WorkerMetricBinding {
+    gauge: Arc<WorkerLoadGauge>,
+    generation: u64,
+}
+
+/// One registration's metric slot. Replacing a worker at the same URL keeps
+/// this gauge alive; removing the URL fences all its outstanding writers.
+#[derive(Debug)]
+pub(super) struct WorkerLoadGauge {
+    pub(super) slot: usize,
+    label: String,
+    key: metrics::Key,
+    state: parking_lot::Mutex<Option<SlotState>>,
+}
+
+impl WorkerLoadGauge {
+    pub(super) fn new(slot: usize) -> Self {
+        let label = slot.to_string();
         Self {
-            counter: AtomicUsize::new(0),
-            key: RouterMetrics::worker_load_key(url),
-            gauge: parking_lot::Mutex::new(Arc::new(parking_lot::Mutex::new(Some(0)))),
+            slot,
+            key: RouterMetrics::worker_load_key(&label),
+            label,
+            state: parking_lot::Mutex::new(Some(SlotState::default())),
         }
     }
 
+    fn publish_load(&self, state: &SlotState) {
+        RouterMetrics::set_worker_load_by_key(&self.key, state.total);
+        if state.reports_running {
+            RouterMetrics::set_running_requests(&self.label, state.total);
+        }
+    }
+
+    pub(super) fn retire(&self) {
+        let mut active = self.state.lock();
+        if active.take().is_some_and(|s| s.reports_running) {
+            RouterMetrics::set_running_requests(&self.label, 0);
+        }
+        RouterMetrics::set_worker_load_by_key(&self.key, 0);
+        RouterMetrics::clear_worker_status(self.slot);
+    }
+}
+
+/// Per-instance load. The registry attaches a gauge when the worker is installed.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct WorkerLoad {
+    counter: AtomicUsize,
+    gauge: parking_lot::Mutex<Option<WorkerMetricBinding>>,
+    discovery_load_key: Option<metrics::Key>,
+}
+
+impl WorkerLoad {
     fn current(&self) -> usize {
         self.counter.load(Ordering::Relaxed)
     }
@@ -334,47 +417,44 @@ impl WorkerLoad {
         let previous = self.current();
         if let Some(load) = change(previous) {
             self.counter.store(load, Ordering::Relaxed);
-            if let Some(total) = gauge.lock().as_mut() {
-                *total = *total - previous + load;
-                RouterMetrics::set_worker_load_by_key(&self.key, *total);
+            if let Some(binding) = gauge.as_ref() {
+                if let Some(active) = binding.gauge.state.lock().as_mut() {
+                    // A replaced instance still owns its outstanding load.
+                    active.total = active.total - previous + load;
+                    binding.gauge.publish_load(active);
+                }
+            } else if let Some(key) = &self.discovery_load_key {
+                RouterMetrics::set_worker_load_by_key(key, load);
             }
         }
     }
 
-    pub(super) fn register(&self, previous: Option<&Self>) {
-        let previous_gauge = previous
-            .filter(|previous| !std::ptr::eq(*previous, self))
-            .map(|previous| previous.gauge.lock().clone());
-        let mut gauge = self.gauge.lock();
-        if let Some(previous_gauge) = previous_gauge {
-            if !Arc::ptr_eq(&gauge, &previous_gauge) {
-                let mut shared = previous_gauge.lock();
-                let total = shared
-                    .as_mut()
-                    .expect("registered worker has an active gauge");
-                *total += self.current();
-                RouterMetrics::set_worker_load_by_key(&self.key, *total);
-                drop(shared);
-                *gauge = previous_gauge;
-                return;
-            }
+    pub(super) fn register(&self, gauge: &Arc<WorkerLoadGauge>) {
+        let mut attached = self.gauge.lock();
+        let mut state = gauge.state.lock();
+        let active = state.as_mut().expect("registry owns an active slot");
+        if !attached
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(&old.gauge, gauge))
+        {
+            active.total += self.current();
+            gauge.publish_load(active);
         }
-        let shared = gauge.lock();
-        if let Some(total) = *shared {
-            RouterMetrics::set_worker_load_by_key(&self.key, total);
-        } else {
-            drop(shared);
-            let load = self.current();
-            *gauge = Arc::new(parking_lot::Mutex::new(Some(load)));
-            RouterMetrics::set_worker_load_by_key(&self.key, load);
-        }
+        active.generation += 1;
+        *attached = Some(WorkerMetricBinding {
+            gauge: gauge.clone(),
+            generation: active.generation,
+        });
     }
 
-    pub(super) fn retire(&self) {
-        let gauge = self.gauge.lock();
-        let mut total = gauge.lock();
-        if total.take().is_some() {
-            RouterMetrics::set_worker_load_by_key(&self.key, 0);
+    pub(crate) fn track_running_requests(&self) {
+        if let Some(binding) = self.gauge.lock().as_ref() {
+            if let Some(active) = binding.gauge.state.lock().as_mut() {
+                if !active.reports_running {
+                    active.reports_running = true;
+                    RouterMetrics::set_running_requests(&binding.gauge.label, active.total);
+                }
+            }
         }
     }
 }
@@ -427,7 +507,7 @@ impl BasicWorker {
             metadata,
             dp_size: None,
             api_key: None,
-            load: Arc::new(WorkerLoad::new(&url)),
+            load: Arc::default(),
             processed_counter: Arc::new(AtomicUsize::new(0)),
             healthy: Arc::new(AtomicBool::new(true)),
             consecutive_failures: Arc::new(AtomicUsize::new(0)),
@@ -444,6 +524,15 @@ impl BasicWorker {
     /// Attach a known DP group size when this worker represents a single-rank endpoint.
     pub fn with_dp_size(mut self, dp_size: usize) -> Self {
         self.dp_size = Some(dp_size.max(1));
+        self
+    }
+
+    /// Engine-discovered P/D workers are built per request outside WorkerRegistry.
+    pub(crate) fn with_discovery_metrics(mut self) -> Self {
+        self.load = Arc::new(WorkerLoad {
+            discovery_load_key: Some(RouterMetrics::worker_load_key(self.url())),
+            ..WorkerLoad::default()
+        });
         self
     }
 
@@ -505,7 +594,11 @@ impl Worker for BasicWorker {
 
     fn set_healthy(&self, healthy: bool) {
         self.healthy.store(healthy, Ordering::Release);
-        RouterMetrics::set_worker_health(self.url(), healthy);
+        with_metric_label(self, |label| {
+            if let Some(label) = label {
+                RouterMetrics::set_worker_health(label, self.is_healthy());
+            }
+        });
     }
 
     async fn check_health_async(&self) -> WorkerResult<()> {
@@ -640,6 +733,11 @@ impl DPAwareWorker {
             dp_size,
             base_url,
         }
+    }
+
+    pub(crate) fn with_discovery_metrics(mut self) -> Self {
+        self.base_worker = self.base_worker.with_discovery_metrics();
+        self
     }
 
     /// Configure the circuit breaker for this worker
@@ -1200,22 +1298,25 @@ mod tests {
             "decrement at zero must not publish"
         );
         worker.increment_load();
+        assert!(rendered_load(&handle).is_none());
+        let registry = super::super::WorkerRegistry::new();
+        registry.register(worker.clone());
         worker.increment_load();
         assert_eq!(
             rendered_load(&handle).as_deref(),
-            Some("vllm_router_worker_load{worker=\"http://gauge-worker:8000\"} 2")
+            Some("vllm_router_worker_load{worker=\"0\"} 2")
         );
 
         worker.decrement_load();
         assert_eq!(
             rendered_load(&handle).as_deref(),
-            Some("vllm_router_worker_load{worker=\"http://gauge-worker:8000\"} 1")
+            Some("vllm_router_worker_load{worker=\"0\"} 1")
         );
 
         worker.decrement_load();
         assert_eq!(
             rendered_load(&handle).as_deref(),
-            Some("vllm_router_worker_load{worker=\"http://gauge-worker:8000\"} 0")
+            Some("vllm_router_worker_load{worker=\"0\"} 0")
         );
 
         // A saturating decrement at zero releases nothing and must keep the
@@ -1223,7 +1324,7 @@ mod tests {
         worker.decrement_load();
         assert_eq!(
             rendered_load(&handle).as_deref(),
-            Some("vllm_router_worker_load{worker=\"http://gauge-worker:8000\"} 0")
+            Some("vllm_router_worker_load{worker=\"0\"} 0")
         );
         assert_eq!(worker.load(), 0);
         worker.increment_load();
@@ -1231,7 +1332,7 @@ mod tests {
         assert_eq!(worker.load(), 0);
         assert_eq!(
             rendered_load(&handle).as_deref(),
-            Some("vllm_router_worker_load{worker=\"http://gauge-worker:8000\"} 0")
+            Some("vllm_router_worker_load{worker=\"0\"} 0")
         );
     }
 
@@ -1249,6 +1350,8 @@ mod tests {
         });
         let recorder = Recorder(gauge.clone());
         let worker = BasicWorker::new("http://concurrent-gauge:8000".into(), WorkerType::Regular);
+        let registry = super::super::WorkerRegistry::new();
+        registry.register(Arc::new(worker.clone()));
         let worker_clone = worker.clone();
         std::thread::scope(|scope| {
             let first =

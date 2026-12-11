@@ -92,7 +92,10 @@ pub fn init_metrics() {
         "vllm_router_worker_health",
         "Worker health status (1=healthy, 0=unhealthy)"
     );
-    describe_gauge!("vllm_router_worker_load", "Current load on each worker");
+    describe_gauge!(
+        "vllm_router_worker_load",
+        "Current worker load; registered slots are listed by /list_workers"
+    );
     describe_counter!(
         "vllm_router_processed_requests_total",
         "Total requests processed by each worker"
@@ -787,19 +790,25 @@ impl RouterMetrics {
         gauge!("vllm_router_active_workers").set(count as f64);
     }
 
-    pub fn set_worker_health(worker_url: &str, healthy: bool) {
+    pub fn set_worker_health(worker: &str, healthy: bool) {
         gauge!("vllm_router_worker_health",
-            "worker" => worker_url.to_string()
+            "worker" => worker.to_string()
         )
         .set(if healthy { 1.0 } else { 0.0 });
     }
 
+    pub(crate) fn clear_worker_status(slot: usize) {
+        let worker = slot.to_string();
+        gauge!("vllm_router_worker_health", "worker" => worker.clone()).set(f64::NAN);
+        gauge!("vllm_router_cb_state", "worker" => worker).set(f64::NAN);
+    }
+
     /// Build the gauge key for a worker once, then reuse it on every load
     /// transition of that worker.
-    pub fn worker_load_key(worker_url: &str) -> metrics::Key {
+    pub fn worker_load_key(label: &str) -> metrics::Key {
         metrics::Key::from_parts(
             "vllm_router_worker_load",
-            vec![metrics::Label::new("worker", worker_url.to_string())],
+            vec![metrics::Label::new("worker", label.to_owned())],
         )
     }
 
@@ -812,22 +821,21 @@ impl RouterMetrics {
         });
     }
 
-    pub fn set_worker_load(worker_url: &str, load: usize) {
-        Self::set_worker_load_by_key(&Self::worker_load_key(worker_url), load);
+    pub fn set_worker_load(slot: usize, load: usize) {
+        Self::set_worker_load_by_key(&Self::worker_load_key(&slot.to_string()), load);
     }
 
-    pub fn record_processed_request(worker_url: &str) {
+    pub(crate) fn record_processed_request_for_worker(label: &str) {
         counter!("vllm_router_processed_requests_total",
-            "worker" => worker_url.to_string()
+            "worker" => label.to_owned()
         )
         .increment(1);
     }
 
-    // Policy metrics
-    pub fn record_policy_decision(policy: &str, worker: &str) {
+    pub(crate) fn record_policy_decision_for_worker(policy: &str, label: &str) {
         counter!("vllm_router_policy_decisions_total",
-            "policy" => policy.to_string(),
-            "worker" => worker.to_string()
+            "policy" => policy.to_owned(),
+            "worker" => label.to_owned()
         )
         .increment(1);
     }
@@ -1856,10 +1864,10 @@ mod tests {
 
         RouterMetrics::set_active_workers(5);
         RouterMetrics::set_worker_health("http://worker1", true);
-        RouterMetrics::set_worker_load("http://worker1", 10);
-        RouterMetrics::record_processed_request("http://worker1");
+        RouterMetrics::set_worker_load(0, 10);
+        RouterMetrics::record_processed_request_for_worker("0");
 
-        RouterMetrics::record_policy_decision("random", "http://worker1");
+        RouterMetrics::record_policy_decision_for_worker("random", "0");
         RouterMetrics::record_cache_hit();
         RouterMetrics::record_cache_miss();
         RouterMetrics::set_tree_size("http://worker1", 1000);
@@ -1969,10 +1977,9 @@ mod tests {
         for i in 0..3 {
             let done_clone = done.clone();
             let handle = thread::spawn(move || {
-                let worker = format!("http://worker{}", i);
                 while !done_clone.load(Ordering::Relaxed) {
-                    RouterMetrics::set_worker_load(&worker, i * 10);
-                    RouterMetrics::record_processed_request(&worker);
+                    RouterMetrics::set_worker_load(i, i * 10);
+                    RouterMetrics::record_processed_request_for_worker(&i.to_string());
                     thread::sleep(Duration::from_millis(1));
                 }
             });
@@ -1996,7 +2003,7 @@ mod tests {
         // Test that empty strings don't cause issues
         RouterMetrics::record_request("");
         RouterMetrics::set_worker_health("", true);
-        RouterMetrics::record_policy_decision("", "");
+        RouterMetrics::record_policy_decision_for_worker("", "unregistered");
     }
 
     #[test]
@@ -2029,8 +2036,8 @@ mod tests {
         RouterMetrics::set_active_workers(0);
         RouterMetrics::set_active_workers(usize::MAX);
 
-        RouterMetrics::set_worker_load("worker", 0);
-        RouterMetrics::set_worker_load("worker", usize::MAX);
+        RouterMetrics::set_worker_load(0, 0);
+        RouterMetrics::set_worker_load(0, usize::MAX);
 
         RouterMetrics::record_request_duration("route", Duration::from_nanos(1));
         // 24 hours
