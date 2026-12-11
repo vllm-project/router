@@ -319,6 +319,130 @@ async fn send_completion(
 fn next_prompt() -> Vec<u32> {
     vec![1, 2, 3, 42, 43, 44, 45, 99]
 }
+
+fn warm_remote_total(scrape: &str, result: &str) -> f64 {
+    let prefix = format!("vllm_router_warm_remote_total{{result=\"{result}\"}} ");
+    scrape
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .map(|number| number.parse::<f64>().unwrap())
+        .unwrap_or_default()
+}
+
+#[test]
+fn scrape_warm_remote_outcomes_through_http_router() {
+    // Scope the recorder to a current-thread runtime so parallel tests in this
+    // binary cannot increment these counters, and render in-memory without portpicker.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                use vllm_router_rs::{
+                    metrics::init_metrics,
+                    routers::RouterFactory,
+                    server::{build_app, AppState},
+                };
+
+                init_metrics();
+                let p = engine(true, false, false).await;
+                let d = engine(false, false, false).await;
+                let (cfg, _) = warm_router_config(
+                    &[&p],
+                    &d,
+                    &PolicyConfig::RoundRobin,
+                    false,
+                    json!({"capability_cache_seconds": 0.0, "kv_events": false}),
+                );
+                let client = reqwest::Client::new();
+                let context =
+                    Arc::new(AppContext::new(cfg, client.clone(), 64, None, vec![]).unwrap());
+                let router: Arc<dyn RouterTrait> =
+                    Arc::from(RouterFactory::create_router(&context).await.unwrap());
+                let app = build_app(
+                    Arc::new(AppState {
+                        router,
+                        context,
+                        concurrency_queue_tx: None,
+                        router_manager: None,
+                    }),
+                    1024 * 1024,
+                    vec![],
+                    vec![],
+                    false,
+                );
+                let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                    .await
+                    .unwrap();
+                let base = format!("http://{}", listener.local_addr().unwrap());
+                let api = format!("{base}/v1/completions");
+                tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+                // Turn 1 misses (no candidate yet) and publishes; Turn 2 reads warm (hit).
+                for (turn, (prompt, expected)) in
+                    [(vec![1, 2, 3], [1, 0, 0]), (next_prompt(), [1, 1, 0])]
+                        .into_iter()
+                        .enumerate()
+                {
+                    client
+                        .post(&api)
+                        .json(&completion_body("task", &prompt, true, false))
+                        .send()
+                        .await
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap()
+                        .bytes()
+                        .await
+                        .unwrap();
+                    let scrape = handle.render();
+                    for (result, count) in ["miss", "hit", "invalidated"].into_iter().zip(expected)
+                    {
+                        assert_eq!(
+                            warm_remote_total(&scrape, result),
+                            count as f64,
+                            "turn {}, warm_remote result {result}: {scrape}",
+                            turn + 1,
+                        );
+                    }
+                    assert!(
+                        scrape.lines().any(|line| line
+                            == format!(
+                                "vllm_router_stage_duration_seconds_count{{stage=\"route\"}} {}",
+                                turn + 1
+                            )),
+                        "{scrape}"
+                    );
+                }
+
+                // Removing the decode worker purges the retained candidate -> invalidated.
+                let mut remove = url::Url::parse(&format!("{base}/remove_worker")).unwrap();
+                remove.query_pairs_mut().append_pair("url", &d.url);
+                client
+                    .post(remove)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while warm_remote_total(&handle.render(), "invalidated") < 1.0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(warm_remote_total(&handle.render(), "invalidated"), 1.0);
+            })
+            .await
+            .unwrap();
+        });
+    });
+}
 #[tokio::test]
 async fn exact_two_turns_take_engine_metadata_once_and_reject_rewrite() {
     let p = engine(true, false, false).await;
