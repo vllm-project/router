@@ -1,11 +1,11 @@
 use crate::{
     config::{HistoryBackend, RouterConfig, TraceConfig},
-    core::{WorkerRegistry, WorkerType},
+    core::{Worker, WorkerRegistry, WorkerType},
     data_connector::{MemoryResponseStorage, NoOpResponseStorage, SharedResponseStorage},
     logging::{self, LoggingConfig},
     metrics::{self, PrometheusConfig},
     middleware::{self, QueuedRequest, TokenBucket},
-    policies::PolicyRegistry,
+    policies::{CacheAwarePolicy, LoadBalancingPolicy, PolicyRegistry, RequestHeaders, WorkerTokenInputs},
     protocols::{
         spec::{
             ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest,
@@ -14,6 +14,7 @@ use crate::{
         worker_spec::{WorkerApiResponse, WorkerConfigRequest, WorkerErrorResponse},
     },
     routers::{
+        http::dp_utils,
         router_manager::{RouterId, RouterManager},
         RouterFactory, RouterTrait,
     },
@@ -140,6 +141,356 @@ pub struct AppState {
 // Fallback handler for unmatched routes
 async fn sink_handler() -> Response {
     StatusCode::NOT_FOUND.into_response()
+}
+
+// ===== UCM KV prefetch passthrough =====
+// 预取流量与推理流量共享同一份 policy 实例与 worker 集合:
+//   - cache_aware: 请求体可带 `token_ids`(优先)或 `prompt`,两者都会作为
+//     选路输入;`token_ids` 与推理侧使用同一套 token-id 编码,能命中同一棵
+//     前缀树,从而保证"预取落点 == 推理落点"。只给 `prompt` 时退化为文本
+//     前缀匹配(仅近似)。
+//   - 其他策略(consistent_hash 等): 仍按 x-session-id header 选路。
+// 选中 worker 后,转发到该 DP rank 的全部 TP rank 预取端口
+// (base_port + R*tp_size + tp),聚合返回。
+async fn kv_prefetch(
+    State(state): State<Arc<AppState>>,
+    headers: http::HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let block_ids = match body.get("block_ids").and_then(|v| v.as_array()) {
+        Some(ids) if !ids.is_empty() => ids.clone(),
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "missing or empty 'block_ids'",
+            )
+                .into_response()
+        }
+    };
+
+    // 可选选路输入:token_ids 与推理侧完全一致;prompt 仅作文本近似。
+    let token_ids: Option<Vec<u32>> = match body.get("token_ids") {
+        Some(value) => match value.as_array() {
+            Some(items) => {
+                let parsed: Option<Vec<u32>> = items
+                    .iter()
+                    .map(|item| {
+                        item.as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                    })
+                    .collect();
+                match parsed {
+                    Some(ids) if !ids.is_empty() => Some(ids),
+                    _ => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            "'token_ids' must be a non-empty array of u32",
+                        )
+                            .into_response()
+                    }
+                }
+            }
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "'token_ids' must be an array",
+                )
+                    .into_response()
+            }
+        },
+        None => None,
+    };
+    let prompt_text: Option<&str> = match body.get("prompt") {
+        Some(value) => match value.as_str() {
+            Some(text) => Some(text),
+            None => {
+                return (StatusCode::BAD_REQUEST, "'prompt' must be a string")
+                    .into_response()
+            }
+        },
+        None => None,
+    };
+    let model: Option<&str> = body.get("model").and_then(|value| value.as_str());
+
+    // 与推理一致的 header 键提取(小写化)
+    let request_headers: RequestHeaders = headers
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|v| (name.as_str().to_lowercase(), v.to_string()))
+        })
+        .collect();
+
+    // 没有 token_ids 时,选路只能依赖 header(consistent_hash)或文本前缀;
+    // 没有 token_ids/prompt/messages 时,选路只能依赖 header;此时仍要求
+    // session 头,避免空哈希键恒落同一副本的静默退化。
+    let has_route_input =
+        token_ids.is_some() || prompt_text.is_some() || body.get("messages").is_some();
+    if !has_route_input && !request_headers.contains_key("x-session-id") {
+        return (
+            StatusCode::BAD_REQUEST,
+            "'x-session-id' header is required for KV prefetch routing (or pass 'token_ids'/'prompt'/'messages')",
+        )
+            .into_response();
+    }
+
+    // PD 分离模式下预取只能落 prefill 节点:UCM 预取服务部署在 P 上,
+    // 选中 D 会向未部署 UCM 的主机发请求(连接失败/404)。
+    // 与推理的 prefill 阶段保持同一 worker 集合与 policy。
+    let is_pd = state.context.router_config.mode.is_pd_mode();
+    let workers: Vec<Arc<dyn Worker>> = if is_pd {
+        state.context.worker_registry.get_prefill_workers()
+    } else {
+        state.context.worker_registry.get_all()
+    }
+    .into_iter()
+    .filter(|w| w.is_available())
+    .collect();
+    if workers.is_empty() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "No available workers").into_response();
+    }
+    let policy = if is_pd {
+        state.context.policy_registry.get_prefill_policy()
+    } else {
+        state.context.policy_registry.get_default_policy()
+    };
+
+    // 选路输入:显式 token_ids 直接构造;prompt/messages 走与推理相同的
+    // /render 路径(chat template / tokenize)取 token ids,保证前缀树 key 一致。
+    let token_inputs: Option<WorkerTokenInputs> = if let Some(ids) = token_ids.as_deref() {
+        let prompts: Arc<[Vec<u32>]> = Arc::from(vec![ids.to_vec()]);
+        let mut inputs = WorkerTokenInputs::new();
+        for worker in &workers {
+            inputs.insert(worker.base_url().to_string(), prompts.clone());
+        }
+        Some(inputs)
+    } else if prompt_text.is_some() || body.get("messages").is_some() {
+        let route = if body.get("messages").is_some() {
+            "/v1/chat/completions"
+        } else {
+            "/v1/completions"
+        };
+        let urls: Vec<String> = workers
+            .iter()
+            .map(|worker| worker.base_url().to_string())
+            .collect();
+        let results = crate::backend::preprocess::prepare_http_token_inputs(
+            &state.context.client,
+            urls,
+            &body,
+            route,
+            Some(&headers),
+            state.context.router_config.api_key.as_deref(),
+            Duration::from_secs(1),
+            false,
+        )
+        .await;
+        let inputs: WorkerTokenInputs = results
+            .into_iter()
+            .filter_map(|(base, result)| result.ok().map(|input| (base, input.prompts)))
+            .collect();
+        (!inputs.is_empty()).then_some(inputs)
+    } else {
+        None
+    };
+
+    let idx = match select_prefetch_worker(
+        policy.as_ref(),
+        &workers,
+        token_inputs.as_ref(),
+        prompt_text,
+        model,
+        &request_headers,
+    ) {
+        Some(i) => i,
+        None => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Policy selected no worker",
+            )
+                .into_response()
+        }
+    };
+    let worker_url = workers[idx].url().to_string();
+
+    // 提取 DP 虚拟后端的 rank(即推理请求将落到的 dp_rank)。
+    // DP=1 时 worker URL 没有 "@rank" 后缀(单实例),推理全部落 dp_rank 0;
+    // 此时预取也必须扇出到 dp_rank 0 的 TP 端口段
+    // (base_port .. base_port + tp_size - 1),而不是直接 501。
+    let (base_url, dp_rank) = match dp_utils::extract_dp_rank(&worker_url) {
+        Ok((b, r)) => (b.to_string(), r),
+        Err(_) => (worker_url.clone(), 0usize),
+    };
+
+    // 预取端口与 vllm 同机:从 base_url 提取 host
+    let host = extract_host_from_base_url(&base_url);
+
+    // 端口参数与 UCM 侧 yaml 的 prefetch_http.base_port / tp_size 对齐,可用环境变量覆盖
+    let default_base_port: u32 = std::env::var("UCM_PREFETCH_BASE_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6997);
+    // 同机多实例时每个实例的 prefetch_http.base_port 不同,按选中的 worker 查表
+    let base_port = resolve_prefetch_base_port(&base_url, default_base_port);
+    let tp_size: u32 = std::env::var("UCM_PREFETCH_TP_SIZE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+
+    // 并发转发到该 DP rank 的全部 TP rank 预取端口
+    let payload = json!({"block_ids": block_ids});
+    let mut tasks = Vec::new();
+    for tp_rank in 0..tp_size {
+        let port = base_port + dp_rank as u32 * tp_size + tp_rank;
+        let url = format!("http://{}:{}/kv/prefetch", host, port);
+        let client = state.context.client.clone();
+        let body = payload.clone();
+        tasks.push(spawn(async move {
+            let resp = client.post(&url).json(&body).send().await;
+            (url, tp_rank, resp)
+        }));
+    }
+
+    let mut rank_results = Vec::new();
+    let mut ok_any = false;
+    let mut prefetch_count = 0u64;
+    for t in tasks {
+        let (url, tp_rank, resp) = match t.await {
+            Ok(r) => r,
+            Err(e) => {
+                rank_results.push(json!({
+                    "tp_rank": -1, "url": "?", "ok": false, "count": 0,
+                    "error": e.to_string(),
+                }));
+                continue;
+            }
+        };
+        let entry = match resp {
+            Ok(r) => {
+                let status = r.status();
+                match r.json::<serde_json::Value>().await {
+                    Ok(v) => {
+                        let ok = status.is_success()
+                            && v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let count = v.get("count").and_then(|x| x.as_u64()).unwrap_or(0);
+                        if ok {
+                            ok_any = true;
+                            prefetch_count += count;
+                        }
+                        json!({"tp_rank": tp_rank, "url": url, "ok": ok, "count": count})
+                    }
+                    Err(e) => {
+                        json!({"tp_rank": tp_rank, "url": url, "ok": false, "count": 0,
+                               "error": e.to_string()})
+                    }
+                }
+            }
+            Err(e) => {
+                json!({"tp_rank": tp_rank, "url": url, "ok": false, "count": 0,
+                       "error": e.to_string()})
+            }
+        };
+        rank_results.push(entry);
+    }
+
+    let count = block_ids.len() as u64;
+    let resp = json!({
+        "ok": ok_any,
+        "count": count,
+        "mode": "router",
+        "dp_rank": dp_rank,
+        "worker_url": worker_url,
+        "prefetch_count": prefetch_count,
+        "rank_results": rank_results,
+    });
+    let status = if ok_any {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    (status, Json(resp)).into_response()
+}
+
+/// Select a worker for `/kv/prefetch`.
+///
+/// `token_inputs` is the exact selection input used by PD inference: cache-aware
+/// scores the same token-id prefix tree, so a prefetch with the same tokens
+/// lands on the worker that will serve the request. `prompt` is a text-only
+/// approximation for callers that cannot provide tokens. Everything else
+/// (consistent_hash, load-based policies) falls back to headers.
+fn select_prefetch_worker(
+    policy: &dyn LoadBalancingPolicy,
+    workers: &[Arc<dyn Worker>],
+    token_inputs: Option<&WorkerTokenInputs>,
+    prompt: Option<&str>,
+    model: Option<&str>,
+    headers: &RequestHeaders,
+) -> Option<usize> {
+    if let (Some(inputs), Some(cache)) = (
+        token_inputs,
+        policy.as_any().downcast_ref::<CacheAwarePolicy>(),
+    ) {
+        let prepared = policy.prepare_cache_selection(workers, inputs, model, None, None);
+        if let Some(idx) = cache.select_prepared(workers, prepared.as_ref(), "prefill") {
+            return Some(idx);
+        }
+    }
+    policy.select_worker_with_headers(workers, prompt, Some(headers))
+}
+
+/// Extract host from a base worker URL like "http://127.0.0.1:8000"
+/// (handles plain and [ipv6] hosts; prefetch ports live on the same machine as vllm)
+fn extract_host_from_base_url(base_url: &str) -> String {
+    let no_scheme = base_url
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    if let Some(rest) = no_scheme.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return format!("[{}]", &rest[..end]);
+        }
+    }
+    no_scheme
+        .rsplit_once(':')
+        .map(|(h, _)| h.to_string())
+        .unwrap_or_else(|| no_scheme.to_string())
+}
+
+/// Resolve the UCM prefetch base port for the selected prefill worker.
+///
+/// Several vLLM instances can share one node, so a single global
+/// `UCM_PREFETCH_BASE_PORT` cannot address them. `UCM_PREFETCH_BASE_PORT_MAP`
+/// maps a worker address (`host:port`, bare `port`, or the full base URL) to
+/// that instance's `prefetch_http.base_port`, e.g.:
+/// `UCM_PREFETCH_BASE_PORT_MAP=7101=6997,7102=7001,7103=7005,7104=7009`
+fn resolve_prefetch_base_port(worker_base_url: &str, default_port: u32) -> u32 {
+    let map = match std::env::var("UCM_PREFETCH_BASE_PORT_MAP") {
+        Ok(value) if !value.trim().is_empty() => value,
+        _ => return default_port,
+    };
+    let no_scheme = worker_base_url
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
+    let port = no_scheme.rsplit_once(':').map(|(_, p)| p).unwrap_or("");
+    for entry in map.split([',', ';']) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = entry.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        let Ok(base) = value.parse::<u32>() else {
+            continue;
+        };
+        if key == no_scheme || key == format!("http://{no_scheme}") || key == port {
+            return base;
+        }
+    }
+    default_port
 }
 
 /// Transparent proxy handler for unmatched routes
@@ -940,7 +1291,9 @@ pub fn build_app_with_wasm_middleware(
         .route("/health_generate", get(health_generate))
         .route("/v1/models", get(v1_models))
         .route("/get_model_info", get(get_model_info))
-        .route("/get_server_info", get(get_server_info));
+        .route("/get_server_info", get(get_server_info))
+        // UCM KV prefetch passthrough: 与推理共享 policy 选路(旁路,不占推理并发额度)
+        .route("/kv/prefetch", post(kv_prefetch));
 
     let admin_routes = Router::new()
         .route("/add_worker", post(add_worker))
