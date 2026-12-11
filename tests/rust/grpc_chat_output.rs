@@ -483,4 +483,47 @@ async fn kimi_k3_initial_channel_and_tool_argument_attribution() {
             .skip_special_tokens,
         Some(false)
     );
+
+    // Unified parsers recognize tool syntax independently of the request's
+    // tool choice; neither response mode may expose an unrequested call.
+    for stream in [false, true] {
+        for remove_tools in [false, true] {
+            let mut disabled = serde_json::to_value(request(&model, stream)).unwrap();
+            disabled["reasoning_effort"] = json!("high");
+            if remove_tools {
+                disabled.as_object_mut().unwrap().remove("tools");
+                disabled.as_object_mut().unwrap().remove("tool_choice");
+            } else {
+                disabled["tool_choice"] = json!("none");
+            }
+            let prepared = frontend
+                .prepare(serde_json::from_value(disabled).unwrap())
+                .await
+                .unwrap();
+            let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+            assert_eq!(response.status(), if stream { 200 } else { 502 });
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(body.contains("tool calling is disabled"), "{body}");
+            assert!(!body.contains("\"tool_calls\""), "{body}");
+            assert!(!body.contains("[DONE]"), "{body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn harmony_tools_are_rejected_by_model_type_not_path_name() {
+    let model = model();
+    let path = model.path().join("config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["model_type"] = json!("gpt_oss");
+    std::fs::write(path, config.to_string()).unwrap();
+    let frontend = EngineFrontend::new();
+    // The Qwen-looking directory must not override the actual native parser.
+    let error = frontend
+        .prepare(request(&model, false))
+        .await
+        .err()
+        .unwrap();
+    assert!(format!("{error:?}").contains("Harmony"));
 }

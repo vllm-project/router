@@ -28,6 +28,7 @@ fn decoded_events(
     async_stream::try_stream! {
         let mut detok = tok.as_ref().map(|t| decode_stream(&**t, &prompt_ids, skip_special));
         let mut prompt_tokens = prompt_ids.len();
+        let mut engine_prompt_tokens = None;
         let mut output_tokens = 0;
         let mut first = false;
         yield DecodedTextEvent::Start { prompt_token_ids: prompt_ids.clone(), prompt_logprobs: None };
@@ -44,6 +45,7 @@ fn decoded_events(
                 })?;
             if let Some(info) = &msg.prompt_info {
                 prompt_tokens = info.num_prompt_tokens as usize;
+                engine_prompt_tokens = Some(prompt_tokens);
             }
             let Some(output) = &msg.outputs else { continue };
             output_tokens += output.num_tokens as usize;
@@ -72,7 +74,7 @@ fn decoded_events(
                     _ => Err(parser_error("gRPC generation returned an unknown finish reason"))?,
                 };
                 if let Some(observer) = &observer {
-                    observer.record_usage(EngineUsage { prompt_tokens: Some(prompt_tokens), completion_tokens: output_tokens });
+                    observer.record_usage(EngineUsage { prompt_tokens: engine_prompt_tokens, completion_tokens: output_tokens });
                 }
                 let mut finished = Finished { usage: Default::default(), finish_reason, kv_transfer_params: None, ec_transfer_params: None };
                 finished.usage.prompt_token_count = prompt_tokens;
@@ -113,6 +115,7 @@ pub(super) async fn respond(
     mut reply: ChatReply,
     processor: DynChatOutputProcessor,
     streaming: bool,
+    allow_tools: bool,
 ) -> Response {
     // Streaming P/D commitment is recorded when the response frame is consumed,
     // through GrpcStreamTask; the raw engine callback is for collected replies.
@@ -133,6 +136,26 @@ pub(super) async fn respond(
                 .into_response();
         }
     };
+    // Unified parsers may recognize tool syntax even when the request disables
+    // tools. Fail the response instead of exposing an unrequested call.
+    let events = events
+        .map(move |event| {
+            let has_tools = match &event {
+                Ok(ChatEvent::ToolCallStart { .. } | ChatEvent::ToolCallArgumentsDelta { .. }) => {
+                    true
+                }
+                Ok(ChatEvent::Done { message, .. }) => message.has_tool_calls(),
+                _ => false,
+            };
+            if has_tools && !allow_tools {
+                Err(parser_error(
+                    "model returned a tool call when tool calling is disabled",
+                ))
+            } else {
+                event
+            }
+        })
+        .boxed();
     if streaming {
         stream_events(events, reply).await
     } else {
@@ -361,4 +384,84 @@ async fn stream_events(
         .extensions_mut()
         .insert(GrpcStreamTask::with_output_frame(producer, output_frame).with_failure(failed_rx));
     response
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[path = "../../../tests/rust/common/grpc_frontend_fixture.rs"]
+mod fixture;
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[path = "../../../tests/rust/common/mock_vllm_rs.rs"]
+mod mock_worker;
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+mod tests {
+    use super::{
+        fixture,
+        mock_worker::{MockVllmRs, MockVllmRsServer},
+    };
+    use crate::backend::{EngineFrontend, EngineOutcomeObserver};
+    use axum::body::to_bytes;
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+    use vllm_tokenizer::{HuggingFaceTokenizer, Tokenizer};
+
+    #[tokio::test]
+    async fn observed_prompt_usage_requires_engine_evidence() {
+        let source = fixture::qwen_model_fixture();
+        let model = tempfile::Builder::new().prefix("Qwen3-").tempdir().unwrap();
+        for file in ["config.json", "tokenizer.json", "tokenizer_config.json"] {
+            std::fs::copy(source.path().join(file), model.path().join(file)).unwrap();
+        }
+        let tokenizer = HuggingFaceTokenizer::new(&model.path().join("tokenizer.json")).unwrap();
+        let ids = tokenizer.encode("plain answer", false).unwrap();
+        let frontend = EngineFrontend::new();
+        for omit_prompt_info in [false, true] {
+            let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+                frames: Some(vec![("plain answer".into(), ids.clone())]),
+                omit_prompt_info,
+                ..Default::default()
+            })
+            .await;
+            for stream in [false, true] {
+                let request = serde_json::from_value(json!({
+                    "model":model.path().to_str().unwrap(),
+                    "messages":[{"role":"user","content":"hello"}],
+                    "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],
+                    "tool_choice":"auto", "stream":stream, "stream_options":{"include_usage":true}
+                })).unwrap();
+                let prepared = frontend.prepare(request).await.unwrap();
+                let prompt_tokens = prepared.tokenized.token_ids.len();
+                let observer = Arc::new(EngineOutcomeObserver::default());
+                let response = frontend
+                    .dispatch_with_first_output(
+                        &worker.grpc_url,
+                        prepared,
+                        None,
+                        Some(observer.clone()),
+                    )
+                    .await;
+                assert_eq!(response.status(), 200);
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let body = String::from_utf8(bytes.to_vec()).unwrap();
+                let client_usage: Value = if stream {
+                    assert!(body.contains("[DONE]"));
+                    body.lines()
+                        .filter_map(|line| line.strip_prefix("data: "))
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                        .find_map(|value| value.get("usage").filter(|u| !u.is_null()).cloned())
+                        .unwrap()
+                } else {
+                    serde_json::from_str::<Value>(&body).unwrap()["usage"].clone()
+                };
+                assert_eq!(client_usage["prompt_tokens"], prompt_tokens);
+                let observed = observer.usage().unwrap();
+                assert_eq!(
+                    observed.prompt_tokens,
+                    (!omit_prompt_info).then_some(prompt_tokens)
+                );
+                assert_eq!(observed.completion_tokens, ids.len());
+                assert!(!observer.failed());
+            }
+        }
+    }
 }

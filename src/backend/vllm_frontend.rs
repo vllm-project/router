@@ -11,6 +11,7 @@ use vllm_chat::{
     ChatToolChoice, GenerationPromptMode, LoadModelBackendsOptions, LoadedModelBackends,
     ReasoningEffort, ResolvedToolContext, SamplingParams,
 };
+use vllm_text::backend::hf::{load_model_config, ResolvedModelFiles};
 use vllm_text::{Prompt, TextDecodeOptions};
 
 use super::encode_cache::{FrontendCache, PromptEncoder};
@@ -26,6 +27,7 @@ pub use vllm_tokenizer::IncrementalDecoder as IncrementalDecoderTrait;
 pub struct VllmFrontend {
     backends: Arc<LoadedModelBackends>,
     encoder: PromptEncoder,
+    uses_harmony: bool,
 }
 
 impl VllmFrontend {
@@ -44,6 +46,11 @@ impl VllmFrontend {
             },
         )
         .await?;
+        // The trait-object backend does not expose its parser mode. Read the
+        // cached config once, using the same resolver as the upstream backend.
+        let files = ResolvedModelFiles::new(model_id, None).await?;
+        let uses_harmony =
+            load_model_config(files.config_path.as_deref())?.model_type() == Some("gpt_oss");
         let cache = if cache.is_some() {
             match deterministic_model(model_id).await {
                 Ok(true) => cache,
@@ -82,6 +89,7 @@ impl VllmFrontend {
         Ok(Self {
             backends: Arc::new(backends),
             encoder,
+            uses_harmony,
         })
     }
 
@@ -102,6 +110,9 @@ impl VllmFrontend {
         &self,
         request: &mut ChatRequest,
     ) -> vllm_chat::Result<vllm_chat::DynChatOutputProcessor> {
+        if self.uses_harmony {
+            return Err(vllm_chat::Error::ParserDisabled { kind: "Harmony" });
+        }
         let model_id = self.backends.text_backend.model_id();
         if request.chat_options.reasoning_effort.is_some()
             && vllm_chat::ParserSelection::Auto

@@ -492,7 +492,12 @@ impl GrpcEngineBackend {
             observer,
         };
         if let Some(processor) = output_processor {
-            return chat_output::respond(stream, reply, processor, request.stream).await;
+            let allow_tools = output_chat.as_ref().is_some_and(|chat| {
+                !chat.tools().is_empty()
+                    && !matches!(chat.tool_choice(), vllm_chat::ChatToolChoice::None)
+            });
+            return chat_output::respond(stream, reply, processor, request.stream, allow_tools)
+                .await;
         }
         if request.stream {
             stream_openai(stream, reply, n_prompt_tokens).await
