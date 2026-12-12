@@ -507,6 +507,7 @@ pub(crate) struct ProgramSchedulerState {
     /// Monotonic fence for target topology or target-attribute changes.
     pub(crate) target_snapshot_revision: u64,
     pub(crate) rank_queues: HashMap<String, VecDeque<ProgramRef>>,
+    pub(crate) tao_batch_cursor: HashMap<String, String>,
     pub(crate) global_queues: HashMap<String, VecDeque<ProgramRef>>,
     pub(crate) observations: HashMap<String, RankObservationState>,
     pub(crate) rank_factors: HashMap<String, ProgressTtlFactors>,
@@ -569,6 +570,7 @@ impl ProgramSchedulerState {
             model_target_snapshots: HashMap::new(),
             target_snapshot_revision: 0,
             rank_queues: HashMap::new(),
+            tao_batch_cursor: HashMap::new(),
             global_queues: HashMap::new(),
             observations: HashMap::new(),
             rank_factors: HashMap::new(),

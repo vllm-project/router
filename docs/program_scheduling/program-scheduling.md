@@ -293,7 +293,15 @@ For aggregated HTTP serving, select `resume_order: "dp_admission_tao"` with
 `global_queue: true`. Omit `token_capacity_per_dp_rank` and leave `binding_only`
 disabled. See [the example configuration](../../examples/configs/program_dynamic_dp_admission.json).
 
-For each paused Program with a waiting model request, TAO estimates how many
+Each scheduling pass prices at most 128 waiting Programs per model pool,
+independently of the solver frontier limit. Up to 64 slots prioritize the earliest
+overdue requests; the remaining slots rotate through the queue so infeasible
+requests cannot permanently hide later candidates. Prefix pricing and option
+storage are bounded by 128 times the eligible backend count; queue discovery
+and sorting still depend on queue length. This is a work bound, not a tuned
+throughput setting.
+
+For each selected paused Program with a waiting model request, TAO estimates how many
 input tokens match the prefix on each eligible backend in the same model pool.
 Placing that request consumes its input length minus its estimated match on that
 backend. The DP maximizes total estimated cached tokens, breaking ties by total
@@ -302,7 +310,7 @@ An active Program returning within its TTL keeps its placement if its next
 request fits. TAO uses KV headroom for admission and bypasses the native
 per-target active-Program count and growth-reserve gates.
 
-Overdue waiting requests are considered in earliest-deadline order. Each uses
+Within the selected batch, overdue requests are considered in earliest-deadline order. Each uses
 its best-value currently feasible backend without exceeding its token budget;
 an unplaceable overdue request does not block other work. The configured solver
 then selects ordinary admissions from the remaining budget. Deadline expiry is

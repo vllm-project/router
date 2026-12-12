@@ -8,6 +8,9 @@ use super::scheduler_state::{ProgramPauseReason, ProgramSchedulerState};
 use super::{ProgramResumeOrder, ProgramScheduler, ProgramState, ProgramStatus};
 use std::time::Instant;
 
+// Bound prefix pricing and matrix allocation independently of the DP frontier.
+const TAO_CANDIDATE_BATCH: usize = 128;
+
 impl ProgramScheduler {
     pub(crate) fn uses_tao_admission(&self) -> bool {
         self.config.resume_order == ProgramResumeOrder::DpAdmissionTAO
@@ -70,6 +73,57 @@ impl ProgramScheduler {
         self.backend_unavailable_tokens(state, target)
             .unwrap_or(0)
             .saturating_add(self.tao_reserved_tokens(state, target))
+    }
+
+    /// Reserve half the batch for earliest overdue requests; rotate the rest
+    /// so infeasible overdue requests cannot hide the rest of a deep queue.
+    /// Queue discovery/sorting still visits the waiters; prefix pricing is bounded.
+    fn tao_candidate_batch(
+        &self,
+        state: &mut ProgramSchedulerState,
+        pool: &str,
+        mut queued: Vec<super::ProgramRef>,
+        now: Instant,
+    ) -> Vec<super::ProgramRef> {
+        queued.sort_by(|a, b| a.program_id().cmp(b.program_id()));
+        if queued.len() <= TAO_CANDIDATE_BATCH {
+            return queued;
+        }
+        let mut overdue: Vec<_> = queued
+            .iter()
+            .filter_map(|p| {
+                state.decisions[p]
+                    .force_resume_deadline
+                    .filter(|deadline| *deadline <= now)
+                    .map(|d| (d, p.clone()))
+            })
+            .collect();
+        overdue.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.program_id().cmp(b.1.program_id()))
+        });
+        let mut selected: Vec<_> = overdue
+            .into_iter()
+            .take(TAO_CANDIDATE_BATCH / 2)
+            .map(|(_, p)| p)
+            .collect();
+        let start = state.tao_batch_cursor.get(pool).map_or(0, |last| {
+            queued.partition_point(|p| p.program_id() <= last.as_str()) % queued.len()
+        });
+        for p in queued.iter().cycle().skip(start).take(queued.len()) {
+            if selected.contains(p) {
+                continue;
+            }
+            selected.push(p.clone());
+            state
+                .tao_batch_cursor
+                .insert(pool.to_string(), p.program_id().to_string());
+            if selected.len() == TAO_CANDIDATE_BATCH {
+                break;
+            }
+        }
+        selected.sort_by(|a, b| a.program_id().cmp(b.program_id()));
+        selected
     }
 
     pub(crate) fn schedule_tao_admission(
@@ -138,7 +192,7 @@ impl ProgramScheduler {
                 })
                 .cloned()
                 .collect();
-            let mut queued: Vec<_> = state
+            let queued: Vec<_> = state
                 .runtime
                 .iter_views()
                 .filter(|v| {
@@ -149,7 +203,7 @@ impl ProgramScheduler {
                 })
                 .map(|v| v.reference.clone())
                 .collect();
-            queued.sort_by(|a, b| a.program_id().cmp(b.program_id()));
+            let queued = self.tao_candidate_batch(state, &pool, queued, now);
             let mut budgets: Vec<_> = targets
                 .iter()
                 .map(|t| {
@@ -556,6 +610,54 @@ mod tests {
         );
         assert_eq!(s.tao_reserved_tokens(&st, "t0"), 100);
     }
+    #[test]
+    fn scheduling_prices_only_one_bounded_batch_per_pass() {
+        let s = setup(&[1000]);
+        let handles: Vec<_> = (0..TAO_CANDIDATE_BATCH + 1)
+            .map(|i| enqueue(&s, &format!("p{i:04}"), 1, "miss"))
+            .collect();
+        let mut st = s.state.lock();
+        assert!(s.schedule_waiting(&mut st, Instant::now()));
+        assert_eq!(
+            handles
+                .iter()
+                .filter(|h| st.runtime.placement(h.program()).is_some())
+                .count(),
+            TAO_CANDIDATE_BATCH
+        );
+        assert!(s.schedule_waiting(&mut st, Instant::now()));
+        assert!(handles
+            .iter()
+            .all(|h| st.runtime.placement(h.program()).is_some()));
+    }
+
+    #[test]
+    fn candidate_batches_are_bounded_and_rotate_past_infeasible_overdue_waiters() {
+        let s = setup(&[100]);
+        let handles: Vec<_> = (0..TAO_CANDIDATE_BATCH * 3)
+            .map(|i| enqueue(&s, &format!("p{i:04}"), 200, "miss"))
+            .collect();
+        let now = Instant::now();
+        let mut st = s.state.lock();
+        st.decisions
+            .get_mut(handles[0].program())
+            .unwrap()
+            .force_resume_deadline = Some(now);
+        let queued: Vec<_> = handles.iter().map(|h| h.program().clone()).collect();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..4 {
+            let batch = s.tao_candidate_batch(&mut st, "m", queued.clone(), now);
+            assert_eq!(batch.len(), TAO_CANDIDATE_BATCH);
+            assert!(batch.contains(handles[0].program()));
+            assert_eq!(
+                batch.iter().collect::<std::collections::HashSet<_>>().len(),
+                batch.len()
+            );
+            seen.extend(batch);
+        }
+        assert_eq!(seen.len(), queued.len());
+    }
+
     #[test]
     fn active_return_that_no_longer_fits_gets_queue_deadline() {
         for expired in [false, true] {
