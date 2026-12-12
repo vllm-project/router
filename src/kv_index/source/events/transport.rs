@@ -140,6 +140,7 @@ mod tests {
             false,
             &mut receiver,
             b"topic",
+            &super::super::liveness::SourceAge::new("test", 0, "inproc://transport-test"),
             |frames, _topic| {
                 received.push(frames);
                 false
@@ -434,6 +435,7 @@ pub(super) async fn while_connected<T>(
     watch: bool,
     sub: &mut ReadableSocket,
     topic: &[u8],
+    age: &super::liveness::SourceAge,
     mut queue_live: impl FnMut(Vec<Vec<u8>>, &[u8]) -> bool,
 ) -> io::Result<ReplayPoll<T>> {
     tokio::pin!(replay);
@@ -449,7 +451,7 @@ pub(super) async fn while_connected<T>(
             }
             _ = tokio::time::sleep(Duration::from_millis(1)) => {
                 for _ in 0..64 {
-                    let frames = match sub.socket().recv_multipart(zmq::DONTWAIT) {
+                    let frames = match age.recv(sub.socket(), topic) {
                         Ok(frames) => frames,
                         Err(zmq::Error::EAGAIN) => break,
                         Err(error) => return Err(io::Error::other(error)),
@@ -480,9 +482,12 @@ pub(in crate::kv_index) fn live_sequence(
     let [_, seq, _] = frames else {
         return Err(());
     };
-    Ok(Some(i64::from_be_bytes(
-        seq.as_slice().try_into().map_err(|_| ())?,
-    )))
+    let seq = i64::from_be_bytes(seq.as_slice().try_into().map_err(|_| ())?);
+    // Live sequences must leave room for a successor. Replay has its own sentinel.
+    if !(0..i64::MAX).contains(&seq) {
+        return Err(());
+    }
+    Ok(Some(seq))
 }
 
 /// A replay reply carries `[empty, topic, sequence, payload]`.
@@ -517,6 +522,10 @@ mod frame_tests {
         assert_eq!(live_sequence(&frames, b"kv"), Err(()));
         frames[1].resize(9, 0);
         assert_eq!(live_sequence(&frames, b"kv"), Err(()));
+        for seq in [-1, i64::MAX] {
+            frames[1] = seq.to_be_bytes().to_vec();
+            assert_eq!(live_sequence(&frames, b"kv"), Err(()));
+        }
     }
 
     #[test]
