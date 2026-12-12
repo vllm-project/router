@@ -17,7 +17,7 @@ use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::transport::Channel;
-use tracing::{debug, error, info, warn, Instrument};
+use tracing::{debug, error, info, instrument::WithSubscriber, warn, Instrument};
 use uuid::Uuid;
 
 use super::convert::{
@@ -65,7 +65,8 @@ where
             // Connections and their buffer workers outlive individual RPCs.
             // Inheriting the current span would keep a request's dispatch and
             // decision alive until the cached channel closes, also on reconnect.
-            tokio::spawn(future);
+            // Keep ordinary connection logs on the caller's dispatcher.
+            tokio::spawn(future.with_current_subscriber());
         } else {
             // kube-client enables hyper-util/tracing in the unified dependency
             // graph. Its TokioExecutor inherits the span even when Router OTel
@@ -1038,6 +1039,54 @@ mod tests {
     use super::*;
     use crate::backend::pb::{GenerateResponse, PromptInfo, SequenceOutput};
     use std::sync::atomic::Ordering;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn enabled_channel_task_keeps_local_subscriber_without_retaining_span() {
+        use tracing_subscriber::{layer::SubscriberExt, Layer};
+
+        struct CountEvents(Arc<std::sync::atomic::AtomicUsize>);
+        impl<S: tracing::Subscriber> Layer<S> for CountEvents {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event.metadata().target() == "grpc_executor_subscriber" {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        let events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(CountEvents(events.clone()));
+        let subscriber_guard = tracing::subscriber::set_default(subscriber);
+        let request = tracing::info_span!("local_grpc_request");
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        {
+            let _entered = request.enter();
+            hyper::rt::Executor::execute(
+                &ChannelTaskExecutor {
+                    otel_enabled: || true,
+                },
+                async move {
+                    tracing::info!(target: "grpc_executor_subscriber", "connection task still logs");
+                    let _ = finished_tx.send(tracing::Span::current().is_none());
+                },
+            );
+        }
+        drop(request);
+        // A current-thread runtime cannot poll the spawned task before this
+        // scope ends. Its dispatcher must survive independently of the caller.
+        drop(subscriber_guard);
+        assert!(tokio::time::timeout(Duration::from_secs(5), finished_rx)
+            .await
+            .unwrap()
+            .unwrap());
+        assert_eq!(
+            events.load(Ordering::SeqCst),
+            1,
+            "detached tasks retain the dispatcher for ordinary connection logs"
+        );
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn channel_executor_detaches_enabled_tasks_and_preserves_disabled_context() {

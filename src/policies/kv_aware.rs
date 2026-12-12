@@ -281,15 +281,18 @@ impl PdWorkPrices {
                 continue;
             };
             let mut additional = price.input_tokens;
-            // Even a hit with zero transfer credit needs evidence for observation.
+            // Full-price work still needs live evidence to certify zero credit.
             let has_prediction = price.predicted_cached_tokens.is_some();
-            if price.additional_tokens < price.input_tokens || has_prediction {
+            if price.additional_tokens < price.input_tokens
+                || has_prediction
+                || price.lookup_available
+            {
                 if let Some(guards) =
                     pin_credit(self.evidence.get(&price.target).into_iter().flatten())
                 {
                     pins.extend(guards);
                     additional = price.additional_tokens;
-                } else if has_prediction {
+                } else if has_prediction || price.lookup_available {
                     discarded_predictions.insert(url.as_str());
                 }
             }
@@ -1453,7 +1456,7 @@ impl KvAwarePolicy {
                 }
                 let evidence_start = hashes.hashes.placement.as_ref().map(Vec::len);
                 let tracks_prediction = matches!(stage, WorkStage::Prefill) && prompts.len() == 1;
-                hashes.hashes.track_misses = tracks_prediction && evidence_start.is_some();
+                hashes.hashes.track_misses = evidence_start.is_some();
                 let (matches, available) = Self::cached_matches(
                     hashes,
                     &mut lookups,
@@ -1959,7 +1962,7 @@ impl KvAwarePolicy {
                     lora_name,
                     cache_salt,
                     reserve_prefill,
-                    observe,
+                    true,
                 )?
             };
             let guard = fallback_guard.unwrap_or_else(|| self.selection_lock.lock());
@@ -2057,12 +2060,9 @@ impl KvAwarePolicy {
                 .then(|| plan.prediction_at(position, prefix.as_ref()))
                 .flatten();
             let mut lookup_available = plan.lookup_available[position];
-            let _observation_pins = if placement_pins.is_none()
-                && prediction
-                    .as_ref()
-                    .and_then(KvRoutePrediction::cached_tokens)
-                    .is_some()
-            {
+            // A known miss is an observation too, including batch and public
+            // receipt calls without a physical cache prediction or slot.
+            let _observation_pins = if placement_pins.is_none() && lookup_available {
                 match PlacementEvidence::try_pin_all(
                     plan.placement
                         .iter()
@@ -2368,13 +2368,13 @@ impl KvAwarePolicy {
             let mut total_prefill = 0u64;
             let mut single_matches = Vec::new();
             let mut available = has_tokens && !prompts.is_empty();
-            let prediction_eligible = observe
+            let receipt_eligible = observe
                 && has_tokens
-                && prompts.len() == 1
                 && input.allows_credit(worker_index, workers.len())
                 && credit_fallback.is_none()
                 && binding.cache_key.is_some();
-            query_cache.hashes.track_misses = prediction_eligible;
+            let prediction_eligible = receipt_eligible && prompts.len() == 1;
+            query_cache.hashes.track_misses = receipt_eligible;
             if has_tokens {
                 for ids in prompts.iter() {
                     if !input.allows_credit(worker_index, workers.len()) {
@@ -3523,7 +3523,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_credit_receipt_loses_availability_when_its_observation_pin_is_revoked() {
+    fn zero_credit_receipts_lose_availability_when_their_source_is_revoked() {
         struct RevokeOnSample(Arc<crate::kv_index::SourceBinding>);
         impl LoadProvider for RevokeOnSample {
             fn sample(&self, _: &RoutableTarget) -> LoadSample {
@@ -3531,7 +3531,78 @@ mod tests {
                 LoadSample::default()
             }
         }
-        let mut policy = KvAwarePolicy::default();
+        let mut observations = Vec::new();
+        for with_slot in [false, true] {
+            for batched in [false, true] {
+                for observe in [false, true] {
+                    let mut policy = KvAwarePolicy::default();
+                    if !with_slot {
+                        policy.slot_manager = None;
+                    }
+                    let workers = decode_pool(&["http://prefill"]);
+                    let target = target(workers[0].url(), 0);
+                    let source = Arc::new(full_binding(target.clone(), 16));
+                    source.begin_empty(0);
+                    policy.register_target_with_cache_identity(
+                        workers[0].url(),
+                        target,
+                        CacheKey {
+                            model: "model".into(),
+                            block_size: 16,
+                        },
+                        source.clone(),
+                    );
+                    policy.load = Arc::new(RevokeOnSample(source));
+                    let prompt = [7; 33];
+                    let inputs = WorkerTokenInputs::from([(
+                        workers[0].base_url().to_owned(),
+                        Arc::from([prompt.to_vec(), prompt.to_vec()]),
+                    )]);
+                    let tokens = if batched {
+                        KvRequestTokens::PerWorker(&inputs)
+                    } else {
+                        KvRequestTokens::Shared(Some(&prompt))
+                    };
+                    let receipt = if observe {
+                        select_with_kv_observation(
+                            &policy,
+                            &workers,
+                            QualifiedKvInput {
+                                tokens,
+                                eligibility: None,
+                                cache_read_fallback: None,
+                            },
+                            None,
+                            None,
+                            None,
+                            &[],
+                        )
+                        .unwrap()
+                        .0
+                    } else {
+                        policy
+                            .select_worker_with_inputs(&workers, tokens, None, None, None, &[])
+                            .unwrap()
+                    };
+                    let observed = receipt.trace.receipt;
+                    release_receipt(&workers, &receipt);
+                    observations.push((with_slot, batched, observe, observed));
+                }
+            }
+        }
+        assert!(
+            observations.iter().all(|(_, batched, _, receipt)| {
+                receipt.new_prefill_tokens == Some(if *batched { 66 } else { 33 })
+                    && receipt.credited_tokens.is_none()
+                    && receipt.outcome == KvDecisionOutcome::PlacementUnavailable
+            }),
+            "revoked zero-credit observations: {observations:?}"
+        );
+    }
+
+    #[test]
+    fn batched_prefill_zero_credit_requires_a_live_source_at_commit() {
+        let policy = KvAwarePolicy::default();
         let workers = decode_pool(&["http://prefill"]);
         let target = target(workers[0].url(), 0);
         let source = Arc::new(full_binding(target.clone(), 16));
@@ -3545,28 +3616,25 @@ mod tests {
             },
             source.clone(),
         );
-        policy.load = Arc::new(RevokeOnSample(source));
-        let prompt = [7; 33];
-        let (receipt, prediction) = select_with_kv_observation(
-            &policy,
-            &workers,
-            QualifiedKvInput {
-                tokens: KvRequestTokens::Shared(Some(&prompt)),
-                eligibility: None,
-                cache_read_fallback: None,
-            },
-            None,
-            None,
-            None,
-            &[],
-        )
-        .unwrap();
-        assert!(prediction.is_none());
-        let observed = receipt.trace.receipt;
-        release_receipt(&workers, &receipt);
-        assert_eq!(observed.new_prefill_tokens, Some(33));
-        assert_eq!(observed.credited_tokens, None);
-        assert_eq!(observed.outcome, KvDecisionOutcome::PlacementUnavailable);
+        let prompts = [vec![7; 33], vec![8; 33]];
+        let inputs = [(workers[0].as_ref(), prompts.as_slice(), true)];
+        let mut hashes = PromptHashes::new();
+        let prices = policy.prepare_prefill_prices(&inputs, &mut hashes).unwrap();
+        {
+            let live = prices.validate(&workers);
+            let work = live.prefill_work(workers[0].url()).unwrap();
+            assert_eq!(work.new_prefill_tokens, 66);
+            assert!(work.lookup_available);
+            assert!(live.prefill_prediction(workers[0].url()).is_none());
+        }
+        assert!(source.apply_batch(2, &event_batch(Vec::new())).is_err());
+        let revoked = prices.validate(&workers);
+        let work = revoked.prefill_work(workers[0].url()).unwrap();
+        assert_eq!(work.new_prefill_tokens, 66);
+        assert!(
+            !work.lookup_available,
+            "a batched miss needs a live source, even at unchanged full price"
+        );
     }
 
     #[test]

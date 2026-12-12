@@ -344,8 +344,9 @@ Program Prefill uses one pure selection and reports unavailable token credit.
 HTTP and gRPC dispatches share the same receipt contract. Receipt fields contain
 no prompt, token IDs, request identity, or worker URL.
 
-With OTel on, connection tasks keep the subscriber without inheriting a request
-span, so cached connections do not retain completed request spans. HTTP sends
+With OTel on, gRPC connection tasks and owned HTTP send tasks retain the
+subscriber without inheriting a request span. Cached connections do not retain
+completed request spans. HTTP sends
 under an active span use one cancellable Tokio send task; sends without a
 current span and OTel-off sends remain direct. This task overhead is unmeasured.
 Turning OTel off creates no decision/dispatch spans and preserves passive trace
