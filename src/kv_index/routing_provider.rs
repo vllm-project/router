@@ -18,6 +18,12 @@ use smallvec::SmallVec;
 #[derive(Clone, Debug, Default)]
 pub struct ObservedMatches {
     pub matches: Vec<TierMatch>,
+    /// A usable view covers every target in this query's domain, including
+    /// targets with no matching prefix. When placement collection is active,
+    /// `true` requires forwarding this query's source evidence for hits and
+    /// misses of every covered target. Dense (`target_scoped() == false`)
+    /// results can be memoized across bindings, so incomplete target or
+    /// evidence coverage must report `false`.
     pub available: bool,
 }
 
@@ -34,6 +40,8 @@ pub struct ObservedMatches {
 pub trait TieredMatchProvider: Send + Sync {
     /// Observe the same query. Existing providers conservatively leave
     /// availability unknown, including when their result is empty.
+    /// Overrides that report availability must uphold the complete-domain
+    /// evidence contract on [ObservedMatches].
     #[doc(hidden)]
     fn observed_matches_with_cache<'a>(
         &self,

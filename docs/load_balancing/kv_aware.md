@@ -314,8 +314,11 @@ An unavailable numeric field is JSON `null` in `KvDecisionReceipt` and
 `unavailable` in the span. Known zero remains numeric zero, with an outcome
 such as `no_reusable_prefix`. Replaying or untrusted sources, custom providers
 without availability reporting, and shared-domain misses without a source
-snapshot report unavailable credit. A hit does not establish an exact source
-recovery state. OTel integers above `i64::MAX` use exact decimal strings.
+snapshot report unavailable credit. Availability-enabled providers must forward
+hit and miss evidence from the same query for every target in its domain,
+including targets with no matching prefix. Partial target or evidence coverage
+reports unavailable credit. A hit does not establish an exact source recovery
+state. OTel integers above `i64::MAX` use exact decimal strings.
 
 The existing routing counters retain their vocabulary. For example,
 `vllm_router_prefix_routing_decisions_total{outcome="prefix_cost"}` describes the scoring
