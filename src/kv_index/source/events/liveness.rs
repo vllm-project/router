@@ -1,4 +1,6 @@
 //! Age of the last frame received on the live SUB socket, including rejected events.
+use super::transport::live_sequence;
+use crate::metrics::RouterMetrics;
 use metrics::Gauge;
 use parking_lot::Mutex;
 use std::time::Duration;
@@ -42,9 +44,13 @@ impl SourceAge {
 
     pub(super) fn recv(&self, socket: &zmq::Socket, topic: &[u8]) -> zmq::Result<Vec<Vec<u8>>> {
         let frames = socket.recv_multipart(zmq::DONTWAIT)?;
-        if frames.first().is_some_and(|f| f.as_slice() == topic) {
-            *self.last_seen.lock() = Instant::now();
+        // Count at receipt, before replay can buffer and recheck the same frame.
+        match live_sequence(&frames, topic) {
+            Ok(None) => return Ok(frames),
+            Ok(Some(_)) => {}
+            Err(()) => RouterMetrics::record_kv_batch_rejection("invalid_envelope"),
         }
+        *self.last_seen.lock() = Instant::now();
         Ok(frames)
     }
 
@@ -175,12 +181,33 @@ mod tests {
         source.recv(&receiver, b"epoch").unwrap();
         source.update_gauge();
         assert_eq!(age(), 5.0);
+        assert!(!handle.render().contains("invalid_envelope"));
 
-        // A matching live frame marks activity even if its payload fails admission.
-        sender.send(&b"epoch"[..], 0).unwrap();
+        // A missing payload still marks activity on the matching topic.
+        let seq = 1_i64.to_be_bytes();
+        sender
+            .send_multipart([b"epoch".as_slice(), &seq], 0)
+            .unwrap();
         source.recv(&receiver, b"epoch").unwrap();
         source.update_gauge();
         assert_eq!(age(), 0.0);
+        let assert_rejections = |count| {
+            let expected = format!(
+                r#"vllm_router_kv_batch_rejections_total{{reason="invalid_envelope"}} {count}"#
+            );
+            assert!(handle.render().lines().any(|line| line == expected));
+        };
+        assert_rejections(1);
+
+        // A short sequence is a second bad envelope. Invalid MessagePack
+        // behind a valid envelope is counted separately by the decoder.
+        for sequence in [&seq[..7], &seq[..]] {
+            sender
+                .send_multipart([b"epoch".as_slice(), sequence, &[0xc1]], 0)
+                .unwrap();
+            source.recv(&receiver, b"epoch").unwrap();
+            assert_rejections(2);
+        }
         drop(source);
         assert!(age().is_nan());
     }

@@ -978,6 +978,8 @@ async fn replay_after_clear_must_fill_later_gaps_before_publishing() {
 
 #[tokio::test]
 async fn invalid_queued_live_sequence_is_rejected_only_once() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let tcp = TcpReplay::new();
     let index = Arc::new(full_binding(target("invalid-live-overlap"), BLOCK_SIZE));
     let _handle = tcp.start_with_recovery(index.clone(), None, true);
@@ -997,6 +999,9 @@ async fn invalid_queued_live_sequence_is_rejected_only_once() {
     assert_eq!(credit(&index), 0);
     tcp.history(&retry, &[(1, &clear), (2, &store)]);
     wait_until(|| next_seq(&index) == Some(3) && credit(&index) == 4).await;
+    assert!(recorder.handle().render().lines().any(|line| {
+        line == r#"vllm_router_kv_batch_rejections_total{reason="invalid_envelope"} 1"#
+    }));
 }
 
 #[tokio::test]
