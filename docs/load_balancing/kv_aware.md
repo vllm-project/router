@@ -175,10 +175,14 @@ Router command.
 - On workers using `MooncakeStoreConnector`, set `MOONCAKE_CONFIG_PATH`, leave `MC_MS_AUTO_DISC=0`, and enable the [KV layout plugin](#automatic-layout-discovery-for-hybrid-attention). Automatic setup covers base-model requests on vLLM 0.34 HTTP and native gRPC builds that report the Store layout.
 
 Workers without a Store layout report use `--kv-hybrid-layout layout.json` with
-`mooncake_pools`. Start Router and subscribe before the Master emits a matching
-tenant `cleared` event. Router needs a new clear after restart, disconnect,
-a missing or unreadable event batch, or readmitting an automatically discovered
-tenant whose last Store projection expired. Check
+`mooncake_pools`. Register workers before the Master emits a matching tenant
+`cleared` event. Router needs a new clear after a restart, a disconnect, or a
+missing or unreadable event batch.
+
+Router forgets an automatically discovered tenant 60 seconds after it detects
+that no workers are bound to it. If a worker returns after expiry, Store scoring
+waits for a new matching `cleared` event and subsequent writes. Tenants listed in
+`mooncake_pools` retain their clear state across scale-to-zero. Check
 `vllm_router_mooncake_pools{state="waiting_clear"}` on Router's metrics endpoint.
 
 ## Manual configuration
