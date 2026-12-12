@@ -6540,7 +6540,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 selection.prefill.fallback_reason,
-                Some("pool_estimate_unavailable")
+                Some("unsupported_cache_identity")
             );
             assert_eq!(selection.prefill.new_prefill_tokens, None);
             assert_eq!(selection.prefill.credited_prefix_tokens, None);
