@@ -293,6 +293,69 @@ Use `vllm_router_kv_route_outcomes_total` to see which attempts contributed to t
 | `request_error`, `response_error`, `attempt_cancelled` | Dispatch failed, handling the response failed, or the attempt was dropped before recording a result. |
 | `request_rejected`, `backend_error` | The HTTP response reported a client error or another unsuccessful status. |
 
+### Per-request decision receipts
+
+With [OpenTelemetry enabled](../cli_reference.md), each actual
+`kv_aware` selection emits a `kv_route` span with these nine application fields:
+
+| Field | Meaning |
+| --- | --- |
+| `policy` | `kv_aware`. |
+| `stage` | `regular`, `prefill`, or `decode`. |
+| `outcome` | A bounded selection or fallback reason. |
+| `credited_tokens` | Estimated Prefill work avoided, after commit validation; not worker-reported cache reuse. |
+| `new_prefill_tokens` | Remaining Prefill work when known; unavailable for Decode. |
+| `limiting_group` | Unavailable until the provider exposes the limiting cache group. |
+| `target_index` | Selected index in the candidate slice supplied to this decision. |
+| `source_state` | `unavailable` until the provider exposes authoritative recovery state. |
+| `overhead_micros` | Local selection-call time; excludes earlier preparation and network rendering. |
+
+An unavailable numeric field is JSON `null` in `KvDecisionReceipt` and
+`unavailable` in the span. Known zero remains numeric zero, with an outcome
+such as `no_reusable_prefix`. Replaying or untrusted sources, custom providers
+without availability reporting, and shared-domain misses without a source
+snapshot report unavailable credit. Availability-enabled providers must forward
+hit and miss evidence from the same query for every target in its domain,
+including targets with no matching prefix. Partial target or evidence coverage
+reports unavailable credit. A hit does not establish an exact source recovery
+state. OTel integers above `i64::MAX` use exact decimal strings.
+
+The existing routing counters retain their vocabulary. For example,
+`vllm_router_prefix_routing_decisions_total{outcome="prefix_cost"}` describes the scoring
+path, while a receipt can report `placement_unavailable` when that path had no
+usable placement evidence. Likewise, `vllm_router_pd_prefill_decisions_total{fallback=...}`
+retains its existing candidate fallback reason; a receipt can report
+`pool_estimate_unavailable` when an incomplete pool estimate forced load routing.
+The receipt explains the decision's evidence rather than renaming old metrics.
+
+The span hierarchy for HTTP P/D is:
+
+```text
+request
+  kv_route {stage=prefill, outcome=prefix_cost, credited_tokens=32, new_prefill_tokens=1}
+    prefill_dispatch
+      HTTP client
+  kv_route {stage=decode, outcome=context_tokens, credited_tokens=unavailable}
+    decode_dispatch
+      HTTP client
+```
+
+A deferred Decode placeholder has no receipt; its final commitment does.
+Retries have separate decisions. Colocated requests use `prefill_dispatch` for
+the combined worker call. Program-bound Decode has no KV policy receipt;
+Program Prefill uses one pure selection and reports unavailable token credit.
+HTTP and gRPC dispatches share the same receipt contract. Receipt fields contain
+no prompt, token IDs, request identity, or worker URL.
+
+With OTel on, gRPC connection tasks and owned HTTP send tasks retain the
+subscriber without inheriting a request span. Cached connections do not retain
+completed request spans. HTTP sends
+under an active span use one cancellable Tokio send task; sends without a
+current span and OTel-off sends remain direct. This task overhead is unmeasured.
+Turning OTel off creates no decision/dispatch spans and preserves passive trace
+header forwarding. Use `overhead_micros`, not the parent span's duration, for
+local selection time.
+
 ## Troubleshooting
 
 | Symptom | Check |

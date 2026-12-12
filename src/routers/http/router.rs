@@ -21,12 +21,11 @@ use crate::core::{
     is_retryable_status, BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig,
     RetryExecutor, Worker, WorkerRegistry, WorkerType,
 };
+use crate::kv_decision::KvDecisionStage;
 use crate::kv_index::discovery::inferred_lora_name;
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
-#[cfg(all(test, feature = "cpu", feature = "ready"))]
-use crate::policies::kv_aware_policy;
 use crate::policies::KvRequestTokens;
 use crate::policies::{
     kv_aware_ops, select_with_kv_observation, AffinityKey, KvRequestSlot, LoadBalancingPolicy,
@@ -67,7 +66,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, warn, Instrument, Span};
 
 pub(super) fn prepare_error_status(error: &PrepareError) -> StatusCode {
     match error {
@@ -1838,6 +1837,7 @@ impl Router {
         headers: Option<&HeaderMap>,
         token_ids: KvRequestTokens<'_>,
         eligibility: Option<&[bool]>,
+        cache_read_fallback: Option<&'static str>,
         lora_name: Option<&str>,
         cache_salt: Option<&str>,
         affinity_key: Option<&AffinityKey>,
@@ -1884,6 +1884,7 @@ impl Router {
                 QualifiedKvInput {
                     tokens: token_ids,
                     eligibility,
+                    cache_read_fallback,
                 },
                 lora_name,
                 cache_salt,
@@ -2316,7 +2317,11 @@ impl Router {
                         select_with_kv_observation(
                             policy.as_ref(),
                             std::slice::from_ref(&worker),
-                            QualifiedKvInput { tokens: request_tokens, eligibility: eligibility.as_deref() },
+                            QualifiedKvInput {
+                                tokens: request_tokens,
+                                eligibility: eligibility.as_deref(),
+                                cache_read_fallback,
+                            },
                             lora_name,
                             cache_salt,
                             affinity_key.as_ref(),
@@ -2342,6 +2347,7 @@ impl Router {
                         headers,
                         request_tokens,
                         eligibility.as_deref(),
+                        cache_read_fallback,
                         lora_name,
                         cache_salt,
                         affinity_key.as_ref(),
@@ -2368,6 +2374,10 @@ impl Router {
                     };
                     debug!(attempt, worker_url = worker.url(), target = %receipt.decision.target.instance_id, rank = receipt.decision.target.dp_rank, new_prefill_tokens = receipt.new_prefill_tokens, input_known = input_tokens.is_some(), input_tokens, "KV request selected");
                 }
+                let decision_trace = kv_receipt.as_ref().map(|receipt| receipt.0.trace.clone());
+                let dispatch_span = decision_trace.as_ref().map_or_else(Span::none, |trace| {
+                    trace.dispatch_span(KvDecisionStage::Regular)
+                });
                 let load = RequestLoadGuard::from_selection(
                     worker.clone(),
                     kv_receipt,
@@ -2389,6 +2399,7 @@ impl Router {
                         },
                         program_completion.clone(),
                     )
+                    .instrument(dispatch_span)
                     .await;
 
                 // Client errors (4xx) are not worker failures - only server errors (5xx)
@@ -3964,6 +3975,7 @@ impl RouterTrait for Router {
                             QualifiedKvInput {
                                 tokens: request_tokens,
                                 eligibility: eligibility.as_deref(),
+                                cache_read_fallback,
                             },
                             lora_name,
                             cache_salt,
@@ -4014,6 +4026,7 @@ impl RouterTrait for Router {
                 QualifiedKvInput {
                     tokens: request_tokens,
                     eligibility: eligibility.as_deref(),
+                    cache_read_fallback,
                 },
                 lora_name,
                 cache_salt,
@@ -4070,6 +4083,7 @@ impl RouterTrait for Router {
         };
         let url = worker.endpoint_url(path);
 
+        let decision_trace = kv_receipt.as_ref().map(|receipt| receipt.0.trace.clone());
         let load_tracked =
             policy.tracks_request_load() || program_completion.is_some() || kv_receipt.is_some();
         let load = load_tracked
@@ -4170,6 +4184,9 @@ impl RouterTrait for Router {
                 request_phase: Some("inference"),
             },
         )
+        .instrument(decision_trace.as_ref().map_or_else(Span::none, |trace| {
+            trace.dispatch_span(KvDecisionStage::Regular)
+        }))
         .await
         {
             Ok(response) => {
@@ -4370,6 +4387,7 @@ mod tests {
     use super::*;
     use crate::backend::outcome::EngineUsage;
     use crate::kv_index::KvRoutePrediction;
+    use crate::policies::kv_aware_policy;
     use crate::routers::http::program_adapter::MAX_SSE_LINE_BYTES;
     use std::collections::HashMap;
 
@@ -4455,6 +4473,16 @@ mod tests {
                 components: Default::default(),
             },
             slot: None,
+            trace: crate::kv_decision::KvDecisionTrace::new(
+                crate::kv_decision::KvDecisionReceipt::new(
+                    KvDecisionStage::Regular,
+                    crate::kv_decision::KvDecisionOutcome::PrefixCost,
+                    0,
+                    Some(16),
+                    Some(4),
+                    std::time::Instant::now(),
+                ),
+            ),
         };
         let prediction = Some(KvRoutePrediction::Single {
             target: receipt.decision.target.clone(),
@@ -4494,6 +4522,16 @@ mod tests {
                             cost: 4.0,
                             components: Default::default(),
                         },
+                        trace: crate::kv_decision::KvDecisionTrace::new(
+                            crate::kv_decision::KvDecisionReceipt::new(
+                                KvDecisionStage::Regular,
+                                crate::kv_decision::KvDecisionOutcome::PrefixCost,
+                                0,
+                                Some(16),
+                                Some(4),
+                                std::time::Instant::now(),
+                            ),
+                        ),
                     },
                     Some(KvRoutePrediction::Single {
                         target: crate::kv_index::RoutableTarget {
@@ -8818,6 +8856,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     &[],
                     None,
                 )
@@ -8860,6 +8899,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 &[],
                 None,
             )
@@ -8893,6 +8933,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &[],
             None,
         );
@@ -8913,6 +8954,7 @@ mod tests {
                     Some(r#"{"prompt": "test"}"#),
                     None,
                     KvRequestTokens::Shared(None),
+                    None,
                     None,
                     None,
                     None,
@@ -8946,6 +8988,7 @@ mod tests {
                 Some(r#"{"prompt": "test"}"#),
                 Some(&header_map),
                 KvRequestTokens::Shared(None),
+                None,
                 None,
                 None,
                 None,
