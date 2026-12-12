@@ -1974,19 +1974,21 @@ impl VllmPDRouter {
         // returns an out-of-range index is a policy bug, but it must degrade to
         // the same "no feasible P" 503 as an empty pool instead of panicking the
         // request task.
-        let selected = if let Some(kv) = kv_aware_ops(policy.as_ref()) {
-            kv.select_worker_with_observation(&projected, KvDecisionStage::Prefill)
-                .map(|(index, trace)| (index, Some(trace)))
-        } else {
-            policy
-                .select_worker_with_headers(
-                    &projected,
-                    request_text.as_deref(),
-                    policy_headers.as_ref(),
-                )
-                .map(|index| (index, None))
-        };
-        selected.filter(|(index, _)| *index < projected.len())
+        let kv = kv_aware_ops(policy.as_ref());
+        let started = kv.map(|_| std::time::Instant::now());
+        // Keep the configured selector, including decorators, as the sole
+        // authority for this pick. The KV capability only observes its result.
+        let index = policy
+            .select_worker_with_headers(
+                &projected,
+                request_text.as_deref(),
+                policy_headers.as_ref(),
+            )
+            .filter(|index| *index < projected.len())?;
+        let trace = kv.zip(started).and_then(|(kv, started)| {
+            kv.observe_pure_selection(index, KvDecisionStage::Prefill, started)
+        });
+        Some((index, trace))
     }
 
     /// Recheck the bound endpoints after a capacity wait: an expired

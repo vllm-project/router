@@ -24,6 +24,33 @@ use vllm_router_rs::{
 /// What a [`RecordingPrefill`] saw: request text and headers per call.
 type RecordedCalls = Arc<Mutex<Vec<(Option<String>, Option<RequestHeaders>)>>>;
 
+#[derive(Debug)]
+struct ObservedKvPrefill {
+    inner: vllm_router_rs::policies::KvAwarePolicy,
+    calls: AtomicUsize,
+}
+
+impl LoadBalancingPolicy for ObservedKvPrefill {
+    fn select_worker_with_headers(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        text: Option<&str>,
+        headers: Option<&RequestHeaders>,
+    ) -> Option<usize> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .select_worker_with_headers(workers, text, headers)
+    }
+
+    fn name(&self) -> &'static str {
+        "kv_aware"
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        &self.inner
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn program_kv_prefill_observation_survives_warm_and_cold_dispatch_without_reselection() {
     use opentelemetry::trace::TracerProvider as _;
@@ -43,7 +70,10 @@ async fn program_kv_prefill_observation_survives_warm_and_cold_dispatch_without_
 
     let p = engine_with_cold_metadata(true, false, false, true).await;
     let d = engine_with_cold_metadata(false, false, false, true).await;
-    let policy = Arc::new(vllm_router_rs::policies::KvAwarePolicy::default());
+    let policy = Arc::new(ObservedKvPrefill {
+        inner: Default::default(),
+        calls: AtomicUsize::new(0),
+    });
     let router =
         router_with_custom_prefill_policy(&[&p], &d, policy.clone(), false, json!({})).await;
     for (program, warm_shape, prompt) in [
@@ -58,6 +88,11 @@ async fn program_kv_prefill_observation_survives_warm_and_cold_dispatch_without_
             .await;
         assert_eq!(status, StatusCode::OK);
     }
+    assert_eq!(
+        policy.calls.load(Ordering::SeqCst),
+        3,
+        "each Program turn must enter the configured selector exactly once"
+    );
     assert_eq!(
         p.state.calls.lock().unwrap().len(),
         3,

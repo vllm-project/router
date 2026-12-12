@@ -306,13 +306,14 @@ impl PdWorkPrices {
 
 /// Optional operations used by adapters with tokenized requests and KV discovery.
 pub trait KvAwareOps: Send + Sync {
-    /// Pure tokenless selection for Program Prefill. Returns the observation
-    /// from that one pick without reserving worker load or a KV request slot.
-    fn select_worker_with_observation(
+    /// Observe an index already returned by the tokenless policy interface.
+    /// Never select again, query placement, or reserve a request slot here.
+    fn observe_pure_selection(
         &self,
-        _workers: &[Arc<dyn Worker>],
+        _index: usize,
         _stage: KvDecisionStage,
-    ) -> Option<(usize, KvDecisionTrace)> {
+        _started: Instant,
+    ) -> Option<KvDecisionTrace> {
         None
     }
 
@@ -2638,13 +2639,12 @@ impl LoadBalancingPolicy for KvAwarePolicy {
 }
 
 impl KvAwareOps for KvAwarePolicy {
-    fn select_worker_with_observation(
+    fn observe_pure_selection(
         &self,
-        workers: &[Arc<dyn Worker>],
+        index: usize,
         stage: KvDecisionStage,
-    ) -> Option<(usize, KvDecisionTrace)> {
-        let started = Instant::now();
-        let (index, _) = self.select_worker_pure(workers, None, None, None)?;
+        started: Instant,
+    ) -> Option<KvDecisionTrace> {
         crate::metrics::RouterMetrics::record_prefix_routing_decision(
             "kv_aware",
             stage.as_str(),
@@ -2658,7 +2658,7 @@ impl KvAwareOps for KvAwarePolicy {
             None,
             started,
         ));
-        Some((index, trace))
+        Some(trace)
     }
 
     fn has_affinity(
@@ -3039,8 +3039,12 @@ mod tests {
             CostParams::default(),
         );
         let workers = registered_worker_pair(&policy);
-        let (index, trace) = policy
-            .select_worker_with_observation(&workers, KvDecisionStage::Prefill)
+        let started = Instant::now();
+        let index = policy
+            .select_worker_with_headers(&workers, None, None)
+            .unwrap();
+        let trace = policy
+            .observe_pure_selection(index, KvDecisionStage::Prefill, started)
             .unwrap();
         assert_eq!(index, 1);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
