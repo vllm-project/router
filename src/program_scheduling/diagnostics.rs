@@ -742,4 +742,315 @@ mod tests {
             "router_ledger_stale_observation"
         );
     }
+
+    fn probe_identity(program: &str, ttl_seconds: Option<f64>) -> ProgramIdentity {
+        let mut context = json!({
+            "program_id": program,
+            "task_id": null,
+            "expected_resume": true
+        });
+        if let Some(ttl_seconds) = ttl_seconds {
+            context["kv_retention_ttl_seconds"] = json!(ttl_seconds);
+        }
+        ProgramIdentity::from_request(
+            None,
+            Some(&json!({"vllm_xargs": {"agentic_context": context}})),
+            Some("model"),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    fn probe_rank() -> ProgramTarget {
+        ProgramTarget {
+            id: "rank-0".into(),
+            base_url: "http://rank-0".into(),
+            dp_rank: Some(0),
+        }
+    }
+
+    fn probe_usage(
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        cached_prompt_tokens: usize,
+    ) -> crate::program_scheduling::ProgramUsageObservation {
+        crate::program_scheduling::ProgramUsageObservation {
+            prompt_tokens: Some(prompt_tokens),
+            completion_tokens: Some(completion_tokens),
+            cached_prompt_tokens: Some(cached_prompt_tokens),
+        }
+    }
+
+    fn probe_programs(snapshot: &ProgramSchedulerDiagnostic) -> Vec<&ProgramDiagnostic> {
+        snapshot
+            .ranks
+            .iter()
+            .flat_map(|rank| rank.programs.iter())
+            .collect()
+    }
+
+    async fn wait_for_waiting(scheduler: &ProgramScheduler, waiting: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while scheduler
+                .state
+                .lock()
+                .runtime
+                .iter_views()
+                .map(|program| program.waiting_requests)
+                .sum::<usize>()
+                != waiting
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for RequestPool depth");
+    }
+
+    /// Scheduler-only multi-turn probe for the program-scheduling snapshot gap.
+    ///
+    /// Durations are router admission delays plus injected sleeps. They are not
+    /// GPU job times, and the cached-token figure is usage supplied by this
+    /// test rather than an engine KV event.
+    #[tokio::test]
+    async fn multi_turn_tool_wait_drops_queue_cause_from_snapshot() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        const TTL_SECONDS: f64 = 0.12;
+        const PAST_TTL: Duration = Duration::from_millis(150);
+        const WORKER_HOLD: Duration = Duration::from_millis(80);
+        const ABSENT_FIELDS: &[&str] = &[
+            "candidates",
+            "rejection_reasons",
+            "route_receipt",
+            "critical_path",
+            "tool_wait_seconds",
+            "migration_count",
+        ];
+
+        let mut reports = Vec::new();
+        for binding_only in [true, false] {
+            let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
+                binding_only,
+                max_active_programs_per_target: 1,
+                global_queue: false,
+                metrics_interval: Duration::from_millis(20),
+                queue_timeout: Duration::from_secs(2),
+                ..ProgramSchedulerConfig::default()
+            }));
+            let target = probe_rank();
+            let job_started = Instant::now();
+            let mut decision_seconds = 0.0;
+
+            let started = Instant::now();
+            let turn1 = scheduler
+                .acquire(
+                    probe_identity("agent", Some(TTL_SECONDS)),
+                    100,
+                    std::slice::from_ref(&target),
+                    None,
+                )
+                .await
+                .unwrap();
+            decision_seconds += started.elapsed().as_secs_f64();
+
+            let competitor_scheduler = Arc::clone(&scheduler);
+            let competitor_target = target.clone();
+            let mut competitor_task = Some(tokio::spawn(async move {
+                let started = Instant::now();
+                let dispatch = competitor_scheduler
+                    .acquire(
+                        probe_identity("other", None),
+                        80,
+                        &[competitor_target],
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                (dispatch, started.elapsed().as_secs_f64())
+            }));
+            // Binding-only admits the other program during the in-flight turn.
+            // Admission keeps that program queued until the acting TTL expires.
+            let admitted_during_llm = if binding_only {
+                Some(
+                    tokio::time::timeout(Duration::from_secs(2), competitor_task.take().unwrap())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                )
+            } else {
+                wait_for_waiting(&scheduler, 1).await;
+                None
+            };
+
+            let during_llm = scheduler.diagnostics();
+            let started = Instant::now();
+            scheduler.complete(&turn1, true, false, probe_usage(100, 8, 40), Some(0.01));
+            decision_seconds += started.elapsed().as_secs_f64();
+            let during_tool_wait = scheduler.diagnostics();
+
+            if !binding_only {
+                tokio::time::sleep(PAST_TTL).await;
+                scheduler.tick();
+            }
+            let (competitor, competitor_acquire_seconds) =
+                if let Some(admitted) = admitted_during_llm {
+                    admitted
+                } else {
+                    tokio::time::timeout(Duration::from_secs(2), competitor_task.take().unwrap())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                };
+            let after_admit = scheduler.diagnostics();
+
+            let turn2_scheduler = Arc::clone(&scheduler);
+            let turn2_target = target.clone();
+            let turn2_job_started = job_started;
+            let turn2_task = tokio::spawn(async move {
+                let started = Instant::now();
+                let dispatch = turn2_scheduler
+                    .acquire(probe_identity("agent", None), 140, &[turn2_target], None)
+                    .await
+                    .unwrap();
+                (
+                    dispatch,
+                    started.elapsed().as_secs_f64(),
+                    turn2_job_started.elapsed().as_secs_f64(),
+                )
+            });
+            if !binding_only {
+                wait_for_waiting(&scheduler, 1).await;
+            }
+            let during_turn2 = scheduler.diagnostics();
+            tokio::time::sleep(WORKER_HOLD).await;
+            let started = Instant::now();
+            scheduler.complete(&competitor, true, true, probe_usage(80, 4, 0), Some(0.01));
+            decision_seconds += started.elapsed().as_secs_f64();
+            let (turn2, turn2_acquire_seconds, agent_span_seconds) =
+                tokio::time::timeout(Duration::from_secs(2), turn2_task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let started = Instant::now();
+            scheduler.complete(&turn2, true, true, probe_usage(140, 8, 40), Some(0.01));
+            decision_seconds += started.elapsed().as_secs_f64();
+            let finished = scheduler.diagnostics();
+
+            let agent_id = probe_programs(&during_llm)
+                .iter()
+                .find(|program| program.context_tokens == 100)
+                .map(|program| program.program.clone())
+                .expect("agent diagnostic");
+            let queued_during_tool_wait = probe_programs(&during_tool_wait)
+                .iter()
+                .find(|program| program.program != agent_id && program.waiting_requests > 0)
+                .map(|program| program.queued_seconds);
+            let queued_after_admit = probe_programs(&after_admit)
+                .iter()
+                .find(|program| program.program != agent_id)
+                .map(|program| program.queued_seconds);
+            let migrations = [
+                &during_llm,
+                &during_tool_wait,
+                &after_admit,
+                &during_turn2,
+                &finished,
+            ]
+            .into_iter()
+            .flat_map(probe_programs)
+            .filter(|program| {
+                program.placement.is_some()
+                    && program.home_target.is_some()
+                    && program.placement != program.home_target
+            })
+            .count();
+            let tool_wait_json = serde_json::to_value(&during_tool_wait).unwrap();
+            for field in ABSENT_FIELDS {
+                assert!(
+                    tool_wait_json.get(field).is_none(),
+                    "snapshot gained {field}"
+                );
+                assert!(
+                    tool_wait_json["ranks"][0].get(field).is_none(),
+                    "rank gained {field}"
+                );
+                for program in tool_wait_json["ranks"][0]["programs"].as_array().unwrap() {
+                    assert!(program.get(field).is_none(), "program gained {field}");
+                }
+            }
+
+            let tool_wait_programs = probe_programs(&during_tool_wait);
+            let agent_after_turn1 = tool_wait_programs
+                .iter()
+                .find(|program| program.program == agent_id)
+                .unwrap();
+            assert_eq!(agent_after_turn1.shared_prefix_tokens, 40);
+            assert_eq!(agent_after_turn1.context_token_source, "estimated");
+            assert!(!during_tool_wait.ranks[0].observation_fresh);
+            assert_eq!(
+                during_tool_wait.ranks[0].capacity_accounting_source,
+                "router_ledger_missing_observation"
+            );
+            assert!(during_tool_wait.ranks[0].vllm_kv_cache_usage.is_none());
+            assert!(tool_wait_json["ranks"][0]["vllm_kv_cache_usage"].is_null());
+            assert_eq!(migrations, 0);
+            assert_eq!(during_tool_wait.ranks[0].target_id, "rank-0");
+
+            if binding_only {
+                assert!(queued_during_tool_wait.is_none());
+                assert!(competitor_acquire_seconds < 0.1);
+                assert!(turn2_acquire_seconds < 0.1);
+            } else {
+                assert_eq!(agent_after_turn1.state, "active");
+                assert_eq!(agent_after_turn1.status, "acting");
+                assert!(agent_after_turn1.ttl_remaining_seconds.unwrap() > 0.05);
+                let queued_seconds = queued_during_tool_wait.unwrap().unwrap();
+                assert!(queued_seconds >= 0.0);
+                assert!(queued_after_admit.unwrap().is_none());
+                assert!(competitor_acquire_seconds > TTL_SECONDS * 0.5);
+                assert!(turn2_acquire_seconds > 0.05);
+                let turn2_programs = probe_programs(&during_turn2);
+                let turn2_agent = turn2_programs
+                    .iter()
+                    .find(|program| program.program == agent_id)
+                    .unwrap();
+                assert!(turn2_agent.waiting_requests > 0);
+                assert!(turn2_agent.queued_seconds.is_some());
+                let finished_programs = probe_programs(&finished);
+                let finished_agent = finished_programs
+                    .iter()
+                    .find(|program| program.program == agent_id);
+                assert!(finished_agent
+                    .map(|program| program.queued_seconds.is_none())
+                    .unwrap_or(true));
+            }
+
+            let report = format!(
+                "agent-serving-probe mode={} agent_span_s={:.4} competitor_queue_s={:.4} turn2_queue_s={:.4} decision_s={:.4} injected_tool_ttl_s={TTL_SECONDS:.2} injected_past_ttl_s={:.3} injected_worker_hold_s={:.3} shared_prefix_tokens=40 kv_cache_usage=none observation_fresh=false accounting=router_ledger_missing_observation migrations={migrations} queued_seconds_during_tool_wait={queued_during_tool_wait:?} queued_seconds_after_admit={queued_after_admit:?} avg_router_queue_s={:.4}",
+                if binding_only { "binding_only" } else { "program_admission" },
+                agent_span_seconds,
+                competitor_acquire_seconds,
+                turn2_acquire_seconds,
+                decision_seconds,
+                PAST_TTL.as_secs_f64(),
+                WORKER_HOLD.as_secs_f64(),
+                finished.ranks[0].rolling.avg_router_queue_seconds,
+            );
+            eprintln!("{report}");
+            reports.push((
+                binding_only,
+                competitor_acquire_seconds,
+                turn2_acquire_seconds,
+                finished.ranks[0].rolling.avg_router_queue_seconds,
+            ));
+        }
+
+        let binding = reports.iter().find(|report| report.0).unwrap();
+        let admission = reports.iter().find(|report| !report.0).unwrap();
+        assert!(admission.1 > binding.1 + 0.05);
+        assert!(admission.2 > binding.2 + 0.04);
+        assert!(admission.3 > binding.3 + 0.02);
+    }
 }
