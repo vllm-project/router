@@ -744,12 +744,12 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
                     match received {
                         Ok((frames, is_replayed_duplicate)) => {
                             let seq = match live_sequence(&frames, topic.as_bytes()) {
-                                Ok(Some(seq)) if (0..i64::MAX).contains(&seq) => seq,
+                                Ok(Some(seq)) => seq,
                                 Ok(None) => {
                                     tokio::task::yield_now().await;
                                     continue 'live;
                                 }
-                                Ok(Some(_)) | Err(()) => {
+                                Err(()) => {
                                     if replay_failures == MAX_REPLAY_FAILURES {
                                         tokio::task::yield_now().await;
                                         continue 'live;

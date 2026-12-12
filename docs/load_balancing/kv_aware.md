@@ -228,7 +228,7 @@ The Router serves Prometheus metrics on a dedicated listener at `http://127.0.0.
 | Metric | What it tells you |
 | --- | --- |
 | `vllm_router_kv_source_last_event_age_seconds{source}` | Time since Router last read a matching live frame from the socket, or since the subscriber started. A rejected live frame still refreshes it. |
-| `vllm_router_kv_batch_rejections_total{reason}` | Batches rejected before event admission, grouped by decode error or rank mismatch. |
+| `vllm_router_kv_batch_rejections_total{reason}` | `invalid_envelope` counts matching live messages with the wrong frame count or an invalid sequence once per receipt. `decode_failed` and `rank_mismatch` track payload decoding errors and wrong ranks. |
 | `vllm_router_kv_events_total{event_type,status}` | Admitted store, remove, and clear events, including replay. An event that rejects a batch is counted once per attempt. |
 | `vllm_router_kv_event_warnings_total{kind}` | Duplicate non-device stores, unknown removals, capacity rejections, and stale sequence observations. |
 | `vllm_router_kv_index_requests_total{op="lookup",result}` | Index lookups and their hit or miss outcome. |

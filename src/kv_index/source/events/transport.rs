@@ -482,9 +482,12 @@ pub(in crate::kv_index) fn live_sequence(
     let [_, seq, _] = frames else {
         return Err(());
     };
-    Ok(Some(i64::from_be_bytes(
-        seq.as_slice().try_into().map_err(|_| ())?,
-    )))
+    let seq = i64::from_be_bytes(seq.as_slice().try_into().map_err(|_| ())?);
+    // Live sequences must leave room for a successor. Replay has its own sentinel.
+    if !(0..i64::MAX).contains(&seq) {
+        return Err(());
+    }
+    Ok(Some(seq))
 }
 
 /// A replay reply carries `[empty, topic, sequence, payload]`.
@@ -519,6 +522,10 @@ mod frame_tests {
         assert_eq!(live_sequence(&frames, b"kv"), Err(()));
         frames[1].resize(9, 0);
         assert_eq!(live_sequence(&frames, b"kv"), Err(()));
+        for seq in [-1, i64::MAX] {
+            frames[1] = seq.to_be_bytes().to_vec();
+            assert_eq!(live_sequence(&frames, b"kv"), Err(()));
+        }
     }
 
     #[test]
