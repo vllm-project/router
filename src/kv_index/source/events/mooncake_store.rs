@@ -102,6 +102,8 @@ fn record_event(result: &'static str) {
 struct TenantState {
     data_master: Option<String>,
     cleared: bool,
+    configured: bool,
+    projections: usize,
 }
 
 struct PoolProjection {
@@ -122,6 +124,7 @@ struct AdapterState {
 
 impl AdapterState {
     fn expire_idle(&mut self, now: tokio::time::Instant) {
+        let tenants = &mut self.tenants;
         self.sources.retain_mut(|projection| {
             let source = &projection.source;
             // The adapter has one reference; worker bindings retain the others.
@@ -136,6 +139,19 @@ impl AdapterState {
             source
                 .index
                 .retire_source(&source.owner.source, source.owner.dp_rank);
+            let backend = tenants
+                .get_mut(&source.access.backend_id)
+                .expect("projection backend is registered");
+            let tenant = backend
+                .get_mut(&source.access.tenant_id)
+                .expect("projection tenant is registered");
+            tenant.projections -= 1;
+            if tenant.projections == 0 && !tenant.configured {
+                backend.remove(&source.access.tenant_id);
+                if backend.is_empty() {
+                    tenants.remove(&source.access.backend_id);
+                }
+            }
             false
         });
     }
@@ -188,15 +204,16 @@ pub(crate) struct MooncakeKvEventAdapter {
 }
 
 impl MooncakeKvEventAdapter {
-    fn new<'a>(pools: impl IntoIterator<Item = &'a PoolAccess>) -> Self {
+    fn new<'a>(configured_pools: impl IntoIterator<Item = &'a PoolAccess>) -> Self {
         let mut state = AdapterState::default();
-        for access in pools {
+        for access in configured_pools {
             state
                 .tenants
                 .entry(access.backend_id.clone())
                 .or_default()
                 .entry(access.tenant_id.clone())
-                .or_default();
+                .or_default()
+                .configured = true;
         }
         Self {
             state: Mutex::new(state),
@@ -206,11 +223,11 @@ impl MooncakeKvEventAdapter {
     pub(crate) fn start<'a>(
         endpoint: &str,
         context: Arc<zmq::Context>,
-        pools: impl IntoIterator<Item = &'a PoolAccess>,
+        configured_pools: impl IntoIterator<Item = &'a PoolAccess>,
     ) -> Result<Arc<Self>, String> {
         let first = ConnectionMonitor::fresh_sub(&context, endpoint, "", Some(STORE_RECEIVE_HWM))
             .map_err(|error| error.to_string())?;
-        let adapter = Arc::new(Self::new(pools));
+        let adapter = Arc::new(Self::new(configured_pools));
         tokio::spawn(Self::subscribe(
             Arc::downgrade(&adapter),
             context,
@@ -260,18 +277,15 @@ impl MooncakeKvEventAdapter {
         let mut state = self.state.lock();
         let tenant = state
             .tenants
-            .entry(access.backend_id.clone())
-            .or_default()
-            .entry(access.tenant_id.clone())
-            .or_default();
-        // Keep the stream's tenant identity and clear barrier across projection expiry.
-        let data_master = tenant
-            .data_master
-            .get_or_insert_with(|| access.data_master.clone());
-        if *data_master != access.data_master {
+            .get(&access.backend_id)
+            .and_then(|backend| backend.get(&access.tenant_id));
+        if tenant
+            .and_then(|tenant| tenant.data_master.as_ref())
+            .is_some_and(|master| *master != access.data_master)
+        {
             return Err("one Mooncake backend/tenant maps to multiple data Masters".into());
         }
-        let live = tenant.cleared;
+        let live = tenant.is_some_and(|tenant| tenant.cleared);
         for projection in &mut state.sources {
             let source = &projection.source;
             if Arc::ptr_eq(&source.index, &index)
@@ -284,6 +298,16 @@ impl MooncakeKvEventAdapter {
         }
         let incarnation = next_owner_incarnation();
         let slot = u32::try_from(incarnation).map_err(|_| "Mooncake index address exhausted")?;
+        let tenant = state
+            .tenants
+            .entry(access.backend_id.clone())
+            .or_default()
+            .entry(access.tenant_id.clone())
+            .or_default();
+        tenant
+            .data_master
+            .get_or_insert_with(|| access.data_master.clone());
+        tenant.projections += 1;
         let source = Arc::new(PoolSource {
             owner: ResidencyOwner {
                 source: "".into(),
@@ -976,6 +1000,64 @@ mod tests {
         assert!(adapter
             .register(conflicting, index, None, 32, None)
             .is_err());
+    }
+
+    #[test]
+    fn expired_discovered_tenant_requires_a_fresh_clear() {
+        use EventType::{Cleared, Stored};
+
+        let configured = access(16);
+        let mut discovered = access(16);
+        discovered.backend_id = "discovered".into();
+        discovered.groups[0].object_prefixes.truncate(1);
+        let adapter = Arc::new(MooncakeKvEventAdapter::new([&configured]));
+        let index = Arc::new(KvBlockIndexer::new());
+        let register = |layout: &PoolAccess, namespace| {
+            adapter
+                .register(layout.clone(), index.clone(), namespace, 32, None)
+                .unwrap()
+        };
+        let expire_idle = || {
+            let now = tokio::time::Instant::now();
+            let mut state = adapter.state.lock();
+            state.expire_idle(now);
+            state.expire_idle(now + PROJECTION_IDLE_TTL);
+        };
+        let discovered_event = |kind| {
+            let mut row = event(kind, "a", [7; 32], "cpu");
+            row.fields.backend_id.clone_from(&discovered.backend_id);
+            row
+        };
+
+        let idle = register(&discovered, None);
+        let active = register(&discovered, Some("adapter".into()));
+        adapter.apply(
+            1,
+            [event(Cleared, "", [0; 32], ""), discovered_event(Cleared)],
+        );
+        drop(idle);
+        expire_idle();
+        assert!(
+            adapter.state.lock().tenants[&discovered.backend_id][&discovered.tenant_id].cleared
+        );
+        assert_ne!(active.control.generation(), 0);
+
+        drop(active);
+        expire_idle();
+        assert!(!adapter
+            .state
+            .lock()
+            .tenants
+            .contains_key(&discovered.backend_id));
+        adapter.apply(2, [discovered_event(Cleared)]);
+        let readmitted = register(&discovered, None);
+        adapter.apply(3, [discovered_event(Stored)]);
+        assert_eq!(readmitted.control.generation(), 0);
+        assert_ne!(register(&configured, None).control.generation(), 0);
+
+        adapter.apply(4, [discovered_event(Cleared), discovered_event(Stored)]);
+        assert_ne!(readmitted.control.generation(), 0);
+        assert_eq!(adapter.state.lock().sources[0].chunks.len(), 1);
     }
 
     #[test]

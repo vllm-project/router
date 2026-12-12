@@ -91,7 +91,7 @@ impl KvIndexSupervisor {
             }
             let shared = self
                 .mooncake
-                .adapter(endpoint, &self.ctx, &self.static_sources, capabilities)
+                .adapter(endpoint, &self.ctx, &self.static_sources)
                 .and_then(|adapter| {
                     adapter.register(
                         pool.access,
@@ -144,7 +144,6 @@ impl MooncakeRegistry {
         endpoint: &str,
         ctx: &Arc<zmq::Context>,
         sources: &HashMap<String, StaticKvEventSources>,
-        capabilities: &CacheCapabilities,
     ) -> Result<Arc<MooncakeKvEventAdapter>, String> {
         let mut slot = self.adapter.lock();
         if let Some(adapter) = slot.as_ref() {
@@ -155,12 +154,7 @@ impl MooncakeRegistry {
             .filter_map(|source| source.hybrid.as_ref())
             .flat_map(|layout| &layout.mooncake_pools)
             .map(|pool| &pool.access);
-        let reported_pools = capabilities.ranks.iter().filter_map(Self::reported_access);
-        let adapter = MooncakeKvEventAdapter::start(
-            endpoint,
-            ctx.clone(),
-            configured_pools.chain(reported_pools),
-        )?;
+        let adapter = MooncakeKvEventAdapter::start(endpoint, ctx.clone(), configured_pools)?;
         *slot = Some(adapter.clone());
         Ok(adapter)
     }

@@ -176,8 +176,9 @@ Router command.
 
 Workers without a Store layout report use `--kv-hybrid-layout layout.json` with
 `mooncake_pools`. Start Router and subscribe before the Master emits a matching
-tenant `cleared` event. Router needs a new clear after restart, disconnect, or
-a missing or unreadable event batch. Check
+tenant `cleared` event. Router needs a new clear after restart, disconnect,
+a missing or unreadable event batch, or readmitting an automatically discovered
+tenant whose last Store projection expired. Check
 `vllm_router_mooncake_pools{state="waiting_clear"}` on Router's metrics endpoint.
 
 ## Manual configuration
