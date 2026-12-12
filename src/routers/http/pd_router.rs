@@ -13,7 +13,7 @@ use crate::core::{
     Worker, WorkerRegistry, WorkerResult, WorkerType,
 };
 use crate::policies::WorkerTokenInputs;
-use crate::policies::{cache_aware_policy, kv_aware_ops, LoadBalancingPolicy, PolicyRegistry};
+use crate::policies::{kv_aware_ops, LoadBalancingPolicy, PolicyRegistry};
 use crate::routers::header_utils;
 use async_trait::async_trait;
 use axum::{
@@ -43,6 +43,13 @@ fn decode_policy_can_defer(
 ) -> bool {
     context.worker_pairs.is_none()
         && policy.can_redecide_at_dispatch(context.decode_cache.is_some())
+}
+
+fn matches_pd_worker_role(worker: &dyn Worker, stage: Stage) -> bool {
+    matches!(
+        (worker.worker_type(), stage),
+        (WorkerType::Prefill { .. }, Stage::Prefill) | (WorkerType::Decode, Stage::Decode)
+    )
 }
 
 /// Stage eligibility shared by admission and the deferred commitment.
@@ -1093,138 +1100,70 @@ impl PdRouterBase {
         )
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
 
-        if workers
-            .iter()
-            .any(|worker| self.worker_registry.get_by_url(worker.url()).is_some())
-        {
+        let added = self
+            .worker_registry
+            .register_vacant_workers(workers, false, |worker| {
+                self.policy_registry
+                    .notify_consumer_registered(worker, None, None);
+            });
+        if added == 0 {
             return Err(PDRouterError::WorkerAlreadyExists { url });
         }
-
-        info!(
-            "Added {} server {} as {} worker(s)",
-            role,
-            url,
-            workers.len()
-        );
-        for worker in workers {
-            self.register_and_notify(worker);
-        }
+        info!("Added {} server {} as {} worker(s)", role, url, added);
 
         Ok(format!("Successfully added {} server: {}", role, url))
     }
 
-    /// Register a worker and notify the policy registry.
+    /// Register a worker and notify the policy registry in lifecycle tests.
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn register_and_notify(&self, worker_arc: Arc<dyn Worker>) {
-        self.worker_registry.register(worker_arc.clone());
-        let model_id = worker_arc.model_id();
-        let policy = self.policy_registry.on_worker_added(model_id, None);
-        if let Some(cache_aware) = cache_aware_policy(policy.as_ref()) {
-            let model_workers = self.worker_registry.get_by_model_fast(model_id);
-            cache_aware.init_workers(&model_workers);
-        }
-
-        // An add/remove interleave can briefly re-register a just-removed
-        // worker; the stale tenant self-heals on the next miss when
-        // choose_from_affinity prunes tenants it cannot place.
-        match worker_arc.worker_type() {
-            WorkerType::Prefill { .. } => self.add_prefill_role_tenant(worker_arc.as_ref()),
-            WorkerType::Decode => self.add_decode_role_tenant(worker_arc.as_ref()),
-            // Only Prefill and Decode track role-specific policy trees;
-            // Regular workers register through the general per-model
-            // policy refreshed above.
-            _ => {}
-        }
+        self.worker_registry
+            .register_with_notification(worker_arc, |worker, previous| {
+                self.policy_registry
+                    .notify_consumer_registered(worker, previous, None);
+            });
     }
 
-    /// Registers exactly this worker as a root tenant in the prefill role
-    /// policy, without re-walking the pool.
-    fn add_prefill_role_tenant(&self, worker: &dyn Worker) {
-        self.add_role_policy_tenant(self.policy_registry.get_prefill_policy().as_ref(), worker);
+    fn remove_and_notify(
+        &self,
+        url: &str,
+        predicate: impl FnOnce(&dyn Worker) -> bool,
+    ) -> Option<Arc<dyn Worker>> {
+        self.worker_registry
+            .remove_by_url_if_with_notification(url, predicate, |removed| {
+                self.policy_registry.notify_consumer_removed(removed);
+            })
     }
 
-    /// Same as [`Self::add_prefill_role_tenant`] for the decode role
-    /// policy instance.
-    fn add_decode_role_tenant(&self, worker: &dyn Worker) {
-        self.add_role_policy_tenant(self.policy_registry.get_decode_policy().as_ref(), worker);
-    }
-
-    fn add_role_policy_tenant(&self, policy: &dyn LoadBalancingPolicy, worker: &dyn Worker) {
-        if let Some(cache_aware) = cache_aware_policy(policy) {
-            cache_aware.add_worker(worker);
-        }
-    }
-
-    /// Evicts a removed prefill server's tenants from the prefill role policy.
-    fn evict_prefill_role_tenants(&self, url: &str) {
-        self.evict_role_policy_tenants(self.policy_registry.get_prefill_policy().as_ref(), url);
-    }
-
-    /// Evicts a removed decode server's tenants from the decode role policy.
-    fn evict_decode_role_tenants(&self, url: &str) {
-        self.evict_role_policy_tenants(self.policy_registry.get_decode_policy().as_ref(), url);
-    }
-
-    /// Role-tree eviction for a removed worker. The role tree is keyed by the
-    /// request's model (`CacheAwarePolicy::prepare_selection`), which the
-    /// removed worker's own label never predicts: P/D-native workers carry
-    /// the default label while their requests seed trees under every model
-    /// the requests name. The tenant's identity is the URL, and once the
-    /// worker is gone every entry under that URL is stale, so this sweeps
-    /// every model tree — mirroring the general-policy eviction above.
-    fn evict_role_policy_tenants(&self, policy: &dyn LoadBalancingPolicy, url: &str) {
-        if let Some(cache_aware) = cache_aware_policy(policy) {
-            cache_aware.remove_worker_by_url(url);
-        }
-    }
-
-    async fn unregister_kv_worker(&self, url: &str, decode: bool) {
-        let policy = if decode {
-            self.policy_registry.get_decode_policy()
-        } else {
-            self.policy_registry.get_prefill_policy()
+    async fn finish_pd_worker_removal(&self, removed: &Arc<dyn Worker>) {
+        let policy = match removed.worker_type() {
+            WorkerType::Decode => self.policy_registry.get_decode_policy(),
+            WorkerType::Prefill { .. } => self.policy_registry.get_prefill_policy(),
+            _ => unreachable!("PD removal requires a Prefill or Decode worker"),
         };
-        let Some(kv) = kv_aware_ops(policy.as_ref()) else {
-            return;
-        };
-        match self.kv_state.as_ref() {
-            Some(state) => state.unregister_worker(url, kv).await,
-            None => kv.unregister_worker(url),
+        if let (Some(kv), Some(state)) = (kv_aware_ops(policy.as_ref()), self.kv_state.as_ref()) {
+            #[cfg(all(test, feature = "cpu", feature = "ready"))]
+            state.pause_removal_for_test(true).await;
+            state.unregister_worker(removed, kv).await;
+            #[cfg(all(test, feature = "cpu", feature = "ready"))]
+            state.pause_removal_for_test(false).await;
         }
     }
 
     pub async fn remove_prefill_server(&self, url: &str) -> Result<String, PDRouterError> {
         // A bare URL that is not registered as-is was expanded per DP rank.
         if !url.contains('@') && self.worker_registry.get_by_url(url).is_none() {
-            return self.remove_dp_expanded_workers(url, "prefill").await;
+            return self.remove_dp_expanded_workers(url, Stage::Prefill).await;
         }
 
-        // Exact URL match (with @rank or dp_size==1). The registry takes
-        // its locks per call, so on the multithreaded runtime a concurrent
-        // same-URL registration on another worker thread can replace the
-        // worker between registry calls — the KV unregistration, the model
-        // bookkeeping and the role eviction below therefore derive from
-        // the worker remove_by_url returns, mirroring the DP-family path.
-        if let Some(removed) = self.worker_registry.remove_by_url(url) {
-            let model_id = removed.model_id().to_string();
-            let decode = matches!(removed.worker_type(), WorkerType::Decode);
-            self.unregister_kv_worker(url, decode).await;
-            self.policy_registry.on_worker_removed(&model_id);
-            if let Some(policy) = self.policy_registry.get_policy(&model_id) {
-                if let Some(cache_aware) = cache_aware_policy(policy.as_ref()) {
-                    cache_aware.remove_worker_by_url(url);
-                }
-            }
-            let removed_role = if decode { "decode" } else { "prefill" };
-            info!("Removed {} server: {}", removed_role, url);
-            match removed.worker_type() {
-                WorkerType::Prefill { .. } => self.evict_prefill_role_tenants(url),
-                WorkerType::Decode => self.evict_decode_role_tenants(url),
-                _ => {}
-            }
-            Ok(format!(
-                "Successfully removed {} server: {}",
-                removed_role, url
-            ))
+        // Exact URL match (with @rank or dp_size==1)
+        if let Some(removed) =
+            self.remove_and_notify(url, |worker| matches_pd_worker_role(worker, Stage::Prefill))
+        {
+            self.finish_pd_worker_removal(&removed).await;
+            info!("Removed prefill server: {}", url);
+            Ok(format!("Successfully removed prefill server: {}", url))
         } else {
             Err(PDRouterError::WorkerNotFound {
                 url: url.to_string(),
@@ -1234,31 +1173,15 @@ impl PdRouterBase {
 
     pub async fn remove_decode_server(&self, url: &str) -> Result<String, PDRouterError> {
         if !url.contains('@') && self.worker_registry.get_by_url(url).is_none() {
-            return self.remove_dp_expanded_workers(url, "decode").await;
+            return self.remove_dp_expanded_workers(url, Stage::Decode).await;
         }
 
-        // Same binding as remove_prefill_server above.
-        if let Some(removed) = self.worker_registry.remove_by_url(url) {
-            let model_id = removed.model_id().to_string();
-            let decode = matches!(removed.worker_type(), WorkerType::Decode);
-            self.unregister_kv_worker(url, decode).await;
-            self.policy_registry.on_worker_removed(&model_id);
-            if let Some(policy) = self.policy_registry.get_policy(&model_id) {
-                if let Some(cache_aware) = cache_aware_policy(policy.as_ref()) {
-                    cache_aware.remove_worker_by_url(url);
-                }
-            }
-            let removed_role = if decode { "decode" } else { "prefill" };
-            info!("Removed {} server: {}", removed_role, url);
-            match removed.worker_type() {
-                WorkerType::Prefill { .. } => self.evict_prefill_role_tenants(url),
-                WorkerType::Decode => self.evict_decode_role_tenants(url),
-                _ => {}
-            }
-            Ok(format!(
-                "Successfully removed {} server: {}",
-                removed_role, url
-            ))
+        if let Some(removed) =
+            self.remove_and_notify(url, |worker| matches_pd_worker_role(worker, Stage::Decode))
+        {
+            self.finish_pd_worker_removal(&removed).await;
+            info!("Removed decode server: {}", url);
+            Ok(format!("Successfully removed decode server: {}", url))
         } else {
             Err(PDRouterError::WorkerNotFound {
                 url: url.to_string(),
@@ -1266,42 +1189,30 @@ impl PdRouterBase {
         }
     }
 
-    /// Remove all DP-expanded workers for a bare URL by prefix match.
+    /// Remove the snapshotted DP-expanded registrations for a bare URL.
     /// When a bare URL like "http://host:8000" was expanded into
-    /// "http://host:8000@0", "@1", ..., "@N-1", this removes all of them.
+    /// "http://host:8000@0", "@1", ..., "@N-1", this removes matching roles
+    /// without retiring replacements registered while cleanup is in progress.
     async fn remove_dp_expanded_workers(
         &self,
         url: &str,
-        role: &str,
+        stage: Stage,
     ) -> Result<String, PDRouterError> {
+        let role = match stage {
+            Stage::Prefill => "prefill",
+            Stage::Decode => "decode",
+        };
         let prefix = format!("{}@", url);
         let all_workers = self.worker_registry.get_all();
         let mut removed_count = 0;
         for w in all_workers.iter() {
-            if w.url().starts_with(&prefix) {
-                if let Some(removed) = self.worker_registry.remove_by_url(w.url()) {
-                    // A snapshot URL can be re-registered under a different
-                    // role or model mid-sweep, so all cleanup below follows
-                    // the worker remove_by_url returns (same returned-worker
-                    // invariant as the exact-URL paths).
-                    let model_id = removed.model_id().to_string();
-                    let decode = matches!(removed.worker_type(), WorkerType::Decode);
-                    self.unregister_kv_worker(removed.url(), decode).await;
-                    self.policy_registry.on_worker_removed(&model_id);
-                    if let Some(policy) = self.policy_registry.get_policy(&model_id) {
-                        if let Some(cache_aware) = cache_aware_policy(policy.as_ref()) {
-                            cache_aware.remove_worker_by_url(removed.url());
-                        }
-                    }
-                    match removed.worker_type() {
-                        WorkerType::Prefill { .. } => {
-                            self.evict_prefill_role_tenants(removed.url());
-                        }
-                        WorkerType::Decode => {
-                            self.evict_decode_role_tenants(removed.url());
-                        }
-                        _ => {}
-                    }
+            if w.url().starts_with(&prefix) && matches_pd_worker_role(w.as_ref(), stage) {
+                // Cleanup of an earlier rank can yield. Compare the allocation
+                // (not the trait-object vtable) under the registry mutation lock.
+                if let Some(removed) =
+                    self.remove_and_notify(w.url(), |worker| std::ptr::addr_eq(worker, w.as_ref()))
+                {
+                    self.finish_pd_worker_removal(&removed).await;
                     removed_count += 1;
                 }
             }
@@ -1379,7 +1290,11 @@ impl PdRouterBase {
                 Some(&health_config),
                 ctx.router_config.api_key.as_deref(),
             )? {
-                ctx.worker_registry.register(worker);
+                ctx.worker_registry
+                    .register_with_notification(worker, |worker, previous| {
+                        ctx.policy_registry
+                            .notify_consumer_registered(worker, previous, None);
+                    });
             }
         }
 
@@ -1585,7 +1500,13 @@ impl PdRouterBase {
 
     pub fn remove_worker(&self, worker_url: &str) {
         // Remove from registry
-        if let Some(worker) = self.worker_registry.remove_by_url(worker_url) {
+        if let Some(worker) = self.worker_registry.remove_by_url_if_with_notification(
+            worker_url,
+            |_| true,
+            |removed| {
+                self.policy_registry.notify_consumer_removed(removed);
+            },
+        ) {
             match worker.worker_type() {
                 WorkerType::Prefill { .. } => {
                     info!("Removed prefill worker: {}", worker_url);
@@ -2000,12 +1921,12 @@ impl PdRouterBase {
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerFactory, WorkerType};
     use crate::policies::{KvAwareOps, KvRequestTokens};
 
-    fn create_test_pd_router() -> PdRouterBase {
+    pub(in crate::routers::http) fn create_test_pd_router() -> PdRouterBase {
         let worker_registry = Arc::new(WorkerRegistry::new());
         let policy_registry =
             Arc::new(PolicyRegistry::new(crate::config::PolicyConfig::RoundRobin));
@@ -2056,6 +1977,315 @@ mod tests {
     }
 
     // ============= Worker Management Tests =============
+
+    async fn check_pd_removal_cleans_cache_aware_state(prefill: bool, dp_size: usize) {
+        use crate::policies::{CacheAwareCandidate, CacheAwarePolicy};
+
+        let mut router = create_test_pd_router_with_dp(dp_size);
+        router.policy_registry = Arc::new(PolicyRegistry::new(
+            crate::config::PolicyConfig::CacheAware {
+                cache_threshold: 0.3,
+                balance_abs_threshold: 32,
+                balance_rel_threshold: 1.5,
+                eviction_interval_secs: 0,
+                max_tree_size: 1024,
+            },
+        ));
+        let role = if prefill {
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            }
+        } else {
+            WorkerType::Decode
+        };
+        let base_url = "http://pd:8000";
+        let model_id = "unknown";
+        let prompt = "cached PD prefix";
+        let mut removed_urls = Vec::new();
+        for rank in 0..dp_size {
+            let worker: Arc<dyn Worker> = if dp_size == 1 {
+                Arc::new(BasicWorker::new(base_url.into(), role.clone()))
+            } else {
+                Arc::new(DPAwareWorker::new(
+                    base_url.into(),
+                    rank,
+                    dp_size,
+                    role.clone(),
+                ))
+            };
+            removed_urls.push(worker.url().to_owned());
+            router.register_and_notify(worker);
+        }
+        let survivor_url = "http://other-model:8000";
+        let survivor_model = "other";
+        router.register_and_notify(Arc::new(
+            BasicWorker::new(survivor_url.into(), WorkerType::Decode)
+                .with_labels(HashMap::from([("model_id".into(), survivor_model.into())])),
+        ));
+        let policy = router.policy_registry.get_policy(model_id).unwrap();
+        assert!(Arc::ptr_eq(
+            &policy,
+            &router.policy_registry.get_policy(survivor_model).unwrap()
+        ));
+        let cache_aware = policy.as_any().downcast_ref::<CacheAwarePolicy>().unwrap();
+        for url in &removed_urls {
+            cache_aware.commit_placement(model_id, prompt, url);
+        }
+        cache_aware.commit_placement(survivor_model, prompt, survivor_url);
+        let match_rate = |model, target_id| {
+            cache_aware
+                .evaluate_initial_placement(
+                    model,
+                    prompt,
+                    &[CacheAwareCandidate {
+                        target_id,
+                        kv_pressure: 0.0,
+                    }],
+                )
+                .unwrap()
+                .match_rate
+        };
+        for url in &removed_urls {
+            assert_eq!(match_rate(model_id, url), 1.0);
+        }
+
+        let result = if prefill {
+            router.remove_prefill_server(base_url).await
+        } else {
+            router.remove_decode_server(base_url).await
+        };
+        result.unwrap();
+
+        for url in &removed_urls {
+            assert!(router.worker_registry.get_by_url(url).is_none());
+            assert_eq!(match_rate(model_id, url), 0.0, "stale PD worker: {url}");
+        }
+        assert!(router.policy_registry.get_policy(model_id).is_none());
+        assert_eq!(
+            router.policy_registry.get_worker_counts(),
+            HashMap::from([(survivor_model.to_owned(), 1)])
+        );
+        assert!(router.worker_registry.get_by_url(survivor_url).is_some());
+        assert_eq!(match_rate(survivor_model, survivor_url), 1.0);
+        let repeated = if prefill {
+            router.remove_prefill_server(base_url).await
+        } else {
+            router.remove_decode_server(base_url).await
+        };
+        assert!(matches!(
+            repeated,
+            Err(PDRouterError::WorkerNotFound { .. })
+        ));
+        assert_eq!(
+            router
+                .policy_registry
+                .get_worker_counts()
+                .get(survivor_model),
+            Some(&1)
+        );
+    }
+
+    #[tokio::test]
+    async fn prefill_removal_cleans_cache_aware_state_for_last_consumer() {
+        check_pd_removal_cleans_cache_aware_state(true, 1).await;
+    }
+
+    #[tokio::test]
+    async fn decode_removal_cleans_cache_aware_state_for_last_consumer() {
+        check_pd_removal_cleans_cache_aware_state(false, 1).await;
+    }
+
+    #[tokio::test]
+    async fn prefill_dp_removal_cleans_cache_aware_state_for_last_consumers() {
+        check_pd_removal_cleans_cache_aware_state(true, 2).await;
+    }
+
+    #[tokio::test]
+    async fn decode_dp_removal_cleans_cache_aware_state_for_last_consumers() {
+        check_pd_removal_cleans_cache_aware_state(false, 2).await;
+    }
+
+    async fn check_pd_removal_cleans_independent_cache_aware_policy(prefill: bool, dp_size: usize) {
+        use crate::config::PolicyConfig;
+        use crate::policies::{CacheAwareCandidate, CacheAwarePolicy, PolicyFactory};
+
+        let cache_config = PolicyConfig::CacheAware {
+            cache_threshold: 0.3,
+            balance_abs_threshold: 32,
+            balance_rel_threshold: 1.5,
+            eviction_interval_secs: 0,
+            max_tree_size: 1024,
+        };
+        for default_config in [PolicyConfig::RoundRobin, cache_config.clone()] {
+            for keep_same_model in [false, true] {
+                let mut router = create_test_pd_router_with_dp(dp_size);
+                router.policy_registry = Arc::new(PolicyRegistry::new(default_config.clone()));
+                // Mirror RouterFactory: even identical configs create separate Arcs.
+                // With a round-robin default, only the removed role is cache-aware.
+                let (prefill_config, decode_config) = if prefill {
+                    (&cache_config, &default_config)
+                } else {
+                    (&default_config, &cache_config)
+                };
+                router
+                    .policy_registry
+                    .set_prefill_policy(PolicyFactory::create_from_config(prefill_config, None));
+                router
+                    .policy_registry
+                    .set_decode_policy(PolicyFactory::create_from_config(decode_config, None));
+                let prefill_policy = router.policy_registry.get_prefill_policy();
+                let decode_policy = router.policy_registry.get_decode_policy();
+                let (routing_policy, opposite_policy, role, opposite_role) = if prefill {
+                    (
+                        &prefill_policy,
+                        &decode_policy,
+                        WorkerType::Prefill {
+                            bootstrap_port: None,
+                        },
+                        WorkerType::Decode,
+                    )
+                } else {
+                    (
+                        &decode_policy,
+                        &prefill_policy,
+                        WorkerType::Decode,
+                        WorkerType::Prefill {
+                            bootstrap_port: None,
+                        },
+                    )
+                };
+                let model_id = "unknown";
+                let base_url = "http://pd:8000";
+                let prompt = "cached independent PD prefix";
+                let mut removed_urls = Vec::new();
+                for rank in 0..dp_size {
+                    let worker: Arc<dyn Worker> = if dp_size == 1 {
+                        Arc::new(BasicWorker::new(base_url.into(), role.clone()))
+                    } else {
+                        Arc::new(DPAwareWorker::new(
+                            base_url.into(),
+                            rank,
+                            dp_size,
+                            role.clone(),
+                        ))
+                    };
+                    removed_urls.push(worker.url().to_owned());
+                    router.register_and_notify(worker);
+                }
+                let survivor_url = "http://survivor:8000";
+                let survivor_model = if keep_same_model { model_id } else { "other" };
+                router.register_and_notify(Arc::new(
+                    BasicWorker::new(survivor_url.into(), role.clone())
+                        .with_labels(HashMap::from([("model_id".into(), survivor_model.into())])),
+                ));
+                let opposite_url = "http://opposite:8000";
+                router.register_and_notify(Arc::new(
+                    BasicWorker::new(opposite_url.into(), opposite_role)
+                        .with_labels(HashMap::from([("model_id".into(), "opposite".into())])),
+                ));
+                prefill_policy.init_workers(&router.worker_registry.get_prefill_workers());
+                decode_policy.init_workers(&router.worker_registry.get_decode_workers());
+                let model_policy = router.policy_registry.get_policy(model_id).unwrap();
+                assert!(!Arc::ptr_eq(&model_policy, routing_policy));
+                assert!(!Arc::ptr_eq(&model_policy, opposite_policy));
+                assert!(!Arc::ptr_eq(routing_policy, opposite_policy));
+                let routing_cache = routing_policy
+                    .as_any()
+                    .downcast_ref::<CacheAwarePolicy>()
+                    .unwrap();
+                let opposite_cache = opposite_policy.as_any().downcast_ref::<CacheAwarePolicy>();
+                let model_cache = model_policy.as_any().downcast_ref::<CacheAwarePolicy>();
+                for policy in std::iter::once(routing_cache).chain(model_cache) {
+                    for url in &removed_urls {
+                        policy.commit_placement(model_id, prompt, url);
+                    }
+                    policy.commit_placement(survivor_model, prompt, survivor_url);
+                }
+                if let Some(cache) = opposite_cache {
+                    cache.commit_placement("opposite", prompt, opposite_url);
+                }
+                let match_rate = |policy: &CacheAwarePolicy, model, target_id| {
+                    policy
+                        .evaluate_initial_placement(
+                            model,
+                            prompt,
+                            &[CacheAwareCandidate {
+                                target_id,
+                                kv_pressure: 0.0,
+                            }],
+                        )
+                        .unwrap()
+                        .match_rate
+                };
+                for url in &removed_urls {
+                    assert_eq!(match_rate(routing_cache, model_id, url), 1.0);
+                }
+
+                let result = if prefill {
+                    router.remove_prefill_server(base_url).await
+                } else {
+                    router.remove_decode_server(base_url).await
+                };
+                result.unwrap();
+
+                // Inspect affinity directly, before any selection can lazily prune it.
+                for url in &removed_urls {
+                    assert!(router.worker_registry.get_by_url(url).is_none());
+                    assert_eq!(match_rate(routing_cache, model_id, url), 0.0,
+                        "stale independent PD worker: {url}; default={default_config:?}; keep_same_model={keep_same_model}");
+                    if let Some(cache) = model_cache {
+                        assert_eq!(match_rate(cache, model_id, url), 0.0);
+                    }
+                }
+                assert_eq!(
+                    router.policy_registry.get_policy(model_id).is_some(),
+                    keep_same_model
+                );
+                let expected_counts =
+                    HashMap::from([(survivor_model.to_owned(), 1), ("opposite".to_owned(), 1)]);
+                assert_eq!(router.policy_registry.get_worker_counts(), expected_counts);
+                assert!(router.worker_registry.get_by_url(survivor_url).is_some());
+                assert!(router.worker_registry.get_by_url(opposite_url).is_some());
+                assert_eq!(match_rate(routing_cache, survivor_model, survivor_url), 1.0);
+                if let Some(cache) = opposite_cache {
+                    assert_eq!(match_rate(cache, "opposite", opposite_url), 1.0);
+                }
+                if let Some(cache) = model_cache {
+                    assert_eq!(match_rate(cache, survivor_model, survivor_url), 1.0);
+                }
+                let repeated = if prefill {
+                    router.remove_prefill_server(base_url).await
+                } else {
+                    router.remove_decode_server(base_url).await
+                };
+                assert!(matches!(
+                    repeated,
+                    Err(PDRouterError::WorkerNotFound { .. })
+                ));
+                assert_eq!(router.policy_registry.get_worker_counts(), expected_counts);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn prefill_removal_cleans_independent_cache_aware_policy() {
+        check_pd_removal_cleans_independent_cache_aware_policy(true, 1).await;
+    }
+
+    #[tokio::test]
+    async fn decode_removal_cleans_independent_cache_aware_policy() {
+        check_pd_removal_cleans_independent_cache_aware_policy(false, 1).await;
+    }
+
+    #[tokio::test]
+    async fn prefill_dp_removal_cleans_independent_cache_aware_policy() {
+        check_pd_removal_cleans_independent_cache_aware_policy(true, 2).await;
+    }
+
+    #[tokio::test]
+    async fn decode_dp_removal_cleans_independent_cache_aware_policy() {
+        check_pd_removal_cleans_independent_cache_aware_policy(false, 2).await;
+    }
 
     #[tokio::test]
     async fn test_add_prefill_server_already_exists() {
@@ -2678,9 +2908,7 @@ mod tests {
         let prefill_kv = kv_role_policy(&prefill_slot);
         let decode_kv = kv_role_policy(&decode_slot);
 
-        // A decode worker removed through the prefill endpoint: the exact
-        // path must unregister the KV target from the DECODE role policy
-        // (the removed worker's type), not from the entry point's role.
+        // The wrong endpoint must preserve the worker and its KV target.
         let decode_worker = decode_test_worker("kv-decode-a");
         router.register_and_notify(decode_worker.clone());
         decode_kv.register_worker(decode_worker.as_ref(), None, None);
@@ -2688,17 +2916,21 @@ mod tests {
             decode_kv.target_registered(decode_worker.url()),
             "the decode worker's KV target must register in the decode role policy"
         );
+        assert!(matches!(
+            router.remove_prefill_server(decode_worker.url()).await,
+            Err(PDRouterError::WorkerNotFound { .. })
+        ));
+        assert!(decode_kv.target_registered(decode_worker.url()));
         router
-            .remove_prefill_server(decode_worker.url())
+            .remove_decode_server(decode_worker.url())
             .await
-            .expect("remove the decode worker through the prefill endpoint");
+            .expect("remove the decode worker through its own endpoint");
         assert!(
             !decode_kv.target_registered(decode_worker.url()),
             "the removed decode worker's KV target must leave the decode role policy"
         );
 
-        // The mirrored mismatch pins the second exact path: a prefill
-        // worker removed through the decode endpoint.
+        // Exercise the same contract with the roles reversed.
         let prefill_worker = prefill_test_worker("kv-prefill-a");
         router.register_and_notify(prefill_worker.clone());
         prefill_kv.register_worker(prefill_worker.as_ref(), None, None);
@@ -2706,18 +2938,22 @@ mod tests {
             prefill_kv.target_registered(prefill_worker.url()),
             "the prefill worker's KV target must register in the prefill role policy"
         );
+        assert!(matches!(
+            router.remove_decode_server(prefill_worker.url()).await,
+            Err(PDRouterError::WorkerNotFound { .. })
+        ));
+        assert!(prefill_kv.target_registered(prefill_worker.url()));
         router
-            .remove_decode_server(prefill_worker.url())
+            .remove_prefill_server(prefill_worker.url())
             .await
-            .expect("remove the prefill worker through the decode endpoint");
+            .expect("remove the prefill worker through its own endpoint");
         assert!(
             !prefill_kv.target_registered(prefill_worker.url()),
             "the removed prefill worker's KV target must leave the prefill role policy"
         );
 
-        // A mixed-role bare-URL family pins the DP sweep: each rank's KV
-        // target must leave its own role's policy, keyed by the returned
-        // worker's type — not by the prefix sweep's entry role.
+        // In a mixed-role DP family, each sweep only detaches the
+        // registrations for the requested role.
         let family_prefill = Arc::new(BasicWorker::new(
             "http://kv-family:8000@0".to_string(),
             WorkerType::Prefill {
@@ -2737,11 +2973,16 @@ mod tests {
         router
             .remove_prefill_server("http://kv-family:8000")
             .await
-            .expect("remove the mixed-role DP family through the bare URL");
+            .expect("remove the prefill ranks through the bare URL");
         assert!(
             !prefill_kv.target_registered(family_prefill.url()),
             "the family's prefill rank must leave the prefill role policy"
         );
+        assert!(decode_kv.target_registered(family_decode.url()));
+        router
+            .remove_decode_server("http://kv-family:8000")
+            .await
+            .expect("remove the decode ranks through the bare URL");
         assert!(
             !decode_kv.target_registered(family_decode.url()),
             "the family's decode rank must leave the decode role policy"
@@ -2802,7 +3043,7 @@ mod tests {
         assert_eq!(repeated, pinned, "identical prompt must stay pinned");
 
         // The bare family URL is not registered as-is, so removing it
-        // routes to remove_dp_expanded_workers(url, "decode"); every
+        // routes to remove_dp_expanded_workers(url, Stage::Decode); every
         // expanded rank's tenant must leave the decode role tree,
         // whichever rank the prompt was pinned to.
         router
@@ -2856,7 +3097,7 @@ mod tests {
         }
 
         // Registering a third, idle worker must ADD tenants without
-        // disturbing existing bindings: init_workers keeps trees via
+        // disturbing existing bindings: add_worker keeps trees via
         // entry().or_insert_with, so the pinned prompt stays with the
         // originally pinned worker even though the new one is idle.
         let late = prefill_test_worker("prefill-c");
@@ -2870,19 +3111,13 @@ mod tests {
         assert_eq!(
             all[selected].url(),
             pinned_url,
-            "affinity must survive a later registration: init_workers must not drop existing prefix bindings"
+            "affinity must survive a later registration: add_worker must not drop existing prefix bindings"
         );
     }
     #[tokio::test]
-    async fn test_remove_bare_url_family_evicts_decode_ranks_from_decode_tree() {
+    async fn test_remove_bare_url_family_evicts_only_the_requested_role() {
         let router = create_test_pd_router_with_cache_aware_roles();
-        // A bare-URL family carrying BOTH roles (shared-port rig): rank @0
-        // is prefill, @1 decode, plus two standalone decode workers for
-        // the post-removal least_loaded check. Deletion in
-        // remove_dp_expanded_workers matches purely by URL prefix, so
-        // removing the family through the prefill entry point still
-        // deletes the decode rank — its tenants must be evicted from the
-        // decode role tree too, not only the caller's role.
+        // A shared-port DP family carries both prefill and decode ranks.
         let workers: Vec<Arc<dyn Worker>> = vec![
             Arc::new(BasicWorker::new(
                 "http://shared:8000@0".to_string(),
@@ -2955,46 +3190,42 @@ mod tests {
             "prefill rank must hold full-text credit before removal"
         );
 
-        // The bare family URL is not registered as-is, so the prefill
-        // entry point routes to remove_dp_expanded_workers(url, "prefill").
         router
             .remove_prefill_server("http://shared:8000")
             .await
-            .expect("remove shared-family servers");
-
-        // Inspect BOTH role trees before any reselection: the worker_type
-        // dispatch must clean each rank from the tree of its own role —
-        // the decode rank from the decode tree and the prefill rank from
-        // the prefill tree.
+            .expect("remove the prefill ranks of the shared family");
         assert_eq!(
             role_policy_credit(&policy, text, "http://shared:8000@1"),
-            0,
-            "decode rank must be evicted from the decode role tree"
+            text.chars().count(),
+            "prefill removal must preserve the decode rank's affinity"
         );
         assert_eq!(
             role_policy_credit(&prefill_policy, text, "http://shared:8000@0"),
             0,
             "prefill rank must be evicted from the prefill role tree"
         );
-        let remaining: Vec<Arc<dyn Worker>> = workers
-            .iter()
-            .filter(|w| !w.url().starts_with("http://shared:8000@"))
-            .cloned()
-            .collect();
+        router
+            .remove_decode_server("http://shared:8000")
+            .await
+            .expect("remove the decode ranks of the shared family");
         assert_eq!(
-            remaining.len(),
-            2,
-            "family removal must leave the standalone decode workers"
+            role_policy_credit(&policy, text, "http://shared:8000@1"),
+            0,
+            "decode removal must evict the decode rank's affinity"
         );
+        assert!(router
+            .worker_registry
+            .get_by_url(workers[2].url())
+            .is_some());
+        assert!(router
+            .worker_registry
+            .get_by_url(workers[3].url())
+            .is_some());
     }
     #[tokio::test]
     async fn test_exact_url_removal_evicts_role_tenants_by_worker_type() {
         let router = create_test_pd_router_with_cache_aware_roles();
-        // Exact-URL removal must evict the role tree that actually owns
-        // the removed worker, not the role named by the entry point: the
-        // registry removes whatever worker the URL points at, so if a
-        // decode worker's exact URL reaches remove_prefill_server, its
-        // tenants must still leave the DECODE role tree.
+        // Only the endpoint matching the worker role may evict its affinity.
         let workers: Vec<Arc<dyn Worker>> = vec![
             decode_test_worker("decode-a"),
             decode_test_worker("decode-b"),
@@ -3022,17 +3253,20 @@ mod tests {
             "pinned decode worker must hold full-text credit before removal"
         );
 
-        // The pinned URL is registered as-is, so this takes the exact-URL
-        // branch of remove_prefill_server; the removed worker is a decode
-        // worker spelled through the prefill entry point.
+        assert!(matches!(
+            router.remove_prefill_server(&pinned_url).await,
+            Err(PDRouterError::WorkerNotFound { .. })
+        ));
+        assert_eq!(
+            role_policy_credit(&policy, text, &pinned_url),
+            text.chars().count(),
+            "the wrong endpoint must preserve the decode worker's affinity"
+        );
         router
-            .remove_prefill_server(&pinned_url)
+            .remove_decode_server(&pinned_url)
             .await
-            .expect("exact-URL removal through the prefill entry point");
+            .expect("remove the worker through the decode endpoint");
 
-        // Inspect the decode role tree before any reselection: only the
-        // tree owning the removed worker (decode here, not the role named
-        // by the entry point) must have had the credit zeroed.
         assert_eq!(
             role_policy_credit(&policy, text, &pinned_url),
             0,
@@ -3418,7 +3652,9 @@ mod tests {
         assert_eq!(router.worker_registry.get_prefill_workers().len(), 4);
 
         // Remove by bare URL prefix
-        let result = router.remove_dp_expanded_workers(bare_url, "prefill").await;
+        let result = router
+            .remove_dp_expanded_workers(bare_url, Stage::Prefill)
+            .await;
         assert!(result.is_ok());
         assert_eq!(router.worker_registry.get_prefill_workers().len(), 0);
     }
@@ -3427,7 +3663,7 @@ mod tests {
     async fn test_remove_dp_expanded_workers_not_found() {
         let router = create_test_pd_router_with_dp(4);
         let result = router
-            .remove_dp_expanded_workers("http://nonexistent:8000", "prefill")
+            .remove_dp_expanded_workers("http://nonexistent:8000", Stage::Prefill)
             .await;
         assert!(result.is_err());
     }
@@ -3507,7 +3743,7 @@ mod tests {
 
         // Remove one host's workers
         let result = router
-            .remove_dp_expanded_workers("http://10.0.0.1:8000", "prefill")
+            .remove_dp_expanded_workers("http://10.0.0.1:8000", Stage::Prefill)
             .await;
         assert!(result.is_ok());
         assert_eq!(

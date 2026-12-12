@@ -251,6 +251,13 @@ pub enum WorkerType {
     Decode,
 }
 
+impl WorkerType {
+    /// Whether this role participates in inference consumer policy lifecycle.
+    pub fn is_consumer(&self) -> bool {
+        matches!(self, Self::Regular | Self::Prefill { .. } | Self::Decode)
+    }
+}
+
 impl fmt::Display for WorkerType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -515,7 +522,11 @@ impl Worker for BasicWorker {
             ConnectionMode::Http => {
                 // Perform HTTP health check
                 let url = self.normalised_url()?;
-                let health_url = format!("{}{}", url, self.metadata.health_config.endpoint);
+                let health_url = format!(
+                    "{}/{}",
+                    url.trim_end_matches('/'),
+                    self.metadata.health_config.endpoint.trim_start_matches('/')
+                );
                 let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
 
                 // Use the shared client with a custom timeout for this request

@@ -116,25 +116,34 @@ impl KvIndexSupervisor {
             .lock()
             .iter()
             .map(|(url, lifecycle)| {
-                let state = lifecycle.state.lock();
-                let provider = state
-                    .info
-                    .as_ref()
-                    .and_then(|_| workers.get(url))
-                    .filter(|worker| Arc::ptr_eq(&worker.active, &lifecycle.active))
-                    .map(|worker| {
-                        worker.provider.clone() as Arc<dyn crate::policies::TieredMatchProvider>
-                    });
                 (
                     url.clone(),
-                    WorkerRegistration {
-                        revision: state.revision,
-                        info: state.info.clone(),
-                        provider,
-                    },
+                    Self::read_worker_registration(workers.get(url), lifecycle),
                 )
             })
             .collect()
+    }
+
+    pub(crate) fn worker_registration(&self, url: &str) -> Option<WorkerRegistration> {
+        let workers = self.installed.workers.lock();
+        let lifecycles = self.lifecycles.lock();
+        let lifecycle = lifecycles.get(url)?;
+        Some(Self::read_worker_registration(workers.get(url), lifecycle))
+    }
+
+    fn read_worker_registration(
+        worker: Option<&super::WorkerSubs>,
+        lifecycle: &WorkerLifecycle,
+    ) -> WorkerRegistration {
+        let state = lifecycle.state.lock();
+        let provider = worker
+            .filter(|worker| state.info.is_some() && Arc::ptr_eq(&worker.active, &lifecycle.active))
+            .map(|worker| worker.provider.clone() as Arc<dyn crate::policies::TieredMatchProvider>);
+        WorkerRegistration {
+            revision: state.revision,
+            info: state.info.clone(),
+            provider,
+        }
     }
 
     /// Reconcile one pool outside its request path, sharing registration and trust.

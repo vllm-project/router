@@ -330,6 +330,39 @@ impl EngineFrontend {
         self.grpc.remove_client(worker_url);
     }
 
+    /// A channel is shared by every rank and role at its connect URI. Evict
+    /// it only if no live registration uses it, atomically with topology changes.
+    pub(crate) fn remove_worker_if_unused(
+        &self,
+        registry: &crate::core::WorkerRegistry,
+        worker_url: &str,
+    ) {
+        let Ok(uri) = super::detect::grpc_connect_uri(worker_url) else {
+            return;
+        };
+        registry.with_topology_lock(|| {
+            if !registry
+                .get_by_connection(&crate::core::ConnectionMode::Grpc)
+                .iter()
+                .any(|worker| super::detect::grpc_connect_uri(worker.url()).as_ref() == Ok(&uri))
+            {
+                self.remove_worker(worker_url);
+            }
+        });
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn seed_test_channel(&self, worker_url: &str) {
+        self.grpc.seed_test_channel(worker_url);
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn has_test_channel(&self, worker_url: &str) -> bool {
+        self.grpc.has_test_channel(worker_url)
+    }
+
     /// P/D prefill leg: one sampled token on `worker_url`. Returns the
     /// engine's `kv_transfer_params` for the decode leg, if it sent any.
     pub async fn prefill(

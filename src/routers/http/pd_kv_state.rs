@@ -15,7 +15,7 @@ use crate::policies::{
 use axum::http::HeaderMap;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -23,11 +23,28 @@ use tokio::sync::Mutex;
 const REFRESH_TICK: Duration = Duration::from_secs(1);
 
 type StagePool<'a> = (&'a [Arc<dyn Worker>], Option<&'a dyn KvAwareOps>);
+type SourceOwners = HashMap<String, HashMap<String, Weak<dyn Worker>>>;
 
-#[derive(PartialEq, Eq)]
 struct TargetRegistration {
     revision: u64,
     decode: bool,
+    // The source revision describes a base URL, not the worker bound to it.
+    owner: Weak<dyn Worker>,
+}
+
+impl TargetRegistration {
+    fn is_owned_by(&self, worker: &Arc<dyn Worker>) -> bool {
+        self.owner
+            .upgrade()
+            .is_some_and(|owner| Arc::ptr_eq(&owner, worker))
+    }
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+struct DetachGate {
+    before_detach: bool,
+    paused: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
 }
 
 pub(super) struct PdKvState {
@@ -38,6 +55,9 @@ pub(super) struct PdKvState {
     registry: Option<Arc<WorkerRegistry>>,
     prefill_policy: Option<Arc<dyn LoadBalancingPolicy>>,
     decode_policy: Option<Arc<dyn LoadBalancingPolicy>>,
+    // Serializes discovery and remembers the worker incarnations it ran for,
+    // independently of the policy targets (which removal can detach mid-probe).
+    source_owners: Mutex<SourceOwners>,
     // Serializes updates to the target bindings in both policies.
     targets: Mutex<HashMap<String, TargetRegistration>>,
     worker_pairs: Option<HashMap<String, HashSet<String>>>,
@@ -46,6 +66,8 @@ pub(super) struct PdKvState {
     nixl_decode_replay: bool,
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
     credit_gate: Mutex<()>,
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    detach_gate: Option<Arc<DetachGate>>,
 }
 
 impl std::fmt::Debug for PdKvState {
@@ -116,6 +138,39 @@ impl PdKvState {
         self.credit_gate.lock().await
     }
 
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) fn pause_before_detach_for_test(
+        client: reqwest::Client,
+    ) -> (
+        Arc<Self>,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        let mut state = Self::new(client);
+        let gate = Arc::new(DetachGate {
+            before_detach: true,
+            paused: Arc::new(tokio::sync::Notify::new()),
+            resume: Arc::new(tokio::sync::Notify::new()),
+        });
+        state.detach_gate = Some(gate.clone());
+        (Arc::new(state), gate.paused.clone(), gate.resume.clone())
+    }
+
+    /// Pause removal on either side of the KV detach, outside `targets`.
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) async fn pause_removal_for_test(&self, before_detach: bool) {
+        if let Some(gate) = self
+            .detach_gate
+            .as_ref()
+            .filter(|gate| gate.before_detach == before_detach)
+        {
+            gate.paused.notify_one();
+            gate.resume.notified().await;
+        }
+    }
+
     fn new_with_statics(
         client: reqwest::Client,
         static_sources: HashMap<String, crate::config::types::PdKvEventSources>,
@@ -132,6 +187,7 @@ impl PdKvState {
             registry: None,
             prefill_policy: None,
             decode_policy: None,
+            source_owners: Mutex::new(HashMap::new()),
             targets: Mutex::new(HashMap::new()),
             worker_pairs: None,
             allow_hybrid_layouts: true,
@@ -139,6 +195,8 @@ impl PdKvState {
             nixl_decode_replay: false,
             #[cfg(all(test, feature = "cpu", feature = "ready"))]
             credit_gate: Mutex::new(()),
+            #[cfg(all(test, feature = "cpu", feature = "ready"))]
+            detach_gate: None,
         }
     }
 
@@ -186,28 +244,54 @@ impl PdKvState {
         };
         let prefill_policy = self.prefill_policy.as_deref().and_then(kv_aware_ops);
         let decode_policy = self.decode_policy.as_deref().and_then(kv_aware_ops);
-        let prefill = registry.get_prefill_workers();
-        let decode = registry.get_decode_workers();
-        self.bind_pools([
-            (prefill.as_slice(), prefill_policy),
-            (decode.as_slice(), decode_policy),
-        ])
+        let mut source_owners = self.source_owners.lock().await;
+        let (prefill, decode) = registry.with_topology_lock(|| {
+            (
+                registry.get_prefill_workers(),
+                registry.get_decode_workers(),
+            )
+        });
+        self.bind_pools(
+            [
+                (prefill.as_slice(), prefill_policy),
+                (decode.as_slice(), decode_policy),
+            ],
+            &mut source_owners,
+        )
         .await;
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
     #[cfg_attr(coverage_nightly, coverage(off))]
     async fn bind(&self, workers: &[Arc<dyn Worker>], policy: &dyn KvAwareOps) {
-        self.bind_pools([(workers, Some(policy)), (&[], None)])
+        let mut source_owners = self.source_owners.lock().await;
+        self.bind_pools([(workers, Some(policy)), (&[], None)], &mut source_owners)
             .await;
     }
 
-    async fn bind_pools(&self, pools: [StagePool<'_>; 2]) {
-        let bases: HashSet<String> = pools
-            .iter()
-            .filter(|(_, policy)| policy.is_some())
-            .flat_map(|(workers, _)| workers.iter().map(|worker| worker.base_url().to_owned()))
-            .collect();
+    async fn bind_pools(&self, pools: [StagePool<'_>; 2], source_owners: &mut SourceOwners) {
+        let mut bases = HashSet::new();
+        let mut replaced = HashSet::new();
+        for (workers, _) in pools.iter().filter(|(_, policy)| policy.is_some()) {
+            for worker in *workers {
+                let base = worker.base_url();
+                bases.insert(base.to_owned());
+                let owner = Arc::downgrade(worker);
+                let previous = source_owners
+                    .entry(base.to_owned())
+                    .or_default()
+                    .insert(worker.url().to_owned(), owner.clone());
+                if previous.is_some_and(|previous| !previous.ptr_eq(&owner)) {
+                    replaced.insert(base);
+                }
+            }
+        }
+        for base in replaced {
+            // A normal refresh can reuse a provider, even on a failed probe.
+            // Retire it before discovery so replacement requires new source
+            // evidence and starts with a new subscriber/index generation.
+            self.supervisor.on_worker_removed(base);
+        }
         let (prefill, prefill_policy) = pools[0];
         let prefill_bases = prefill
             .iter()
@@ -223,60 +307,82 @@ impl PdKvState {
             .supervisor
             .refresh_workers(&bases, &plain_only, &prefill_bases)
             .await;
+        // A rank can disappear while a sibling keeps the base source alive.
+        // Keep its last owner until the whole source goes away so re-adding it
+        // cannot adopt the old rank's warm index.
+        source_owners.retain(|base, _| bases.contains(base));
 
         let mut targets = self.targets.lock().await;
-        // A source probe may outlive the worker it started for.
-        let is_current = |worker: &Arc<dyn Worker>| {
-            self.registry.as_ref().is_none_or(|registry| {
-                registry
-                    .get_by_url(worker.url())
-                    .is_some_and(|current| Arc::ptr_eq(worker, &current))
-            })
+        // Checking ownership and writing the URL-keyed policy binding must be
+        // atomic with registry replacement. Source discovery stays outside the lock.
+        let mut apply = || {
+            // A source probe may outlive the worker it started for.
+            let is_current = |worker: &Arc<dyn Worker>| {
+                self.registry.as_ref().is_none_or(|registry| {
+                    registry
+                        .get_by_url(worker.url())
+                        .is_some_and(|current| Arc::ptr_eq(worker, &current))
+                })
+            };
+            targets.retain(|url, target| {
+                let (workers, policy) = pools[usize::from(target.decode)];
+                if let Some(policy) = policy {
+                    let still_registered = match &self.registry {
+                        Some(registry) => registry.get_by_url(url).is_some_and(|worker| {
+                            if target.decode {
+                                worker.worker_type() == crate::core::WorkerType::Decode
+                            } else {
+                                matches!(
+                                    worker.worker_type(),
+                                    crate::core::WorkerType::Prefill { .. }
+                                )
+                            }
+                        }),
+                        None => workers.iter().any(|worker| worker.url() == url),
+                    };
+                    if still_registered {
+                        return true;
+                    }
+                    policy.unregister_worker(url);
+                }
+                false
+            });
+            for (stage, (workers, policy)) in pools.into_iter().enumerate() {
+                let Some(policy) = policy else { continue };
+                for worker in workers.iter().filter(|worker| is_current(worker)) {
+                    let registration = registrations.get(worker.base_url());
+                    let revision = registration.map_or(0, |registration| registration.revision);
+                    let decode = stage == 1;
+                    if targets.get(worker.url()).is_some_and(|target| {
+                        target.revision == revision
+                            && target.decode == decode
+                            && target.is_owned_by(worker)
+                    }) {
+                        continue;
+                    }
+                    policy.unregister_worker(worker.url());
+                    let info = registration.and_then(|registration| registration.info.as_ref());
+                    let provider = info
+                        .filter(|info| info.ranks.contains(&(worker.dp_rank().unwrap_or(0) as u32)))
+                        .and_then(|_| {
+                            registration.and_then(|registration| registration.provider.clone())
+                        });
+                    policy.register_worker(worker.as_ref(), info, provider);
+                    targets.insert(
+                        worker.url().to_owned(),
+                        TargetRegistration {
+                            revision,
+                            decode,
+                            owner: Arc::downgrade(worker),
+                        },
+                    );
+                }
+            }
         };
-        targets.retain(|url, target| {
-            let (workers, policy) = pools[usize::from(target.decode)];
-            if let Some(policy) = policy {
-                let still_registered = match &self.registry {
-                    Some(registry) => registry.get_by_url(url).is_some_and(|worker| {
-                        if target.decode {
-                            worker.worker_type() == crate::core::WorkerType::Decode
-                        } else {
-                            matches!(
-                                worker.worker_type(),
-                                crate::core::WorkerType::Prefill { .. }
-                            )
-                        }
-                    }),
-                    None => workers.iter().any(|worker| worker.url() == url),
-                };
-                if still_registered {
-                    return true;
-                }
-                policy.unregister_worker(url);
-            }
-            false
-        });
-        for (stage, (workers, policy)) in pools.into_iter().enumerate() {
-            let Some(policy) = policy else { continue };
-            for worker in workers.iter().filter(|worker| is_current(worker)) {
-                let registration = registrations.get(worker.base_url());
-                let target = TargetRegistration {
-                    revision: registration.map_or(0, |registration| registration.revision),
-                    decode: stage == 1,
-                };
-                if targets.get(worker.url()) == Some(&target) {
-                    continue;
-                }
-                policy.unregister_worker(worker.url());
-                let info = registration.and_then(|registration| registration.info.as_ref());
-                let provider = info
-                    .filter(|info| info.ranks.contains(&(worker.dp_rank().unwrap_or(0) as u32)))
-                    .and_then(|_| {
-                        registration.and_then(|registration| registration.provider.clone())
-                    });
-                policy.register_worker(worker.as_ref(), info, provider);
-                targets.insert(worker.url().to_owned(), target);
-            }
+        if let Some(registry) = &self.registry {
+            registry.with_topology_lock(apply);
+        } else {
+            apply();
         }
     }
 
@@ -304,11 +410,22 @@ impl PdKvState {
         )
     }
 
-    pub(super) async fn unregister_worker(&self, url: &str, policy: &dyn KvAwareOps) {
+    pub(super) async fn unregister_worker(
+        &self,
+        removed: &Arc<dyn Worker>,
+        policy: &dyn KvAwareOps,
+    ) {
         let mut targets = self.targets.lock().await;
-        policy.unregister_worker(url);
-        targets.remove(url);
-        let base = super::dp_utils::parse_worker_url(url).0;
+        let url = removed.url();
+        // A refresh that acquired the lock first may have bound a replacement.
+        if targets
+            .get(url)
+            .is_some_and(|target| target.is_owned_by(removed))
+        {
+            policy.unregister_worker(url);
+            targets.remove(url);
+        }
+        let base = removed.base_url();
         let base_still_live = self.registry.as_ref().is_some_and(|registry| {
             registry
                 .get_prefill_workers()
@@ -317,7 +434,7 @@ impl PdKvState {
                 .any(|worker| worker.base_url() == base)
         });
         if !base_still_live {
-            self.supervisor.on_worker_removed(&base);
+            self.supervisor.on_worker_removed(base);
         }
     }
 
@@ -902,6 +1019,10 @@ mod kv_input_tests {
             let bound = |kind| {
                 let socket = context.socket(kind).unwrap();
                 socket.set_linger(0).unwrap();
+                if kind == zmq::XPUB {
+                    // Report a replacement SUB even while the old pipe is closing.
+                    socket.set_xpub_verbose(true).unwrap();
+                }
                 socket.bind("tcp://127.0.0.1:*").unwrap();
                 socket
             };
@@ -949,11 +1070,15 @@ mod kv_input_tests {
         }
 
         async fn replay_empty_and_publish(&self, events: &[crate::kv_index::KVEvent]) {
-            async fn receive(socket: &zmq::Socket) -> Vec<Vec<u8>> {
+            async fn receive(
+                socket: &zmq::Socket,
+                matches: impl Fn(&[Vec<u8>]) -> bool,
+            ) -> Vec<Vec<u8>> {
                 tokio::time::timeout(Duration::from_secs(3), async {
                     loop {
                         match socket.recv_multipart(zmq::DONTWAIT) {
-                            Ok(frames) => return frames,
+                            Ok(frames) if matches(&frames) => return frames,
+                            Ok(_) => continue,
                             Err(zmq::Error::EAGAIN) => {
                                 tokio::time::sleep(Duration::from_millis(2)).await
                             }
@@ -965,13 +1090,13 @@ mod kv_input_tests {
                 .expect("subscriber did not connect")
             }
 
-            let subscribed = receive(&self.live).await;
-            assert_eq!(
-                subscribed[0],
-                [b"\x01".as_slice(), self.topic.as_bytes()].concat()
-            );
-            let request = receive(&self.replay).await;
-            assert_eq!(request.last().unwrap(), &0_u64.to_be_bytes());
+            // Ignore the retired SUB's unsubscribe and any queued idle replay.
+            let subscription = [b"\x01".as_slice(), self.topic.as_bytes()].concat();
+            receive(&self.live, |frames| frames[0] == subscription).await;
+            let request = receive(&self.replay, |frames| {
+                frames.last().unwrap().as_slice() == 0_u64.to_be_bytes()
+            })
+            .await;
             self.replay
                 .send_multipart(
                     [
@@ -1135,6 +1260,299 @@ mod kv_input_tests {
     }
 
     #[tokio::test]
+    async fn decode_removal_preserves_same_url_kv_replacement() {
+        use crate::core::DPAwareWorker;
+        use crate::routers::http::pd_router::tests::create_test_pd_router;
+
+        let (base, server) = models_server().await;
+        let url = format!("{base}/d");
+        for (dp_expanded, before_detach) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let publisher = TestPublisher::new("kv/decode-replacement");
+            let mut router = create_test_pd_router();
+            let policy = Arc::new(KvAwarePolicy::default());
+            router.policy_registry.set_decode_policy(policy.clone());
+            let gate = Arc::new(DetachGate {
+                before_detach,
+                paused: Default::default(),
+                resume: Default::default(),
+            });
+            let mut state = PdKvState::new_with_statics(
+                router.client.clone(),
+                HashMap::from([(url.clone(), publisher.static_source("m"))]),
+            );
+            state.registry = Some(router.worker_registry.clone());
+            state.decode_policy = Some(policy.clone());
+            state.detach_gate = Some(gate.clone());
+            let state = Arc::new(state);
+            router.kv_state = Some(state.clone());
+
+            let worker = || -> Arc<dyn Worker> {
+                if dp_expanded {
+                    Arc::new(DPAwareWorker::new(url.clone(), 0, 2, WorkerType::Decode))
+                } else {
+                    Arc::new(BasicWorker::new(url.clone(), WorkerType::Decode))
+                }
+            };
+            let old = worker();
+            router.policy_registry.on_worker_added(old.model_id(), None);
+            router.worker_registry.register(old.clone());
+            state.bind_refresh().await;
+            let decode_work = |worker: &dyn Worker| {
+                policy.estimate_decode_work(
+                    &[(worker, &[vec![1, 2, 3]], true)],
+                    &mut PromptHashes::new(),
+                )[0]
+                .additional_tokens
+            };
+            assert!(decode_work(old.as_ref()).is_some());
+            let old_revision = state.targets.lock().await[old.url()].revision;
+
+            let removal = {
+                let router = router.clone();
+                let url = url.clone();
+                tokio::spawn(async move { router.remove_decode_server(&url).await })
+            };
+            tokio::time::timeout(Duration::from_secs(3), gate.paused.notified())
+                .await
+                .expect("removal did not reach the detach gate");
+            assert!(router.worker_registry.get_by_url(old.url()).is_none());
+            if !before_detach {
+                assert_eq!(decode_work(old.as_ref()), None);
+            }
+
+            let replacement = worker();
+            router
+                .policy_registry
+                .on_worker_added(replacement.model_id(), None);
+            router.worker_registry.register(replacement.clone());
+            state.bind_refresh().await;
+            assert!(decode_work(replacement.as_ref()).is_some());
+            let revision = {
+                let targets = state.targets.lock().await;
+                let target = &targets[replacement.url()];
+                assert!(target.is_owned_by(&replacement));
+                assert_ne!(target.revision, old_revision);
+                target.revision
+            };
+
+            gate.resume.notify_one();
+            removal.await.unwrap().unwrap();
+            assert!(
+                decode_work(replacement.as_ref()).is_some(),
+                "old removal detached the replacement (DP-expanded={dp_expanded}, replacement before detach={before_detach})"
+            );
+            state.bind_refresh().await;
+            assert_eq!(
+                state.targets.lock().await[replacement.url()].revision,
+                revision,
+            );
+            assert!(decode_work(replacement.as_ref()).is_some());
+            assert_eq!(
+                router.policy_registry.get_worker_counts(),
+                HashMap::from([(replacement.model_id().to_owned(), 1)])
+            );
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pd_removal_preserves_same_url_cache_aware_replacement() {
+        use crate::config::PolicyConfig;
+        use crate::policies::{CacheAwareCandidate, CacheAwarePolicy};
+        use crate::routers::http::pd_router::tests::create_test_pd_router;
+        use axum::{routing::get, Router};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route("/health", get(|| async { "ok" })),
+            )
+            .await
+            .unwrap();
+        });
+        for (prefill, dp_size) in [(true, 1), (false, 1), (true, 2), (false, 2)] {
+            let mut router = create_test_pd_router();
+            router.dp_size = dp_size;
+            router.policy_registry = Arc::new(crate::policies::PolicyRegistry::new(
+                PolicyConfig::CacheAware {
+                    cache_threshold: 0.3,
+                    balance_abs_threshold: 32,
+                    balance_rel_threshold: 1.5,
+                    eviction_interval_secs: 0,
+                    max_tree_size: 1024,
+                },
+            ));
+            // The selected role's KV policy is what makes removal yield; its
+            // independent model policy still tracks cache-aware affinity.
+            let kv = Arc::new(KvAwarePolicy::default());
+            if prefill {
+                router.policy_registry.set_prefill_policy(kv);
+            } else {
+                router.policy_registry.set_decode_policy(kv);
+            }
+            let state = Arc::new(PdKvState::new(router.client.clone()));
+            router.kv_state = Some(state.clone());
+            let add = || async {
+                if prefill {
+                    router.add_prefill_server(url.clone(), None).await
+                } else {
+                    router.add_decode_server(url.clone()).await
+                }
+                .unwrap();
+            };
+            add().await;
+            let registered = router.worker_registry.get_all();
+            let model = registered[0].model_id();
+            let policy = router.policy_registry.get_policy(model).unwrap();
+            let cache = policy.as_any().downcast_ref::<CacheAwarePolicy>().unwrap();
+            for worker in &registered {
+                cache.commit_placement("adapter", "retired prefix", worker.url());
+            }
+
+            let targets = state.targets.lock().await;
+            let mut removal = std::pin::pin!(async {
+                if prefill {
+                    router.remove_prefill_server(&url).await
+                } else {
+                    router.remove_decode_server(&url).await
+                }
+            });
+            assert!(futures::poll!(&mut removal).is_pending());
+            // For DP, re-add just the removed rank through the management API;
+            // add_*_server rejects a base URL when the other rank is still live.
+            let retired = registered
+                .iter()
+                .find(|worker| router.worker_registry.get_by_url(worker.url()).is_none())
+                .unwrap();
+            let manager = crate::routers::router_manager::RouterManager::new(
+                crate::config::RouterConfig::default(),
+                router.client.clone(),
+                router.worker_registry.clone(),
+                router.policy_registry.clone(),
+            );
+            if dp_size == 1 {
+                add().await;
+            } else {
+                manager
+                    .add_worker(crate::protocols::worker_spec::WorkerConfigRequest {
+                        url: retired.url().into(),
+                        model_id: Some(model.into()),
+                        worker_type: Some(if prefill { "prefill" } else { "decode" }.into()),
+                        bootstrap_port: None,
+                        priority: None,
+                        cost: None,
+                        labels: HashMap::new(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            let replacement = router.worker_registry.get_by_url(retired.url()).unwrap();
+            assert!(!Arc::ptr_eq(&replacement, retired));
+            let match_rate = |prompt| {
+                cache
+                    .evaluate_initial_placement(
+                        "adapter",
+                        prompt,
+                        &[CacheAwareCandidate {
+                            target_id: retired.url(),
+                            kv_pressure: 0.0,
+                        }],
+                    )
+                    .unwrap()
+                    .match_rate
+            };
+            let retired_match = match_rate("retired prefix");
+            cache.commit_placement("adapter", "fresh prefix", replacement.url());
+
+            drop(targets);
+            removal.await.unwrap();
+            assert_eq!(
+                match_rate("fresh prefix"),
+                1.0,
+                "old cleanup erased the replacement's prefix"
+            );
+            assert_eq!(
+                retired_match, 0.0,
+                "the replacement saw retired cache affinity"
+            );
+            assert!(cache.has_worker(replacement.as_ref()));
+            assert!(Arc::ptr_eq(
+                &replacement,
+                &router.worker_registry.get_by_url(retired.url()).unwrap()
+            ));
+            assert_eq!(
+                router.policy_registry.get_worker_counts().get(model),
+                Some(&1)
+            );
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dp_removal_preserves_later_rank_replaced_during_cleanup() {
+        use crate::core::DPAwareWorker;
+        use crate::routers::http::pd_router::tests::create_test_pd_router;
+
+        let url = "http://decode:8000";
+        let mut router = create_test_pd_router();
+        router
+            .policy_registry
+            .set_decode_policy(Arc::new(KvAwarePolicy::default()));
+        let mut state = PdKvState::new(router.client.clone());
+        state.registry = Some(router.worker_registry.clone());
+        let state = Arc::new(state);
+        router.kv_state = Some(state.clone());
+
+        let worker = |rank| -> Arc<dyn Worker> {
+            Arc::new(DPAwareWorker::new(url.into(), rank, 2, WorkerType::Decode))
+        };
+        let ranks = [worker(0), worker(1)];
+        for rank in &ranks {
+            router
+                .policy_registry
+                .on_worker_added(rank.model_id(), None);
+            router.worker_registry.register(rank.clone());
+        }
+
+        // Prevent the first retirement from finishing KV cleanup so the second
+        // rank is still in the registry but has already been snapshotted.
+        let targets = state.targets.lock().await;
+        let mut removal = std::pin::pin!(router.remove_decode_server(url));
+        assert!(futures::poll!(&mut removal).is_pending());
+        let live = router.worker_registry.get_all();
+        assert_eq!(live.len(), 1);
+        let later_rank = &live[0]; // Registry iteration is not ordered by rank.
+        assert!(ranks.iter().any(|rank| Arc::ptr_eq(rank, later_rank)));
+        let replacement = worker(later_rank.dp_rank().unwrap());
+        let registration = router
+            .worker_registry
+            .register_with_previous(replacement.clone());
+        assert!(Arc::ptr_eq(&registration.previous.unwrap(), later_rank));
+        drop(targets);
+
+        let result = removal.await.unwrap();
+        let remaining = router.worker_registry.get_all();
+        assert_eq!(
+            remaining.len(),
+            1,
+            "the stale snapshot removed the replacement"
+        );
+        assert!(Arc::ptr_eq(&remaining[0], &replacement));
+        assert_eq!(
+            result,
+            format!("Successfully removed 1 decode server(s) for {url}")
+        );
+        assert_eq!(
+            router.policy_registry.get_worker_counts(),
+            HashMap::from([(replacement.model_id().to_owned(), 1)])
+        );
+    }
+
+    #[tokio::test]
     async fn worker_removal_does_not_wait_for_source_discovery() {
         for replace in [false, true] {
             check_worker_removal_during_probe(replace).await;
@@ -1178,15 +1596,16 @@ mod kv_input_tests {
         tokio::time::timeout(Duration::from_secs(1), entered.notified())
             .await
             .expect("source probe did not start");
-        registry.remove_by_url(&url).unwrap();
+        let removed = registry.remove_by_url(&url).unwrap();
         tokio::time::timeout(
             Duration::from_millis(500),
-            state.unregister_worker(&url, policy.as_ref()),
+            state.unregister_worker(&removed, policy.as_ref()),
         )
         .await
         .expect("worker removal must finish while the source probe is blocked");
         if replace {
-            let worker = Arc::new(BasicWorker::new(url.clone(), WorkerType::Decode));
+            let worker: Arc<dyn Worker> =
+                Arc::new(BasicWorker::new(url.clone(), WorkerType::Decode));
             registry.register(worker.clone());
             policy.register_worker(worker.as_ref(), None, None);
             state.targets.lock().await.insert(
@@ -1194,6 +1613,7 @@ mod kv_input_tests {
                 TargetRegistration {
                     revision: 1,
                     decode: true,
+                    owner: Arc::downgrade(&worker),
                 },
             );
         }
@@ -1207,6 +1627,271 @@ mod kv_input_tests {
                 .get(&url)
                 .map(|binding| binding.revision),
             replace.then_some(1),
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn same_url_prefill_replacement_retires_kv_before_refresh() {
+        use crate::config::{PolicyConfig, RouterConfig};
+        use crate::kv_index::source::test_support::{full_binding, warm_full};
+        use crate::kv_index::{CacheKey, RoutableTarget};
+        use crate::policies::PolicyRegistry;
+        use crate::protocols::worker_spec::WorkerConfigRequest;
+        use crate::routers::router_manager::RouterManager;
+        use axum::{routing::get, Json, Router};
+        use tokio::sync::Notify;
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let app = Router::new().route(
+            "/get_server_info",
+            get({
+                let (entered, release) = (entered.clone(), release.clone());
+                move || {
+                    let (entered, release) = (entered.clone(), release.clone());
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Json(json!({"model_id": "m", "kv_block_size": 16}))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let registry = Arc::new(WorkerRegistry::new());
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let policy = Arc::new(KvAwarePolicy::default());
+        policies.set_prefill_policy(policy.clone());
+        let client = Client::new();
+        let manager = RouterManager::new(
+            RouterConfig::default(),
+            client.clone(),
+            registry.clone(),
+            policies,
+        );
+        let request = || WorkerConfigRequest {
+            url: url.clone(),
+            model_id: Some("m".into()),
+            worker_type: Some("prefill".into()),
+            bootstrap_port: None,
+            priority: None,
+            cost: None,
+            labels: HashMap::from([("served_model_aliases".into(), "".into())]),
+        };
+        manager.add_worker(request()).await.unwrap();
+        let previous = registry.get_by_url(&url).unwrap();
+        let prompts = [(0..17).collect::<Vec<u32>>()];
+        let target = RoutableTarget {
+            instance_id: Arc::from("retired-prefill"),
+            dp_rank: 0,
+        };
+        let binding = Arc::new(full_binding(target.clone(), 16));
+        binding.begin_empty(0);
+        warm_full(&binding, 0, &prompts[0][..16]);
+        policy.register_target_with_cache_identity(
+            &url,
+            target,
+            CacheKey {
+                model: Arc::from("m"),
+                block_size: 16,
+            },
+            binding,
+        );
+        let prefill_work = |worker: &dyn Worker| {
+            policy.estimate_prefill_work(&[(worker, &prompts, true)], &mut PromptHashes::new())[0]
+                .new_prefill_tokens
+        };
+        assert_eq!(prefill_work(previous.as_ref()), 1);
+
+        let mut state = PdKvState::new(client);
+        state.registry = Some(registry.clone());
+        state.prefill_policy = Some(policy.clone());
+        let mut refresh = std::pin::pin!(state.bind_refresh());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                () = entered.notified() => {},
+                () = &mut refresh => panic!("refresh completed before the source probe"),
+            }
+        })
+        .await
+        .expect("refresh did not reach the source probe");
+
+        manager.add_worker(request()).await.unwrap();
+        let replacement = registry.get_by_url(&url).unwrap();
+        assert!(!Arc::ptr_eq(&previous, &replacement));
+        assert_eq!(
+            prefill_work(replacement.as_ref()),
+            17,
+            "replacement inherited old cache credit before refresh"
+        );
+        assert!(!policy.target_registered(&url));
+
+        release.notify_one();
+        refresh.await;
+        assert!(
+            !policy.target_registered(&url),
+            "the stale refresh reinstalled a binding"
+        );
+        assert!(!state.targets.lock().await.contains_key(&url));
+        assert_eq!(prefill_work(replacement.as_ref()), 17);
+
+        release.notify_one();
+        state.bind_refresh().await;
+        assert!(policy.target_registered(&url));
+        assert!(state.targets.lock().await[&url].is_owned_by(&replacement));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn same_url_prefill_replacement_revalidates_warm_supervisor_source() {
+        use crate::config::PolicyConfig;
+        use crate::kv_index::source::test_support::full_store;
+        use crate::kv_index::KVEvent;
+        use crate::policies::PolicyRegistry;
+        use axum::{routing::get, Json, Router};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::Notify;
+
+        let publisher = TestPublisher::new("kv/prefill-replacement");
+        let (endpoint, replay_endpoint) = publisher.endpoints();
+        let sources = json!({"0": {
+            "publisher": "zmq", "endpoint": endpoint, "replay_endpoint": replay_endpoint,
+            "topic": publisher.topic, "enable_kv_cache_events": true
+        }});
+        let pause_probe = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get({
+                    let (pause_probe, entered, release) =
+                        (pause_probe.clone(), entered.clone(), release.clone());
+                    move || {
+                        let (pause_probe, entered, release) =
+                            (pause_probe.clone(), entered.clone(), release.clone());
+                        async move {
+                            // The hybrid source monitor checks event sources, not models.
+                            if pause_probe.swap(false, Ordering::SeqCst) {
+                                entered.notify_one();
+                                release.notified().await;
+                            }
+                            Json(json!({"data":[{"id":"m","parent":null}]}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/kv_event_sources",
+                get(move || async move { Json(sources) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let registry = Arc::new(WorkerRegistry::new());
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policy = Arc::new(KvAwarePolicy::default());
+        policies.set_prefill_policy(policy.clone());
+        let mut state = PdKvState::new_with_statics(
+            Client::new(),
+            HashMap::from([(url.clone(), publisher.static_source("m"))]),
+        );
+        state.registry = Some(registry.clone());
+        state.prefill_policy = Some(policy.clone());
+        let register = || {
+            let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                url.clone(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ));
+            registry.register_with_notification(worker.clone(), |worker, previous| {
+                policies.notify_consumer_registered(worker, previous, None);
+            });
+            worker
+        };
+        let previous = register();
+        state.bind_refresh().await;
+        let old_source = state.supervisor.worker_registration(&url).unwrap();
+        assert!(old_source.provider.is_some());
+        let prompts = [(0..17).collect::<Vec<u32>>()];
+        let prefill_work = |worker: &dyn Worker| {
+            policy.estimate_prefill_work(&[(worker, &prompts, true)], &mut PromptHashes::new())[0]
+                .new_prefill_tokens
+        };
+        let events = [KVEvent::BlockStored(full_store(
+            &prompts[0][..16],
+            16,
+            None,
+        ))];
+        publisher.replay_empty_and_publish(&events).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while prefill_work(previous.as_ref()) != 1 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("old supervisor source did not warm");
+
+        pause_probe.store(true, Ordering::SeqCst);
+        let replacement = register();
+        assert_eq!(prefill_work(replacement.as_ref()), 17);
+        assert_eq!(
+            state.supervisor.worker_registration(&url).unwrap().revision,
+            old_source.revision
+        );
+        let mut refresh = std::pin::pin!(state.bind_refresh());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                () = entered.notified() => {},
+                () = &mut refresh => panic!("replacement rebound without a fresh source probe"),
+            }
+        })
+        .await
+        .expect("replacement did not probe the source");
+        assert_eq!(
+            prefill_work(replacement.as_ref()),
+            17,
+            "credit during revalidation"
+        );
+        assert!(state.supervisor.match_provider_for_worker(&url).is_none());
+
+        release.notify_one();
+        tokio::time::timeout(CONTROL_TIMEOUT, refresh)
+            .await
+            .expect("replacement refresh did not finish after releasing the probe");
+        let new_source = state.supervisor.worker_registration(&url).unwrap();
+        assert!(new_source.provider.is_some());
+        assert_ne!(new_source.revision, old_source.revision);
+        assert!(state.targets.lock().await[&url].is_owned_by(&replacement));
+        assert_eq!(
+            prefill_work(replacement.as_ref()),
+            17,
+            "replacement inherited retired residency"
+        );
+        publisher.replay_empty_and_publish(&events).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while prefill_work(replacement.as_ref()) != 1 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("replacement supervisor source did not warm");
+
+        tokio::time::timeout(CONTROL_TIMEOUT, state.bind_refresh())
+            .await
+            .expect("unchanged worker refresh did not finish");
+        assert_eq!(
+            state.supervisor.worker_registration(&url).unwrap().revision,
+            new_source.revision
+        );
+        assert_eq!(
+            prefill_work(replacement.as_ref()),
+            1,
+            "refresh cleared credit for the same worker Arc"
         );
         server.abort();
     }
@@ -1352,9 +2037,8 @@ mod kv_input_tests {
                 .is_none(),
             "an HTTP string body must not render Decode for pricing"
         );
-        // The same URL changes role before the next refresh. The cached
-        // signature matches, but the owner changed, so the Decode policy must
-        // be registered rather than skipped.
+        // The same URL changes role before the next refresh. The new owner
+        // needs a revalidated source and a binding in the Decode policy.
         let prefill_kv = kv_aware_ops(prefill_policy.as_ref()).unwrap();
         let decode_kv = kv_aware_ops(decode_policy.as_ref()).unwrap();
         let old_prefill = prefill[0].clone();
@@ -1398,7 +2082,7 @@ mod kv_input_tests {
         state.bind_refresh().await;
         // A stale refresh snapshot must not revive the removed worker.
         registry.remove_by_url(removed.url());
-        state.unregister_worker(removed.url(), decode_kv).await;
+        state.unregister_worker(&removed, decode_kv).await;
         state.bind_refresh().await;
         assert!(
             state
