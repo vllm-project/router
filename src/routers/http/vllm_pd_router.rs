@@ -1780,11 +1780,11 @@ impl VllmPDRouter {
                         return Some(match result {
                             Ok((response, Some(context))) => {
                                 pd_program_adapter::track_warm_remote_response(
-                                    response, completion, streaming, context,
+                                    response, completion, streaming, path, context,
                                 )
                             }
                             Ok((response, None)) => pd_program_adapter::track_forwarded_response(
-                                response, completion, streaming,
+                                response, completion, streaming, path,
                             ),
                             Err(error) => {
                                 RouterMetrics::record_pd_error("program_warm_remote");
@@ -1846,6 +1846,7 @@ impl VllmPDRouter {
                 attempt.track_response(response),
                 completion,
                 streaming,
+                path,
             ),
             Err(error) => {
                 attempt.release();
@@ -3950,6 +3951,16 @@ impl RouterTrait for VllmPDRouter {
             return (
                 StatusCode::METHOD_NOT_ALLOWED,
                 "Only POST requests are supported for transparent proxy",
+            )
+                .into_response();
+        }
+
+        // The gRPC frontend has no Messages RPC. Reject before preparing
+        // policy inputs or admitting a P/D pair; gRPC chat uses its typed path.
+        if path == "/v1/messages" && !self.use_discovery && self.uses_grpc_pools() {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Messages requests are not supported by gRPC P/D workers",
             )
                 .into_response();
         }

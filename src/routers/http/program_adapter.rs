@@ -28,12 +28,15 @@ pub(super) const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 pub(super) enum StreamEnd {
     Eof,
     OpenAiDone,
+    /// Anthropic streams end with a `message_stop` event, not `[DONE]`.
+    AnthropicMessageStop,
 }
 
 impl StreamEnd {
     pub(super) fn for_http_route(route: &str) -> Self {
         match route {
             "/v1/chat/completions" | "/v1/completions" => Self::OpenAiDone,
+            "/v1/messages" => Self::AnthropicMessageStop,
             _ => Self::Eof,
         }
     }
@@ -269,6 +272,14 @@ impl SseUsageStripper {
     }
 }
 
+/// The joined `data:` payload of one SSE event is an Anthropic `message_stop`.
+fn is_message_stop(data: &[u8]) -> bool {
+    let data = data.trim_ascii();
+    data.windows(12).any(|window| window == b"message_stop")
+        && serde_json::from_slice::<Value>(data)
+            .is_ok_and(|value| value.get("type").and_then(Value::as_str) == Some("message_stop"))
+}
+
 fn sse_data(line: &[u8]) -> Option<&[u8]> {
     Some(line.strip_prefix(b"data:")?.trim_ascii())
 }
@@ -309,13 +320,14 @@ impl ProgramCompletionInner {
         if self.finished.swap(true, Ordering::AcqRel) {
             return;
         }
-        let (mut usage, wire_error, saw_done) = {
+        let (mut usage, wire_error, saw_done, saw_message_stop) = {
             let mut accumulator = self.usage.lock();
             accumulator.finish_sse();
             (
                 accumulator.observation,
                 accumulator.wire_error,
                 accumulator.saw_done,
+                accumulator.saw_message_stop,
             )
         };
         // The gRPC producer knows the Engine's final counts even when the client
@@ -336,7 +348,12 @@ impl ProgramCompletionInner {
             // not a successful completion even though the SSE body ended.
             success = false;
         }
-        if wire_error || (matches!(stream_end, StreamEnd::OpenAiDone) && !saw_done) {
+        let saw_end = match stream_end {
+            StreamEnd::Eof => true,
+            StreamEnd::OpenAiDone => saw_done,
+            StreamEnd::AnthropicMessageStop => saw_message_stop,
+        };
+        if wire_error || !saw_end {
             success = false;
         }
         self.finished_success.store(success, Ordering::Release);
@@ -379,6 +396,20 @@ struct ProgramUsageAccumulator {
     /// be treated as success.
     wire_error: bool,
     saw_done: bool,
+    /// Set only when a `message_stop` event is terminated by its blank line;
+    /// an SSE client discards an unterminated event at EOF, so it must not
+    /// settle an Anthropic round as successful.
+    saw_message_stop: bool,
+    /// `data:` field values of the current SSE event, joined with `\n` as an
+    /// SSE client does. Each `data:` line is still read on its own as it
+    /// arrives; an event with several `data:` lines is read again, joined, at
+    /// its blank line, so JSON split across fields is not lost.
+    event_data: Vec<u8>,
+    event_data_lines: usize,
+    /// The last chunk ended in CR; an LF opening the next one is its CRLF.
+    after_cr: bool,
+    /// The current event outgrew `MAX_SSE_LINE_BYTES`; skip it up to its blank line.
+    event_overflow: bool,
 }
 
 impl ProgramUsageAccumulator {
@@ -389,10 +420,29 @@ impl ProgramUsageAccumulator {
         }
     }
 
-    fn observe_sse_chunk(&mut self, chunk: &[u8]) {
+    /// Splits lines the way an SSE client does: CRLF, LF or a bare CR ends a
+    /// line, including a CRLF split across chunks.
+    fn observe_sse_chunk(&mut self, mut chunk: &[u8]) {
+        if std::mem::take(&mut self.after_cr) {
+            chunk = chunk.strip_prefix(b"\n").unwrap_or(chunk);
+        }
         self.sse_buffer.extend_from_slice(chunk);
-        while let Some(newline) = self.sse_buffer.iter().position(|byte| *byte == b'\n') {
-            let line = self.sse_buffer.drain(..=newline).collect::<Vec<_>>();
+        while let Some(end) = self
+            .sse_buffer
+            .iter()
+            .position(|byte| matches!(byte, b'\n' | b'\r'))
+        {
+            let mut consumed = end + 1;
+            if self.sse_buffer[end] == b'\r' {
+                match self.sse_buffer.get(end + 1) {
+                    Some(b'\n') => consumed += 1,
+                    Some(_) => {}
+                    // The LF of a CRLF may open the next chunk.
+                    None => self.after_cr = true,
+                }
+            }
+            let mut line = self.sse_buffer.drain(..consumed).collect::<Vec<_>>();
+            line.truncate(end);
             self.observe_sse_line(&line);
         }
         if self.sse_buffer.len() > MAX_SSE_LINE_BYTES {
@@ -401,19 +451,69 @@ impl ProgramUsageAccumulator {
     }
 
     fn finish_sse(&mut self) {
+        self.after_cr = false;
         if !self.sse_buffer.is_empty() {
             let line = std::mem::take(&mut self.sse_buffer);
             self.observe_sse_line(&line);
         }
+        // A body that ends without the final blank line: its usage is still
+        // read, but the client discards the event, so a terminal marker in it
+        // does not count.
+        self.dispatch_sse_event(false);
     }
 
+    /// `line` comes without its terminator. Only an empty line ends an event,
+    /// and only a line that starts with `data:` is a data field: a client does
+    /// not trim either, so neither does this.
     fn observe_sse_line(&mut self, line: &[u8]) {
-        let Ok(line) = std::str::from_utf8(line) else {
+        if line.is_empty() {
+            self.dispatch_sse_event(true);
+            return;
+        }
+        if std::str::from_utf8(line).is_err() {
+            return;
+        }
+        // Comments and other fields (`event:`, `id:`, `retry:`) carry no data.
+        let Some(data) = sse_data(line) else {
             return;
         };
-        let Some(data) = sse_data(line.trim().as_bytes()) else {
+        // Observations are idempotent (flags and max-merged usage), so reading
+        // a single-line event here and never again keeps the old behavior for
+        // streams that omit the blank line between events.
+        self.observe_sse_data(data);
+        if self.event_overflow {
             return;
-        };
+        }
+        let separator = usize::from(self.event_data_lines > 0);
+        if self.event_data.len() + separator + data.len() > MAX_SSE_LINE_BYTES {
+            self.event_data.clear();
+            self.event_data_lines = 0;
+            self.event_overflow = true;
+            return;
+        }
+        if self.event_data_lines > 0 {
+            self.event_data.push(b'\n');
+        }
+        self.event_data.extend_from_slice(data);
+        self.event_data_lines += 1;
+    }
+
+    /// Ends the current event; `terminated` is false only for the EOF flush.
+    fn dispatch_sse_event(&mut self, terminated: bool) {
+        self.event_overflow = false;
+        let lines = std::mem::take(&mut self.event_data_lines);
+        let data = std::mem::take(&mut self.event_data);
+        if lines > 1 {
+            self.observe_sse_data(&data);
+        }
+        // `message_stop` is read only from the complete, joined payload: a
+        // client decodes the event as a whole, so one `data:` field that parses
+        // on its own does not make an undecodable event terminal.
+        self.saw_message_stop |= terminated && lines > 0 && is_message_stop(&data);
+    }
+
+    fn observe_sse_data(&mut self, data: &[u8]) {
+        let data = data.trim_ascii();
         if data == b"[DONE]" {
             self.saw_done = true;
             return;
@@ -610,6 +710,81 @@ mod tests {
         assert!(accumulator.saw_done);
     }
 
+    #[test]
+    fn sse_terminal_markers_are_read_per_event_not_per_data_line() {
+        // A compliant upstream may split one event's JSON across several `data:`
+        // fields; a client joins them at the blank line.
+        let mut accumulator = ProgramUsageAccumulator::default();
+        accumulator.observe_sse_chunk(b"event: message_stop\ndata: {\"type\":\r\n");
+        assert!(!accumulator.saw_message_stop);
+        accumulator.observe_sse_chunk(b"data: \"message_stop\"}\r\n");
+        assert!(!accumulator.saw_message_stop);
+        accumulator.observe_sse_chunk(b"\r\n");
+        assert!(accumulator.saw_message_stop);
+
+        let mut accumulator = ProgramUsageAccumulator::default();
+        accumulator.observe_sse_chunk(b"data: {\"usage\":{\"prompt_tokens\":12,\n");
+        accumulator.observe_sse_chunk(b": keepalive\ndata: \"completion_tokens\":3}}\n\n");
+        assert_eq!(accumulator.observation.prompt_tokens, Some(12));
+        assert_eq!(accumulator.observation.completion_tokens, Some(3));
+
+        // One field parses as `message_stop` on its own, but the joined
+        // payload is not JSON, so the client cannot decode a terminal event.
+        for body in [
+            &b"event: message_stop\ndata: {\"type\":\"message_stop\"}\ndata: }\n\n"[..],
+            &b"data: {\"type\":\"message_stop\"}\r\ndata: {\"type\":\"message_stop\"}\r\n\r\n"[..],
+        ] {
+            let mut accumulator = ProgramUsageAccumulator::default();
+            accumulator.observe_sse_chunk(body);
+            accumulator.finish_sse();
+            assert!(!accumulator.saw_message_stop);
+        }
+        // A single-field `message_stop` still settles once terminated.
+        let mut accumulator = ProgramUsageAccumulator::default();
+        accumulator.observe_sse_chunk(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n");
+        assert!(!accumulator.saw_message_stop);
+        accumulator.observe_sse_chunk(b"\n");
+        assert!(accumulator.saw_message_stop);
+
+        // Fragments of two different events are not joined into a marker.
+        let mut accumulator = ProgramUsageAccumulator::default();
+        accumulator.observe_sse_chunk(b"data: {\"type\":\n\ndata: \"message_stop\"}\n\n");
+        assert!(!accumulator.saw_message_stop);
+
+        // A body that ends without the blank line never delivers its last
+        // event to the client, so a truncated `message_stop` does not count,
+        // whether its data line was complete or not.
+        for body in [
+            &b"data: {\"type\":\ndata: \"message_stop\"}"[..],
+            &b"data: {\"type\":\"message_stop\"}\n"[..],
+            &b"data: {\"type\":\"message_stop\"}"[..],
+        ] {
+            let mut accumulator = ProgramUsageAccumulator::default();
+            accumulator.observe_sse_chunk(body);
+            accumulator.finish_sse();
+            assert!(!accumulator.saw_message_stop);
+        }
+
+        // Usage in that unterminated last event is still read.
+        let mut accumulator = ProgramUsageAccumulator::default();
+        accumulator.observe_sse_chunk(b"data: {\"usage\":{\"prompt_tokens\":12}}");
+        accumulator.finish_sse();
+        assert_eq!(accumulator.observation.prompt_tokens, Some(12));
+    }
+
+    #[tokio::test]
+    async fn anthropic_multiline_message_stop_completes_the_round() {
+        let (_, completion) = settlement_fixture("multiline anthropic").await;
+        completion.observe_sse_chunk(
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n",
+        );
+        completion.observe_sse_chunk(
+            b"event: message_stop\ndata: {\ndata: \"type\": \"message_stop\"\ndata: }\n\n",
+        );
+        completion.finish_http_stream(true, StreamEnd::AnthropicMessageStop);
+        assert!(completion.finished_success());
+    }
+
     #[tokio::test]
     async fn retry_attempts_complete_exactly_once_without_occupancy_leak() {
         let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig::default()));
@@ -776,6 +951,101 @@ mod tests {
         completion.engine_observer().record_error();
         completion.finish(true);
         assert!(!completion.finished_success());
+    }
+
+    #[tokio::test]
+    async fn anthropic_stream_needs_message_stop_to_succeed() {
+        let start = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n";
+        let delta = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"message_stop\"}}\n\n";
+        let stop = b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        assert!(matches!(
+            StreamEnd::for_http_route("/v1/messages"),
+            StreamEnd::AnthropicMessageStop
+        ));
+
+        // A clean EOF after content but before message_stop is a truncated round.
+        let (_, truncated) = settlement_fixture("truncated anthropic").await;
+        truncated.observe_sse_chunk(start);
+        truncated.observe_sse_chunk(delta);
+        truncated.finish_http_stream(true, StreamEnd::AnthropicMessageStop);
+        assert!(!truncated.finished_success());
+
+        // `[DONE]` is not Anthropic's terminal event either.
+        let (_, done_only) = settlement_fixture("done only").await;
+        done_only.observe_sse_chunk(start);
+        done_only.observe_sse_chunk(b"data: [DONE]\n\n");
+        done_only.finish_http_stream(true, StreamEnd::AnthropicMessageStop);
+        assert!(!done_only.finished_success());
+
+        let (_, complete) = settlement_fixture("complete anthropic").await;
+        complete.observe_sse_chunk(start);
+        complete.observe_sse_chunk(delta);
+        complete.observe_sse_chunk(&stop[..20]);
+        complete.observe_sse_chunk(&stop[20..]);
+        complete.finish_http_stream(true, StreamEnd::AnthropicMessageStop);
+        assert!(complete.finished_success());
+
+        // A `message_stop` cut off before its blank line is a truncated round.
+        let (_, unterminated) = settlement_fixture("unterminated anthropic").await;
+        unterminated.observe_sse_chunk(start);
+        unterminated.observe_sse_chunk(delta);
+        unterminated.observe_sse_chunk(&stop[..stop.len() - 1]);
+        unterminated.finish_http_stream(true, StreamEnd::AnthropicMessageStop);
+        assert!(!unterminated.finished_success());
+
+        // A `message_stop` field joined with a stray field is not valid JSON;
+        // the client cannot decode a terminal event, so the round is truncated.
+        let (_, undecodable) = settlement_fixture("undecodable anthropic").await;
+        undecodable.observe_sse_chunk(start);
+        undecodable.observe_sse_chunk(delta);
+        undecodable.observe_sse_chunk(
+            b"event: message_stop\ndata: {\"type\":\"message_stop\"}\ndata: }\n\n",
+        );
+        undecodable.finish_http_stream(true, StreamEnd::AnthropicMessageStop);
+        assert!(!undecodable.finished_success());
+    }
+
+    #[tokio::test]
+    async fn anthropic_message_stop_uses_client_sse_framing() {
+        let start = b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n";
+        let settle = |chunks: Vec<Vec<u8>>| async move {
+            let (_, completion) = settlement_fixture("anthropic framing").await;
+            completion.observe_sse_chunk(start);
+            for chunk in chunks {
+                completion.observe_sse_chunk(&chunk);
+            }
+            completion.finish_http_stream(true, StreamEnd::AnthropicMessageStop);
+            completion.finished_success()
+        };
+        // A bare CR ends a line, and a CRLF may be split across chunks.
+        assert!(
+            settle(vec![
+                b"event: message_stop\rdata: {\"type\":\"message_stop\"}\r\r".to_vec()
+            ])
+            .await
+        );
+        assert!(
+            settle(vec![
+                b"event: message_stop\r\ndata: {\"type\":\"message_stop\"}\r".to_vec(),
+                b"\n\r".to_vec(),
+                b"\n".to_vec(),
+            ])
+            .await
+        );
+        // A whitespace-only line is not the blank line that ends an event.
+        assert!(
+            !settle(vec![
+                b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n \n".to_vec()
+            ])
+            .await
+        );
+        // A line that starts with a space is not a `data:` field.
+        assert!(
+            !settle(vec![
+                b"event: message_stop\n data: {\"type\":\"message_stop\"}\n\n".to_vec()
+            ])
+            .await
+        );
     }
 
     #[tokio::test]
