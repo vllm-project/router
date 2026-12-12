@@ -45,7 +45,10 @@ async fn mooncake_pool_access_comes_only_from_the_matching_operator_layout() {
     .regular;
     let (mut supervisor, _) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
     supervisor.static_sources = sources;
-    let layout = plain_full_layout("model", "boot", 16);
+    let mut layout = plain_full_layout("model", "boot", 16);
+    // Auto-discovery must not remap a configured alias to another Master,
+    // even when no worker currently uses that alias.
+    layout.ranks[0].mooncake_store = Some(full_attention_pool("pool", "default", 0, 16));
     let key = CacheKey {
         model: "model".into(),
         block_size: 16,
@@ -74,11 +77,11 @@ async fn mooncake_pool_access_comes_only_from_the_matching_operator_layout() {
     let publisher = supervisor.ctx.socket(zmq::PUB).unwrap();
     publisher.bind("tcp://127.0.0.1:*").unwrap();
     supervisor.set_mooncake_endpoint(Some(publisher.get_last_endpoint().unwrap().unwrap()));
+    assert!(attach(&supervisor, worker, 0).pool_access.is_empty());
     let binding = attach(&supervisor, worker, 1);
     assert_eq!(binding.pool_access.len(), 1);
     assert_eq!(binding.pool_access[0].access.data_master, "master:50051");
     assert_eq!(binding.pool_access[0].access.backend_id, "pool");
-    assert!(attach(&supervisor, worker, 0).pool_access.is_empty());
     assert!(attach(&supervisor, "http://other:8000", 1)
         .pool_access
         .is_empty());
@@ -161,6 +164,7 @@ async fn assert_reported_mooncake_pool(worker_url: &str, layout_model: &str) {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     );
+    let unrelated_key = format!("model@{}", "01".repeat(32));
     let event = |kind, backend, tenant, key| {
         serde_json::json!({
             "event_type": kind, "backend_id": backend, "tenant_id": tenant,
@@ -180,11 +184,16 @@ async fn assert_reported_mooncake_pool(worker_url: &str, layout_model: &str) {
         send(
             1,
             vec![
-                event("cleared", "store:50051", "tenant-a", None),
                 event("cleared", "other:50051", "tenant-a", None),
                 event("stored", "other:50051", "tenant-a", Some(key.as_str())),
                 event("cleared", "store:50051", "tenant-b", None),
                 event("stored", "store:50051", "tenant-b", Some(key.as_str())),
+                event(
+                    "stored",
+                    "store:50051",
+                    "tenant-a",
+                    Some(unrelated_key.as_str()),
+                ),
             ],
         );
         while provider.indexes[&0].pool_access[0].control.generation() == 0 {
@@ -368,7 +377,7 @@ async fn mooncake_pool_proof_expires_with_the_worker_layout() {
     .with_source_binding(SourceLease::new(lifecycle.active.clone()));
     let mut access = full_attention_pool("pool:50051", "default", 0, 16);
     access.backend_id = "pool".into();
-    let adapter = MooncakeKvEventAdapter::start(&endpoint, context.clone(), [&access]).unwrap();
+    let adapter = MooncakeKvEventAdapter::start(&endpoint, context.clone()).unwrap();
     let pool = adapter
         .register(access, rank.index.clone(), None, 32, None)
         .unwrap();

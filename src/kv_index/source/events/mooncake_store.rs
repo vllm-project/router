@@ -33,7 +33,6 @@ const RAM: u8 = 1;
 const DISK: u8 = 2;
 const POLL: Duration = Duration::from_secs(1);
 const STORE_RECEIVE_HWM: i32 = 16_384;
-const CLEAR_WARN_INTERVAL: Duration = Duration::from_secs(60);
 const PROJECTION_IDLE_TTL: Duration = Duration::from_secs(60);
 
 struct StoreEvent {
@@ -98,14 +97,6 @@ fn record_event(result: &'static str) {
     metrics::counter!("vllm_router_mooncake_events_total", "result" => result).increment(1);
 }
 
-#[derive(Default)]
-struct TenantState {
-    data_master: Option<String>,
-    cleared: bool,
-    configured: bool,
-    projections: usize,
-}
-
 struct PoolProjection {
     source: Arc<PoolSource>,
     chunks: ChunkCoverage,
@@ -116,15 +107,11 @@ struct PoolProjection {
 #[derive(Default)]
 struct AdapterState {
     sources: Vec<PoolProjection>,
-    // Only configured or discovered backend/tenant pairs are tracked.
-    tenants: HashMap<String, HashMap<String, TenantState>>,
-    waiting_since: Option<tokio::time::Instant>,
-    reported_coverage: [usize; 3],
+    reported_coverage: [usize; 2],
 }
 
 impl AdapterState {
     fn expire_idle(&mut self, now: tokio::time::Instant) {
-        let tenants = &mut self.tenants;
         self.sources.retain_mut(|projection| {
             let source = &projection.source;
             // The adapter has one reference; worker bindings retain the others.
@@ -139,19 +126,6 @@ impl AdapterState {
             source
                 .index
                 .retire_source(&source.owner.source, source.owner.dp_rank);
-            let backend = tenants
-                .get_mut(&source.access.backend_id)
-                .expect("projection backend is registered");
-            let tenant = backend
-                .get_mut(&source.access.tenant_id)
-                .expect("projection tenant is registered");
-            tenant.projections -= 1;
-            if tenant.projections == 0 && !tenant.configured {
-                backend.remove(&source.access.tenant_id);
-                if backend.is_empty() {
-                    tenants.remove(&source.access.backend_id);
-                }
-            }
             false
         });
     }
@@ -166,17 +140,9 @@ impl AdapterState {
                     count + projection.chunks.len(),
                 )
             });
-        let waiting = self.sources.len() - visible;
-        if waiting == 0 {
-            self.waiting_since = None;
-        } else {
-            self.waiting_since
-                .get_or_insert_with(tokio::time::Instant::now);
-        }
-        let totals = [visible, waiting, chunks];
+        let totals = [visible, chunks];
         let gauges = [
             metrics::gauge!("vllm_router_mooncake_pools", "state" => "visible"),
-            metrics::gauge!("vllm_router_mooncake_pools", "state" => "waiting_clear"),
             metrics::gauge!("vllm_router_mooncake_chunks"),
         ];
         // A process can host both a colocated and a P/D supervisor.
@@ -188,46 +154,18 @@ impl AdapterState {
         }
         self.reported_coverage = totals;
     }
-
-    fn warn_if_waiting(&mut self) {
-        if let Some(since) = &mut self.waiting_since {
-            if since.elapsed() >= CLEAR_WARN_INTERVAL {
-                tracing::warn!("Mooncake Store credit is waiting for a matching tenant clear");
-                *since = tokio::time::Instant::now();
-            }
-        }
-    }
 }
 
+#[derive(Default)]
 pub(crate) struct MooncakeKvEventAdapter {
     state: Mutex<AdapterState>,
 }
 
 impl MooncakeKvEventAdapter {
-    fn new<'a>(configured_pools: impl IntoIterator<Item = &'a PoolAccess>) -> Self {
-        let mut state = AdapterState::default();
-        for access in configured_pools {
-            state
-                .tenants
-                .entry(access.backend_id.clone())
-                .or_default()
-                .entry(access.tenant_id.clone())
-                .or_default()
-                .configured = true;
-        }
-        Self {
-            state: Mutex::new(state),
-        }
-    }
-
-    pub(crate) fn start<'a>(
-        endpoint: &str,
-        context: Arc<zmq::Context>,
-        configured_pools: impl IntoIterator<Item = &'a PoolAccess>,
-    ) -> Result<Arc<Self>, String> {
+    pub(crate) fn start(endpoint: &str, context: Arc<zmq::Context>) -> Result<Arc<Self>, String> {
         let first = ConnectionMonitor::fresh_sub(&context, endpoint, "", Some(STORE_RECEIVE_HWM))
             .map_err(|error| error.to_string())?;
-        let adapter = Arc::new(Self::new(configured_pools));
+        let adapter = Arc::new(Self::default());
         tokio::spawn(Self::subscribe(
             Arc::downgrade(&adapter),
             context,
@@ -275,19 +213,11 @@ impl MooncakeKvEventAdapter {
         }
 
         let mut state = self.state.lock();
-        let tenant = state
-            .tenants
-            .get(&access.backend_id)
-            .and_then(|backend| backend.get(&access.tenant_id));
-        if tenant
-            .and_then(|tenant| tenant.data_master.as_ref())
-            .is_some_and(|master| *master != access.data_master)
-        {
-            return Err("one Mooncake backend/tenant maps to multiple data Masters".into());
-        }
-        let live = tenant.is_some_and(|tenant| tenant.cleared);
         for projection in &mut state.sources {
             let source = &projection.source;
+            if source.access.conflicts_with(&access) {
+                return Err("one Mooncake backend/tenant maps to multiple data Masters".into());
+            }
             if Arc::ptr_eq(&source.index, &index)
                 && source.namespace == namespace
                 && source.access == access
@@ -298,16 +228,6 @@ impl MooncakeKvEventAdapter {
         }
         let incarnation = next_owner_incarnation();
         let slot = u32::try_from(incarnation).map_err(|_| "Mooncake index address exhausted")?;
-        let tenant = state
-            .tenants
-            .entry(access.backend_id.clone())
-            .or_default()
-            .entry(access.tenant_id.clone())
-            .or_default();
-        tenant
-            .data_master
-            .get_or_insert_with(|| access.data_master.clone());
-        tenant.projections += 1;
         let source = Arc::new(PoolSource {
             owner: ResidencyOwner {
                 source: "".into(),
@@ -321,10 +241,6 @@ impl MooncakeKvEventAdapter {
             max_entries,
         });
         tracing::debug!(slot, "registered Mooncake pool source");
-        if live {
-            // Retain the barrier, but start with no coverage for past objects.
-            source.reset(true);
-        }
         state.sources.push(PoolProjection {
             source: source.clone(),
             chunks: HashMap::new(),
@@ -339,7 +255,6 @@ impl MooncakeKvEventAdapter {
         let mut state = self.state.lock();
         state.expire_idle(tokio::time::Instant::now());
         state.report_coverage();
-        state.warn_if_waiting();
     }
 
     async fn subscribe(
@@ -405,7 +320,7 @@ impl MooncakeKvEventAdapter {
             record_event("stream_reset");
             adapter.invalidate();
             drop(adapter);
-            // Recreate the socket so frames queued before disconnect cannot supply a baseline.
+            // Discard frames queued before disconnect.
             tokio::time::sleep(POLL).await;
         }
     }
@@ -446,7 +361,7 @@ impl MooncakeKvEventAdapter {
                     metrics::gauge!("vllm_router_mooncake_last_gap_timestamp_seconds")
                         .set(now.as_secs_f64());
                 }
-                tracing::warn!("Mooncake event sequence gap; waiting for a tenant clear");
+                tracing::warn!("Mooncake event sequence gap, discarded prior Store coverage");
             }
             *expected = Some(seq + 1);
             let events = match decode_batch(payload) {
@@ -456,7 +371,7 @@ impl MooncakeKvEventAdapter {
                     if !gap {
                         adapter.invalidate();
                     }
-                    tracing::warn!(%error, "invalid Mooncake event batch; waiting for a tenant clear");
+                    tracing::warn!(%error, "invalid Mooncake event batch, discarded prior Store coverage");
                     continue;
                 }
             };
@@ -467,12 +382,9 @@ impl MooncakeKvEventAdapter {
 
     fn invalidate(&self) {
         let mut state = self.state.lock();
-        for tenant in state.tenants.values_mut().flat_map(HashMap::values_mut) {
-            tenant.cleared = false;
-        }
         for projection in &mut state.sources {
             if projection.source.control.generation() != 0 {
-                projection.source.reset(false);
+                projection.source.invalidate();
                 projection.chunks = HashMap::new();
             }
         }
@@ -505,18 +417,6 @@ impl MooncakeKvEventAdapter {
             return;
         }
         let mut state = self.state.lock();
-        for (event, _) in events
-            .iter()
-            .filter(|(event, _)| matches!(event.event_type, EventType::Cleared))
-        {
-            if let Some(tenant) = state
-                .tenants
-                .get_mut(&event.fields.backend_id)
-                .and_then(|tenants| tenants.get_mut(&event.fields.tenant_id))
-            {
-                tenant.cleared = true;
-            }
-        }
         for PoolProjection { source, chunks, .. } in &mut state.sources {
             let mut events = events
                 .iter()
@@ -544,14 +444,14 @@ impl MooncakeKvEventAdapter {
                                 seq,
                                 "Mooncake pool received tenant clear"
                             );
-                            state.reset(None, true);
-                        } else if state.visible() {
+                            state.reset(None, false);
+                        } else {
                             match source.apply_object(chunks, batch, event, *medium) {
                                 Ok(removed) => withdrawn |= removed,
                                 Err(()) => {
                                     record_event("invalid_object_event");
                                     tracing::warn!(
-                                        "invalid Mooncake object event, waiting for a tenant clear"
+                                        "invalid Mooncake object event, discarded pool coverage"
                                     );
                                     chunks.clear();
                                     batch.clear_owner_exact(&source.owner);
@@ -560,7 +460,12 @@ impl MooncakeKvEventAdapter {
                             }
                         }
                     }
-                    if withdrawn && state.visible() {
+                    // Store has no replay. Only objects observed since the last
+                    // reset can contribute to a complete restore.
+                    let visible = !chunks.is_empty();
+                    if state.visible() != visible {
+                        state.reset(None, visible);
+                    } else if withdrawn && visible {
                         state.bump_generation();
                     }
                 },
@@ -579,14 +484,14 @@ impl Drop for MooncakeKvEventAdapter {
 }
 
 impl PoolSource {
-    fn reset(&self, visible: bool) {
+    fn invalidate(&self) {
         self.index.with_stream_batch(
             &self.owner.target(),
             &self.owner,
             &self.control,
             |state, batch| {
                 batch.clear_owner_exact(&self.owner);
-                state.reset(None, visible);
+                state.reset(None, false);
             },
         );
     }
@@ -758,7 +663,7 @@ mod tests {
         let index = Arc::new(KvBlockIndexer::new());
         let mut layout = access(16);
         layout.groups[0].object_prefixes.truncate(1);
-        let adapter = MooncakeKvEventAdapter::start(&endpoint, ctx.clone(), [&layout]).unwrap();
+        let adapter = MooncakeKvEventAdapter::start(&endpoint, ctx.clone()).unwrap();
         let pool = adapter
             .register(layout, index.clone(), None, 32, None)
             .unwrap();
@@ -826,7 +731,7 @@ mod tests {
             .await
             .expect("Store events did not update prefix coverage");
         };
-        send(1, vec![event("cleared", None), event("stored", Some(&key))]);
+        send(1, vec![event("stored", Some(&key))]);
         wait_for_hit(true).await;
         let unknown = serde_json::json!({"event_type": "future"});
         let noncanonical_key = format!("a@{}", key[2..].to_ascii_uppercase());
@@ -835,27 +740,27 @@ mod tests {
         wait_for_hit(false).await;
         send(4, vec![event("stored", Some(&key))]);
         wait_for_hit(true).await;
-        send(6, vec![event("stored", Some(&key))]);
+        // A forward gap withdraws the old prefix but admits the new batch.
+        let other_key = format!("a@{}", "01".repeat(32));
+        send(6, vec![event("stored", Some(&other_key))]);
         wait_for_hit(false).await;
-        send(7, vec![event("cleared", None), event("stored", Some(&key))]);
+        assert_eq!(adapter.state.lock().sources[0].chunks.len(), 1);
+        send(7, vec![event("stored", Some(&key))]);
         wait_for_hit(true).await;
 
         send_payload(8, &[0xc1]);
         wait_for_hit(false).await;
         send(9, vec![event("stored", Some(&key))]);
-        send(
-            10,
-            vec![event("cleared", None), event("stored", Some(&key))],
-        );
         wait_for_hit(true).await;
 
-        let clear_and_store = || vec![event("cleared", None), event("stored", Some(&key))];
-        let mut trailing = encode(clear_and_store());
+        let mut trailing = encode(vec![event("stored", Some(&key))]);
         trailing.push(0xc1);
-        send_payload(11, &trailing);
+        send_payload(10, &trailing);
         wait_for_hit(false).await;
-        send(12, clear_and_store());
+        send(11, vec![event("stored", Some(&key))]);
         wait_for_hit(true).await;
+        send(12, vec![event("cleared", None)]);
+        wait_for_hit(false).await;
         assert_eq!(publisher.recv_bytes(zmq::DONTWAIT), Err(zmq::Error::EAGAIN));
     }
 
@@ -874,8 +779,8 @@ mod tests {
         let handle = recorder.handle();
         metrics::with_local_recorder(&recorder, || {
             let layout = access(16);
-            let first = Arc::new(MooncakeKvEventAdapter::new([&layout]));
-            let second = Arc::new(MooncakeKvEventAdapter::new([&layout]));
+            let first = Arc::new(MooncakeKvEventAdapter::default());
+            let second = Arc::new(MooncakeKvEventAdapter::default());
             for adapter in [&first, &second] {
                 adapter
                     .register(
@@ -887,19 +792,20 @@ mod tests {
                     )
                     .unwrap();
             }
-            let waiting = |count| {
+            let visible = |count| {
                 assert!(handle.render().lines().any(|line| line
-                    == format!("vllm_router_mooncake_pools{{state=\"waiting_clear\"}} {count}")));
+                    == format!("vllm_router_mooncake_pools{{state=\"visible\"}} {count}")));
             };
-            waiting(2);
-            first.apply(1, [event(EventType::Cleared, "", [0; 32], "")]);
-            waiting(2);
-            first.state.lock().report_coverage();
-            waiting(1);
+            visible(0);
+            for adapter in [&first, &second] {
+                adapter.apply(1, [event(EventType::Stored, "a", [7; 32], "cpu")]);
+                adapter.maintain();
+            }
+            visible(2);
             drop(first);
-            waiting(1);
+            visible(1);
             drop(second);
-            waiting(0);
+            visible(0);
         });
     }
 
@@ -909,7 +815,7 @@ mod tests {
 
         let mut layout = access(16);
         layout.groups[0].object_prefixes.truncate(1);
-        let adapter = Arc::new(MooncakeKvEventAdapter::new([&layout]));
+        let adapter = Arc::new(MooncakeKvEventAdapter::default());
         let index = Arc::new(KvBlockIndexer::new());
         let binding = crate::kv_index::source::test_support::full_binding(
             RoutableTarget {
@@ -924,10 +830,8 @@ mod tests {
         let clear = || event(Cleared, "", [0; 32], "");
         let store = || event(Stored, "a", hash, "cpu");
 
-        adapter.apply(1, vec![clear(), store()]);
-        let pool = adapter
-            .register(layout.clone(), index, None, 32, None)
-            .unwrap();
+        adapter.apply(1, [store()]);
+        let pool = adapter.register(layout, index, None, 32, None).unwrap();
         let binding = binding.with_pool_access(pool);
         let query = || {
             let mut cache = RequestHashCache::default();
@@ -943,22 +847,23 @@ mod tests {
 
         adapter.invalidate();
         assert!(query().is_empty());
-        let new_pool = adapter
-            .register(layout, Arc::new(KvBlockIndexer::new()), None, 32, None)
-            .unwrap();
+        adapter.apply(3, [store()]);
+        assert_eq!(query()[0].segments, [(0, 1)]);
         let mut unrelated_clear = clear();
         unrelated_clear.fields.tenant_id = "another-tenant".into();
-        adapter.apply(3, vec![unrelated_clear, store()]);
-        assert_eq!(new_pool.control.generation(), 0);
-        adapter.apply(4, vec![clear(), store()]);
-        assert_ne!(new_pool.control.generation(), 0);
+        adapter.apply(4, [unrelated_clear]);
+        assert_eq!(query()[0].segments, [(0, 1)]);
+        adapter.apply(5, [clear()]);
+        assert!(query().is_empty());
+        adapter.apply(6, [store(), clear(), store()]);
+        assert_eq!(query()[0].segments, [(0, 1)]);
     }
 
     #[test]
     fn idle_pool_retirement_fences_only_the_expired_projection() {
         let index = Arc::new(KvBlockIndexer::new());
         let layout = access(16);
-        let adapter = Arc::new(MooncakeKvEventAdapter::new([&layout]));
+        let adapter = Arc::new(MooncakeKvEventAdapter::default());
         let idle = adapter
             .register(layout.clone(), index.clone(), None, 32, None)
             .unwrap();
@@ -971,7 +876,8 @@ mod tests {
                 None,
             )
             .unwrap();
-        adapter.apply(1, [event(EventType::Cleared, "", [0; 32], "")]);
+        let store = || event(EventType::Stored, "a", [7; 32], "cpu");
+        adapter.apply(1, [store()]);
         let target = idle.owner.target();
         let version = index
             .with_source_snapshot(&target, |snapshot| snapshot.source_version())
@@ -989,75 +895,22 @@ mod tests {
             .is_some());
         drop(state);
 
-        let mut conflicting = layout;
+        let mut conflicting = layout.clone();
         conflicting.data_master = "another:50051".into();
+        assert!(adapter
+            .register(conflicting, index.clone(), None, 32, None)
+            .is_err());
         drop(active);
         let mut state = adapter.state.lock();
         state.expire_idle(now + PROJECTION_IDLE_TTL);
         state.expire_idle(now + 2 * PROJECTION_IDLE_TTL);
         assert!(state.sources.is_empty());
         drop(state);
-        assert!(adapter
-            .register(conflicting, index, None, 32, None)
-            .is_err());
-    }
 
-    #[test]
-    fn expired_discovered_tenant_requires_a_fresh_clear() {
-        use EventType::{Cleared, Stored};
-
-        let configured = access(16);
-        let mut discovered = access(16);
-        discovered.backend_id = "discovered".into();
-        discovered.groups[0].object_prefixes.truncate(1);
-        let adapter = Arc::new(MooncakeKvEventAdapter::new([&configured]));
-        let index = Arc::new(KvBlockIndexer::new());
-        let register = |layout: &PoolAccess, namespace| {
-            adapter
-                .register(layout.clone(), index.clone(), namespace, 32, None)
-                .unwrap()
-        };
-        let expire_idle = || {
-            let now = tokio::time::Instant::now();
-            let mut state = adapter.state.lock();
-            state.expire_idle(now);
-            state.expire_idle(now + PROJECTION_IDLE_TTL);
-        };
-        let discovered_event = |kind| {
-            let mut row = event(kind, "a", [7; 32], "cpu");
-            row.fields.backend_id.clone_from(&discovered.backend_id);
-            row
-        };
-
-        let idle = register(&discovered, None);
-        let active = register(&discovered, Some("adapter".into()));
-        adapter.apply(
-            1,
-            [event(Cleared, "", [0; 32], ""), discovered_event(Cleared)],
-        );
-        drop(idle);
-        expire_idle();
-        assert!(
-            adapter.state.lock().tenants[&discovered.backend_id][&discovered.tenant_id].cleared
-        );
-        assert_ne!(active.control.generation(), 0);
-
-        drop(active);
-        expire_idle();
-        assert!(!adapter
-            .state
-            .lock()
-            .tenants
-            .contains_key(&discovered.backend_id));
-        adapter.apply(2, [discovered_event(Cleared)]);
-        let readmitted = register(&discovered, None);
-        adapter.apply(3, [discovered_event(Stored)]);
+        let readmitted = adapter.register(layout, index, None, 32, None).unwrap();
         assert_eq!(readmitted.control.generation(), 0);
-        assert_ne!(register(&configured, None).control.generation(), 0);
-
-        adapter.apply(4, [discovered_event(Cleared), discovered_event(Stored)]);
+        adapter.apply(2, [store()]);
         assert_ne!(readmitted.control.generation(), 0);
-        assert_eq!(adapter.state.lock().sources[0].chunks.len(), 1);
     }
 
     #[test]
@@ -1065,7 +918,7 @@ mod tests {
         let index = Arc::new(KvBlockIndexer::new());
         let mut layout = access(16);
         layout.groups[0].object_prefixes.truncate(1);
-        let adapter = Arc::new(MooncakeKvEventAdapter::new([&layout]));
+        let adapter = Arc::new(MooncakeKvEventAdapter::default());
         let pool = adapter
             .register(layout, index.clone(), None, 1, None)
             .unwrap();
@@ -1133,7 +986,7 @@ mod tests {
         layout.groups[0].object_prefixes.truncate(1);
         let mut disk_only_layout = layout.clone();
         disk_only_layout.groups[0].object_prefixes = vec!["b@".into()];
-        let adapter = Arc::new(MooncakeKvEventAdapter::new([&layout]));
+        let adapter = Arc::new(MooncakeKvEventAdapter::default());
         let pool = adapter
             .register(layout, index.clone(), None, 32, None)
             .unwrap();
@@ -1213,7 +1066,7 @@ mod tests {
         assert_eq!(binding.tail_drop_group, Some(0));
         let mut layout = access(16);
         layout.groups[0].object_prefixes.truncate(1);
-        let adapter = Arc::new(MooncakeKvEventAdapter::new([&layout]));
+        let adapter = Arc::new(MooncakeKvEventAdapter::default());
         let pool = adapter
             .register(layout, binding.index.clone(), None, 32, None)
             .unwrap();
@@ -1241,7 +1094,7 @@ mod tests {
     fn coverage_waits_for_shards_and_chunks_and_revokes_ram_before_disk() {
         let index = Arc::new(KvBlockIndexer::new());
         let layout = access(16);
-        let adapter = Arc::new(MooncakeKvEventAdapter::new([&layout]));
+        let adapter = Arc::new(MooncakeKvEventAdapter::default());
         let source = adapter
             .register(layout, index.clone(), None, 32, None)
             .unwrap();
@@ -1277,21 +1130,21 @@ mod tests {
                 .hits
         };
 
-        // A publisher may start mid-stream. No event may supply credit
-        // before the tenant becomes known-empty.
-        adapter.apply(1, vec![event(EventType::Stored, "a", keys[0], "cpu")]);
+        // A shard observed before a clear cannot complete a later chunk.
+        adapter.apply(0, vec![event(EventType::Stored, "a", keys[0], "cpu")]);
         assert!(query(&mut RequestHashCache::default()).is_empty());
-        adapter.apply(2, vec![event(EventType::Cleared, "", [0; 32], "")]);
+        adapter.apply(1, vec![event(EventType::Cleared, "", [0; 32], "")]);
         adapter.apply(
-            3,
+            2,
             vec![
-                event(EventType::Stored, "a", keys[0], "cpu"),
                 event(EventType::Stored, "b", keys[0], "cpu"),
                 event(EventType::Stored, "a", keys[1], "cpu"),
             ],
         );
         assert!(query(&mut RequestHashCache::default()).is_empty());
-        adapter.apply(4, vec![event(EventType::Stored, "b", keys[1], "cpu")]);
+        adapter.apply(3, vec![event(EventType::Stored, "b", keys[1], "cpu")]);
+        assert!(query(&mut RequestHashCache::default()).is_empty());
+        adapter.apply(4, [event(EventType::Stored, "a", keys[0], "cpu")]);
         let mut cache = RequestHashCache::default();
         let hits = query(&mut cache);
         assert!(hits
@@ -1376,7 +1229,7 @@ mod tests {
             chunk_tokens: 16,
             object_prefixes: vec!["a@state@".into()],
         });
-        let adapter = Arc::new(MooncakeKvEventAdapter::new([&layout]));
+        let adapter = Arc::new(MooncakeKvEventAdapter::default());
         let source = adapter
             .register(layout, index.clone(), None, 32, None)
             .unwrap();
@@ -1454,7 +1307,7 @@ mod tests {
                 kind: GroupRule::Checkpoint,
             });
         }
-        let adapter = Arc::new(MooncakeKvEventAdapter::new([&layout]));
+        let adapter = Arc::new(MooncakeKvEventAdapter::default());
         let source = adapter
             .register(layout, index.clone(), None, 32, None)
             .unwrap();

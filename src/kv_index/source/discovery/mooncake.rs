@@ -44,6 +44,14 @@ impl Drop for StoreIndexPin {
     }
 }
 
+impl PoolAccess {
+    pub(in crate::kv_index) fn conflicts_with(&self, other: &Self) -> bool {
+        self.backend_id == other.backend_id
+            && self.tenant_id == other.tenant_id
+            && self.data_master != other.data_master
+    }
+}
+
 impl KvIndexSupervisor {
     pub(super) fn attach_mooncake(
         &self,
@@ -69,6 +77,20 @@ impl KvIndexSupervisor {
             }
         }
         for pool in pools {
+            // Operator aliases remain authoritative even after idle eviction.
+            if self
+                .static_sources
+                .values()
+                .filter_map(|source| source.hybrid.as_ref())
+                .flat_map(|layout| &layout.mooncake_pools)
+                .any(|configured| configured.access.conflicts_with(&pool.access))
+            {
+                warn!(
+                    worker_url,
+                    rank, "conflicting Mooncake data Masters for one backend and tenant"
+                );
+                continue;
+            }
             // Validate against the same rank layout used for lookups.
             let groups_match = binding.accepts_pool(&pool.access);
             let namespace_matches = pool.namespace.as_deref().is_none_or(|name| {
@@ -91,7 +113,7 @@ impl KvIndexSupervisor {
             }
             let shared = self
                 .mooncake
-                .adapter(endpoint, &self.ctx, &self.static_sources)
+                .adapter(endpoint, &self.ctx)
                 .and_then(|adapter| {
                     adapter.register(
                         pool.access,
@@ -143,18 +165,12 @@ impl MooncakeRegistry {
         &self,
         endpoint: &str,
         ctx: &Arc<zmq::Context>,
-        sources: &HashMap<String, StaticKvEventSources>,
     ) -> Result<Arc<MooncakeKvEventAdapter>, String> {
         let mut slot = self.adapter.lock();
         if let Some(adapter) = slot.as_ref() {
             return Ok(adapter.clone());
         }
-        let configured_pools = sources
-            .values()
-            .filter_map(|source| source.hybrid.as_ref())
-            .flat_map(|layout| &layout.mooncake_pools)
-            .map(|pool| &pool.access);
-        let adapter = MooncakeKvEventAdapter::start(endpoint, ctx.clone(), configured_pools)?;
+        let adapter = MooncakeKvEventAdapter::start(endpoint, ctx.clone())?;
         *slot = Some(adapter.clone());
         Ok(adapter)
     }

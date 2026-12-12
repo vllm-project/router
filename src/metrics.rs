@@ -45,7 +45,7 @@ impl Default for PrometheusConfig {
 pub fn init_metrics() {
     describe_gauge!(
         "vllm_router_mooncake_pools",
-        "Mooncake Store pools by visibility state"
+        "Mooncake Store pools with observed object coverage"
     );
     describe_gauge!(
         "vllm_router_mooncake_chunks",
