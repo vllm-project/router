@@ -118,6 +118,7 @@ impl ProgramScheduler {
         &self,
         state: &mut ProgramSchedulerState,
         program: &super::ProgramRef,
+        previous_tokens: f64,
         now: Instant,
     ) {
         if self.uses_tao_admission() {
@@ -135,9 +136,15 @@ impl ProgramScheduler {
         let Some(target) = v.placement else {
             return;
         };
+        let extra = (state.decisions[program]
+            .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
+            - previous_tokens)
+            .max(0.0);
         let fits = state.observations.get(&target).is_some_and(|o| {
             self.observation_is_fresh(o, now)
-                && o.backend.backend_available_tokens.is_some()
+                && o.backend.backend_available_tokens.is_some_and(|available| {
+                    extra <= (available - o.accounting.admitted_token_debits).max(0.0)
+                })
                 && o.backend
                     .backend_usable_token_capacity
                     .is_some_and(|total| {
@@ -425,12 +432,54 @@ mod tests {
             // execution reservations, rather than directly forwarding 1200/990.
             let again = enqueue(&s, "acting", 600);
             let mut state = s.state.lock();
-            s.recheck_idle_execution_capacity(&mut state, again.program(), Instant::now());
+            s.recheck_idle_execution_capacity(&mut state, again.program(), 600.0, Instant::now());
             assert_eq!(
                 state.runtime.view(again.program()).unwrap().state,
                 ProgramState::Paused
             );
             assert_eq!(s.reasoning_reservations(&state, "rank"), 600.0);
+        }
+    }
+
+    #[test]
+    fn idle_return_growth_obeys_fresh_free_headroom() {
+        for order in [ProgramResumeOrder::Mru, ProgramResumeOrder::Fcfs] {
+            for (available, debits, expected) in [
+                (0.0, 0.0, ProgramState::Paused),
+                (99.0, 0.0, ProgramState::Paused),
+                (100.0, 0.0, ProgramState::Active),
+                (100.0, 1.0, ProgramState::Paused),
+            ] {
+                let s = scheduler(order);
+                let first = enqueue(&s, "return", 600);
+                observe(&s, 0.0);
+                s.schedule_waiting(&mut s.state.lock(), Instant::now());
+                let dispatch = s
+                    .state
+                    .lock()
+                    .runtime
+                    .admit_front(&first, "rank".into(), Instant::now())
+                    .unwrap();
+                // Complete runtime state without running TTL/capacity repair, so
+                // this test exercises the retained-return gate itself.
+                assert!(s
+                    .state
+                    .lock()
+                    .runtime
+                    .complete_request(&dispatch, super::super::ProgramUsageObservation::default()));
+                let again = enqueue(&s, "return", 700);
+                let mut st = s.state.lock();
+                assert_eq!(
+                    st.runtime.view(again.program()).unwrap().state,
+                    ProgramState::Active
+                );
+                let o = st.observations.get_mut("rank").unwrap();
+                o.backend.backend_available_tokens = Some(available);
+                o.backend.observed_at = Some(Instant::now());
+                o.accounting.admitted_token_debits = debits;
+                s.recheck_idle_execution_capacity(&mut st, again.program(), 600.0, Instant::now());
+                assert_eq!(st.runtime.view(again.program()).unwrap().state, expected);
+            }
         }
     }
 
@@ -452,7 +501,7 @@ mod tests {
                 Instant::now() + Duration::from_secs(60)
             };
             let mut state = s.state.lock();
-            s.recheck_idle_execution_capacity(&mut state, a.program(), now);
+            s.recheck_idle_execution_capacity(&mut state, a.program(), 600.0, now);
             assert_eq!(
                 state.runtime.view(a.program()).unwrap().state,
                 ProgramState::Paused

@@ -278,7 +278,12 @@ impl ProgramScheduler {
             }
             let current_tokens = state.decisions[&reference]
                 .private_tokens(self.config.progress_ttl.decode_buffer_tokens);
-            self.recheck_idle_execution_capacity(&mut state, &reference, arrived_at);
+            self.recheck_idle_execution_capacity(
+                &mut state,
+                &reference,
+                previous_tokens,
+                arrived_at,
+            );
             if let Some(placement) = state
                 .runtime
                 .view(&reference)
