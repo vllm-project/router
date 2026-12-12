@@ -16,6 +16,26 @@ from vllm_router.router import Router, policy_from_str
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
 
+class TestListenBacklogArg:
+    def test_default_keeps_existing_backlog(self):
+        assert RouterArgs().listen_backlog == 128
+        assert parse_router_args([]).listen_backlog == 128
+
+    @pytest.mark.parametrize("use_prefix", [False, True])
+    def test_cli_option(self, use_prefix):
+        flag = "--router-listen-backlog" if use_prefix else "--listen-backlog"
+        parser = argparse.ArgumentParser()
+        RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+        namespace = parser.parse_args([flag, "4096"])
+        router_args = RouterArgs.from_cli_args(namespace, use_router_prefix=use_prefix)
+        assert router_args.listen_backlog == 4096
+
+    @pytest.mark.parametrize("value", [0, -1, 2**31])
+    def test_rejects_out_of_range_backlog(self, value):
+        with pytest.raises(ValueError, match="listen_backlog"):
+            RouterArgs(listen_backlog=value)._validate_router_args()
+
+
 class TestKvLauncherArgs:
     def test_defaults(self):
         args = parse_router_args([])
@@ -113,6 +133,8 @@ class TestSessionAffinityArgs:
         events_at = names.index("pd_kv_events")
         assert names.index("session_affinity") > events_at
         assert names.index("session_affinity_ttl_secs") > events_at
+        # New options are appended, so existing positional callers keep working.
+        assert names.index("listen_backlog") > events_at
 
         from vllm_router_rs import PolicyType
 

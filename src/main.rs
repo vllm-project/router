@@ -366,6 +366,12 @@ struct CliArgs {
     #[arg(long, default_value_t = vllm_router_rs::server::DEFAULT_POOL_IDLE_TIMEOUT_SECS)]
     pool_idle_timeout_secs: u64,
 
+    /// `listen(2)` backlog of the client-facing socket: how many completed
+    /// connections can wait to be accepted. The kernel caps it at
+    /// net.core.somaxconn. Raise it for clients that open many connections at once
+    #[arg(long, default_value_t = vllm_router_rs::server::DEFAULT_LISTEN_BACKLOG, value_parser = clap::value_parser!(u32).range(1..))]
+    listen_backlog: u32,
+
     /// Maximum number of concurrent requests allowed
     #[arg(long, default_value_t = 32768)]
     max_concurrent_requests: usize,
@@ -782,6 +788,7 @@ impl CliArgs {
             prometheus_config,
             request_timeout_secs: self.request_timeout_secs,
             pool_idle_timeout_secs: self.pool_idle_timeout_secs,
+            listen_backlog: self.listen_backlog,
             request_id_headers: if self.request_id_headers.is_empty() {
                 None
             } else {
