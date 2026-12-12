@@ -207,7 +207,6 @@ impl Sse {
     }
 
     fn observe(&mut self, mut bytes: &[u8], started: Instant, at: Instant) {
-        let mut generated = false;
         while !bytes.is_empty() {
             let end = self.scanner.frame_end(bytes);
             let len = end.unwrap_or(bytes.len());
@@ -231,15 +230,14 @@ impl Sse {
                 } else {
                     &event
                 };
-                generated |= self.event(fields);
+                if self.event(fields) && !self.uncertain && !self.first_output {
+                    self.first_output = true;
+                    histogram!("vllm_router_ttft_seconds", "route" => self.route, "stream" => "true")
+                        .record(at.duration_since(started).as_secs_f64());
+                }
                 self.event = event;
                 self.event.clear();
             }
-        }
-        if !self.uncertain && generated && !self.first_output {
-            self.first_output = true;
-            histogram!("vllm_router_ttft_seconds", "route" => self.route, "stream" => "true")
-                .record(at.duration_since(started).as_secs_f64());
         }
     }
 
@@ -584,5 +582,48 @@ mod tests {
         assert_eq!(sse.usage, Some((Some(3), Some(1))));
         assert!(!sse.event(b"event: response.failed"));
         assert!(sse.failed);
+    }
+
+    #[test]
+    fn ttft_records_first_token_before_later_oversized_frame_across_chunkings() {
+        let first = "data: {\"choices\":[{\"text\":\"hi\"}]}\n\n".to_owned();
+        let oversized = format!(
+            "data: {{\"choices\":[{{\"text\":\"{}\"}}]}}\n\n",
+            "x".repeat(BODY_LIMIT + 16)
+        );
+        let done = "data: [DONE]\n\n";
+        let ttft_key =
+            format!("vllm_router_ttft_seconds_count{{route=\"{COMPLETIONS}\",stream=\"true\"}} 1");
+
+        for (chunks, expect_ttft) in [
+            // Generated event followed by an oversized event: TTFT is recorded
+            // identically whether split across body frames or coalesced in one.
+            (vec![first.clone(), format!("{oversized}{done}")], true),
+            (vec![format!("{first}{oversized}{done}")], true),
+            // Oversized event before the first generated event: earlier frame
+            // is uncertain, so TTFT is suppressed in both chunkings.
+            (vec![oversized.clone(), format!("{first}{done}")], false),
+            (vec![format!("{oversized}{first}{done}")], false),
+        ] {
+            let recorder = recorder();
+            let mut observer = Observer::new(COMPLETIONS, true, false).unwrap();
+            metrics::with_local_recorder(&recorder, || {
+                feed(&mut observer, &chunks);
+                assert_eq!(observer.finish(COMPLETIONS, None), None);
+            });
+            let scrape = recorder.handle().render();
+            assert_eq!(
+                scrape.lines().any(|line| line == ttft_key),
+                expect_ttft,
+                "expect_ttft={expect_ttft}, chunks_len={}, scrape={scrape}",
+                chunks.len()
+            );
+            for metric in ["input_tokens", "output_tokens"] {
+                assert!(
+                    !scrape.contains(&format!("vllm_router_{metric}_count")),
+                    "uncertain stream should not emit {metric}: {scrape}"
+                );
+            }
+        }
     }
 }
