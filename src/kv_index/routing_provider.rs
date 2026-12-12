@@ -4,12 +4,16 @@ use crate::kv_index::layout::align_down;
 use crate::kv_index::request_hash::{BlockKeyGenerator, ImagePrefix, SequenceHash};
 use crate::kv_index::source::binding::{PlacementSnapshot, SourceLease};
 use crate::kv_index::storage::source_transaction::StreamControl;
-use crate::kv_index::storage::{GroupPages, PageQuery, SourceReadGuard};
+use crate::kv_index::storage::{GroupPages, PageQuery, PageTiers, SourceReadGuard};
 use crate::kv_index::SourceBinding;
-use crate::kv_index::{KvBlockIndexer, RoutableTarget, TierMatch};
+use crate::kv_index::{
+    KvBlockIndexer, ResidencyOwner, RoutableTarget, StoreDiskContinuation, TierMatch,
+};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use foldhash::fast::RandomState;
 use smallvec::SmallVec;
@@ -51,6 +55,19 @@ pub trait TieredMatchProvider: Send + Sync {
         self.matches(tokens, block_size, lora_name, dp_rank)
     }
 
+    #[doc(hidden)]
+    fn matches_with_fallback<'a>(
+        &self,
+        tokens: &'a [u32],
+        block_size: u32,
+        lora_name: Option<&str>,
+        dp_rank: u32,
+        cache: &mut RequestHashCache<'a>,
+    ) -> MatchLookup {
+        self.matches_with_cache(tokens, block_size, lora_name, dp_rank, cache)
+            .into()
+    }
+
     /// Group restore evidence belongs to one target; dense lookups cover all targets.
     fn target_scoped(&self) -> bool {
         false
@@ -63,6 +80,22 @@ pub trait TieredMatchProvider: Send + Sync {
 
     fn nixl_decode_credit(&self, _rank: u32, _prompt_len: usize, reused: u64) -> u64 {
         reused
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct MatchLookup {
+    pub(crate) hits: Vec<TierMatch>,
+    pub(crate) local_only: Option<Vec<TierMatch>>,
+    pub(crate) store_disk_continuations: Vec<StoreDiskContinuation>,
+}
+
+impl From<Vec<TierMatch>> for MatchLookup {
+    fn from(hits: Vec<TierMatch>) -> Self {
+        Self {
+            hits,
+            ..Self::default()
+        }
     }
 }
 
@@ -86,7 +119,8 @@ impl SharedPrefixLookup {
             group: 0,
             stop_at_gap: true,
         };
-        let (keys, evidence) = cache.prepared_pages(tokens, &self.keys, None, &self.index);
+        let (keys, domain) = cache.prepared_pages(tokens, &self.keys, None, &self.index);
+        let evidence = &mut domain.pages;
         if let Some(page) = evidence.get(&group) {
             return page.confirms_empty(&self.index);
         }
@@ -121,11 +155,11 @@ impl PlacementMatch {
         cache: &mut RequestHashCache<'_>,
     ) -> Vec<TierMatch> {
         if let Some(placement) = &mut cache.placement {
-            placement.push(PlacementEvidence {
-                snapshot: self.snapshot,
-                control: binding.control.clone(),
-                lease: binding.binding.clone(),
-            });
+            placement.push(PlacementEvidence::new(
+                self.snapshot,
+                binding.control.clone(),
+                binding.binding.clone(),
+            ));
         }
         self.hits
     }
@@ -136,6 +170,25 @@ pub(crate) struct PlacementEvidence {
     snapshot: PlacementSnapshot,
     control: Arc<StreamControl>,
     lease: Option<SourceLease>,
+    /// Only a shared source prices a rank other than its index owner.
+    pool_grant: Option<(RoutableTarget, WorkerLayoutGrant)>,
+}
+
+/// The worker's authorization to restore Store pages using its observed layout.
+/// A confirming probe supplies a new deadline only to future observations.
+#[derive(Clone)]
+pub(in crate::kv_index) struct WorkerLayoutGrant {
+    pub(in crate::kv_index) active: Arc<AtomicBool>,
+    pub(in crate::kv_index) expires_at: Option<Instant>,
+}
+
+impl WorkerLayoutGrant {
+    fn is_current(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+            && self
+                .expires_at
+                .is_none_or(|deadline| Instant::now() <= deadline)
+    }
 }
 
 pub(crate) enum PlacementPinError {
@@ -145,12 +198,56 @@ pub(crate) enum PlacementPinError {
 }
 
 impl PlacementEvidence {
+    pub(in crate::kv_index) fn new(
+        snapshot: PlacementSnapshot,
+        control: Arc<StreamControl>,
+        lease: Option<SourceLease>,
+    ) -> Self {
+        Self {
+            snapshot,
+            control,
+            lease,
+            pool_grant: None,
+        }
+    }
+
+    pub(in crate::kv_index) fn with_pool_grant(
+        mut self,
+        target: RoutableTarget,
+        grant: WorkerLayoutGrant,
+    ) -> Self {
+        self.pool_grant = Some((target, grant));
+        self
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn set_pool_target_for_test(&mut self, target: RoutableTarget) {
+        self.pool_grant = Some((
+            target,
+            WorkerLayoutGrant {
+                active: Arc::new(AtomicBool::new(true)),
+                expires_at: None,
+            },
+        ));
+    }
+
     pub(crate) fn target(&self) -> &RoutableTarget {
-        self.snapshot.version.target()
+        self.pool_grant
+            .as_ref()
+            .map_or_else(|| self.snapshot.version.target(), |(target, _)| target)
+    }
+
+    pub(crate) fn is_pool(&self) -> bool {
+        self.pool_grant.is_some()
     }
 
     pub(crate) fn is_revoked(&self) -> bool {
         !self.snapshot.is_current(&self.control, self.lease.as_ref())
+            || self
+                .pool_grant
+                .as_ref()
+                .is_some_and(|(_, grant)| !grant.is_current())
     }
 
     /// Try the source guards without waiting under the policy's selection lock.
@@ -179,6 +276,7 @@ impl PlacementEvidence {
 impl crate::policies::TieredMatchProvider for SourceBinding {
     fn shared_prefix_lookup(&self, rank: u32) -> Option<SharedPrefixLookup> {
         (rank == self.target.dp_rank
+            && self.pool_access.is_empty()
             && self.plain_attention_match()
             && self.groups[0].group_idx == 0
             && self.groups[0].block_size as usize == self.keys.block_size())
@@ -216,6 +314,7 @@ impl crate::policies::TieredMatchProvider for SourceBinding {
         dp_rank: u32,
         cache: &mut RequestHashCache<'a>,
     ) -> Vec<TierMatch> {
+        // Pool scoring requires the layout grant held by LayoutWorkerProvider.
         self.lookup_placement(tokens, block_size, lora_name, dp_rank, cache)
             .map_or_else(Vec::new, |hit| hit.publish(self, cache))
     }
@@ -316,9 +415,10 @@ impl Hash for PromptKey<'_> {
 #[derive(Default)]
 pub struct RequestHashCache<'a> {
     pub(crate) placement: Option<Vec<PlacementEvidence>>,
+    pub(crate) allow_pool: bool,
     pub(crate) track_misses: bool,
     /// Lower bound used only for the initial trust check within this routing stage.
-    pub(crate) first_trust_check: Option<std::time::Instant>,
+    pub(crate) first_trust_check: Option<Instant>,
     /// A single candidate reads its own source snapshot without collecting other ranks.
     pub(crate) single_target: bool,
     /// Built-in scoring only consumes a device prefix and its tier continuation.
@@ -335,7 +435,18 @@ struct PreparedChain {
     generator: BlockKeyGenerator,
     adapter: Option<(String, String)>,
     keys: Vec<SequenceHash>,
-    domains: Vec<(Arc<KvBlockIndexer>, GroupPages)>,
+    domains: Vec<PreparedDomain>,
+}
+
+struct PreparedDomain {
+    index: Arc<KvBlockIndexer>,
+    pages: GroupPages,
+    pools: HashMap<ResidencyOwner, PoolPages>,
+}
+
+pub(in crate::kv_index) struct PoolPages {
+    pub(in crate::kv_index) chunks: Vec<PageTiers<'static>>,
+    pub(in crate::kv_index) snapshot: PlacementSnapshot,
 }
 
 impl<'a> RequestHashCache<'a> {
@@ -399,7 +510,20 @@ impl<'a> RequestHashCache<'a> {
         groups: impl Iterator<Item = impl Into<PageQuery>>,
     ) -> (&[SequenceHash], &GroupPages) {
         let single_target = self.single_target;
-        let (keys, evidence) = self.prepared_pages(tokens, generator, adapter, domain_index);
+        let (keys, domain) = self.prepared_pages(tokens, generator, adapter, domain_index);
+        let evidence = &mut domain.pages;
+        Self::collect_missing(single_target, keys, evidence, adapter, domain_index, groups);
+        (keys, evidence)
+    }
+
+    fn collect_missing(
+        single_target: bool,
+        keys: &[SequenceHash],
+        evidence: &mut GroupPages,
+        adapter: Option<(&str, &str)>,
+        domain_index: &Arc<KvBlockIndexer>,
+        groups: impl Iterator<Item = impl Into<PageQuery>>,
+    ) {
         let mut missing = groups
             .map(Into::into)
             .filter(|group| !evidence.contains_key(group))
@@ -413,7 +537,69 @@ impl<'a> RequestHashCache<'a> {
                 evidence.extend(added);
             }
         }
-        (keys, evidence)
+    }
+
+    pub(in crate::kv_index) fn pool_pages(
+        &mut self,
+        tokens: &'a [u32],
+        binding: &SourceBinding,
+        adapter: Option<(&str, &str)>,
+        source: &crate::kv_index::source::events::mooncake_store::PoolSource,
+    ) -> Option<(usize, &PoolPages)> {
+        let single_target = self.single_target;
+        let (keys, domain) = self.prepared_pages(tokens, &binding.keys, adapter, &binding.index);
+        let key_count = keys.len();
+        let cached = match domain.pools.entry(source.owner.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let queries = source
+                    .access
+                    .groups
+                    .iter()
+                    .map(|group| PageQuery::from(group.group_idx));
+                Self::collect_missing(
+                    single_target,
+                    keys,
+                    &mut domain.pages,
+                    adapter,
+                    &binding.index,
+                    queries.clone(),
+                );
+                let namespace = source.namespace.as_deref();
+                let snapshot = binding
+                    .index
+                    .with_source_snapshot(&source.owner.target(), |view| {
+                        let state = view.stream(&source.owner)?;
+                        state.visible().then(|| PoolPages {
+                            chunks: view
+                                .hash_page_runs(
+                                    &source.owner,
+                                    namespace,
+                                    keys,
+                                    &domain.pages,
+                                    queries,
+                                )
+                                .into_iter()
+                                .map(|pages| PageTiers {
+                                    prefix_len: pages.prefix_len,
+                                    prefix: pages.prefix,
+                                    tail: std::borrow::Cow::Owned(pages.tail.into_owned()),
+                                })
+                                .collect(),
+                            snapshot: PlacementSnapshot::new(
+                                view.source_version(),
+                                state.reset_generation,
+                            ),
+                        })
+                    })
+                    .flatten()?;
+                entry.insert(snapshot)
+            }
+        };
+        cached
+            .snapshot
+            .is_current(&source.control, None)
+            .then_some((key_count, cached))
     }
 
     fn prepared_pages(
@@ -422,7 +608,7 @@ impl<'a> RequestHashCache<'a> {
         generator: &BlockKeyGenerator,
         adapter: Option<(&str, &str)>,
         domain_index: &Arc<KvBlockIndexer>,
-    ) -> (&[SequenceHash], &mut GroupPages) {
+    ) -> (&[SequenceHash], &mut PreparedDomain) {
         let prompt = PromptKey(tokens);
         let (tokens, image, chains) = if self.images.contains_key(&prompt) {
             let (image, chains) = self.images.get_mut(&prompt).unwrap();
@@ -461,14 +647,16 @@ impl<'a> RequestHashCache<'a> {
         let domain = chain
             .domains
             .iter()
-            .position(|(candidate, _)| Arc::ptr_eq(candidate, domain_index));
+            .position(|domain| Arc::ptr_eq(&domain.index, domain_index));
         let domain = domain.unwrap_or_else(|| {
-            chain
-                .domains
-                .push((domain_index.clone(), GroupPages::default()));
+            chain.domains.push(PreparedDomain {
+                index: domain_index.clone(),
+                pages: GroupPages::default(),
+                pools: HashMap::new(),
+            });
             chain.domains.len() - 1
         });
-        (&chain.keys, &mut chain.domains[domain].1)
+        (&chain.keys, &mut chain.domains[domain])
     }
 }
 

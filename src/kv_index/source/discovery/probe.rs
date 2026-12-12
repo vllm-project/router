@@ -310,7 +310,9 @@ pub(super) fn layout_model<'a>(
 ) -> &'a str {
     info.model_path
         .as_deref()
-        .filter(|path| layout.ranks.iter().all(|rank| rank.model == *path))
+        .into_iter()
+        .chain(info.served_model_aliases.iter().map(String::as_str))
+        .find(|name| layout.ranks.iter().all(|rank| rank.model == *name))
         .unwrap_or(served_model)
 }
 

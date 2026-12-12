@@ -359,19 +359,20 @@ fn select_stage(
         let decode_prices = if !decode_tokens_known {
             None
         } else {
-            context.marginal_decode_context().filter(|prices| {
+            context.validated_decode_prices().filter(|prices| {
                 projected
                     .iter()
-                    .all(|worker| prices.contains_key(worker.url()))
+                    .all(|worker| prices.tokens().contains_key(worker.url()))
             })
         };
         decode_prices_used = decode_prices.is_some();
-        let pick = kv.select_decode(
+        let pick = kv.select_decode_with_pool(
             &projected,
             context.affinity_key.as_ref(),
             context.lora_name,
             context.cache_salt,
-            decode_prices,
+            decode_prices.map(|prices| prices.tokens()),
+            decode_prices.and_then(|prices| prices.decode_pool_credits()),
         )?;
         (
             pick.index,
@@ -485,8 +486,8 @@ fn select_stage(
             Stage::Decode => {
                 let additional = if decode_prices_used {
                     context
-                        .marginal_decode_context()
-                        .and_then(|prices| prices.get(worker.url()))
+                        .validated_decode_prices()
+                        .and_then(|prices| prices.tokens().get(worker.url()))
                         .copied()
                         .unwrap_or(0)
                 } else {
@@ -1455,6 +1456,7 @@ impl PdRouterBase {
                     ctx.router_config.api_key.clone(),
                     ctx.router_config.prefix_preparation_timeout(),
                     ctx.router_config.pd_kv_event_sources.clone(),
+                    ctx.router_config.mooncake_store_events.clone(),
                     ctx.router_config.kv_connector,
                     ctx.router_config.pd_worker_pairs.clone(),
                     Arc::clone(&ctx.worker_registry),

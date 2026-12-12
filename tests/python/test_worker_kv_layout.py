@@ -10,7 +10,7 @@ import msgpack
 import pytest
 from fastapi import FastAPI
 
-from vllm_router.worker_kv_layout import engine_layout
+from vllm_router.worker_kv_layout import engine_layout, mooncake
 from vllm_router.worker_kv_layout.engine_layout import init_kv_general_plugin
 from vllm_router.worker_kv_layout.http_endpoint import make_kv_capabilities_plugin
 
@@ -107,6 +107,97 @@ def runtime_engine(monkeypatch):
         ),
         get_kv_cache_group_metadata=lambda: metadata,
     )
+
+
+@pytest.mark.parametrize("multi_connector", [False, True])
+@pytest.mark.asyncio
+async def test_engine_reports_the_active_mooncake_lookup_keys(
+    runtime_engine, monkeypatch, multi_connector
+):
+    class MooncakeStoreConnector(SimpleNamespace):
+        pass
+
+    class MultiConnector(SimpleNamespace):
+        pass
+
+    engine = runtime_engine
+    groups = engine.scheduler.kv_cache_config.kv_cache_groups
+    store = SimpleNamespace(
+        lookup_server=object(),
+        _capacity_only=False,
+        token_dbs=[SimpleNamespace(chunk_size=32)],
+        _lookup_key_prefixes=(("release@model@shard:0", "release@model@shard:1"),),
+        _kv_cache_groups=groups[:1],
+        coord=SimpleNamespace(enable_partial_hash_hits=True),
+    )
+    connector = MooncakeStoreConnector(
+        connector_scheduler=SimpleNamespace(enable_lookup=True, _store_group_ids=[0]),
+        connector_worker=store,
+    )
+    engine.scheduler.connector = (
+        MultiConnector(sub_connectors=[SimpleNamespace(), connector])
+        if multi_connector
+        else connector
+    )
+    engine.collective_rpc = lambda callback: [None, callback(None)]
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.distributed.kv_transfer",
+        SimpleNamespace(get_kv_transfer_group=lambda: engine.scheduler.connector),
+    )
+    identity = ("store.example:50051", "tenant-a")
+    monkeypatch.setattr(mooncake, "_store_identity", identity)
+    monkeypatch.setattr(mooncake, "_configured_identity", lambda: identity)
+    publisher = engine.scheduler.get_kv_event_publisher_config()
+
+    report = engine_layout._engine_rank_capabilities(engine, publisher)
+    assert report["mooncake_store"] == {
+        "data_master": "store.example:50051",
+        "backend_id": "store.example:50051",
+        "tenant_id": "tenant-a",
+        "groups": [
+            {
+                "group_idx": 0,
+                "chunk_tokens": 32,
+                "object_prefixes": ["release@model@shard:0@", "release@model@shard:1@"],
+            }
+        ],
+    }
+    assert msgpack.unpackb(msgpack.packb(report, strict_types=True)) == report
+
+    # DP fans out to EngineCores; each reply still has one active lookup server.
+    reports = [
+        dict(
+            engine_layout._engine_rank_capabilities(engine, publisher),
+            rank=rank,
+            source={"topic": f"kv@{rank}"},
+        )
+        for rank in (0, 1)
+    ]
+    call_all = AsyncMock(return_value=reports)
+    client = SimpleNamespace(
+        engine_core=SimpleNamespace(call_utility_all_async=call_all)
+    )
+    assert await engine_layout.collect_rank_reports(client) == dict(enumerate(reports))
+    assert all(r["mooncake_store"] == report["mooncake_store"] for r in reports)
+
+    connector.connector_scheduler.enable_lookup = False
+    assert "mooncake_store" not in engine_layout._engine_rank_capabilities(
+        engine, publisher
+    )
+    connector.connector_scheduler.enable_lookup = True
+    monkeypatch.setattr(
+        mooncake, "_configured_identity", lambda: ("other:50051", "tenant-a")
+    )
+    assert "mooncake_store" not in engine_layout._engine_rank_capabilities(
+        engine, publisher
+    )
+
+    def missing_config():
+        raise FileNotFoundError("the Store config was removed")
+
+    monkeypatch.setattr(mooncake, "_configured_identity", missing_config)
+    assert mooncake._worker_lookup_layout(None) is None
 
 
 @pytest.mark.parametrize(

@@ -403,6 +403,9 @@ impl ConnectionMonitor {
         hwm: Option<i32>,
     ) -> Result<(ReadableSocket, Self), zmq::Error> {
         let sub = ctx.socket(zmq::SUB)?;
+        if endpoint.starts_with("tcp://[") {
+            sub.set_ipv6(true)?;
+        }
         sub.set_maxmsgsize(super::MAX_KV_EVENT_BYTES as i64)?;
         sub.set_linger(0)?;
         if let Some(hwm) = hwm {

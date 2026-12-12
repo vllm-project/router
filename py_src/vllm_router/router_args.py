@@ -112,6 +112,7 @@ class RouterArgs:
     # Last so existing positional RouterArgs(...) calls keep their binding;
     # dataclass kw_only needs Python 3.10 and this package supports 3.8.
     prefix_preparation_timeout_ms: int = 1000
+    mooncake_store_events: Optional[str] = None
 
     @staticmethod
     def add_cli_args(
@@ -307,6 +308,11 @@ class RouterArgs:
             f"--{prefix}kv-hybrid-layout",
             type=str,
             help="KV cache layout JSON keyed by worker URL.",
+        )
+        parser.add_argument(
+            f"--{prefix}mooncake-store-events",
+            type=str,
+            help="Mooncake Store event publisher for KV-aware routing.",
         )
         parser.add_argument(
             f"--{prefix}kv-event-topic",

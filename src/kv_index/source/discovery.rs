@@ -20,6 +20,8 @@ use crate::kv_index::{CacheCapabilities, GroupCapability, RankCapability};
 use crate::kv_index::{IngestionSignal, SourceId};
 
 mod lifecycle;
+mod mooncake;
+pub(super) use mooncake::StoreIndexPin;
 mod observer;
 mod probe;
 mod reconcile;
@@ -28,6 +30,7 @@ mod registration;
 pub(crate) use lifecycle::CONTROL_TIMEOUT;
 use lifecycle::{LayoutWorkerProvider, WorkerLifecycle};
 use metrics_meta::EngineCacheConfigs;
+use mooncake::MooncakeRegistry;
 use observer::WorkerObservation;
 use reconcile::{static_hybrid_sources_match, StaticHybridMatch};
 
@@ -246,6 +249,8 @@ pub struct KvIndexSupervisor {
     /// Static KV event sources per prefill URL. A verified static layout can
     /// still use the optional HTTP metrics probe for hash admission.
     static_pd_sources: HashMap<String, crate::config::types::PdKvEventSources>,
+    /// Operator-configured Store publishers, shared across compatible workers.
+    mooncake: MooncakeRegistry,
     /// Shared across every subscriber — one I/O thread pool, not one per task.
     ctx: Arc<zmq::Context>,
     installed: Arc<InstalledWorkers>,
@@ -268,6 +273,10 @@ impl std::fmt::Debug for KvIndexSupervisor {
 }
 
 impl KvIndexSupervisor {
+    pub(crate) fn set_mooncake_endpoint(&mut self, endpoint: Option<String>) {
+        self.mooncake.endpoint = endpoint;
+    }
+
     /// Observe event continuity without decoding cache identities.
     pub(crate) fn new_observer(client: reqwest::Client) -> (Self, mpsc::Receiver<IngestionSignal>) {
         let (mut supervisor, signals) = Self::indexed(client);
@@ -286,6 +295,7 @@ impl KvIndexSupervisor {
             strict_recovery: false,
             static_sources: HashMap::new(),
             static_pd_sources: HashMap::new(),
+            mooncake: MooncakeRegistry::default(),
             ctx: Arc::new(zmq::Context::new()),
             installed: Arc::new(InstalledWorkers::default()),
             signal_tx,
@@ -927,7 +937,26 @@ async fn discover_worker(
                     hash: Some(rank.hash_algorithm.clone()),
                 })
             });
+        // The layout plugin reports the served name, while GetModelInfo also
+        // exposes the checkpoint identity used as the index key.
+        let served_model_aliases: Vec<_> = model
+            .as_ref()
+            .ok()
+            .into_iter()
+            .flat_map(|model| {
+                std::iter::once(&model.served_model_name).chain(&model.served_model_aliases)
+            })
+            .filter(|name| !name.trim().is_empty())
+            .cloned()
+            .collect();
         let model_id = grpc_model_id(model);
+        let base_models = model_id
+            .as_ref()
+            .ok()
+            .into_iter()
+            .flat_map(|id| id.iter().cloned())
+            .chain(served_model_aliases.iter().cloned())
+            .collect();
         let server_info = server.map(|server| ServerInfo {
             model_id: model_id.as_ref().ok().and_then(Clone::clone),
             instance_id: (!server.instance_id.is_empty()).then_some(server.instance_id),
@@ -936,14 +965,9 @@ async fn discover_worker(
                 .effective_attention_block_size
                 .and_then(|size| u32::try_from(size).ok()),
             vllm_version: probe::parse_vllm_version(&server.engine_version),
+            served_model_aliases,
             ..Default::default()
         });
-        let base_models = model_id
-            .as_ref()
-            .ok()
-            .into_iter()
-            .flat_map(|id| id.iter().cloned())
-            .collect();
         let mut discovery =
             native_worker_discovery(worker_url, server_info, sources, model_id, layout);
         discovery.base_models = Some(base_models);
@@ -1278,6 +1302,7 @@ fn synthesize_plain_full_layout(
     ranks.sort_unstable_by_key(|rank| rank.rank);
     Some(CacheCapabilities {
         schema_version: 1,
+        mooncake_pools: Vec::new(),
         adapters: Vec::new(),
         ranks,
     })
@@ -1291,6 +1316,7 @@ pub(in crate::kv_index) fn plain_full_rank(
 ) -> RankCapability {
     RankCapability {
         rank,
+        mooncake_store: None,
         declared_groups: Some(1),
         model,
         weight_version: "default".into(),
