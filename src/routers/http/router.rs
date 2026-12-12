@@ -2,6 +2,7 @@ use super::completion_route::{prepare_completion_route, reject_full_report, Comp
 use super::program_adapter::{
     prepare_stream_usage_body, settle_grpc_response, ProgramCompletion, SseUsageStripper, StreamEnd,
 };
+use super::request_metrics::{self, Phase, ProducerEvidence, RequiresBodyEof, Stage};
 use super::response_usage::{observe_json_response, observe_json_stream, observe_unavailable};
 use crate::backend::health::check_grpc_health_within;
 use crate::backend::preprocess::{
@@ -1963,6 +1964,15 @@ impl Router {
             }
         };
         let is_http = matches!(pool, Some(crate::backend::WorkerPoolKind::Http));
+        if pool == Some(crate::backend::WorkerPoolKind::Grpc) {
+            request_metrics::disable();
+        }
+        request_metrics::stream(is_stream);
+        request_metrics::echo(match typed_req.grpc_request() {
+            Some(GrpcRequestRef::Chat(chat)) => chat.echo.unwrap_or(false),
+            Some(GrpcRequestRef::Completion(request)) => request.echo,
+            None => false,
+        });
         let raw_body = if is_http {
             raw_body
         } else {
@@ -2084,6 +2094,8 @@ impl Router {
             _ => None,
         };
 
+        request_metrics::end_preprocess();
+
         // Build the token fact once per request, not per retry attempt. Only
         // request extra Engine usage when there is an actual fact to verify;
         // failed optional preparation must leave the HTTP stream untouched.
@@ -2194,18 +2206,21 @@ impl Router {
             &self.retry_config,
             // operation per attempt
             |attempt: u32| async move {
+                let mut routing_stage = request_metrics::stage(Stage::Route);
                 // Each backend attempt is a fresh scheduling arrival. The
                 // previous ProgramCompletion finishes exactly once before a
                 // retry invokes this closure again.
-                let program_completion = match self
-                    .acquire_program_completion(
+                let program_completion = match request_metrics::admission_wait(
+                    self.acquire_program_completion(
                         headers,
                         typed_req,
                         model_id,
                         route,
                         arrival,
-                    )
-                    .await
+                    ),
+                    routing_stage.as_mut(),
+                )
+                .await
                 {
                     Ok(completion) => completion,
                     Err(error) => return Self::schedule_error_response(error),
@@ -2368,6 +2383,11 @@ impl Router {
                     };
                     debug!(attempt, worker_url = worker.url(), target = %receipt.decision.target.instance_id, rank = receipt.decision.target.dp_rank, new_prefill_tokens = receipt.new_prefill_tokens, input_known = input_tokens.is_some(), input_tokens, "KV request selected");
                 }
+                drop(routing_stage);
+                if is_http {
+                    request_metrics::worker(worker.as_ref());
+                    request_metrics::phase(Phase::Decode);
+                }
                 let load = RequestLoadGuard::from_selection(
                     worker.clone(),
                     kv_receipt,
@@ -2413,6 +2433,7 @@ impl Router {
             |res, _attempt| is_retryable_status(res.status()),
             // on_backoff hook
             |delay, attempt| {
+                request_metrics::retrying();
                 RouterMetrics::record_retry(route);
                 RouterMetrics::record_retry_backoff_duration(delay, attempt);
             },
@@ -2753,6 +2774,9 @@ impl Router {
                 .as_ref()
                 .map(|c| c.dispatch().target_id.as_str()),
         );
+        if !status.is_success() {
+            request_metrics::mark_upstream_completed();
+        }
         let http_ttfb_ms = t_send.elapsed().as_secs_f64() * 1000.0;
 
         if strip_usage
@@ -2821,13 +2845,13 @@ impl Router {
             } else {
                 None
             };
+            let requires_eof = completion.is_some();
 
             // Preserve headers for streaming response
             let mut response_headers = header_utils::preserve_response_headers(res.headers());
-            if strip_usage {
-                // Filtering the injected usage changes the body length. Let
-                // the HTTP server frame the stream instead of forwarding the
-                // upstream length for a body we no longer send verbatim.
+            if strip_usage || stages_on {
+                // Usage filtering and injected stage diagnostics can change
+                // the body length.
                 response_headers.remove(CONTENT_LENGTH);
             }
             // Ensure we set the correct content-type for SSE
@@ -2840,6 +2864,8 @@ impl Router {
             let stream =
                 super::usage_stream::observe_sse_stream(res.bytes_stream(), kv_attempt, status);
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let evidence = ProducerEvidence::current();
+            let producer_evidence = evidence.clone();
             let (mut producer_output_frame, output_frame) = if completion_echo.is_some() {
                 let (producer, consumer) = output_frame_tracking();
                 (Some(producer), Some(consumer))
@@ -2904,6 +2930,7 @@ impl Router {
                                         RouterMetrics::record_agent_aware_usage_filter_error();
                                         warn!(event = "token_fact_usage_filter_failed", error);
                                         stream_succeeded = false;
+                                        ProducerEvidence::fail(producer_evidence.as_ref());
                                         let _ = tx.send(Err(error.to_string()));
                                         break;
                                     }
@@ -2924,12 +2951,18 @@ impl Router {
                         }
                         Err(e) => {
                             stream_succeeded = false;
+                            ProducerEvidence::fail(producer_evidence.as_ref());
                             let _ = tx.send(Err(format!("Stream error: {}", e)));
                             break;
                         }
                     }
                 }
                 if let Some(stripper) = usage_stripper.as_mut().filter(|_| stream_succeeded) {
+                    if let (Some(evidence), Some(usage)) =
+                        (&producer_evidence, stripper.stripped_usage())
+                    {
+                        evidence.hidden_usage(usage);
+                    }
                     if let Some(tail) = stripper.finish() {
                         let _ = tx.send(Ok(tail));
                     }
@@ -2945,6 +2978,12 @@ impl Router {
             let mut response = Response::new(body);
             *response.status_mut() = status;
             *response.headers_mut() = response_headers;
+            if let Some(evidence) = evidence {
+                response.extensions_mut().insert(evidence);
+            }
+            if requires_eof {
+                response.extensions_mut().insert(RequiresBodyEof);
+            }
             hold_request_load_with_output_frame(response, load, Some(producer), output_frame)
         } else {
             // For requests without load tracking, just stream
@@ -2953,17 +2992,21 @@ impl Router {
             // Ensure we set the correct content-type for SSE
             response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
             if stages_on {
+                response_headers.remove(CONTENT_LENGTH);
                 let header_stages = http_stages_json(http_ttfb_ms, http_ttfb_ms);
                 insert_router_stages(&mut response_headers, &header_stages);
             }
 
             let stream = res.bytes_stream();
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let evidence = ProducerEvidence::current();
+            let producer_evidence = evidence.clone();
             let completion = if status.is_success() {
                 program_completion
             } else {
                 None
             };
+            let requires_eof = completion.is_some();
 
             // Spawn task to forward stream
             tokio::spawn(async move {
@@ -2991,6 +3034,7 @@ impl Router {
                         }
                         Err(e) => {
                             stream_succeeded = false;
+                            ProducerEvidence::fail(producer_evidence.as_ref());
                             let _ = tx.send(Err(format!("Stream error: {}", e)));
                             break;
                         }
@@ -3007,6 +3051,12 @@ impl Router {
             let mut response = Response::new(body);
             *response.status_mut() = status;
             *response.headers_mut() = response_headers;
+            if let Some(evidence) = evidence {
+                response.extensions_mut().insert(evidence);
+            }
+            if requires_eof {
+                response.extensions_mut().insert(RequiresBodyEof);
+            }
             response
         }
     }
@@ -3841,6 +3891,9 @@ impl RouterTrait for Router {
         debug!("Transparent proxy: routing {} {} to backend", method, path);
         let start = Instant::now();
 
+        request_metrics::end_preprocess();
+        let mut routing_stage = request_metrics::stage(Stage::Route);
+
         // Select a worker (filter by availability like select_worker_for_model)
         let model_id = body.get("model").and_then(serde_json::Value::as_str);
         let routing_model = model_id.filter(|model| self.worker_registry.has_model(model));
@@ -3869,6 +3922,12 @@ impl RouterTrait for Router {
             .get("stream")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        request_metrics::stream(is_stream);
+        request_metrics::echo(
+            body.get("echo")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        );
         let lora_name = body
             .get("lora_name")
             .and_then(serde_json::Value::as_str)
@@ -3927,15 +3986,17 @@ impl RouterTrait for Router {
             RouterMetrics::record_kv_placement_lookup(reason);
         }
         let program_completion = if *method == Method::POST {
-            match self
-                .acquire_program_completion_from_payload(
+            match request_metrics::admission_wait(
+                self.acquire_program_completion_from_payload(
                     headers,
                     Some(&body),
                     model_id,
                     path,
                     request_text.as_deref().unwrap_or_default(),
-                )
-                .await
+                ),
+                routing_stage.as_mut(),
+            )
+            .await
             {
                 Ok(completion) => completion,
                 Err(error) => {
@@ -4068,6 +4129,16 @@ impl RouterTrait for Router {
             )
                 .into_response();
         };
+        if crate::backend::is_grpc_url(worker.url()) {
+            if let Some(stage) = routing_stage {
+                stage.discard();
+            }
+            request_metrics::disable();
+        } else {
+            drop(routing_stage);
+            request_metrics::worker(worker.as_ref());
+            request_metrics::phase(Phase::Decode);
+        }
         let url = worker.endpoint_url(path);
 
         let load_tracked =
@@ -4183,6 +4254,9 @@ impl RouterTrait for Router {
                             .map(|c| c.dispatch().target_id.as_str()),
                     )
                 });
+                if !status.is_success() {
+                    request_metrics::mark_upstream_completed();
+                }
                 // Keep the circuit breaker informed, as the typed path does:
                 // 2xx/4xx count as success, 5xx as worker failure.
                 let was_available = worker.is_available();
@@ -4282,7 +4356,10 @@ impl RouterTrait for Router {
                         status,
                     );
                     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    let evidence = ProducerEvidence::current();
+                    let producer_evidence = evidence.clone();
                     let completion = status.is_success().then_some(program_completion).flatten();
+                    let requires_eof = completion.is_some();
                     let stream_end = StreamEnd::for_http_route(path);
                     tokio::spawn(async move {
                         let mut stream = stream;
@@ -4300,6 +4377,7 @@ impl RouterTrait for Router {
                                 }
                                 Err(error) => {
                                     stream_ok = false;
+                                    ProducerEvidence::fail(producer_evidence.as_ref());
                                     let _ = tx.send(Err(format!("Stream error: {error}")));
                                     break;
                                 }
@@ -4309,6 +4387,12 @@ impl RouterTrait for Router {
                             completion.finish_http_stream(stream_ok, stream_end);
                         }
                     });
+                    if let Some(evidence) = evidence {
+                        response_builder = response_builder.extension(evidence);
+                    }
+                    if requires_eof {
+                        response_builder = response_builder.extension(RequiresBodyEof);
+                    }
                     response_builder
                         .body(Body::from_stream(UnboundedReceiverStream::new(rx)))
                         .unwrap_or_else(|error| {
