@@ -707,6 +707,8 @@ pub(crate) fn http_tokenize_fallback(
             Some(vec![serde_json::Value::Object(payload)])
         }
         "/v1/messages" => {
+            // Top-level tools (and tool_choice) were declined above: a text-only turn
+            // can carry them, and /tokenize cannot render their converted schemas.
             // thinking and output_config change the chat template (reasoning_effort /
             // enable_thinking on the worker). /tokenize cannot reproduce that, so decline
             // and wait for /v1/messages/render instead of hashing the wrong prefix.

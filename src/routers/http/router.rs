@@ -6285,6 +6285,25 @@ mod tests {
                 selected_http_worker(router.route_messages(None, &other, None).await).await,
                 1 - warm
             );
+            // A text-only turn can still carry top-level tools. /tokenize cannot
+            // render their schemas, so without render the fallback is declined
+            // rather than giving different tool lists the same prepared prefix.
+            let tokenize_calls = || {
+                calls
+                    .lock()
+                    .iter()
+                    .filter(|(_, p, _)| p == "/tokenize")
+                    .count()
+            };
+            let before = tokenize_calls();
+            let with_tools: MessagesRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "max_tokens": 8, "system": system,
+                "messages": [{"role": "user", "content": "first question"}],
+                "tools": [{"name": "get_weather", "input_schema": {"type": "object"}}],
+            }))
+            .unwrap();
+            selected_http_worker(router.route_messages(None, &with_tools, None).await).await;
+            assert_eq!(tokenize_calls(), before);
             for server in servers {
                 server.abort();
             }
