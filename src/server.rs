@@ -587,12 +587,14 @@ async fn remove_worker(
         return response;
     }
 
-    state.router.remove_worker(&url);
-    (
-        StatusCode::OK,
-        format!("Successfully removed worker: {url}"),
-    )
-        .into_response()
+    match remove_registered_worker(&state, &url).await {
+        Ok(_) => (
+            StatusCode::OK,
+            format!("Successfully removed worker: {url}"),
+        )
+            .into_response(),
+        Err((status, error)) => (status, error.error).into_response(),
+    }
 }
 
 async fn flush_cache(State(state): State<Arc<AppState>>, headers: http::HeaderMap) -> Response {
@@ -802,20 +804,35 @@ async fn delete_worker(
         return response;
     }
 
+    match remove_registered_worker(&state, &url).await {
+        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+        Err((status, error)) => (status, Json(error)).into_response(),
+    }
+}
+
+async fn remove_registered_worker(
+    state: &AppState,
+    url: &str,
+) -> Result<WorkerApiResponse, (StatusCode, WorkerErrorResponse)> {
     if let Some(router_manager) = &state.router_manager {
-        match router_manager.remove_worker_from_registry(&url) {
-            Ok(response) => (StatusCode::OK, Json(response)).into_response(),
-            Err(error) => (StatusCode::BAD_REQUEST, Json(error)).into_response(),
-        }
-    } else {
-        // In single router mode, use router's remove_worker
-        state.router.remove_worker(&url);
-        let response = WorkerApiResponse {
+        router_manager
+            .remove_worker_from_registry(url)
+            .await
+            .map_err(|error| (StatusCode::BAD_REQUEST, error))
+    } else if state.router.remove_worker(url).await {
+        Ok(WorkerApiResponse {
             success: true,
             message: format!("Worker {url} removed successfully"),
             worker: None,
-        };
-        (StatusCode::OK, Json(response)).into_response()
+        })
+    } else {
+        Err((
+            StatusCode::NOT_FOUND,
+            WorkerErrorResponse {
+                error: format!("Worker {url} not found"),
+                code: "WORKER_NOT_FOUND".to_string(),
+            },
+        ))
     }
 }
 

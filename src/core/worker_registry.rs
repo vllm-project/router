@@ -369,6 +369,41 @@ impl WorkerRegistry {
         Some(removed)
     }
 
+    /// Remove an exact registration, or all expanded P/D ranks for a bare URL.
+    /// Select and remove the group under one topology lock so a concurrent
+    /// replacement cannot be swept up halfway through a base URL removal.
+    pub(crate) fn remove_worker_group_with_notification(
+        &self,
+        url: &str,
+        mut notify: impl FnMut(&dyn Worker),
+    ) -> Vec<Arc<dyn Worker>> {
+        let _mutation = self.mutation_lock.lock();
+        let ids = if let Some(id) = self.url_to_id.get(url) {
+            vec![id.clone()]
+        } else if !url.contains('@') {
+            let prefix = format!("{url}@");
+            self.get_prefill_workers()
+                .into_iter()
+                .chain(self.get_decode_workers())
+                .filter(|worker| {
+                    worker.url().strip_prefix(&prefix).is_some_and(|rank| {
+                        !rank.is_empty() && rank.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+                })
+                .filter_map(|worker| self.url_to_id.get(worker.url()).map(|id| id.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        ids.iter()
+            .filter_map(|id| {
+                let removed = self.remove_locked(id)?;
+                notify(removed.as_ref());
+                Some(removed)
+            })
+            .collect()
+    }
+
     /// Get a worker by ID
     pub fn get(&self, worker_id: &WorkerId) -> Option<Arc<dyn Worker>> {
         self.workers.get(worker_id).map(|entry| entry.clone())

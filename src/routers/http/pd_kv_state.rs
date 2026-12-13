@@ -182,6 +182,31 @@ impl PdKvState {
         }
     }
 
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    pub(super) async fn bind_decode_source_for_test(
+        registry: Arc<WorkerRegistry>,
+        policy: Arc<dyn LoadBalancingPolicy>,
+        base: String,
+        source: crate::config::PdKvEventSources,
+    ) -> Arc<Self> {
+        let mut state =
+            Self::new_with_statics(reqwest::Client::new(), HashMap::from([(base, source)]));
+        state.registry = Some(registry);
+        state.decode_policy = Some(policy);
+        state.bind_refresh().await;
+        Arc::new(state)
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    pub(super) async fn has_target_for_test(&self, url: &str) -> bool {
+        self.targets.lock().await.contains_key(url)
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    pub(super) fn has_source_for_test(&self, base: &str) -> bool {
+        self.supervisor.match_provider_for_worker(base).is_some()
+    }
+
     fn new_with_statics(
         client: reqwest::Client,
         static_sources: HashMap<String, crate::config::types::PdKvEventSources>,
@@ -318,7 +343,12 @@ impl PdKvState {
         };
         let registrations = self
             .supervisor
-            .refresh_workers(&bases, &plain_only, &prefill_bases)
+            .refresh_pd_workers(
+                &bases,
+                &plain_only,
+                &prefill_bases,
+                self.registry.as_deref(),
+            )
             .await;
         // A rank can disappear while a sibling keeps the base source alive.
         // Keep its last owner until the whole source goes away so re-adding it
@@ -426,7 +456,7 @@ impl PdKvState {
     pub(super) async fn unregister_worker(
         &self,
         removed: &Arc<dyn Worker>,
-        policy: &dyn KvAwareOps,
+        policy: Option<&dyn KvAwareOps>,
     ) {
         let mut targets = self.targets.lock().await;
         let url = removed.url();
@@ -435,7 +465,9 @@ impl PdKvState {
             .get(url)
             .is_some_and(|target| target.is_owned_by(removed))
         {
-            policy.unregister_worker(url);
+            if let Some(policy) = policy {
+                policy.unregister_worker(url);
+            }
             targets.remove(url);
         }
         #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -726,7 +758,7 @@ impl PdKvState {
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod kv_input_tests {
+pub(super) mod kv_input_tests {
     use super::*;
     use crate::core::{BasicWorker, WorkerType};
     use crate::policies::{kv_aware_ops, KvAwarePolicy, PromptHashes};
@@ -1032,14 +1064,14 @@ mod kv_input_tests {
         }
     }
 
-    struct TestPublisher {
+    pub(in crate::routers::http) struct TestPublisher {
         live: zmq::Socket,
         replay: zmq::Socket,
         topic: &'static str,
     }
 
     impl TestPublisher {
-        fn new(topic: &'static str) -> Self {
+        pub(in crate::routers::http) fn new(topic: &'static str) -> Self {
             let context = zmq::Context::new();
             let bound = |kind| {
                 let socket = context.socket(kind).unwrap();
@@ -1083,7 +1115,10 @@ mod kv_input_tests {
             })
         }
 
-        fn static_source(&self, model: &str) -> crate::config::PdKvEventSources {
+        pub(in crate::routers::http) fn static_source(
+            &self,
+            model: &str,
+        ) -> crate::config::PdKvEventSources {
             let (live, replay) = self.endpoints();
             crate::config::PdKvEventSources {
                 endpoints: vec![live],
@@ -1404,7 +1439,7 @@ mod kv_input_tests {
         assert!(old.provider.is_some());
 
         let removed = registry.remove_by_url(&url).unwrap();
-        let mut removal = std::pin::pin!(state.unregister_worker(&removed, policy.as_ref()));
+        let mut removal = std::pin::pin!(state.unregister_worker(&removed, Some(policy.as_ref())));
         assert!(futures::poll!(&mut removal).is_pending());
         gate.paused.notified().await;
         let replacement = worker();
@@ -1641,6 +1676,24 @@ mod kv_input_tests {
         }
     }
 
+    #[tokio::test]
+    async fn removed_base_in_stale_snapshot_cannot_allocate_source_lifecycle() {
+        let registry = WorkerRegistry::new();
+        let url = "http://127.0.0.1:1";
+        let stale_snapshot = HashSet::from([url.to_owned()]);
+        let state = PdKvState::new(Client::new());
+        let registrations = state
+            .supervisor
+            .refresh_pd_workers(
+                &stale_snapshot,
+                &HashSet::new(),
+                &HashSet::new(),
+                Some(&registry),
+            )
+            .await;
+        assert!(!registrations.contains_key(url));
+    }
+
     async fn check_worker_removal_during_probe(replace: bool) {
         use axum::{routing::get, Json, Router};
         use tokio::sync::Notify;
@@ -1681,7 +1734,7 @@ mod kv_input_tests {
         let removed = registry.remove_by_url(&url).unwrap();
         tokio::time::timeout(
             Duration::from_millis(500),
-            state.unregister_worker(&removed, policy.as_ref()),
+            state.unregister_worker(&removed, Some(policy.as_ref())),
         )
         .await
         .expect("worker removal must finish while the source probe is blocked");
@@ -2164,7 +2217,7 @@ mod kv_input_tests {
         state.bind_refresh().await;
         // A stale refresh snapshot must not revive the removed worker.
         registry.remove_by_url(removed.url());
-        state.unregister_worker(&removed, decode_kv).await;
+        state.unregister_worker(&removed, Some(decode_kv)).await;
         state.bind_refresh().await;
         assert!(
             state

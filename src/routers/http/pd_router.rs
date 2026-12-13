@@ -1136,18 +1136,23 @@ impl PdRouterBase {
             })
     }
 
-    async fn finish_pd_worker_removal(&self, removed: &Arc<dyn Worker>) {
+    pub(super) async fn finish_pd_worker_removal(&self, removed: &Arc<dyn Worker>) {
         let policy = match removed.worker_type() {
             WorkerType::Decode => self.policy_registry.get_decode_policy(),
             WorkerType::Prefill { .. } => self.policy_registry.get_prefill_policy(),
-            _ => unreachable!("PD removal requires a Prefill or Decode worker"),
+            _ => return,
         };
-        if let (Some(kv), Some(state)) = (kv_aware_ops(policy.as_ref()), self.kv_state.as_ref()) {
+        if let Some(state) = &self.kv_state {
+            let kv = kv_aware_ops(policy.as_ref());
             #[cfg(all(test, feature = "cpu", feature = "ready"))]
-            state.pause_removal_for_test(true).await;
+            if kv.is_some() {
+                state.pause_removal_for_test(true).await;
+            }
             state.unregister_worker(removed, kv).await;
             #[cfg(all(test, feature = "cpu", feature = "ready"))]
-            state.pause_removal_for_test(false).await;
+            if kv.is_some() {
+                state.pause_removal_for_test(false).await;
+            }
         }
     }
 
@@ -1498,27 +1503,17 @@ impl PdRouterBase {
         )
     }
 
-    pub fn remove_worker(&self, worker_url: &str) {
-        // Remove from registry
-        if let Some(worker) = self.worker_registry.remove_by_url_if_with_notification(
-            worker_url,
-            |_| true,
-            |removed| {
-                self.policy_registry.notify_consumer_removed(removed);
-            },
-        ) {
-            match worker.worker_type() {
-                WorkerType::Prefill { .. } => {
-                    info!("Removed prefill worker: {}", worker_url);
-                }
-                WorkerType::Decode => {
-                    info!("Removed decode worker: {}", worker_url);
-                }
-                _ => {
-                    info!("Removed worker: {}", worker_url);
-                }
-            }
+    pub async fn remove_worker(&self, worker_url: &str) -> Vec<Arc<dyn Worker>> {
+        let removed =
+            self.worker_registry
+                .remove_worker_group_with_notification(worker_url, |worker| {
+                    self.policy_registry.notify_consumer_removed(worker);
+                });
+        for worker in &removed {
+            self.finish_pd_worker_removal(worker).await;
+            info!("Removed worker: {}", worker.url());
         }
+        removed
     }
 
     pub fn get_worker_urls(&self) -> Vec<String> {

@@ -379,57 +379,75 @@ impl RouterManager {
         }
     }
 
-    /// Remove a worker from the registry
-    pub fn remove_worker_from_registry(
+    /// Remove an exact registration or the P/D ranks of a bare worker URL.
+    pub async fn remove_worker_from_registry(
         &self,
         url: &str,
     ) -> Result<WorkerApiResponse, WorkerErrorResponse> {
-        let _mutation = self.worker_mutation.lock();
-        if let Some(worker) = self.worker_registry.remove_by_url_if_with_notification(
-            url,
-            |_| true,
-            |removed| {
-                if removed.worker_type() == WorkerType::Regular {
-                    crate::routers::router::Router::unregister_kv_target(
-                        &self.policy_registry,
-                        removed,
-                    );
+        let removed = {
+            let _mutation = self.worker_mutation.lock();
+            let removed =
+                self.worker_registry
+                    .remove_worker_group_with_notification(url, |worker| {
+                        if worker.worker_type() == WorkerType::Regular {
+                            crate::routers::router::Router::unregister_kv_target(
+                                &self.policy_registry,
+                                worker,
+                            );
+                        }
+                        self.policy_registry.notify_consumer_removed(worker);
+                    });
+            for worker in &removed {
+                self.invalidate_child_worker_state(worker.as_ref());
+                if worker.worker_type() == WorkerType::Regular {
+                    let regular = self
+                        .routers
+                        .get(&RouterId::new("http-regular".into()))
+                        .map(|router| router.clone());
+                    if let Some(router) = regular.as_ref().and_then(|router| {
+                        router
+                            .as_any()
+                            .downcast_ref::<crate::routers::router::Router>()
+                    }) {
+                        router.retire_kv_source(std::slice::from_ref(worker));
+                    }
                 }
-                self.policy_registry.notify_consumer_removed(removed);
-            },
-        ) {
-            self.invalidate_child_worker_state(worker.as_ref());
-            if worker.worker_type() == WorkerType::Regular {
-                let regular = self
-                    .routers
-                    .get(&RouterId::new("http-regular".into()))
-                    .map(|router| router.clone());
-                let regular = regular.as_ref().and_then(|router| {
-                    router
-                        .as_any()
-                        .downcast_ref::<crate::routers::router::Router>()
-                });
-                if let Some(router) = regular {
-                    router.retire_kv_source(std::slice::from_ref(&worker));
+            }
+            removed
+        };
+
+        if removed.is_empty() {
+            return Err(WorkerErrorResponse {
+                error: format!("Worker with URL {} not found", url),
+                code: "WORKER_NOT_FOUND".to_string(),
+            });
+        }
+
+        // Never hold the manager mutation lock or a DashMap guard across KV cleanup.
+        let pd = self
+            .routers
+            .get(&RouterId::new("http-pd".into()))
+            .map(|router| router.clone());
+        for worker in &removed {
+            if matches!(
+                worker.worker_type(),
+                WorkerType::Prefill { .. } | WorkerType::Decode
+            ) {
+                if let Some(router) = &pd {
+                    router.retire_pd_worker(worker).await;
                 }
             }
             info!(
                 "Removed worker with URL {} for model {}",
-                url,
+                worker.url(),
                 worker.model_id()
             );
-
-            Ok(WorkerApiResponse {
-                success: true,
-                message: format!("Worker {} removed successfully", url),
-                worker: None,
-            })
-        } else {
-            Err(WorkerErrorResponse {
-                error: format!("Worker with URL {} not found", url),
-                code: "WORKER_NOT_FOUND".to_string(),
-            })
         }
+        Ok(WorkerApiResponse {
+            success: true,
+            message: format!("Worker {} removed successfully", url),
+            worker: None,
+        })
     }
 
     /// List all workers
@@ -640,8 +658,8 @@ impl WorkerManagement for RouterManager {
     }
 
     /// Remove a worker from the registry
-    fn remove_worker(&self, worker_url: &str) {
-        let _ = self.remove_worker_from_registry(worker_url);
+    async fn remove_worker(&self, worker_url: &str) -> bool {
+        self.remove_worker_from_registry(worker_url).await.is_ok()
     }
 
     /// Get all worker URLs from the registry

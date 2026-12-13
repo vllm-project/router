@@ -3230,11 +3230,15 @@ impl Router {
             })
     }
 
-    pub fn remove_worker(&self, worker_url: &str) {
-        self.remove_worker_with_rank_hook(worker_url, || {});
+    pub fn remove_worker(&self, worker_url: &str) -> bool {
+        self.remove_worker_with_rank_hook(worker_url, || {})
     }
 
-    fn remove_worker_with_rank_hook(&self, worker_url: &str, mut after_rank_removal: impl FnMut()) {
+    fn remove_worker_with_rank_hook(
+        &self,
+        worker_url: &str,
+        mut after_rank_removal: impl FnMut(),
+    ) -> bool {
         let mut removed_workers = Vec::new();
         if self.intra_node_data_parallel_size > 1 {
             let worker_url_prefix = format!("{}@", worker_url);
@@ -3264,6 +3268,7 @@ impl Router {
         }
         RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
         self.retire_kv_source(&removed_workers);
+        !removed_workers.is_empty()
     }
 
     async fn get_worker_load(&self, worker_url: &str) -> Option<isize> {
@@ -3426,7 +3431,7 @@ impl WorkerManagement for Router {
         Router::add_worker(self, worker_url).await
     }
 
-    fn remove_worker(&self, worker_url: &str) {
+    async fn remove_worker(&self, worker_url: &str) -> bool {
         Router::remove_worker(self, worker_url)
     }
 
@@ -4841,7 +4846,7 @@ mod tests {
             }
             publisher.send(topic, 2, &payload);
             wait_for_kv(|| !lookup().is_empty()).await;
-            manager.remove_worker_from_registry(&worker).unwrap();
+            manager.remove_worker_from_registry(&worker).await.unwrap();
             assert!(supervisor.match_provider_for_worker(&worker).is_none());
             assert!(lookup().is_empty());
             assert!(router.available_workers(Some("future-model")).is_empty());
@@ -4969,7 +4974,7 @@ mod tests {
             let policy = kv_aware_policy(default.as_ref()).unwrap();
             if matches!(interleaving, Remove) {
                 let old = old.unwrap();
-                manager.remove_worker_from_registry(&url).unwrap();
+                manager.remove_worker_from_registry(&url).await.unwrap();
                 resume.notify_one();
                 delayed.await.unwrap();
                 assert!(router.worker_registry.get_by_url(&url).is_none());

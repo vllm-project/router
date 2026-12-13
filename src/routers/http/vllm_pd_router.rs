@@ -1095,10 +1095,14 @@ impl VllmPDRouter {
     /// already published is current here and survives, while one that
     /// publishes after this call simply lands on a later insert.
     fn evict_nixl_info_stale(&self, target_url: &str) {
-        self.before_nixl_eviction();
         let (base_url, only_rank) = dp_utils::parse_worker_url(target_url);
+        self.evict_nixl_ranks_stale(&base_url, only_rank);
+    }
+
+    fn evict_nixl_ranks_stale(&self, base_url: &str, only_rank: Option<usize>) {
+        self.before_nixl_eviction();
         let mut info = self.nixl_prefill_info.write().unwrap();
-        if let Some(per_rank) = info.get_mut(&base_url) {
+        if let Some(per_rank) = info.get_mut(base_url) {
             let ranks: Vec<usize> = match only_rank {
                 Some(rank) => vec![rank],
                 None => per_rank.keys().copied().collect(),
@@ -1126,7 +1130,7 @@ impl VllmPDRouter {
                 }
             }
             if per_rank.is_empty() {
-                info.remove(&base_url);
+                info.remove(base_url);
             }
         }
         drop(info);
@@ -4267,21 +4271,24 @@ impl WorkerManagement for VllmPDRouter {
         self.pd_router.add_worker(worker_url).await
     }
 
-    fn remove_worker(&self, worker_url: &str) {
-        self.pd_router.remove_worker(worker_url);
-        // Scope cleanup to the registration that was actually removed; a
-        // still-registered rank (e.g. a bare URL that only matched dp rank 0)
-        // keeps its identity.
-        self.evict_nixl_info_stale(worker_url);
-        self.grpc_frontend
-            .remove_worker_if_unused(self.worker_registry(), worker_url);
+    async fn remove_worker(&self, worker_url: &str) -> bool {
+        let removed = self.pd_router.remove_worker(worker_url).await;
+        for worker in &removed {
+            self.invalidate_worker_state(worker.as_ref());
+        }
+        !removed.is_empty()
+    }
+
+    async fn retire_pd_worker(&self, worker: &Arc<dyn Worker>) {
+        self.pd_router.finish_pd_worker_removal(worker).await;
     }
 
     fn invalidate_worker_state(&self, worker: &dyn Worker) {
         if matches!(worker.worker_type(), WorkerType::Prefill { .. }) {
             // Called after a replacement is registered, so keep the new
             // instance's identity and drop only the retired one.
-            self.evict_nixl_info_stale(worker.url());
+            let (base, rank) = dp_utils::parse_worker_url(worker.url());
+            self.evict_nixl_ranks_stale(&base, Some(rank.unwrap_or(0)));
         }
         if matches!(
             worker.worker_type(),
@@ -4882,6 +4889,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn generic_pd_delete_retires_exact_rank_and_then_bare_base() {
+        use super::super::pd_kv_state::kv_input_tests::TestPublisher;
+        use crate::config::RouterConfig;
+        use crate::routers::router_manager::{RouterId, RouterManager};
+        use crate::server::{build_app_with_request_tracing, AppContext, AppState};
+
+        let base = spawn_test_server(axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async { axum::Json(json!({"data":[{"id":"m","parent":null}]})) }),
+        ))
+        .await;
+        let publisher = TestPublisher::new("kv/generic-removal");
+
+        for managed in [false, true] {
+            for legacy in [false, true] {
+                let config = RouterConfig {
+                    enable_igw: managed,
+                    ..Default::default()
+                };
+                let context = Arc::new(
+                    AppContext::new(config.clone(), reqwest::Client::new(), 64, None, vec![])
+                        .unwrap(),
+                );
+                let mut pd = VllmPDRouter::new(vec![], vec![], None, &context)
+                    .await
+                    .unwrap();
+                let roles = [
+                    WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                    WorkerType::Decode,
+                    WorkerType::Decode,
+                ];
+                for (rank, role) in roles.into_iter().enumerate() {
+                    let worker = Arc::new(DPAwareWorker::new(base.clone(), rank, 3, role));
+                    context.worker_registry.register_with_notification(
+                        worker,
+                        |worker, previous| {
+                            context
+                                .policy_registry
+                                .notify_consumer_registered(worker, previous, None);
+                        },
+                    );
+                    if rank == 0 {
+                        // In discovery mode there is no worker owner to guard this entry.
+                        pd.store_nixl_info(&base, Some(rank), IgwNixlFixture::identity(rank), None);
+                    }
+                }
+                let policy = Arc::new(crate::policies::KvAwarePolicy::default());
+                context.policy_registry.set_decode_policy(policy.clone());
+                let kv = super::super::pd_kv_state::PdKvState::bind_decode_source_for_test(
+                    context.worker_registry.clone(),
+                    policy,
+                    base.clone(),
+                    publisher.static_source("m"),
+                )
+                .await;
+                pd.pd_router.kv_state = Some(kv.clone());
+                let pd = Arc::new(pd);
+                let manager = managed.then(|| {
+                    let manager = Arc::new(RouterManager::new(
+                        config,
+                        context.client.clone(),
+                        context.worker_registry.clone(),
+                        context.policy_registry.clone(),
+                    ));
+                    manager.register_router(RouterId::new("http-pd".into()), pd.clone());
+                    manager
+                });
+                let app = build_app_with_request_tracing(
+                    Arc::new(AppState {
+                        router: manager.as_ref().map_or_else(
+                            || pd.clone() as Arc<dyn RouterTrait>,
+                            |manager| manager.clone(),
+                        ),
+                        context: context.clone(),
+                        concurrency_queue_tx: None,
+                        router_manager: manager,
+                    }),
+                    1024 * 1024,
+                    vec![],
+                    vec![],
+                    false,
+                    false,
+                );
+                let remove = |url: &str| {
+                    let encoded: String =
+                        url::form_urlencoded::byte_serialize(url.as_bytes()).collect();
+                    let request = if legacy {
+                        Request::post(format!("/remove_worker?url={encoded}"))
+                    } else {
+                        Request::delete(format!("/workers/{encoded}"))
+                    };
+                    app.clone().oneshot(request.body(Body::empty()).unwrap())
+                };
+                let rank = format!("{base}@1");
+                assert!(kv.has_source_for_test(&base));
+                assert!(kv.has_target_for_test(&rank).await);
+                assert_eq!(remove(&rank).await.unwrap().status(), StatusCode::OK);
+                assert!(context.worker_registry.get_by_url(&rank).is_none());
+                assert!(!kv.has_target_for_test(&rank).await);
+                assert!(kv.has_source_for_test(&base));
+
+                let not_found = if managed {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::NOT_FOUND
+                };
+                assert_eq!(remove(&rank).await.unwrap().status(), not_found);
+                assert!(pd.get_nixl_info(&base, Some(0)).is_some());
+                assert_eq!(remove(&base).await.unwrap().status(), StatusCode::OK);
+                assert!(context.worker_registry.get_all().is_empty());
+                assert!(context.policy_registry.get_worker_counts().is_empty());
+                assert!(!kv.has_target_for_test(&format!("{base}@2")).await);
+                assert!(!kv.has_source_for_test(&base));
+                assert!(pd.get_nixl_info(&base, Some(0)).is_none());
+                assert_eq!(remove(&base).await.unwrap().status(), not_found);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn role_mismatch_preserves_registered_worker_and_nixl_state() {
         let router = test_vllm_pd_router().await;
         let url = "http://worker:8000";
@@ -5124,7 +5253,7 @@ mod tests {
             }));
         });
 
-        router.remove_worker(url);
+        assert!(router.remove_worker(url).await);
 
         assert_eq!(
             router.get_nixl_info(url, None),

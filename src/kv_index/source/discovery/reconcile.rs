@@ -11,7 +11,7 @@ use super::{
     events_enabled, resolve_endpoint, split_worker_rank, worker_host, KvEventSourceEntry,
     KvIndexSupervisor, SourcesProbe, WorkerDiscovery,
 };
-use crate::core::{worker::UNLABELED_WORKER_MODEL_ID, Worker};
+use crate::core::{worker::UNLABELED_WORKER_MODEL_ID, Worker, WorkerRegistry};
 use crate::kv_index::CacheCapabilities;
 
 impl KvIndexSupervisor {
@@ -146,12 +146,24 @@ impl KvIndexSupervisor {
         }
     }
 
-    /// Reconcile one pool outside its request path, sharing registration and trust.
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
     pub(crate) async fn refresh_workers(
         &self,
         bases: &HashSet<String>,
         plain_only: &HashSet<String>,
         prefill_bases: &HashSet<String>,
+    ) -> HashMap<String, WorkerRegistration> {
+        self.refresh_pd_workers(bases, plain_only, prefill_bases, None)
+            .await
+    }
+
+    /// Reconcile P/D sources outside the request path.
+    pub(crate) async fn refresh_pd_workers(
+        &self,
+        bases: &HashSet<String>,
+        plain_only: &HashSet<String>,
+        prefill_bases: &HashSet<String>,
+        registry: Option<&WorkerRegistry>,
     ) -> HashMap<String, WorkerRegistration> {
         let _refresh = self.refresh_lock.lock().await;
         let removed: Vec<_> = self
@@ -173,7 +185,7 @@ impl KvIndexSupervisor {
         for base in removed {
             self.on_worker_removed(&base);
         }
-        let refresh: Vec<_> = {
+        let stage_probes = |bases: &HashSet<String>| {
             let workers = self.installed.workers.lock();
             bases
                 .iter()
@@ -189,6 +201,22 @@ impl KvIndexSupervisor {
                     })
                 })
                 .collect()
+        };
+        // A removal may win after P/D takes its snapshot but before this
+        // refresh allocates a lifecycle. Stage only live bases under the same
+        // topology lock as retirement; probes themselves stay outside it.
+        let refresh = match registry {
+            Some(registry) => registry.with_topology_lock(|| {
+                let live_bases = registry
+                    .get_prefill_workers()
+                    .into_iter()
+                    .chain(registry.get_decode_workers())
+                    .filter(|worker| bases.contains(worker.base_url()))
+                    .map(|worker| worker.base_url().to_owned())
+                    .collect();
+                stage_probes(&live_bases)
+            }),
+            None => stage_probes(bases),
         };
         self.refresh_registrations(refresh, plain_only, prefill_bases)
             .await;

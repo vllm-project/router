@@ -62,6 +62,7 @@ async fn test_policy_registry_with_router_manager() {
     assert!(Arc::ptr_eq(&policy, &policies.get_policy("model").unwrap()));
     manager
         .remove_worker_from_registry("http://worker:8000")
+        .await
         .unwrap();
     assert!(workers.get_all().is_empty());
     assert!(policies.get_worker_counts().is_empty());
@@ -92,6 +93,7 @@ async fn test_model_replacement_moves_policy_count() {
     );
     manager
         .remove_worker_from_registry("http://worker:8000")
+        .await
         .unwrap();
     assert!(policies.get_worker_counts().is_empty());
     assert!(policies.get_all_mappings().is_empty());
@@ -194,10 +196,14 @@ async fn igw_replacement_cleans_previous_consumer_affinity_without_changing_coun
             }
             let current = workers.get_by_url("http://worker:8000").unwrap();
             assert_eq!(current.model_id(), new_model);
-            manager.remove_worker_from_registry(current.url()).unwrap();
+            manager
+                .remove_worker_from_registry(current.url())
+                .await
+                .unwrap();
             if keep_old_model {
                 manager
                     .remove_worker_from_registry("http://survivor:8000")
+                    .await
                     .unwrap();
             }
             assert!(policies.get_worker_counts().is_empty());
@@ -219,7 +225,9 @@ async fn test_concurrent_management_add_remove_keeps_policy_count_consistent() {
                     "model-b"
                 };
                 manager.add_worker(worker_config(model)).await.unwrap();
-                let _ = manager.remove_worker_from_registry("http://worker:8000");
+                let _ = manager
+                    .remove_worker_from_registry("http://worker:8000")
+                    .await;
                 tokio::task::yield_now().await;
             }
         }));
@@ -238,6 +246,7 @@ async fn test_concurrent_management_add_remove_keeps_policy_count_consistent() {
     );
     manager
         .remove_worker_from_registry("http://worker:8000")
+        .await
         .unwrap();
     assert!(workers.get_all().is_empty());
     assert!(policies.get_all_mappings().is_empty());
@@ -360,7 +369,10 @@ async fn igw_kv_affinity_survives_load_changes_and_rebinds_after_registration() 
     first.increment_load();
     assert_eq!(select().url(), first.url());
 
-    manager.remove_worker_from_registry(first.url()).unwrap();
+    manager
+        .remove_worker_from_registry(first.url())
+        .await
+        .unwrap();
     manager
         .add_worker(worker_config(first.url()))
         .await
