@@ -80,8 +80,6 @@ class RouterArgs:
     request_id_headers: Optional[List[str]] = None
     # Request timeout in seconds
     request_timeout_secs: int = 1800
-    # listen(2) backlog of the client-facing socket (kernel caps it at net.core.somaxconn)
-    listen_backlog: int = 128
     # Max concurrent requests for rate limiting
     max_concurrent_requests: int = 32768
     # Queue size for pending requests when max concurrent limit reached
@@ -114,6 +112,9 @@ class RouterArgs:
     # Last so existing positional RouterArgs(...) calls keep their binding;
     # dataclass kw_only needs Python 3.10 and this package supports 3.8.
     prefix_preparation_timeout_ms: int = 1000
+    # listen(2) backlog of the client-facing socket (kernel caps it at net.core.somaxconn).
+    # Also last, for the same positional-binding reason as above.
+    listen_backlog: int = 128
 
     @staticmethod
     def add_cli_args(
