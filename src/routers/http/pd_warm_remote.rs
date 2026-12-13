@@ -1029,16 +1029,14 @@ pub(super) async fn execute(
         attempt.begin_decode();
         request_metrics::phase(Phase::Decode);
         let decode_stage = request_metrics::stage(Stage::DecodeDispatch);
-        let response = builder(client, d, path, headers)
-            .json(&dr)
-            .send()
-            .await
-            .map_err(|error| {
-                if route != PdPath::LocalAppend {
-                    Handoff::from_error(&error).observed();
-                }
-                "PD decode transport failure"
-            })?;
+        let response = builder(client, d, path, headers).json(&dr).send().await;
+        drop(decode_stage);
+        let response = response.map_err(|error| {
+            if route != PdPath::LocalAppend {
+                Handoff::from_error(&error).observed();
+            }
+            "PD decode transport failure"
+        })?;
         let streaming = request.get("stream") == Some(&Value::Bool(true));
         if route != PdPath::LocalAppend {
             Handoff::http_failure(response.status());
@@ -1051,7 +1049,6 @@ pub(super) async fn execute(
             route != PdPath::LocalAppend,
         )
         .await;
-        drop(decode_stage);
         match gate? {
             GateOutcome::Ready(response) => {
                 Handoff::pending(route != PdPath::LocalAppend);
@@ -1176,15 +1173,13 @@ pub(super) async fn execute(
                 // The first local attempt may have failed before decode began.
                 attempt.begin_decode();
                 request_metrics::phase(Phase::Decode);
-                let _decode_stage = request_metrics::stage(Stage::DecodeDispatch);
-                let response = builder(client, d, path, headers)
-                    .json(&dr)
-                    .send()
-                    .await
-                    .map_err(|error| {
-                        Handoff::from_error(&error).observed();
-                        "Cold fallback transport failure"
-                    })?;
+                let decode_stage = request_metrics::stage(Stage::DecodeDispatch);
+                let response = builder(client, d, path, headers).json(&dr).send().await;
+                drop(decode_stage);
+                let response = response.map_err(|error| {
+                    Handoff::from_error(&error).observed();
+                    "Cold fallback transport failure"
+                })?;
                 Handoff::http_failure(response.status());
                 let gate = gate_response(
                     response,
