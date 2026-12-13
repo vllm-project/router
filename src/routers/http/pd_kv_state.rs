@@ -43,6 +43,12 @@ impl TargetRegistration {
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 struct DetachGate {
     before_detach: bool,
+    gate: PauseGate,
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[derive(Default)]
+struct PauseGate {
     paused: Arc<tokio::sync::Notify>,
     resume: Arc<tokio::sync::Notify>,
 }
@@ -68,6 +74,8 @@ pub(super) struct PdKvState {
     credit_gate: Mutex<()>,
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
     detach_gate: Option<Arc<DetachGate>>,
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    source_retirement_gate: Option<Arc<PauseGate>>,
 }
 
 impl std::fmt::Debug for PdKvState {
@@ -150,11 +158,14 @@ impl PdKvState {
         let mut state = Self::new(client);
         let gate = Arc::new(DetachGate {
             before_detach: true,
-            paused: Arc::new(tokio::sync::Notify::new()),
-            resume: Arc::new(tokio::sync::Notify::new()),
+            gate: PauseGate::default(),
         });
         state.detach_gate = Some(gate.clone());
-        (Arc::new(state), gate.paused.clone(), gate.resume.clone())
+        (
+            Arc::new(state),
+            gate.gate.paused.clone(),
+            gate.gate.resume.clone(),
+        )
     }
 
     /// Pause removal on either side of the KV detach, outside `targets`.
@@ -166,8 +177,8 @@ impl PdKvState {
             .as_ref()
             .filter(|gate| gate.before_detach == before_detach)
         {
-            gate.paused.notify_one();
-            gate.resume.notified().await;
+            gate.gate.paused.notify_one();
+            gate.gate.resume.notified().await;
         }
     }
 
@@ -197,6 +208,8 @@ impl PdKvState {
             credit_gate: Mutex::new(()),
             #[cfg(all(test, feature = "cpu", feature = "ready"))]
             detach_gate: None,
+            #[cfg(all(test, feature = "cpu", feature = "ready"))]
+            source_retirement_gate: None,
         }
     }
 
@@ -425,15 +438,27 @@ impl PdKvState {
             policy.unregister_worker(url);
             targets.remove(url);
         }
+        #[cfg(all(test, feature = "cpu", feature = "ready"))]
+        if let Some(gate) = &self.source_retirement_gate {
+            gate.paused.notify_one();
+            gate.resume.notified().await;
+        }
+
         let base = removed.base_url();
-        let base_still_live = self.registry.as_ref().is_some_and(|registry| {
-            registry
-                .get_prefill_workers()
-                .iter()
-                .chain(registry.get_decode_workers().iter())
-                .any(|worker| worker.base_url() == base)
-        });
-        if !base_still_live {
+        if let Some(registry) = &self.registry {
+            // Discovery installs sources before taking `targets`. Fence the
+            // liveness check and retirement with worker registration instead.
+            registry.with_topology_lock(|| {
+                let base_still_live = registry
+                    .get_prefill_workers()
+                    .iter()
+                    .chain(registry.get_decode_workers().iter())
+                    .any(|worker| worker.base_url() == base);
+                if !base_still_live {
+                    self.supervisor.on_worker_removed(base);
+                }
+            });
+        } else {
             self.supervisor.on_worker_removed(base);
         }
     }
@@ -1275,8 +1300,7 @@ mod kv_input_tests {
             router.policy_registry.set_decode_policy(policy.clone());
             let gate = Arc::new(DetachGate {
                 before_detach,
-                paused: Default::default(),
-                resume: Default::default(),
+                gate: PauseGate::default(),
             });
             let mut state = PdKvState::new_with_statics(
                 router.client.clone(),
@@ -1314,7 +1338,7 @@ mod kv_input_tests {
                 let url = url.clone();
                 tokio::spawn(async move { router.remove_decode_server(&url).await })
             };
-            tokio::time::timeout(Duration::from_secs(3), gate.paused.notified())
+            tokio::time::timeout(Duration::from_secs(3), gate.gate.paused.notified())
                 .await
                 .expect("removal did not reach the detach gate");
             assert!(router.worker_registry.get_by_url(old.url()).is_none());
@@ -1337,7 +1361,7 @@ mod kv_input_tests {
                 target.revision
             };
 
-            gate.resume.notify_one();
+            gate.gate.resume.notify_one();
             removal.await.unwrap().unwrap();
             assert!(
                 decode_work(replacement.as_ref()).is_some(),
@@ -1354,6 +1378,64 @@ mod kv_input_tests {
                 HashMap::from([(replacement.model_id().to_owned(), 1)])
             );
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn worker_removal_preserves_replacement_source_before_target_binding() {
+        let (base, server) = models_server().await;
+        let url = format!("{base}/d");
+        let publisher = TestPublisher::new("kv/source-retirement");
+        let registry = Arc::new(WorkerRegistry::new());
+        let policy = Arc::new(KvAwarePolicy::default());
+        let gate = Arc::new(PauseGate::default());
+        let mut state = PdKvState::new_with_statics(
+            Client::new(),
+            HashMap::from([(url.clone(), publisher.static_source("m"))]),
+        );
+        state.registry = Some(registry.clone());
+        state.decode_policy = Some(policy.clone());
+        state.source_retirement_gate = Some(gate.clone());
+        let worker =
+            || -> Arc<dyn Worker> { Arc::new(BasicWorker::new(url.clone(), WorkerType::Decode)) };
+        registry.register(worker());
+        state.bind_refresh().await;
+        let old = state.supervisor.worker_registration(&url).unwrap();
+        assert!(old.provider.is_some());
+
+        let removed = registry.remove_by_url(&url).unwrap();
+        let mut removal = std::pin::pin!(state.unregister_worker(&removed, policy.as_ref()));
+        assert!(futures::poll!(&mut removal).is_pending());
+        gate.paused.notified().await;
+        let replacement = worker();
+        registry.register(replacement.clone());
+
+        // Let discovery publish while removal still holds `targets`, so the
+        // replacement cannot rely on having a target owner to protect its source.
+        let mut refresh = std::pin::pin!(state.bind_refresh());
+        let fresh = tokio::time::timeout(CONTROL_TIMEOUT, async {
+            loop {
+                assert!(futures::poll!(&mut refresh).is_pending());
+                if let Some(source) = state.supervisor.worker_registration(&url) {
+                    if source.revision != old.revision && source.provider.is_some() {
+                        break source;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("replacement source was not discovered");
+
+        gate.resume.notify_one();
+        removal.await;
+        let current = state.supervisor.worker_registration(&url).unwrap();
+        assert_eq!(current.revision, fresh.revision);
+        assert!(current.provider.is_some());
+        refresh.await;
+        let targets = state.targets.lock().await;
+        assert!(targets[replacement.url()].is_owned_by(&replacement));
+        assert_eq!(targets[replacement.url()].revision, fresh.revision);
         server.abort();
     }
 

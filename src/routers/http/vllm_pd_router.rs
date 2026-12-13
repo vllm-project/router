@@ -4273,6 +4273,8 @@ impl WorkerManagement for VllmPDRouter {
         // still-registered rank (e.g. a bare URL that only matched dp rank 0)
         // keeps its identity.
         self.evict_nixl_info_stale(worker_url);
+        self.grpc_frontend
+            .remove_worker_if_unused(self.worker_registry(), worker_url);
     }
 
     fn invalidate_worker_state(&self, worker: &dyn Worker) {
@@ -4280,6 +4282,13 @@ impl WorkerManagement for VllmPDRouter {
             // Called after a replacement is registered, so keep the new
             // instance's identity and drop only the retired one.
             self.evict_nixl_info_stale(worker.url());
+        }
+        if matches!(
+            worker.worker_type(),
+            WorkerType::Prefill { .. } | WorkerType::Decode
+        ) {
+            self.grpc_frontend
+                .remove_worker_if_unused(self.worker_registry(), worker.url());
         }
     }
 
@@ -4399,6 +4408,83 @@ mod tests {
                 resume.notify_one();
                 last.await.unwrap();
                 assert!(!router.grpc_frontend.has_test_channel(base));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn generic_grpc_removal_evicts_channel_only_after_last_rank() {
+        use crate::routers::router_manager::{RouterId, RouterManager};
+        use crate::server::{build_app_with_request_tracing, AppContext, AppState};
+
+        let base = "grpc://127.0.0.1:50051";
+        for managed in [false, true] {
+            let client = reqwest::Client::new();
+            let config = crate::config::RouterConfig::default();
+            let context = Arc::new(
+                AppContext::new(config.clone(), client.clone(), 64, None, vec![]).unwrap(),
+            );
+            let router = Arc::new(
+                VllmPDRouter::new(vec![], vec![], None, &context)
+                    .await
+                    .unwrap(),
+            );
+            let manager = managed.then(|| {
+                let manager = Arc::new(RouterManager::new(
+                    config,
+                    client,
+                    context.worker_registry.clone(),
+                    context.policy_registry.clone(),
+                ));
+                manager.register_router(RouterId::new("pd".into()), router.clone());
+                manager
+            });
+            let app = build_app_with_request_tracing(
+                Arc::new(AppState {
+                    router: router.clone(),
+                    context: context.clone(),
+                    concurrency_queue_tx: None,
+                    router_manager: manager,
+                }),
+                1024 * 1024,
+                vec![],
+                vec![],
+                false,
+                false,
+            );
+            let ranks = [0, 1].map(|rank| {
+                let worker = Arc::new(crate::core::DPAwareWorker::new(
+                    base.into(),
+                    rank,
+                    2,
+                    WorkerType::Decode,
+                ));
+                context.worker_registry.register(worker.clone());
+                context
+                    .policy_registry
+                    .on_worker_added(worker.model_id(), None);
+                worker
+            });
+            router.grpc_frontend.seed_test_channel(base);
+            for (rank, worker) in ranks.iter().enumerate() {
+                let encoded: String =
+                    url::form_urlencoded::byte_serialize(worker.url().as_bytes()).collect();
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::delete(format!("/workers/{encoded}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(context.worker_registry.get_by_url(worker.url()).is_none());
+                assert_eq!(
+                    router.grpc_frontend.has_test_channel(base),
+                    rank == 0,
+                    "managed={managed}, removed rank={rank}"
+                );
             }
         }
     }
