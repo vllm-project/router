@@ -3240,11 +3240,22 @@ impl Router {
         mut after_rank_removal: impl FnMut(),
     ) -> bool {
         let mut removed_workers = Vec::new();
-        if self.intra_node_data_parallel_size > 1 {
-            let worker_url_prefix = format!("{}@", worker_url);
+        let expanded = self.intra_node_data_parallel_size > 1;
+        if let Some(removed) = self.remove_and_notify(worker_url, |worker| {
+            !expanded || worker.worker_type().is_consumer()
+        }) {
+            info!("Removed worker: {}", removed.url());
+            removed_workers.push(removed);
+        } else if expanded && !worker_url.contains('@') {
+            let worker_url_prefix = format!("{worker_url}@");
             for worker in self.worker_registry.get_all() {
                 if worker.worker_type().is_consumer()
-                    && worker.url().starts_with(&worker_url_prefix)
+                    && worker
+                        .url()
+                        .strip_prefix(&worker_url_prefix)
+                        .is_some_and(|rank| {
+                            !rank.is_empty() && rank.bytes().all(|byte| byte.is_ascii_digit())
+                        })
                 {
                     if let Some(removed) = self.remove_and_notify(worker.url(), |current| {
                         std::ptr::addr_eq(current, worker.as_ref())
@@ -3255,10 +3266,8 @@ impl Router {
                     }
                 }
             }
-        } else if let Some(removed) = self.remove_and_notify(worker_url, |_| true) {
-            info!("Removed worker: {}", removed.url());
-            removed_workers.push(removed);
-        } else {
+        }
+        if removed_workers.is_empty() {
             warn!("Worker {} not found, skipping removal", worker_url);
         }
 
@@ -7259,6 +7268,82 @@ mod tests {
     #[test]
     fn dp_remove_worker_clears_cache_aware_placement_and_last_policy() {
         check_remove_worker_clears_cache_aware_placement_and_last_policy(2);
+    }
+
+    #[tokio::test]
+    async fn regular_dp_delete_accepts_listed_rank_url() {
+        use crate::server::{build_app_with_request_tracing, AppContext, AppState};
+        use tower::ServiceExt;
+
+        let base = "http://worker:8000";
+        let context =
+            Arc::new(AppContext::new(Default::default(), Client::new(), 64, None, vec![]).unwrap());
+        let mut router = create_test_regular_router();
+        router.worker_registry = context.worker_registry.clone();
+        router.policy_registry = context.policy_registry.clone();
+        router.intra_node_data_parallel_size = 2;
+        for rank in 0..2 {
+            router.worker_registry.register_with_notification(
+                Arc::new(crate::core::DPAwareWorker::new(
+                    base.into(),
+                    rank,
+                    2,
+                    WorkerType::Regular,
+                )),
+                |worker, previous| {
+                    router
+                        .policy_registry
+                        .notify_consumer_registered(worker, previous, None)
+                },
+            );
+        }
+        let app = build_app_with_request_tracing(
+            Arc::new(AppState {
+                router: Arc::new(router),
+                context: context.clone(),
+                concurrency_queue_tx: None,
+                router_manager: None,
+            }),
+            1024 * 1024,
+            vec![],
+            vec![],
+            false,
+            false,
+        );
+        let listed = app
+            .clone()
+            .oneshot(Request::get("/workers").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed: serde_json::Value =
+            serde_json::from_slice(&to_bytes(listed.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let expected = format!("{base}@0");
+        let rank = listed["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|worker| worker["url"].as_str())
+            .find(|url| *url == expected.as_str())
+            .expect("rank 0 must be listed");
+        let delete = |url: &str| {
+            let encoded: String = url::form_urlencoded::byte_serialize(url.as_bytes()).collect();
+            app.clone().oneshot(
+                Request::delete(format!("/workers/{encoded}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        assert_eq!(delete(rank).await.unwrap().status(), StatusCode::OK);
+        assert!(context.worker_registry.get_by_url(rank).is_none());
+        assert!(context
+            .worker_registry
+            .get_by_url(&format!("{base}@1"))
+            .is_some());
+        assert_eq!(delete(rank).await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(delete(base).await.unwrap().status(), StatusCode::OK);
+        assert!(context.worker_registry.get_all().is_empty());
     }
 
     #[tokio::test]

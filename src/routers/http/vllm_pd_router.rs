@@ -1101,40 +1101,38 @@ impl VllmPDRouter {
 
     fn evict_nixl_ranks_stale(&self, base_url: &str, only_rank: Option<usize>) {
         self.before_nixl_eviction();
+        self.evict_matching_nixl_ranks_stale(base_url, |rank| {
+            only_rank.is_none_or(|only| rank == only)
+        });
+        self.after_nixl_eviction();
+    }
+
+    fn evict_matching_nixl_ranks_stale(
+        &self,
+        base_url: &str,
+        matches_rank: impl Fn(usize) -> bool,
+    ) {
         let mut info = self.nixl_prefill_info.write().unwrap();
         if let Some(per_rank) = info.get_mut(base_url) {
-            let ranks: Vec<usize> = match only_rank {
-                Some(rank) => vec![rank],
-                None => per_rank.keys().copied().collect(),
-            };
-            for rank in ranks {
-                // Keep exactly the entry the read path would accept. Using
-                // `owner.url()` to re-read the registry handles both
-                // BasicWorker (rank=None) and DPAwareWorker (`@rank`) without
-                // reconstructing the URL from (base, rank).
-                let keep = per_rank
-                    .get(&rank)
-                    .is_some_and(|cached| match &cached.owner {
-                        NixlIdentityOwner::Worker(owner) => owner.upgrade().is_some_and(|owner| {
-                            self.pd_router
-                                .worker_registry
-                                .get_by_url(owner.url())
-                                .is_some_and(|current| Arc::ptr_eq(&current, &owner))
-                        }),
-                        // Discovery identities are URL-scoped and refreshed by
-                        // the backend response; removal clears them by design.
-                        NixlIdentityOwner::Discovery => false,
-                    });
-                if !keep {
-                    per_rank.remove(&rank);
+            per_rank.retain(|&rank, cached| {
+                if !matches_rank(rank) {
+                    return true;
                 }
-            }
+                // Keep a replacement that has already published its identity.
+                match &cached.owner {
+                    NixlIdentityOwner::Worker(owner) => owner.upgrade().is_some_and(|owner| {
+                        self.worker_registry()
+                            .get_by_url(owner.url())
+                            .is_some_and(|current| Arc::ptr_eq(&current, &owner))
+                    }),
+                    // Discovery entries have no per-registration owner.
+                    NixlIdentityOwner::Discovery => false,
+                }
+            });
             if per_rank.is_empty() {
                 info.remove(base_url);
             }
         }
-        drop(info);
-        self.after_nixl_eviction();
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -4272,15 +4270,54 @@ impl WorkerManagement for VllmPDRouter {
     }
 
     async fn remove_worker(&self, worker_url: &str) -> bool {
-        let removed = self.pd_router.remove_worker(worker_url).await;
+        let removed = self.pd_router.remove_worker_registrations(worker_url);
+        self.invalidate_worker_removal(worker_url, &removed);
         for worker in &removed {
-            self.invalidate_worker_state(worker.as_ref());
+            self.retire_pd_worker(worker).await;
+            info!("Removed worker: {}", worker.url());
         }
         !removed.is_empty()
     }
 
     async fn retire_pd_worker(&self, worker: &Arc<dyn Worker>) {
         self.pd_router.finish_pd_worker_removal(worker).await;
+    }
+
+    fn invalidate_worker_removal(&self, _url: &str, removed: &[Arc<dyn Worker>]) {
+        let mut removed_by_base = HashMap::<String, Vec<usize>>::new();
+        for worker in removed {
+            let (base, rank) = dp_utils::parse_worker_url(worker.url());
+            match worker.worker_type() {
+                WorkerType::Prefill { .. } => removed_by_base
+                    .entry(base)
+                    .or_default()
+                    .push(rank.unwrap_or(0)),
+                WorkerType::Decode => {
+                    removed_by_base.entry(base).or_default();
+                }
+                WorkerType::Regular => {}
+            }
+        }
+        let registry = self.worker_registry();
+        for (base, removed_prefill_ranks) in removed_by_base {
+            self.before_nixl_eviction();
+            registry.with_topology_lock(|| {
+                let base_still_live = registry
+                    .get_prefill_workers()
+                    .into_iter()
+                    .chain(registry.get_decode_workers())
+                    .any(|worker| dp_utils::parse_worker_url(worker.url()).0 == base);
+                // An exact match for a bare URL can leave expanded ranks live.
+                // Sweep orphan discovery entries only when the base is empty.
+                if !base_still_live || !removed_prefill_ranks.is_empty() {
+                    self.evict_matching_nixl_ranks_stale(&base, |rank| {
+                        !base_still_live || removed_prefill_ranks.contains(&rank)
+                    });
+                }
+            });
+            self.after_nixl_eviction();
+            self.grpc_frontend.remove_worker_if_unused(registry, &base);
+        }
     }
 
     fn invalidate_worker_state(&self, worker: &dyn Worker) {
@@ -4417,6 +4454,52 @@ mod tests {
                 assert!(!router.grpc_frontend.has_test_channel(base));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn generic_pd_removal_invalidates_before_kv_detach() {
+        let base = "grpc://127.0.0.1:50051";
+        let mut router = test_vllm_pd_router().await;
+        router
+            .policy_registry
+            .set_prefill_policy(Arc::new(crate::policies::KvAwarePolicy::default()));
+        let (state, paused, resume) =
+            super::super::pd_kv_state::PdKvState::pause_before_detach_for_test(
+                router.http_client.clone(),
+            );
+        router.pd_router.kv_state = Some(state);
+        let worker = || -> Arc<dyn Worker> {
+            Arc::new(DPAwareWorker::new(
+                base.into(),
+                0,
+                2,
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ))
+        };
+        router.worker_registry().register(worker());
+        router.grpc_frontend.seed_test_channel(base);
+        for rank in [0, 1] {
+            router.store_nixl_info(base, Some(rank), IgwNixlFixture::identity(rank), None);
+        }
+        let mut removal = std::pin::pin!(router.remove_worker(base));
+        assert!(futures::poll!(&mut removal).is_pending());
+        paused.notified().await;
+        assert!(!router.grpc_frontend.has_test_channel(base));
+        assert!(
+            router.get_nixl_info(base, None).is_none(),
+            "bare deletion must also clear orphan discovery ranks"
+        );
+
+        router.worker_registry().register(worker());
+        router.grpc_frontend.seed_test_channel(base);
+        let identity = IgwNixlFixture::identity(2);
+        router.store_nixl_info(base, Some(0), identity.clone(), None);
+        resume.notify_one();
+        assert!(removal.await);
+        assert_eq!(router.get_nixl_info(base, Some(0)), Some(identity));
+        assert!(router.grpc_frontend.has_test_channel(base));
     }
 
     #[tokio::test]
@@ -4937,6 +5020,7 @@ mod tests {
                         pd.store_nixl_info(&base, Some(rank), IgwNixlFixture::identity(rank), None);
                     }
                 }
+                pd.store_nixl_info(&base, Some(3), IgwNixlFixture::identity(3), None);
                 let policy = Arc::new(crate::policies::KvAwarePolicy::default());
                 context.policy_registry.set_decode_policy(policy.clone());
                 let kv = super::super::pd_kv_state::PdKvState::bind_decode_source_for_test(
@@ -4999,12 +5083,42 @@ mod tests {
                 };
                 assert_eq!(remove(&rank).await.unwrap().status(), not_found);
                 assert!(pd.get_nixl_info(&base, Some(0)).is_some());
+                // A bare worker can coexist with expanded ranks when DP grows.
+                // The first base DELETE matches that registration exactly.
+                let bare = Arc::new(BasicWorker::new(
+                    base.clone(),
+                    WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                ));
+                context
+                    .worker_registry
+                    .register_with_notification(bare, |worker, previous| {
+                        context
+                            .policy_registry
+                            .notify_consumer_registered(worker, previous, None);
+                    });
+                pd.store_nixl_info(&base, Some(2), IgwNixlFixture::identity(2), None);
+                assert_eq!(remove(&base).await.unwrap().status(), StatusCode::OK);
+                assert!(context.worker_registry.get_by_url(&base).is_none());
+                assert!(context
+                    .worker_registry
+                    .get_by_url(&format!("{base}@2"))
+                    .is_some());
+                assert!(pd.get_nixl_info(&base, Some(0)).is_none());
+                assert_eq!(
+                    pd.get_nixl_info(&base, Some(2)),
+                    Some(IgwNixlFixture::identity(2))
+                );
+                assert!(pd.get_nixl_info(&base, Some(3)).is_some());
+                assert!(kv.has_source_for_test(&base));
+
                 assert_eq!(remove(&base).await.unwrap().status(), StatusCode::OK);
                 assert!(context.worker_registry.get_all().is_empty());
                 assert!(context.policy_registry.get_worker_counts().is_empty());
                 assert!(!kv.has_target_for_test(&format!("{base}@2")).await);
                 assert!(!kv.has_source_for_test(&base));
-                assert!(pd.get_nixl_info(&base, Some(0)).is_none());
+                assert!(pd.get_nixl_info(&base, None).is_none());
                 assert_eq!(remove(&base).await.unwrap().status(), not_found);
             }
         }

@@ -341,6 +341,14 @@ impl PdKvState {
         } else {
             bases.clone()
         };
+        let is_replaced = |worker: &Arc<dyn Worker>| {
+            let stage = usize::from(worker.worker_type() == crate::core::WorkerType::Decode);
+            pools[stage].1.is_some()
+                && source_owners
+                    .get(worker.base_url())
+                    .and_then(|owners| owners.get(worker.url()))
+                    .is_some_and(|owner| !owner.ptr_eq(&Arc::downgrade(worker)))
+        };
         let registrations = self
             .supervisor
             .refresh_pd_workers(
@@ -348,17 +356,24 @@ impl PdKvState {
                 &plain_only,
                 &prefill_bases,
                 self.registry.as_deref(),
+                is_replaced,
             )
             .await;
-        // A rank can disappear while a sibling keeps the base source alive.
-        // Keep its last owner until the whole source goes away so re-adding it
-        // cannot adopt the old rank's warm index.
-        source_owners.retain(|base, _| bases.contains(base));
 
         let mut targets = self.targets.lock().await;
         // Checking ownership and writing the URL-keyed policy binding must be
         // atomic with registry replacement. Source discovery stays outside the lock.
         let mut apply = || {
+            // A probe may finish after its base disappeared or changed owners.
+            // Retire that source before binding any surviving sibling ranks.
+            let current_bases = self.registry.as_ref().map(|registry| {
+                let current =
+                    KvIndexSupervisor::current_pd_source_bases(registry, &bases, &is_replaced);
+                for base in bases.difference(&current) {
+                    self.supervisor.on_worker_removed(base);
+                }
+                current
+            });
             // A source probe may outlive the worker it started for.
             let is_current = |worker: &Arc<dyn Worker>| {
                 self.registry.as_ref().is_none_or(|registry| {
@@ -371,17 +386,12 @@ impl PdKvState {
                 let (workers, policy) = pools[usize::from(target.decode)];
                 if let Some(policy) = policy {
                     let still_registered = match &self.registry {
-                        Some(registry) => registry.get_by_url(url).is_some_and(|worker| {
-                            if target.decode {
-                                worker.worker_type() == crate::core::WorkerType::Decode
-                            } else {
-                                matches!(
-                                    worker.worker_type(),
-                                    crate::core::WorkerType::Prefill { .. }
-                                )
-                            }
-                        }),
-                        None => workers.iter().any(|worker| worker.url() == url),
+                        Some(registry) => registry
+                            .get_by_url(url)
+                            .is_some_and(|worker| target.is_owned_by(&worker)),
+                        None => workers
+                            .iter()
+                            .any(|worker| worker.url() == url && target.is_owned_by(worker)),
                     };
                     if still_registered {
                         return true;
@@ -393,7 +403,11 @@ impl PdKvState {
             for (stage, (workers, policy)) in pools.into_iter().enumerate() {
                 let Some(policy) = policy else { continue };
                 for worker in workers.iter().filter(|worker| is_current(worker)) {
-                    let registration = registrations.get(worker.base_url());
+                    let registration = current_bases
+                        .as_ref()
+                        .is_none_or(|bases| bases.contains(worker.base_url()))
+                        .then(|| registrations.get(worker.base_url()))
+                        .flatten();
                     let revision = registration.map_or(0, |registration| registration.revision);
                     let decode = stage == 1;
                     if targets.get(worker.url()).is_some_and(|target| {
@@ -427,6 +441,10 @@ impl PdKvState {
         } else {
             apply();
         }
+        // A rank can disappear while a sibling keeps the base source alive.
+        // Keep its last owner until the whole source goes away so re-adding it
+        // cannot adopt the old rank's warm index.
+        source_owners.retain(|base, _| bases.contains(base));
     }
 
     /// Each remaining Decode candidate needs both an eligible model and a
@@ -1689,9 +1707,73 @@ pub(super) mod kv_input_tests {
                 &HashSet::new(),
                 &HashSet::new(),
                 Some(&registry),
+                |_| false,
             )
             .await;
         assert!(!registrations.contains_key(url));
+    }
+
+    #[tokio::test]
+    async fn stale_snapshot_retires_installed_source_and_target() {
+        use axum::{routing::get, Json, Router};
+
+        let app = Router::new().route(
+            "/v1/models",
+            get(|| async { Json(json!({"data":[{"id":"m","parent":null}]})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let publisher = TestPublisher::new("kv/stale-snapshot");
+        let policy = Arc::new(KvAwarePolicy::default());
+
+        for replace in [false, true] {
+            let registry = Arc::new(WorkerRegistry::new());
+            let worker = || -> Arc<dyn Worker> {
+                Arc::new(BasicWorker::new(base.clone(), WorkerType::Decode))
+            };
+            let old = worker();
+            registry.register(old.clone());
+            let state = PdKvState::bind_decode_source_for_test(
+                registry.clone(),
+                policy.clone(),
+                base.clone(),
+                publisher.static_source("m"),
+            )
+            .await;
+            assert!(state.has_source_for_test(&base));
+            assert!(state.has_target_for_test(&base).await);
+            let snapshot = registry.get_decode_workers();
+
+            // Registry mutation wins after the snapshot but before source reconciliation.
+            // Async detach has not run yet.
+            registry.remove_by_url(&base).unwrap();
+            let replacement = replace.then(|| {
+                let new = worker();
+                registry.register(new.clone());
+                new
+            });
+            state
+                .bind_pools(
+                    [(&[], None), (&snapshot, Some(policy.as_ref()))],
+                    &mut *state.source_owners.lock().await,
+                )
+                .await;
+            assert!(!state.has_source_for_test(&base));
+            assert!(!state.has_target_for_test(&base).await);
+            if let Some(new) = replacement {
+                state.bind_refresh().await;
+                assert!(state.has_source_for_test(&base));
+                assert!(state
+                    .targets
+                    .lock()
+                    .await
+                    .get(&base)
+                    .unwrap()
+                    .is_owned_by(&new));
+            }
+        }
+        server.abort();
     }
 
     async fn check_worker_removal_during_probe(replace: bool) {

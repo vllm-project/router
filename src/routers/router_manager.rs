@@ -397,8 +397,12 @@ impl RouterManager {
                         }
                         self.policy_registry.notify_consumer_removed(worker);
                     });
+            if !removed.is_empty() {
+                for router in self.routers.iter() {
+                    router.value().invalidate_worker_removal(url, &removed);
+                }
+            }
             for worker in &removed {
-                self.invalidate_child_worker_state(worker.as_ref());
                 if worker.worker_type() == WorkerType::Regular {
                     let regular = self
                         .routers

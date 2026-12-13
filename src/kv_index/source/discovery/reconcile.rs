@@ -153,8 +153,34 @@ impl KvIndexSupervisor {
         plain_only: &HashSet<String>,
         prefill_bases: &HashSet<String>,
     ) -> HashMap<String, WorkerRegistration> {
-        self.refresh_pd_workers(bases, plain_only, prefill_bases, None)
+        self.refresh_pd_workers(bases, plain_only, prefill_bases, None, |_| false)
             .await
+    }
+
+    /// Restrict a refresh snapshot to bases that are still live and have not
+    /// changed worker incarnation. Callers hold the registry topology lock.
+    pub(crate) fn current_pd_source_bases(
+        registry: &WorkerRegistry,
+        bases: &HashSet<String>,
+        is_replaced: &impl Fn(&Arc<dyn Worker>) -> bool,
+    ) -> HashSet<String> {
+        let mut live = HashSet::new();
+        let mut replaced = HashSet::new();
+        for worker in registry
+            .get_prefill_workers()
+            .into_iter()
+            .chain(registry.get_decode_workers())
+        {
+            if bases.contains(worker.base_url()) {
+                if is_replaced(&worker) {
+                    replaced.insert(worker.base_url().to_owned());
+                } else {
+                    live.insert(worker.base_url().to_owned());
+                }
+            }
+        }
+        live.retain(|base| !replaced.contains(base));
+        live
     }
 
     /// Reconcile P/D sources outside the request path.
@@ -164,28 +190,26 @@ impl KvIndexSupervisor {
         plain_only: &HashSet<String>,
         prefill_bases: &HashSet<String>,
         registry: Option<&WorkerRegistry>,
+        is_replaced: impl Fn(&Arc<dyn Worker>) -> bool,
     ) -> HashMap<String, WorkerRegistration> {
         let _refresh = self.refresh_lock.lock().await;
-        let removed: Vec<_> = self
-            .lifecycles
-            .lock()
-            .iter()
-            .filter(|(base, lifecycle)| {
-                !bases.contains(*base)
-                    || (plain_only.contains(*base)
-                        && lifecycle
-                            .state
-                            .lock()
-                            .descriptor
-                            .as_ref()
-                            .is_some_and(super::probe::WorkerDescriptor::has_nonplain_layout))
-            })
-            .map(|(base, _)| base.clone())
-            .collect();
-        for base in removed {
-            self.on_worker_removed(&base);
-        }
-        let stage_probes = |bases: &HashSet<String>| {
+        let reconcile = |bases: &HashSet<String>| {
+            let removed: Vec<_> =
+                self.lifecycles
+                    .lock()
+                    .iter()
+                    .filter(|(base, lifecycle)| {
+                        !bases.contains(*base)
+                            || (plain_only.contains(*base)
+                                && lifecycle.state.lock().descriptor.as_ref().is_some_and(
+                                    super::probe::WorkerDescriptor::has_nonplain_layout,
+                                ))
+                    })
+                    .map(|(base, _)| base.clone())
+                    .collect();
+            for base in removed {
+                self.on_worker_removed(&base);
+            }
             let workers = self.installed.workers.lock();
             bases
                 .iter()
@@ -202,21 +226,17 @@ impl KvIndexSupervisor {
                 })
                 .collect()
         };
-        // A removal may win after P/D takes its snapshot but before this
-        // refresh allocates a lifecycle. Stage only live bases under the same
-        // topology lock as retirement; probes themselves stay outside it.
+        // Reconcile removal and stage probes against the same live topology.
+        // A stale snapshot must neither retain nor allocate a source.
         let refresh = match registry {
             Some(registry) => registry.with_topology_lock(|| {
-                let live_bases = registry
-                    .get_prefill_workers()
-                    .into_iter()
-                    .chain(registry.get_decode_workers())
-                    .filter(|worker| bases.contains(worker.base_url()))
-                    .map(|worker| worker.base_url().to_owned())
-                    .collect();
-                stage_probes(&live_bases)
+                reconcile(&Self::current_pd_source_bases(
+                    registry,
+                    bases,
+                    &is_replaced,
+                ))
             }),
-            None => stage_probes(bases),
+            None => reconcile(bases),
         };
         self.refresh_registrations(refresh, plain_only, prefill_bases)
             .await;

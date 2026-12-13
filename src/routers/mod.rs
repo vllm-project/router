@@ -39,6 +39,17 @@ pub trait WorkerManagement: Send + Sync {
     /// shared registry owner. Must not mutate registry membership or counts.
     fn invalidate_worker_state(&self, _worker: &dyn crate::core::Worker) {}
 
+    /// Invalidate a completed generic removal before awaiting worker retirement.
+    fn invalidate_worker_removal(
+        &self,
+        _url: &str,
+        removed: &[std::sync::Arc<dyn crate::core::Worker>],
+    ) {
+        for worker in removed {
+            self.invalidate_worker_state(worker.as_ref());
+        }
+    }
+
     /// Retire P/D KV state after the shared registry owner has removed a worker.
     async fn retire_pd_worker(&self, _worker: &std::sync::Arc<dyn crate::core::Worker>) {}
 

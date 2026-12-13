@@ -1503,12 +1503,15 @@ impl PdRouterBase {
         )
     }
 
+    pub(super) fn remove_worker_registrations(&self, worker_url: &str) -> Vec<Arc<dyn Worker>> {
+        self.worker_registry
+            .remove_worker_group_with_notification(worker_url, |worker| {
+                self.policy_registry.notify_consumer_removed(worker);
+            })
+    }
+
     pub async fn remove_worker(&self, worker_url: &str) -> Vec<Arc<dyn Worker>> {
-        let removed =
-            self.worker_registry
-                .remove_worker_group_with_notification(worker_url, |worker| {
-                    self.policy_registry.notify_consumer_removed(worker);
-                });
+        let removed = self.remove_worker_registrations(worker_url);
         for worker in &removed {
             self.finish_pd_worker_removal(worker).await;
             info!("Removed worker: {}", worker.url());
