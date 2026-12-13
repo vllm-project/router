@@ -447,6 +447,7 @@ struct PreparedDomain {
 pub(in crate::kv_index) struct PoolPages {
     pub(in crate::kv_index) chunks: Vec<PageTiers<'static>>,
     pub(in crate::kv_index) snapshot: PlacementSnapshot,
+    pub(in crate::kv_index) endpoints: SmallVec<[(Arc<SourceBinding>, [u64; 2]); 1]>,
 }
 
 impl<'a> RequestHashCache<'a> {
@@ -545,7 +546,7 @@ impl<'a> RequestHashCache<'a> {
         binding: &SourceBinding,
         adapter: Option<(&str, &str)>,
         source: &crate::kv_index::source::events::mooncake_store::PoolSource,
-    ) -> Option<(usize, &PoolPages)> {
+    ) -> Option<(usize, &mut PoolPages)> {
         let single_target = self.single_target;
         let (keys, domain) = self.prepared_pages(tokens, &binding.keys, adapter, &binding.index);
         let key_count = keys.len();
@@ -571,6 +572,7 @@ impl<'a> RequestHashCache<'a> {
                     .with_source_snapshot(&source.owner.target(), |view| {
                         let state = view.stream(&source.owner)?;
                         state.visible().then(|| PoolPages {
+                            endpoints: SmallVec::new(),
                             chunks: view
                                 .hash_page_runs(
                                     &source.owner,

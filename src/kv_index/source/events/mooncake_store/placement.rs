@@ -1,6 +1,7 @@
 //! Verify Store object layouts and project their residency into routing matches.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use crate::kv_index::layout::{GroupRule, PoolAccess};
 use crate::kv_index::routing_provider::WorkerLayoutGrant;
@@ -105,7 +106,7 @@ impl SourceBinding {
 
     /// Project Store objects to verified restore endpoints for each cache group.
     pub(in crate::kv_index) fn pool_matches<'a>(
-        &self,
+        self: &Arc<Self>,
         tokens: &'a [u32],
         block_size: u32,
         namespace: Option<&str>,
@@ -146,15 +147,8 @@ impl SourceBinding {
             let Some((key_count, pool)) = cache.pool_pages(tokens, self, adapter, source) else {
                 continue;
             };
-            let fine_grained =
-                self.partial_hash_hits && self.supports_partial_store_restore(&source.access);
-            let (mut ram_end, mut disk_end) = (0, 0);
-            // Compare a RAM-only restore with a disk-assisted restore. A pool
-            // page in RAM can satisfy a chunk in either plan.
-            for (tier, end) in [
-                (StorageTier::External, &mut ram_end),
-                (StorageTier::Disk, &mut disk_end),
-            ] {
+            // Cache token endpoints, including misses. Rank leases and proofs stay local.
+            let project = |tier, fine_grained: bool| {
                 let pages = self
                     .groups
                     .iter()
@@ -210,9 +204,24 @@ impl SourceBinding {
                         }
                     })
                     .collect::<Vec<_>>();
-                let (tokens, _) = self.credit_for_pages(&pages, cap, self.replay_tokens);
-                *end = u32::try_from(tokens / u64::from(block_size)).unwrap_or_default();
-            }
+                self.credit_for_pages(&pages, cap, self.replay_tokens).0
+            };
+            let ends = if let Some((_, ends)) = pool
+                .endpoints
+                .iter()
+                .find(|(layout, _)| self.same_restore_layout(layout))
+            {
+                *ends
+            } else {
+                let fine_grained =
+                    self.partial_hash_hits && self.supports_partial_store_restore(&source.access);
+                let ends = [StorageTier::External, StorageTier::Disk]
+                    .map(|tier| project(tier, fine_grained));
+                pool.endpoints.push((self.clone(), ends));
+                ends
+            };
+            let [ram_end, mut disk_end] = ends
+                .map(|tokens| u32::try_from(tokens / u64::from(block_size)).unwrap_or_default());
             // A disk-assisted restore can use the same pool's RAM prefix.
             if source.access.allow_mixed_media && ram_end != 0 {
                 if disk_end > ram_end {

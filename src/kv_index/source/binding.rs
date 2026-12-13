@@ -707,6 +707,19 @@ impl SourceBinding {
         Some((if tier.is_some() { credited } else { 0 }, tier, snapshot))
     }
 
+    /// The request cache already separates prompts, hash generators and pools.
+    /// Compare only the remaining inputs to reusable_prompt_cap and credit_for_pages.
+    pub(in crate::kv_index) fn same_restore_layout(&self, other: &Self) -> bool {
+        self.groups == other.groups
+            && self.prefill_backoff == other.prefill_backoff
+            && self.replay_tokens == other.replay_tokens
+            && self.tail_drop_group == other.tail_drop_group
+            && self.partial_hash_hits == other.partial_hash_hits
+            && self.aligned_tail_drop == other.aligned_tail_drop
+            && self.tail_proof_within_cap == other.tail_proof_within_cap
+            && self.dense_lookups == other.dense_lookups
+    }
+
     pub(in crate::kv_index) fn credit_for_pages(
         &self,
         pages: &[PageTiers<'_>],

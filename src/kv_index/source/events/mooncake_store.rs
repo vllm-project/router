@@ -676,6 +676,7 @@ mod tests {
         )
         .with_shared_index(index)
         .with_pool_access(pool);
+        let binding = Arc::new(binding);
         const PROMPT: [u32; 17] = [7; 17];
         let hash = binding.keys.generate_block_keys(&PROMPT)[0];
         let key = format!(
@@ -832,7 +833,7 @@ mod tests {
 
         adapter.apply(1, [store()]);
         let pool = adapter.register(layout, index, None, 32, None).unwrap();
-        let binding = binding.with_pool_access(pool);
+        let binding = Arc::new(binding.with_pool_access(pool));
         let query = || {
             let mut cache = RequestHashCache::default();
             cache.allow_pool = true;
@@ -915,6 +916,8 @@ mod tests {
 
     #[test]
     fn mooncake_capacity_preserves_coverage_and_removals_revoke_request_memo() {
+        use crate::kv_index::source::binding::SourceLease;
+
         let index = Arc::new(KvBlockIndexer::new());
         let mut layout = access(16);
         layout.groups[0].object_prefixes.truncate(1);
@@ -933,8 +936,9 @@ mod tests {
             .with_shared_index(index.clone())
             .with_pool_access(pool.clone())
         };
-        let first = make_binding("a");
-        let second = make_binding("b");
+        let lease = SourceLease::new(Arc::new(AtomicBool::new(true)));
+        let first = Arc::new(make_binding("a").with_source_binding(lease.clone()));
+        let second = Arc::new(make_binding("b"));
         let prompt = [7; 17];
         let other = [8; 17];
         let hash = first.keys.generate_block_keys(&prompt)[0];
@@ -950,18 +954,32 @@ mod tests {
 
         let mut cache = RequestHashCache::default();
         cache.allow_pool = true;
-        let first_pages = cache.pool_pages(&prompt, &first, None, &pool).unwrap().1 as *const _;
-        let second_pages = cache.pool_pages(&prompt, &second, None, &pool).unwrap().1 as *const _;
-        assert_eq!(first_pages, second_pages);
-        assert_eq!(
-            second.pool_matches(&prompt, 16, None, &mut cache).0.hits[0].segments,
-            [(0, 1)]
-        );
-        assert!(second
-            .pool_matches(&other, 16, None, &mut cache)
-            .0
-            .hits
-            .is_empty());
+        let mut proofs = Vec::new();
+        for rank in [&first, &second] {
+            let (hit, proof) = rank.pool_matches(&prompt, 16, None, &mut cache);
+            assert_eq!(hit.hits[0].segments, [(0, 1)]);
+            assert_eq!(hit.hits[0].target, rank.target);
+            assert_eq!(proof.len(), 1);
+            proofs.extend(proof);
+            assert!(rank
+                .pool_matches(&other, 16, None, &mut cache)
+                .0
+                .hits
+                .is_empty());
+        }
+        for tokens in [&prompt, &other] {
+            let (_, pages) = cache.pool_pages(tokens, &second, None, &pool).unwrap();
+            assert_eq!(pages.endpoints.len(), 1);
+        }
+
+        // The same pages need a different projection for speculative decoding.
+        let mut speculative = make_binding("c");
+        speculative.tail_drop_group = Some(0);
+        let (miss, proof) = Arc::new(speculative).pool_matches(&prompt, 16, None, &mut cache);
+        assert!(miss.hits.is_empty() && proof.is_empty());
+        lease.fence_hash();
+        assert!(proofs[0].is_revoked());
+        assert!(!proofs[1].is_revoked());
 
         adapter.apply(
             2,
@@ -971,6 +989,7 @@ mod tests {
             ],
         );
         assert!(cache.pool_pages(&prompt, &second, None, &pool).is_none());
+        assert!(proofs[1].is_revoked());
         let mut fresh = RequestHashCache::default();
         fresh.allow_pool = true;
         assert_eq!(
@@ -1003,6 +1022,7 @@ mod tests {
         .with_shared_index(index)
         .with_pool_access(pool)
         .with_pool_access(disk_only_pool);
+        let binding = Arc::new(binding);
         let prompt = [7; 65];
         let keys = binding.keys.generate_block_keys(&prompt);
         adapter.apply(
@@ -1070,7 +1090,7 @@ mod tests {
         let pool = adapter
             .register(layout, binding.index.clone(), None, 32, None)
             .unwrap();
-        let binding = binding.with_pool_access(pool);
+        let binding = Arc::new(binding.with_pool_access(pool));
         let prompt = [7; 49];
         let keys = binding.keys.generate_block_keys(&prompt);
         adapter.apply(
@@ -1115,6 +1135,7 @@ mod tests {
         .unwrap()
         .with_shared_index(index)
         .with_pool_access(source.clone());
+        let binding = Arc::new(binding);
         const PROMPT: [u32; 33] = [7; 33];
         let keys = binding.keys.generate_block_keys(&PROMPT);
         let grant = WorkerLayoutGrant {
@@ -1257,6 +1278,7 @@ mod tests {
         .unwrap()
         .with_shared_index(index)
         .with_pool_access(source);
+        let binding = Arc::new(binding);
         const PROMPT: [u32; 33] = [9; 33];
         let hashes = binding.keys.generate_block_keys(&PROMPT);
         let query = || {
@@ -1311,7 +1333,7 @@ mod tests {
         let source = adapter
             .register(layout, index.clone(), None, 32, None)
             .unwrap();
-        let mut binding = SourceBinding::new(
+        let binding = SourceBinding::new(
             RoutableTarget {
                 instance_id: "hybrid".into(),
                 dp_rank: 0,
@@ -1324,6 +1346,7 @@ mod tests {
         .unwrap()
         .with_shared_index(index)
         .with_pool_access(source);
+        let mut binding = Arc::new(binding);
 
         const PROMPT: [u32; 113] = [9; 113];
         let hashes = binding.keys.generate_block_keys(&PROMPT);
@@ -1339,7 +1362,7 @@ mod tests {
         adapter.apply(1, vec![event(Cleared, "", [0; 32], "")]);
         adapter.apply(2, stored);
 
-        let assert_boundary = |binding: &SourceBinding, tokens: u32| {
+        let assert_boundary = |binding: &Arc<SourceBinding>, tokens: u32| {
             let mut cache = RequestHashCache::default();
             cache.allow_pool = true;
             let (matches, _) = binding.pool_matches(&PROMPT, 16, None, &mut cache);
@@ -1349,7 +1372,7 @@ mod tests {
             assert_eq!(hits[0].segments, [(0, tokens / 16)]);
         };
         assert_boundary(&binding, 64);
-        binding.partial_hash_hits = true;
+        Arc::get_mut(&mut binding).unwrap().partial_hash_hits = true;
         assert_boundary(&binding, 112);
 
         // h112 still exists, but it can't prove the missing h96 shard.
