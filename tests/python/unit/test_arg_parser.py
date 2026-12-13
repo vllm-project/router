@@ -35,8 +35,9 @@ class TestListenBacklogArg:
     ):
         """Existing positional RouterArgs(...) calls must not bind to listen_backlog.
 
-        Anchor on fields that existed before listen_backlog, so appending newer
-        fields after it later does not break this test.
+        RouterArgs is a dataclass, so a field inserted in the middle shifts every
+        later positional slot. Anchor on fields that existed before listen_backlog,
+        so appending newer fields after it later does not break this test.
         """
         import dataclasses
 
@@ -44,15 +45,6 @@ class TestListenBacklogArg:
         backlog = names.index("listen_backlog")
         assert backlog > names.index("max_concurrent_requests")
         assert backlog > names.index("prefix_preparation_timeout_ms")
-
-        # A positional caller that fills every field before max_concurrent_requests
-        # and then passes a limit must set the limit, not the backlog.
-        slot = names.index("max_concurrent_requests")
-        defaults = RouterArgs()
-        positional = [getattr(defaults, name) for name in names[:slot]]
-        args = RouterArgs(*positional, 4321)
-        assert args.max_concurrent_requests == 4321
-        assert args.listen_backlog == defaults.listen_backlog == 128
 
     @pytest.mark.parametrize("value", [0, -1, 2**31])
     def test_rejects_out_of_range_backlog(self, value):

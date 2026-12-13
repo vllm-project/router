@@ -1707,6 +1707,15 @@ mod tests {
         // The kernel counts one extra connection beyond the backlog, and the
         // first SYN retransmit comes after 1 s, so an overflowing client stays
         // short of `attempts` within the 400 ms window.
+        #[cfg(target_os = "linux")]
+        if std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .is_some_and(|max| max < 256)
+        {
+            eprintln!("skipping: net.core.somaxconn is below 256");
+            return;
+        }
         let small = connections_queued(8, 64).await;
         assert!(
             (8..64).contains(&small),
