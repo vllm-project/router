@@ -4,7 +4,7 @@ mod placement;
 pub(crate) use placement::StoreDiskContinuation;
 
 use parking_lot::Mutex;
-use serde::Deserialize;
+use serde::{de::IgnoredAny, Deserialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Once, Weak};
 use std::time::Duration;
@@ -36,18 +36,6 @@ const POLL: Duration = Duration::from_secs(1);
 const STORE_RECEIVE_HWM: i32 = 16_384;
 const PROJECTION_IDLE_TTL: Duration = Duration::from_secs(60);
 
-struct StoreEvent {
-    event_type: EventType,
-    fields: EventFields,
-}
-
-#[derive(Clone, Copy)]
-enum EventType {
-    Stored,
-    Removed,
-    Cleared,
-}
-
 #[derive(Deserialize)]
 struct EventFields {
     backend_id: String,
@@ -58,7 +46,7 @@ struct EventFields {
 
 #[derive(Deserialize)]
 #[serde(tag = "event_type", rename_all = "lowercase")]
-enum WireEvent {
+enum StoreEvent {
     Stored(EventFields),
     Removed(EventFields),
     Cleared(EventFields),
@@ -66,25 +54,9 @@ enum WireEvent {
     Unknown,
 }
 
-impl WireEvent {
-    fn into_event(self) -> Option<StoreEvent> {
-        let (event_type, fields) = match self {
-            Self::Stored(fields) => (EventType::Stored, fields),
-            Self::Removed(fields) => (EventType::Removed, fields),
-            Self::Cleared(fields) => (EventType::Cleared, fields),
-            Self::Unknown => {
-                record_event("unknown_type");
-                tracing::debug!("ignoring an unknown Mooncake event type");
-                return None;
-            }
-        };
-        Some(StoreEvent { event_type, fields })
-    }
-}
-
-fn decode_batch(payload: &[u8]) -> Result<Vec<WireEvent>, rmp_serde::decode::Error> {
+fn decode_batch(payload: &[u8]) -> Result<Vec<StoreEvent>, rmp_serde::decode::Error> {
     let mut decoder = rmp_serde::Deserializer::new(std::io::Cursor::new(payload));
-    let (_, events, _): (serde::de::IgnoredAny, Vec<WireEvent>, serde::de::IgnoredAny) =
+    let (_, events, _): (IgnoredAny, Vec<StoreEvent>, IgnoredAny) =
         Deserialize::deserialize(&mut decoder)?;
     if decoder.position() != payload.len() as u64 {
         return Err(rmp_serde::decode::Error::Syntax(
@@ -383,7 +355,7 @@ impl MooncakeKvEventAdapter {
                     continue;
                 }
             };
-            adapter.apply(seq, events.into_iter().filter_map(WireEvent::into_event));
+            adapter.apply(seq, events);
         }
         true
     }
@@ -402,23 +374,32 @@ impl MooncakeKvEventAdapter {
         let events = events
             .into_iter()
             .filter_map(|event| {
-                let medium = match (event.event_type, event.fields.medium.as_deref()) {
-                    (EventType::Cleared, _) => 0,
-                    (_, Some("cpu")) => RAM,
-                    (_, Some("disk")) => DISK,
-                    (kind, medium) => {
-                        static WARN_UNKNOWN: std::sync::Once = std::sync::Once::new();
+                let (fields, stored) = match event {
+                    StoreEvent::Stored(fields) => (fields, true),
+                    StoreEvent::Removed(fields) => (fields, false),
+                    StoreEvent::Cleared(fields) => return Some((fields, None)),
+                    StoreEvent::Unknown => {
+                        record_event("unknown_type");
+                        tracing::debug!("ignoring an unknown Mooncake event type");
+                        return None;
+                    }
+                };
+                let medium = match fields.medium.as_deref() {
+                    Some("cpu") => RAM,
+                    Some("disk") => DISK,
+                    medium => {
+                        static WARN_UNKNOWN: Once = Once::new();
                         record_event("unknown_medium");
                         WARN_UNKNOWN.call_once(|| {
                             tracing::warn!(?medium, "Mooncake Store reported an unknown medium");
                         });
-                        if matches!(kind, EventType::Stored) {
+                        if stored {
                             return None;
                         }
                         RAM | DISK
                     }
                 };
-                Some((event, medium))
+                Some((fields, Some((stored, medium))))
             })
             .collect::<Vec<_>>();
         if events.is_empty() {
@@ -428,9 +409,9 @@ impl MooncakeKvEventAdapter {
         for PoolProjection { source, chunks, .. } in &mut state.sources {
             let mut events = events
                 .iter()
-                .filter(|(event, _)| {
-                    event.fields.backend_id == source.access.backend_id
-                        && event.fields.tenant_id == source.access.tenant_id
+                .filter(|(fields, _)| {
+                    fields.backend_id == source.access.backend_id
+                        && fields.tenant_id == source.access.tenant_id
                 })
                 .peekable();
             if events.peek().is_none() {
@@ -443,30 +424,30 @@ impl MooncakeKvEventAdapter {
                 &source.control,
                 |state, batch| {
                     let mut withdrawn = false;
-                    for (event, medium) in events {
-                        if matches!(event.event_type, EventType::Cleared) {
-                            batch.clear_owner_exact(&source.owner);
-                            chunks.clear();
-                            tracing::debug!(
-                                slot = target.dp_rank,
-                                seq,
-                                "Mooncake pool received tenant clear"
-                            );
-                            state.reset(None, false);
-                        } else {
-                            match source.apply_object(chunks, batch, event, *medium) {
-                                Ok(removed) => withdrawn |= removed,
+                    for (fields, update) in events {
+                        if let Some(update) = *update {
+                            match source.apply_object(chunks, batch, fields, update) {
+                                Ok(removed) => {
+                                    withdrawn |= removed;
+                                    continue;
+                                }
                                 Err(()) => {
                                     record_event("invalid_object_event");
                                     tracing::warn!(
                                         "invalid Mooncake object event, discarded pool coverage"
                                     );
-                                    chunks.clear();
-                                    batch.clear_owner_exact(&source.owner);
-                                    state.reset(None, false);
                                 }
                             }
+                        } else {
+                            tracing::debug!(
+                                slot = target.dp_rank,
+                                seq,
+                                "Mooncake pool received tenant clear"
+                            );
                         }
+                        chunks.clear();
+                        batch.clear_owner_exact(&source.owner);
+                        state.reset(None, false);
                     }
                     // Store has no replay. Only objects observed since the last
                     // reset can contribute to a complete restore.
@@ -520,11 +501,10 @@ impl PoolSource {
         &self,
         chunks: &mut ChunkCoverage,
         batch: &mut IndexBatch<'_>,
-        event: &StoreEvent,
-        medium: u8,
+        fields: &EventFields,
+        (stored, medium): (bool, u8),
     ) -> Result<bool, ()> {
-        let stored = matches!(event.event_type, EventType::Stored);
-        let key = event.fields.object_key.as_deref().ok_or(())?;
+        let key = fields.object_key.as_deref().ok_or(())?;
         let Some((prefix, suffix)) = key.rsplit_once('@') else {
             return Ok(false);
         };
@@ -651,6 +631,7 @@ mod tests {
     use crate::kv_index::source::test_support::full_attention_pool;
     use crate::kv_index::{RequestHashCache, RoutableTarget, SourceBinding};
     use std::sync::atomic::AtomicBool;
+    use StoreEvent::{Cleared, Removed, Stored};
 
     fn access(chunk_tokens: u32) -> PoolAccess {
         let mut pool = full_attention_pool("pool:50051", "tenant", 0, chunk_tokens);
@@ -660,17 +641,19 @@ mod tests {
         pool
     }
 
-    fn event(kind: EventType, prefix: &str, hash: SequenceHash, medium: &str) -> StoreEvent {
+    fn event(
+        kind: fn(EventFields) -> StoreEvent,
+        prefix: &str,
+        hash: SequenceHash,
+        medium: &str,
+    ) -> StoreEvent {
         let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-        StoreEvent {
-            event_type: kind,
-            fields: EventFields {
-                backend_id: "test".into(),
-                tenant_id: "tenant".into(),
-                object_key: Some(format!("{prefix}@{hex}")),
-                medium: Some(medium.into()),
-            },
-        }
+        kind(EventFields {
+            backend_id: "test".into(),
+            tenant_id: "tenant".into(),
+            object_key: Some(format!("{prefix}@{hex}")),
+            medium: Some(medium.into()),
+        })
     }
 
     #[test]
@@ -770,21 +753,26 @@ mod tests {
         send(&publisher, 1, vec![event("stored", Some(&key))]);
         wait_for_hit(true).await;
         let other_key = format!("a@{}", "01".repeat(32));
-        send(&publisher, 2, vec![event("stored", Some(&other_key))]);
-        tokio::time::timeout(timeout, async {
-            while adapter.state.lock().sources[0].chunks.len() < 2 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("consecutive batches must preserve prior coverage");
         let unknown = serde_json::json!({"event_type": "future"});
         let noncanonical_key = format!("a@{}", key[2..].to_ascii_uppercase());
         send(
             &publisher,
-            3,
-            vec![unknown, event("removed", Some(&noncanonical_key))],
+            2,
+            vec![
+                unknown,
+                event("removed", Some(&noncanonical_key)),
+                event("stored", Some(&other_key)),
+            ],
         );
+        tokio::time::timeout(timeout, async {
+            while adapter.state.lock().sources[0].chunks.len() != 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("an unknown event and a noncanonical removal must preserve coverage");
+        wait_for_hit(true).await;
+        send(&publisher, 3, vec![event("removed", Some(&other_key))]);
         send(&publisher, 4, vec![event("removed", Some(&key))]);
         wait_for_hit(false).await;
         send(&publisher, 5, vec![event("stored", Some(&key))]);
@@ -796,7 +784,11 @@ mod tests {
         send(&publisher, 8, vec![event("stored", Some(&key))]);
         wait_for_hit(true).await;
 
-        send_payload(&publisher, 9, &[0xc1]);
+        send(
+            &publisher,
+            9,
+            vec![serde_json::json!({"event_type": "stored"})],
+        );
         wait_for_hit(false).await;
         send(&publisher, 10, vec![event("stored", Some(&key))]);
         wait_for_hit(true).await;
@@ -865,7 +857,7 @@ mod tests {
             };
             visible(0);
             for adapter in [&first, &second] {
-                adapter.apply(1, [event(EventType::Stored, "a", [7; 32], "cpu")]);
+                adapter.apply(1, [event(Stored, "a", [7; 32], "cpu")]);
                 adapter.maintain();
             }
             visible(2);
@@ -878,8 +870,6 @@ mod tests {
 
     #[test]
     fn late_pool_registration_uses_only_future_stores_on_the_current_stream() {
-        use EventType::{Cleared, Stored};
-
         let mut layout = access(16);
         layout.groups[0].object_prefixes.truncate(1);
         let adapter = Arc::new(MooncakeKvEventAdapter::default());
@@ -916,9 +906,15 @@ mod tests {
         assert!(query().is_empty());
         adapter.apply(3, [store()]);
         assert_eq!(query()[0].segments, [(0, 1)]);
-        let mut unrelated_clear = clear();
-        unrelated_clear.fields.tenant_id = "another-tenant".into();
-        adapter.apply(4, [unrelated_clear]);
+        adapter.apply(
+            4,
+            [StoreEvent::Cleared(EventFields {
+                backend_id: "test".into(),
+                tenant_id: "another-tenant".into(),
+                object_key: None,
+                medium: None,
+            })],
+        );
         assert_eq!(query()[0].segments, [(0, 1)]);
         adapter.apply(5, [clear()]);
         assert!(query().is_empty());
@@ -943,7 +939,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let store = || event(EventType::Stored, "a", [7; 32], "cpu");
+        let store = || event(Stored, "a", [7; 32], "cpu");
         adapter.apply(1, [store()]);
         let target = idle.owner.target();
         let version = index
@@ -1012,9 +1008,9 @@ mod tests {
         adapter.apply(
             1,
             [
-                event(EventType::Cleared, "", [0; 32], ""),
-                event(EventType::Stored, "a", hash, "cpu"),
-                event(EventType::Stored, "a", other_hash, "cpu"),
+                event(Cleared, "", [0; 32], ""),
+                event(Stored, "a", hash, "cpu"),
+                event(Stored, "a", other_hash, "cpu"),
             ],
         );
 
@@ -1050,8 +1046,8 @@ mod tests {
         adapter.apply(
             2,
             [
-                event(EventType::Removed, "a", hash, "cpu"),
-                event(EventType::Stored, "a", other_hash, "cpu"),
+                event(Removed, "a", hash, "cpu"),
+                event(Stored, "a", other_hash, "cpu"),
             ],
         );
         assert!(cache.pool_pages(&prompt, &second, None, &pool).is_none());
@@ -1094,13 +1090,13 @@ mod tests {
         adapter.apply(
             1,
             [
-                event(EventType::Cleared, "", [0; 32], ""),
-                event(EventType::Stored, "a", keys[0], "cpu"),
-                event(EventType::Stored, "a", keys[1], "cpu"),
-                event(EventType::Stored, "a", keys[2], "disk"),
-                event(EventType::Stored, "a", keys[3], "disk"),
-                event(EventType::Stored, "b", keys[2], "disk"),
-                event(EventType::Stored, "b", keys[3], "disk"),
+                event(Cleared, "", [0; 32], ""),
+                event(Stored, "a", keys[0], "cpu"),
+                event(Stored, "a", keys[1], "cpu"),
+                event(Stored, "a", keys[2], "disk"),
+                event(Stored, "a", keys[3], "disk"),
+                event(Stored, "b", keys[2], "disk"),
+                event(Stored, "b", keys[3], "disk"),
             ],
         );
         let query = || {
@@ -1116,7 +1112,7 @@ mod tests {
             panic!("expected one mixed restore");
         };
         assert_eq!((continuation.ram_end, continuation.disk_end), (2, 4));
-        adapter.apply(2, [event(EventType::Removed, "a", keys[2], "disk")]);
+        adapter.apply(2, [event(Removed, "a", keys[2], "disk")]);
         let matches = query();
         assert_eq!(matches.hits.len(), 1);
         assert_eq!(matches.hits[0].segments, [(0, 2)]);
@@ -1125,11 +1121,11 @@ mod tests {
         adapter.apply(
             3,
             [
-                event(EventType::Cleared, "", [0; 32], ""),
-                event(EventType::Stored, "a", keys[0], "disk"),
-                event(EventType::Stored, "a", keys[1], "cpu"),
-                event(EventType::Stored, "a", keys[2], "cpu"),
-                event(EventType::Stored, "a", keys[3], "cpu"),
+                event(Cleared, "", [0; 32], ""),
+                event(Stored, "a", keys[0], "disk"),
+                event(Stored, "a", keys[1], "cpu"),
+                event(Stored, "a", keys[2], "cpu"),
+                event(Stored, "a", keys[3], "cpu"),
             ],
         );
         let matches = query();
@@ -1139,7 +1135,7 @@ mod tests {
         };
         assert_eq!(continuation.after_device(0, 0.5, 0.25), (4, 1.75));
         assert_eq!(continuation.after_device(2, 0.5, 0.25), (2, 1.0));
-        adapter.apply(4, [event(EventType::Removed, "a", keys[1], "cpu")]);
+        adapter.apply(4, [event(Removed, "a", keys[1], "cpu")]);
         let matches = query();
         assert!(matches.store_disk_continuations.is_empty());
         assert_eq!(matches.hits[0].segments, [(0, 1)]);
@@ -1184,10 +1180,8 @@ mod tests {
         let keys = binding.keys.generate_block_keys(&prompt);
         adapter.apply(
             1,
-            std::iter::once(event(EventType::Cleared, "", [0; 32], "")).chain(
-                keys.iter()
-                    .map(|&hash| event(EventType::Stored, "a", hash, "cpu")),
-            ),
+            std::iter::once(event(Cleared, "", [0; 32], ""))
+                .chain(keys.iter().map(|&hash| event(Stored, "a", hash, "cpu"))),
         );
         binding.begin_empty(0);
         warm_full(&binding, 0, &prompt[..48]);
@@ -1242,24 +1236,20 @@ mod tests {
 
         // One disk shard is insufficient even when mixed media is enabled.
         // An observation before a clear cannot complete a later chunk.
-        adapter.apply(
-            0,
-            keys.iter()
-                .map(|&hash| event(EventType::Stored, "a", hash, "disk")),
-        );
+        adapter.apply(0, keys.iter().map(|&hash| event(Stored, "a", hash, "disk")));
         assert!(query(&mut RequestHashCache::default()).is_empty());
-        adapter.apply(1, vec![event(EventType::Cleared, "", [0; 32], "")]);
+        adapter.apply(1, vec![event(Cleared, "", [0; 32], "")]);
         adapter.apply(
             2,
             vec![
-                event(EventType::Stored, "b", keys[0], "cpu"),
-                event(EventType::Stored, "a", keys[1], "cpu"),
+                event(Stored, "b", keys[0], "cpu"),
+                event(Stored, "a", keys[1], "cpu"),
             ],
         );
         assert!(query(&mut RequestHashCache::default()).is_empty());
-        adapter.apply(3, vec![event(EventType::Stored, "b", keys[1], "cpu")]);
+        adapter.apply(3, vec![event(Stored, "b", keys[1], "cpu")]);
         assert!(query(&mut RequestHashCache::default()).is_empty());
-        adapter.apply(4, [event(EventType::Stored, "a", keys[0], "cpu")]);
+        adapter.apply(4, [event(Stored, "a", keys[0], "cpu")]);
         let mut cache = RequestHashCache::default();
         let hits = query(&mut cache);
         assert!(hits
@@ -1275,9 +1265,9 @@ mod tests {
         adapter.apply(
             5,
             vec![
-                event(EventType::Stored, "b", keys[1], "disk"),
-                event(EventType::Removed, "b", keys[1], "cpu"),
-                event(EventType::Removed, "b", keys[1], "cpu"),
+                event(Stored, "b", keys[1], "disk"),
+                event(Removed, "b", keys[1], "cpu"),
+                event(Removed, "b", keys[1], "cpu"),
             ],
         );
         assert!(proofs.iter().all(|proof| proof.is_revoked()));
@@ -1289,19 +1279,23 @@ mod tests {
         let proofs = cache.placement.take().unwrap();
         // A new medium leaves known replicas readable, while a removal with
         // an unknown medium must withdraw credit for the affected object.
-        let future_store = event(EventType::Stored, "b", keys[1], "other");
-        let mut keyless_store = event(EventType::Stored, "b", keys[1], "other");
-        keyless_store.fields.object_key = None;
+        let future_store = event(Stored, "b", keys[1], "other");
+        let keyless_store = StoreEvent::Stored(EventFields {
+            backend_id: "test".into(),
+            tenant_id: "tenant".into(),
+            object_key: None,
+            medium: Some("other".into()),
+        });
         adapter.apply(6, [future_store, keyless_store]);
         assert!(proofs.iter().all(|proof| !proof.is_revoked()));
         assert_eq!(
             query(&mut RequestHashCache::default())[0].tier,
             StorageTier::Disk
         );
-        adapter.apply(7, vec![event(EventType::Removed, "b", keys[1], "other")]);
+        adapter.apply(7, vec![event(Removed, "b", keys[1], "other")]);
         assert!(proofs.iter().all(|proof| proof.is_revoked()));
         assert!(query(&mut RequestHashCache::default()).is_empty());
-        adapter.apply(8, vec![event(EventType::Stored, "b", keys[1], "cpu")]);
+        adapter.apply(8, vec![event(Stored, "b", keys[1], "cpu")]);
         let hits = query(&mut RequestHashCache::default());
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].tier, StorageTier::External);
@@ -1313,11 +1307,11 @@ mod tests {
         adapter.apply(
             9,
             vec![
-                event(EventType::Removed, "a", keys[0], "cpu"),
-                event(EventType::Stored, "a", long_keys[2], "cpu"),
-                event(EventType::Stored, "b", long_keys[2], "cpu"),
-                event(EventType::Stored, "a", long_keys[3], "cpu"),
-                event(EventType::Stored, "b", long_keys[3], "cpu"),
+                event(Removed, "a", keys[0], "cpu"),
+                event(Stored, "a", long_keys[2], "cpu"),
+                event(Stored, "b", long_keys[2], "cpu"),
+                event(Stored, "a", long_keys[3], "cpu"),
+                event(Stored, "b", long_keys[3], "cpu"),
             ],
         );
         let mut cache = RequestHashCache::default();
@@ -1335,8 +1329,6 @@ mod tests {
 
     #[test]
     fn hybrid_store_match_requires_the_checkpoint_at_its_restore_boundary() {
-        use EventType::{Cleared, Removed, Stored};
-
         let index = Arc::new(KvBlockIndexer::new());
         let mut layout = access(16);
         layout.groups.push(PoolGroup {
@@ -1402,8 +1394,6 @@ mod tests {
 
     #[test]
     fn fine_grained_store_restore_requires_contiguous_attention_and_exact_checkpoints() {
-        use EventType::{Cleared, Removed, Stored};
-
         let index = Arc::new(KvBlockIndexer::new());
         let mut layout = access(16);
         let mut groups = vec![CacheGroup {
