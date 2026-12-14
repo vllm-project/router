@@ -39,6 +39,94 @@ enum HttpKvInput {
     Render { path: &'static str, image: bool },
 }
 
+/// Cache for worker `/render` and `/tokenize` support.
+///
+/// HTTP placement fans out preparation to every worker. When a pool returns
+/// 404/405/501 for those endpoints, repeating the probes on every request
+/// dominates Router-added latency. Remember outcomes briefly so later
+/// requests skip known-dead endpoints (see #501-style /render gaps).
+#[derive(Clone, Copy, Debug)]
+enum PrepEndpoint {
+    Render,
+    Tokenize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PrepCap {
+    supported: bool,
+    expire_at: Instant,
+}
+
+impl PrepCap {
+    fn new(supported: bool) -> Self {
+        let ttl = if supported {
+            Duration::from_secs(600)
+        } else {
+            Duration::from_secs(60)
+        };
+        Self {
+            supported,
+            expire_at: Instant::now() + ttl,
+        }
+    }
+
+    fn alive(self, now: Instant) -> Option<bool> {
+        (now < self.expire_at).then_some(self.supported)
+    }
+}
+
+#[derive(Default)]
+struct WorkerPrepCaps {
+    render: Option<PrepCap>,
+    tokenize: Option<PrepCap>,
+}
+
+impl WorkerPrepCaps {
+    fn get(&self, endpoint: PrepEndpoint, now: Instant) -> Option<bool> {
+        match endpoint {
+            PrepEndpoint::Render => self.render,
+            PrepEndpoint::Tokenize => self.tokenize,
+        }
+        .and_then(|cap| cap.alive(now))
+    }
+
+    fn set(&mut self, endpoint: PrepEndpoint, supported: bool) {
+        let cap = Some(PrepCap::new(supported));
+        match endpoint {
+            PrepEndpoint::Render => self.render = cap,
+            PrepEndpoint::Tokenize => self.tokenize = cap,
+        }
+    }
+}
+
+fn prep_cap_store() -> &'static DashMap<String, WorkerPrepCaps> {
+    static STORE: std::sync::OnceLock<DashMap<String, WorkerPrepCaps>> = std::sync::OnceLock::new();
+    STORE.get_or_init(DashMap::new)
+}
+
+fn prep_endpoint_known(base: &str, endpoint: PrepEndpoint) -> Option<bool> {
+    prep_cap_store()
+        .get(base)?
+        .get(endpoint, Instant::now())
+}
+
+fn remember_prep_endpoint(base: &str, endpoint: PrepEndpoint, supported: bool) {
+    prep_cap_store()
+        .entry(base.to_owned())
+        .and_modify(|caps| caps.set(endpoint, supported))
+        .or_insert_with(|| {
+            let mut caps = WorkerPrepCaps::default();
+            caps.set(endpoint, supported);
+            caps
+        });
+}
+
+fn prep_skip_worker(base: &str, allow_tokenize_fallback: bool) -> bool {
+    prep_endpoint_known(base, PrepEndpoint::Render) == Some(false)
+        && (!allow_tokenize_fallback
+            || prep_endpoint_known(base, PrepEndpoint::Tokenize) == Some(false))
+}
+
 fn dense_token_ids(value: &serde_json::Value) -> Result<Vec<u32>, &'static str> {
     let ids = value.as_array().ok_or("invalid_token_ids")?;
     if ids.is_empty() {
@@ -438,12 +526,30 @@ pub(crate) async fn prepare_http_token_inputs(
         1
     };
     let tokenize_fallback = std::sync::OnceLock::new();
+    let allow_tokenize_fallback = !image
+        && tokenize_fallback
+            .get_or_init(|| http_tokenize_fallback(body, route))
+            .is_some();
     // Probes run at most eight at a time under one shared deadline; a worker
     // whose probe starts after it, or never starts, is reported as a timeout.
     let mut inputs: std::collections::HashMap<_, _> = urls
         .iter()
-        .map(|url| (url.clone(), Err("preparation_timeout")))
+        .map(|url| {
+            let reason = if prep_skip_worker(url, allow_tokenize_fallback) {
+                "render_unavailable"
+            } else {
+                "preparation_timeout"
+            };
+            (url.clone(), Err(reason))
+        })
         .collect();
+    let urls: Vec<String> = urls
+        .into_iter()
+        .filter(|url| !prep_skip_worker(url, allow_tokenize_fallback))
+        .collect();
+    if urls.is_empty() {
+        return inputs;
+    }
     let deadline = tokio::time::Instant::now() + budget;
     let results = stream::iter(urls)
         .map(|url| {
@@ -455,17 +561,23 @@ pub(crate) async fn prepare_http_token_inputs(
                     return (url, Err("preparation_timeout"));
                 }
                 let result = async {
-                    let (prompts, source, image) = match http_input_json(
-                        client,
-                        &url,
-                        path,
-                        render_body,
-                        headers,
-                        api_key,
-                        deadline,
-                    )
-                    .await
+                    let rendered = if prep_endpoint_known(&url, PrepEndpoint::Render) == Some(false)
                     {
+                        Err("render_unavailable")
+                    } else {
+                        http_input_json(
+                            client,
+                            &url,
+                            path,
+                            render_body,
+                            headers,
+                            api_key,
+                            deadline,
+                            PrepEndpoint::Render,
+                        )
+                        .await
+                    };
+                    let (prompts, source, image) = match rendered {
                         Ok(rendered) if image => {
                             let (tokens, image) = http_rendered_image(&rendered)?;
                             (Arc::from(vec![tokens]), "render", Some(image))
@@ -473,7 +585,8 @@ pub(crate) async fn prepare_http_token_inputs(
                         Ok(rendered) => (http_rendered_tokens(&rendered)?, "render", None),
                         Err("render_unavailable") if !image => {
                             let requests = tokenize_fallback
-                                .get_or_init(|| http_tokenize_fallback(body, route))
+                                .get()
+                                .expect("tokenize fallback initialized above")
                                 .as_ref()
                                 .ok_or("render_unavailable")?;
                             let prompts = http_tokenize_prompts(
@@ -539,6 +652,7 @@ async fn http_tokenize_prompts(
             headers,
             api_key,
             deadline,
+            PrepEndpoint::Tokenize,
         )
         .await?;
         let ids = dense_token_ids(&tokenized["tokens"])?;
@@ -562,7 +676,11 @@ async fn http_input_json(
     headers: Option<&http::HeaderMap>,
     api_key: Option<&str>,
     deadline: tokio::time::Instant,
+    endpoint: PrepEndpoint,
 ) -> Result<serde_json::Value, &'static str> {
+    if matches!(prep_endpoint_known(base, endpoint), Some(false)) {
+        return Err("render_unavailable");
+    }
     let mut request = client
         .post(format!("{}{path}", base.trim_end_matches('/')))
         .json(body);
@@ -588,17 +706,22 @@ async fn http_input_json(
     match response.status() {
         reqwest::StatusCode::NOT_FOUND
         | reqwest::StatusCode::METHOD_NOT_ALLOWED
-        | reqwest::StatusCode::NOT_IMPLEMENTED => return Err("render_unavailable"),
+        | reqwest::StatusCode::NOT_IMPLEMENTED => {
+            remember_prep_endpoint(base, endpoint, false);
+            return Err("render_unavailable");
+        }
         status if !status.is_success() => return Err("preparation_rejected"),
         _ => {}
     }
-    response.json().await.map_err(|error| {
+    let body = response.json().await.map_err(|error| {
         if error.is_timeout() {
             "preparation_timeout"
         } else {
             "invalid_preparation_response"
         }
-    })
+    })?;
+    remember_prep_endpoint(base, endpoint, true);
+    Ok(body)
 }
 
 pub(crate) fn http_tokenize_fallback(
@@ -1672,6 +1795,7 @@ mod tests {
             None,
             None,
             deadline,
+            PrepEndpoint::Render,
         )
         .await;
         assert_eq!(result.err(), Some("preparation_timeout"));
@@ -2360,5 +2484,66 @@ mod tests {
             err.to_string().contains("missing a string `text` field"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn unavailable_prefix_endpoints_are_skipped_on_later_requests() {
+        use super::prepare_http_token_inputs;
+        use axum::{http::StatusCode, routing::any, Router};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        let hits = Arc::new(AtomicU64::new(0));
+        let counter = hits.clone();
+        let app = Router::new().fallback(any(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                StatusCode::NOT_FOUND
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = json!({"prompt": "hello", "max_tokens": 1});
+
+        let first = prepare_http_token_inputs(
+            &client,
+            vec![url.clone()],
+            &body,
+            "/v1/completions",
+            None,
+            None,
+            std::time::Duration::from_secs(2),
+            false,
+        )
+        .await;
+        assert_eq!(first[&url].as_ref().err(), Some(&"render_unavailable"));
+        let after_first = hits.load(Ordering::SeqCst);
+        assert!(
+            after_first >= 1,
+            "first preparation should probe the worker at least once"
+        );
+
+        let second = prepare_http_token_inputs(
+            &client,
+            vec![url.clone()],
+            &body,
+            "/v1/completions",
+            None,
+            None,
+            std::time::Duration::from_secs(2),
+            false,
+        )
+        .await;
+        assert_eq!(second[&url].as_ref().err(), Some(&"render_unavailable"));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            after_first,
+            "cached unavailable endpoints must not be probed again"
+        );
+        server.abort();
     }
 }

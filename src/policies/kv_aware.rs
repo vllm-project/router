@@ -149,6 +149,17 @@ impl<'a> KvRequestTokens<'a> {
         }
     }
 
+    /// True when at least one worker has a non-empty prepared prompt.
+    pub(crate) fn has_any_prompt(self) -> bool {
+        match self {
+            Self::Shared(Some(ids)) => !ids.is_empty(),
+            Self::Shared(None) => false,
+            Self::PerWorker(inputs) => inputs
+                .values()
+                .any(|prompts| prompts.iter().any(|ids| !ids.is_empty())),
+        }
+    }
+
     pub(crate) fn prompts_for(self, worker: &dyn Worker) -> WorkerPrompts<'a> {
         match self {
             Self::Shared(Some(ids)) => WorkerPrompts::Single(ids),
