@@ -379,6 +379,44 @@ async fn grpc_pd_cache_selection_includes_new_decode_worker() {
     check_grpc_deferred_decode(true, true).await;
 }
 
+fn kv_decode_policy() -> PolicyConfig {
+    PolicyConfig::KvAware {
+        router_temperature: 0.0,
+        kv_penalty_host: 0.8,
+        kv_penalty_external: 0.6,
+        kv_penalty_disk: 0.4,
+        static_kv_event_sources: Default::default(),
+    }
+}
+
+async fn nixl_router(
+    p_urls: Vec<(String, Option<u16>)>,
+    d_urls: Vec<String>,
+    decode_policy: PolicyConfig,
+) -> VllmPDRouter {
+    let config = RouterConfig {
+        mode: RoutingMode::VllmPrefillDecode {
+            prefill_urls: p_urls.clone(),
+            decode_urls: d_urls.clone(),
+            prefill_policy: Some(PolicyConfig::RoundRobin),
+            decode_policy: Some(decode_policy.clone()),
+            discovery_address: None,
+        },
+        kv_connector: KvConnector::Nixl,
+        worker_startup_timeout_secs: 5,
+        ..Default::default()
+    };
+    let ctx = create_test_context(config);
+    ctx.policy_registry
+        .set_prefill_policy(PolicyFactory::create_from_config(
+            &PolicyConfig::RoundRobin,
+            None,
+        ));
+    ctx.policy_registry
+        .set_decode_policy(PolicyFactory::create_from_config(&decode_policy, None));
+    VllmPDRouter::new(p_urls, d_urls, None, &ctx).await.unwrap()
+}
+
 async fn check_grpc_deferred_decode(cache_aware: bool, new_worker: bool) {
     use common::mock_vllm_rs::HoldGate;
     use std::sync::Arc;
@@ -413,13 +451,6 @@ async fn check_grpc_deferred_decode(cache_aware: bool, new_worker: bool) {
     } else {
         vec![d0.grpc_url.clone(), d1.grpc_url.clone()]
     };
-    let kv = PolicyConfig::KvAware {
-        router_temperature: 0.0,
-        kv_penalty_host: 0.8,
-        kv_penalty_external: 0.6,
-        kv_penalty_disk: 0.4,
-        static_kv_event_sources: Default::default(),
-    };
     let decode_policy = if cache_aware {
         PolicyConfig::CacheAware {
             cache_threshold: 0.5,
@@ -429,29 +460,9 @@ async fn check_grpc_deferred_decode(cache_aware: bool, new_worker: bool) {
             max_tree_size: 100_000,
         }
     } else {
-        kv
+        kv_decode_policy()
     };
-    let config = RouterConfig {
-        mode: RoutingMode::VllmPrefillDecode {
-            prefill_urls: p_urls.clone(),
-            decode_urls: d_urls.clone(),
-            prefill_policy: Some(PolicyConfig::RoundRobin),
-            decode_policy: Some(decode_policy.clone()),
-            discovery_address: None,
-        },
-        kv_connector: KvConnector::Nixl,
-        worker_startup_timeout_secs: 5,
-        ..Default::default()
-    };
-    let ctx = create_test_context(config);
-    ctx.policy_registry
-        .set_prefill_policy(PolicyFactory::create_from_config(
-            &PolicyConfig::RoundRobin,
-            None,
-        ));
-    ctx.policy_registry
-        .set_decode_policy(PolicyFactory::create_from_config(&decode_policy, None));
-    let router = Arc::new(VllmPDRouter::new(p_urls, d_urls, None, &ctx).await.unwrap());
+    let router = Arc::new(nixl_router(p_urls, d_urls, decode_policy).await);
     router.pin_test_token_ids(vec![1, 2, 3]);
     let first = {
         let router = router.clone();
@@ -1345,6 +1356,15 @@ fn cache_chat(model: &std::path::Path, messages: Value) -> ChatCompletionRequest
 
 #[tokio::test]
 async fn constrained_static_pair_rejects_old_decode_before_prefill() {
+    check_old_decode(PolicyConfig::RoundRobin).await;
+}
+
+#[tokio::test]
+async fn constrained_kv_aware_rejects_old_decode_before_prefill() {
+    check_old_decode(kv_decode_policy()).await;
+}
+
+async fn check_old_decode(decode_policy: PolicyConfig) {
     let source = fixture::qwen_model_fixture();
     let model = tempfile::Builder::new().prefix("Qwen3-").tempdir().unwrap();
     for name in ["tokenizer.json", "tokenizer_config.json", "config.json"] {
@@ -1356,7 +1376,12 @@ async fn constrained_static_pair_rejects_old_decode_before_prefill() {
         ..Default::default()
     })
     .await;
-    let router = pd_router_with_pools(&[&prefill], &decode, 1, PolicyConfig::RoundRobin).await;
+    let router = nixl_router(
+        vec![(prefill.grpc_url.clone(), None)],
+        vec![decode.grpc_url.clone()],
+        decode_policy,
+    )
+    .await;
     let req = serde_json::from_value(json!({
         "model": model.path().to_str().unwrap(),
         "messages": [{"role":"user","content":"Answer in JSON"}],
