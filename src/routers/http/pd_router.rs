@@ -296,13 +296,25 @@ fn stage_session_pin(
             }
         }
     }
+    // A stateless pin does not know a prefix hit. The prompt length is the
+    // new prefill work, and the prefix credit stays zero, including a request
+    // that has no session key. Decode has no prefill prompt.
+    let selected_tokens = if stage == Stage::Prefill {
+        context
+            .prefill_inputs
+            .and_then(|inputs| inputs.get(persistent[picked].base_url()))
+            .and_then(|input| input.prompts.as_ref())
+            .map(|prompts| prompts.iter().map(|ids| ids.len() as u64).sum())
+    } else {
+        None
+    };
     StagePin::Picked(StageDecision {
         fallback_reason: None,
-        credited_prefix_tokens: None,
+        credited_prefix_tokens: selected_tokens.map(|_| 0),
         worker_index,
         endpoint: endpoints[worker_index].clone(),
         score: None,
-        new_prefill_tokens: None,
+        new_prefill_tokens: selected_tokens,
         affinity_outcome: matches!(outcome, crate::session_affinity::AffinityOutcome::StickyHit)
             .then_some("sticky_hit"),
         affinity: None,
@@ -5125,6 +5137,45 @@ mod admission_tests {
         .unwrap();
         assert_ne!(third.prefill.worker_index, first.prefill.worker_index);
         assert_eq!(third.decode.worker_index, first.decode.worker_index);
+    }
+
+    #[test]
+    fn pinned_prefill_keeps_the_prompt_length() {
+        let p = pool("p", 2);
+        let d = pool("d", 1);
+        let prompts: Arc<[Vec<u32>]> = Arc::from([vec![1, 2, 3, 4]]);
+        let inputs: HashMap<String, PdPrefillInput> = p
+            .iter()
+            .map(|worker| {
+                (
+                    worker.base_url().to_owned(),
+                    PdPrefillInput {
+                        prompts: Some(Arc::clone(&prompts)),
+                        image: None,
+                        allow_credit: true,
+                        fallback_reason: None,
+                    },
+                )
+            })
+            .collect();
+        let affinity = crate::session_affinity::SessionAffinity::hard(7200);
+        let policy = RoundRobinPolicy::new();
+        let mut keyed = pinned_context("body|s|", Some(&affinity), None);
+        keyed.prefill_inputs = Some(&inputs);
+        let first = select_pd_pair(&Loads::new(), &p, &d, &policy, &policy, &keyed, true).unwrap();
+        assert_eq!(first.prefill.new_prefill_tokens, Some(4));
+        assert_eq!(first.prefill.credited_prefix_tokens, Some(0));
+        let second = select_pd_pair(&Loads::new(), &p, &d, &policy, &policy, &keyed, true).unwrap();
+        assert_eq!(second.prefill.worker_index, first.prefill.worker_index);
+        assert_eq!(second.prefill.new_prefill_tokens, Some(4));
+        assert_eq!(second.prefill.credited_prefix_tokens, Some(0));
+
+        let mut unkeyed = context();
+        unkeyed.prefill_session_affinity = Some(&affinity);
+        unkeyed.prefill_inputs = Some(&inputs);
+        let open = select_pd_pair(&Loads::new(), &p, &d, &policy, &policy, &unkeyed, true).unwrap();
+        assert_eq!(open.prefill.new_prefill_tokens, Some(4));
+        assert_eq!(open.prefill.credited_prefix_tokens, Some(0));
     }
 
     #[test]
