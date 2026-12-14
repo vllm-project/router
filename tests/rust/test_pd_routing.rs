@@ -829,6 +829,7 @@ mod test_pd_routing {
                 decode_session_affinity: None,
                 prefill_session_affinity_ttl_secs: None,
                 decode_session_affinity_ttl_secs: None,
+                prefix_preparation_timeout_ms: 1000,
                 health_check: vllm_router_rs::config::HealthCheckConfig::default(),
                 program_scheduling: None,
                 enable_igw: false,
