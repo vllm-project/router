@@ -57,7 +57,7 @@ fn decoded_events(
         let mut first = false;
         let mut pending_decoded = DecodedText::default();
         let mut pending_visible = String::new();
-        yield DecodedTextEvent::Start { prompt_token_ids: prompt_ids.clone(), prompt_logprobs: None, prompt_token_id_logprobs: None };
+        yield DecodedTextEvent::Start { prompt_token_ids: prompt_ids.clone(), prompt_logprobs: None, prompt_token_id_logprobs: None, prompt_cache_usage: Default::default() };
         loop {
             let msg = tokio::time::timeout(timeout, stream.next()).await
                 .map_err(|_| {
@@ -108,7 +108,7 @@ fn decoded_events(
                 if let Some(observer) = &observer {
                     observer.record_usage(EngineUsage { prompt_tokens: engine_prompt_tokens, completion_tokens: output_tokens });
                 }
-                let mut finished = Finished { usage: Default::default(), finish_reason, kv_transfer_params: None, ec_transfer_params: None, spec_decode_metrics: None, weight_versions: None, routed_experts: None, timestamps: Default::default() };
+                let mut finished = Finished { usage: Default::default(), finish_reason, kv_transfer_params: None, ec_transfer_params: None, aux_objects: None, spec_decode_metrics: None, weight_versions: None, routed_experts: None, timestamps: Default::default() };
                 finished.usage.prompt_token_count = prompt_tokens;
                 finished.usage.output_token_count = output_tokens;
                 Some(Box::new(finished))

@@ -46,6 +46,8 @@ impl VllmFrontend {
         cache: Option<Arc<FrontendCache>>,
         l1_cache: Option<Arc<L1Cache>>,
     ) -> vllm_chat::Result<Self> {
+        let mut registry = vllm_chat::ModelRegistry::new();
+        registry.register(vllm_chat::register_builtin_models);
         let backends = load_model_backends(
             model_id,
             LoadModelBackendsOptions {
@@ -53,6 +55,7 @@ impl VllmFrontend {
                 default_chat_template_kwargs,
                 ..Default::default()
             },
+            &registry,
         )
         .await?;
         // The trait-object backend does not expose its parser mode. Read the
