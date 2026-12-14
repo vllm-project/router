@@ -297,12 +297,12 @@ async fn mooncake_report_changes_keep_device_credit() {
         let (publisher_url, replay_url, publisher, replay) = layout_endpoints();
         let (mut supervisor, _) =
             KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
-        let store_publisher = supervisor.ctx.socket(zmq::XPUB).unwrap();
-        store_publisher.bind("tcp://127.0.0.1:*").unwrap();
-        if enabled {
-            supervisor
-                .set_mooncake_endpoint(Some(store_publisher.get_last_endpoint().unwrap().unwrap()));
-        }
+        let _store_publisher = enabled.then(|| {
+            let publisher = supervisor.ctx.socket(zmq::PUB).unwrap();
+            publisher.bind("tcp://127.0.0.1:*").unwrap();
+            supervisor.set_mooncake_endpoint(Some(publisher.get_last_endpoint().unwrap().unwrap()));
+            publisher
+        });
         let topic = "boot-0";
         let mut report = plain_full_layout("model", topic, 16);
         let access = full_attention_pool("store:50051", "tenant", 0, 16);
@@ -316,14 +316,13 @@ async fn mooncake_report_changes_keep_device_credit() {
                 async move { axum::Json(report) }
             }),
         );
-        let sources = Arc::new(Mutex::new(json!({"0": {
-            "endpoint": publisher_url, "replay_endpoint": replay_url,
-            "topic": topic, "publisher": "zmq"
-        }})));
         let (worker, server) = source_boundary_worker_with_routes(
             app,
             json!({"model_id": "model", "instance_id": "worker", "kv_block_size": 16}),
-            sources,
+            Arc::new(Mutex::new(json!({"0": {
+                "endpoint": publisher_url, "replay_endpoint": replay_url,
+                "topic": topic, "publisher": "zmq"
+            }}))),
         )
         .await;
         let _server = AbortTestServer(server);
@@ -334,18 +333,13 @@ async fn mooncake_report_changes_keep_device_credit() {
         let index = &provider.indexes[&0];
         let prompt = [27; 33];
         boundary_subscription(&publisher, topic, false).await;
-        let request = recv_frames(&replay).await;
-        let payload = event_payload(
-            1.0,
-            &[crate::kv_index::KVEvent::BlockStored(full_store(
-                &prompt[..16],
-                16,
-                None,
-            ))],
-            Some(0),
+        finish_empty_startup_replay(&replay).await;
+        live_frame(
+            &publisher,
+            topic.as_bytes(),
+            0,
+            &full_payload(&prompt[..16], 16, 0),
         );
-        replay_reply(&replay, &request, topic.as_bytes(), 0, &payload);
-        replay_reply(&replay, &request, &[], -1, &[]);
         let lookup = || {
             let mut cache = RequestHashCache::default();
             cache.allow_pool = true;
@@ -353,13 +347,7 @@ async fn mooncake_report_changes_keep_device_credit() {
             let matches = provider.matches_with_cache(&prompt, 16, None, 0, &mut cache);
             (matches, cache.placement.unwrap())
         };
-        tokio::time::timeout(Duration::from_secs(4), async {
-            while lookup().0.is_empty() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_for(|| !lookup().0.is_empty()).await;
         if enabled {
             let pools = index.pool_access.as_ref().unwrap().read();
             let source = &pools[0];
@@ -391,13 +379,7 @@ async fn mooncake_report_changes_keep_device_credit() {
         assert_eq!(proofs.iter().any(|proof| proof.is_pool()), enabled);
         let initial = provider.lifecycle.state.lock().verified_at;
         layout.lock().ranks[0].mooncake_store = None;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while provider.lifecycle.state.lock().verified_at == initial {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_for(|| provider.lifecycle.state.lock().verified_at != initial).await;
         let (local, _) = lookup();
         assert_eq!(local.len(), 1);
         assert_eq!(local[0].tier, StorageTier::Device);
@@ -407,17 +389,13 @@ async fn mooncake_report_changes_keep_device_credit() {
             .all(|proof| proof.is_revoked() == proof.is_pool()));
         if enabled {
             layout.lock().ranks[0].mooncake_store = Some(access);
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while !lookup()
+            wait_for(|| {
+                lookup()
                     .0
                     .iter()
                     .any(|hit| hit.tier == StorageTier::External)
-                {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
             })
-            .await
-            .unwrap();
+            .await;
             assert!(proofs
                 .iter()
                 .filter(|proof| proof.is_pool())

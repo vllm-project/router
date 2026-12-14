@@ -119,14 +119,12 @@ impl SourceBinding {
         namespace: Option<&str>,
         cache: &mut RequestHashCache<'a>,
     ) -> (MatchLookup, Vec<PlacementEvidence>) {
+        let Some(pool_access) = self.pool_access.as_ref().filter(|_| cache.allow_pool) else {
+            return (MatchLookup::default(), Vec::new());
+        };
         let cap = self.reusable_prompt_cap(tokens.len());
         let unit = self.keys.block_size();
-        if !cache.allow_pool
-            || self.pool_access.is_none()
-            || block_size == 0
-            || unit == 0
-            || cap < block_size as usize
-        {
+        if block_size == 0 || unit == 0 || cap < block_size as usize {
             return (MatchLookup::default(), Vec::new());
         }
         if self
@@ -143,11 +141,7 @@ impl SourceBinding {
         };
         let mut matches = MatchLookup::default();
         let mut proofs = Vec::new();
-        let pool_access = self
-            .pool_access
-            .as_ref()
-            .expect("Store access is enabled")
-            .read();
+        let pool_access = pool_access.read();
         for source in pool_access
             .iter()
             .filter(|pool| pool.namespace.as_deref() == namespace)
@@ -307,34 +301,27 @@ impl SourceBinding {
         {
             return None;
         }
-        let block = u64::from(block_size);
-        let tail_start = u64::from(ram_end) * block;
-        let tail_end = u64::from(disk_end) * block;
-        let mut ram = vec![true; (disk_end - ram_end) as usize];
-        for (group, chunks) in access.groups.iter().zip(chunks) {
-            let chunk = u64::from(group.chunk_tokens);
-            for position in tail_start / chunk..tail_end.div_ceil(chunk) {
-                let end = (position + 1) * chunk;
-                let hash = (end / self.keys.block_size() as u64 - 1) as usize;
-                if !chunks
-                    .get(hash)
-                    .is_some_and(|bits| bits.contains(StorageTier::External))
-                {
-                    let start = ((end - chunk) / block).max(u64::from(ram_end));
-                    let end = end.div_ceil(block).min(u64::from(disk_end));
-                    ram[(start - u64::from(ram_end)) as usize..(end - u64::from(ram_end)) as usize]
-                        .fill(false);
-                }
-            }
-        }
-        let mut runs = Vec::new();
-        let mut start = None;
-        for (i, ram) in ram.into_iter().chain([false]).enumerate() {
-            let position = ram_end + i as u32;
+        let size = u64::from(block_size);
+        let unit = self.keys.block_size() as u64;
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for block in ram_end..disk_end {
+            let start = u64::from(block) * size;
+            let ram = access.groups.iter().zip(chunks).all(|(group, chunks)| {
+                let chunk = u64::from(group.chunk_tokens);
+                let end = (start + size).div_ceil(chunk);
+                (start / chunk + 1..=end).all(|position| {
+                    let hash = (position * chunk / unit - 1) as usize;
+                    chunks
+                        .get(hash)
+                        .is_some_and(|bits| bits.contains(StorageTier::External))
+                })
+            });
             if ram {
-                start.get_or_insert(position);
-            } else if let Some(start) = start.take() {
-                runs.push((start, position));
+                if let Some(run) = runs.last_mut().filter(|run| run.1 == block) {
+                    run.1 += 1;
+                } else {
+                    runs.push((block, block + 1));
+                }
             }
         }
         (!runs.is_empty()).then(|| runs.into())

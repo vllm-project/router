@@ -250,7 +250,7 @@ pub struct KvIndexSupervisor {
     /// still use the optional HTTP metrics probe for hash admission.
     static_pd_sources: HashMap<String, crate::config::types::PdKvEventSources>,
     /// Operator-configured Store publishers, shared across compatible workers.
-    mooncake: MooncakeRegistry,
+    mooncake: Option<Arc<MooncakeRegistry>>,
     /// Shared across every subscriber — one I/O thread pool, not one per task.
     ctx: Arc<zmq::Context>,
     installed: Arc<InstalledWorkers>,
@@ -284,13 +284,19 @@ impl KvIndexSupervisor {
         {
             warn!("mooncake_pools require --mooncake-store-events to receive Store events");
         }
-        self.mooncake.endpoint = endpoint;
+        self.mooncake = endpoint.map(|endpoint| {
+            Arc::new(MooncakeRegistry::new(
+                endpoint,
+                self.ctx.clone(),
+                &self.static_sources,
+            ))
+        });
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn mooncake_endpoint(&self) -> Option<&str> {
-        self.mooncake.endpoint.as_deref()
+        self.mooncake.as_ref().map(|store| store.endpoint.as_str())
     }
 
     /// Observe event continuity without decoding cache identities.
@@ -311,7 +317,7 @@ impl KvIndexSupervisor {
             strict_recovery: false,
             static_sources: HashMap::new(),
             static_pd_sources: HashMap::new(),
-            mooncake: MooncakeRegistry::default(),
+            mooncake: None,
             ctx: Arc::new(zmq::Context::new()),
             installed: Arc::new(InstalledWorkers::default()),
             signal_tx,

@@ -417,7 +417,6 @@ impl KvIndexSupervisor {
             targets,
             capability,
             assumed_plain_full,
-            &key,
         );
 
         workers.insert(

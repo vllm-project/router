@@ -1,31 +1,26 @@
 //! Attach Store pools to verified worker ranks and retain their shared indexes.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use parking_lot::{Mutex, RwLock};
 use tracing::{info, warn};
 
-use super::{split_worker_rank, CacheKey, InstalledWorkers, KvIndexSupervisor};
+use super::{
+    split_worker_rank, CacheKey, InstalledWorkers, KvIndexSupervisor, LayoutWorkerProvider,
+};
 use crate::config::StaticKvEventSources;
 use crate::kv_index::source::events::mooncake_store::{MooncakeKvEventAdapter, PoolSource};
 use crate::kv_index::{
     CacheCapabilities, KvBlockIndexer, MooncakePoolConfig, PoolAccess, SourceBinding,
 };
 
-#[derive(Clone, Default)]
 pub(super) struct MooncakeRegistry {
-    pub(super) endpoint: Option<String>,
-    adapter: Arc<Mutex<Option<Arc<MooncakeKvEventAdapter>>>>,
-}
-
-pub(super) struct MooncakeRegistration {
-    registry: MooncakeRegistry,
+    pub(super) endpoint: String,
     ctx: Arc<zmq::Context>,
-    installed: Weak<InstalledWorkers>,
-    key: CacheKey,
-    worker_url: String,
     configured: Vec<PoolAccess>,
+    adapter: Mutex<Option<Arc<MooncakeKvEventAdapter>>>,
 }
 
 /// Retain an index identity until its Store projection is retired.
@@ -69,66 +64,98 @@ impl KvIndexSupervisor {
         worker_url: &str,
         mut binding: SourceBinding,
     ) -> SourceBinding {
-        let Some(registration) = self.mooncake_registration(key, worker_url) else {
-            return binding;
-        };
-        let pools = MooncakeRegistry::operator_pools(
-            &self.static_sources,
-            worker_url,
-            binding.target.dp_rank,
-        );
-        binding.pool_access = Some(RwLock::new(registration.bind(
-            capabilities,
-            &binding,
-            pools,
-        )));
+        if let Some(registry) = &self.mooncake {
+            binding.pool_access = Some(RwLock::new(registry.bind(
+                &self.installed,
+                key,
+                worker_url,
+                &binding,
+                capabilities,
+                MooncakeRegistry::operator_pools(
+                    &self.static_sources,
+                    worker_url,
+                    binding.target.dp_rank,
+                ),
+            )));
+        }
         binding
     }
+}
 
-    pub(super) fn mooncake_registration(
-        &self,
-        key: &CacheKey,
-        worker_url: &str,
-    ) -> Option<MooncakeRegistration> {
-        self.mooncake.endpoint.as_ref()?;
-        Some(MooncakeRegistration {
-            registry: self.mooncake.clone(),
-            ctx: self.ctx.clone(),
-            installed: Arc::downgrade(&self.installed),
-            key: key.clone(),
-            worker_url: worker_url.into(),
-            configured: self
-                .static_sources
+impl MooncakeRegistry {
+    pub(super) fn new(
+        endpoint: String,
+        ctx: Arc<zmq::Context>,
+        sources: &HashMap<String, StaticKvEventSources>,
+    ) -> Self {
+        Self {
+            endpoint,
+            ctx,
+            configured: sources
                 .values()
                 .filter_map(|source| source.hybrid.as_ref())
                 .flat_map(|layout| layout.mooncake_pools.iter().map(|pool| pool.access.clone()))
                 .collect(),
-        })
+            adapter: Mutex::default(),
+        }
     }
-}
 
-impl MooncakeRegistration {
-    pub(super) fn bind(
+    pub(super) fn refresh(
         &self,
-        capabilities: &CacheCapabilities,
+        installed: &Arc<InstalledWorkers>,
+        worker_url: &str,
+        provider: &Arc<LayoutWorkerProvider>,
+        previous: &CacheCapabilities,
+        observed: &CacheCapabilities,
+    ) {
+        let mut changed = provider
+            .indexes
+            .values()
+            .filter_map(|binding| {
+                let access = binding.pool_access.as_ref()?;
+                let rank = binding.target.dp_rank;
+                (Self::reported_access(previous, rank) != Self::reported_access(observed, rank))
+                    .then_some((binding, access))
+            })
+            .peekable();
+        if changed.peek().is_none() {
+            return;
+        }
+        // Retirement or shutdown cannot release this identity during rebinding.
+        let workers = installed.workers.lock();
+        let Some(current) = workers.get(worker_url).filter(|current| {
+            Arc::ptr_eq(&current.provider, provider) && current.active.load(Ordering::Acquire)
+        }) else {
+            return;
+        };
+        let mut state = provider.lifecycle.state.lock();
+        state.pool_grant.store(false, Ordering::Release);
+        for (binding, access) in changed {
+            let pools = self.bind(
+                installed,
+                &current.key,
+                worker_url,
+                binding,
+                observed,
+                Vec::new(),
+            );
+            *access.write() = pools;
+        }
+        state.pool_grant = Arc::new(AtomicBool::new(true));
+    }
+
+    fn bind(
+        &self,
+        installed: &Arc<InstalledWorkers>,
+        key: &CacheKey,
+        worker_url: &str,
         binding: &SourceBinding,
+        capabilities: &CacheCapabilities,
         mut pools: Vec<MooncakePoolConfig>,
     ) -> Vec<Arc<PoolSource>> {
-        let Some(installed) = self.installed.upgrade() else {
-            return Vec::new();
-        };
-        let endpoint = self
-            .registry
-            .endpoint
-            .as_deref()
-            .expect("enabled Store endpoint");
-        let worker_url = self.worker_url.as_str();
         let rank = binding.target.dp_rank;
         if pools.is_empty() {
-            if let Some(access) = capabilities
-                .rank_capability(rank)
-                .and_then(MooncakeRegistry::reported_access)
-            {
+            if let Some(access) = Self::reported_access(capabilities, rank) {
                 pools.push(MooncakePoolConfig {
                     namespace: None,
                     access: access.clone(),
@@ -169,18 +196,15 @@ impl MooncakeRegistration {
                     "Mooncake pool layout uses whole-block Store restore boundaries"
                 );
             }
-            let shared = self
-                .registry
-                .adapter(endpoint, &self.ctx)
-                .and_then(|adapter| {
-                    adapter.register(
-                        pool.access,
-                        binding.index.clone(),
-                        pool.namespace,
-                        binding.max_entries,
-                        Some(StoreIndexPin::new(&installed, &self.key, &binding.index)),
-                    )
-                });
+            let shared = self.adapter().and_then(|adapter| {
+                adapter.register(
+                    pool.access,
+                    binding.index.clone(),
+                    pool.namespace,
+                    binding.max_entries,
+                    Some(StoreIndexPin::new(installed, key, &binding.index)),
+                )
+            });
             match shared {
                 Ok(source) => bound.push(source),
                 Err(error) => warn!(
@@ -191,13 +215,13 @@ impl MooncakeRegistration {
         }
         bound
     }
-}
 
-impl MooncakeRegistry {
     /// The event publisher's configured backend ID must name the worker's
     /// data Master. Arbitrary backend aliases require an operator declaration.
-    fn reported_access(rank: &crate::kv_index::RankCapability) -> Option<&PoolAccess> {
-        rank.mooncake_store
+    fn reported_access(capabilities: &CacheCapabilities, rank: u32) -> Option<&PoolAccess> {
+        capabilities
+            .rank_capability(rank)?
+            .mooncake_store
             .as_ref()
             .filter(|pool| pool.data_master == pool.backend_id)
     }
@@ -219,17 +243,13 @@ impl MooncakeRegistry {
             .unwrap_or_default()
     }
 
-    fn adapter(
-        &self,
-        endpoint: &str,
-        ctx: &Arc<zmq::Context>,
-    ) -> Result<Arc<MooncakeKvEventAdapter>, String> {
+    fn adapter(&self) -> Result<Arc<MooncakeKvEventAdapter>, String> {
         let mut slot = self.adapter.lock();
         if let Some(adapter) = slot.as_ref() {
             return Ok(adapter.clone());
         }
-        let adapter = MooncakeKvEventAdapter::start(endpoint, ctx.clone())?;
-        info!(endpoint, "subscribing to Mooncake Store events");
+        let adapter = MooncakeKvEventAdapter::start(&self.endpoint, self.ctx.clone())?;
+        info!(endpoint = %self.endpoint, "subscribing to Mooncake Store events");
         *slot = Some(adapter.clone());
         Ok(adapter)
     }

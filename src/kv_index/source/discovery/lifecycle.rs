@@ -89,7 +89,7 @@ pub(super) struct LifecycleState {
     pub(super) probe_failures: u8,
     pub(super) trusted: bool,
     pub(super) verified_at: Instant,
-    pool_grant: Arc<AtomicBool>,
+    pub(super) pool_grant: Arc<AtomicBool>,
 }
 
 impl LifecycleState {
@@ -519,7 +519,6 @@ impl KvIndexSupervisor {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn monitor_hybrid_source(
         &self,
         provider: &Arc<LayoutWorkerProvider>,
@@ -528,7 +527,6 @@ impl KvIndexSupervisor {
         targets: Vec<(EventSource, Arc<SourceBinding>)>,
         capability: CacheCapabilities,
         assumed_plain_full: bool,
-        key: &CacheKey,
     ) {
         // Revalidate only publishers with an installed subscriber.
         let bound: BoundSources = targets
@@ -551,10 +549,7 @@ impl KvIndexSupervisor {
         let worker = worker_url.to_owned();
         let api_key = self.api_key.clone();
         let static_config = self.resolved_static_source(worker_url);
-        let mooncake = static_config
-            .is_none()
-            .then(|| self.mooncake_registration(key, worker_url))
-            .flatten();
+        let mooncake = self.mooncake.clone();
         let local_layout = capability.local_layout();
         let installed = Arc::downgrade(&self.installed);
         let strict_recovery = self.strict_recovery;
@@ -618,41 +613,9 @@ impl KvIndexSupervisor {
                 if provider.lifecycle.expire_if_needed() {
                     invalidate(&handles);
                 }
-                if let (Some(registration), Some(observed)) = (&mooncake, observed_layout) {
-                    let mut changed = targets
-                        .iter()
-                        .filter(|(_, binding)| {
-                            let rank = binding.target.dp_rank;
-                            capability
-                                .rank_capability(rank)
-                                .and_then(|rank| rank.mooncake_store.as_ref())
-                                != observed
-                                    .rank_capability(rank)
-                                    .and_then(|rank| rank.mooncake_store.as_ref())
-                        })
-                        .peekable();
-                    if changed.peek().is_some() {
-                        let Some(installed) = installed.upgrade() else {
-                            break;
-                        };
-                        // Pin the same index identity before retirement or shutdown can drop it.
-                        let workers = installed.workers.lock();
-                        if workers
-                            .get(&worker)
-                            .is_none_or(|current| !Arc::ptr_eq(&current.provider, &provider))
-                            || !provider.lifecycle.active.load(Ordering::Acquire)
-                        {
-                            break;
-                        }
-                        let mut state = provider.lifecycle.state.lock();
-                        state.pool_grant.store(false, Ordering::Release);
-                        for (_, binding) in changed {
-                            if let Some(access) = &binding.pool_access {
-                                let pools = registration.bind(&observed, binding, Vec::new());
-                                *access.write() = pools;
-                            }
-                        }
-                        state.pool_grant = Arc::new(AtomicBool::new(true));
+                if let (Some(mooncake), Some(observed)) = (&mooncake, observed_layout) {
+                    if let Some(installed) = installed.upgrade() {
+                        mooncake.refresh(&installed, &worker, &provider, &capability, &observed);
                     }
                     capability = observed;
                 }
@@ -729,7 +692,9 @@ impl KvIndexSupervisor {
         for (_url, subs) in workers.drain() {
             self.installed.retire_worker(subs);
         }
-        self.mooncake.clear();
+        if let Some(mooncake) = &self.mooncake {
+            mooncake.clear();
+        }
         self.lifecycles.lock().clear();
         drop(workers);
         info!("kv_index supervisor shut down");
