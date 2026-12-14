@@ -112,7 +112,10 @@ class RouterArgs:
     # Last so existing positional RouterArgs(...) calls keep their binding;
     # dataclass kw_only needs Python 3.10 and this package supports 3.8.
     prefix_preparation_timeout_ms: int = 1000
-    # After prefix_preparation_timeout_ms for the same binding reason. None
+    # listen(2) backlog of the client-facing socket (kernel caps it at net.core.somaxconn).
+    # Also last, for the same positional-binding reason as above.
+    listen_backlog: int = 128
+    # After the other late fields for the same binding reason. None
     # inherits the prefix budget; setting it opens a separate PD window (1-3600).
     preparation_timeout_secs: Optional[int] = None
 
@@ -557,6 +560,12 @@ class RouterArgs:
             default=RouterArgs.request_timeout_secs,
             help="Request timeout in seconds",
         )
+        parser.add_argument(
+            f"--{prefix}listen-backlog",
+            type=int,
+            default=RouterArgs.listen_backlog,
+            help="listen(2) backlog of the client-facing socket: how many completed connections can wait to be accepted. The kernel caps it at net.core.somaxconn. Raise it for clients that open many connections at once",
+        )
         # Retry configuration
         parser.add_argument(
             f"--{prefix}retry-max-retries",
@@ -722,6 +731,9 @@ class RouterArgs:
         return cls(**args_dict)
 
     def _validate_router_args(self):
+        if not 1 <= self.listen_backlog <= 2**31 - 1:
+            raise ValueError("listen_backlog must be between 1 and 2147483647")
+
         if self.kv_aware_session_affinity_ttl_secs is not None and not (
             1 <= self.kv_aware_session_affinity_ttl_secs <= 31_536_000
         ):
