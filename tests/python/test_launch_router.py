@@ -223,8 +223,33 @@ class TestLaunchRouter(unittest.TestCase):
         with self.assertRaises(ValueError):
             router_args._validate_router_args()
 
-        # The kwarg must reach the pyo3 Router constructor as-is.
+        # The stock launcher handoff: send the parsed RouterArgs through
+        # Router.from_args with the native constructor spy-patched, and
+        # assert it receives the budget as parsed — 8 when set, None (which
+        # inherits the prefix budget) when omitted. A hard-coded kwarg here
+        # would keep passing if from_args ever dropped the flag.
+        from unittest import mock
+
         from vllm_router import Router
+        from vllm_router import router as router_module
+
+        explicit = RouterArgs.from_cli_args(
+            parser.parse_args(["--preparation-timeout-secs", "8", "--policy", "random"])
+        )
+        unset = RouterArgs.from_cli_args(parser.parse_args(["--policy", "random"]))
+
+        with mock.patch.object(router_module, "_Router") as native_router:
+            Router.from_args(explicit)
+            Router.from_args(unset)
+        self.assertEqual(native_router.call_count, 2)
+        forwarded = [
+            call.kwargs.get("preparation_timeout_secs")
+            for call in native_router.call_args_list
+        ]
+        self.assertEqual(forwarded, [8, None])
+
+        # The spied seam does not exercise the real pyo3 signature, so keep
+        # one direct construction as the kwarg-acceptance pin.
         from vllm_router_rs import PolicyType
 
         router = Router(

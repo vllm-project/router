@@ -396,6 +396,13 @@ pub(crate) async fn prepare_http_token_inputs(
     render_images: bool,
 ) -> std::collections::HashMap<String, Result<HttpTokenInput, &'static str>> {
     use futures_util::{stream, StreamExt};
+    if urls.is_empty() {
+        // The shared HTTP cache/KV-aware paths call this with the whole
+        // candidate set; with no workers there is nothing to probe, so skip
+        // the body copies and serialization entirely — the per-worker probe
+        // stream never encoded an empty candidate set.
+        return std::collections::HashMap::new();
+    }
     urls.sort();
     urls.dedup();
     let input = match http_kv_input(body, route, render_images) {
@@ -447,10 +454,14 @@ pub(crate) async fn prepare_http_token_inputs(
     } else {
         1
     };
-    // The /tokenize fallback payloads are built and encoded once per call,
-    // lazily on the first worker that needs them; every other worker reuses
-    // the same bytes.
-    let tokenize_requests: std::sync::OnceLock<Option<Arc<[bytes::Bytes]>>> =
+    // The /tokenize fallback payloads are built and encoded at most once per
+    // call, lazily by the first worker that needs them; every other worker
+    // reuses the same bytes — or the same stopped build, since the deadline
+    // only moves one way. The shared deadline is checked before each
+    // prompt's encoding: the serialization is sync work no timeout can
+    // interrupt, so a build that starts near expiry must not run a whole
+    // prompt batch past the deadline.
+    let tokenize_requests: std::sync::OnceLock<Result<Arc<[bytes::Bytes]>, &'static str>> =
         std::sync::OnceLock::new();
     // Probes run at most eight at a time under one shared deadline; a worker
     // whose probe starts after it, or never starts, is reported as a timeout.
@@ -483,18 +494,12 @@ pub(crate) async fn prepare_http_token_inputs(
                         }
                         Ok(rendered) => (http_rendered_tokens(&rendered)?, "render", None),
                         Err("render_unavailable") if !image => {
-                            let requests = tokenize_requests
-                                .get_or_init(|| {
-                                    http_tokenize_fallback(body, route).and_then(|requests| {
-                                        requests
-                                            .iter()
-                                            .map(encode_request)
-                                            .collect::<Result<Arc<[bytes::Bytes]>, &'static str>>()
-                                            .ok()
-                                    })
-                                })
-                                .as_ref()
-                                .ok_or("render_unavailable")?;
+                            let requests = match tokenize_requests
+                                .get_or_init(|| token_fallback_requests(body, route, deadline))
+                            {
+                                Ok(requests) => requests,
+                                Err(reason) => return Err(*reason),
+                            };
                             let prompts = http_tokenize_prompts(
                                 client, &url, requests, headers, api_key, deadline,
                             )
@@ -742,6 +747,30 @@ pub(crate) fn http_tokenize_fallback(
         }
         _ => None,
     }
+}
+
+/// Builds and encodes the `/tokenize` fallback payloads under the shared
+/// preparation deadline: the batch is encoded one prompt at a time with the
+/// deadline checked before each, so a fallback that starts (or lands) near
+/// expiry stops instead of serializing a whole prompt batch past a deadline
+/// no timeout can interrupt mid-prompt. The build happens at most once per
+/// call; through the `OnceLock`, later workers reuse its bytes when it
+/// finished and its stop reason when the budget was spent first — the
+/// deadline only moves one way, so a stale reason is never wrong for them.
+fn token_fallback_requests(
+    body: &serde_json::Value,
+    route: &str,
+    deadline: tokio::time::Instant,
+) -> Result<Arc<[bytes::Bytes]>, &'static str> {
+    let requests = http_tokenize_fallback(body, route).ok_or("render_unavailable")?;
+    let mut encoded = Vec::with_capacity(requests.len());
+    for request in &requests {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("preparation_timeout");
+        }
+        encoded.push(encode_request(request).map_err(|_| "render_unavailable")?);
+    }
+    Ok(Arc::from(encoded))
 }
 
 fn http_rendered_tokens(body: &serde_json::Value) -> Result<Arc<[Vec<u32>]>, &'static str> {
@@ -1939,6 +1968,127 @@ mod tests {
         assert_eq!(result.err(), Some("preparation_timeout"));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         server.abort();
+    }
+
+    /// The lazy `/tokenize` fallback build is bounded by the shared deadline:
+    /// the batch is encoded one prompt at a time, checked before each, so a
+    /// build with no budget left stops before encoding its first prompt
+    /// instead of serializing the whole multi-prompt batch synchronously.
+    #[tokio::test]
+    async fn lazy_fallback_build_cuts_at_the_shared_deadline() {
+        use super::token_fallback_requests;
+        use serde_json::json;
+        use std::time::Duration;
+        let body = json!({"model": "m", "prompt": ["a", "b"], "max_tokens": 1});
+
+        // Budget still open: every prompt is encoded, keeping the exact
+        // per-prompt text and the shared model field.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let requests = token_fallback_requests(&body, "/v1/completions", deadline).unwrap();
+        assert_eq!(requests.len(), 2);
+        let first: serde_json::Value = serde_json::from_slice(&requests[0]).unwrap();
+        assert_eq!(first["prompt"], json!("a"));
+        assert_eq!(first["model"], json!("m"));
+
+        // Budget spent: not even the first prompt is encoded.
+        let spent = tokio::time::Instant::now();
+        assert_eq!(
+            token_fallback_requests(&body, "/v1/completions", spent).err(),
+            Some("preparation_timeout")
+        );
+    }
+
+    /// Exercises the lazily built fallback end to end within a working
+    /// deadline: workers without `/render` — the stock cache/KV-aware
+    /// candidates for prompt-only completions — are prepared through the
+    /// shared `/tokenize` payloads.
+    #[tokio::test]
+    async fn render_unavailable_workers_fall_back_to_tokenize_within_budget() {
+        use super::prepare_http_token_inputs;
+        use axum::{routing::post, Json, Router};
+        use serde_json::json;
+        use std::time::Duration;
+        let app = Router::new()
+            .route(
+                "/one/v1/completions/render",
+                post(|| async { axum::http::StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/one/tokenize",
+                post(|Json(request): Json<serde_json::Value>| async move {
+                    let ids: Vec<u32> = if request["prompt"] == "a" {
+                        vec![1, 2]
+                    } else {
+                        vec![3, 4]
+                    };
+                    Json(json!({"tokens": ids, "count": ids.len()}))
+                }),
+            )
+            .route(
+                "/two/v1/completions/render",
+                post(|| async { axum::http::StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/two/tokenize",
+                post(|Json(request): Json<serde_json::Value>| async move {
+                    let ids: Vec<u32> = if request["prompt"] == "a" {
+                        vec![1, 2]
+                    } else {
+                        vec![3, 4]
+                    };
+                    Json(json!({"tokens": ids, "count": ids.len()}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let one = format!("{base}/one");
+        let two = format!("{base}/two");
+        let body = json!({"model": "m", "prompt": ["a", "b"], "max_tokens": 1});
+        let results = prepare_http_token_inputs(
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
+            vec![one.clone(), two.clone()],
+            &body,
+            "/v1/completions",
+            None,
+            None,
+            Duration::from_secs(5),
+            false,
+        )
+        .await;
+        let input = results[&one]
+            .as_ref()
+            .expect("one prepares through tokenize");
+        assert_eq!(input.source, "tokenize");
+        assert_eq!(input.prompts.as_ref(), &[vec![1, 2], vec![3, 4]]);
+        let input = results[&two]
+            .as_ref()
+            .expect("two prepares through tokenize");
+        assert_eq!(input.source, "tokenize");
+        assert_eq!(input.prompts.as_ref(), &[vec![1, 2], vec![3, 4]]);
+        server.abort();
+    }
+
+    /// An empty candidate set is answered without touching the body: no
+    /// probes, no payload copy, no serialization.
+    #[tokio::test]
+    async fn empty_worker_set_returns_empty_inputs() {
+        use super::prepare_http_token_inputs;
+        use serde_json::json;
+        use std::time::Duration;
+        let body = json!({"model": "m", "prompt": ["a", "b"], "max_tokens": 1});
+        let results = prepare_http_token_inputs(
+            &reqwest::Client::new(),
+            vec![],
+            &body,
+            "/v1/completions",
+            None,
+            None,
+            Duration::from_secs(1),
+            false,
+        )
+        .await;
+        assert!(results.is_empty());
     }
 
     #[tokio::test]
