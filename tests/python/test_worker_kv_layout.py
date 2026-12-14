@@ -136,6 +136,7 @@ async def test_engine_reports_the_active_mooncake_lookup_keys(
     store = SimpleNamespace(
         lookup_server=object(),
         _capacity_only=False,
+        store=SimpleNamespace(batch_get_into_multi_buffers=Mock()),
         token_dbs=[SimpleNamespace(chunk_size=32) for _ in worker_group_ids],
         _lookup_key_prefixes=[prefixes[i] for i in worker_group_ids],
         _kv_cache_groups=[groups[i] for i in worker_group_ids],
@@ -177,6 +178,7 @@ async def test_engine_reports_the_active_mooncake_lookup_keys(
         "data_master": "store.example:50051",
         "backend_id": "store.example:50051",
         "tenant_id": "tenant-a",
+        "allow_mixed_media": True,
         "groups": [
             {
                 "group_idx": 0,
@@ -191,6 +193,12 @@ async def test_engine_reports_the_active_mooncake_lookup_keys(
         ],
     }
     assert msgpack.unpackb(msgpack.packb(report, strict_types=True)) == report
+    load = store.store.batch_get_into_multi_buffers
+    store.store.batch_get_into_multi_buffers = None
+    assert not engine_layout._engine_rank_capabilities(engine, publisher)[
+        "mooncake_store"
+    ]["allow_mixed_media"]
+    store.store.batch_get_into_multi_buffers = load
     connector.connector_scheduler._store_group_ids = [0, 1]
     assert "mooncake_store" not in engine_layout._engine_rank_capabilities(
         engine, publisher
@@ -501,6 +509,37 @@ def _capabilities_client(engine_client, *, builtin_sources=False):
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://worker"
     )
+
+
+@pytest.mark.asyncio
+async def test_capabilities_retries_a_failed_store_probe(runtime_engine):
+    engine = runtime_engine
+    publisher = engine.scheduler.get_kv_event_publisher_config()
+    engine.scheduler.connector = type("MooncakeStoreConnector", (), {})()
+    engine.scheduler.connector.connector_scheduler = SimpleNamespace(
+        enable_lookup=True, _store_group_ids=[0]
+    )
+    store = (("store:50051", "tenant"), [(32, ["model@"], True)], True, True)
+    engine.collective_rpc = Mock(side_effect=[RuntimeError("probe failed"), [store]])
+    core = SimpleNamespace(
+        call_utility_all_async=AsyncMock(
+            side_effect=lambda _: [engine_layout._engine_routing_report(engine)]
+        )
+    )
+    client = SimpleNamespace(
+        get_kv_event_sources=lambda: {engine.engine_index: publisher}, engine_core=core
+    )
+    async with _capabilities_client(client) as http:
+        first = await http.get("/kv_routing_capabilities")
+        second = await http.get("/kv_routing_capabilities")
+        third = await http.get("/kv_routing_capabilities")
+    assert first.status_code == second.status_code == third.status_code == 200
+    layout = first.json()["ranks"][0]
+    assert "mooncake_store" not in layout
+    assert "mooncake_store_probe_pending" not in layout
+    assert second.json()["ranks"][0]["mooncake_store"]["tenant_id"] == "tenant"
+    assert second.json() == third.json()
+    assert engine.collective_rpc.call_count == 2
 
 
 async def fetch_capabilities(monkeypatch, source_ranks, reports, *, per_rank=False):

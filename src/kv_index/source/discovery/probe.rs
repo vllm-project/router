@@ -59,7 +59,7 @@ pub(super) fn worker_descriptor(worker: &WorkerDiscovery) -> Result<WorkerDescri
         server_info,
         sources,
         model_id: worker.model_id.clone(),
-        hybrid: worker.hybrid.clone(),
+        hybrid: worker.hybrid.as_ref().map(CacheCapabilities::local_layout),
         assumed_plain_full: worker.assumed_plain_full,
         connector: None,
     })

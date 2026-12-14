@@ -276,7 +276,7 @@ impl PlacementEvidence {
 impl crate::policies::TieredMatchProvider for SourceBinding {
     fn shared_prefix_lookup(&self, rank: u32) -> Option<SharedPrefixLookup> {
         (rank == self.target.dp_rank
-            && self.pool_access.is_empty()
+            && self.pool_access.is_none()
             && self.plain_attention_match()
             && self.groups[0].group_idx == 0
             && self.groups[0].block_size as usize == self.keys.block_size())
@@ -447,7 +447,8 @@ struct PreparedDomain {
 pub(in crate::kv_index) struct PoolPages {
     pub(in crate::kv_index) chunks: Vec<PageTiers<'static>>,
     pub(in crate::kv_index) snapshot: PlacementSnapshot,
-    pub(in crate::kv_index) endpoints: SmallVec<[(Arc<SourceBinding>, [u64; 2]); 1]>,
+    pub(in crate::kv_index) endpoints:
+        SmallVec<[(Arc<SourceBinding>, u32, StoreDiskContinuation); 1]>,
 }
 
 impl<'a> RequestHashCache<'a> {

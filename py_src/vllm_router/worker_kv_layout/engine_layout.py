@@ -342,7 +342,10 @@ def _engine_rank_capabilities(engine: Any, publisher: Any) -> dict[str, Any] | N
                 "min_tokens": min_tokens,
                 "checkpoint_alignment_tokens": alignment,
             }
-    if store := report_store_lookup(engine, report):
+    store, retry_store = report_store_lookup(engine, report)
+    if retry_store:
+        report["mooncake_store_probe_pending"] = True
+    if store is not None:
         report["mooncake_store"] = store
     return report
 

@@ -233,6 +233,16 @@ pub(crate) struct VerifiedLayout {
 }
 
 impl CacheCapabilities {
+    /// Worker-local event bindings are independent of Store access.
+    pub(in crate::kv_index) fn local_layout(&self) -> Self {
+        let mut local = self.clone();
+        local.mooncake_pools.clear();
+        for rank in &mut local.ranks {
+            rank.mooncake_store = None;
+        }
+        local
+    }
+
     pub(crate) fn is_plain_full_attention(&self) -> bool {
         !self.ranks.is_empty()
             && self

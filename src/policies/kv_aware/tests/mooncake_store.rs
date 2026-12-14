@@ -35,6 +35,7 @@ fn mixed_store_credit_prices_only_the_uncached_portion_of_each_tier() {
             &[StoreDiskContinuation {
                 ram_end: 2,
                 disk_end: 4,
+                ram_tail: None,
             }],
         );
         let expected = f64::from(device) * 16.0
@@ -43,6 +44,40 @@ fn mixed_store_credit_prices_only_the_uncached_portion_of_each_tier() {
         assert!((result.credited_tokens - expected).abs() < 1e-9);
         assert_eq!(result.predicted_cached_tokens, 64);
     }
+}
+
+#[test]
+fn ram_after_disk_outscores_a_single_ram_block_before_disk() {
+    let target = target("worker", 0);
+    let candidate = CandidateView {
+        target: &target,
+        matches: &[],
+        load: LoadSample::default(),
+        input_tokens: 65,
+        prefill_tokens: None,
+    };
+    let params = CostParams {
+        block_size: 16,
+        ..CostParams::default()
+    };
+    let plans = [
+        StoreDiskContinuation {
+            ram_end: 1,
+            disk_end: 4,
+            ram_tail: None,
+        },
+        StoreDiskContinuation {
+            ram_end: 0,
+            disk_end: 4,
+            ram_tail: Some(Arc::from([(1, 4)])),
+        },
+    ];
+    let costs = plans.map(|plan| {
+        let estimate = prefix_estimate_with_store(&candidate, &params, &[plan]);
+        assert_eq!(estimate.predicted_cached_tokens, 64);
+        estimate.remaining_work(65) as f64
+    });
+    assert_eq!(TemperaturePicker::new(0.0).pick(&costs), Some(1));
 }
 
 #[test]
@@ -91,6 +126,7 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
                 store_disk_continuations: vec![StoreDiskContinuation {
                     ram_end: 1,
                     disk_end: 2,
+                    ram_tail: None,
                 }],
             }
         }

@@ -11,26 +11,33 @@ use crate::kv_index::{
     MatchLookup, PlacementEvidence, RequestHashCache, SourceBinding, StorageTier, TierMatch,
 };
 
-/// A RAM prefix and disk tail proved together by one Store pool snapshot.
-#[derive(Clone, Copy)]
+/// RAM and disk coverage proved together by one Store pool snapshot.
+#[derive(Clone, Default)]
 pub(crate) struct StoreDiskContinuation {
     pub(crate) ram_end: u32,
     pub(crate) disk_end: u32,
+    pub(crate) ram_tail: Option<Arc<[(u32, u32)]>>,
 }
 
 impl StoreDiskContinuation {
     pub(crate) fn after_device(
-        self,
+        &self,
         device_blocks: u32,
         ram_credit: f64,
         disk_credit: f64,
     ) -> (u32, f64) {
-        let ram_blocks = self.ram_end.saturating_sub(device_blocks);
-        let disk_blocks = self
-            .disk_end
-            .saturating_sub(self.ram_end.max(device_blocks));
+        let remaining = self.disk_end.saturating_sub(device_blocks);
+        let ram_blocks = self.ram_end.saturating_sub(device_blocks)
+            + self
+                .ram_tail
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|&(start, end)| end.saturating_sub(start.max(device_blocks)))
+                .sum::<u32>();
+        let disk_blocks = remaining.saturating_sub(ram_blocks);
         (
-            self.disk_end.saturating_sub(device_blocks),
+            remaining,
             f64::from(ram_blocks) * ram_credit + f64::from(disk_blocks) * disk_credit,
         )
     }
@@ -115,7 +122,7 @@ impl SourceBinding {
         let cap = self.reusable_prompt_cap(tokens.len());
         let unit = self.keys.block_size();
         if !cache.allow_pool
-            || self.pool_access.is_empty()
+            || self.pool_access.is_none()
             || block_size == 0
             || unit == 0
             || cap < block_size as usize
@@ -136,8 +143,12 @@ impl SourceBinding {
         };
         let mut matches = MatchLookup::default();
         let mut proofs = Vec::new();
-        for source in self
+        let pool_access = self
             .pool_access
+            .as_ref()
+            .expect("Store access is enabled")
+            .read();
+        for source in pool_access
             .iter()
             .filter(|pool| pool.namespace.as_deref() == namespace)
         {
@@ -147,7 +158,7 @@ impl SourceBinding {
             let Some((key_count, pool)) = cache.pool_pages(tokens, self, adapter, source) else {
                 continue;
             };
-            // Cache token endpoints, including misses. Rank leases and proofs stay local.
+            // Cache the restore plan, including misses. Rank leases and proofs stay local.
             let project = |tier, fine_grained: bool| {
                 let pages = self
                     .groups
@@ -206,52 +217,126 @@ impl SourceBinding {
                     .collect::<Vec<_>>();
                 self.credit_for_pages(&pages, cap, self.replay_tokens).0
             };
-            let ends = if let Some((_, ends)) = pool
+            let restore = if let Some((_, _, plan)) = pool
                 .endpoints
                 .iter()
-                .find(|(layout, _)| self.same_restore_layout(layout))
+                .find(|(layout, unit, _)| *unit == block_size && self.same_restore_layout(layout))
             {
-                *ends
+                plan.clone()
             } else {
                 let fine_grained =
                     self.partial_hash_hits && self.supports_partial_store_restore(&source.access);
-                let ends = [StorageTier::External, StorageTier::Disk]
-                    .map(|tier| project(tier, fine_grained));
-                pool.endpoints.push((self.clone(), ends));
-                ends
+                let [ram_end, disk_end] = [StorageTier::External, StorageTier::Disk].map(|tier| {
+                    u32::try_from(project(tier, fine_grained) / u64::from(block_size))
+                        .unwrap_or_default()
+                });
+                let plan = StoreDiskContinuation {
+                    ram_end,
+                    disk_end,
+                    ram_tail: self.store_ram_tail(
+                        &source.access,
+                        &pool.chunks,
+                        block_size,
+                        ram_end,
+                        disk_end,
+                    ),
+                };
+                pool.endpoints
+                    .push((self.clone(), block_size, plan.clone()));
+                plan
             };
-            let [ram_end, mut disk_end] = ends
-                .map(|tokens| u32::try_from(tokens / u64::from(block_size)).unwrap_or_default());
-            // A disk-assisted restore can use the same pool's RAM prefix.
-            if source.access.allow_mixed_media && ram_end != 0 {
-                if disk_end > ram_end {
-                    matches
-                        .store_disk_continuations
-                        .push(StoreDiskContinuation { ram_end, disk_end });
-                }
-                disk_end = 0;
-            }
+            let StoreDiskContinuation {
+                ram_end,
+                mut disk_end,
+                ref ram_tail,
+            } = restore;
             if ram_end != 0 || disk_end != 0 {
                 proofs.push(PlacementEvidence::new(
                     pool.snapshot.clone(),
                     source.control.clone(),
                     self.binding.clone(),
                 ));
-                matches.hits.extend(
-                    [
-                        (StorageTier::External, ram_end),
-                        (StorageTier::Disk, disk_end),
-                    ]
+                let mut ram = (ram_end != 0)
+                    .then_some((0, ram_end))
                     .into_iter()
-                    .filter(|&(_, end)| end != 0)
-                    .map(|(tier, end)| TierMatch {
+                    .collect::<Vec<_>>();
+                ram.extend_from_slice(ram_tail.as_deref().unwrap_or_default());
+                if !ram.is_empty() {
+                    matches.hits.push(TierMatch {
                         target: self.target.clone(),
-                        tier,
-                        segments: vec![(0, end)],
-                    }),
-                );
+                        tier: StorageTier::External,
+                        segments: ram,
+                    });
+                    if source.access.allow_mixed_media {
+                        if disk_end > ram_end {
+                            matches.store_disk_continuations.push(restore);
+                        }
+                        disk_end = 0;
+                    }
+                }
+                if disk_end != 0 {
+                    matches.hits.push(TierMatch {
+                        target: self.target.clone(),
+                        tier: StorageTier::Disk,
+                        segments: vec![(0, disk_end)],
+                    });
+                }
             }
         }
         (matches, proofs)
+    }
+
+    /// Dense attention reads every chunk inside the verified prefix. A score
+    /// block is RAM-only when all its overlapping chunks in all groups are RAM.
+    fn store_ram_tail(
+        &self,
+        access: &PoolAccess,
+        chunks: &[PageTiers<'_>],
+        block_size: u32,
+        ram_end: u32,
+        disk_end: u32,
+    ) -> Option<Arc<[(u32, u32)]>> {
+        if !access.allow_mixed_media
+            || disk_end <= ram_end
+            || !self.groups.iter().all(|group| {
+                matches!(
+                    group.kind,
+                    GroupRule::FullAttention | GroupRule::CompressedFullAttention { .. }
+                )
+            })
+        {
+            return None;
+        }
+        let block = u64::from(block_size);
+        let tail_start = u64::from(ram_end) * block;
+        let tail_end = u64::from(disk_end) * block;
+        let mut ram = vec![true; (disk_end - ram_end) as usize];
+        for (group, chunks) in access.groups.iter().zip(chunks) {
+            let chunk = u64::from(group.chunk_tokens);
+            for position in tail_start / chunk..tail_end.div_ceil(chunk) {
+                let end = (position + 1) * chunk;
+                let hash = (end / self.keys.block_size() as u64 - 1) as usize;
+                if !chunks
+                    .get(hash)
+                    .is_some_and(|bits| bits.contains(StorageTier::External))
+                {
+                    let start = ((end - chunk) / block).max(u64::from(ram_end));
+                    let end = end.div_ceil(block).min(u64::from(disk_end));
+                    ram[(start - u64::from(ram_end)) as usize..(end - u64::from(ram_end)) as usize]
+                        .fill(false);
+                }
+            }
+        }
+        let mut runs = Vec::new();
+        let mut start = None;
+        for (i, ram) in ram.into_iter().chain([false]).enumerate() {
+            let position = ram_end + i as u32;
+            if ram {
+                start.get_or_insert(position);
+            } else if let Some(start) = start.take() {
+                runs.push((start, position));
+            }
+        }
+        (!runs.is_empty()).then(|| runs.into())
     }
 }

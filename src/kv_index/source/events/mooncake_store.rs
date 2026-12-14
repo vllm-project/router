@@ -1121,6 +1121,29 @@ mod tests {
         assert_eq!(matches.hits.len(), 1);
         assert_eq!(matches.hits[0].segments, [(0, 2)]);
         assert!(matches.store_disk_continuations.is_empty());
+
+        adapter.apply(
+            3,
+            [
+                event(EventType::Cleared, "", [0; 32], ""),
+                event(EventType::Stored, "a", keys[0], "disk"),
+                event(EventType::Stored, "a", keys[1], "cpu"),
+                event(EventType::Stored, "a", keys[2], "cpu"),
+                event(EventType::Stored, "a", keys[3], "cpu"),
+            ],
+        );
+        let matches = query();
+        assert_eq!(matches.hits[0].segments, [(1, 4)]);
+        let [continuation] = matches.store_disk_continuations.as_slice() else {
+            panic!("expected one mixed restore");
+        };
+        assert_eq!(continuation.after_device(0, 0.5, 0.25), (4, 1.75));
+        assert_eq!(continuation.after_device(2, 0.5, 0.25), (2, 1.0));
+        adapter.apply(4, [event(EventType::Removed, "a", keys[1], "cpu")]);
+        let matches = query();
+        assert!(matches.store_disk_continuations.is_empty());
+        assert_eq!(matches.hits[0].segments, [(0, 1)]);
+        assert_eq!(matches.hits[0].tier, StorageTier::Disk);
     }
 
     #[test]
@@ -1456,12 +1479,14 @@ mod tests {
         assert_boundary(&binding, 64);
 
         // The same rank cannot restore an interior boundary using larger chunks.
-        let mut layout = binding.pool_access[0].access.clone();
+        let mut layout = binding.pool_access.as_ref().unwrap().read()[0]
+            .access
+            .clone();
         layout.groups[0].chunk_tokens = 32;
         let larger = adapter
             .register(layout, binding.index.clone(), None, 32, None)
             .unwrap();
-        Arc::get_mut(&mut binding).unwrap().pool_access = vec![larger];
+        *binding.pool_access.as_ref().unwrap().write() = vec![larger];
         adapter.apply(
             6,
             ["a", "b"]

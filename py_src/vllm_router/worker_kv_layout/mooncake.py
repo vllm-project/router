@@ -72,7 +72,7 @@ def _store_connector(connector: Any) -> Any:
 
 def _worker_lookup_layout(
     _worker: Any,
-) -> tuple[tuple[str, str], list[Any], bool] | None:
+) -> tuple[tuple[str, str], list[Any], bool, bool] | None:
     try:
         from vllm.distributed.kv_transfer import get_kv_transfer_group
 
@@ -99,7 +99,12 @@ def _worker_lookup_layout(
                 strict=True,
             )
         ]
-        return _store_identity, layout, store.coord.enable_partial_hash_hits
+        # This worker loads a batch of independent objects by key. The Store
+        # resolves a readable replica for each key, across RAM and disk.
+        mixed = callable(
+            getattr(getattr(store, "store", None), "batch_get_into_multi_buffers", None)
+        )
+        return _store_identity, layout, store.coord.enable_partial_hash_hits, mixed
     except Exception:
         # A failed rank reply can leave other replies in the executor queue.
         _warn_unavailable(
@@ -111,29 +116,34 @@ def _worker_lookup_layout(
 
 def report_store_lookup(
     engine: Any, rank_layout: dict[str, Any]
-) -> dict[str, Any] | None:
+) -> tuple[dict[str, Any] | None, bool]:
     try:
         connector = _store_connector(getattr(engine.scheduler, "connector", None))
         scheduler = getattr(connector, "connector_scheduler", None)
         if scheduler is None or not scheduler.enable_lookup:
-            return None
+            return None, False
         # This executor belongs to one DP engine. It must drain every model
         # worker reply before the next RPC. Only its lookup server reports.
         # The Router's HTTP probe has its own timeout.
-        reports = [
-            report
-            for report in engine.collective_rpc(_worker_lookup_layout)
-            if report is not None
-        ]
+        try:
+            reports = [
+                report
+                for report in engine.collective_rpc(_worker_lookup_layout)
+                if report is not None
+            ]
+        except Exception:
+            _warn_unavailable("the Store lookup probe failed; it will be retried")
+            _logger.debug("Could not probe Mooncake Store", exc_info=True)
+            return None, True
         if len(reports) != 1:
             _warn_unavailable("expected one lookup server report per DP engine")
-            return None
-        (master, tenant), groups, partial = reports[0]
+            return None, not reports
+        (master, tenant), groups, partial, mixed = reports[0]
         if partial != rank_layout["partial_hash_hits"]:
             _warn_unavailable(
                 "the connector and scheduler disagree on partial hash hits"
             )
-            return None
+            return None, False
         # The worker may already have a compact Store-only projection. Original
         # group IDs come from the scheduler and the rank's engine layout.
         group_ids = [
@@ -143,7 +153,7 @@ def report_store_lookup(
         ]
         if group_ids != list(getattr(scheduler, "_store_group_ids", group_ids)):
             _warn_unavailable("the connector and scheduler disagree on Store groups")
-            return None
+            return None, False
         groups = [
             {"group_idx": group_idx, "chunk_tokens": size, "object_prefixes": prefixes}
             for group_idx, (size, prefixes, _) in zip(
@@ -152,14 +162,15 @@ def report_store_lookup(
         ]
         if not groups:
             _warn_unavailable("the connector reported no cacheable Store groups")
-            return None
+            return None, False
         return {
             "data_master": master,
             "backend_id": master,
             "tenant_id": tenant,
+            "allow_mixed_media": mixed,
             "groups": groups,
-        }
+        }, False
     except Exception:
         _warn_unavailable("the Store lookup layout is incompatible with the scheduler")
         _logger.debug("Could not read the Mooncake Store lookup layout", exc_info=True)
-        return None
+        return None, False

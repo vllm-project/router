@@ -11,7 +11,10 @@ use crate::kv_index::{
 impl SourceBinding {
     pub(in crate::kv_index) fn with_pool_access(mut self, source: Arc<PoolSource>) -> Self {
         assert!(self.accepts_pool(&source.access));
-        self.pool_access.push(source);
+        self.pool_access
+            .get_or_insert_with(Default::default)
+            .get_mut()
+            .push(source);
         self
     }
 }

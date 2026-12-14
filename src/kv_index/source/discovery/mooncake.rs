@@ -3,20 +3,29 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tracing::{info, warn};
 
 use super::{split_worker_rank, CacheKey, InstalledWorkers, KvIndexSupervisor};
 use crate::config::StaticKvEventSources;
-use crate::kv_index::source::events::mooncake_store::MooncakeKvEventAdapter;
+use crate::kv_index::source::events::mooncake_store::{MooncakeKvEventAdapter, PoolSource};
 use crate::kv_index::{
     CacheCapabilities, KvBlockIndexer, MooncakePoolConfig, PoolAccess, SourceBinding,
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct MooncakeRegistry {
     pub(super) endpoint: Option<String>,
-    adapter: Mutex<Option<Arc<MooncakeKvEventAdapter>>>,
+    adapter: Arc<Mutex<Option<Arc<MooncakeKvEventAdapter>>>>,
+}
+
+pub(super) struct MooncakeRegistration {
+    registry: MooncakeRegistry,
+    ctx: Arc<zmq::Context>,
+    installed: Weak<InstalledWorkers>,
+    key: CacheKey,
+    worker_url: String,
+    configured: Vec<PoolAccess>,
 }
 
 /// Retain an index identity until its Store projection is retired.
@@ -60,11 +69,61 @@ impl KvIndexSupervisor {
         worker_url: &str,
         mut binding: SourceBinding,
     ) -> SourceBinding {
-        let Some(endpoint) = self.mooncake.endpoint.as_deref() else {
+        let Some(registration) = self.mooncake_registration(key, worker_url) else {
             return binding;
         };
+        let pools = MooncakeRegistry::operator_pools(
+            &self.static_sources,
+            worker_url,
+            binding.target.dp_rank,
+        );
+        binding.pool_access = Some(RwLock::new(registration.bind(
+            capabilities,
+            &binding,
+            pools,
+        )));
+        binding
+    }
+
+    pub(super) fn mooncake_registration(
+        &self,
+        key: &CacheKey,
+        worker_url: &str,
+    ) -> Option<MooncakeRegistration> {
+        self.mooncake.endpoint.as_ref()?;
+        Some(MooncakeRegistration {
+            registry: self.mooncake.clone(),
+            ctx: self.ctx.clone(),
+            installed: Arc::downgrade(&self.installed),
+            key: key.clone(),
+            worker_url: worker_url.into(),
+            configured: self
+                .static_sources
+                .values()
+                .filter_map(|source| source.hybrid.as_ref())
+                .flat_map(|layout| layout.mooncake_pools.iter().map(|pool| pool.access.clone()))
+                .collect(),
+        })
+    }
+}
+
+impl MooncakeRegistration {
+    pub(super) fn bind(
+        &self,
+        capabilities: &CacheCapabilities,
+        binding: &SourceBinding,
+        mut pools: Vec<MooncakePoolConfig>,
+    ) -> Vec<Arc<PoolSource>> {
+        let Some(installed) = self.installed.upgrade() else {
+            return Vec::new();
+        };
+        let endpoint = self
+            .registry
+            .endpoint
+            .as_deref()
+            .expect("enabled Store endpoint");
+        let worker_url = self.worker_url.as_str();
         let rank = binding.target.dp_rank;
-        let mut pools = MooncakeRegistry::operator_pools(&self.static_sources, worker_url, rank);
         if pools.is_empty() {
             if let Some(access) = capabilities
                 .rank_capability(rank)
@@ -76,14 +135,13 @@ impl KvIndexSupervisor {
                 });
             }
         }
+        let mut bound = Vec::new();
         for pool in pools {
             // Operator aliases remain authoritative even after idle eviction.
             if self
-                .static_sources
-                .values()
-                .filter_map(|source| source.hybrid.as_ref())
-                .flat_map(|layout| &layout.mooncake_pools)
-                .any(|configured| configured.access.conflicts_with(&pool.access))
+                .configured
+                .iter()
+                .any(|configured| configured.conflicts_with(&pool.access))
             {
                 warn!(
                     worker_url,
@@ -112,7 +170,7 @@ impl KvIndexSupervisor {
                 );
             }
             let shared = self
-                .mooncake
+                .registry
                 .adapter(endpoint, &self.ctx)
                 .and_then(|adapter| {
                     adapter.register(
@@ -120,18 +178,18 @@ impl KvIndexSupervisor {
                         binding.index.clone(),
                         pool.namespace,
                         binding.max_entries,
-                        Some(StoreIndexPin::new(&self.installed, key, &binding.index)),
+                        Some(StoreIndexPin::new(&installed, &self.key, &binding.index)),
                     )
                 });
             match shared {
-                Ok(source) => binding.pool_access.push(source),
+                Ok(source) => bound.push(source),
                 Err(error) => warn!(
                     worker_url,
                     rank, error, "Mooncake pool registration rejected"
                 ),
             }
         }
-        binding
+        bound
     }
 }
 

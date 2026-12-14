@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use smallvec::SmallVec;
 
 /// All ranks of a worker share its active flag. The gate serializes an individual
@@ -86,7 +86,7 @@ pub struct SourceBinding {
     /// state live here; cache residency lives only in this shared index.
     pub(in crate::kv_index) index: Arc<KvBlockIndexer>,
     pub(in crate::kv_index) owner: ResidencyOwner,
-    pub(in crate::kv_index) pool_access: Vec<Arc<PoolSource>>,
+    pub(in crate::kv_index) pool_access: Option<RwLock<Vec<Arc<PoolSource>>>>,
     pub(in crate::kv_index) control: Arc<StreamControl>,
     pub(in crate::kv_index) binding: Option<crate::kv_index::source::binding::SourceLease>,
 }
@@ -172,7 +172,7 @@ impl SourceBinding {
             requires_root_proof: false,
             index: Arc::new(KvBlockIndexer::new()),
             owner,
-            pool_access: Vec::new(),
+            pool_access: None,
             control: Arc::new(StreamControl::default()),
             binding: None,
         }

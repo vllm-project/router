@@ -75,36 +75,59 @@ async fn mooncake_pool_access_comes_only_from_the_matching_operator_layout() {
     let worker = "http://worker:8000";
     assert!(attach(&supervisor, &layout, worker, 1)
         .pool_access
-        .is_empty());
+        .as_ref()
+        .is_none_or(|pools| pools.read().is_empty()));
     let publisher = supervisor.ctx.socket(zmq::PUB).unwrap();
     publisher.bind("tcp://127.0.0.1:*").unwrap();
     supervisor.set_mooncake_endpoint(Some(publisher.get_last_endpoint().unwrap().unwrap()));
     assert!(attach(&supervisor, &layout, worker, 0)
         .pool_access
-        .is_empty());
+        .as_ref()
+        .is_none_or(|pools| pools.read().is_empty()));
     let binding = attach(&supervisor, &layout, worker, 1);
-    assert_eq!(binding.pool_access.len(), 1);
-    assert_eq!(binding.pool_access[0].access.data_master, "master:50051");
-    assert_eq!(binding.pool_access[0].access.backend_id, "pool");
+    assert_eq!(binding.pool_access.as_ref().unwrap().read().len(), 1);
+    assert_eq!(
+        binding.pool_access.as_ref().unwrap().read()[0]
+            .access
+            .data_master,
+        "master:50051"
+    );
+    assert_eq!(
+        binding.pool_access.as_ref().unwrap().read()[0]
+            .access
+            .backend_id,
+        "pool"
+    );
     assert!(attach(&supervisor, &layout, "http://other:8000", 1)
         .pool_access
-        .is_empty());
+        .as_ref()
+        .is_none_or(|pools| pools.read().is_empty()));
 
     let access = layout.ranks[0].mooncake_store.as_mut().unwrap();
     access.data_master = "master:50051".into();
     let other = "http://other:8000";
     assert!(attach(&supervisor, &layout, other, 0)
         .pool_access
-        .is_empty());
+        .as_ref()
+        .is_none_or(|pools| pools.read().is_empty()));
 
     let access = layout.ranks[0].mooncake_store.as_mut().unwrap();
     access.backend_id = access.data_master.clone();
     access.groups[0].chunk_tokens = 32;
     assert!(attach(&supervisor, &layout, other, 0)
         .pool_access
-        .is_empty());
+        .as_ref()
+        .is_none_or(|pools| pools.read().is_empty()));
     layout.ranks[0].mooncake_store.as_mut().unwrap().groups[0].chunk_tokens = 16;
-    assert_eq!(attach(&supervisor, &layout, other, 0).pool_access.len(), 1);
+    assert_eq!(
+        attach(&supervisor, &layout, other, 0)
+            .pool_access
+            .as_ref()
+            .unwrap()
+            .read()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -173,8 +196,19 @@ async fn assert_reported_mooncake_pool(worker_url: &str, layout_model: &str) {
     let provider = supervisor.installed.workers.lock()[worker_url]
         .provider
         .clone();
-    assert_eq!(provider.indexes[&0].pool_access.len(), 1);
-    assert!(provider.indexes[&1].pool_access.is_empty());
+    assert_eq!(
+        provider.indexes[&0]
+            .pool_access
+            .as_ref()
+            .unwrap()
+            .read()
+            .len(),
+        1
+    );
+    assert!(provider.indexes[&1]
+        .pool_access
+        .as_ref()
+        .is_none_or(|pools| pools.read().is_empty()));
 
     let prompt = [23; 17];
     let hash = provider.indexes[&0].keys.generate_block_keys(&prompt)[0];
@@ -216,7 +250,11 @@ async fn assert_reported_mooncake_pool(worker_url: &str, layout_model: &str) {
                 ),
             ],
         );
-        while provider.indexes[&0].pool_access[0].control.generation() == 0 {
+        while provider.indexes[&0].pool_access.as_ref().unwrap().read()[0]
+            .control
+            .generation()
+            == 0
+        {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let hits = |rank| {
@@ -247,6 +285,146 @@ async fn assert_reported_mooncake_pool(worker_url: &str, layout_model: &str) {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn mooncake_report_changes_keep_device_credit() {
+    use crate::kv_index::{RequestHashCache, StorageTier};
+    use crate::policies::TieredMatchProvider;
+    use serde_json::json;
+
+    for enabled in [false, true] {
+        let (publisher_url, replay_url, publisher, replay) = layout_endpoints();
+        let (mut supervisor, _) =
+            KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
+        let store_publisher = supervisor.ctx.socket(zmq::XPUB).unwrap();
+        store_publisher.bind("tcp://127.0.0.1:*").unwrap();
+        if enabled {
+            supervisor
+                .set_mooncake_endpoint(Some(store_publisher.get_last_endpoint().unwrap().unwrap()));
+        }
+        let topic = "boot-0";
+        let mut report = plain_full_layout("model", topic, 16);
+        let access = full_attention_pool("store:50051", "tenant", 0, 16);
+        report.ranks[0].mooncake_store = Some(access.clone());
+        let layout = Arc::new(Mutex::new(report));
+        let served = layout.clone();
+        let app = axum::Router::new().route(
+            "/kv_routing_capabilities",
+            axum::routing::get(move || {
+                let report = automatic_layout(served.lock().clone());
+                async move { axum::Json(report) }
+            }),
+        );
+        let sources = Arc::new(Mutex::new(json!({"0": {
+            "endpoint": publisher_url, "replay_endpoint": replay_url,
+            "topic": topic, "publisher": "zmq"
+        }})));
+        let (worker, server) = source_boundary_worker_with_routes(
+            app,
+            json!({"model_id": "model", "instance_id": "worker", "kv_block_size": 16}),
+            sources,
+        )
+        .await;
+        let _server = AbortTestServer(server);
+        supervisor.on_worker_added(&worker).await.unwrap();
+        let provider = supervisor.installed.workers.lock()[&worker]
+            .provider
+            .clone();
+        let index = &provider.indexes[&0];
+        let prompt = [27; 33];
+        boundary_subscription(&publisher, topic, false).await;
+        let request = recv_frames(&replay).await;
+        let payload = event_payload(
+            1.0,
+            &[crate::kv_index::KVEvent::BlockStored(full_store(
+                &prompt[..16],
+                16,
+                None,
+            ))],
+            Some(0),
+        );
+        replay_reply(&replay, &request, topic.as_bytes(), 0, &payload);
+        replay_reply(&replay, &request, &[], -1, &[]);
+        let lookup = || {
+            let mut cache = RequestHashCache::default();
+            cache.allow_pool = true;
+            cache.placement = Some(Vec::new());
+            let matches = provider.matches_with_cache(&prompt, 16, None, 0, &mut cache);
+            (matches, cache.placement.unwrap())
+        };
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while lookup().0.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if enabled {
+            let pools = index.pool_access.as_ref().unwrap().read();
+            let source = &pools[0];
+            let hashes = index.keys.generate_block_keys(&prompt);
+            index.index.with_stream_batch(
+                &source.owner.target(),
+                &source.owner,
+                &source.control,
+                |state, batch| {
+                    state.reset(None, true);
+                    batch
+                        .store_hash_pages(
+                            &source.owner,
+                            0,
+                            StorageTier::External,
+                            None,
+                            &hashes,
+                            false,
+                            32,
+                        )
+                        .unwrap();
+                },
+            );
+        }
+        let (before, proofs) = lookup();
+        assert!(before
+            .iter()
+            .any(|hit| hit.tier == StorageTier::Device && hit.segments == [(0, 1)]));
+        assert_eq!(proofs.iter().any(|proof| proof.is_pool()), enabled);
+        let initial = provider.lifecycle.state.lock().verified_at;
+        layout.lock().ranks[0].mooncake_store = None;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while provider.lifecycle.state.lock().verified_at == initial {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (local, _) = lookup();
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].tier, StorageTier::Device);
+        assert_eq!(local[0].segments, [(0, 1)]);
+        assert!(proofs
+            .iter()
+            .all(|proof| proof.is_revoked() == proof.is_pool()));
+        if enabled {
+            layout.lock().ranks[0].mooncake_store = Some(access);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !lookup()
+                    .0
+                    .iter()
+                    .any(|hit| hit.tier == StorageTier::External)
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(proofs
+                .iter()
+                .filter(|proof| proof.is_pool())
+                .all(|proof| proof.is_revoked()));
+        }
+        supervisor.shutdown();
+    }
 }
 
 #[test]
@@ -317,7 +495,9 @@ async fn mooncake_pool_index_survives_brief_idle_periods_and_then_expires() {
 
     let initial = attach();
     let index = initial.index.clone();
-    let owner = initial.pool_access[0].owner.clone();
+    let owner = initial.pool_access.as_ref().unwrap().read()[0]
+        .owner
+        .clone();
     tick(61).await;
     assert!(supervisor.installed.indexers.contains_key(&key));
     drop(initial);
@@ -326,7 +506,10 @@ async fn mooncake_pool_index_survives_brief_idle_periods_and_then_expires() {
 
     let replacement = attach();
     assert!(Arc::ptr_eq(&index, &replacement.index));
-    assert_eq!(owner, replacement.pool_access[0].owner);
+    assert_eq!(
+        owner,
+        replacement.pool_access.as_ref().unwrap().read()[0].owner
+    );
     drop(replacement);
     tick(1).await;
     tick(30).await;
@@ -336,7 +519,7 @@ async fn mooncake_pool_index_survives_brief_idle_periods_and_then_expires() {
 
     let later = attach();
     assert!(!Arc::ptr_eq(&index, &later.index));
-    assert_ne!(owner, later.pool_access[0].owner);
+    assert_ne!(owner, later.pool_access.as_ref().unwrap().read()[0].owner);
     drop(later);
     supervisor.shutdown();
     assert!(!supervisor.installed.indexers.contains_key(&key));

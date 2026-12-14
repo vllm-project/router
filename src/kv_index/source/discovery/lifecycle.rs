@@ -467,7 +467,7 @@ impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
         let Some(index) = self.indexes.get(&dp_rank) else {
             return crate::kv_index::MatchLookup::default();
         };
-        if cache.allow_pool && !index.pool_access.is_empty() {
+        if cache.allow_pool && index.pool_access.is_some() {
             let first_trust_check = self
                 .lifecycle
                 .layout
@@ -519,6 +519,7 @@ impl KvIndexSupervisor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn monitor_hybrid_source(
         &self,
         provider: &Arc<LayoutWorkerProvider>,
@@ -527,6 +528,7 @@ impl KvIndexSupervisor {
         targets: Vec<(EventSource, Arc<SourceBinding>)>,
         capability: CacheCapabilities,
         assumed_plain_full: bool,
+        key: &CacheKey,
     ) {
         // Revalidate only publishers with an installed subscriber.
         let bound: BoundSources = targets
@@ -549,9 +551,15 @@ impl KvIndexSupervisor {
         let worker = worker_url.to_owned();
         let api_key = self.api_key.clone();
         let static_config = self.resolved_static_source(worker_url);
+        let mooncake = static_config
+            .is_none()
+            .then(|| self.mooncake_registration(key, worker_url))
+            .flatten();
+        let local_layout = capability.local_layout();
         let installed = Arc::downgrade(&self.installed);
         let strict_recovery = self.strict_recovery;
         tokio::spawn(async move {
+            let mut capability = capability;
             let invalidate = |handles: &[Arc<EventSubscriberHandle>]| {
                 for handle in handles {
                     handle.shutdown();
@@ -578,21 +586,24 @@ impl KvIndexSupervisor {
                 if provider.lifecycle.expire_if_needed() {
                     invalidate(&handles);
                 }
-                let outcome = if let Some(config) = &static_config {
-                    static_hybrid_sources_match(
-                        &client,
-                        &worker,
-                        api_key.as_deref(),
-                        config,
-                        Some(&bound),
+                let (outcome, observed_layout) = if let Some(config) = &static_config {
+                    (
+                        static_hybrid_sources_match(
+                            &client,
+                            &worker,
+                            api_key.as_deref(),
+                            config,
+                            Some(&bound),
+                        )
+                        .await,
+                        None,
                     )
-                    .await
                 } else {
                     native_sources_match(
                         &client,
                         &worker,
                         api_key.as_deref(),
-                        (!assumed_plain_full).then_some(&capability),
+                        (!assumed_plain_full).then_some(&local_layout),
                         &bound,
                     )
                     .await
@@ -606,6 +617,44 @@ impl KvIndexSupervisor {
                 // A probe may cross the deadline while it is in flight.
                 if provider.lifecycle.expire_if_needed() {
                     invalidate(&handles);
+                }
+                if let (Some(registration), Some(observed)) = (&mooncake, observed_layout) {
+                    let mut changed = targets
+                        .iter()
+                        .filter(|(_, binding)| {
+                            let rank = binding.target.dp_rank;
+                            capability
+                                .rank_capability(rank)
+                                .and_then(|rank| rank.mooncake_store.as_ref())
+                                != observed
+                                    .rank_capability(rank)
+                                    .and_then(|rank| rank.mooncake_store.as_ref())
+                        })
+                        .peekable();
+                    if changed.peek().is_some() {
+                        let Some(installed) = installed.upgrade() else {
+                            break;
+                        };
+                        // Pin the same index identity before retirement or shutdown can drop it.
+                        let workers = installed.workers.lock();
+                        if workers
+                            .get(&worker)
+                            .is_none_or(|current| !Arc::ptr_eq(&current.provider, &provider))
+                            || !provider.lifecycle.active.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                        let mut state = provider.lifecycle.state.lock();
+                        state.pool_grant.store(false, Ordering::Release);
+                        for (_, binding) in changed {
+                            if let Some(access) = &binding.pool_access {
+                                let pools = registration.bind(&observed, binding, Vec::new());
+                                *access.write() = pools;
+                            }
+                        }
+                        state.pool_grant = Arc::new(AtomicBool::new(true));
+                    }
+                    capability = observed;
                 }
                 match provider.lifecycle.observe_layout(&outcome) {
                     SourceAction::Stop => {}
