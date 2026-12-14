@@ -96,6 +96,7 @@ async fn pd_router_with_pools(
         prefill_policy,
         HashMap::new(),
         KvConnector::Nixl,
+        None,
     )
     .await
 }
@@ -107,11 +108,12 @@ async fn pd_router_with_kv_sources(
     prefill_policy: PolicyConfig,
     pd_kv_event_sources: HashMap<String, PdKvEventSources>,
     kv_connector: KvConnector,
+    bootstrap: Option<u16>,
 ) -> VllmPDRouter {
     metrics();
     let prefill_urls: Vec<(String, Option<u16>)> = prefills
         .iter()
-        .map(|prefill| (prefill.grpc_url.clone(), None))
+        .map(|prefill| (prefill.grpc_url.clone(), bootstrap))
         .collect();
     let config = RouterConfig {
         mode: RoutingMode::VllmPrefillDecode {
@@ -298,6 +300,54 @@ async fn grpc_pd_unavailable_pool_rejects_before_request_preparation() {
 }
 
 #[tokio::test]
+async fn grpc_pd_mooncake_v1_dispatches_with_bootstrap_and_cancels_both_legs() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().route(
+        "/query",
+        axum::routing::get(|| async { axum::Json(json!({"0": {"engine_id": "P"}})) }),
+    );
+    let bootstrap = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        reply_delay: PREFILL_DELAY,
+        ..Default::default()
+    })
+    .await;
+    let decode = MockVllmRsServer::spawn().await;
+    let router = pd_router_with_kv_sources(
+        &[&prefill],
+        &decode,
+        1,
+        PolicyConfig::RoundRobin,
+        HashMap::new(),
+        KvConnector::Mooncake,
+        Some(addr.port()),
+    )
+    .await;
+    bootstrap.abort();
+    router.pin_test_token_ids(vec![1, 2, 3]);
+
+    disconnect_during_prefill(&router, &prefill).await;
+    let (p, d) = (prefill.captured(), decode.captured());
+    assert_eq!((p.len(), d.len()), (1, 1));
+    let pkv = p[0].kv_transfer_params.as_ref().unwrap();
+    let dkv = d[0].kv_transfer_params.as_ref().unwrap();
+    assert!(pkv["transfer_id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(pkv["transfer_id"], dkv["transfer_id"]);
+    assert_eq!(dkv["remote_engine_id"], "P");
+    assert_eq!(dkv["remote_bootstrap_addr"], format!("http://{addr}"));
+    assert_eq!(
+        router
+            .worker_registry()
+            .get_by_url(&decode.grpc_url)
+            .unwrap()
+            .load(),
+        0
+    );
+    send_chat_ok(&router).await;
+}
+
+#[tokio::test]
 async fn grpc_pd_mooncake_v2_rejects_missing_handoff_before_decode() {
     let prefill = MockVllmRsServer::spawn().await;
     let decode = MockVllmRsServer::spawn().await;
@@ -308,6 +358,7 @@ async fn grpc_pd_mooncake_v2_rejects_missing_handoff_before_decode() {
         PolicyConfig::RoundRobin,
         HashMap::new(),
         KvConnector::MooncakeV2,
+        None,
     )
     .await;
     router.pin_test_token_ids(vec![1, 2, 3]);
@@ -800,6 +851,7 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
             policy,
             sources,
             KvConnector::Nixl,
+            None,
         )
         .await;
         let prompt: Vec<u32> = (0..33).collect();
