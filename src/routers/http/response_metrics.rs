@@ -208,6 +208,15 @@ impl Sse {
 
     fn observe(&mut self, mut bytes: &[u8], started: Instant, at: Instant) {
         while !bytes.is_empty() {
+            // If the preceding completed event ended at the CR of a CRLF delimiter,
+            // consume its carried-over LF before charging bytes to the next event.
+            if self.event.is_empty() && !self.oversized && std::mem::take(&mut self.scanner.skip_lf)
+            {
+                if let Some(rest) = bytes.strip_prefix(b"\n") {
+                    bytes = rest;
+                    continue;
+                }
+            }
             let end = self.scanner.frame_end(bytes);
             let len = end.unwrap_or(bytes.len());
             if !self.oversized && len <= BODY_LIMIT - self.event.len() {
@@ -622,6 +631,138 @@ mod tests {
                 assert!(
                     !scrape.contains(&format!("vllm_router_{metric}_count")),
                     "uncertain stream should not emit {metric}: {scrape}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn carried_over_crlf_lf_is_excluded_from_next_event_body_limit() {
+        let preceding = ": keepalive\r\n\r\n";
+        let preceding_to_cr = &preceding[..preceding.len() - 1];
+
+        let out_prefix = "data: {\"choices\":[{\"text\":\"";
+        let out_suffix = "\"}]}\r\n\r\n";
+        let exact_output = format!(
+            "{out_prefix}{}{out_suffix}",
+            "x".repeat(BODY_LIMIT - out_prefix.len() - out_suffix.len())
+        );
+        assert_eq!(exact_output.len(), BODY_LIMIT);
+        let exact_output_to_cr = &exact_output[..exact_output.len() - 1];
+
+        let multiline_header = "event: message\r\n";
+        let multiline_body = format!(
+            "{out_prefix}{}{out_suffix}",
+            "m".repeat(BODY_LIMIT - multiline_header.len() - out_prefix.len() - out_suffix.len())
+        );
+        let exact_multiline = format!("{multiline_header}{multiline_body}");
+        assert_eq!(exact_multiline.len(), BODY_LIMIT);
+
+        let u_prefix = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3},\"pad\":\"";
+        let u_suffix = "\"}\r\n\r\n";
+        let exact_usage = format!(
+            "{u_prefix}{}{u_suffix}",
+            "y".repeat(BODY_LIMIT - u_prefix.len() - u_suffix.len())
+        );
+        assert_eq!(exact_usage.len(), BODY_LIMIT);
+
+        let done = "data: [DONE]\r\n\r\n";
+        let ttft_key =
+            format!("vllm_router_ttft_seconds_count{{route=\"{COMPLETIONS}\",stream=\"true\"}} 1");
+
+        for chunks in [
+            // Coalesced in a single body chunk.
+            vec![format!("{preceding}{exact_output}{exact_usage}{done}")],
+            // Split between CR and LF of preceding delimiter, followed by a full
+            // BODY_LIMIT output event in the same chunk (1 + BODY_LIMIT bytes).
+            vec![
+                preceding_to_cr.to_owned(),
+                format!("\n{exact_output}"),
+                exact_usage.clone(),
+                done.to_owned(),
+            ],
+            // Isolated 1-byte carried-over LF chunk followed by full BODY_LIMIT events.
+            vec![
+                preceding_to_cr.to_owned(),
+                "\n".to_owned(),
+                exact_output.clone(),
+                exact_usage.clone(),
+                done.to_owned(),
+            ],
+            // Split at output event's final CR, followed by a full BODY_LIMIT usage event.
+            vec![
+                format!("{preceding}{exact_output_to_cr}"),
+                format!("\n{exact_usage}{done}"),
+            ],
+            // Bare-CR preceding delimiter leaves non-LF leading byte of exact-limit event intact.
+            vec![
+                ": keepalive\r\r".to_owned(),
+                format!("{exact_output}{exact_usage}{done}"),
+            ],
+            // Mid-event CRLF split inside an exact-limit multi-line event still counts once.
+            vec![
+                "event: message\r".to_owned(),
+                format!("\n{multiline_body}{exact_usage}{done}"),
+            ],
+        ] {
+            let recorder = recorder();
+            let mut observer = Observer::new(COMPLETIONS, true, false).unwrap();
+            metrics::with_local_recorder(&recorder, || {
+                feed(&mut observer, &chunks);
+                assert_eq!(
+                    observer.finish(COMPLETIONS, None),
+                    Some(true),
+                    "chunks_len={}",
+                    chunks.len()
+                );
+            });
+            let scrape = recorder.handle().render();
+            assert!(
+                scrape.lines().any(|line| line == ttft_key),
+                "missing TTFT for chunks_len={}: {scrape}",
+                chunks.len()
+            );
+            for metric in ["input_tokens", "output_tokens"] {
+                let key = format!("vllm_router_{metric}_count{{route=\"{COMPLETIONS}\"}} 1");
+                assert!(
+                    scrape.lines().any(|line| line == key),
+                    "missing {metric} for chunks_len={}: {scrape}",
+                    chunks.len()
+                );
+            }
+        }
+
+        // One byte over BODY_LIMIT (and unfinished oversized mid-event CR/LF splits)
+        // are still rejected across chunkings.
+        let over_suffix = "\"}]}\n\n";
+        let over_output = format!(
+            "{out_prefix}{}{over_suffix}",
+            "z".repeat(BODY_LIMIT + 1 - out_prefix.len() - over_suffix.len())
+        );
+        assert_eq!(over_output.len(), BODY_LIMIT + 1);
+        for chunks in [
+            vec![format!("{preceding}{over_output}{exact_usage}{done}")],
+            vec![
+                preceding_to_cr.to_owned(),
+                format!("\n{over_output}{exact_usage}{done}"),
+            ],
+            vec![
+                format!("data: {}\r", "z".repeat(BODY_LIMIT)),
+                format!("\ndata: tail\r\n\r\n{exact_output}{exact_usage}{done}"),
+            ],
+        ] {
+            let recorder = recorder();
+            let mut observer = Observer::new(COMPLETIONS, true, false).unwrap();
+            metrics::with_local_recorder(&recorder, || {
+                feed(&mut observer, &chunks);
+                assert_eq!(observer.finish(COMPLETIONS, None), None);
+            });
+            let scrape = recorder.handle().render();
+            assert!(!scrape.lines().any(|line| line == ttft_key), "{scrape}");
+            for metric in ["input_tokens", "output_tokens"] {
+                assert!(
+                    !scrape.contains(&format!("vllm_router_{metric}_count")),
+                    "{scrape}"
                 );
             }
         }
