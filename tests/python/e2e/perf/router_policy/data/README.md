@@ -20,34 +20,35 @@ The script checks the compressed source SHA-256 and the extracted file SHA-256.
 
 ## AgentX (PD disaggregated)
 
-The three disaggregated scenarios share `agentx-l4-6x6.jsonl`, the context-capped
-AgentX subset in [PR #615's six-run 6x6 results](https://github.com/vllm-project/router/pull/615#issuecomment-7239155931).
-It contains **six sessions with six direct calls each: 36 requests**.
-Original token counts, hash IDs, and timing fields are retained.
+The three disaggregated scenarios share `agentx-l4-pd-decode-c8.jsonl`, with 16
+distinct source sessions and 34 source requests. The slice retains the original
+requests, source model names, token counts, hash IDs, and timing fields.
 
 The source is the Apache-2.0 [SemiAnalysis AgentX 256k dataset](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126-256k/tree/8fecd2fc56694469f758f0afbbb6335ad3043740),
 file `traces.jsonl` at revision `8fecd2fc56694469f758f0afbbb6335ad3043740`.
-This is the context-capped 256k source used by the comment's L4-sized slice.
+The replay uses AgentInfer 0.2.0 and sample seed `4773` to order two waves of
+eight sessions. Each wave starts one long fan-out session and seven short
+two-request sessions together. The second wave starts when all sessions in
+the first wave finish, with no added delay.
 
-The extractor checks the first twelve top-level entries of each candidate
-session. It requires local hash IDs, positive input, more than one output
-token, valid hash-block counts, and at most 65,536 input plus output tokens
-for every call, including nested subagent calls. It sorts the 57 eligible
-sessions by total input tokens, breaking ties by session ID. The old 12x12
-fixture used one-based ranks 5-8, 27-30, and 50-53. The 6x6 slice takes the
-middle two sessions from each cohort (ranks 6-7, 28-29, and 51-52) and keeps
-their first six turns. These sessions contain no subagent groups and expand
-into exactly 36 model requests with AgentInfer 0.2.0. Maximum input plus output
-is 58,174 tokens; total input and output are 1,275,264 and 36,817 tokens.
+In each fan-out session, two branches with long outputs reuse the priming
+call's prefix. Sharing that prefix on one Decode worker uses a combined
+87,040 prompt tokens in the first wave and 88,576 in the second. Including
+the planned outputs raises the combined demand to 92,699 and 95,549 tokens.
+Both exceed the expected 87,376 KV token slots per worker in a 12 GiB
+Qwen3-4B BF16 pool with 16-token blocks. With one branch per Decode worker,
+the block-aligned upper bound for one branch plus all seven short sessions
+is 85,520 tokens in the first wave and 86,240 in the second.
 
-Each PD case uses `task-num=6`, `max-concurrency=[6]`, `max_inflight=1`, and
-`gap_scale=0.002`. Requests within each session are serial, so observed request
-concurrency can be below six. AgentInfer 0.2.0 uses `replay_agentX.yaml`
-and sends hash snapshots as token IDs through `/v1/completions`.
+Each PD case uses `task-num=16`, `max-concurrency=[8]`, `max_inflight=2`,
+`task_waves=true`, and `gap_scale=0.002`. AgentInfer uses `replay_agentX.yaml`
+and sends hash snapshots as token IDs through `/v1/completions`. Maximum
+input plus output is 62,714 tokens. Each of the 34 source requests is
+replayed once per policy, for 402,624 input tokens and 19,148 output tokens.
+AgentInfer assigns each runtime session its own token hash namespace.
 
 Each worker uses a 65,536-token context and 12 GiB of GPU KV cache. CI runs
-2P2D on four L4 GPUs with vLLM 0.30.0 and NIXL. Runtime on that CI lane remains
-to be measured.
+2P2D on four L4 GPUs with vLLM 0.30.0 and NIXL.
 
 Regenerate the committed subset with [`extract_agentx_ci.py`](extract_agentx_ci.py):
 
@@ -60,14 +61,13 @@ python tests/python/e2e/perf/router_policy/data/extract_agentx_ci.py agentx-sour
 The source SHA-256 is
 `e39cd2ff3eba21d4a3664be51da743ac3d2149a1933898cafc7bfeac8147eeef`.
 The output SHA-256 is
-`2a56b5de298c07542d82026b85b5f3fdebc838df070c80d534802c9cec1e6bee`.
+`4df595c9edd1f2842d1d7af08f86e4c65bb4eb8b069ee3a0fe5bacdd07af3e68`.
 The extractor verifies both digests before writing the fixture. All three
 PD cases check the output digest before GPU startup, normalizing CRLF to LF
 without rewriting the file. Other content changes still fail verification.
-Publication requires
-exactly six distinct source sessions and 36 matched requests. Nightly
-uses the committed subset and does not download the full source. Reproduction
-instructions and hashes live here and in the extractor; no manifest is needed.
+Publication requires the planned sessions to match the two pinned waves, one
+runtime session per source session, and exactly 34 requests that match the
+replay plan. Nightly uses the committed subset.
 
 `TRACELAB_JSONL_URL` overrides only the merged TraceLab workload. It cannot
 replace the pinned AgentX fixture or relax the PD session/request counts.
