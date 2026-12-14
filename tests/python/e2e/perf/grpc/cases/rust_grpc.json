@@ -1,0 +1,77 @@
+{
+  "backend": "rust_grpc",
+  "retry": 2,
+  "model": "Qwen/Qwen3.8-27B",
+  "env": {
+    "host": "127.0.0.1"
+  },
+  "router": {
+    "bin": "target/release/vllm-router",
+    "port": 16002,
+    "prometheus_port": 29002
+  },
+  "worker": {
+    "http_port": 18002,
+    "grpc_port": 15002,
+    "cli": [
+      "--tensor-parallel-size", "2",
+      "--enable-auto-tool-choice",
+      "--tool-call-parser", "qwen3_xml",
+      "--reasoning-parser", "qwen3",
+      "--mm-encoder-tp-mode", "data",
+      "--max-model-len", "262144",
+      "--max-num-seqs", "128",
+      "--gpu-memory-utilization", "0.9",
+      "--enable-prefix-caching"
+    ]
+  },
+  "bench": {
+    "tokens": 131072,
+    "max_tokens": 64,
+    "timeout": 1800,
+    "waves": [
+      {"hit_rate": 0, "concurrency": 4, "requests": 8},
+      {"hit_rate": 0, "concurrency": 8, "requests": 16},
+      {"hit_rate": 0, "concurrency": 12, "requests": 24},
+      {
+        "hit_rate": 0,
+        "concurrency": 16,
+        "requests": 32,
+        "baseline_metrics": {
+          "wave.summary.ttft_ms.avg": {"baseline": 76184.61684830564, "direction": "lower", "improvement_pct": -5},
+          "wave.summary.e2e_ms.avg": {"baseline": 103909.3042712355, "direction": "lower", "improvement_pct": -5}
+        }
+      },
+      {"hit_rate": 0, "concurrency": 64, "requests": 128},
+      {
+        "hit_rate": 0.99,
+        "concurrency": 4,
+        "requests": 8,
+        "baseline_metrics": {
+          "wave.summary.ttft_ms.avg": {"baseline": 1522.3681879171636, "direction": "lower", "improvement_pct": 70},
+          "wave.summary.e2e_ms.avg": {"baseline": 2547.18993883774, "direction": "lower", "improvement_pct": 15}
+        }
+      },
+      {"hit_rate": 0.99, "concurrency": 8, "requests": 16},
+      {"hit_rate": 0.99, "concurrency": 12, "requests": 24},
+      {
+        "hit_rate": 0.99,
+        "concurrency": 16,
+        "requests": 32,
+        "baseline_metrics": {
+          "wave.summary.ttft_ms.avg": {"baseline": 3646.5998677881544, "direction": "lower", "improvement_pct": 65},
+          "wave.summary.e2e_ms.avg": {"baseline": 5025.77654110446, "direction": "lower", "improvement_pct": 15}
+        }
+      },
+      {
+        "hit_rate": 0.99,
+        "concurrency": 64,
+        "requests": 128,
+        "baseline_metrics": {
+          "wave.summary.ttft_ms.avg": {"baseline": 8524.06049952418, "direction": "lower", "improvement_pct": 45},
+          "wave.summary.e2e_ms.avg": {"baseline": 10095.262450942513, "direction": "lower", "improvement_pct": 10}
+        }
+      }
+    ]
+  }
+}

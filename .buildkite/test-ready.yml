@@ -1,0 +1,199 @@
+# L1 ready (https://github.com/vllm-project/router/issues/273).
+# pipeline.yml uploads this file when a non-default branch has the ready label.
+# CPU tests have no extra if. The NVIDIA smoke skips
+# when ROCM_ONLY=1, because a skipped image-build is treated as satisfied.
+# Full GSM8K is test-nightly.yml.
+# General CPU tests exclude e2e. The same Python job then runs every
+# mock KV reliability acceptance case, including GDB timing.
+# GPU kv_aware runs on the H100 step below. regular-router, embeddings, and test_pd_router.py
+# are not wired to a GPU lane in this split.
+
+env:
+  RUST_IMAGE: "rust:1.95.0-bookworm"
+  # Pin the ROCm nightly used by the MoRI lane so dependency changes are explicit.
+  ROCM_VLLM_IMAGE: "vllm/vllm-openai-rocm:nightly@sha256:d22922d540810d90c5a3eafe91d3b4a62c2b881f3e990d0b7180b2875a5d176d"
+  # Disable incremental compilation for consistent CI builds
+  CARGO_INCREMENTAL: "0"
+  # Enable full Rust backtraces for debugging
+  RUST_BACKTRACE: "1"
+
+
+steps:
+  # ============================================================================
+  # Tests - Run comprehensive test suite
+  # ============================================================================
+  - group: ":test_tube: Tests"
+    key: "tests"
+    depends_on: "upload-ready-pipeline"
+    steps:
+      - label: ":rust: Rust Unit Tests"
+        plugins:
+          - docker#v5.11.0:
+              image: "$RUST_IMAGE"
+              workdir: /workdir
+              volumes:
+                - ".:/workdir"
+              environment:
+                - "CARGO_INCREMENTAL=0"
+                - "RUST_BACKTRACE=1"
+              command:
+                - bash
+                - -c
+                - |
+                  bash .buildkite/scripts/install_packages.sh rust
+                  cargo test --features cpu,ready --lib --bins
+        agents:
+          queue: "medium_cpu_queue_premerge"
+
+      - label: ":rust: Rust Integration Tests"
+        plugins:
+          - docker#v5.11.0:
+              image: "$RUST_IMAGE"
+              workdir: /workdir
+              volumes:
+                - ".:/workdir"
+              environment:
+                - "CARGO_INCREMENTAL=0"
+                - "RUST_BACKTRACE=1"
+              command:
+                - bash
+                - -c
+                - |
+                  bash .buildkite/scripts/install_packages.sh rust
+                  cargo test --features cpu,ready --test '*'
+        agents:
+          queue: "medium_cpu_queue_premerge"
+
+      - label: ":python: Python Tests"
+        timeout_in_minutes: 25
+        env:
+          KV_RELIABILITY_ARTIFACTS: "1"
+        plugins:
+          - docker#v5.11.0:
+              image: "$RUST_IMAGE"
+              workdir: /workdir
+              volumes:
+                - ".:/workdir"
+                - "/tmp/kv-reliability-$BUILDKITE_BUILD_ID:/tmp/kv-reliability"
+              add-caps:
+                - SYS_PTRACE
+              environment:
+                - "CARGO_INCREMENTAL=0"
+                - "RUST_BACKTRACE=1"
+              mount-buildkite-agent: true
+              command:
+                - bash
+                - -c
+                - |
+                  source .buildkite/scripts/setup_kv_reliability.sh
+                  source .buildkite/scripts/install_packages.sh python
+                  pytest tests/python/ -v --ignore=tests/python/e2e -m "ready and cpu"
+                  prepare_kv_reliability
+                  pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v -n 4 \
+                    -m "not requires_gdb and not timing_sensitive" --basetemp=/tmp/kv-reliability/release \
+                    --junitxml=/tmp/kv-reliability/release/junit.xml
+                  pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v \
+                    -m "timing_sensitive and not requires_gdb" --basetemp=/tmp/kv-reliability/timing \
+                    --junitxml=/tmp/kv-reliability/timing/junit.xml
+                  prepare_kv_reliability_debug
+                  pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v \
+                    -m requires_gdb --basetemp=/tmp/kv-reliability/gdb \
+                    --junitxml=/tmp/kv-reliability/gdb/junit.xml
+        artifact_paths:
+          - "/tmp/kv-reliability-$BUILDKITE_BUILD_ID/**/*"
+        agents:
+          queue: "medium_cpu_queue_premerge"
+
+  # ============================================================================
+  # L1 P/D smoke — one /v1/completions on EKS l4-k8s (4x L4).
+  # /health and /v1/models run inside test_pd_accuracy.py.
+  # Full GSM8K is test-nightly.yml.
+  # ============================================================================
+  - label: ":satellite: P/D Disaggregation Smoke (4 GPUs)"
+    key: "pd-disagg-smoke"
+    # image-build is skipped when ROCM_ONLY=1. A skipped dependency is treated
+    # as satisfied, so this smoke must use the same condition or it will pull
+    # an image that was never pushed.
+    if: build.env("ROCM_ONLY") != "1"
+    timeout_in_minutes: 60
+    mirror_hardwares: l4_4
+    # vLLM, NIXL, lm-eval, and vllm-router are on PATH in the CI image.
+    # L1 smoke: /health, /v1/models, and one completion. Not full GSM8K.
+    env:
+      SKIP_LM_EVAL: "true"
+      NUM_SANITY_REQUESTS: "1"
+    command: cd tests/python/e2e/pd_disagg_vllm && bash ./run_accuracy_test.sh
+    depends_on:
+      - "upload-ready-pipeline"
+      - "image-build"
+    artifact_paths:
+      - "/tmp/router.log"
+
+  # ============================================================================
+  # Run the Qwen and DeepSeek hybrid scenarios sequentially on one H100.
+  # The remaining H20 cases stay explicit manual acceptance.
+  # ============================================================================
+  - label: ":satellite: Hybrid KV-aware smoke (Qwen + DeepSeek tiny, 1 H100 GPU)"
+    key: "kv-aware-hybrid-smoke"
+    if: build.env("ROCM_ONLY") != "1"
+    timeout_in_minutes: 60
+    # Standalone Rust integration and Python unit tests run in the ready CPU jobs.
+    source_file_dependencies:
+      - src/kv_index/
+      - src/policies/
+      - src/routers/
+      - src/config/
+      - src/core/
+      - src/backend/
+      - src/protocols/
+      - src/main.rs
+      - src/lib.rs
+      - src/server.rs
+      - src/logging.rs
+      - src/middleware.rs
+      - src/request_identity.rs
+      # vLLM/CUDA runtime versions used by this smoke.
+      - docker/Dockerfile.ci
+      - tests/python/e2e/function/kv_aware/
+      - tests/python/e2e/function/helpers/
+      - tests/python/helpers/
+    mirror_hardwares: h100_1
+    command: |
+      bash <<'BASH'
+      set -euo pipefail
+      python -c 'from importlib.metadata import version; assert version("vllm") == "0.30.0", version("vllm")'
+      mkdir -p /tmp/kv-aware-hybrid
+      python -m pytest -q -s -p no:cacheprovider \
+        --confcutdir=tests/python/e2e/function/kv_aware \
+        --require-gpu-platform=cuda \
+        -m 'ready and H100 and cuda and cards_1' \
+        --basetemp=/tmp/kv-aware-hybrid/pytest \
+        --junitxml=/tmp/kv-aware-hybrid/results.xml \
+        tests/python/e2e/function/kv_aware/test_kv_aware_hybrid_prefix_cache.py
+      BASH
+    depends_on:
+      - "upload-ready-pipeline"
+      - "image-build"
+    artifact_paths:
+      - "/tmp/kv-aware-hybrid/**/*.log"
+      - "/tmp/kv-aware-hybrid/results.xml"
+      - "/tmp/kv-aware-hybrid/**/cache_layout.json"
+
+  # L1 Rust gRPC P/D smoke returns 400 for /v1/completions; use chat.
+  - label: ":satellite: gRPC P/D Disaggregation Smoke (4 GPUs)"
+    key: "grpc-pd-disagg-smoke"
+    if: build.env("ROCM_ONLY") != "1"
+    timeout_in_minutes: 60
+    mirror_hardwares: l4_4
+    # vLLM 0.30.0, NIXL, lm-eval, and vllm-router are in the CI image.
+    env:
+      RUN_LM_EVAL: "0"
+      NUM_REQUESTS: "4"
+      NUM_STREAMING_REQUESTS: "1"
+      LOG_DIR: "/tmp/vllm-router-grpc-pd"
+    command: pytest tests/python/integration/test_grpc_pd_disagg.py -v -m "ready and L4 and cards_4"
+    depends_on:
+      - "upload-ready-pipeline"
+      - "image-build"
+    artifact_paths:
+      - "/tmp/vllm-router-grpc-pd/*.log"
