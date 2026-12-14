@@ -291,35 +291,30 @@ impl PdWorkPrices {
                         .filter(|proof| include_pool || !proof.is_pool()),
                 )
             };
-            if price.decode_pool_credit != 0 {
-                if let Some(guards) = pin(true) {
-                    pins.extend(guards);
-                    decode_pool_credits.insert(url.clone(), price.decode_pool_credit);
-                    tokens.insert(url.clone(), price.additional_tokens);
-                    continue;
-                }
-            }
             // A prediction also needs evidence from tiers with zero transfer credit.
             let has_prediction = price.predicted_cached_tokens.is_some();
-            if price.additional_tokens < price.input_tokens || has_prediction {
+            let has_decode_credit = price.decode_pool_credit != 0;
+            if price.additional_tokens < price.input_tokens || has_prediction || has_decode_credit {
                 let include_pool = has_prediction
+                    || has_decode_credit
                     || price.local_additional_tokens != Some(price.additional_tokens);
                 if let Some(guards) = pin(include_pool) {
                     pins.extend(guards);
                     additional = price.additional_tokens;
+                    if has_decode_credit {
+                        decode_pool_credits.insert(url.clone(), price.decode_pool_credit);
+                    }
                 } else {
                     if has_prediction {
                         discarded_predictions.insert(url.as_str());
                     }
-                    if include_pool {
-                        if let Some(local) = price
-                            .local_additional_tokens
-                            .filter(|&local| local < price.input_tokens)
-                        {
-                            if let Some(guards) = pin(false) {
-                                pins.extend(guards);
-                                additional = local;
-                            }
+                    if let Some(local) = price
+                        .local_additional_tokens
+                        .filter(|&local| include_pool && local < price.input_tokens)
+                    {
+                        if let Some(guards) = pin(false) {
+                            pins.extend(guards);
+                            additional = local;
                         }
                     }
                 }
@@ -1381,7 +1376,7 @@ struct SelectionPlan {
 }
 
 struct StoreSelection {
-    local_hits: Vec<TierMatch>,
+    local_hit_count: usize,
     local_prefill_tokens: Option<u64>,
     mixed_prefix: Option<PrefixEstimate>,
 }
@@ -1444,7 +1439,7 @@ impl SelectionPlan {
             }
             crate::metrics::RouterMetrics::record_kv_placement_lookup("credit_revoked");
             if let Some(store) = self.store.remove(&position).filter(|_| only_pool_revoked) {
-                self.grouped[position] = store.local_hits;
+                self.grouped[position].truncate(store.local_hit_count);
                 self.prefill_tokens[position] = store.local_prefill_tokens;
             } else {
                 self.grouped[position].clear();
@@ -1549,7 +1544,7 @@ impl KvAwarePolicy {
                             })
                     },
                 );
-                let local_hits = matches.local_only.as_deref();
+                let local_hits = matches.local_hits();
                 let candidate = CandidateView {
                     target: &binding.target,
                     matches: match stage {
@@ -1851,18 +1846,14 @@ impl KvAwarePolicy {
                 return MatchLookup::default();
             }
             let evidence_start = hashes.placement.as_ref().map(Vec::len);
-            let MatchLookup {
-                mut hits,
-                mut local_only,
-                mut store_disk_continuations,
-            } = binding.matches.matches_with_fallback(
+            let mut matches = binding.matches.matches_with_fallback(
                 tokens,
                 binding.block_size,
                 lora_name,
                 binding.target.dp_rank,
                 hashes,
             );
-            let hit_count = hits.len();
+            let hit_count = matches.hits.len();
             if let Some(start) = evidence_start {
                 let evidence = hashes
                     .placement
@@ -1870,45 +1861,36 @@ impl KvAwarePolicy {
                     .and_then(|placement| placement.get(start..))
                     .unwrap_or_default();
                 // Each lookup must prove its own hits before they enter the memo.
-                hits.retain(|hit| evidence.iter().any(|proof| proof.target() == &hit.target));
-                if let Some(local) = &mut local_only {
-                    local.retain(|hit| {
-                        evidence
-                            .iter()
-                            .any(|proof| !proof.is_pool() && proof.target() == &hit.target)
-                    });
-                }
-                if !store_disk_continuations.is_empty()
+                let combined = matches.local_hit_count.is_some();
+                matches.retain_hits(|hit, is_local| {
+                    evidence.iter().any(|proof| {
+                        proof.target() == &hit.target && (!combined || proof.is_pool() != is_local)
+                    })
+                });
+                if !matches.store_disk_continuations.is_empty()
                     && !evidence
                         .iter()
                         .any(|proof| proof.is_pool() && proof.target() == &binding.target)
                 {
-                    store_disk_continuations.clear();
+                    matches.store_disk_continuations.clear();
                 }
             }
-            lookups.record(if hit_count != hits.len() {
+            lookups.record(if hit_count != matches.hits.len() {
                 "unevidenced"
             } else if binding.cache_key.is_none() {
                 "index_unavailable"
-            } else if hits.is_empty() {
+            } else if matches.hits.is_empty() {
                 "miss"
             } else {
                 "hit"
             });
             if scoped {
-                hits.retain(|hit| hit.target == binding.target);
-                if let Some(local) = &mut local_only {
-                    local.retain(|hit| hit.target == binding.target);
-                }
+                matches.retain_hits(|hit, _| hit.target == binding.target);
             } else {
                 // Mooncake continuations are produced by the target-scoped provider.
-                store_disk_continuations.clear();
+                matches.store_disk_continuations.clear();
             }
-            MatchLookup {
-                hits,
-                local_only,
-                store_disk_continuations,
-            }
+            matches
         };
         if scoped && binding.generation != 0 && single_use() {
             return Cow::Owned(lookup(&mut cache.hashes));
@@ -1930,15 +1912,12 @@ impl KvAwarePolicy {
         if scoped || hits.hits.is_empty() {
             Cow::Borrowed(hits)
         } else {
-            let for_target = |hits: &[TierMatch]| {
-                hits.iter()
-                    .filter(|hit| hit.target == binding.target)
-                    .cloned()
-                    .collect()
-            };
+            let for_target = |hit: &&TierMatch| hit.target == binding.target;
             Cow::Owned(MatchLookup {
-                hits: for_target(&hits.hits),
-                local_only: hits.local_only.as_deref().map(for_target),
+                hits: hits.hits.iter().filter(for_target).cloned().collect(),
+                local_hit_count: hits
+                    .local_hits()
+                    .map(|hits| hits.iter().filter(for_target).count()),
                 ..MatchLookup::default()
             })
         }
@@ -2520,15 +2499,15 @@ impl KvAwarePolicy {
                             (!matches.store_disk_continuations.is_empty()).then(estimate);
                         let MatchLookup {
                             hits,
-                            local_only: local,
+                            local_hit_count,
                             ..
                         } = matches.into_owned();
                         single_matches = hits;
-                        if let Some(local_hits) = local {
+                        if let Some(local_hit_count) = local_hit_count {
                             store.insert(
                                 position,
                                 StoreSelection {
-                                    local_hits,
+                                    local_hit_count,
                                     local_prefill_tokens: None,
                                     mixed_prefix,
                                 },
@@ -2537,8 +2516,9 @@ impl KvAwarePolicy {
                         continue;
                     }
                     let additional = estimate().remaining_work(ids.len());
-                    has_pool |= matches.local_only.is_some();
-                    let local = matches.local_only.as_ref().map_or(additional, |hits| {
+                    let local_hits = matches.local_hits();
+                    has_pool |= local_hits.is_some();
+                    let local = local_hits.map_or(additional, |hits| {
                         request_prefill_tokens(
                             &CandidateView {
                                 matches: hits,
@@ -2568,7 +2548,7 @@ impl KvAwarePolicy {
                 store.insert(
                     position,
                     StoreSelection {
-                        local_hits: Vec::new(),
+                        local_hit_count: 0,
                         local_prefill_tokens: Some(local_prefill),
                         mixed_prefix: None,
                     },

@@ -128,6 +128,50 @@ async fn mooncake_pool_access_comes_only_from_the_matching_operator_layout() {
             .len(),
         1
     );
+
+    let (endpoint, replay, _publisher, _replay) = layout_endpoints();
+    let mut report = plain_full_layout("model", "boot-1", 16);
+    report.ranks[0].rank = 1;
+    let discovery = native_worker_discovery(
+        worker,
+        Ok(ServerInfo {
+            model_id: Some("model".into()),
+            instance_id: Some("worker".into()),
+            kv_block_size: Some(16),
+            ..Default::default()
+        }),
+        Ok(HashMap::from([(
+            "1".into(),
+            KvEventSourceEntry {
+                endpoint,
+                replay_endpoint: Some(replay),
+                publisher: Some("zmq".into()),
+                topic: "boot-1".into(),
+                ..Default::default()
+            },
+        )])),
+        Ok(Some("model".into())),
+        Ok(Some(report.clone())),
+    );
+    assert_eq!(
+        supervisor.install_worker(worker, discovery).unwrap().ranks,
+        [1]
+    );
+    let provider = supervisor.installed.workers.lock()[worker].provider.clone();
+    let access = provider.indexes[&1].pool_access.as_ref().unwrap();
+    let configured = access.read()[0].clone();
+    let grant = provider.lifecycle.state.lock().pool_grant.clone();
+    let mut changed = report.clone();
+    changed.ranks[0].mooncake_store = Some(full_attention_pool("other:50051", "default", 0, 16));
+    supervisor.mooncake.as_ref().unwrap().refresh(
+        &supervisor.installed,
+        worker,
+        &provider,
+        &report,
+        &changed,
+    );
+    assert!(Arc::ptr_eq(&access.read()[0], &configured));
+    assert!(grant.load(Ordering::Acquire));
 }
 
 #[tokio::test]

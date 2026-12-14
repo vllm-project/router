@@ -81,6 +81,29 @@ fn ram_after_disk_outscores_a_single_ram_block_before_disk() {
 }
 
 #[test]
+fn filtering_store_matches_keeps_the_local_prefix_boundary() {
+    let target = target("worker", 0);
+    let mut matches = MatchLookup {
+        hits: vec![
+            tier_match(&target, StorageTier::Device, &[(0, 1)]),
+            tier_match(&target, StorageTier::HostPinned, &[(1, 2)]),
+            tier_match(&target, StorageTier::External, &[(0, 3)]),
+        ],
+        local_hit_count: Some(2),
+        ..Default::default()
+    };
+    matches.retain_hits(|hit, _| hit.tier != StorageTier::Device);
+    assert_eq!(
+        matches.local_hits().unwrap()[0].tier,
+        StorageTier::HostPinned
+    );
+    assert_eq!(matches.local_hit_count, Some(1));
+    matches.retain_hits(|_, is_local| !is_local);
+    assert!(matches.local_hits().unwrap().is_empty());
+    assert_eq!(matches.hits[0].tier, StorageTier::External);
+}
+
+#[test]
 fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     struct StoreMatches {
         local: SourceBinding,
@@ -118,11 +141,11 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
                 proof.set_pool_target_for_test(self.target.clone());
             }
             assert_eq!(pool[0].segments, [(0, 2)]);
-            let local_only = Some(hits.clone());
+            let local_hit_count = Some(hits.len());
             hits.push(tier_match(&self.target, StorageTier::External, &[(0, 1)]));
             MatchLookup {
                 hits,
-                local_only,
+                local_hit_count,
                 store_disk_continuations: vec![StoreDiskContinuation {
                     ram_end: 1,
                     disk_end: 2,
@@ -284,6 +307,14 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
         .prepare_prefill_prices(&stage_inputs, &mut hashes)
         .unwrap();
     assert_eq!(pool_only.validate(workers).tokens()[worker.url()], 38);
+    {
+        let decode = policy
+            .prepare_decode_prices(&stage_inputs, &mut hashes, false)
+            .unwrap();
+        let priced = decode.validate(workers);
+        assert_eq!(priced.tokens()[worker.url()], 66);
+        assert_eq!(priced.decode_pool_credits().unwrap()[worker.url()], 28);
+    }
 
     warm_full(&source.local, 1, &batch[0][..16]);
     let mut plan = policy

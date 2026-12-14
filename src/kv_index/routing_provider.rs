@@ -86,8 +86,32 @@ pub trait TieredMatchProvider: Send + Sync {
 #[derive(Clone, Default)]
 pub struct MatchLookup {
     pub(crate) hits: Vec<TierMatch>,
-    pub(crate) local_only: Option<Vec<TierMatch>>,
+    /// Store hits follow this many local hits. None means no Store matches were appended.
+    pub(crate) local_hit_count: Option<usize>,
     pub(crate) store_disk_continuations: Vec<StoreDiskContinuation>,
+}
+
+impl MatchLookup {
+    pub(crate) fn local_hits(&self) -> Option<&[TierMatch]> {
+        self.local_hit_count.map(|count| &self.hits[..count])
+    }
+
+    pub(crate) fn retain_hits(&mut self, mut keep: impl FnMut(&TierMatch, bool) -> bool) {
+        let Some(local_count) = self.local_hit_count.as_mut() else {
+            self.hits.retain(|hit| keep(hit, true));
+            return;
+        };
+        let mut index = 0;
+        let mut kept_local = 0;
+        self.hits.retain(|hit| {
+            let is_local = index < *local_count;
+            index += 1;
+            let keep = keep(hit, is_local);
+            kept_local += usize::from(keep && is_local);
+            keep
+        });
+        *local_count = kept_local;
+    }
 }
 
 impl From<Vec<TierMatch>> for MatchLookup {

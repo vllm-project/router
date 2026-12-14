@@ -240,6 +240,13 @@ impl MooncakeKvEventAdapter {
         let mut sockets = Some(first);
         let mut checks = tokio::time::interval(POLL);
         loop {
+            if sockets.is_none() {
+                // Back off before reconnecting, including after invalid frames.
+                tokio::time::sleep(POLL).await;
+            }
+            if adapter.strong_count() == 0 {
+                return;
+            }
             let (mut socket, mut monitor) = match sockets.take() {
                 Some(initial) => initial,
                 None => match ConnectionMonitor::fresh_sub(
@@ -256,7 +263,6 @@ impl MooncakeKvEventAdapter {
                         } else {
                             return;
                         }
-                        tokio::time::sleep(POLL).await;
                         continue;
                     }
                 },
@@ -820,6 +826,16 @@ mod tests {
         publisher.bind(&endpoint).unwrap();
         wait_for_subscription(&publisher, "publisher restart").await;
         send(&publisher, 21, vec![event("stored", Some(&key))]);
+        wait_for_hit(true).await;
+
+        let sent_at = tokio::time::Instant::now();
+        publisher
+            .send_multipart([&b"worker-topic"[..], &22_u64.to_be_bytes(), &[]], 0)
+            .unwrap();
+        wait_for_hit(false).await;
+        wait_for_subscription(&publisher, "unexpected worker topic").await;
+        assert!(sent_at.elapsed() >= POLL, "reconnected without backoff");
+        send(&publisher, 22, vec![event("stored", Some(&key))]);
         wait_for_hit(true).await;
     }
 

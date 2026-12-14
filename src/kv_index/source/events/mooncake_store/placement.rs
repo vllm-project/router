@@ -95,7 +95,7 @@ impl SourceBinding {
         if pool.hits.is_empty() {
             return local.into();
         }
-        let local_only = Some(local.clone());
+        let local_hit_count = Some(local.len());
         local.append(&mut pool.hits);
         if let Some(evidence) = &mut cache.placement {
             evidence.extend(
@@ -106,7 +106,7 @@ impl SourceBinding {
         }
         MatchLookup {
             hits: local,
-            local_only,
+            local_hit_count,
             ..pool
         }
     }

@@ -19,7 +19,7 @@ use crate::kv_index::{
 pub(super) struct MooncakeRegistry {
     pub(super) endpoint: String,
     ctx: Arc<zmq::Context>,
-    configured: Vec<PoolAccess>,
+    configured: HashMap<String, Vec<MooncakePoolConfig>>,
     adapter: Mutex<Option<Arc<MooncakeKvEventAdapter>>>,
 }
 
@@ -71,11 +71,6 @@ impl KvIndexSupervisor {
                 worker_url,
                 &binding,
                 capabilities,
-                MooncakeRegistry::operator_pools(
-                    &self.static_sources,
-                    worker_url,
-                    binding.target.dp_rank,
-                ),
             )));
         }
         binding
@@ -92,9 +87,15 @@ impl MooncakeRegistry {
             endpoint,
             ctx,
             configured: sources
-                .values()
-                .filter_map(|source| source.hybrid.as_ref())
-                .flat_map(|layout| layout.mooncake_pools.iter().map(|pool| pool.access.clone()))
+                .iter()
+                .map(|(worker, source)| {
+                    let pools = source
+                        .hybrid
+                        .as_ref()
+                        .map(|layout| layout.mooncake_pools.clone())
+                        .unwrap_or_default();
+                    (worker.clone(), pools)
+                })
                 .collect(),
             adapter: Mutex::default(),
         }
@@ -114,8 +115,9 @@ impl MooncakeRegistry {
             .filter_map(|binding| {
                 let access = binding.pool_access.as_ref()?;
                 let rank = binding.target.dp_rank;
-                (Self::reported_access(previous, rank) != Self::reported_access(observed, rank))
-                    .then_some((binding, access))
+                (Self::reported_access(previous, rank) != Self::reported_access(observed, rank)
+                    && self.operator_pools(worker_url, rank).is_empty())
+                .then_some((binding, access))
             })
             .peekable();
         if changed.peek().is_none() {
@@ -131,14 +133,7 @@ impl MooncakeRegistry {
         let mut state = provider.lifecycle.state.lock();
         state.pool_grant.store(false, Ordering::Release);
         for (binding, access) in changed {
-            let pools = self.bind(
-                installed,
-                &current.key,
-                worker_url,
-                binding,
-                observed,
-                Vec::new(),
-            );
+            let pools = self.bind(installed, &current.key, worker_url, binding, observed);
             *access.write() = pools;
         }
         state.pool_grant = Arc::new(AtomicBool::new(true));
@@ -151,24 +146,25 @@ impl MooncakeRegistry {
         worker_url: &str,
         binding: &SourceBinding,
         capabilities: &CacheCapabilities,
-        mut pools: Vec<MooncakePoolConfig>,
     ) -> Vec<Arc<PoolSource>> {
         let rank = binding.target.dp_rank;
-        if pools.is_empty() {
-            if let Some(access) = Self::reported_access(capabilities, rank) {
-                pools.push(MooncakePoolConfig {
-                    namespace: None,
-                    access: access.clone(),
-                });
-            }
-        }
+        let pools = self.operator_pools(worker_url, rank);
+        let reported = pools
+            .is_empty()
+            .then(|| Self::reported_access(capabilities, rank))
+            .flatten();
         let mut bound = Vec::new();
-        for pool in pools {
+        for (namespace, access) in pools
+            .iter()
+            .map(|pool| (pool.namespace.as_deref(), &pool.access))
+            .chain(reported.map(|access| (None, access)))
+        {
             // Operator aliases remain authoritative even after idle eviction.
             if self
                 .configured
-                .iter()
-                .any(|configured| configured.conflicts_with(&pool.access))
+                .values()
+                .flatten()
+                .any(|pool| pool.access.conflicts_with(access))
             {
                 warn!(
                     worker_url,
@@ -177,8 +173,8 @@ impl MooncakeRegistry {
                 continue;
             }
             // Validate against the same rank layout used for lookups.
-            let groups_match = binding.accepts_pool(&pool.access);
-            let namespace_matches = pool.namespace.as_deref().is_none_or(|name| {
+            let groups_match = binding.accepts_pool(access);
+            let namespace_matches = namespace.is_none_or(|name| {
                 !name.is_empty() && binding.adapters.iter().any(|(adapter, _)| adapter == name)
             });
             if !groups_match || !namespace_matches {
@@ -188,19 +184,19 @@ impl MooncakeRegistry {
                 );
                 continue;
             }
-            if binding.partial_hash_hits && !binding.supports_partial_store_restore(&pool.access) {
+            if binding.partial_hash_hits && !binding.supports_partial_store_restore(access) {
                 info!(
                     worker_url,
                     rank,
-                    backend = %pool.access.backend_id,
+                    backend = %access.backend_id,
                     "Mooncake pool layout uses whole-block Store restore boundaries"
                 );
             }
             let shared = self.adapter().and_then(|adapter| {
                 adapter.register(
-                    pool.access,
+                    access.clone(),
                     binding.index.clone(),
-                    pool.namespace,
+                    namespace.map(str::to_owned),
                     binding.max_entries,
                     Some(StoreIndexPin::new(installed, key, &binding.index)),
                 )
@@ -227,19 +223,17 @@ impl MooncakeRegistry {
     }
 
     /// Explicit operator bindings take precedence over automatic discovery.
-    fn operator_pools(
-        sources: &HashMap<String, StaticKvEventSources>,
-        worker_url: &str,
-        rank: u32,
-    ) -> Vec<MooncakePoolConfig> {
+    fn operator_pools(&self, worker_url: &str, rank: u32) -> &[MooncakePoolConfig] {
+        if self.configured.is_empty() {
+            return &[];
+        }
         let (base, _) = split_worker_rank(worker_url);
         let ranked = format!("{base}@{rank}");
-        sources
+        self.configured
             .get(&ranked)
-            .or_else(|| sources.get(worker_url))
-            .or_else(|| sources.get(base))
-            .and_then(|source| source.hybrid.as_ref())
-            .map(|layout| layout.mooncake_pools.clone())
+            .or_else(|| self.configured.get(worker_url))
+            .or_else(|| self.configured.get(base))
+            .map(Vec::as_slice)
             .unwrap_or_default()
     }
 
