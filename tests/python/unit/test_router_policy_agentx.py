@@ -6,13 +6,13 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import httpx
 import yaml
 
-from tests.python.helpers import process as process_helpers
-from tests.python.e2e.perf.router_policy import case_loader, log_summary
+from tests.python.e2e.perf.router_policy import case_loader, log_summary, stack_launcher
 from tests.python.e2e.perf.router_policy.stack_launcher import (
     allocate_ports,
     cleanup,
@@ -22,6 +22,7 @@ from tests.python.e2e.perf.router_policy.stack_launcher import (
     snapshot,
     start_workers,
 )
+from tests.python.helpers import process as process_helpers
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 SUITE = Path(__file__).parents[1] / "e2e/perf/router_policy"
@@ -94,6 +95,238 @@ def test_router_policy_workers_use_portable_kv_hashes(worker_case):
     restarted = engine_command(run, 0)
     events = json.loads(restarted[restarted.index("--kv-events-config") + 1])
     assert events["topic"] not in topics
+
+
+@pytest.mark.parametrize(
+    "source,downloads",
+    [("local", 0), ("cached", 0), ("cold", 1), ("partial", 1), ("incomplete", 2)],
+)
+@pytest.mark.parametrize(
+    "scenario,serve_snapshot_path",
+    [
+        ("pd_merge_cache_aware", False),
+        ("pd_disagg_cache_aware", True),
+        ("pd_disagg_kv_aware", True),
+    ],
+)
+def test_case_prepares_a_local_model_before_worker_start(
+    source, downloads, scenario, serve_snapshot_path, tmp_path, monkeypatch
+):
+    model_id = "Qwen/Qwen3-4B-Instruct-2507"
+    pinned_revision = "cdbee75f17c01a7cc42f958dc650907174af0554"
+    snapshot = tmp_path / "model"
+    snapshot.mkdir()
+    shard = snapshot / (
+        "model.safetensors" if source == "local" else "model-00001-of-00001.safetensors"
+    )
+
+    def write_snapshot(*, with_shard):
+        filenames = ["config.json", "tokenizer.json"]
+        if source != "local":
+            filenames.extend(["tokenizer_config.json", "generation_config.json"])
+            (snapshot / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {"weight": shard.name}}), encoding="utf-8"
+            )
+        for name in filenames:
+            (snapshot / name).write_text("{}", encoding="utf-8")
+        if with_shard:
+            shard.touch()
+
+    if source != "cold":
+        write_snapshot(with_shard=source in ("local", "cached"))
+
+    calls = []
+    expected_calls = [] if source == "local" else ["cache"] + ["download"] * downloads
+
+    def cache_lookup(repo_id, filename, *, revision):
+        assert (repo_id, filename, revision) == (
+            model_id,
+            "config.json",
+            pinned_revision,
+        )
+        calls.append("cache")
+        config = snapshot / filename
+        return str(config) if config.is_file() else None
+
+    def download(*, repo_id, revision):
+        assert repo_id == model_id
+        assert revision == pinned_revision
+        calls.append("download")
+        write_snapshot(with_shard=source != "incomplete")
+        return str(snapshot)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(
+            snapshot_download=download, try_to_load_from_cache=cache_lookup
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub.errors",
+        SimpleNamespace(LocalEntryNotFoundError=FileNotFoundError),
+    )
+    monkeypatch.delenv("MODEL", raising=False)
+    monkeypatch.delenv("VLLM_ROUTER_MODEL", raising=False)
+    served_name = model_id
+    if source == "local":
+        served_name = "local-model"
+        monkeypatch.setenv("MODEL", str(snapshot))
+        monkeypatch.setenv("VLLM_ROUTER_MODEL", served_name)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setattr(case_loader, "_vllm_rs_bin", lambda: "vllm-rs")
+    replay_template = tmp_path / "replay.yaml"
+    replay_template.write_text(
+        yaml.safe_dump({"experiment": {}, "backend": {}, "replay": {}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        case_loader,
+        "packaged_replay_agentx_yaml",
+        lambda trace_type: replay_template,
+    )
+    monkeypatch.setenv("AGENTX_CASE_FILE", "")
+    monkeypatch.setenv("AGENTX_RUN_SUFFIX", "")
+    monkeypatch.setattr(case_loader.time, "sleep", lambda _: None)
+
+    def check_worker_start(run, *, replay_validator, baseline):
+        try:
+            assert shard.is_file()
+            assert calls == expected_calls
+            snapshot_path = str(snapshot.resolve())
+            expected_name = snapshot_path if serve_snapshot_path else served_name
+            assert run.env["VLLM_ROUTER_MODEL"] == snapshot_path
+            run.ports = {
+                name: [base + i for i in range(run.case.worker_count)]
+                for name, base in (
+                    ("http", 31000),
+                    ("grpc", 32000),
+                    ("kv_pub", 33000),
+                    ("kv_replay", 34000),
+                    ("handshake", 35000),
+                )
+            }
+            run.ports.update(router=30000, metrics=30001)
+            for worker in range(run.case.worker_count):
+                argv = engine_command(run, worker)
+                assert argv[2] == snapshot_path
+                assert argv[argv.index("--served-model-name") + 1] == expected_name
+            replay = yaml.safe_load(runtime_config(run).read_text(encoding="utf-8"))
+            assert replay["backend"]["model"] == expected_name
+        finally:
+            run.clients.close()
+
+    monkeypatch.setattr(stack_launcher, "_run_cell", check_worker_start)
+    out = tmp_path / "cell"
+    case = case_loader.load_router_policy_case(SUITE / "cases" / f"{scenario}.json")
+    if source == "incomplete":
+        with pytest.raises(FileNotFoundError, match=shard.name):
+            stack_launcher.run_router_policy_cell(
+                case, replay_validator=lambda *args: None, out_dir=out
+            )
+        assert calls == expected_calls
+        assert not out.exists()
+    else:
+        assert (
+            stack_launcher.run_router_policy_cell(
+                case, replay_validator=lambda *args: None, out_dir=out
+            )
+            == out
+        )
+
+
+@pytest.mark.parametrize(
+    "missing_file", ["tokenizer_config.json", "chat_template.jinja"]
+)
+@pytest.mark.parametrize("repair_cache", [True, False], ids=["repaired", "incomplete"])
+def test_custom_hub_snapshot_checks_revision_files_before_worker_start(
+    missing_file, repair_cache, tmp_path, monkeypatch
+):
+    model = f"example/{tmp_path.name}"
+    revision = "a" * 40
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    cached_files = ("config.json", "tokenizer.json", "model.safetensors")
+    for name in cached_files:
+        (snapshot / name).touch()
+
+    metadata = Mock(
+        return_value=SimpleNamespace(
+            sha=revision,
+            siblings=[
+                SimpleNamespace(rfilename=name)
+                for name in (*cached_files, missing_file)
+            ],
+        )
+    )
+    cached = Mock(return_value=str(snapshot / "config.json"))
+
+    def download(*, repo_id, revision):
+        if repair_cache:
+            (snapshot / missing_file).touch()
+        return str(snapshot)
+
+    snapshot_download = Mock(side_effect=download)
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(
+            HfApi=lambda: SimpleNamespace(model_info=metadata),
+            try_to_load_from_cache=cached,
+            snapshot_download=snapshot_download,
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub.errors",
+        SimpleNamespace(LocalEntryNotFoundError=FileNotFoundError),
+    )
+    monkeypatch.setenv("MODEL", model)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setenv("AGENTX_CASE_FILE", "")
+    monkeypatch.setenv("AGENTX_RUN_SUFFIX", "")
+    monkeypatch.setattr(case_loader, "_vllm_rs_bin", lambda: "vllm-rs")
+    monkeypatch.setattr(
+        case_loader, "packaged_replay_agentx_yaml", lambda _: tmp_path / "replay.yaml"
+    )
+    monkeypatch.setattr(case_loader.time, "sleep", lambda _: None)
+    case = case_loader.load_router_policy_case(
+        SUITE / "cases/pd_merge_cache_aware.json"
+    )
+
+    def run_workers(run, *, replay_validator, baseline):
+        with run.clients:
+            assert (snapshot / missing_file).is_file()
+            assert run.case.model == str(snapshot.resolve())
+            assert run.case.served_model_name == case.served_model_name
+
+    start = Mock(side_effect=run_workers)
+    monkeypatch.setattr(stack_launcher, "_run_cell", start)
+    if repair_cache:
+        for name in ("first", "second"):
+            stack_launcher.run_router_policy_cell(
+                case, replay_validator=Mock(), out_dir=tmp_path / name
+            )
+        assert start.call_count == 2
+        snapshot_download.assert_called_once_with(repo_id=model, revision=revision)
+    else:
+        with pytest.raises(FileNotFoundError, match=missing_file):
+            stack_launcher.run_router_policy_cell(
+                case, replay_validator=Mock(), out_dir=tmp_path / "failed"
+            )
+        start.assert_not_called()
+        assert snapshot_download.call_count == 2
+
+    metadata.assert_called_once_with(model, expand=["sha", "siblings"])
+    assert all(
+        call.args == (model, "config.json") and call.kwargs == {"revision": revision}
+        for call in cached.call_args_list
+    )
+    assert all(
+        call.kwargs == {"repo_id": model, "revision": revision}
+        for call in snapshot_download.call_args_list
+    )
 
 
 def test_router_policy_worker_env_keeps_full_block_hashes(

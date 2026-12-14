@@ -90,6 +90,8 @@ class Router:
             the pool's rounded-up mean. Default: 'off'
         session_affinity_ttl_secs: Idle seconds before a hard or soft session pin
             is forgotten (1-31536000). Default: 7200
+        prefix_preparation_timeout_ms: Milliseconds to wait for HTTP workers to
+            prepare token IDs for cache_aware and kv_aware (1-60000). Default: 1000
         pd_kv_events: Static prefill KV sources as URL=ENDPOINT[,ENDPOINT...],
             one entry per worker. Endpoints are ordered by DP rank; block size is 16.
             Requires PD mode and a kv_aware prefill policy. Default: []
@@ -99,6 +101,8 @@ class Router:
         bootstrap_port_annotation: Kubernetes annotation name for bootstrap port (PD mode).
             Default: 'vllm.ai/bootstrap-port'
         request_timeout_secs: Request timeout in seconds. Default: 600
+        listen_backlog: listen(2) backlog of the client-facing socket; the kernel caps it
+            at net.core.somaxconn. Default: 128
         max_concurrent_requests: Maximum number of concurrent requests allowed for rate limiting. Default: 256
         queue_size: Queue size for pending requests when max concurrent limit reached (0 = no queue, return 429 immediately). Default: 100
         queue_timeout_secs: Maximum time (in seconds) a request can wait in queue before timing out. Default: 60
