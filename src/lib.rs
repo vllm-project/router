@@ -91,6 +91,7 @@ struct Router {
     prometheus_port: Option<u16>,
     prometheus_host: Option<String>,
     request_timeout_secs: u64,
+    listen_backlog: u32,
     request_id_headers: Option<Vec<String>>,
     vllm_pd_disaggregation: bool,
     vllm_discovery_address: Option<String>,
@@ -418,7 +419,8 @@ impl Router {
         session_affinity = String::from("off"),
         session_affinity_ttl_secs = 7200,
         prefix_preparation_timeout_ms = 1000,
-        worker_canary_interval_secs = 0,
+        listen_backlog = server::DEFAULT_LISTEN_BACKLOG,
+        worker_canary_interval_secs = 0
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -503,6 +505,7 @@ impl Router {
         session_affinity: String,
         session_affinity_ttl_secs: u64,
         prefix_preparation_timeout_ms: u64,
+        listen_backlog: u32,
         worker_canary_interval_secs: u64,
     ) -> PyResult<Self> {
         let session_affinity = match session_affinity.as_str() {
@@ -578,6 +581,7 @@ impl Router {
             prometheus_port,
             prometheus_host,
             request_timeout_secs,
+            listen_backlog,
             request_id_headers,
             vllm_pd_disaggregation,
             vllm_discovery_address,
@@ -677,6 +681,7 @@ impl Router {
                 request_timeout_secs: self.request_timeout_secs,
                 worker_canary_interval_secs: self.worker_canary_interval_secs,
                 pool_idle_timeout_secs: server::DEFAULT_POOL_IDLE_TIMEOUT_SECS,
+                listen_backlog: self.listen_backlog,
                 request_id_headers: self.request_id_headers.clone(),
                 trace_config: if self.enable_trace {
                     Some(config::TraceConfig {
