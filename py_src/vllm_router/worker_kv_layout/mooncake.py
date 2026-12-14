@@ -134,15 +134,21 @@ def report_store_lookup(
                 "the connector and scheduler disagree on partial hash hits"
             )
             return None
-        group_ids = getattr(
-            scheduler, "_store_group_ids", range(len(rank_layout["groups"]))
-        )
+        # The worker may already have a compact Store-only projection. Original
+        # group IDs come from the scheduler and the rank's engine layout.
+        group_ids = [
+            group["group_idx"]
+            for group in rank_layout["groups"]
+            if group["prefix_cacheable"]
+        ]
+        if group_ids != list(getattr(scheduler, "_store_group_ids", group_ids)):
+            _warn_unavailable("the connector and scheduler disagree on Store groups")
+            return None
         groups = [
             {"group_idx": group_idx, "chunk_tokens": size, "object_prefixes": prefixes}
-            for group_idx, (size, prefixes, cacheable) in zip(
-                group_ids, groups, strict=True
+            for group_idx, (size, prefixes, _) in zip(
+                group_ids, (entry for entry in groups if entry[2]), strict=True
             )
-            if cacheable
         ]
         if not groups:
             _warn_unavailable("the connector reported no cacheable Store groups")

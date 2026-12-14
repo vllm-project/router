@@ -274,7 +274,23 @@ impl std::fmt::Debug for KvIndexSupervisor {
 
 impl KvIndexSupervisor {
     pub(crate) fn set_mooncake_endpoint(&mut self, endpoint: Option<String>) {
+        if endpoint.is_none()
+            && self.static_sources.values().any(|source| {
+                source
+                    .hybrid
+                    .as_ref()
+                    .is_some_and(|layout| !layout.mooncake_pools.is_empty())
+            })
+        {
+            warn!("mooncake_pools require --mooncake-store-events to receive Store events");
+        }
         self.mooncake.endpoint = endpoint;
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn mooncake_endpoint(&self) -> Option<&str> {
+        self.mooncake.endpoint.as_deref()
     }
 
     /// Observe event continuity without decoding cache identities.

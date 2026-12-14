@@ -12,13 +12,8 @@ impl ConfigValidator {
                 || endpoint
                     .chars()
                     .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '@')
-                || !url::Url::parse(endpoint).is_ok_and(|url| {
-                    url.host_str().is_some_and(|host| host != "*")
-                        && url.port().is_some_and(|port| port != 0)
-                        && url.path().is_empty()
-                        && url.query().is_none()
-                        && url.fragment().is_none()
-                })
+                || endpoint.ends_with('/')
+                || crate::kv_index::canonical_endpoint(endpoint).is_err()
             {
                 return Err(ConfigError::ValidationFailed {
                     reason: "--mooncake-store-events must be a tcp://host:port address".into(),
@@ -1221,6 +1216,8 @@ mod tests {
             "tcp://mooncake-master",
             "tcp://mooncake-master:0",
             "tcp://*:5557",
+            "tcp://0.0.0.0:5557",
+            "tcp://[::]:5557",
             "tcp://@mooncake-master:5557",
             "tcp://mooncake-master:5557/",
             "tcp://mooncake-master:5557/events",

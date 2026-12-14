@@ -53,11 +53,11 @@ async fn mooncake_pool_access_comes_only_from_the_matching_operator_layout() {
         model: "model".into(),
         block_size: 16,
     };
-    let attach = |supervisor: &KvIndexSupervisor, worker, rank| {
+    let attach = |supervisor: &KvIndexSupervisor, layout: &CacheCapabilities, worker, rank| {
         let index = supervisor.installed.acquire_identity(&key);
         let binding = supervisor.attach_mooncake(
             &key,
-            &layout,
+            layout,
             worker,
             full_binding(
                 crate::kv_index::RoutableTarget {
@@ -73,18 +73,38 @@ async fn mooncake_pool_access_comes_only_from_the_matching_operator_layout() {
     };
 
     let worker = "http://worker:8000";
-    assert!(attach(&supervisor, worker, 1).pool_access.is_empty());
+    assert!(attach(&supervisor, &layout, worker, 1)
+        .pool_access
+        .is_empty());
     let publisher = supervisor.ctx.socket(zmq::PUB).unwrap();
     publisher.bind("tcp://127.0.0.1:*").unwrap();
     supervisor.set_mooncake_endpoint(Some(publisher.get_last_endpoint().unwrap().unwrap()));
-    assert!(attach(&supervisor, worker, 0).pool_access.is_empty());
-    let binding = attach(&supervisor, worker, 1);
+    assert!(attach(&supervisor, &layout, worker, 0)
+        .pool_access
+        .is_empty());
+    let binding = attach(&supervisor, &layout, worker, 1);
     assert_eq!(binding.pool_access.len(), 1);
     assert_eq!(binding.pool_access[0].access.data_master, "master:50051");
     assert_eq!(binding.pool_access[0].access.backend_id, "pool");
-    assert!(attach(&supervisor, "http://other:8000", 1)
+    assert!(attach(&supervisor, &layout, "http://other:8000", 1)
         .pool_access
         .is_empty());
+
+    let access = layout.ranks[0].mooncake_store.as_mut().unwrap();
+    access.data_master = "master:50051".into();
+    let other = "http://other:8000";
+    assert!(attach(&supervisor, &layout, other, 0)
+        .pool_access
+        .is_empty());
+
+    let access = layout.ranks[0].mooncake_store.as_mut().unwrap();
+    access.backend_id = access.data_master.clone();
+    access.groups[0].chunk_tokens = 32;
+    assert!(attach(&supervisor, &layout, other, 0)
+        .pool_access
+        .is_empty());
+    layout.ranks[0].mooncake_store.as_mut().unwrap().groups[0].chunk_tokens = 16;
+    assert_eq!(attach(&supervisor, &layout, other, 0).pool_access.len(), 1);
 }
 
 #[tokio::test]

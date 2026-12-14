@@ -231,6 +231,13 @@ impl ValidatedWorkPrices<'_> {
         (!self.decode_pool_credits.is_empty()).then_some(&self.decode_pool_credits)
     }
 
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn set_decode_pool_credit_for_test(&mut self, worker: &dyn Worker, credit: u64) {
+        self.decode_pool_credits
+            .insert(worker.url().to_owned(), credit);
+    }
+
     pub(crate) fn prefill_work(&self, worker_url: &str) -> Option<PrefillWorkEstimate> {
         let price = self.prices.workers.get(worker_url)?;
         Some(price.prefill_estimate(*self.tokens.get(worker_url)?))

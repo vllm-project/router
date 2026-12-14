@@ -14,7 +14,8 @@ pub struct CacheCapabilities {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub adapters: Vec<AdapterCapability>,
     pub ranks: Vec<RankCapability>,
-    /// Operator-supplied Store bindings. Worker-reported values are never trusted.
+    /// Operator-supplied Store bindings. Workers report their own Store access
+    /// through `RankCapability::mooncake_store`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mooncake_pools: Vec<MooncakePoolConfig>,
 }
@@ -62,8 +63,17 @@ fn reported_mooncake_store<'de, D>(deserializer: D) -> Result<Option<PoolAccess>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(serde_json::from_value(value).ok())
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| match serde_json::from_value(value) {
+        Ok(access) => Some(access),
+        Err(error) => {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| {
+                tracing::warn!(%error, "ignoring incompatible ranks[].mooncake_store report");
+            });
+            None
+        }
+    }))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

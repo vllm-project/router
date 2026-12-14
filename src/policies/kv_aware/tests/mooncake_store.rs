@@ -158,6 +158,14 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     let decode = policy
         .prepare_decode_prices(&stage_inputs, &mut hashes, false)
         .unwrap();
+    let nixl = policy
+        .prepare_decode_prices(&stage_inputs, &mut hashes, true)
+        .unwrap();
+    {
+        let priced = nixl.validate(workers);
+        assert_eq!(priced.tokens()[worker.url()], 34);
+        assert!(priced.decode_pool_credits().is_none());
+    }
     assert_eq!(plan.prefill_tokens[0], Some(26));
     assert_eq!(
         policy.candidate_views(all_workers, &single_plan)[0].prefill_tokens,
@@ -240,4 +248,18 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
         .prepare_prefill_prices(&stage_inputs, &mut hashes)
         .unwrap();
     assert_eq!(pool_only.validate(workers).tokens()[worker.url()], 38);
+
+    warm_full(&source.local, 1, &batch[0][..16]);
+    let mut plan = policy
+        .prepare_selection(all_workers, input, None, None, true, false)
+        .unwrap();
+    assert_eq!(plan.prefill_tokens[0], Some(26));
+    source.local.begin_empty(2);
+    plan.discard_revoked_credit();
+    assert!(plan.grouped[0].is_empty());
+    assert_eq!(plan.prefill_tokens[0], None);
+    assert!(!plan
+        .placement
+        .iter()
+        .any(|proof| proof.target() == &target_a && proof.is_pool()));
 }

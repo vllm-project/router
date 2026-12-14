@@ -1019,6 +1019,7 @@ mod tests {
     #[test]
     fn static_event_options_admit_plain_attention_without_layout() {
         let worker = "http://127.0.0.1:8000";
+        let store_endpoint = "tcp://127.0.0.1:5556";
         for pd in [false, true] {
             let mut cli = vec![
                 "vllm-router",
@@ -1030,6 +1031,8 @@ mod tests {
                 "http://127.0.0.1:8000=tcp://127.0.0.1:5558",
                 "--kv-event-model",
                 "qwen3",
+                "--mooncake-store-events",
+                store_endpoint,
             ];
             let prefill = if pd {
                 cli.extend([
@@ -1049,6 +1052,10 @@ mod tests {
                 .to_router_config(prefill)
                 .unwrap();
             config.validate().unwrap();
+            assert_eq!(
+                config.mooncake_store_events.as_deref(),
+                Some(store_endpoint)
+            );
             let layout = if pd {
                 config.pd_kv_event_sources[worker].hybrid.as_ref().unwrap()
             } else {

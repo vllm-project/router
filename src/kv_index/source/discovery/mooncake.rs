@@ -171,6 +171,7 @@ impl MooncakeRegistry {
             return Ok(adapter.clone());
         }
         let adapter = MooncakeKvEventAdapter::start(endpoint, ctx.clone())?;
+        info!(endpoint, "subscribing to Mooncake Store events");
         *slot = Some(adapter.clone());
         Ok(adapter)
     }

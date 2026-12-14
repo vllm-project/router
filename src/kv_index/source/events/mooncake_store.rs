@@ -6,7 +6,7 @@ pub(crate) use placement::StoreDiskContinuation;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Once, Weak};
 use std::time::Duration;
 
 use super::transport::{ConnectionMonitor, ReadableSocket};
@@ -24,6 +24,7 @@ pub(crate) struct PoolSource {
     pub(in crate::kv_index) access: PoolAccess,
     index: Arc<KvBlockIndexer>,
     max_entries: usize,
+    capacity_warning: Once,
 }
 
 // Each vector entry represents one required object and its readable media.
@@ -239,6 +240,7 @@ impl MooncakeKvEventAdapter {
             access,
             index,
             max_entries,
+            capacity_warning: Once::new(),
         });
         tracing::debug!(slot, "registered Mooncake pool source");
         state.sources.push(PoolProjection {
@@ -289,7 +291,7 @@ impl MooncakeKvEventAdapter {
             };
             // The wire cursor covers every batch on this connection, across all tenants.
             let mut expected = None;
-            loop {
+            let reason = loop {
                 if adapter.strong_count() == 0 {
                     return;
                 }
@@ -305,23 +307,29 @@ impl MooncakeKvEventAdapter {
                     ready = socket.wait() => ready,
                 };
                 // Data can wake before a polling monitor checks for disconnects.
-                if ready.is_err()
-                    || !matches!(monitor.drain(), Ok((false, _)))
-                    || !Self::drain_live(&adapter, &socket, &mut expected)
-                {
-                    break;
+                if ready.is_err() {
+                    break "socket readiness error";
+                }
+                if !matches!(monitor.drain(), Ok((false, _))) {
+                    break "publisher disconnected or socket monitor failed";
+                }
+                if !Self::drain_live(&adapter, &socket, &mut expected) {
+                    break "invalid event framing or sequence";
                 }
                 // Bound the work per wakeup and let another subscriber or request run.
                 tokio::task::yield_now().await;
-            }
+            };
             let Some(adapter) = adapter.upgrade() else {
                 return;
             };
             record_event("stream_reset");
             adapter.invalidate();
-            drop(adapter);
-            // Discard frames queued before disconnect.
-            tokio::time::sleep(POLL).await;
+            tracing::warn!(
+                endpoint,
+                reason,
+                "reset Mooncake subscription and discarded Store coverage"
+            );
+            // Reconnect with a fresh socket so queued events from this one cannot leak.
         }
     }
 
@@ -484,6 +492,18 @@ impl Drop for MooncakeKvEventAdapter {
 }
 
 impl PoolSource {
+    fn report_capacity(&self) {
+        record_event("capacity");
+        self.capacity_warning.call_once(|| {
+            tracing::warn!(
+                backend = %self.access.backend_id,
+                tenant = %self.access.tenant_id,
+                limit = self.max_entries,
+                "Mooncake pool capacity reached, skipping new coverage"
+            );
+        });
+    }
+
     fn invalidate(&self) {
         self.index.with_stream_batch(
             &self.owner.target(),
@@ -529,7 +549,7 @@ impl PoolSource {
                 return Ok(false);
             }
             if chunks.len() >= self.max_entries {
-                record_event("capacity");
+                self.report_capacity();
                 return Ok(false);
             }
         }
@@ -562,7 +582,7 @@ impl PoolSource {
                         self.max_entries,
                     );
                     if result == Err(PageWriteError::Capacity) {
-                        record_event("capacity");
+                        self.report_capacity();
                         chunks.remove(&id);
                         // A previous tier update in this batch may have succeeded.
                         for tier in [StorageTier::External, StorageTier::Disk] {
@@ -653,11 +673,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pool_rejects_missing_delimiters_and_duplicate_shard_prefixes() {
+        let adapter = Arc::new(MooncakeKvEventAdapter::default());
+        for prefixes in [vec!["ab"], vec!["@"], vec!["a@", "a@"]] {
+            let mut layout = access(16);
+            layout.groups[0].object_prefixes = prefixes.into_iter().map(str::to_owned).collect();
+            let result = adapter.register(layout, Arc::default(), None, 32, None);
+            assert!(result.is_err());
+        }
+    }
+
     #[tokio::test]
     async fn subscriber_drains_live_store_events() {
         let ctx = Arc::new(zmq::Context::new());
         let publisher = ctx.socket(zmq::XPUB).unwrap();
         publisher.set_linger(0).unwrap();
+        publisher.set_xpub_verbose(true).unwrap();
         publisher.bind("tcp://127.0.0.1:*").unwrap();
         let endpoint = publisher.get_last_endpoint().unwrap().unwrap();
         let index = Arc::new(KvBlockIndexer::new());
@@ -689,7 +721,7 @@ mod tests {
                 "object_key": object_key, "medium": "cpu",
             })
         };
-        let send_payload = |seq: u64, payload: &[u8]| {
+        let send_payload = |publisher: &zmq::Socket, seq: u64, payload: &[u8]| {
             publisher
                 .send_multipart([&b""[..], &seq.to_be_bytes(), payload], 0)
                 .unwrap();
@@ -697,24 +729,27 @@ mod tests {
         let encode = |events: Vec<serde_json::Value>| {
             rmp_serde::to_vec_named(&(0.0, events, None::<u32>)).unwrap()
         };
-        let send = |seq: u64, events: Vec<serde_json::Value>| {
-            send_payload(seq, &encode(events));
+        let send = |publisher: &zmq::Socket, seq: u64, events: Vec<serde_json::Value>| {
+            send_payload(publisher, seq, &encode(events));
         };
         let timeout = Duration::from_secs(3);
-        tokio::time::timeout(timeout, async {
-            loop {
-                match publisher.recv_bytes(zmq::DONTWAIT) {
-                    Ok(message) => {
-                        assert_eq!(message, [1]);
-                        break;
+        let wait_for_subscription = async |publisher: &zmq::Socket, phase| {
+            tokio::time::timeout(timeout, async {
+                loop {
+                    match publisher.recv_bytes(zmq::DONTWAIT) {
+                        Ok(message) if message == [1] => break,
+                        Ok(_) => {}
+                        Err(zmq::Error::EAGAIN) => {
+                            tokio::time::sleep(Duration::from_millis(5)).await
+                        }
+                        Err(error) => panic!("{error}"),
                     }
-                    Err(zmq::Error::EAGAIN) => tokio::time::sleep(Duration::from_millis(5)).await,
-                    Err(error) => panic!("{error}"),
                 }
-            }
-        })
-        .await
-        .expect("subscriber did not subscribe");
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{phase}: subscriber did not subscribe: {error}"));
+        };
+        wait_for_subscription(&publisher, "initial subscription").await;
 
         let wait_for_hit = async |expected| {
             tokio::time::timeout(timeout, async {
@@ -732,37 +767,68 @@ mod tests {
             .await
             .expect("Store events did not update prefix coverage");
         };
-        send(1, vec![event("stored", Some(&key))]);
+        send(&publisher, 1, vec![event("stored", Some(&key))]);
         wait_for_hit(true).await;
+        let other_key = format!("a@{}", "01".repeat(32));
+        send(&publisher, 2, vec![event("stored", Some(&other_key))]);
+        tokio::time::timeout(timeout, async {
+            while adapter.state.lock().sources[0].chunks.len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("consecutive batches must preserve prior coverage");
         let unknown = serde_json::json!({"event_type": "future"});
         let noncanonical_key = format!("a@{}", key[2..].to_ascii_uppercase());
-        send(2, vec![unknown, event("removed", Some(&noncanonical_key))]);
-        send(3, vec![event("removed", Some(&key))]);
+        send(
+            &publisher,
+            3,
+            vec![unknown, event("removed", Some(&noncanonical_key))],
+        );
+        send(&publisher, 4, vec![event("removed", Some(&key))]);
         wait_for_hit(false).await;
-        send(4, vec![event("stored", Some(&key))]);
+        send(&publisher, 5, vec![event("stored", Some(&key))]);
         wait_for_hit(true).await;
         // A forward gap withdraws the old prefix but admits the new batch.
-        let other_key = format!("a@{}", "01".repeat(32));
-        send(6, vec![event("stored", Some(&other_key))]);
+        send(&publisher, 7, vec![event("stored", Some(&other_key))]);
         wait_for_hit(false).await;
         assert_eq!(adapter.state.lock().sources[0].chunks.len(), 1);
-        send(7, vec![event("stored", Some(&key))]);
+        send(&publisher, 8, vec![event("stored", Some(&key))]);
         wait_for_hit(true).await;
 
-        send_payload(8, &[0xc1]);
+        send_payload(&publisher, 9, &[0xc1]);
         wait_for_hit(false).await;
-        send(9, vec![event("stored", Some(&key))]);
+        send(&publisher, 10, vec![event("stored", Some(&key))]);
         wait_for_hit(true).await;
 
         let mut trailing = encode(vec![event("stored", Some(&key))]);
         trailing.push(0xc1);
-        send_payload(10, &trailing);
+        send_payload(&publisher, 11, &trailing);
         wait_for_hit(false).await;
-        send(11, vec![event("stored", Some(&key))]);
+        send(&publisher, 12, vec![event("stored", Some(&key))]);
         wait_for_hit(true).await;
-        send(12, vec![event("cleared", None)]);
+        send(&publisher, 13, vec![event("cleared", None)]);
         wait_for_hit(false).await;
         assert_eq!(publisher.recv_bytes(zmq::DONTWAIT), Err(zmq::Error::EAGAIN));
+
+        send(&publisher, 14, vec![event("stored", Some(&key))]);
+        wait_for_hit(true).await;
+        send(&publisher, 14, vec![event("stored", Some(&other_key))]);
+        wait_for_hit(false).await;
+        wait_for_subscription(&publisher, "sequence regression").await;
+        send(&publisher, 20, vec![event("stored", Some(&key))]);
+        wait_for_hit(true).await;
+
+        // On a publisher restart the first sequence can equal the old cursor.
+        drop(publisher);
+        wait_for_hit(false).await;
+        let publisher = ctx.socket(zmq::XPUB).unwrap();
+        publisher.set_linger(0).unwrap();
+        publisher.set_xpub_verbose(true).unwrap();
+        publisher.bind(&endpoint).unwrap();
+        wait_for_subscription(&publisher, "publisher restart").await;
+        send(&publisher, 21, vec![event("stored", Some(&key))]);
+        wait_for_hit(true).await;
     }
 
     #[tokio::test]
@@ -1151,8 +1217,13 @@ mod tests {
                 .hits
         };
 
-        // A shard observed before a clear cannot complete a later chunk.
-        adapter.apply(0, vec![event(EventType::Stored, "a", keys[0], "cpu")]);
+        // One disk shard is insufficient even when mixed media is enabled.
+        // An observation before a clear cannot complete a later chunk.
+        adapter.apply(
+            0,
+            keys.iter()
+                .map(|&hash| event(EventType::Stored, "a", hash, "disk")),
+        );
         assert!(query(&mut RequestHashCache::default()).is_empty());
         adapter.apply(1, vec![event(EventType::Cleared, "", [0; 32], "")]);
         adapter.apply(
@@ -1382,6 +1453,26 @@ mod tests {
         assert_boundary(&binding, 112);
 
         adapter.apply(5, vec![event(Removed, "state-b", hashes[6], "cpu")]);
+        assert_boundary(&binding, 64);
+
+        // The same rank cannot restore an interior boundary using larger chunks.
+        let mut layout = binding.pool_access[0].access.clone();
+        layout.groups[0].chunk_tokens = 32;
+        let larger = adapter
+            .register(layout, binding.index.clone(), None, 32, None)
+            .unwrap();
+        Arc::get_mut(&mut binding).unwrap().pool_access = vec![larger];
+        adapter.apply(
+            6,
+            ["a", "b"]
+                .into_iter()
+                .flat_map(|prefix| [1, 3, 5].map(|i| event(Stored, prefix, hashes[i], "cpu")))
+                .chain(
+                    ["state-a", "state-b"]
+                        .into_iter()
+                        .flat_map(|prefix| [3, 5].map(|i| event(Stored, prefix, hashes[i], "cpu"))),
+                ),
+        );
         assert_boundary(&binding, 64);
     }
 }

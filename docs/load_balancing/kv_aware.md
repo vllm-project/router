@@ -176,10 +176,38 @@ Router command.
 - For automatic discovery with `MultiConnector`, configure a single `MooncakeStoreConnector` as the first child.
 
 Workers without a Store layout report use `--kv-hybrid-layout layout.json` with
-`mooncake_pools`. Router scores only objects it observes being stored. After a
+`mooncake_pools`. Add this field alongside `ranks` in the worker's layout. This
+single-group example uses a 16-token chunk and one Store object per chunk.
+
+```json
+{
+  "mooncake_pools": [{
+    "namespace": null,
+    "access": {
+      "data_master": "mooncake-master:50051",
+      "backend_id": "mooncake-master:50051",
+      "tenant_id": "default",
+      "groups": [{
+        "group_idx": 0,
+        "chunk_tokens": 16,
+        "object_prefixes": ["model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0@"]
+      }]
+    }
+  }]
+}
+```
+
+Use the exact prefixes from the connector's Store keys, through the `@` before
+the hash. Include every shard prefix and an entry for each cacheable group on
+hybrid workers. Omit `namespace` for the base model, or set it to the LoRA name.
+Set `allow_mixed_media` in `access` only if the connector can restore a chunk
+from RAM and disk together.
+
+Router scores only objects it observes being stored. After a
 restart, disconnect, or event gap, it rebuilds coverage from new writes.
 Router keeps a pool's coverage for 60 seconds after detecting that its last
-worker has detached.
+worker has detached. A pool tracks up to 1,000,000 chunks, subject to the shared
+index capacity. When full, Router retains existing entries and skips new ones.
 
 ## Manual configuration
 

@@ -112,9 +112,10 @@ def runtime_engine(monkeypatch):
 @pytest.mark.parametrize(
     "connector_order", ["standalone", "store-first", "store-second", "duplicate"]
 )
+@pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.asyncio
 async def test_engine_reports_the_active_mooncake_lookup_keys(
-    runtime_engine, monkeypatch, connector_order
+    runtime_engine, monkeypatch, connector_order, compact
 ):
     class MooncakeStoreConnector(SimpleNamespace):
         pass
@@ -124,16 +125,26 @@ async def test_engine_reports_the_active_mooncake_lookup_keys(
 
     engine = runtime_engine
     groups = engine.scheduler.kv_cache_config.kv_cache_groups
+    groups[2].kv_cache_spec.prefix_cacheable = True
+    group_ids = [0, 2]
+    worker_group_ids = group_ids if compact else range(len(groups))
+    prefixes = (
+        ("release@model@shard:0", "release@model@shard:1"),
+        (),
+        ("release@model@state",),
+    )
     store = SimpleNamespace(
         lookup_server=object(),
         _capacity_only=False,
-        token_dbs=[SimpleNamespace(chunk_size=32)],
-        _lookup_key_prefixes=(("release@model@shard:0", "release@model@shard:1"),),
-        _kv_cache_groups=groups[:1],
+        token_dbs=[SimpleNamespace(chunk_size=32) for _ in worker_group_ids],
+        _lookup_key_prefixes=[prefixes[i] for i in worker_group_ids],
+        _kv_cache_groups=[groups[i] for i in worker_group_ids],
         coord=SimpleNamespace(enable_partial_hash_hits=True),
     )
     connector = MooncakeStoreConnector(
-        connector_scheduler=SimpleNamespace(enable_lookup=True, _store_group_ids=[0]),
+        connector_scheduler=SimpleNamespace(
+            enable_lookup=True, _store_group_ids=group_ids
+        ),
         connector_worker=store,
     )
     children = {
@@ -171,10 +182,20 @@ async def test_engine_reports_the_active_mooncake_lookup_keys(
                 "group_idx": 0,
                 "chunk_tokens": 32,
                 "object_prefixes": ["release@model@shard:0@", "release@model@shard:1@"],
-            }
+            },
+            {
+                "group_idx": 2,
+                "chunk_tokens": 32,
+                "object_prefixes": ["release@model@state@"],
+            },
         ],
     }
     assert msgpack.unpackb(msgpack.packb(report, strict_types=True)) == report
+    connector.connector_scheduler._store_group_ids = [0, 1]
+    assert "mooncake_store" not in engine_layout._engine_rank_capabilities(
+        engine, publisher
+    )
+    connector.connector_scheduler._store_group_ids = group_ids
 
     # DP fans out to EngineCores; each reply still has one active lookup server.
     reports = [
