@@ -216,8 +216,7 @@ Docker releases.
 
 - **Git tags (`v*`):** build wheels, smoke-test, publish to PyPI
 - **`NIGHTLY=1`:** publish `vllm/vllm-router:nightly` for x86_64 only.
-  The ARM64 job still builds the image for validation. It does not push
-  the image or block nightly publication.
+  The ARM64 job publishes its own `nightly-aarch64` tag independently.
 - **Manual / API (no `NIGHTLY`):** fill **Provide Release version here**
   (`X.Y.Z`), unblock the two Docker gates, and publish
   `vllm/vllm-router:vX.Y.Z` plus `:latest` (and per-arch tags)

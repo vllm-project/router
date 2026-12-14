@@ -159,7 +159,7 @@ steps:
 
   # ============================================================================
   # Nightly Docker Images (only when NIGHTLY=1)
-  # Build both architectures, but publish only x86_64 until ARM64 is ready.
+  # Build both architectures. Only x86_64 is used for the shared nightly tags.
   # ============================================================================
   - group: ":docker: Build and push nightly Docker images"
     key: "build-nightly-docker-images"
@@ -182,13 +182,20 @@ steps:
         env:
           DOCKER_BUILDKIT: "1"
 
-      - label: ":docker: Build nightly Docker image - aarch64 (build only)"
+      - label: ":docker: Build and push Docker image - aarch64"
         depends_on: ~
         id: build-nightly-docker-arm64
-        soft_fail: true
         agents:
           queue: arm64_cpu_queue_release
-        command: "docker build --tag vllm/vllm-router:nightly-aarch64 --progress plain -f docker/Dockerfile.router ."
+        commands:
+          - "docker build --tag vllm/vllm-router:nightly-aarch64 --progress plain -f docker/Dockerfile.router ."
+          - "docker push vllm/vllm-router:nightly-aarch64"
+        secrets:
+          RELEASE_DOCKERHUB_TOKEN: ROUTER_DOCKERHUB_TOKEN
+        plugins:
+          - docker-login#v3.0.0:
+              username: "vllm"
+              password-env: RELEASE_DOCKERHUB_TOKEN
         env:
           DOCKER_BUILDKIT: "1"
 
