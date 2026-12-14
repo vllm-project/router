@@ -215,10 +215,13 @@ Release pipeline for tagged versions, nightly Docker images, and versioned
 Docker releases.
 
 - **Git tags (`v*`):** build wheels, smoke-test, publish to PyPI
-- **`NIGHTLY=1`:** build and push `vllm/vllm-router:nightly` (multi-arch)
+- **`NIGHTLY=1`:** publish `vllm/vllm-router:nightly` for x86_64 only.
 - **Manual / API (no `NIGHTLY`):** fill **Provide Release version here**
   (`X.Y.Z`), unblock the two Docker gates, and publish
-  `vllm/vllm-router:vX.Y.Z` plus `:latest` (and per-arch tags)
+  `vllm/vllm-router:vX.Y.Z`, `:latest-x86_64`, and `:latest` from x86_64.
+
+Both Docker workflows publish shared tags without waiting for ARM64. The ARM64
+jobs independently push `nightly-aarch64` and `vX.Y.Z-aarch64` on success.
 
 ## P/D Disaggregation Test
 
