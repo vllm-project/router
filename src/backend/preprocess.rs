@@ -105,9 +105,7 @@ fn prep_cap_store() -> &'static DashMap<String, WorkerPrepCaps> {
 }
 
 fn prep_endpoint_known(base: &str, endpoint: PrepEndpoint) -> Option<bool> {
-    prep_cap_store()
-        .get(base)?
-        .get(endpoint, Instant::now())
+    prep_cap_store().get(base)?.get(endpoint, Instant::now())
 }
 
 fn remember_prep_endpoint(base: &str, endpoint: PrepEndpoint, supported: bool) {
@@ -668,6 +666,7 @@ async fn http_tokenize_prompts(
     Ok(prompts)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn http_input_json(
     client: &reqwest::Client,
     base: &str,
