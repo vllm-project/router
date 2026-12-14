@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# This hook runs on the agent host before the Docker command hook.
+set -euo pipefail
+
+if [[ "${KV_RELIABILITY_ARTIFACTS:-0}" == "1" ]]; then
+  mkdir -p "/tmp/kv-reliability-${BUILDKITE_BUILD_ID:?}"
+fi

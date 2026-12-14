@@ -1,5 +1,7 @@
-# Keep shell scripts and the hook config LF. The commit hook runs in WSL,
+# Keep shell scripts, their dependency list, and the hook config LF. The commit hook runs in WSL,
 # which otherwise treats a CRLF worktree copy as an unstaged change.
 *.sh text eol=lf
+.buildkite/ci_apt_packages.conf text eol=lf
 .pre-commit-config.yaml text eol=lf
 .gitattributes text eol=lf
+.buildkite/hooks/* text eol=lf
