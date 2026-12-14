@@ -30,6 +30,13 @@ pub struct SessionCounts {
     counts: HashMap<usize, usize>,
 }
 
+/// Arguments for one policy call. `avoid` is set when soft mode rejected the
+/// current pin and another worker is still in the pool: the pick must skip it.
+pub struct FirstPick<'a> {
+    pub counts: Option<&'a SessionCounts>,
+    pub avoid: Option<usize>,
+}
+
 impl SessionCounts {
     pub fn get(&self, worker: &dyn Worker) -> usize {
         self.counts.get(&instance(worker)).copied().unwrap_or(0)
@@ -202,6 +209,13 @@ impl SessionAffinity {
         self.mode != Mode::Off
     }
 
+    /// Soft mode compares in-flight load. A policy that does not count
+    /// requests still has to, or the fair share stays at one and the pin
+    /// never moves.
+    pub fn needs_request_load(&self, policy_name: &str) -> bool {
+        self.mode == Mode::Soft && Self::applies(policy_name)
+    }
+
     /// Policies that already pin, or that own the key, stay outside this module.
     pub fn applies(policy_name: &str) -> bool {
         !matches!(
@@ -246,7 +260,8 @@ impl SessionAffinity {
     /// Route one request. `first_pick` is the policy; it runs only when there
     /// is no usable pin, outside the store lock. It gets live pin counts only
     /// on a keyed request and only when `wants_session_counts`; otherwise it
-    /// ranks by its own signal.
+    /// ranks by its own signal. Soft mode sets [`FirstPick::avoid`] when the
+    /// pin is over its fair share and another worker is still available.
     pub fn route<F>(
         &self,
         key: Option<&str>,
@@ -256,10 +271,13 @@ impl SessionAffinity {
         first_pick: F,
     ) -> Option<(usize, AffinityOutcome)>
     where
-        F: FnOnce(Option<&SessionCounts>) -> Option<usize>,
+        F: FnOnce(FirstPick<'_>) -> Option<usize>,
     {
         if self.mode == Mode::Off {
-            let idx = first_pick(None)?;
+            let idx = first_pick(FirstPick {
+                counts: None,
+                avoid: None,
+            })?;
             return Some((idx, AffinityOutcome::NoSession));
         }
         let Some(key) = key.filter(|key| !key.is_empty()) else {
@@ -267,7 +285,10 @@ impl SessionAffinity {
                 let mut store = self.store.lock().unwrap();
                 evict_expired(&mut store, self.ttl, Instant::now());
             }
-            let idx = first_pick(None)?;
+            let idx = first_pick(FirstPick {
+                counts: None,
+                avoid: None,
+            })?;
             return Some((idx, AffinityOutcome::NoSession));
         };
 
@@ -279,7 +300,7 @@ impl SessionAffinity {
         let _bind = binder.lock.lock().unwrap();
 
         let now = Instant::now();
-        let (counts, had_pin) = {
+        let (counts, had_pin, rejected) = {
             let mut store = self.store.lock().unwrap();
             evict_expired(&mut store, self.ttl, now);
             // finish_session ended this key while the request waited for the
@@ -288,7 +309,10 @@ impl SessionAffinity {
                 drop(store);
                 drop(_bind);
                 self.drop_unused_binder(key, binder);
-                let idx = first_pick(None)?;
+                let idx = first_pick(FirstPick {
+                    counts: None,
+                    avoid: None,
+                })?;
                 return Some((idx, AffinityOutcome::NoSession));
             }
             let snapshot = |store: &SessionStore| {
@@ -300,7 +324,10 @@ impl SessionAffinity {
                 if excluded.iter().any(|item| item == workers[idx].url()) {
                     let counts = snapshot(&store);
                     drop(store);
-                    let idx = first_pick(counts.as_ref())?;
+                    let idx = first_pick(FirstPick {
+                        counts: counts.as_ref(),
+                        avoid: None,
+                    })?;
                     return Some((idx, AffinityOutcome::RetryBypass));
                 }
                 if self.mode != Mode::Soft {
@@ -322,13 +349,19 @@ impl SessionAffinity {
                     touch(&mut store, key, self.ttl, Instant::now());
                     return Some((idx, AffinityOutcome::StickyHit));
                 }
-                (snapshot(&store), store.pins.contains_key(key))
+                (snapshot(&store), store.pins.contains_key(key), Some(idx))
             } else {
-                (snapshot(&store), store.pins.contains_key(key))
+                (snapshot(&store), store.pins.contains_key(key), None)
             }
         };
 
-        let picked = first_pick(counts.as_ref());
+        // Over fair share, skip the rejected pin when another worker is still
+        // in the pool. If the pick stays on it, that is not a rebind.
+        let avoid = rejected.filter(|&idx| has_alternative(workers, idx, excluded));
+        let picked = first_pick(FirstPick {
+            counts: counts.as_ref(),
+            avoid,
+        });
         let Some((idx, worker)) = picked.and_then(|idx| workers.get(idx).map(|w| (idx, w))) else {
             drop(_bind);
             self.drop_unused_binder(key, binder);
@@ -342,14 +375,14 @@ impl SessionAffinity {
             self.drop_unused_binder(key, binder);
             return Some((idx, AffinityOutcome::NoSession));
         }
-        Some((
-            idx,
-            if had_pin {
-                AffinityOutcome::Rebind
-            } else {
-                AffinityOutcome::Bind
-            },
-        ))
+        let outcome = if !had_pin {
+            AffinityOutcome::Bind
+        } else if rejected == Some(idx) {
+            AffinityOutcome::StickyHit
+        } else {
+            AffinityOutcome::Rebind
+        };
+        Some((idx, outcome))
     }
 
     /// Returns false when `finish_session` already aborted this binder.
@@ -400,6 +433,14 @@ impl SessionAffinity {
 
 /// Same fair share as kv_aware decode: `ceil((sum(load) + 1) / n)`.
 /// The pin stays only while its load is strictly below that share.
+/// Another worker is still a candidate, so soft mode can leave the pin.
+fn has_alternative(workers: &[Arc<dyn Worker>], pinned: usize, excluded: &[String]) -> bool {
+    workers
+        .iter()
+        .enumerate()
+        .any(|(index, worker)| index != pinned && !excluded.iter().any(|item| item == worker.url()))
+}
+
 fn holds_under_fair_share(workers: &[Arc<dyn Worker>], pinned: usize) -> bool {
     let width = workers.len() as u128;
     if width == 0 {
@@ -506,7 +547,7 @@ mod tests {
         let affinity = SessionAffinity::hard(7200);
         let workers = pool(&["http://w0:8000", "http://w1:8000"]);
         let calls = AtomicUsize::new(0);
-        let pick = |_: Option<&SessionCounts>| {
+        let pick = |_: FirstPick<'_>| {
             calls.fetch_add(1, Ordering::SeqCst);
             Some(1)
         };
@@ -608,6 +649,57 @@ mod tests {
     }
 
     #[test]
+    fn soft_over_share_skips_the_pin_when_another_worker_exists() {
+        let affinity = SessionAffinity::soft(7200);
+        let workers = with_loads(&[5, 0]);
+        affinity
+            .route(Some("chat"), &workers, &[], false, |_| Some(0))
+            .unwrap();
+        let (again, outcome) = affinity
+            .route(Some("chat"), &workers, &[], false, |pick| {
+                assert_eq!(pick.avoid, Some(0));
+                Some(1)
+            })
+            .unwrap();
+        assert_eq!((again, outcome), (1, AffinityOutcome::Rebind));
+        assert_eq!(affinity.active_sessions(workers[0].as_ref()), 0);
+        assert_eq!(affinity.active_sessions(workers[1].as_ref()), 1);
+    }
+
+    #[test]
+    fn soft_over_share_stays_when_the_pick_does_not_move() {
+        let affinity = SessionAffinity::soft(7200);
+        let workers = with_loads(&[5, 0]);
+        affinity
+            .route(Some("chat"), &workers, &[], false, |_| Some(0))
+            .unwrap();
+        let (again, outcome) = affinity
+            .route(
+                Some("chat"),
+                &workers,
+                &["http://w1:8000".to_string()],
+                false,
+                |pick| {
+                    assert_eq!(pick.avoid, None);
+                    Some(0)
+                },
+            )
+            .unwrap();
+        assert_eq!((again, outcome), (0, AffinityOutcome::StickyHit));
+        assert_eq!(affinity.active_sessions(workers[0].as_ref()), 1);
+    }
+
+    #[test]
+    fn soft_round_robin_needs_request_load() {
+        let soft = SessionAffinity::soft(60);
+        assert!(soft.needs_request_load("round_robin"));
+        assert!(soft.needs_request_load("random"));
+        assert!(!soft.needs_request_load("kv_aware"));
+        assert!(!SessionAffinity::hard(60).needs_request_load("round_robin"));
+        assert!(!SessionAffinity::off().needs_request_load("round_robin"));
+    }
+
+    #[test]
     fn least_load_first_pick_sees_active_session_counts() {
         let affinity = SessionAffinity::hard(7200);
         let workers = pool(&["http://w0:8000", "http://w1:8000"]);
@@ -615,8 +707,8 @@ mod tests {
             .route(Some("a"), &workers, &[], false, |_| Some(0))
             .unwrap();
         let (idx, _) = affinity
-            .route(Some("b"), &workers, &[], true, |counts| {
-                let counts = counts.expect("a keyed miss sees pin counts");
+            .route(Some("b"), &workers, &[], true, |pick| {
+                let counts = pick.counts.expect("a keyed miss sees pin counts");
                 let loads = vec![
                     (0, counts.get(workers[0].as_ref())),
                     (1, counts.get(workers[1].as_ref())),
@@ -701,8 +793,8 @@ mod tests {
             .route(Some("a"), &workers, &[], false, |_| Some(0))
             .unwrap();
         let (idx, _) = affinity
-            .route(Some("b"), &workers, &[], true, |counts| {
-                assert_eq!(counts.unwrap().get(workers[0].as_ref()), 0);
+            .route(Some("b"), &workers, &[], true, |pick| {
+                assert_eq!(pick.counts.unwrap().get(workers[0].as_ref()), 0);
                 Some(1)
             })
             .unwrap();
@@ -739,8 +831,8 @@ mod tests {
             .route(Some("chat"), &workers, &[], false, |_| Some(0))
             .unwrap();
         let (idx, outcome) = affinity
-            .route(None, &workers, &[], true, |counts| {
-                assert!(counts.is_none());
+            .route(None, &workers, &[], true, |pick| {
+                assert!(pick.counts.is_none());
                 Some(1)
             })
             .unwrap();
@@ -904,14 +996,14 @@ mod tests {
             .route(Some("a"), &workers, &[], false, |_| Some(0))
             .unwrap();
         affinity
-            .route(Some("b"), &workers, &[], false, |counts| {
-                assert!(counts.is_none());
+            .route(Some("b"), &workers, &[], false, |pick| {
+                assert!(pick.counts.is_none());
                 Some(1)
             })
             .unwrap();
         let (idx, outcome) = affinity
-            .route(None, &workers, &[], false, |counts| {
-                assert!(counts.is_none());
+            .route(None, &workers, &[], false, |pick| {
+                assert!(pick.counts.is_none());
                 Some(0)
             })
             .unwrap();
@@ -1029,8 +1121,8 @@ mod tests {
         let replaced = vec![pool(&["http://w0:8000"]).remove(0), Arc::clone(&old[1])];
         assert_eq!(affinity.active_sessions(replaced[0].as_ref()), 0);
         let (idx, outcome) = affinity
-            .route(Some("c"), &replaced, &[], true, |counts| {
-                assert_eq!(counts.unwrap().get(replaced[0].as_ref()), 0);
+            .route(Some("c"), &replaced, &[], true, |pick| {
+                assert_eq!(pick.counts.unwrap().get(replaced[0].as_ref()), 0);
                 Some(1)
             })
             .unwrap();

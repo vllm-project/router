@@ -1725,6 +1725,7 @@ impl Router {
         policy: &dyn LoadBalancingPolicy,
         available: &[Arc<dyn Worker>],
         excluded: &[String],
+        avoid: Option<usize>,
         counts: Option<&crate::session_affinity::SessionCounts>,
         text: Option<&str>,
         headers: Option<&crate::policies::RequestHeaders>,
@@ -1733,8 +1734,13 @@ impl Router {
         lora_name: Option<&str>,
         cache_salt: Option<&str>,
     ) -> Option<usize> {
-        // Same rule as kv_aware: once every healthy worker has failed this
-        // request, retry them all instead of returning no worker.
+        // Soft mode adds the rejected pin. Once every healthy worker has
+        // failed this request, retry them all instead of returning no worker.
+        let mut excluded_owned = excluded.to_vec();
+        if let Some(worker) = avoid.and_then(|idx| available.get(idx)) {
+            excluded_owned.push(worker.url().to_string());
+        }
+        let excluded = excluded_owned.as_slice();
         let every_healthy_failed = crate::policies::get_healthy_worker_indices(available)
             .iter()
             .all(|&idx| excluded.iter().any(|item| item == available[idx].url()));
@@ -1807,10 +1813,19 @@ impl Router {
             available,
             excluded,
             policy.ranks_by_load(),
-            |counts| {
+            |pick| {
                 Self::affinity_first_pick(
-                    policy, available, excluded, counts, text, headers, token_ids, model_id,
-                    lora_name, cache_salt,
+                    policy,
+                    available,
+                    excluded,
+                    pick.avoid,
+                    pick.counts,
+                    text,
+                    headers,
+                    token_ids,
+                    model_id,
+                    lora_name,
+                    cache_salt,
                 )
             },
         )?;
@@ -2371,7 +2386,12 @@ impl Router {
                 let load = RequestLoadGuard::from_selection(
                     worker.clone(),
                     kv_receipt,
-                    policy.tracks_request_load() || program_completion.is_some(),
+                    policy.tracks_request_load()
+                        || program_completion.is_some()
+                        || self
+                            .policy_registry
+                            .session_affinity()
+                            .needs_request_load(policy.name()),
                 );
 
                 let response = self
@@ -4070,8 +4090,13 @@ impl RouterTrait for Router {
         };
         let url = worker.endpoint_url(path);
 
-        let load_tracked =
-            policy.tracks_request_load() || program_completion.is_some() || kv_receipt.is_some();
+        let load_tracked = policy.tracks_request_load()
+            || program_completion.is_some()
+            || kv_receipt.is_some()
+            || self
+                .policy_registry
+                .session_affinity()
+                .needs_request_load(policy.name());
         let load = load_tracked
             .then(|| RequestLoadGuard::from_selection(worker.clone(), kv_receipt, true));
         let kv_attempt = load.as_ref().and_then(RequestLoadGuard::kv_attempt);
