@@ -78,12 +78,9 @@ impl KvIndexSupervisor {
         targets.all(|(base, rank)| {
             lifecycles.get(base).is_some_and(|lifecycle| {
                 lifecycle.active.load(Ordering::Acquire)
-                    && lifecycle
-                        .state
-                        .lock()
-                        .info
-                        .as_ref()
-                        .is_some_and(|info| info.cache_key.is_some() && info.ranks.contains(&rank))
+                    && lifecycle.state.lock().info.as_ref().is_some_and(|info| {
+                        info.cache_key.is_some() && info.ranks.contains(&lifecycle.index_rank(rank))
+                    })
             })
         })
     }

@@ -41,6 +41,8 @@ pub(crate) struct WorkerRegistration {
 /// Control observations for the same owner used by its event subscribers.
 /// Descriptor failures and layout freshness have distinct clocks and evidence.
 pub(super) struct WorkerLifecycle {
+    /// Only a verified single-engine HTTP endpoint can publish a nonlocal rank.
+    pub(super) external_rank: Option<u32>,
     pub(super) active: Arc<AtomicBool>,
     layout: bool,
     pub(super) state: Mutex<LifecycleState>,
@@ -114,6 +116,14 @@ pub(super) enum SourceAction {
 }
 
 impl WorkerLifecycle {
+    pub(super) fn index_rank(&self, local: u32) -> u32 {
+        if local == 0 {
+            self.external_rank.unwrap_or(local)
+        } else {
+            local
+        }
+    }
+
     pub(super) fn new(
         active: Arc<AtomicBool>,
         layout: bool,
@@ -121,6 +131,7 @@ impl WorkerLifecycle {
     ) -> Self {
         Self {
             active,
+            external_rank: None,
             layout,
             state: Mutex::new(LifecycleState {
                 revision: crate::kv_index::next_owner_incarnation(),
@@ -386,6 +397,10 @@ impl LayoutWorkerProvider {
 }
 
 impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
+    fn index_rank(&self, local: u32) -> u32 {
+        self.lifecycle.index_rank(local)
+    }
+
     fn shared_prefix_lookup(&self, rank: u32) -> Option<crate::kv_index::SharedPrefixLookup> {
         self.indexes.get(&rank)?.shared_prefix_lookup(rank)
     }

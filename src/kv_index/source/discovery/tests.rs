@@ -3154,3 +3154,79 @@ fn adapter_names_are_not_served_base_models() {
     assert!(worker_serves_base_model(&worker, "alias-a"));
     assert!(!worker_serves_base_model(&worker, "lora1"));
 }
+
+#[tokio::test]
+async fn external_dp_uses_the_only_reported_engine_for_local_zero() {
+    for (metrics, expected) in [
+        (
+            "vllm:cache_config_info{engine=\"3\",prefix_caching_hash_algo=\"sha256_cbor\"} 1\n",
+            3,
+        ),
+        ("vllm:cache_config_info{engine=\"2\"} 1\n", 0),
+        (
+            "vllm:cache_config_info{engine=\"0\"} 1\nvllm:cache_config_info{engine=\"3\"} 1\n",
+            0,
+        ),
+        ("", 0),
+    ] {
+        let worker = HashAdmissionWorker::start(1, metrics).await;
+        let source = worker.sources.lock()["0"].clone();
+        *worker.sources.lock() = serde_json::json!({"3": source});
+        let info = worker
+            .supervisor
+            .on_worker_added(&worker.url)
+            .await
+            .unwrap();
+        assert_eq!(info.ranks, [3]);
+        let provider = worker
+            .supervisor
+            .match_provider_for_worker(&worker.url)
+            .unwrap();
+        assert_eq!(provider.index_rank(0), expected);
+        assert_eq!(provider.index_rank(2), 2);
+        assert_eq!(provider.index_rank(3), 3);
+    }
+}
+
+#[tokio::test]
+async fn fenced_rank_zero_must_not_alias_the_surviving_rank() {
+    let worker = HashAdmissionWorker::start(
+        2,
+        concat!(
+            "vllm:cache_config_info{engine=\"0\",prefix_caching_hash_algo=\"sha256\"} 1\n",
+            "vllm:cache_config_info{engine=\"1\",prefix_caching_hash_algo=\"sha256_cbor\"} 1\n",
+        ),
+    )
+    .await;
+    let info = worker
+        .supervisor
+        .on_worker_added(&worker.url)
+        .await
+        .unwrap();
+    assert_eq!(info.ranks, [1]);
+    let provider = worker
+        .supervisor
+        .match_provider_for_worker(&worker.url)
+        .unwrap();
+    assert_eq!(provider.index_rank(0), 0);
+}
+
+#[tokio::test]
+async fn external_dp_rebinds_local_zero_after_rank_change() {
+    let worker = HashAdmissionWorker::start(1, METRICS_ONLY).await;
+    let supervisor = &worker.supervisor;
+    let url = worker.url.as_str();
+    let source = worker.sources.lock()["0"].clone();
+    for rank in [3, 5, 0] {
+        *worker.metrics.lock() =
+            METRICS_ONLY.replace("engine=\"0\"", &format!("engine=\"{rank}\""));
+        *worker.sources.lock() = serde_json::json!({rank.to_string(): source.clone()});
+        assert_eq!(supervisor.on_worker_added(url).await.unwrap().ranks, [rank]);
+        let provider = supervisor.match_provider_for_worker(url).unwrap();
+        assert_eq!(provider.index_rank(0), rank);
+        assert!(supervisor.workers_have_cache_bindings([(url, 0)].into_iter()));
+    }
+    supervisor.on_worker_removed(url);
+    assert!(supervisor.match_provider_for_worker(url).is_none());
+    assert!(!supervisor.workers_have_cache_bindings([(url, 0)].into_iter()));
+}

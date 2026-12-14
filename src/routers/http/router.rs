@@ -431,6 +431,15 @@ impl Drop for Router {
     }
 }
 
+fn kv_discovery_origins(urls: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    urls.iter()
+        .map(|url| crate::backend::strip_dp_suffix(url))
+        .filter(|origin| seen.insert(*origin))
+        .map(str::to_owned)
+        .collect()
+}
+
 impl Router {
     /// Create a new router with injected policy and client
     #[allow(clippy::too_many_arguments)]
@@ -496,7 +505,8 @@ impl Router {
             .await?;
         }
 
-        let kv_discovery_urls = worker_urls.clone();
+        // Rank suffixes are routing metadata, never part of the HTTP origin.
+        let kv_discovery_urls = kv_discovery_origins(&worker_urls);
 
         // Automatically expand to DP-aware workers when intra_node_data_parallel_size > 1
         let worker_urls = if ctx.router_config.intra_node_data_parallel_size > 1 {
@@ -4367,6 +4377,20 @@ impl RouterTrait for Router {
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[test]
+    fn discover_pinned_workers_once_per_origin() {
+        let urls = [
+            "http://p:80@0",
+            "http://p:80@1",
+            "http://d:81",
+            "http://p:80",
+        ];
+        assert_eq!(
+            super::kv_discovery_origins(&urls.map(String::from)),
+            ["http://p:80", "http://d:81"]
+        );
+    }
+
     use super::*;
     use crate::backend::outcome::EngineUsage;
     use crate::kv_index::KvRoutePrediction;

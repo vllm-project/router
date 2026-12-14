@@ -326,7 +326,22 @@ impl KvIndexSupervisor {
         }
         // Publish the new registration while holding the source-owner lock.
         let active = Arc::new(AtomicBool::new(!load_only));
-        let lifecycle = Arc::new(WorkerLifecycle::new(active.clone(), !load_only, descriptor));
+        let mut lifecycle = WorkerLifecycle::new(active.clone(), !load_only, descriptor);
+        // Do not infer a single-engine endpoint from surviving subscribers.
+        // Require the original publisher list and engine metrics to agree.
+        lifecycle.external_rank = event_sources.first().map(|ev| ev.dp_rank).filter(|rank| {
+            *rank != 0
+                && sources.len() == 1
+                && !grpc
+                && (self.full_attention_http || self.http_pd)
+                && !self.static_pd_sources.contains_key(worker_url)
+                && self.resolved_static_source(worker_url).is_none()
+                && discovery
+                    .engine_cache_configs
+                    .as_ref()
+                    .is_some_and(|configs| configs.len() == 1 && configs.contains_key(rank))
+        });
+        let lifecycle = Arc::new(lifecycle);
         if let Some(previous) = workers.remove(worker_url) {
             self.installed.retire_worker(previous);
         }

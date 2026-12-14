@@ -25,6 +25,11 @@ use smallvec::SmallVec;
 /// To retain credit, forward `matches_with_cache` and its cache to the
 /// source provider that produced the hit.
 pub trait TieredMatchProvider: Send + Sync {
+    /// Resolve the index rank without changing the rank forwarded to the worker.
+    fn index_rank(&self, local: u32) -> u32 {
+        local
+    }
+
     /// Match the prompt using the provider's complete restore rules.
     fn matches(
         &self,

@@ -2793,7 +2793,12 @@ impl KvAwareOps for KvAwarePolicy {
                     .filter(|id| !id.is_empty())
                     .unwrap_or_else(|| worker.base_url()),
             ),
-            dp_rank: worker.dp_rank().unwrap_or(0) as u32,
+            dp_rank: {
+                let local = worker.dp_rank().unwrap_or(0) as u32;
+                matches
+                    .as_ref()
+                    .map_or(local, |provider| provider.index_rank(local))
+            },
         };
         match (info.and_then(|info| info.cache_key.clone()), matches) {
             (Some(cache_key), Some(matches)) => {
