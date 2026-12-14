@@ -147,6 +147,7 @@ impl KvIndexSupervisor {
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) async fn refresh_workers(
         &self,
         bases: &HashSet<String>,

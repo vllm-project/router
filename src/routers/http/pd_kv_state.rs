@@ -183,6 +183,7 @@ impl PdKvState {
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) async fn bind_decode_source_for_test(
         registry: Arc<WorkerRegistry>,
         policy: Arc<dyn LoadBalancingPolicy>,
@@ -198,11 +199,13 @@ impl PdKvState {
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) async fn has_target_for_test(&self, url: &str) -> bool {
         self.targets.lock().await.contains_key(url)
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn has_source_for_test(&self, base: &str) -> bool {
         self.supervisor.match_provider_for_worker(base).is_some()
     }
