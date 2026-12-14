@@ -225,7 +225,7 @@ steps:
   # ============================================================================
   # Versioned Docker release (when NIGHTLY != 1)
   # Fill "Provide Release version here" (X.Y.Z), then unblock the two gates.
-  # Publishes vllm/vllm-router:vX.Y.Z and :latest (plus per-arch tags).
+  # Publish vX.Y.Z and latest from x86_64 independently of the ARM64 build.
   # ============================================================================
   - input: "Provide Release version here"
     key: input-release-version
@@ -306,7 +306,6 @@ steps:
     if: build.env("NIGHTLY") != "1"
     depends_on:
       - build-release-docker-x86
-      - build-release-docker-arm64
       - input-release-version
 
   - label: ":rocket: Publish release images to DockerHub"

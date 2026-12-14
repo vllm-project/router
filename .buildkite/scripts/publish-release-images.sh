@@ -1,27 +1,23 @@
 #!/bin/bash
-# Publish x86_64 nightly and multi-arch release images to DockerHub.
+# Publish x86_64 nightly and release images to DockerHub.
 #
 # Usage:
 #   publish-release-images.sh            # release mode (default)
 #   publish-release-images.sh release
 #   publish-release-images.sh nightly
 #
-# Expects per-arch images already pushed by the matching build steps:
+# Expects x86_64 images already pushed by the matching build steps:
 #   nightly:  vllm/vllm-router:nightly-x86_64
-#   release:  vllm/vllm-router:v${RELEASE_VERSION}-{x86_64,aarch64}
+#   release:  vllm/vllm-router:v${RELEASE_VERSION}-x86_64
 #
 # Nightly tags:  nightly, nightly-YYYYMMDD-<sha7>
-# Release tags:  latest, v${VERSION} (+ per-arch)
+# Release tags:  v${VERSION}, latest-x86_64, latest
 
 set -euo pipefail
 
 MODE="${1:-release}"
 DOCKERHUB_REPO="vllm/vllm-router"
 COMMIT="${BUILDKITE_COMMIT:-}"
-PRIMARY_TAGS=()
-ARCH_TAG_BASE=""
-SRC_X86=""
-SRC_ARM=""
 
 case "${MODE}" in
   release)
@@ -35,10 +31,8 @@ case "${MODE}" in
       echo "ERROR: invalid release version '${RELEASE_VERSION}'. Expected X.Y.Z"
       exit 1
     fi
-    ARCH_TAG_BASE="v${RELEASE_VERSION}"
-    PRIMARY_TAGS=("latest" "v${RELEASE_VERSION}")
     SRC_X86="${DOCKERHUB_REPO}:v${RELEASE_VERSION}-x86_64"
-    SRC_ARM="${DOCKERHUB_REPO}:v${RELEASE_VERSION}-aarch64"
+    TAGS=("v${RELEASE_VERSION}" "latest-x86_64" "latest")
     ;;
   nightly)
     if [ -z "${COMMIT}" ]; then
@@ -46,12 +40,7 @@ case "${MODE}" in
       exit 1
     fi
     SRC_X86="${DOCKERHUB_REPO}:nightly-x86_64"
-    docker pull "${SRC_X86}"
-    for tag in nightly "nightly-$(date +%Y%m%d)-${COMMIT:0:7}"; do
-      docker tag "${SRC_X86}" "${DOCKERHUB_REPO}:${tag}"
-      docker push "${DOCKERHUB_REPO}:${tag}"
-    done
-    exit 0
+    TAGS=("nightly" "nightly-$(date +%Y%m%d)-${COMMIT:0:7}")
     ;;
   *)
     echo "Usage: $0 {release|nightly}"
@@ -59,36 +48,8 @@ case "${MODE}" in
     ;;
 esac
 
-echo "========================================"
-echo "Publishing ${MODE} images to ${DOCKERHUB_REPO}"
-echo "  Commit: ${COMMIT:-n/a}"
-echo "  Source: ${SRC_X86} ${SRC_ARM}"
-echo "  Primary tags: ${PRIMARY_TAGS[*]}"
-echo "========================================"
-
 docker pull "${SRC_X86}"
-docker pull "${SRC_ARM}"
-
-publish_manifest() {
-  local tag="$1"
-  local arch_tag_base="$2"
-  docker manifest rm "${DOCKERHUB_REPO}:${tag}" || true
-  docker manifest create \
-    "${DOCKERHUB_REPO}:${tag}" \
-    "${DOCKERHUB_REPO}:${arch_tag_base}-x86_64" \
-    "${DOCKERHUB_REPO}:${arch_tag_base}-aarch64"
-  docker manifest push "${DOCKERHUB_REPO}:${tag}"
-}
-
-for tag in "${PRIMARY_TAGS[@]}"; do
-  if [ "${tag}" != "${ARCH_TAG_BASE}" ]; then
-    docker tag "${SRC_X86}" "${DOCKERHUB_REPO}:${tag}-x86_64"
-    docker tag "${SRC_ARM}" "${DOCKERHUB_REPO}:${tag}-aarch64"
-    docker push "${DOCKERHUB_REPO}:${tag}-x86_64"
-    docker push "${DOCKERHUB_REPO}:${tag}-aarch64"
-  fi
-  publish_manifest "${tag}" "${tag}"
+for tag in "${TAGS[@]}"; do
+  docker tag "${SRC_X86}" "${DOCKERHUB_REPO}:${tag}"
+  docker push "${DOCKERHUB_REPO}:${tag}"
 done
-
-echo ""
-echo "Successfully published ${MODE} images to ${DOCKERHUB_REPO}"
