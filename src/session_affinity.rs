@@ -312,7 +312,13 @@ impl SessionAffinity {
                 drop(store);
                 let holds = holds_under_fair_share(workers, idx);
                 let mut store = self.store.lock().unwrap();
-                if holds && live_pin(&store, key, workers) == Some(idx) {
+                // finish_session can retire this binder during the scan. A new
+                // binder on the same worker must not be touched by the old request.
+                let same_binder = store
+                    .binders
+                    .get(key)
+                    .is_some_and(|current| Arc::ptr_eq(current, &binder));
+                if holds && same_binder && live_pin(&store, key, workers) == Some(idx) {
                     touch(&mut store, key, self.ttl, Instant::now());
                     return Some((idx, AffinityOutcome::StickyHit));
                 }

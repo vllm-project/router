@@ -259,11 +259,13 @@ class RouterArgs:
             f"--{prefix}session-affinity",
             type=str,
             default=RouterArgs.session_affinity,
-            choices=["off", "hard"],
+            choices=["off", "hard", "soft"],
             help="Pin a session to the worker that served it. 'off' leaves "
             "current launch lines unchanged. 'hard' never moves a pin because "
-            "of load. kv_aware, sticky_least_loaded, consistent_hash, and "
-            "rendezvous_hash keep their own placement.",
+            "of load. 'soft' moves the pin once that worker is above fair "
+            "share. kv_aware, sticky_least_loaded, consistent_hash, and "
+            "rendezvous_hash keep their own placement. Soft applies to the "
+            "regular HTTP router; prefill/decode leave it off.",
         )
         parser.add_argument(
             f"--{prefix}session-affinity-ttl-secs",
