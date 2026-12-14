@@ -81,7 +81,7 @@ pub trait Worker: Send + Sync + fmt::Debug {
         // Workers that track load should override this
     }
 
-    /// Load state used by the registry to keep the URL gauge across replacements.
+    /// Forward this in worker wrappers to preserve metric attribution across replacements.
     #[doc(hidden)]
     fn load_state(&self) -> Option<&WorkerLoad> {
         None
@@ -90,10 +90,7 @@ pub trait Worker: Send + Sync + fmt::Debug {
     /// Attribute the choice to the worker's metric label.
     fn record_policy_decision(&self, policy: &'static str) {
         with_metric_label(self, |label| {
-            RouterMetrics::record_policy_decision_for_worker(
-                policy,
-                label.unwrap_or("unregistered"),
-            );
+            RouterMetrics::record_policy_decision(policy, label.counter_label());
         });
     }
 
@@ -101,9 +98,9 @@ pub trait Worker: Send + Sync + fmt::Debug {
     /// attribute both increments to the same live registration.
     fn record_processed_policy_decision(&self, policy: &'static str) {
         with_metric_label(self, |label| {
-            let label = label.unwrap_or("unregistered");
-            RouterMetrics::record_processed_request_for_worker(label);
-            RouterMetrics::record_policy_decision_for_worker(policy, label);
+            let label = label.counter_label();
+            RouterMetrics::record_processed_request(label);
+            RouterMetrics::record_policy_decision(policy, label);
         });
     }
 
@@ -127,11 +124,18 @@ pub trait Worker: Send + Sync + fmt::Debug {
     /// Record the outcome of a request to this worker
     fn record_outcome(&self, success: bool) {
         with_metric_label(self, |label| {
-            let breaker = self.circuit_breaker();
-            let before = breaker.state();
-            breaker.record_outcome(success);
-            let after = breaker.state();
-            let worker = label.unwrap_or("unregistered");
+            let worker = label.counter_label();
+            let (before, after) = {
+                let _status = self.load_state().map(|load| load.status.lock());
+                let breaker = self.circuit_breaker();
+                let before = breaker.state();
+                breaker.record_outcome(success);
+                let after = breaker.state();
+                if matches!(label, MetricTarget::Active(_)) {
+                    RouterMetrics::set_cb_state(worker, after.metric_code());
+                }
+                (before, after)
+            };
             RouterMetrics::record_cb_outcome(worker, if success { "success" } else { "failure" });
             if before != after {
                 RouterMetrics::record_cb_state_transition(
@@ -139,9 +143,6 @@ pub trait Worker: Send + Sync + fmt::Debug {
                     before.metric_label(),
                     after.metric_label(),
                 );
-            }
-            if label.is_some() {
-                RouterMetrics::set_cb_state(worker, after.metric_code());
             }
         });
     }
@@ -315,29 +316,51 @@ pub struct WorkerMetadata {
     pub health_config: HealthConfig,
 }
 
-fn with_metric_label(worker: &(impl Worker + ?Sized), record: impl FnOnce(Option<&str>)) {
-    if let Some(load) = worker.load_state() {
-        let attached = load.gauge.lock();
-        if let Some(binding) = attached.as_ref() {
-            let active = binding.gauge.state.lock();
-            if active
-                .as_ref()
-                .is_some_and(|s| s.generation == binding.generation)
-            {
-                record(Some(&binding.gauge.label));
-                return;
+enum MetricTarget<'a> {
+    Active(&'a str),
+    Retired,
+    Unbound,
+}
+
+impl<'a> MetricTarget<'a> {
+    // Only count decisions and outcomes. Health can be set before registration.
+    fn counter_label(&self) -> &'a str {
+        match self {
+            Self::Active(label) => label,
+            Self::Retired => "unregistered",
+            Self::Unbound => {
+                RouterMetrics::record_unbound_worker_event();
+                "unregistered"
             }
-        } else if load.discovery_load_key.is_some() {
-            record(Some(worker.url()));
+        }
+    }
+}
+
+fn with_metric_label(worker: &(impl Worker + ?Sized), record: impl FnOnce(MetricTarget<'_>)) {
+    if let Some(load) = worker.load_state() {
+        // Pin this generation for the duration of the write. Independent
+        // counters can run concurrently without blocking load transitions.
+        let attached = load.gauge.lock().clone();
+        if let Some(binding) = attached {
+            let generation = binding.gauge.generation.read();
+            if *generation == binding.generation {
+                return record(MetricTarget::Active(&binding.gauge.label));
+            }
+            drop(generation);
+            return record(MetricTarget::Retired);
+        }
+        if load.discovery_load_key.is_some() {
+            record(MetricTarget::Active(worker.url()));
             return;
         }
     }
-    record(None);
+    record(MetricTarget::Unbound);
 }
 
 pub(super) fn publish_worker_status(worker: &dyn Worker) {
     with_metric_label(worker, |label| {
-        if let Some(label) = label {
+        if let MetricTarget::Active(label) = label {
+            let _status = worker.load_state().map(|load| load.status.lock());
             RouterMetrics::set_worker_health(label, worker.is_healthy());
             RouterMetrics::set_cb_state(
                 label,
@@ -350,11 +373,10 @@ pub(super) fn publish_worker_status(worker: &dyn Worker) {
 #[derive(Debug, Default)]
 struct SlotState {
     total: usize,
-    generation: u64,
     reports_running: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct WorkerMetricBinding {
     gauge: Arc<WorkerLoadGauge>,
     generation: u64,
@@ -367,16 +389,20 @@ pub(super) struct WorkerLoadGauge {
     pub(super) slot: usize,
     label: String,
     key: metrics::Key,
+    // Registration takes instance gauge -> generation -> load state.
+    // Event readers never reacquire the instance gauge while holding generation.
+    // Zero before the first registration and after removal.
+    generation: parking_lot::RwLock<u64>,
     state: parking_lot::Mutex<Option<SlotState>>,
 }
 
 impl WorkerLoadGauge {
-    pub(super) fn new(slot: usize) -> Self {
-        let label = slot.to_string();
+    pub(super) fn new(slot: usize, label: String) -> Self {
         Self {
             slot,
             key: RouterMetrics::worker_load_key(&label),
             label,
+            generation: parking_lot::RwLock::new(0),
             state: parking_lot::Mutex::new(Some(SlotState::default())),
         }
     }
@@ -389,12 +415,13 @@ impl WorkerLoadGauge {
     }
 
     pub(super) fn retire(&self) {
+        *self.generation.write() = 0;
         let mut active = self.state.lock();
         if active.take().is_some_and(|s| s.reports_running) {
             RouterMetrics::set_running_requests(&self.label, 0);
         }
         RouterMetrics::set_worker_load_by_key(&self.key, 0);
-        RouterMetrics::clear_worker_status(self.slot);
+        RouterMetrics::clear_worker_status(&self.label);
     }
 }
 
@@ -404,6 +431,8 @@ impl WorkerLoadGauge {
 pub struct WorkerLoad {
     counter: AtomicUsize,
     gauge: parking_lot::Mutex<Option<WorkerMetricBinding>>,
+    // Keep concurrent status publishers ordered without serializing counters.
+    status: parking_lot::Mutex<()>,
     discovery_load_key: Option<metrics::Key>,
 }
 
@@ -431,6 +460,7 @@ impl WorkerLoad {
 
     pub(super) fn register(&self, gauge: &Arc<WorkerLoadGauge>) {
         let mut attached = self.gauge.lock();
+        let mut generation = gauge.generation.write();
         let mut state = gauge.state.lock();
         let active = state.as_mut().expect("registry owns an active slot");
         if !attached
@@ -440,15 +470,19 @@ impl WorkerLoad {
             active.total += self.current();
             gauge.publish_load(active);
         }
-        active.generation += 1;
+        *generation += 1;
         *attached = Some(WorkerMetricBinding {
             gauge: gauge.clone(),
-            generation: active.generation,
+            generation: *generation,
         });
     }
 
     pub(crate) fn track_running_requests(&self) {
         if let Some(binding) = self.gauge.lock().as_ref() {
+            let generation = binding.gauge.generation.read();
+            if *generation != binding.generation {
+                return;
+            }
             if let Some(active) = binding.gauge.state.lock().as_mut() {
                 if !active.reports_running {
                     active.reports_running = true;
@@ -595,7 +629,8 @@ impl Worker for BasicWorker {
     fn set_healthy(&self, healthy: bool) {
         self.healthy.store(healthy, Ordering::Release);
         with_metric_label(self, |label| {
-            if let Some(label) = label {
+            if let MetricTarget::Active(label) = label {
+                let _status = self.load.status.lock();
                 RouterMetrics::set_worker_health(label, self.is_healthy());
             }
         });
@@ -1419,6 +1454,26 @@ mod tests {
         metrics::with_local_recorder(&recorder, || old.decrement_load());
         assert_eq!(old.load(), 0);
         assert_eq!(gauge.value.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn slow_policy_recorder_does_not_block_load_updates() {
+        let registry = super::super::WorkerRegistry::new();
+        let worker = Arc::new(BasicWorker::new("http://busy".into(), WorkerType::Regular));
+        registry.register(worker.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            with_metric_label(worker.as_ref(), |target| {
+                assert_eq!(target.counter_label(), "0");
+                scope.spawn(|| {
+                    worker.increment_load();
+                    worker.decrement_load();
+                    tx.send(()).unwrap();
+                });
+                rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+        });
+        assert_eq!(worker.load(), 0);
     }
 
     #[test]

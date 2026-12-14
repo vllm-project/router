@@ -5,7 +5,19 @@
 ### Breaking changes
 
 - Eight worker and policy metric families now use reusable numeric slots in
-  the `worker` label for registry-backed workers. Update dashboard and alert
-  selectors that match their URLs. `GET /list_workers` includes a
-  `worker_load_slots` mapping for the same
-  Router instance. See the [metric list and migration guide](docs/load_balancing/README.md#worker-metric-labels).
+  the `worker` label for registered workers. Use `--worker-metric-label url`
+  to preserve URL selectors, or migrate using `GET /list_workers` and its
+  `worker_load_slots` mapping. Engine discovery and the separate P/D request,
+  error and occupancy metrics keep URL labels. See the
+  [migration guide](docs/load_balancing/README.md#worker-metric-labels).
+- Rust callers using `MetricsConfig` struct literals should set
+  `worker_metric_label` or use `..Default::default()`.
+
+### Changed
+
+- `vllm_router_policy_decisions_total` now includes KV-aware selections
+  with and without a reservation, P/D stage selections, Program prefill and
+  single-worker power-of-two picks. P/D health probes do not count.
+  Single-worker power-of-two picks also increment `vllm_router_processed_requests_total`.
+- `vllm_router_unbound_worker_events_total` counts decisions and outcomes from
+  workers missing a registry or discovery binding.

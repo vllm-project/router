@@ -3,6 +3,7 @@
 //! Provides centralized registry for workers with model-based indexing
 
 use super::worker::WorkerLoadGauge;
+use crate::config::WorkerMetricLabel;
 use crate::core::{ConnectionMode, Worker, WorkerType};
 use dashmap::DashMap;
 use std::collections::HashMap;
@@ -44,6 +45,7 @@ type ModelIndex = Arc<DashMap<String, Arc<RwLock<Vec<Arc<dyn Worker>>>>>>;
 
 #[derive(Debug, Default)]
 struct WorkerLoadSlots {
+    label: WorkerMetricLabel,
     by_url: HashMap<String, Arc<WorkerLoadGauge>>,
     free: Vec<usize>,
 }
@@ -51,9 +53,14 @@ struct WorkerLoadSlots {
 impl WorkerLoadSlots {
     fn register(&mut self, url: &str) -> &Arc<WorkerLoadGauge> {
         let next = self.by_url.len();
-        self.by_url
-            .entry(url.to_owned())
-            .or_insert_with(|| Arc::new(WorkerLoadGauge::new(self.free.pop().unwrap_or(next))))
+        self.by_url.entry(url.to_owned()).or_insert_with(|| {
+            let slot = self.free.pop().unwrap_or(next);
+            let label = match self.label {
+                WorkerMetricLabel::Slot => slot.to_string(),
+                WorkerMetricLabel::Url => url.to_owned(),
+            };
+            Arc::new(WorkerLoadGauge::new(slot, label))
+        })
     }
 
     fn remove(&mut self, url: &str) {
@@ -97,6 +104,10 @@ pub struct WorkerRegistry {
 impl WorkerRegistry {
     /// Create a new worker registry
     pub fn new() -> Self {
+        Self::with_metric_label(WorkerMetricLabel::default())
+    }
+
+    pub fn with_metric_label(label: WorkerMetricLabel) -> Self {
         Self {
             workers: Arc::new(DashMap::new()),
             model_index: Arc::new(DashMap::new()),
@@ -105,7 +116,10 @@ impl WorkerRegistry {
             registration_order: Arc::new(RwLock::new(Vec::new())),
             url_to_id: Arc::new(DashMap::new()),
             revision: Arc::new(AtomicU64::new(0)),
-            mutation_lock: parking_lot::Mutex::default(),
+            mutation_lock: parking_lot::Mutex::new(WorkerLoadSlots {
+                label,
+                ..Default::default()
+            }),
         }
     }
 
@@ -284,6 +298,9 @@ impl WorkerRegistry {
     pub(crate) fn list_with_load_slots(&self) -> (Vec<String>, HashMap<String, usize>) {
         let slots = self.mutation_lock.lock();
         let urls = self.get_all_urls();
+        if slots.label == WorkerMetricLabel::Url {
+            return (urls, HashMap::new());
+        }
         let mapping = urls
             .iter()
             .filter_map(|url| slots.by_url.get(url).map(|gauge| (url.clone(), gauge.slot)))
@@ -676,6 +693,16 @@ mod tests {
         for (slot, id) in current.iter().enumerate() {
             assert_eq!(slots.get(registry.get(id).unwrap().url()), Some(&slot));
         }
+        // Free several non-adjacent slots before registering in a new order.
+        for i in [1, 5, 3] {
+            registry.remove(&current[i]).unwrap();
+        }
+        for i in [5, 3, 1] {
+            current[i] = register(9 * ACTIVE + i);
+        }
+        let mut assigned: Vec<_> = registry.list_with_load_slots().1.into_values().collect();
+        assigned.sort_unstable();
+        assert_eq!(assigned, (0..ACTIVE).collect::<Vec<_>>());
         assert_eq!(series(), initial, "replacing workers grew the load series");
     }
 
@@ -757,6 +784,54 @@ mod tests {
         replacement.decrement_load();
         assert_eq!(old.load(), 0);
         assert_load_sample(&handle, 1);
+    }
+
+    #[test]
+    fn only_unbound_traffic_counts_as_a_missing_binding() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let registry = WorkerRegistry::new();
+        let worker = Arc::new(BasicWorker::new(
+            "http://worker".into(),
+            WorkerType::Regular,
+        ));
+        worker.set_healthy(true);
+        worker.record_policy_decision("kv_aware");
+        worker.record_outcome(true);
+        let id = registry.register(worker.clone());
+        worker.record_processed_policy_decision("round_robin");
+        registry.remove(&id).unwrap();
+        worker.record_outcome(false);
+        worker.record_policy_decision("kv_aware");
+        let discovered = BasicWorker::new("http://discovered".into(), WorkerType::Decode)
+            .with_discovery_metrics();
+        discovered.record_policy_decision("kv_aware");
+        discovered.record_outcome(true);
+        assert!(handle
+            .render()
+            .lines()
+            .any(|line| line == "vllm_router_unbound_worker_events_total 2"));
+    }
+
+    #[test]
+    fn retired_generation_cannot_enable_running_gauge() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let registry = WorkerRegistry::new();
+        let worker = || Arc::new(BasicWorker::new("http://same".into(), WorkerType::Regular));
+        let retired = worker();
+        let current = worker();
+        registry.register(retired.clone());
+        registry.register(current.clone());
+        retired.load_state().unwrap().track_running_requests();
+        current.increment_load();
+        assert!(!handle.render().contains("vllm_router_running_requests"));
+        current.load_state().unwrap().track_running_requests();
+        assert!(handle
+            .render()
+            .contains(r#"vllm_router_running_requests{worker="0"} 1"#));
     }
 
     #[test]
@@ -884,8 +959,8 @@ mod tests {
                 r#"vllm_router_policy_decisions_total{policy="power_of_two",worker="unregistered"} 1"#,
                 r#"vllm_router_policy_decisions_total{policy="round_robin",worker="0"} 32"#,
                 r#"vllm_router_policy_decisions_total{policy="round_robin",worker="unregistered"} 1"#,
-                r#"vllm_router_processed_requests_total{worker="0"} 32"#,
-                r#"vllm_router_processed_requests_total{worker="unregistered"} 1"#,
+                r#"vllm_router_processed_requests_total{worker="0"} 64"#,
+                r#"vllm_router_processed_requests_total{worker="unregistered"} 2"#,
             ]
         );
     }

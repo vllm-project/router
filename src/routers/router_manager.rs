@@ -599,6 +599,10 @@ impl WorkerManagement for RouterManager {
     fn get_worker_urls(&self) -> Vec<String> {
         self.worker_registry.get_all_urls()
     }
+
+    fn list_workers_with_slots(&self) -> (Vec<String>, std::collections::HashMap<String, usize>) {
+        self.worker_registry.list_with_load_slots()
+    }
 }
 
 #[async_trait]

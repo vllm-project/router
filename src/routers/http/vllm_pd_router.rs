@@ -4095,6 +4095,10 @@ impl WorkerManagement for VllmPDRouter {
     fn get_worker_urls(&self) -> Vec<String> {
         self.pd_router.get_worker_urls()
     }
+
+    fn list_workers_with_slots(&self) -> (Vec<String>, std::collections::HashMap<String, usize>) {
+        self.pd_router.worker_registry.list_with_load_slots()
+    }
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]

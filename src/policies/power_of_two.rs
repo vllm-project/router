@@ -51,7 +51,9 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
         }
 
         if healthy_indices.len() == 1 {
-            workers[healthy_indices[0]].record_policy_decision(self.name());
+            let worker = &workers[healthy_indices[0]];
+            worker.increment_processed();
+            worker.record_processed_policy_decision(self.name());
             return Some(healthy_indices[0]);
         }
 
@@ -203,7 +205,7 @@ mod tests {
             WorkerType::Regular,
         ))];
 
-        // With single worker, should always select it
         assert_eq!(policy.select_worker(&workers, None), Some(0));
+        assert_eq!(workers[0].processed_requests(), 1);
     }
 }

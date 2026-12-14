@@ -261,7 +261,11 @@ fn select_stage(
             } else {
                 load.occupancy(stage)
             };
-            Arc::new(PolicyWorker { inner, load }) as Arc<dyn Worker>
+            Arc::new(PolicyWorker {
+                inner,
+                load,
+                probe: context.probe,
+            }) as Arc<dyn Worker>
         })
         .collect();
     let unknown_backlog = stage == Stage::Prefill
@@ -509,7 +513,11 @@ fn select_stage(
 /// object-local counter. Program prefill uses this because discovery rebuilds
 /// the worker on every turn.
 pub(super) fn with_sampled_load(inner: Arc<dyn Worker>, load: usize) -> Arc<dyn Worker> {
-    Arc::new(PolicyWorker { inner, load })
+    Arc::new(PolicyWorker {
+        inner,
+        load,
+        probe: false,
+    })
 }
 
 /// Selection-only view: load is an immutable sample from the load ledger.
@@ -518,6 +526,8 @@ pub(super) fn with_sampled_load(inner: Arc<dyn Worker>, load: usize) -> Arc<dyn 
 struct PolicyWorker {
     inner: Arc<dyn Worker>,
     load: usize,
+    // Probes exercise the same selection path without counting user traffic.
+    probe: bool,
 }
 
 #[async_trait]
@@ -556,7 +566,19 @@ impl Worker for PolicyWorker {
         self.inner.processed_requests()
     }
     fn increment_processed(&self) {
-        self.inner.increment_processed();
+        if !self.probe {
+            self.inner.increment_processed();
+        }
+    }
+    fn record_policy_decision(&self, policy: &'static str) {
+        if !self.probe {
+            self.inner.record_policy_decision(policy);
+        }
+    }
+    fn record_processed_policy_decision(&self, policy: &'static str) {
+        if !self.probe {
+            self.inner.record_processed_policy_decision(policy);
+        }
     }
     fn metadata(&self) -> &WorkerMetadata {
         self.inner.metadata()
@@ -3926,6 +3948,19 @@ mod admission_tests {
             lines.sort_unstable();
             lines
         };
+        let mut probe = context();
+        probe.probe = true;
+        let rr = crate::policies::RoundRobinPolicy::new();
+        let power = crate::policies::PowerOfTwoPolicy::new();
+        for stage_policy in [&policy as &dyn LoadBalancingPolicy, &rr, &power] {
+            select_pd_pair(&loads, &p, &d, stage_policy, stage_policy, &probe, true).unwrap();
+        }
+        assert!(stage_samples().is_empty());
+        assert!(!handle
+            .render()
+            .contains("vllm_router_processed_requests_total"));
+        assert_eq!(p[0].processed_requests(), 0);
+        assert_eq!(d[0].processed_requests(), 0);
         let prefill = r#"vllm_router_policy_decisions_total{policy="kv_aware",worker="0"} 1"#;
         let decode = r#"vllm_router_policy_decisions_total{policy="kv_aware",worker="1"} 1"#;
         select_pd_pair(&loads, &p, &d, &policy, &policy, &context(), false).unwrap();
@@ -3942,7 +3977,6 @@ mod admission_tests {
         let mut ctx = context();
         ctx.prefill_inputs = Some(&inputs);
         ctx.prefill_pricing = Some(StagePricing::Validated(&validated));
-        let rr = crate::policies::RoundRobinPolicy::new();
         let selected = select_pd_pair(&loads, &p, &d, &priced_policy, &rr, &ctx, true).unwrap();
         assert!(selected.prefill.new_prefill_tokens.is_some());
         assert_eq!(

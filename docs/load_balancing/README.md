@@ -7,15 +7,16 @@ the policy is the same for `grpc://host:port`.
 
 ## Worker metric labels
 
-For workers in the Router's worker registry, the `worker` label on these
-metrics is a reusable, process-local numeric slot. Update URL-based dashboard
-filters and alerts for those workers using `GET /list_workers` on the same
-Router instance.
+By default (`--worker-metric-label slot`), registered workers use reusable
+numeric slots in the `worker` label of the eight metrics below. To keep
+existing URL-based dashboards and alerts, start Router with
+`--worker-metric-label url`. In URL mode, `worker_load_slots` is empty and
+each new URL can create new time series.
 
 | Metric | Other labels | Value |
 | --- | --- | --- |
 | `vllm_router_worker_load` | — | In-flight load |
-| `vllm_router_running_requests` | — | Load for HTTP paths that track requests |
+| `vllm_router_running_requests` | — | Slot total for HTTP paths that track running requests |
 | `vllm_router_worker_health` | — | Worker health |
 | `vllm_router_cb_state` | — | Circuit breaker state |
 | `vllm_router_cb_outcomes_total` | `outcome` | Circuit breaker outcomes |
@@ -28,16 +29,25 @@ For example, a response containing
 `vllm_router_worker_load{worker="0"}`. The response also includes the
 existing `urls` list. A slot can point to a different URL after removal, so
 retain the mapping alongside historical scrapes if you need URL attribution.
-Counters accumulate across slot reuse. Late events from retired workers share
-`worker="unregistered"`. Engine-discovered P/D workers use the separate
-service registry and keep URL labels for load and placement metrics.
+Counters accumulate across slot reuse.
 
-Removing a worker clears load and tracked running requests to zero and sets
-health and breaker state to `NaN`. Replacing a worker at the same URL keeps
-its in-flight load until the original requests finish. Only the current
-instance publishes status. P/D policy counters include prefill and decode
-selections, including health probes that run the policy. A provisional decode
-choice does not run the policy.
+Replacing a worker at the same URL keeps the old instance's in-flight load
+in both load gauges until those requests drain. Only the current instance
+publishes health and breaker state. Late decisions and outcomes from retired
+instances use `worker="unregistered"`. A worker with neither a registry
+binding nor discovery metrics uses the same fallback and increments
+`vllm_router_unbound_worker_events_total` once per decision or outcome.
+
+Removing a worker sets load and tracked running requests to zero. Health and
+breaker state become `NaN` so a vacant slot does not match `== 0` alerts.
+A `NaN` can propagate through `sum`. Exclude vacant slots before aggregating,
+for example `sum(vllm_router_worker_health == vllm_router_worker_health)`.
+
+`vllm_router_policy_decisions_total` counts individual policy selections.
+P/D can count both prefill and decode. Probes and provisional decode choices
+do not count. Program turns use a policy for prefill and a scheduler for
+decode. Engine-discovered P/D workers keep URL labels. The separate P/D
+request, error and occupancy metrics also keep URL labels in both modes.
 
 ## Available Policies
 

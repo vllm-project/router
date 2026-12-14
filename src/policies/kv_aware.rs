@@ -2055,19 +2055,6 @@ impl KvAwarePolicy {
             } else {
                 "prefix_cost"
             };
-            crate::metrics::RouterMetrics::record_prefix_routing_decision(
-                "kv_aware", "regular", outcome,
-            );
-            tracing::debug!(
-                outcome,
-                worker = workers[worker_index].url(),
-                input_tokens = plan.input_tokens[position],
-                new_prefill_tokens,
-                credited_prefix_tokens =
-                    (plan.input_tokens[position] as u64).saturating_sub(new_prefill_tokens),
-                used_binding,
-                "KV prefix decision"
-            );
             // Reserve the actual target's slot and worker load before unlocking.
             let slot = self.slot_manager.as_ref().map(|manager| {
                 manager.begin_prefill(&target, new_prefill_tokens);
@@ -2081,6 +2068,22 @@ impl KvAwarePolicy {
             }
             if let Some(worker) = workers.get(worker_index) {
                 worker.increment_load();
+            }
+            drop(guard);
+            crate::metrics::RouterMetrics::record_prefix_routing_decision(
+                "kv_aware", "regular", outcome,
+            );
+            tracing::debug!(
+                outcome,
+                worker = workers[worker_index].url(),
+                input_tokens = plan.input_tokens[position],
+                new_prefill_tokens,
+                credited_prefix_tokens =
+                    (plan.input_tokens[position] as u64).saturating_sub(new_prefill_tokens),
+                used_binding,
+                "KV prefix decision"
+            );
+            if let Some(worker) = workers.get(worker_index) {
                 worker.record_policy_decision(self.name());
             }
             return Some((

@@ -112,6 +112,7 @@ class RouterArgs:
     # Last so existing positional RouterArgs(...) calls keep their binding;
     # dataclass kw_only needs Python 3.10 and this package supports 3.8.
     prefix_preparation_timeout_ms: int = 1000
+    worker_metric_label: str = "slot"
 
     @staticmethod
     def add_cli_args(
@@ -533,6 +534,12 @@ class RouterArgs:
             type=str,
             default="127.0.0.1",
             help="Host address to bind the Prometheus metrics server",
+        )
+        parser.add_argument(
+            f"--{prefix}worker-metric-label",
+            choices=["slot", "url"],
+            default=RouterArgs.worker_metric_label,
+            help="Label registered worker metrics by reusable slot or worker URL",
         )
         parser.add_argument(
             f"--{prefix}request-id-headers",

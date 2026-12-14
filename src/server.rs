@@ -14,7 +14,6 @@ use crate::{
         worker_spec::{WorkerApiResponse, WorkerConfigRequest, WorkerErrorResponse},
     },
     routers::{
-        http::openai_router::OpenAIRouter,
         router_manager::{RouterId, RouterManager},
         RouterFactory, RouterTrait,
     },
@@ -79,7 +78,13 @@ impl AppContext {
         let rate_limit_tokens = rate_limit_tokens_per_second.unwrap_or(max_concurrent_requests);
         let rate_limiter = Arc::new(TokenBucket::new(max_concurrent_requests, rate_limit_tokens));
 
-        let worker_registry = Arc::new(WorkerRegistry::new());
+        let worker_registry = Arc::new(WorkerRegistry::with_metric_label(
+            router_config
+                .metrics
+                .as_ref()
+                .map(|m| m.worker_metric_label)
+                .unwrap_or_default(),
+        ));
         let policy_registry = PolicyRegistry::new_with_affinity_ttl(
             router_config.policy.clone(),
             router_config
@@ -575,12 +580,7 @@ async fn list_workers(State(state): State<Arc<AppState>>, headers: http::HeaderM
         return response;
     }
 
-    let (mut urls, mut worker_load_slots) = state.context.worker_registry.list_with_load_slots();
-    // The OpenAI backend advertises a fixed upstream URL outside the registry.
-    if state.router.as_any().is::<OpenAIRouter>() {
-        urls = state.router.get_worker_urls();
-        worker_load_slots.retain(|url, _| urls.contains(url));
-    }
+    let (urls, worker_load_slots) = state.router.list_workers_with_slots();
     Json(serde_json::json!({ "urls": urls, "worker_load_slots": worker_load_slots }))
         .into_response()
 }

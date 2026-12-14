@@ -16,6 +16,15 @@ from vllm_router.router import Router, policy_from_str
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
 
+def test_worker_metric_label():
+    assert parse_router_args([]).worker_metric_label == "slot"
+    assert (
+        parse_router_args(["--worker-metric-label", "url"]).worker_metric_label == "url"
+    )
+    with pytest.raises(SystemExit):
+        parse_router_args(["--worker-metric-label", "unknown"])
+
+
 class TestKvLauncherArgs:
     def test_defaults(self):
         args = parse_router_args([])
