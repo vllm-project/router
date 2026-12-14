@@ -58,12 +58,14 @@ def _store_connector(connector: Any) -> Any:
     if type(connector).__name__ == "MooncakeStoreConnector":
         return connector
     if type(connector).__name__ == "MultiConnector":
+        children = connector.sub_connectors
         stores = [
             child
-            for child in connector.sub_connectors
+            for child in children
             if type(child).__name__ == "MooncakeStoreConnector"
         ]
-        if len(stores) == 1:
+        # vLLM uses the first child with a positive match, even if it is shorter.
+        if len(stores) == 1 and stores[0] is children[0]:
             return stores[0]
     return None
 

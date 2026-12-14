@@ -109,10 +109,12 @@ def runtime_engine(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("multi_connector", [False, True])
+@pytest.mark.parametrize(
+    "connector_order", ["standalone", "store-first", "store-second", "duplicate"]
+)
 @pytest.mark.asyncio
 async def test_engine_reports_the_active_mooncake_lookup_keys(
-    runtime_engine, monkeypatch, multi_connector
+    runtime_engine, monkeypatch, connector_order
 ):
     class MooncakeStoreConnector(SimpleNamespace):
         pass
@@ -134,12 +136,17 @@ async def test_engine_reports_the_active_mooncake_lookup_keys(
         connector_scheduler=SimpleNamespace(enable_lookup=True, _store_group_ids=[0]),
         connector_worker=store,
     )
+    children = {
+        "store-first": [connector, SimpleNamespace()],
+        "store-second": [SimpleNamespace(), connector],
+        "duplicate": [connector, connector],
+    }
     engine.scheduler.connector = (
-        MultiConnector(sub_connectors=[SimpleNamespace(), connector])
-        if multi_connector
-        else connector
+        connector
+        if connector_order == "standalone"
+        else MultiConnector(sub_connectors=children[connector_order])
     )
-    engine.collective_rpc = lambda callback: [None, callback(None)]
+    engine.collective_rpc = Mock(side_effect=lambda callback: [None, callback(None)])
     monkeypatch.setitem(
         sys.modules,
         "vllm.distributed.kv_transfer",
@@ -151,6 +158,10 @@ async def test_engine_reports_the_active_mooncake_lookup_keys(
     publisher = engine.scheduler.get_kv_event_publisher_config()
 
     report = engine_layout._engine_rank_capabilities(engine, publisher)
+    if connector_order in ("store-second", "duplicate"):
+        assert "mooncake_store" not in report
+        engine.collective_rpc.assert_not_called()
+        return
     assert report["mooncake_store"] == {
         "data_master": "store.example:50051",
         "backend_id": "store.example:50051",
