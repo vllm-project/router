@@ -159,8 +159,7 @@ steps:
 
   # ============================================================================
   # Nightly Docker Images (only when NIGHTLY=1)
-  # Builds an x86_64 Docker image and publishes to DockerHub as
-  # vllm/vllm-router:nightly. Triggered daily via scheduled build.
+  # Build both architectures, but publish only x86_64 until ARM64 is ready.
   # ============================================================================
   - group: ":docker: Build and push nightly Docker images"
     key: "build-nightly-docker-images"
@@ -180,6 +179,16 @@ steps:
           - docker-login#v3.0.0:
               username: "vllm"
               password-env: RELEASE_DOCKERHUB_TOKEN
+        env:
+          DOCKER_BUILDKIT: "1"
+
+      - label: ":docker: Build nightly Docker image - aarch64 (build only)"
+        depends_on: ~
+        id: build-nightly-docker-arm64
+        soft_fail: true
+        agents:
+          queue: arm64_cpu_queue_release
+        command: "docker build --tag vllm/vllm-router:nightly-aarch64 --progress plain -f docker/Dockerfile.router ."
         env:
           DOCKER_BUILDKIT: "1"
 
