@@ -273,6 +273,7 @@ impl SseUsageStripper {
 }
 
 /// The joined `data:` payload of one SSE event is an Anthropic `message_stop`.
+/// The caller also requires the event to be named `message_stop`.
 fn is_message_stop(data: &[u8]) -> bool {
     let data = data.trim_ascii();
     data.windows(12).any(|window| window == b"message_stop")
@@ -282,6 +283,16 @@ fn is_message_stop(data: &[u8]) -> bool {
 
 fn sse_data(line: &[u8]) -> Option<&[u8]> {
     Some(line.strip_prefix(b"data:")?.trim_ascii())
+}
+
+/// The value of an `event:` field line, read as an SSE client does: a lone
+/// `event` is an empty name, and one space after the colon is dropped.
+fn sse_event_name(line: &[u8]) -> Option<&[u8]> {
+    if line == b"event" {
+        return Some(b"");
+    }
+    let value = line.strip_prefix(b"event:")?;
+    Some(value.strip_prefix(b" ").unwrap_or(value))
 }
 
 fn is_error_frame(value: &Value) -> bool {
@@ -406,6 +417,10 @@ struct ProgramUsageAccumulator {
     /// its blank line, so JSON split across fields is not lost.
     event_data: Vec<u8>,
     event_data_lines: usize,
+    /// The current SSE event is named `message_stop` (the last `event:` field
+    /// wins, as in a client). Reset at every blank line, so an unnamed event
+    /// never inherits the name of the one before it.
+    event_is_message_stop: bool,
     /// The last chunk ended in CR; an LF opening the next one is its CRLF.
     after_cr: bool,
     /// The current event outgrew `MAX_SSE_LINE_BYTES`; skip it up to its blank line.
@@ -473,7 +488,11 @@ impl ProgramUsageAccumulator {
         if std::str::from_utf8(line).is_err() {
             return;
         }
-        // Comments and other fields (`event:`, `id:`, `retry:`) carry no data.
+        if let Some(name) = sse_event_name(line) {
+            self.event_is_message_stop = name == b"message_stop";
+            return;
+        }
+        // Comments and other fields (`id:`, `retry:`) carry no data.
         let Some(data) = sse_data(line) else {
             return;
         };
@@ -503,13 +522,17 @@ impl ProgramUsageAccumulator {
         self.event_overflow = false;
         let lines = std::mem::take(&mut self.event_data_lines);
         let data = std::mem::take(&mut self.event_data);
+        let named_message_stop = std::mem::take(&mut self.event_is_message_stop);
         if lines > 1 {
             self.observe_sse_data(&data);
         }
-        // `message_stop` is read only from the complete, joined payload: a
-        // client decodes the event as a whole, so one `data:` field that parses
-        // on its own does not make an undecodable event terminal.
-        self.saw_message_stop |= terminated && lines > 0 && is_message_stop(&data);
+        // `message_stop` is read only from the complete, joined payload of an
+        // event named `message_stop`: a client decodes the event as a whole and
+        // dispatches on its name, so one `data:` field that parses on its own,
+        // or a matching payload in an unnamed or `ping` event, does not make
+        // the event terminal.
+        self.saw_message_stop |=
+            terminated && lines > 0 && named_message_stop && is_message_stop(&data);
     }
 
     fn observe_sse_data(&mut self, data: &[u8]) {
@@ -745,6 +768,38 @@ mod tests {
         assert!(!accumulator.saw_message_stop);
         accumulator.observe_sse_chunk(b"\n");
         assert!(accumulator.saw_message_stop);
+
+        // The event must be named `message_stop`: an unnamed event, a `ping`,
+        // or a payload whose event was renamed by a later `event:` field is
+        // ignored by an Anthropic client.
+        for body in [
+            &b"data: {\"type\":\"message_stop\"}\n\n"[..],
+            &b"event: ping\ndata: {\"type\":\"message_stop\"}\n\n"[..],
+            &b"event\ndata: {\"type\":\"message_stop\"}\n\n"[..],
+            &b"event: message_stop\nevent: ping\ndata: {\"type\":\"message_stop\"}\n\n"[..],
+            &b"event:  message_stop\ndata: {\"type\":\"message_stop\"}\n\n"[..],
+        ] {
+            let mut accumulator = ProgramUsageAccumulator::default();
+            accumulator.observe_sse_chunk(body);
+            accumulator.finish_sse();
+            assert!(!accumulator.saw_message_stop);
+        }
+        // The name is reset at each blank line: a named event with another
+        // payload does not lend its name to the unnamed event after it.
+        let mut accumulator = ProgramUsageAccumulator::default();
+        accumulator.observe_sse_chunk(
+            b"event: message_stop\ndata: {\"type\":\"ping\"}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        assert!(!accumulator.saw_message_stop);
+        // One space after the colon is optional, and the last name wins.
+        for body in [
+            &b"event:message_stop\ndata: {\"type\":\"message_stop\"}\n\n"[..],
+            &b"event: ping\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"[..],
+        ] {
+            let mut accumulator = ProgramUsageAccumulator::default();
+            accumulator.observe_sse_chunk(body);
+            assert!(accumulator.saw_message_stop);
+        }
 
         // Fragments of two different events are not joined into a marker.
         let mut accumulator = ProgramUsageAccumulator::default();
@@ -1003,6 +1058,20 @@ mod tests {
         );
         undecodable.finish_http_stream(true, StreamEnd::AnthropicMessageStop);
         assert!(!undecodable.finished_success());
+
+        // The Anthropic SDK ignores unnamed and `ping` events, so a matching
+        // payload in either does not end an otherwise truncated round.
+        for frame in [
+            &b"data: {\"type\":\"message_stop\"}\n\n"[..],
+            &b"event: ping\ndata: {\"type\":\"message_stop\"}\n\n"[..],
+        ] {
+            let (_, misnamed) = settlement_fixture("misnamed anthropic").await;
+            misnamed.observe_sse_chunk(start);
+            misnamed.observe_sse_chunk(delta);
+            misnamed.observe_sse_chunk(frame);
+            misnamed.finish_http_stream(true, StreamEnd::AnthropicMessageStop);
+            assert!(!misnamed.finished_success());
+        }
     }
 
     #[tokio::test]
