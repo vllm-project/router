@@ -431,7 +431,12 @@ impl Drop for Router {
     }
 }
 
-fn kv_discovery_origins(urls: &[String]) -> Vec<String> {
+fn kv_discovery_urls(urls: &[String], dp_size: usize) -> Vec<String> {
+    // Registration and reconciliation use Worker::base_url(). Only
+    // DPAwareWorker removes the rank suffix from the configured URL.
+    if dp_size <= 1 {
+        return urls.to_vec();
+    }
     let mut seen = std::collections::HashSet::new();
     urls.iter()
         .map(|url| crate::backend::strip_dp_suffix(url))
@@ -505,19 +510,15 @@ impl Router {
             .await?;
         }
 
-        // Rank suffixes are routing metadata, never part of the HTTP origin.
-        let kv_discovery_urls = kv_discovery_origins(&worker_urls);
+        let dp_size = ctx.router_config.intra_node_data_parallel_size;
+        let kv_discovery_urls = kv_discovery_urls(&worker_urls, dp_size);
 
         // Automatically expand to DP-aware workers when intra_node_data_parallel_size > 1
-        let worker_urls = if ctx.router_config.intra_node_data_parallel_size > 1 {
+        let worker_urls = if dp_size > 1 {
             // worker address now in the format of "http://host:port@dp_rank"
-            dp_utils::get_dp_aware_workers(
-                &worker_urls,
-                &ctx.router_config.api_key,
-                ctx.router_config.intra_node_data_parallel_size,
-            )
-            .await
-            .map_err(|e| format!("Failed to get dp-aware workers: {}", e))?
+            dp_utils::get_dp_aware_workers(&worker_urls, &ctx.router_config.api_key, dp_size)
+                .await
+                .map_err(|e| format!("Failed to get dp-aware workers: {}", e))?
         } else {
             worker_urls
         };
@@ -533,7 +534,6 @@ impl Router {
 
         // Register workers in the registry
         // In IGW mode, we need to fetch model info from workers
-        let dp_size = ctx.router_config.intra_node_data_parallel_size;
         let health_config = HealthConfig {
             timeout_secs: ctx.router_config.health_check.timeout_secs,
             check_interval_secs: ctx.router_config.health_check.check_interval_secs,
@@ -4386,9 +4386,12 @@ mod tests {
             "http://p:80",
         ];
         assert_eq!(
-            super::kv_discovery_origins(&urls.map(String::from)),
+            super::kv_discovery_urls(&urls.map(String::from), 2),
             ["http://p:80", "http://d:81"]
         );
+        let url = "grpc://host:9000@0".to_owned();
+        let worker = BasicWorker::new(url.clone(), WorkerType::Regular);
+        assert_eq!(super::kv_discovery_urls(&[url], 1), [worker.base_url()]);
     }
 
     use super::*;
