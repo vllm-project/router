@@ -1976,6 +1976,10 @@ impl VllmPDRouter {
             return None;
         }
         let policy = self.policy_registry.get_prefill_policy();
+        // Program turns do not use the stage pin. Discovery builds a new worker
+        // object every turn, and a pin belongs to one registration: a worker
+        // removed and added again at the same URL is a new instance. Native
+        // P/D keeps the registered worker, which is what the pin holds.
         // Discovery builds a new worker object every turn, so its local load
         // counter starts at zero. Sample the shared prefill occupancy that
         // `admit_bound` already charges, and hand the policy that view. Static

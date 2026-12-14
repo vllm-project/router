@@ -237,6 +237,7 @@ enum StagePin {
 /// the policy is not run a second time.
 fn stage_session_pin(
     stage: Stage,
+    persistent: &[Arc<dyn Worker>],
     projected: &[Arc<dyn Worker>],
     selected_indices: &[usize],
     endpoints: &[PdEndpoint],
@@ -253,12 +254,14 @@ fn stage_session_pin(
     if !affinity.is_enabled() || !crate::session_affinity::SessionAffinity::applies(policy.name()) {
         return StagePin::Skip;
     }
+    // `projected` is a fresh PolicyWorker per selection. The pin module matches
+    // by allocation address, so the pin has to hold the registered worker.
     let Some((picked, outcome)) = affinity.route(
         context.session_key,
-        projected,
+        persistent,
         &[],
         policy.ranks_by_load(),
-        |counts| stage_first_pick(policy, projected, counts, context, stage),
+        |counts| stage_first_pick(policy, persistent, projected, counts, context, stage),
     ) else {
         return StagePin::None;
     };
@@ -266,9 +269,32 @@ fn stage_session_pin(
         return StagePin::None;
     };
     if outcome == crate::session_affinity::AffinityOutcome::StickyHit {
-        let url = projected[picked].url();
+        let url = persistent[picked].url();
         crate::metrics::RouterMetrics::record_processed_request(url);
         crate::metrics::RouterMetrics::record_policy_decision(policy.name(), url);
+        // A pinned turn still has to leave its prompt in the tree. Later
+        // unpinned sessions then see that prefix. The pin already chose the
+        // worker, so this does not rerank.
+        if let Some(cache) = policy
+            .as_any()
+            .downcast_ref::<crate::policies::CacheAwarePolicy>()
+        {
+            if let Some(prompts) = context
+                .prefill_inputs
+                .and_then(|inputs| inputs.get(url))
+                .and_then(|input| input.prompts.as_ref())
+            {
+                if let [prompt] = prompts.as_ref() {
+                    cache.record_prompt(
+                        &persistent[picked],
+                        crate::policies::KvRequestTokens::Shared(Some(prompt.as_slice())),
+                        context.model_id,
+                        context.lora_name,
+                        context.cache_salt,
+                    );
+                }
+            }
+        }
     }
     StagePin::Picked(StageDecision {
         fallback_reason: None,
@@ -287,6 +313,7 @@ fn stage_session_pin(
 /// counts. Every other policy keeps the signal `select_stage` already uses.
 fn stage_first_pick(
     policy: &dyn LoadBalancingPolicy,
+    persistent: &[Arc<dyn Worker>],
     projected: &[Arc<dyn Worker>],
     counts: Option<&crate::session_affinity::SessionCounts>,
     context: &PdRequestContext<'_>,
@@ -295,7 +322,7 @@ fn stage_first_pick(
     if let Some(counts) = counts.filter(|_| policy.ranks_by_load()) {
         let loads: Vec<(usize, usize)> = crate::policies::get_healthy_worker_indices(projected)
             .into_iter()
-            .map(|idx| (idx, counts.get(projected[idx].as_ref())))
+            .map(|idx| (idx, counts.get(persistent[idx].as_ref())))
             .collect();
         return policy.select_by_loads(projected, &loads);
     }
@@ -337,6 +364,10 @@ fn select_stage(
                 .get(&(stage, endpoints[index].clone()))
                 .is_none_or(|load| load.decode_tokens().is_some())
         });
+    let persistent: Vec<Arc<dyn Worker>> = selected_indices
+        .iter()
+        .map(|&index| workers[index].clone())
+        .collect();
     let projected: Vec<Arc<dyn Worker>> = selected_indices
         .iter()
         .map(|&index| {
@@ -359,6 +390,7 @@ fn select_stage(
         });
     match stage_session_pin(
         stage,
+        &persistent,
         &projected,
         &selected_indices,
         endpoints,
@@ -5077,6 +5109,8 @@ mod admission_tests {
         .unwrap();
         assert_eq!(first.prefill.worker_index, second.prefill.worker_index);
         assert_eq!(first.decode.worker_index, second.decode.worker_index);
+        assert_eq!(second.prefill.affinity_outcome, Some("sticky_hit"));
+        assert_eq!(second.decode.affinity_outcome, Some("sticky_hit"));
 
         assert_eq!(prefill_affinity.finish_session("s"), 1);
         let third = select_pd_pair(
