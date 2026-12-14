@@ -1343,6 +1343,40 @@ fn cache_chat(model: &std::path::Path, messages: Value) -> ChatCompletionRequest
     .unwrap()
 }
 
+#[tokio::test]
+async fn constrained_static_pair_rejects_old_decode_before_prefill() {
+    let source = fixture::qwen_model_fixture();
+    let model = tempfile::Builder::new().prefix("Qwen3-").tempdir().unwrap();
+    for name in ["tokenizer.json", "tokenizer_config.json", "config.json"] {
+        std::fs::copy(source.path().join(name), model.path().join(name)).unwrap();
+    }
+    let prefill = MockVllmRsServer::spawn().await;
+    let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        proto_version: String::new(),
+        ..Default::default()
+    })
+    .await;
+    let router = pd_router_with_pools(&[&prefill], &decode, 1, PolicyConfig::RoundRobin).await;
+    let req = serde_json::from_value(json!({
+        "model": model.path().to_str().unwrap(),
+        "messages": [{"role":"user","content":"Answer in JSON"}],
+        "reasoning_effort":"high", "response_format":{"type":"json_object"}
+    }))
+    .unwrap();
+    let response = router.route_chat(None, &req, None).await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(status, 502, "{body:?}");
+    assert!(
+        String::from_utf8_lossy(&body).contains("worker schema"),
+        "{body:?}"
+    );
+    assert!(prefill.captured().is_empty());
+    assert!(decode.captured().is_empty());
+}
+
 /// L0 and L1 on, with a real tokenizer. A repeated chat hits L0. A longer
 /// chat that shares the prefix hits L1. Both legs still receive the same
 /// token ids as an uncached frontend, plus the usual KV hand-off.

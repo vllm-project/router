@@ -114,6 +114,10 @@ impl VllmFrontend {
             .default_temperature)
     }
 
+    pub(crate) fn reasoning_parser_name(&self) -> Option<&str> {
+        self.backends.chat_backend.reasoning_parser_name()
+    }
+
     /// Build request-local parsing state. Never cache or share it across attempts.
     pub(crate) fn chat_output_processor(
         &self,

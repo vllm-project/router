@@ -963,6 +963,13 @@ impl FrontendHandle {
         }
     }
 
+    pub(crate) fn reasoning_parser_name(&self) -> Option<&str> {
+        match &self.0 {
+            Frontend::Vllm(frontend) => frontend.reasoning_parser_name(),
+            Frontend::TestIds(_) => None,
+        }
+    }
+
     pub(crate) fn chat_output_processor(
         &self,
         request: &vllm_chat::ChatRequest,

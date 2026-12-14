@@ -117,6 +117,12 @@ async fn collected_tools_reasoning_reuse_cache_and_fresh_attempt_state() {
             assert_eq!(args["city"], city);
             assert!(!call["id"].as_str().unwrap().is_empty());
         }
+        assert!(
+            value["usage"]["completion_tokens_details"]["reasoning_tokens"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
         assert!(value["usage"]["completion_tokens"].as_u64().unwrap() > 0);
         let mut next: Value = serde_json::to_value(request(&model, false)).unwrap();
         next["messages"].as_array_mut().unwrap().push(msg.clone());
@@ -194,7 +200,14 @@ async fn streamed_tools_have_contiguous_indices_usage_and_no_raw_markers() {
     for (args, city) in args.iter().zip(["北京", "Paris"]) {
         assert_eq!(serde_json::from_str::<Value>(args).unwrap()["city"], city);
     }
-    assert!(usage.unwrap()["completion_tokens"].as_u64().unwrap() > 0);
+    let usage = usage.unwrap();
+    assert!(
+        usage["completion_tokens_details"]["reasoning_tokens"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(usage["completion_tokens"].as_u64().unwrap() > 0);
 }
 
 #[tokio::test]
@@ -367,9 +380,11 @@ async fn pd_parses_only_decode_and_cancellation_aborts_that_attempt() {
         .unwrap()
         .take()
         .unwrap();
-    task.abort();
-    let _ = task.await;
     drop(response);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while !delayed.aborts().iter().any(|id| id == "pd-cancel") {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -758,6 +773,31 @@ async fn constrained_chat_rejects_unversioned_worker_before_generation() {
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
     assert_eq!(worker.captured().len(), 1);
+}
+
+#[tokio::test]
+async fn after_reasoning_constraints_require_a_matching_worker_parser() {
+    let model = model();
+    let frontend = EngineFrontend::new();
+    let mut req = serde_json::to_value(request(&model, false)).unwrap();
+    req["tools"] = Value::Null;
+    req["tool_choice"] = Value::Null;
+    req["reasoning_effort"] = json!("high");
+    req["response_format"] = json!({"type":"json_object"});
+    let prepared = frontend
+        .prepare(serde_json::from_value(req).unwrap())
+        .await
+        .unwrap();
+    for parser in ["", "deepseek_r1"] {
+        let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            reasoning_parser: parser.into(),
+            ..Default::default()
+        })
+        .await;
+        let response = frontend.dispatch(&worker.grpc_url, prepared.clone()).await;
+        assert_eq!(response.status(), 502);
+        assert!(worker.captured().is_empty());
+    }
 }
 
 #[tokio::test]

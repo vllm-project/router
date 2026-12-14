@@ -2894,7 +2894,7 @@ impl VllmPDRouter {
     #[allow(clippy::too_many_arguments)]
     async fn process_grpc_two_stage(
         &self,
-        prepared: crate::backend::PreparedRequest,
+        mut prepared: crate::backend::PreparedRequest,
         prefill_worker: Arc<dyn Worker>,
         decode_worker: Arc<dyn Worker>,
         path: &str,
@@ -2924,6 +2924,18 @@ impl VllmPDRouter {
                 return (StatusCode::INTERNAL_SERVER_ERROR, reason).into_response();
             }
         };
+
+        // Deferred placement only knows the final decode target after prefill.
+        if commit.is_none() {
+            if let Err(response) = self
+                .grpc_frontend
+                .preflight_pair(&mut prepared, prefill_worker.url(), decode_worker.url())
+                .await
+            {
+                attempt.release();
+                return response;
+            }
+        }
 
         if commit.is_none() && matches!(self.kv_connector, KvConnector::Nixl) {
             if let Some(identity) = self.get_nixl_push_identity(&prefill_base_url, prefill_dp_rank)

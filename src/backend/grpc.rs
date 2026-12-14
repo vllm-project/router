@@ -16,7 +16,7 @@ use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::transport::Channel;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use super::convert::{
@@ -107,12 +107,12 @@ impl Drop for EngineAbortGuard {
 // Schema 0.6 first advertises its version; older peers silently ignore unknown fields.
 async fn require_reasoning_gate_support(
     channel: &Channel,
-    request: &super::pb::GenerateRequest,
+    request: &PreparedRequest,
     timeout: Duration,
 ) -> Result<(), Response> {
-    if request.engine_reasoning_gate.is_none() {
+    let Some(gate) = &request.engine_reasoning_gate else {
         return Ok(());
-    }
+    };
     let info = tokio::time::timeout(
         timeout,
         ControlClient::new(channel.clone()).get_server_info(super::pb::GetServerInfoRequest {}),
@@ -138,6 +138,28 @@ async fn require_reasoning_gate_support(
             ),
         )
             .into_response());
+    }
+    if gate.reasoning_ended != Some(true) {
+        // Control exposes the worker's selected chat parser, not a separate
+        // engine configuration. Only accept an explicit matching declaration.
+        let Some(expected) = request.handle.reasoning_parser_name() else {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                "no local reasoning parser for constrained chat",
+            )
+                .into_response());
+        };
+        let model = tokio::time::timeout(
+            timeout,
+            ControlClient::new(channel.clone()).get_model_info(super::pb::GetModelInfoRequest {}),
+        )
+        .await
+        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "gRPC GetModelInfo timed out").into_response())?
+        .map_err(|e| (grpc_status_code(&e), format!("gRPC GetModelInfo: {e}")).into_response())?
+        .into_inner();
+        if model.reasoning_parser != expected {
+            return Err((StatusCode::BAD_GATEWAY, format!("constrained gRPC chat requires reasoning parser {expected:?}, worker reports {:?}", model.reasoning_parser)).into_response());
+        }
     }
     Ok(())
 }
@@ -299,6 +321,24 @@ impl GrpcEngineBackend {
         Ok(channel)
     }
 
+    pub(crate) async fn checked_channel(
+        &self,
+        url: &str,
+        prepared: &PreparedRequest,
+    ) -> Result<Channel, Response> {
+        if let Some(pair) = &prepared.checked_pair {
+            if let Some((_, channel)) = pair.iter().find(|(worker, _)| worker == url) {
+                return Ok(channel.clone());
+            }
+        }
+        let channel = self
+            .channel_for(url)
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e).into_response())?;
+        require_reasoning_gate_support(&channel, prepared, self.connect_timeout).await?;
+        Ok(channel)
+    }
+
     pub fn remove_client(&self, worker_url: &str) {
         if let Ok(uri) = grpc_connect_uri(worker_url) {
             self.clients.remove(&uri);
@@ -325,11 +365,7 @@ impl GrpcEngineBackend {
         set_kv_transfer_params(&mut proto, kv_transfer_params)
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error).into_response())?;
 
-        let channel = self.channel_for(worker_url).await.map_err(|error| {
-            error!(error = %error, "grpc prefill connect failed");
-            (StatusCode::BAD_GATEWAY, error).into_response()
-        })?;
-        require_reasoning_gate_support(&channel, &proto, self.connect_timeout).await?;
+        let channel = self.checked_channel(worker_url, prepared).await?;
         let abort = EngineAbortGuard::new(&channel, Some(&engine_request_id), self.connect_timeout);
         let mut client = InferenceClient::new(channel);
         let mut tonic_req = tonic::Request::new(proto);
@@ -385,6 +421,7 @@ impl GrpcEngineBackend {
         observer: Option<std::sync::Arc<EngineOutcomeObserver>>,
     ) -> Response {
         let PreparedRequest {
+            checked_pair: _,
             request,
             tokenized,
             handle,
@@ -394,7 +431,7 @@ impl GrpcEngineBackend {
             emit_token_ids,
             output_chat,
             engine_reasoning_gate,
-        } = prepared;
+        } = &prepared;
         let request = request.as_ref();
         let n_prompt_tokens = tokenized.token_ids.len();
         let adapt_ms = tokenized.adapt_ms;
@@ -424,7 +461,7 @@ impl GrpcEngineBackend {
             Ok(proto) => proto,
             Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
         };
-        proto.engine_reasoning_gate = engine_reasoning_gate;
+        proto.engine_reasoning_gate = engine_reasoning_gate.clone();
         if let Some(params) = &handoff.kv_transfer_params {
             if let Err(error) = set_kv_transfer_params(&mut proto, params) {
                 return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
@@ -446,22 +483,14 @@ impl GrpcEngineBackend {
             }
         };
         let t_connect = Instant::now();
-        let channel = match self.channel_for(worker_url).await {
-            Ok(c) => c,
-            Err(e) => {
-                error!(error = %e, "grpc backend connect failed");
-                return (StatusCode::BAD_GATEWAY, e).into_response();
-            }
+        let channel = match self.checked_channel(worker_url, &prepared).await {
+            Ok(channel) => channel,
+            Err(response) => return response,
         };
-        if let Err(response) =
-            require_reasoning_gate_support(&channel, &proto, self.connect_timeout).await
-        {
-            return response;
-        }
+        let grpc_connect_ms = t_connect.elapsed().as_secs_f64() * 1000.0;
         let mut abort =
             EngineAbortGuard::new(&channel, abort_request_id.as_deref(), self.connect_timeout);
         let mut client = InferenceClient::new(channel);
-        let grpc_connect_ms = t_connect.elapsed().as_secs_f64() * 1000.0;
 
         let mut tonic_req = tonic::Request::new(proto);
         tonic_req.set_timeout(self.request_timeout);
@@ -528,11 +557,11 @@ impl GrpcEngineBackend {
                 .as_ref()
                 .and_then(|options| options.include_usage)
                 .unwrap_or(false),
-            shape,
-            emit_token_ids,
+            shape: *shape,
+            emit_token_ids: *emit_token_ids,
             request_timeout: self.request_timeout,
             stages,
-            t_req,
+            t_req: *t_req,
             on_first_output,
             fail_on_abort: abort_request_id.is_some(),
             abort,

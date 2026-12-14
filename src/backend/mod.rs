@@ -112,6 +112,25 @@ pub(crate) mod stream_output {
             chunk: T,
             has_generated_output: bool,
         ) -> bool {
+            self.record_frame(has_generated_output);
+            tx.send(Ok(chunk)).is_ok()
+        }
+
+        pub(crate) async fn send_bounded<T, E>(
+            &mut self,
+            tx: &tokio::sync::mpsc::Sender<Result<T, E>>,
+            chunk: T,
+            has_generated_output: bool,
+        ) -> bool {
+            let Ok(permit) = tx.reserve().await else {
+                return false;
+            };
+            self.record_frame(has_generated_output);
+            permit.send(Ok(chunk));
+            true
+        }
+
+        fn record_frame(&mut self, has_generated_output: bool) {
             let next = self.emitted.saturating_add(1);
             if has_generated_output {
                 let _ = self.first_output.compare_exchange(
@@ -121,11 +140,7 @@ pub(crate) mod stream_output {
                     Ordering::Relaxed,
                 );
             }
-            if tx.send(Ok(chunk)).is_err() {
-                return false;
-            }
             self.emitted = next;
-            true
         }
     }
 

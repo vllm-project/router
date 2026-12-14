@@ -75,6 +75,7 @@ pub struct MockVllmRs {
     pub hold: Option<HoldGate>,
     pub kv_block_size: u32,
     pub proto_version: String,
+    pub reasoning_parser: String,
 }
 
 /// Blocks requests after the first `hold_after` ones until [`HoldGate::release`].
@@ -139,6 +140,7 @@ impl Default for MockVllmRs {
             hold: None,
             kv_block_size: 0,
             proto_version: "0.6.0".into(),
+            reasoning_parser: "qwen3".into(),
         }
     }
 }
@@ -442,6 +444,7 @@ macro_rules! mock_control {
                 Ok(Response::new(pb::ModelInfo {
                     model_id: "mock-model".into(),
                     supports_token_ids_input: true,
+                    reasoning_parser: self.reasoning_parser.clone(),
                     ..Default::default()
                 }))
             }

@@ -59,6 +59,8 @@ pub struct PreparedRequest {
     /// Client opted in with `return_token_ids`; ids are withheld otherwise.
     pub emit_token_ids: bool,
     pub(crate) output_chat: Option<Arc<vllm_chat::ChatRequest>>,
+    // Only set on the attempt-local copy for a statically selected pair.
+    pub(crate) checked_pair: Option<Arc<[(String, tonic::transport::Channel); 2]>>,
     pub(crate) engine_reasoning_gate: Option<super::pb::EngineReasoningGate>,
 }
 
@@ -204,6 +206,7 @@ impl EngineFrontend {
             shape: ResponseShape::Chat,
             emit_token_ids: false,
             output_chat,
+            checked_pair: None,
             engine_reasoning_gate,
         })
     }
@@ -228,6 +231,7 @@ impl EngineFrontend {
             shape: ResponseShape::Chat,
             emit_token_ids: false,
             output_chat: None,
+            checked_pair: None,
             engine_reasoning_gate: None,
         })
     }
@@ -304,6 +308,7 @@ impl EngineFrontend {
                 shape: ResponseShape::Completion,
                 emit_token_ids,
                 output_chat: None,
+                checked_pair: None,
                 engine_reasoning_gate: None,
             });
         }
@@ -339,6 +344,7 @@ impl EngineFrontend {
             shape: ResponseShape::Completion,
             emit_token_ids,
             output_chat: None,
+            checked_pair: None,
             engine_reasoning_gate: None,
         })
     }
@@ -365,6 +371,23 @@ impl EngineFrontend {
                 observer,
             )
             .await
+    }
+
+    pub(crate) async fn preflight_pair(
+        &self,
+        prepared: &mut PreparedRequest,
+        prefill: &str,
+        decode: &str,
+    ) -> Result<(), Response> {
+        if prepared.engine_reasoning_gate.is_some() {
+            let (p, d) = tokio::try_join!(
+                self.grpc.checked_channel(prefill, prepared),
+                self.grpc.checked_channel(decode, prepared),
+            )?;
+            prepared.checked_pair =
+                Some(Arc::new([(prefill.to_owned(), p), (decode.to_owned(), d)]));
+        }
+        Ok(())
     }
 
     pub fn remove_worker(&self, worker_url: &str) {

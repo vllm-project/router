@@ -138,7 +138,9 @@ fn usage(value: &vllm_chat::ChatTokenUsage) -> Usage {
         prompt_tokens: value.prompt_token_count as u32,
         completion_tokens: value.output_token_count as u32,
         total_tokens: (value.prompt_token_count + value.output_token_count) as u32,
-        completion_tokens_details: None,
+        completion_tokens_details: Some(crate::protocols::spec::CompletionTokensDetails {
+            reasoning_tokens: Some(value.reasoning_tokens as u32),
+        }),
     }
 }
 
@@ -197,6 +199,7 @@ async fn collect_events(
                     tokens.prompt_token_count as u32,
                     tokens.output_token_count as u32,
                 );
+                response.usage = Some(usage(&tokens));
                 if let crate::protocols::spec::ChatMessage::Assistant {
                     content,
                     reasoning,
@@ -251,18 +254,28 @@ async fn collect_events(
         .into_response()
 }
 
+// Absorb small bursts of parser deltas without draining a stalled client indefinitely.
+const FRAME_CAPACITY: usize = 16;
+
 async fn stream_events(
     mut events: BoxStream<'static, vllm_chat::Result<ChatEvent>>,
     reply: ChatReply,
 ) -> Response {
-    let (tx, rx) = mpsc::unbounded_channel::<Result<String, std::io::Error>>();
+    let (tx, rx) = mpsc::channel::<Result<String, std::io::Error>>(FRAME_CAPACITY);
     let (mut producer_output_frame, output_frame) = output_frame_tracking();
     let (failed_tx, failed_rx) = watch::channel(false);
     let stages = reply.stages.clone();
     let producer = tokio::spawn(async move {
         let mut tool_indices = std::collections::HashMap::new();
         let mut failure = "chat output stream closed before Done".to_string();
-        while let Some(event) = events.next().await {
+        loop {
+            let event = tokio::select! {
+                _ = tx.closed() => return,
+                event = events.next() => match event {
+                    Some(event) => event,
+                    None => break,
+                },
+            };
             let mut chunk = super::super::openai::stream_chunk(
                 &reply.request_id,
                 &reply.model,
@@ -331,12 +344,10 @@ async fn stream_events(
                 }) => {
                     chunk.choices[0].finish_reason =
                         Some(finish_name(&finish_reason, message.has_tool_calls()));
-                    if !send_stream_chunk(
-                        &tx,
-                        &mut producer_output_frame,
-                        super::super::openai::format_sse(&chunk),
-                        false,
-                    ) {
+                    if !producer_output_frame
+                        .send_bounded(&tx, super::super::openai::format_sse(&chunk), false)
+                        .await
+                    {
                         break;
                     }
                     if reply.include_usage {
@@ -347,7 +358,7 @@ async fn stream_events(
                             reply.created,
                             usage(&tokens),
                         );
-                        if !send_stream_chunk(&tx, &mut producer_output_frame, line, false) {
+                        if !producer_output_frame.send_bounded(&tx, line, false).await {
                             break;
                         }
                     }
@@ -360,21 +371,21 @@ async fn stream_events(
                 _ => continue,
             }
             if done {
-                let _ = send_stream_chunk(&tx, &mut producer_output_frame, SSE_DONE.into(), false);
+                let _ = producer_output_frame
+                    .send_bounded(&tx, SSE_DONE.into(), false)
+                    .await;
                 reply.abort.disarm();
                 return;
             }
-            if !send_stream_chunk(
-                &tx,
-                &mut producer_output_frame,
-                super::super::openai::format_sse(&chunk),
-                generated,
-            ) {
+            if !producer_output_frame
+                .send_bounded(&tx, super::super::openai::format_sse(&chunk), generated)
+                .await
+            {
                 break;
             }
         }
         let line = format!("data: {}\n\n", serde_json::json!({"error": failure}));
-        let _ = send_stream_chunk(&tx, &mut producer_output_frame, line, false);
+        let _ = producer_output_frame.send_bounded(&tx, line, false).await;
         if let Some(observer) = &reply.observer {
             observer.record_error();
         }
@@ -384,7 +395,9 @@ async fn stream_events(
         .status(StatusCode::OK)
         .header("content-type", "text/event-stream")
         .header("cache-control", "no-cache")
-        .body(Body::from_stream(UnboundedReceiverStream::new(rx)))
+        .body(Body::from_stream(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        ))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     if crate::backend::stages_enabled() {
         response
@@ -427,6 +440,38 @@ mod tests {
             },
             observer,
         }
+    }
+
+    #[tokio::test]
+    async fn stalled_body_bounds_parser_reads_and_drop_unblocks_sender() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let events = futures_util::stream::repeat_with(move || {
+            tx.send(()).unwrap();
+            Ok(ChatEvent::BlockDelta {
+                index: 0,
+                kind: AssistantBlockKind::Text,
+                delta: "x".into(),
+                token_count: Some(1),
+            })
+        });
+        let response = stream_events(events.boxed(), test_reply(None)).await;
+        let task = response
+            .extensions()
+            .get::<GrpcStreamTask>()
+            .unwrap()
+            .take()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for _ in 0..=FRAME_CAPACITY {
+                rx.recv().await.unwrap();
+            }
+            tokio::task::yield_now().await;
+            assert!(rx.is_empty());
+            drop(response);
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
