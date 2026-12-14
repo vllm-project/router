@@ -3444,6 +3444,13 @@ impl WorkerManagement for Router {
         Router::remove_worker(self, worker_url)
     }
 
+    fn invalidate_worker_state(&self, worker: &dyn Worker) {
+        if worker.worker_type() == WorkerType::Regular {
+            self.frontend
+                .remove_worker_if_unused(&self.worker_registry, worker.url());
+        }
+    }
+
     fn get_worker_urls(&self) -> Vec<String> {
         Router::get_worker_urls(self)
     }
@@ -4739,6 +4746,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manager_retires_regular_channel_only_after_last_rank() {
+        use crate::routers::router_manager::{RouterId, RouterManager};
+        let config = crate::config::RouterConfig {
+            intra_node_data_parallel_size: 2,
+            enable_igw: true,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
+        );
+        let router = Arc::new(Router::new(vec![], &ctx).await.unwrap());
+        let manager = RouterManager::new(
+            ctx.router_config.clone(),
+            ctx.client.clone(),
+            ctx.worker_registry.clone(),
+            ctx.policy_registry.clone(),
+        );
+        manager.register_router(RouterId::new("http-regular".into()), router.clone());
+        let base = "grpc://127.0.0.1:8123";
+        for rank in 0..2 {
+            manager
+                .add_worker(
+                    serde_json::from_value(serde_json::json!({
+                        "url": format!("{base}@{rank}"), "model_id": "m"
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        router.frontend.seed_test_channel(base);
+        manager
+            .remove_worker_from_registry(&format!("{base}@0"))
+            .await
+            .unwrap();
+        assert!(router.frontend.has_test_channel(base));
+        manager
+            .remove_worker_from_registry(&format!("{base}@1"))
+            .await
+            .unwrap();
+        assert!(!router.frontend.has_test_channel(base));
+
+        for (rank, role) in [(0, "prefill"), (1, "decode")] {
+            let url = format!("{base}@{rank}");
+            manager
+                .add_worker(
+                    serde_json::from_value(serde_json::json!({
+                        "url": url, "model_id": "m", "worker_type": role
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let worker = ctx.worker_registry.get_by_url(&url).unwrap();
+            assert_eq!(worker.base_url(), base);
+            assert_eq!(worker.dp_rank(), Some(rank));
+            assert_eq!(worker.dp_size(), Some(2));
+            assert_eq!(worker.model_id(), "m");
+        }
+        manager.remove_worker_from_registry(base).await.unwrap();
+        assert!(ctx.worker_registry.get_all().is_empty());
+    }
+
+    #[tokio::test]
     async fn empty_router_retains_static_mapping_for_future_http_add_worker() {
         for managed in [false, true] {
             exercise_future_http_worker(managed).await;
@@ -4862,6 +4933,18 @@ mod tests {
             assert_eq!(router.available_workers(Some("other-model")).len(), 1);
             for policy in [&model, &default] {
                 assert_eq!(remaining(policy, target[0].as_ref()), 9);
+            }
+            for role in ["prefill", "decode"] {
+                let mut request: WorkerConfigRequest = serde_json::from_value(json!({
+                    "url": worker, "model_id": "future-model"
+                }))
+                .unwrap();
+                manager.add_worker(request.clone()).await.unwrap();
+                assert!(supervisor.match_provider_for_worker(&worker).is_some());
+                request.worker_type = Some(role.into());
+                manager.add_worker(request).await.unwrap();
+                assert!(supervisor.worker_registration(&worker).is_none());
+                manager.remove_worker_from_registry(&worker).await.unwrap();
             }
         }
         supervisor.shutdown();

@@ -5,7 +5,7 @@
 //! - Multi-Router Mode (enable_igw=true): RouterManager coordinates everything
 
 use crate::config::RouterConfig;
-use crate::core::{CircuitBreakerConfig, Worker, WorkerFactory, WorkerRegistry, WorkerType};
+use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerRegistry, WorkerType};
 use crate::policies::kv_aware_ops;
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest,
@@ -16,6 +16,7 @@ use crate::protocols::worker_spec::{
     WorkerStats, WorkerTypeStats,
 };
 use crate::routers::http::completion_route::{is_full_report, reject_full_report};
+use crate::routers::http::dp_utils;
 use crate::routers::{RouterTrait, WorkerManagement};
 use async_trait::async_trait;
 use axum::{
@@ -71,7 +72,6 @@ pub struct RouterManager {
     client: reqwest::Client,
 
     /// Configuration
-    #[allow(dead_code)] // May be used in future enhancements
     config: RouterConfig,
 }
 
@@ -208,6 +208,25 @@ impl RouterManager {
         &self,
         config: WorkerConfigRequest,
     ) -> Result<WorkerApiResponse, WorkerErrorResponse> {
+        let role = match config.worker_type.as_deref() {
+            Some("prefill") => WorkerType::Prefill {
+                bootstrap_port: config.bootstrap_port,
+            },
+            Some("decode") => WorkerType::Decode,
+            _ => WorkerType::Regular,
+        };
+        // A pinned P/D URL identifies one registration, not a separate backend.
+        let (endpoint, rank) = if role != WorkerType::Regular && config.url.contains('@') {
+            dp_utils::extract_dp_rank(&config.url)
+                .map(|(base, rank)| (base, Some(rank)))
+                .map_err(|error| WorkerErrorResponse {
+                    error,
+                    code: "INVALID_DP_RANK".into(),
+                })?
+        } else {
+            (config.url.as_str(), None)
+        };
+
         // Build labels from configuration
         let mut labels = config.labels.clone();
 
@@ -216,7 +235,7 @@ impl RouterManager {
         let model_id = if let Some(model_id) = config.model_id {
             model_id
         } else {
-            match self.query_model_id(&config.url).await {
+            match self.query_model_id(endpoint).await {
                 Ok(model_id) => model_id,
                 Err(e) => {
                     warn!("Failed to discover model from {}: {}", config.url, e);
@@ -242,7 +261,7 @@ impl RouterManager {
             labels.extend(
                 crate::kv_index::discovery::served_model_labels(
                     &self.client,
-                    &config.url,
+                    endpoint,
                     None,
                     None,
                     Some(Default::default()),
@@ -259,26 +278,26 @@ impl RouterManager {
             labels.insert("cost".to_string(), cost.to_string());
         }
 
-        let worker = match config.worker_type.as_deref() {
-            Some("prefill") => WorkerFactory::create_prefill_with_labels(
-                config.url.clone(),
-                config.bootstrap_port,
-                labels.clone(),
-                CircuitBreakerConfig::default(),
-            ),
-            Some("decode") => WorkerFactory::create_decode_with_labels(
-                config.url.clone(),
-                labels.clone(),
-                CircuitBreakerConfig::default(),
-            ),
-            _ => WorkerFactory::create_regular_with_labels(
-                config.url.clone(),
-                labels.clone(),
-                CircuitBreakerConfig::default(),
-            ),
+        let worker_arc: Arc<dyn Worker> = if let Some(rank) = rank {
+            let size = dp_utils::discover_dp_size(
+                &self.client,
+                endpoint,
+                self.config.intra_node_data_parallel_size,
+            )
+            .await;
+            if rank >= size || config.url != format!("{endpoint}@{rank}") {
+                return Err(WorkerErrorResponse {
+                    error: format!("Invalid pinned worker {} for DP size {size}", config.url),
+                    code: "INVALID_DP_RANK".into(),
+                });
+            }
+            Arc::new(
+                DPAwareWorker::new(endpoint.to_owned(), rank, size, role)
+                    .with_labels(labels.clone()),
+            )
+        } else {
+            Arc::new(BasicWorker::new(config.url.clone(), role).with_labels(labels.clone()))
         };
-
-        let worker_arc: Arc<dyn Worker> = Arc::from(worker);
 
         // Serialize the registry update and its policy notification. Discovery
         // below can await, so release the mutation guard before it runs.
@@ -325,6 +344,9 @@ impl RouterManager {
 
             if let Some(previous) = registration.previous.as_ref() {
                 self.invalidate_child_worker_state(previous.as_ref());
+                if worker_arc.worker_type() != WorkerType::Regular {
+                    self.retire_regular_source(previous);
+                }
             }
             (registration.worker_id, policy)
         };
@@ -379,6 +401,23 @@ impl RouterManager {
         }
     }
 
+    fn retire_regular_source(&self, worker: &Arc<dyn Worker>) {
+        if worker.worker_type() != WorkerType::Regular {
+            return;
+        }
+        let regular = self
+            .routers
+            .get(&RouterId::new("http-regular".into()))
+            .map(|router| router.clone());
+        if let Some(router) = regular.as_ref().and_then(|router| {
+            router
+                .as_any()
+                .downcast_ref::<crate::routers::router::Router>()
+        }) {
+            router.retire_kv_source(std::slice::from_ref(worker));
+        }
+    }
+
     /// Remove an exact registration or the P/D ranks of a bare worker URL.
     pub async fn remove_worker_from_registry(
         &self,
@@ -403,19 +442,7 @@ impl RouterManager {
                 }
             }
             for worker in &removed {
-                if worker.worker_type() == WorkerType::Regular {
-                    let regular = self
-                        .routers
-                        .get(&RouterId::new("http-regular".into()))
-                        .map(|router| router.clone());
-                    if let Some(router) = regular.as_ref().and_then(|router| {
-                        router
-                            .as_any()
-                            .downcast_ref::<crate::routers::router::Router>()
-                    }) {
-                        router.retire_kv_source(std::slice::from_ref(worker));
-                    }
-                }
+                self.retire_regular_source(worker);
             }
             removed
         };
