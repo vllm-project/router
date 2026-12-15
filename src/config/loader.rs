@@ -126,6 +126,8 @@ enum StrictPolicyProbe {
     },
     #[serde(rename = "sticky_least_loaded")]
     StickyLeastLoaded {},
+    #[serde(rename = "least_load")]
+    LeastLoad {},
     #[serde(rename = "rendezvous_hash")]
     RendezvousHash {},
 }

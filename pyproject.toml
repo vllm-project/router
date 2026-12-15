@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vllm-router"
-version = "0.1.17"
+version = "0.1.18"
 description = "High-performance Rust-based load balancer for VLLM with multiple routing algorithms and prefill-decode disaggregation support"
 authors = [{name = "Byron Hsu", email = "byronhsu1230@gmail.com"}]
 requires-python = ">=3.8"
@@ -27,6 +27,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "pyyaml>=6",
+    "httpx==0.28.1",
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
     "pytest-cov>=4.0.0",
@@ -36,11 +38,19 @@ dev = [
     "pyzmq>=25",
     "msgpack>=1.0",
     "cbor2>=5.4",
+    "prometheus-client>=0.20",
+    "psutil>=6.0",
     "tomli>=1.1; python_version < '3.11'",
 ]
 
 [project.scripts]
 vllm-router = "vllm_router.launch_router:main"
+
+[project.entry-points."vllm.general_plugins"]
+vllm-router-kv-aware = "vllm_router.worker_kv_layout.engine_layout:init_kv_general_plugin"
+
+[project.entry-points."vllm.endpoint_plugins"]
+vllm-router-kv-aware = "vllm_router.worker_kv_layout.http_endpoint:make_kv_capabilities_plugin"
 
 
 # https://github.com/PyO3/setuptools-rust?tab=readme-ov-file
