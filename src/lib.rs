@@ -286,6 +286,10 @@ impl Router {
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
             session_affinity: self.session_affinity,
             session_affinity_ttl_secs: self.session_affinity_ttl_secs,
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
             prefix_preparation_timeout_ms: self.prefix_preparation_timeout_ms,
             health_check: config::HealthCheckConfig {
                 failure_threshold: self.health_failure_threshold,
