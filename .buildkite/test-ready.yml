@@ -129,7 +129,6 @@ steps:
     # L1 smoke: /health, /v1/models, and one completion. Not full GSM8K.
     env:
       INTRA_NODE_DP_SIZE: "1"
-      STARTUP_TIMEOUT: "900"
       SKIP_LM_EVAL: "true"
       NUM_SANITY_REQUESTS: "1"
     command: cd tests/python/e2e/pd_disagg_vllm && bash ./run_accuracy_test.sh

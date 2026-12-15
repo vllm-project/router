@@ -46,7 +46,6 @@ INTRA_NODE_DP_SIZE=${INTRA_NODE_DP_SIZE:-2}
 # L3 / a local run: 20 sanity requests, then full GSM8K.
 NUM_SANITY_REQUESTS=${NUM_SANITY_REQUESTS:-20}
 SKIP_LM_EVAL=${SKIP_LM_EVAL:-false}
-STARTUP_TIMEOUT=${STARTUP_TIMEOUT:-300}
 
 # Port configuration
 PREFILL_BASE_PORT=${PREFILL_BASE_PORT:-8100}
@@ -99,7 +98,7 @@ trap cleanup_instances EXIT SIGINT SIGTERM
 
 wait_for_server() {
   local port=$1
-  local max_timeout=${2:-$STARTUP_TIMEOUT}
+  local max_timeout=${2:-300}   # 5 minutes maximum
   echo "Waiting for server on port ${port} (max: ${max_timeout}s)..."
 
   local start_time=$(date +%s)

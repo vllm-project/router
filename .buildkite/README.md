@@ -257,8 +257,7 @@ A `ready` label selects the HTTP and gRPC smokes from `test-ready.yml` when
 `ROCM_ONLY != 1`. Each smoke uses 2× L4 with one GPU per role. HTTP checks one
 completion. gRPC checks four chat completions and one streaming chat completion.
 Nightly runs full GSM8K on 4× L4 with two data-parallel ranks per role.
-The ready HTTP smoke allows 900 seconds for worker startup, including initial
-CUDA kernel compilation. Both pipelines include forks.
+Both pipelines include forks.
 
 **Key features:**
 - Runs on `l4-k8s` with two GPUs for ready and four for nightly
