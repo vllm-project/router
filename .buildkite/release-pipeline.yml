@@ -142,6 +142,7 @@ steps:
         -e TWINE_USERNAME=__token__ \
         -e TWINE_PASSWORD="$$PYPI_TOKEN" \
         python:3.11-slim bash -c '
+          set -euo pipefail
           pip install twine
           echo "📦 Uploading packages to PyPI..."
           twine upload dist/* --verbose
