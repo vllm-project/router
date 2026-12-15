@@ -1567,7 +1567,10 @@ pub(super) mod kv_input_tests {
                 .find(|worker| router.worker_registry.get_by_url(worker.url()).is_none())
                 .unwrap();
             let manager = crate::routers::router_manager::RouterManager::new(
-                crate::config::RouterConfig::default(),
+                crate::config::RouterConfig {
+                    intra_node_data_parallel_size: dp_size,
+                    ..Default::default()
+                },
                 router.client.clone(),
                 router.worker_registry.clone(),
                 router.policy_registry.clone(),
