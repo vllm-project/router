@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -192,6 +194,134 @@ def render(pipeline_path: Path, *, changed_files: list[str] | None = None) -> st
     )
 
 
+def _comment_job_selector() -> str:
+    if not os.environ.get("BUILDKITE_PULL_REQUEST", "").isdecimal():
+        raise ValueError("single-job builds require a PR conversation comment")
+    webhook = subprocess.check_output(
+        ["buildkite-agent", "meta-data", "get", "buildkite:webhook"],
+        text=True,
+        encoding="utf-8",
+    )
+    payload = json.loads(webhook)
+    body = payload.get("comment", {}).get("body", "")
+    match = re.fullmatch(r"/ci[ \t]+([^\r\n]+)", body.strip())
+    if payload.get("action") != "created" or not match:
+        raise ValueError(
+            "expected a new PR comment: /ci <step key or exact YAML label>"
+        )
+    return match[1]
+
+
+def _comment_steps(steps: list[Any], parents=()):
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        if isinstance(step.get("steps"), list):
+            yield from _comment_steps(step["steps"], (*parents, step))
+        elif any(
+            key in step
+            for key in ("command", "commands", "plugins", "mirror_hardwares")
+        ):
+            yield step, parents
+
+
+def _dependencies(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return value
+    raise ValueError("only named step dependencies support individual comment runs")
+
+
+def render_comment_job(selector: str, bootstrap_path: Path) -> str:
+    """Render one existing test and its build prerequisites, without tier filters."""
+    tiers = ("ready", "merge", "nightly")
+    prefix, separator, name = selector.partition("/")
+    if separator and prefix in tiers:
+        tiers = (prefix,)
+        selector = name
+    matches = []
+    for tier in tiers:
+        path = bootstrap_path.with_name(f"test-{tier}.yml")
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for step, parents in _comment_steps(doc["steps"]):
+            if selector in (step.get("key"), step.get("label")):
+                matches.append((tier, doc, copy.deepcopy(step), parents))
+    if not matches:
+        raise ValueError(f"no PR test step matches {selector!r}")
+    if len(matches) != 1:
+        raise ValueError(
+            "multiple steps match; use a unique key or a ready/, merge/, or nightly/ prefix"
+        )
+    tier, doc, job, parents = matches[0]
+    if "matrix" in job or job.get("parallelism", 1) != 1:
+        raise ValueError("the selected step expands to multiple jobs")
+    uploader = f"upload-{tier}-pipeline"
+    nvidia_if = 'build.env("ROCM_ONLY") != "1"'
+    nightly_overlap = 'build.branch == pipeline.default_branch || !(build.pull_request.labels includes "ready")'
+    dependencies = []
+    job_env = {}
+    conditions = []
+    for entry in (*parents, job):
+        if entry.get("skip"):
+            raise ValueError("the selected step is explicitly skipped")
+        dependencies.extend(_dependencies(entry.get("depends_on")))
+        job_env.update(entry.get("env", {}))
+        condition = entry.get("if")
+        if condition is None:
+            continue
+        normalized = re.sub(r"\s+", "", str(condition))
+        if (
+            tier == "nightly"
+            and entry in parents
+            and normalized == re.sub(r"\s+", "", nightly_overlap)
+        ):
+            continue
+        if normalized != re.sub(r"\s+", "", nvidia_if):
+            raise ValueError(
+                "the selected step has a condition that cannot be bypassed"
+            )
+        if os.environ.get("ROCM_ONLY") == "1":
+            raise ValueError("NVIDIA jobs cannot run with ROCM_ONLY=1")
+        conditions.append(condition.strip())
+    if set(dependencies) - {uploader, "build", "image-build"}:
+        raise ValueError("the selected step depends on other test steps")
+    bootstrap = yaml.safe_load(bootstrap_path.read_text(encoding="utf-8"))
+    by_key = {
+        step.get("key"): step for step in bootstrap["steps"] if isinstance(step, dict)
+    }
+    if uploader in dependencies:
+        dependencies = [
+            dependency for dependency in dependencies if dependency != uploader
+        ]
+        dependencies.extend(_dependencies(by_key[uploader].get("depends_on")))
+    if set(dependencies) - {"build", "image-build"}:
+        raise ValueError("the tier uploader requires unsupported build prerequisites")
+    if "image-build" in dependencies:
+        dependencies.append("build")
+    job["depends_on"] = list(dict.fromkeys(dependencies))
+    if job_env:
+        job["env"] = job_env
+    if conditions:
+        job["if"] = " && ".join(f"({condition})" for condition in conditions)
+    steps = []
+    for key in ("build", "image-build"):
+        if key in dependencies:
+            prerequisite = copy.deepcopy(by_key[key])
+            if key == "image-build":
+                prerequisite["if"] = nvidia_if
+            steps.append(prerequisite)
+    selected = {
+        "env": {**bootstrap.get("env", {}), **doc.get("env", {})},
+        "steps": expand_steps([*steps, job], load_presets()),
+    }
+    return yaml.dump(
+        selected, Dumper=_Dumper, sort_keys=False, allow_unicode=True, width=1000
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pipeline", type=Path, help="Pipeline YAML to expand")
@@ -206,14 +336,24 @@ def main(argv: list[str] | None = None) -> int:
         help="Omit opted-in steps when the pull request diff has no matching changes",
     )
     args = parser.parse_args(argv)
-    changed_files = None
-    if args.filter_pr_changes:
-        pull_request = os.environ.get("BUILDKITE_PULL_REQUEST", "")
-        if pull_request.isdecimal():
-            changed_files = resolve_changed_files(os.environ)
-        else:
-            print("Skipping PR path filtering for a non-PR build.", file=sys.stderr)
-    content = render(args.pipeline, changed_files=changed_files)
+    if (
+        os.environ.get("BUILDKITE_GITHUB_EVENT") == "issue_comment"
+        and args.pipeline.resolve() == BUILDKITE_DIR / "bootstrap-upload-steps.yml"
+    ):
+        try:
+            content = render_comment_job(_comment_job_selector(), args.pipeline)
+        except (ValueError, KeyError, subprocess.CalledProcessError) as exc:
+            print(f"Comment CI: {exc}", file=sys.stderr)
+            return 1
+    else:
+        changed_files = None
+        if args.filter_pr_changes:
+            pull_request = os.environ.get("BUILDKITE_PULL_REQUEST", "")
+            if pull_request.isdecimal():
+                changed_files = resolve_changed_files(os.environ)
+            else:
+                print("Skipping PR path filtering for a non-PR build.", file=sys.stderr)
+        content = render(args.pipeline, changed_files=changed_files)
     if not args.upload:
         sys.stdout.write(content)
         return 0
