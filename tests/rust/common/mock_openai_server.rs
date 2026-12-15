@@ -85,6 +85,7 @@ impl MockOpenAIServer {
 pub struct CapturedRequest {
     pub path: String,
     pub headers: HashMap<String, String>,
+    pub body: serde_json::Value,
 }
 
 static REQ_CAPTURE_STORE: OnceLock<Mutex<HashMap<u16, Vec<CapturedRequest>>>> = OnceLock::new();
@@ -94,6 +95,15 @@ fn get_capture_store() -> &'static Mutex<HashMap<u16, Vec<CapturedRequest>>> {
 }
 
 fn capture_request(port: u16, path: &str, headers: &axum::http::HeaderMap) {
+    capture_request_with_body(port, path, headers, serde_json::Value::Null);
+}
+
+fn capture_request_with_body(
+    port: u16,
+    path: &str,
+    headers: &axum::http::HeaderMap,
+    body: serde_json::Value,
+) {
     let captured = CapturedRequest {
         path: path.to_string(),
         headers: headers
@@ -105,6 +115,7 @@ fn capture_request(port: u16, path: &str, headers: &axum::http::HeaderMap) {
                     .map(|v| (name.as_str().to_string(), v.to_string()))
             })
             .collect(),
+        body,
     };
 
     let mut store = get_capture_store().lock().unwrap();
@@ -126,7 +137,8 @@ async fn mock_chat_completions(
     State(state): State<Arc<MockServerState>>,
     req: Request<Body>,
 ) -> Response {
-    capture_request(state.port, req.uri().path(), req.headers());
+    let path = req.uri().path().to_string();
+    let headers = req.headers().clone();
     let (_, body) = req.into_parts();
     let body_bytes = match axum::body::to_bytes(body, usize::MAX).await {
         Ok(bytes) => bytes,
@@ -137,6 +149,7 @@ async fn mock_chat_completions(
         Ok(req) => req,
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
+    capture_request_with_body(state.port, &path, &headers, request.clone());
 
     // Extract model from request or use default (owned String to satisfy 'static in stream)
     let model: String = request

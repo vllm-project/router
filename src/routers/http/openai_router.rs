@@ -82,6 +82,112 @@ impl super::super::WorkerManagement for OpenAIRouter {
     }
 }
 
+impl OpenAIRouter {
+    async fn forward_chat_payload(
+        &self,
+        headers: Option<&HeaderMap>,
+        is_stream: bool,
+        payload: serde_json::Value,
+    ) -> Response {
+        if !self.circuit_breaker.can_execute() {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Circuit breaker open").into_response();
+        }
+
+        // Preserve sampling and extension fields for OpenAI-compatible upstreams.
+        let url = format!("{}/v1/chat/completions", self.base_url);
+        let mut req = self.client.post(&url).json(&payload);
+
+        // Forward Authorization header if provided
+        if let Some(h) = headers {
+            if let Some(auth) = h.get("authorization").or_else(|| h.get("Authorization")) {
+                req = req.header("Authorization", auth);
+            }
+        }
+
+        // Accept SSE when stream=true
+        if is_stream {
+            req = req.header("Accept", "text/event-stream");
+        }
+
+        let resp = match otel_http::send_client_request(
+            req,
+            headers,
+            ClientRequestOptions {
+                method: "POST",
+                url: &url,
+                route: Some("/v1/chat/completions"),
+                request_phase: Some("inference"),
+            },
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                self.circuit_breaker.record_failure();
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("Failed to contact upstream: {}", e),
+                )
+                    .into_response();
+            }
+        };
+
+        let status = StatusCode::from_u16(resp.status().as_u16())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+
+        if !is_stream {
+            // Capture Content-Type before consuming response body
+            let content_type = resp.headers().get(CONTENT_TYPE).cloned();
+            match resp.bytes().await {
+                Ok(body) => {
+                    self.circuit_breaker.record_success();
+                    let mut response = Response::new(axum::body::Body::from(body));
+                    *response.status_mut() = status;
+                    if let Some(ct) = content_type {
+                        response.headers_mut().insert(CONTENT_TYPE, ct);
+                    }
+                    response
+                }
+                Err(e) => {
+                    self.circuit_breaker.record_failure();
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Failed to read response: {}", e),
+                    )
+                        .into_response()
+                }
+            }
+        } else {
+            // Stream SSE bytes to client
+            let stream = resp.bytes_stream();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                let mut s = stream;
+                while let Some(chunk) = s.next().await {
+                    match chunk {
+                        Ok(bytes) => {
+                            if tx.send(Ok(bytes)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(format!("Stream error: {}", e)));
+                            break;
+                        }
+                    }
+                }
+            });
+            let mut response = Response::new(Body::from_stream(
+                tokio_stream::wrappers::UnboundedReceiverStream::new(rx),
+            ));
+            *response.status_mut() = status;
+            response
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+            response
+        }
+    }
+}
 #[async_trait]
 impl super::super::RouterTrait for OpenAIRouter {
     fn as_any(&self) -> &dyn Any {
@@ -229,22 +335,19 @@ impl super::super::RouterTrait for OpenAIRouter {
         body: &ChatCompletionRequest,
         _model_id: Option<&str>,
     ) -> Response {
-        if !self.circuit_breaker.can_execute() {
-            return (StatusCode::SERVICE_UNAVAILABLE, "Circuit breaker open").into_response();
-        }
-
-        // Serialize request body, removing VLLM-only fields
+        // Library callers have no ingress presence information. Preserve the
+        // legacy typed behavior for this compatibility path.
         let mut payload = match serde_json::to_value(body) {
-            Ok(v) => v,
-            Err(e) => {
+            Ok(value) => value,
+            Err(error) => {
                 return (
                     StatusCode::BAD_REQUEST,
-                    format!("Failed to serialize request: {}", e),
+                    format!("Failed to serialize request: {error}"),
                 )
                     .into_response();
             }
         };
-        if let Some(obj) = payload.as_object_mut() {
+        if let Some(object) = payload.as_object_mut() {
             for key in [
                 "top_k",
                 "min_p",
@@ -264,102 +367,32 @@ impl super::super::RouterTrait for OpenAIRouter {
                 "return_hidden_states",
                 "repetition_penalty",
             ] {
-                obj.remove(key);
+                object.remove(key);
             }
         }
+        self.forward_chat_payload(headers, body.stream, payload)
+            .await
+    }
 
-        let url = format!("{}/v1/chat/completions", self.base_url);
-        let mut req = self.client.post(&url).json(&payload);
-
-        // Forward Authorization header if provided
-        if let Some(h) = headers {
-            if let Some(auth) = h.get("authorization").or_else(|| h.get("Authorization")) {
-                req = req.header("Authorization", auth);
-            }
-        }
-
-        // Accept SSE when stream=true
-        if body.stream {
-            req = req.header("Accept", "text/event-stream");
-        }
-
-        let resp = match otel_http::send_client_request(
-            req,
-            headers,
-            ClientRequestOptions {
-                method: "POST",
-                url: &url,
-                route: Some("/v1/chat/completions"),
-                request_phase: Some("inference"),
-            },
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                self.circuit_breaker.record_failure();
+    async fn route_chat_raw(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: std::sync::Arc<ChatCompletionRequest>,
+        raw: axum::body::Bytes,
+        _model_id: Option<&str>,
+    ) -> Response {
+        let payload = match serde_json::from_slice(&raw) {
+            Ok(payload) => payload,
+            Err(error) => {
                 return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!("Failed to contact upstream: {}", e),
+                    StatusCode::BAD_REQUEST,
+                    format!("Invalid chat completion JSON: {error}"),
                 )
                     .into_response();
             }
         };
-
-        let status = StatusCode::from_u16(resp.status().as_u16())
-            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-
-        if !body.stream {
-            // Capture Content-Type before consuming response body
-            let content_type = resp.headers().get(CONTENT_TYPE).cloned();
-            match resp.bytes().await {
-                Ok(body) => {
-                    self.circuit_breaker.record_success();
-                    let mut response = Response::new(axum::body::Body::from(body));
-                    *response.status_mut() = status;
-                    if let Some(ct) = content_type {
-                        response.headers_mut().insert(CONTENT_TYPE, ct);
-                    }
-                    response
-                }
-                Err(e) => {
-                    self.circuit_breaker.record_failure();
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Failed to read response: {}", e),
-                    )
-                        .into_response()
-                }
-            }
-        } else {
-            // Stream SSE bytes to client
-            let stream = resp.bytes_stream();
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            tokio::spawn(async move {
-                let mut s = stream;
-                while let Some(chunk) = s.next().await {
-                    match chunk {
-                        Ok(bytes) => {
-                            if tx.send(Ok(bytes)).is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            let _ = tx.send(Err(format!("Stream error: {}", e)));
-                            break;
-                        }
-                    }
-                }
-            });
-            let mut response = Response::new(Body::from_stream(
-                tokio_stream::wrappers::UnboundedReceiverStream::new(rx),
-            ));
-            *response.status_mut() = status;
-            response
-                .headers_mut()
-                .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-            response
-        }
+        self.forward_chat_payload(headers, body.stream, payload)
+            .await
     }
 
     async fn route_completion(
