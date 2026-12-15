@@ -4,7 +4,8 @@ use std::{collections::BTreeMap, sync::Arc};
 
 struct Point {
     labels: BTreeMap<String, String>,
-    value: f64,
+    // A bad sample with valid labels belongs only to the selectors that match it.
+    value: Result<f64, InvalidReason>,
 }
 
 type Matches = BTreeMap<Vec<String>, Result<Option<Arc<Point>>, InvalidReason>>;
@@ -13,7 +14,7 @@ type Matches = BTreeMap<Vec<String>, Result<Option<Arc<Point>>, InvalidReason>>;
 struct Family {
     // Group selectors by their label names; engine label values are direct lookups.
     shapes: BTreeMap<Vec<String>, Matches>,
-    malformed: bool,
+    malformed_labels: bool,
 }
 
 #[derive(Default)]
@@ -64,7 +65,7 @@ impl SeriesIndex {
                 continue;
             };
             let Ok(point) = parse_point(&line[end..]) else {
-                family.malformed = true;
+                family.malformed_labels = true;
                 continue;
             };
             let point = Arc::new(point);
@@ -100,7 +101,7 @@ impl SeriesIndex {
             .families
             .get(&selector.name)
             .ok_or(InvalidReason::MissingSeries)?;
-        if family.malformed {
+        if family.malformed_labels {
             return Err(InvalidReason::MalformedResponse);
         }
         let keys: Vec<_> = selector.labels.keys().cloned().collect();
@@ -129,10 +130,11 @@ impl SeriesIndex {
         if mapping.usage.name == mapping.identity.name && usage.labels == identity.labels {
             return Err(InvalidReason::IdentityMismatch);
         }
-        if !usage.value.is_finite() || !(0.0..=1.0).contains(&usage.value) {
+        let value = usage.value?;
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
             return Err(InvalidReason::InvalidUsage);
         }
-        if identity.value != 1.0 {
+        if identity.value? != 1.0 {
             return Err(InvalidReason::IdentityMismatch);
         }
         check_identity_labels(&identity.labels, stage, mapping, true)?;
@@ -145,7 +147,7 @@ impl SeriesIndex {
         {
             return Err(InvalidReason::IdentityMismatch);
         }
-        Ok(usage.value)
+        Ok(value)
     }
 
     /// Use the same scrape and engine/model labels as the verified occupancy series.
@@ -158,7 +160,7 @@ impl SeriesIndex {
         let count = |name: &str, reason: Option<&str>| {
             let point = self.select(&queue_selector(mapping, name, reason))?;
             check_identity_labels(&point.labels, stage, mapping, false)?;
-            let n = point.value;
+            let n = point.value?;
             if !(0.0..=9_007_199_254_740_991.0).contains(&n) || n.fract() != 0.0 {
                 return Err(InvalidReason::InvalidQueue);
             }
@@ -288,6 +290,13 @@ fn parse_point(rest: &str) -> Result<Point, InvalidReason> {
         }
         rest = &rest[close + 1..];
     }
+    Ok(Point {
+        labels,
+        value: parse_value(rest),
+    })
+}
+
+fn parse_value(rest: &str) -> Result<f64, InvalidReason> {
     let mut fields = rest.split_whitespace();
     let value = fields
         .next()
@@ -301,5 +310,5 @@ fn parse_point(rest: &str) -> Result<Point, InvalidReason> {
     }
     // Exposition timestamps are not proof of scheduler refresh time. Keep
     // source_sample_time=None until an independently verified clock exists.
-    Ok(Point { labels, value })
+    Ok(value)
 }

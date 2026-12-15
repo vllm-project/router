@@ -523,13 +523,18 @@ fn response_budget_is_shared_by_both_active_stages() {
     assert!(config.validate().is_ok());
 }
 
-#[test]
-fn one_shared_exporter_keeps_matches_and_ambiguities_engine_scoped() {
+fn shared_mappings() -> (PressureMapping, PressureMapping) {
     let a = mapping("http://a", "http://exporter");
     let mut b = mapping("http://b", "http://exporter");
     for selector in [&mut b.usage, &mut b.identity] {
         selector.labels.insert("engine".into(), "1".into());
     }
+    (a, b)
+}
+
+#[test]
+fn one_shared_exporter_keeps_matches_and_ambiguities_engine_scoped() {
+    let (a, b) = shared_mappings();
     let second = text(&b, "0.7").replace("engine=\"0\"", "engine=\"1\"");
     let body = format!("{}{}{}", text(&a, "0.2"), second, second);
     let index = SeriesIndex::new(&body, [&a, &b], false);
@@ -538,6 +543,37 @@ fn one_shared_exporter_keeps_matches_and_ambiguities_engine_scoped() {
         index.usage(PressureStage::Prefill, &b),
         Err(InvalidReason::AmbiguousSeries)
     );
+}
+
+#[test]
+fn shared_exporter_isolates_malformed_samples_when_labels_are_known() {
+    let stage = PressureStage::Prefill;
+    let (a, b) = shared_mappings();
+    let healthy = text(&a, "0.2");
+    let second = |value| text(&b, value).replace("engine=\"0\"", "engine=\"1\"");
+    for value in ["bad", "0.7 invalid-ts", "0.7 123 extra", ""] {
+        let malformed = second(value);
+        for body in [
+            format!("{healthy}{malformed}"),
+            format!("{malformed}{healthy}"),
+        ] {
+            let index = SeriesIndex::new(&body, [&a, &b], false);
+            assert_eq!(index.usage(stage, &a), Ok(0.2), "bad sample: {value}");
+            assert_eq!(
+                index.usage(stage, &b),
+                Err(InvalidReason::MalformedResponse)
+            );
+        }
+    }
+
+    let bad_labels = second("0.7").replacen("engine=\"1\"", "engine=unquoted", 1);
+    let index = SeriesIndex::new(&format!("{healthy}{bad_labels}"), [&a, &b], false);
+    for engine in [&a, &b] {
+        assert_eq!(
+            index.usage(stage, engine),
+            Err(InvalidReason::MalformedResponse)
+        );
+    }
 }
 
 #[tokio::test]
@@ -575,47 +611,22 @@ async fn dropping_last_owner_cancels_an_active_scrape() {
     .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn multi_wave_scrapes_warn_once_and_preserve_snapshot_skew() {
-    use axum::{routing::get, Router};
     let stage = PressureStage::Prefill;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let registry = Arc::new(WorkerRegistry::new());
-    let mut workers = Vec::new();
-    let mut app = Router::new();
+    let workers: Vec<Arc<dyn Worker>> = (0..4)
+        .map(|i| {
+            Arc::new(BasicWorker::new(
+                format!("http://worker-{i}"),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            )) as Arc<dyn Worker>
+        })
+        .collect();
     let mut config = EnginePressureConfig::default();
     config.prefill.enabled = true;
-    config.prefill.poll_interval_ms = 900;
     config.prefill.max_skew_ms = 100;
-    for i in 0..4 {
-        let path = format!("/metrics/{i}");
-        let binding = mapping(
-            &format!("http://worker-{i}"),
-            &format!("http://{address}{path}"),
-        );
-        let body = text(&binding, "0.5");
-        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
-            binding.inference_endpoint.clone(),
-            WorkerType::Prefill {
-                bootstrap_port: None,
-            },
-        ));
-        registry.register(worker.clone());
-        workers.push(worker);
-        config.prefill.mappings.push(binding);
-        app = app.route(
-            &path,
-            get(move || {
-                let body = body.clone();
-                async move {
-                    tokio::time::sleep(Duration::from_millis(220)).await;
-                    body
-                }
-            }),
-        );
-    }
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     for slots in [2, 4] {
         let log = tempfile::NamedTempFile::new().unwrap();
         let subscriber = tracing_subscriber::fmt()
@@ -626,60 +637,54 @@ async fn multi_wave_scrapes_warn_once_and_preserve_snapshot_skew() {
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
         config.prefill.max_concurrent_scrapes = slots;
-        let runtime = EnginePressureRuntime::new(
-            config.clone(),
-            reqwest::Client::builder().no_proxy().build().unwrap(),
-        )
-        .unwrap();
-        let mut after = Instant::now();
-        runtime.start(registry.clone());
-        for _ in 0..2 {
-            tokio::time::timeout(Duration::from_secs(4), async {
-                loop {
-                    let now = Instant::now();
-                    let all_updated = workers.iter().all(|worker| {
-                        let key = EngineKey::for_worker(stage, worker.as_ref());
-                        matches!(runtime.observe(&key, worker, now),
-                            PressureObservation::Known(sample) if sample.scrape_started_at > after)
-                    });
-                    if all_updated {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+        let runtime = EnginePressureRuntime::new(config.clone(), reqwest::Client::new()).unwrap();
+        let mut last_warning = None;
+        for round in 0..3 {
+            if round == 2 {
+                tokio::time::advance(Duration::from_secs(60)).await;
+            }
+            // Use the production scheduler and snapshot checks, with a controlled
+            // 220 ms scrape in place of network I/O. Tokio advances only virtual time.
+            let scrapes = workers.iter().map(|worker| {
+                let runtime = &runtime;
+                async move {
+                    let started = tokio::time::Instant::now().into_std();
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                    runtime.inject_for_test(stage, worker, 0.5, started);
+                    Some(started)
                 }
-            })
-            .await
-            .expect("all four sources should publish a fresh observation");
-            after = Instant::now();
-            let snapshot = runtime.snapshot(stage, &workers, &[0, 1, 2, 3], after);
+            });
+            runtime::run_scrapes(stage, &config.prefill, &mut last_warning, scrapes).await;
+            let now = tokio::time::Instant::now().into_std();
+            let snapshot = runtime.snapshot(stage, &workers, &[0, 1, 2, 3], now);
             if slots == 2 {
                 assert_eq!(snapshot.unwrap_err(), InvalidReason::Skew);
             } else {
                 assert_eq!(snapshot.unwrap().samples.len(), 4);
             }
-        }
-        runtime.shutdown();
-        let logs = std::fs::read_to_string(log.path()).unwrap();
-        let warnings: Vec<_> = logs
-            .lines()
-            .filter(|line| line.contains("scrape concurrency delayed engine pressure samples"))
-            .collect();
-        assert_eq!(
-            warnings.len(),
-            usize::from(slots == 2),
-            "slots={slots}: {logs}"
-        );
-        if slots == 2 {
-            for field in [
-                "prefill",
-                "sources=4",
-                "max_concurrent_scrapes=2",
-                "observed_skew_ms=",
-                "max_skew_ms=100",
-            ] {
-                assert!(warnings[0].contains(field), "{}", warnings[0]);
+            let logs = std::fs::read_to_string(log.path()).unwrap();
+            let warnings: Vec<_> = logs
+                .lines()
+                .filter(|line| line.contains("scrape concurrency delayed engine pressure samples"))
+                .collect();
+            let expected = if slots == 2 { [1, 1, 2][round] } else { 0 };
+            assert_eq!(
+                warnings.len(),
+                expected,
+                "slots={slots}, round={round}: {logs}"
+            );
+            if slots == 2 && round == 0 {
+                for field in [
+                    "prefill",
+                    "sources=4",
+                    "delayed_sources=2",
+                    "max_concurrent_scrapes=2",
+                    "observed_skew_ms=",
+                    "max_skew_ms=100",
+                ] {
+                    assert!(warnings[0].contains(field), "{}", warnings[0]);
+                }
             }
         }
     }
-    server.abort();
 }

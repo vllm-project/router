@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 use std::{
     collections::BTreeMap,
     fmt,
+    future::Future,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -36,7 +37,6 @@ struct ScrapeGroup {
     url: String,
     auth: Option<String>,
     mappings: Vec<PressureMapping>,
-    scheduled_start: tokio::time::Instant,
 }
 
 impl fmt::Debug for EnginePressureRuntime {
@@ -184,15 +184,65 @@ pub(super) fn source_offset(
     Duration::from_millis(span_ms * index as u64 / count as u64)
 }
 
+// Schedule lazy scrape futures. Only a successful publication returns a start time.
+pub(super) async fn run_scrapes(
+    stage: PressureStage,
+    config: &StageObservationConfig,
+    last_skew_warning: &mut Option<tokio::time::Instant>,
+    scrapes: impl ExactSizeIterator<Item = impl Future<Output = Option<Instant>>>,
+) {
+    let count = scrapes.len();
+    let round_start = tokio::time::Instant::now();
+    // buffer_unordered pulls the next job only when a slot becomes available.
+    let jobs = scrapes.enumerate().map(|(index, scrape)| {
+        let scheduled_start = round_start + source_offset(config, index, count);
+        let delayed =
+            index >= config.max_concurrent_scrapes && tokio::time::Instant::now() > scheduled_start;
+        async move {
+            tokio::time::sleep_until(scheduled_start).await;
+            (delayed, scrape.await)
+        }
+    });
+    let mut scrapes = stream::iter(jobs).buffer_unordered(config.max_concurrent_scrapes);
+    let mut range: Option<(Instant, Instant)> = None;
+    let mut delayed_sources = 0usize;
+    while let Some((delayed, started)) = scrapes.next().await {
+        if let Some(started) = started {
+            let (first, last) = range.get_or_insert((started, started));
+            *first = (*first).min(started);
+            *last = (*last).max(started);
+            delayed_sources += usize::from(delayed);
+        }
+    }
+    if let Some((first, last)) = range {
+        let spread = last.duration_since(first);
+        let now = tokio::time::Instant::now();
+        if delayed_sources > 0
+            && spread > Duration::from_millis(config.max_skew_ms)
+            && last_skew_warning.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(60))
+        {
+            tracing::warn!(
+                stage = stage.as_str(),
+                sources = count,
+                delayed_sources,
+                max_concurrent_scrapes = config.max_concurrent_scrapes,
+                observed_skew_ms = spread.as_secs_f64() * 1000.0,
+                max_skew_ms = config.max_skew_ms,
+                "scrape concurrency delayed engine pressure samples; a snapshot spanning these starts would exceed max_skew_ms"
+            );
+            *last_skew_warning = Some(now);
+        }
+    }
+}
+
 impl Collector {
     async fn collect_round(
         self: &Arc<Self>,
         stage: PressureStage,
         registry: Arc<WorkerRegistry>,
-        last_skew_warning: &mut Option<Instant>,
+        last_skew_warning: &mut Option<tokio::time::Instant>,
     ) {
-        let workers = self.bound_workers(stage, &registry);
-        self.store.lock().reconcile(stage, &workers);
+        self.reconcile_workers(stage, &registry);
         let config = self.config.stage(stage);
         let mut groups: BTreeMap<(String, Option<String>), Vec<PressureMapping>> = BTreeMap::new();
         for mapping in &config.mappings {
@@ -201,60 +251,15 @@ impl Collector {
                 .or_default()
                 .push(mapping.clone());
         }
-        let count = groups.len();
-        let round_start = tokio::time::Instant::now();
-        // Construct a job only when buffer_unordered admits it. A later group
-        // was held past its scheduled start if it missed that time before admission.
-        let jobs = groups
-            .into_iter()
-            .enumerate()
-            .map(|(index, ((url, auth), mappings))| {
-                let scheduled_start = round_start + source_offset(config, index, count);
-                let delayed = index >= config.max_concurrent_scrapes
-                    && tokio::time::Instant::now() > scheduled_start;
-                let scrape = self.clone().collect_group(
-                    stage,
-                    registry.clone(),
-                    ScrapeGroup {
-                        url,
-                        auth,
-                        mappings,
-                        scheduled_start,
-                    },
-                );
-                async move { (delayed, scrape.await) }
-            });
-        let mut scrapes = stream::iter(jobs).buffer_unordered(config.max_concurrent_scrapes);
-        let mut range: Option<(Instant, Instant)> = None;
-        let mut delayed_sources = 0usize;
-        while let Some((delayed, started)) = scrapes.next().await {
-            if let Some(started) = started {
-                let (first, last) = range.get_or_insert((started, started));
-                *first = (*first).min(started);
-                *last = (*last).max(started);
-                delayed_sources += usize::from(delayed);
-            }
-        }
-        if let Some((first, last)) = range {
-            let spread = last.duration_since(first);
-            let now = Instant::now();
-            if delayed_sources > 0
-                && spread > Duration::from_millis(config.max_skew_ms)
-                && last_skew_warning
-                    .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(60))
-            {
-                tracing::warn!(
-                    stage = stage.as_str(),
-                    sources = count,
-                    delayed_sources,
-                    max_concurrent_scrapes = config.max_concurrent_scrapes,
-                    observed_skew_ms = spread.as_secs_f64() * 1000.0,
-                    max_skew_ms = config.max_skew_ms,
-                    "scrape concurrency delayed engine pressure samples; a snapshot spanning these starts would exceed max_skew_ms"
-                );
-                *last_skew_warning = Some(now);
-            }
-        }
+        let scrapes = groups.into_iter().map(|((url, auth), mappings)| {
+            let group = ScrapeGroup {
+                url,
+                auth,
+                mappings,
+            };
+            self.clone().collect_group(stage, registry.clone(), group)
+        });
+        run_scrapes(stage, config, last_skew_warning, scrapes).await;
     }
 
     async fn collect_group(
@@ -263,8 +268,6 @@ impl Collector {
         registry: Arc<WorkerRegistry>,
         group: ScrapeGroup,
     ) -> Option<Instant> {
-        // Spread source starts within a poll period; queued jobs never add another full delay.
-        tokio::time::sleep_until(group.scheduled_start).await;
         let config = self.config.stage(stage);
         let started = Instant::now();
         let tickets: Vec<_> = {
@@ -302,9 +305,7 @@ impl Collector {
                 response
             };
         // Reconcile again before publishing: a response for a replaced Arc must not land.
-        self.store
-            .lock()
-            .reconcile(stage, &self.bound_workers(stage, &registry));
+        self.reconcile_workers(stage, &registry);
         let index = response.as_ref().map(|body| {
             SeriesIndex::new(
                 body,
@@ -346,6 +347,12 @@ impl Collector {
             "stage" => stage.as_str())
         .record(completed.duration_since(started).as_secs_f64());
         published_usage.then_some(started)
+    }
+
+    fn reconcile_workers(&self, stage: PressureStage, registry: &WorkerRegistry) {
+        // Snapshot readers share this mutex. Scan the registry before taking it.
+        let workers = self.bound_workers(stage, registry);
+        self.store.lock().reconcile(stage, &workers);
     }
 
     fn bound_workers(
