@@ -1,4 +1,5 @@
 use super::{CircuitBreaker, CircuitBreakerConfig, WorkerError, WorkerResult};
+use crate::config::WorkerMetricLabel;
 use crate::metrics::RouterMetrics;
 use async_trait::async_trait;
 use futures;
@@ -414,14 +415,17 @@ impl WorkerLoadGauge {
         }
     }
 
-    pub(super) fn retire(&self) {
+    pub(super) fn retire(&self, label_mode: WorkerMetricLabel) {
         *self.generation.write() = 0;
         let mut active = self.state.lock();
         if active.take().is_some_and(|s| s.reports_running) {
             RouterMetrics::set_running_requests(&self.label, 0);
         }
         RouterMetrics::set_worker_load_by_key(&self.key, 0);
-        RouterMetrics::clear_worker_status(&self.label);
+        // Only reusable slots need a vacancy marker. URL series keep their last status.
+        if label_mode == WorkerMetricLabel::Slot {
+            RouterMetrics::clear_worker_status(&self.label);
+        }
     }
 }
 

@@ -5,10 +5,12 @@
 ### Breaking changes
 
 - Eight worker and policy metric families now use reusable numeric slots in
-  the `worker` label for registered workers. Use `--worker-metric-label url`
-  to preserve URL selectors, or migrate using `GET /list_workers` and its
-  `worker_load_slots` mapping. Engine discovery and the separate P/D request,
-  error and occupancy metrics keep URL labels. See the
+  the `worker` label for registered workers. Use the `worker_load_slots` mapping
+  from `GET /list_workers` or select `--worker-metric-label url` for URL labels.
+  In URL mode, removing a worker retains its last health and circuit breaker
+  state. Late decisions and outcomes from replaced or removed instances now
+  use `worker="unregistered"` even in URL mode. Engine discovery and the
+  separate P/D request, error and occupancy metrics keep URL labels. See the
   [migration guide](docs/load_balancing/README.md#worker-metric-labels).
 - Rust callers using `MetricsConfig` struct literals should set
   `worker_metric_label` or use `..Default::default()`.

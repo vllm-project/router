@@ -1379,6 +1379,7 @@ pub struct MetricsConfig {
     pub port: u16,
     /// Prometheus metrics host
     pub host: String,
+    /// Label used for registered workers in Prometheus metrics.
     #[serde(default)]
     pub worker_metric_label: WorkerMetricLabel,
 }

@@ -72,13 +72,31 @@ def test_url_worker_metrics_keep_dashboard_selectors(
     listing.raise_for_status()
     assert listing.json() == {"urls": urls, "worker_load_slots": {}}
     assert completion(router.url, "request", timeout=5) == ids[0]
-    response = requests.get(
-        f"http://127.0.0.1:{router.prometheus_port}/metrics", timeout=5
-    )
-    response.raise_for_status()
-    assert f'vllm_router_worker_load{{worker="{urls[0]}"}}' in response.text
-    assert f'vllm_router_worker_health{{worker="{urls[0]}"}} 1' in response.text
+
+    def scrape():
+        response = requests.get(
+            f"http://127.0.0.1:{router.prometheus_port}/metrics", timeout=5
+        )
+        response.raise_for_status()
+        return set(response.text.splitlines())
+
+    worker = f'{{worker="{urls[0]}"}}'
+    load = f"vllm_router_worker_load{worker}"
+    status = {
+        f"vllm_router_worker_health{worker} 1",
+        f"vllm_router_cb_state{worker} 0",
+    }
+    before = scrape()
+    assert status <= before
+    assert any(line.startswith(load) for line in before)
+    assert f"vllm_router_processed_requests_total{worker} 1" in before
     assert (
-        f'vllm_router_processed_requests_total{{worker="{urls[0]}"}} 1' in response.text
+        f'vllm_router_cb_outcomes_total{{worker="{urls[0]}",outcome="success"}} 1'
+        in before
     )
-    assert f'worker="{urls[0]}",outcome="success"' in response.text
+
+    router_manager.remove_worker(router.url, urls[0])
+    assert router_manager.list_workers(router.url) == []
+    after = scrape()
+    assert status <= after
+    assert f"{load} 0" in after

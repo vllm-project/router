@@ -8,8 +8,8 @@ the policy is the same for `grpc://host:port`.
 ## Worker metric labels
 
 By default (`--worker-metric-label slot`), registered workers use reusable
-numeric slots in the `worker` label of the eight metrics below. To keep
-existing URL-based dashboards and alerts, start Router with
+numeric slots in the `worker` label of the eight metrics below. To use
+URLs as labels for registered workers, start Router with
 `--worker-metric-label url`. In URL mode, `worker_load_slots` is empty and
 each new URL can create new time series.
 
@@ -33,15 +33,21 @@ Counters accumulate across slot reuse.
 
 Replacing a worker at the same URL keeps the old instance's in-flight load
 in both load gauges until those requests drain. Only the current instance
-publishes health and breaker state. Late decisions and outcomes from retired
-instances use `worker="unregistered"`. A worker with neither a registry
-binding nor discovery metrics uses the same fallback and increments
+publishes health and breaker state. In both modes, decisions and outcomes
+recorded after an instance is replaced or removed use `worker="unregistered"`.
+Previously, these late events counted toward the old URL. A worker with
+neither a registry binding nor discovery metrics uses the same fallback and increments
 `vllm_router_unbound_worker_events_total` once per decision or outcome.
 
-Removing a worker sets load and tracked running requests to zero. Health and
-breaker state become `NaN` so a vacant slot does not match `== 0` alerts.
-A `NaN` can propagate through `sum`. Exclude vacant slots before aggregating,
-for example `sum(vllm_router_worker_health == vllm_router_worker_health)`.
+Removing a worker sets load and tracked running requests to zero in both modes.
+
+- **Slot mode** sets health and breaker state to `NaN` so a vacant slot does
+  not match `== 0` alerts. Exclude vacant slots before aggregating to avoid
+  propagating `NaN`, for example
+  `sum(vllm_router_worker_health == vllm_router_worker_health)`.
+- **URL mode** keeps the last health and breaker state for the removed URL.
+  These values can be stale. Use `GET /list_workers` to check which URLs are
+  still registered.
 
 `vllm_router_policy_decisions_total` counts individual policy selections.
 P/D can count both prefill and decode. Probes and provisional decode choices

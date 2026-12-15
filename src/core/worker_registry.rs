@@ -65,7 +65,7 @@ impl WorkerLoadSlots {
 
     fn remove(&mut self, url: &str) {
         if let Some(gauge) = self.by_url.remove(url) {
-            gauge.retire();
+            gauge.retire(self.label);
             self.free.push(gauge.slot);
         }
     }
