@@ -9,11 +9,9 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).parents[3]
-HTTP_PD_JOBS = {"pd-disagg-smoke", "pd-disagg-test"}
-GRPC_PD_JOBS = {"grpc-pd-disagg-smoke", "grpc-pd-disagg-test"}
-ROUTER_POLICY_JOBS = {"router-policy-perf-e2e", "router-policy-pd-disagg-perf-e2e"}
-PYTEST_L4_JOBS = GRPC_PD_JOBS | ROUTER_POLICY_JOBS
-L4_JOBS = HTTP_PD_JOBS | PYTEST_L4_JOBS
+HTTP_PD_JOB = "pd-disagg-smoke"
+GRPC_PD_JOB = "grpc-pd-disagg-smoke"
+L4_JOBS = {HTTP_PD_JOB, GRPC_PD_JOB}
 H100_JOB = "kv-aware-hybrid-smoke"
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
@@ -140,38 +138,36 @@ def test_ready_upload_filters_h100(changed_files, expect_h100, upload_test_steps
             [".buildkite/scripts/install_packages.sh"], L4_JOBS, id="ci-image-install"
         ),
         pytest.param([".cargo/config.toml"], set(), id="cargo-config"),
-        pytest.param(["Cargo.toml"], PYTEST_L4_JOBS, id="cargo-manifest"),
-        pytest.param(["Cargo.lock"], PYTEST_L4_JOBS, id="cargo-lock"),
+        pytest.param(["Cargo.toml"], {GRPC_PD_JOB}, id="cargo-manifest"),
+        pytest.param(["Cargo.lock"], {GRPC_PD_JOB}, id="cargo-lock"),
         pytest.param([".buildkite/ci_mirror_hardwares.yml"], set(), id="ci-hardware"),
         pytest.param([".buildkite/test-ready.yml"], set(), id="ci-pipeline"),
-        pytest.param(["pytest.ini"], PYTEST_L4_JOBS, id="pytest-config"),
-        pytest.param(["conftest.py"], PYTEST_L4_JOBS, id="pytest-bootstrap"),
+        pytest.param(["pytest.ini"], {GRPC_PD_JOB}, id="pytest-config"),
+        pytest.param(["conftest.py"], {GRPC_PD_JOB}, id="pytest-bootstrap"),
         pytest.param(
-            ["tests/python/helpers/mark.py"], PYTEST_L4_JOBS, id="hardware-marks"
+            ["tests/python/helpers/mark.py"], {GRPC_PD_JOB}, id="hardware-marks"
         ),
         pytest.param(
             ["tests/python/e2e/pd_disagg_vllm/run_accuracy_test.sh"],
-            HTTP_PD_JOBS,
+            {HTTP_PD_JOB},
             id="http-pd",
         ),
         pytest.param(
             ["tests/python/e2e/pd_disagg_vllm/test_grpc_pd_chat.py"],
-            GRPC_PD_JOBS,
+            {GRPC_PD_JOB},
             id="grpc-pd",
         ),
         pytest.param(
             ["tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py"],
-            {"pd-disagg-test", "grpc-pd-disagg-test"},
+            set(),
             id="nightly-lm-eval",
         ),
         pytest.param(
             ["tests/python/e2e/perf/router_policy/cases/pd_disagg_kv_aware.json"],
-            ROUTER_POLICY_JOBS,
+            set(),
             id="router-policy-case",
         ),
-        pytest.param(
-            ["tests/python/e2e/perf/baseline.py"], ROUTER_POLICY_JOBS, id="perf-helper"
-        ),
+        pytest.param(["tests/python/e2e/perf/baseline.py"], set(), id="perf-helper"),
         pytest.param(
             ["tests/python/e2e/perf/l1_encode/cases/qwen3_16k.json"],
             set(),
@@ -179,20 +175,16 @@ def test_ready_upload_filters_h100(changed_files, expect_h100, upload_test_steps
         ),
     ],
 )
-def test_pr_upload_filters_l4_jobs(
+def test_ready_upload_filters_l4_jobs(
     changed_files, expected_l4_jobs, upload_test_steps, upload_pipeline
 ):
-    selected_l4_jobs = set()
-    for pipeline_key in ("upload-ready-pipeline", "upload-nightly-pipeline"):
-        path, steps = upload_test_steps(pipeline_key, changed_files)
-        selected_l4_jobs.update(
-            step["key"] for step in steps if step.get("key") in L4_JOBS
-        )
-        full_steps = _leaf_steps(yaml.safe_load(upload_pipeline.render(path))["steps"])
-        filtered_keys = (L4_JOBS - expected_l4_jobs) | {H100_JOB}
-        assert [step for step in steps if step.get("key") != H100_JOB] == [
-            step for step in full_steps if step.get("key") not in filtered_keys
-        ]
+    path, steps = upload_test_steps("upload-ready-pipeline", changed_files)
+    selected_l4_jobs = {step["key"] for step in steps if step.get("key") in L4_JOBS}
+    full_steps = _leaf_steps(yaml.safe_load(upload_pipeline.render(path))["steps"])
+    filtered_keys = (L4_JOBS - expected_l4_jobs) | {H100_JOB}
+    assert [step for step in steps if step.get("key") != H100_JOB] == [
+        step for step in full_steps if step.get("key") not in filtered_keys
+    ]
     assert selected_l4_jobs == expected_l4_jobs
 
 
@@ -247,28 +239,6 @@ def test_filter_flag_logs_when_build_is_not_a_pr(monkeypatch, capsys, upload_pip
     captured = capsys.readouterr()
     assert "Skipping PR path filtering for a non-PR build." in captured.err
     assert yaml.safe_load(captured.out) == yaml.safe_load(upload_pipeline.render(path))
-
-
-@pytest.mark.parametrize(
-    ("env_name", "env_value"), [("NIGHTLY", "1"), ("BUILDKITE_SOURCE", "schedule")]
-)
-def test_nightly_bypasses_pr_filtering(
-    env_name, env_value, monkeypatch, capsys, upload_pipeline
-):
-    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "639")
-    monkeypatch.setenv("BUILDKITE_PULL_REQUEST_BASE_BRANCH", "main")
-    monkeypatch.setenv("NIGHTLY", "0")
-    monkeypatch.setenv("BUILDKITE_SOURCE", "webhook")
-    monkeypatch.setenv(env_name, env_value)
-    monkeypatch.setattr(
-        upload_pipeline.subprocess,
-        "check_output",
-        lambda *args, **kwargs: pytest.fail("nightly must bypass Git diff resolution"),
-    )
-    path = ROOT / ".buildkite/test-nightly.yml"
-
-    assert upload_pipeline.main(["--filter-pr-changes", str(path)]) == 0
-    assert capsys.readouterr().out == upload_pipeline.render(path)
 
 
 @pytest.mark.parametrize(

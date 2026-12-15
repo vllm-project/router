@@ -49,17 +49,17 @@ to `merge-test` and merge-queue L2 uploads. Default-branch push L2 uploads
 remain enabled.
 `test-merge.yml` has no per-job `if`. In `test-ready.yml` and `test-nightly.yml`, a job whose gate is narrower than the upload keeps its own `if`.
 
-The ready and nightly uploaders can omit PR jobs with `source_file_dependencies`
+The ready uploader can omit PR jobs with `source_file_dependencies`
 when no changed path matches. Entries are exact file paths or directory prefixes
 ending in `/`. The single-H100 hybrid KV-aware smoke matches the KV index,
 routing policies, worker and backend code, Router configuration and entry points,
 the vLLM/CUDA runtime defined in `docker/Dockerfile.ci`, and the hybrid test harness.
-The two L4 ready smokes and four L4 nightly jobs match Router source, the CI
+The two L4 ready smokes match Router source, the CI
 image inputs, and their respective test files and helpers. The L4 image inputs
 include `docker/Dockerfile.ci`, `.buildkite/ci_apt_packages.conf`, and
-`.buildkite/scripts/install_packages.sh`. The gRPC P/D and router policy jobs
-also match `Cargo.toml` and `Cargo.lock` to cover protocol dependency changes. Other
-Buildkite files and `.cargo/` do not trigger these L4 jobs on their own.
+`.buildkite/scripts/install_packages.sh`. The gRPC ready smoke also matches
+`Cargo.toml` and `Cargo.lock` to cover protocol dependency changes. Other
+Buildkite files and `.cargo/` do not trigger these L4 ready jobs on their own.
 
 Changes limited to `.buildkite/`, `.cargo/`, `Cargo.toml`, `Cargo.lock`,
 `pytest.ini`, standalone Rust integration tests, or Python unit tests skip the

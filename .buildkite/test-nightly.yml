@@ -113,15 +113,6 @@ steps:
         # as satisfied, so this job must use the same condition.
         if: build.env("ROCM_ONLY") != "1"
         timeout_in_minutes: 60
-        source_file_dependencies:
-          - src/
-          - wit/
-          - docker/Dockerfile.ci
-          - .buildkite/ci_apt_packages.conf
-          - .buildkite/scripts/install_packages.sh
-          - tests/python/e2e/pd_disagg_vllm/run_accuracy_test.sh
-          - tests/python/e2e/pd_disagg_vllm/test_pd_accuracy.py
-          - tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py
         mirror_hardwares: l4_4
         # vLLM, NIXL, lm-eval, and vllm-router are on PATH in the CI image.
         command: bash tests/python/e2e/pd_disagg_vllm/run_accuracy_test.sh
@@ -139,23 +130,6 @@ steps:
         key: "grpc-pd-disagg-test"
         if: build.env("ROCM_ONLY") != "1"
         timeout_in_minutes: 60
-        source_file_dependencies:
-          - src/
-          - wit/
-          - Cargo.toml
-          - Cargo.lock
-          - docker/Dockerfile.ci
-          - .buildkite/ci_apt_packages.conf
-          - .buildkite/scripts/install_packages.sh
-          - pytest.ini
-          - conftest.py
-          - tests/python/conftest.py
-          - tests/python/helpers/
-          - tests/python/integration/conftest.py
-          - tests/python/integration/test_grpc_pd_disagg.py
-          - tests/python/e2e/pd_disagg_vllm/run_grpc_pd_accuracy_test.sh
-          - tests/python/e2e/pd_disagg_vllm/test_grpc_pd_chat.py
-          - tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py
         mirror_hardwares: l4_4
         # vLLM 0.30.0, NIXL, lm-eval, and vllm-router are in the CI image.
         env:
@@ -207,24 +181,6 @@ steps:
         key: "router-policy-perf-e2e"
         if: build.env("ROCM_ONLY") != "1"
         timeout_in_minutes: 90
-        source_file_dependencies: &router_policy_dependencies
-          - src/
-          - wit/
-          - Cargo.toml
-          - Cargo.lock
-          - docker/Dockerfile.ci
-          - .buildkite/ci_apt_packages.conf
-          - .buildkite/scripts/install_packages.sh
-          - pytest.ini
-          - conftest.py
-          - tests/python/conftest.py
-          - tests/python/helpers/
-          - tests/python/e2e/perf/conftest.py
-          - tests/python/e2e/perf/baseline.py
-          - tests/python/e2e/perf/binaries.py
-          - tests/python/e2e/perf/path.py
-          - tests/python/e2e/perf/result_metadata.py
-          - tests/python/e2e/perf/router_policy/
         mirror_hardwares: l4_4
         depends_on:
           - "upload-nightly-pipeline"
@@ -242,7 +198,6 @@ steps:
         key: "router-policy-pd-disagg-perf-e2e"
         if: build.env("ROCM_ONLY") != "1"
         timeout_in_minutes: 180
-        source_file_dependencies: *router_policy_dependencies
         mirror_hardwares: l4_4
         depends_on:
           - "upload-nightly-pipeline"
