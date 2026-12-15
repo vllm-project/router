@@ -1260,13 +1260,13 @@ impl VllmPDRouter {
         Some(AffinityKey::from_identity(identity, model_scope))
     }
 
-    /// Pin key for the stage session module. Resolved only while a stage pin is on.
-    fn stage_session_key(
+    /// Pin keys for the stage session module. Resolved only while a stage pin is on.
+    fn stage_session_keys(
         &self,
         headers: Option<&HeaderMap>,
         request: &Value,
         model_id: Option<&str>,
-    ) -> Option<String> {
+    ) -> Option<super::router::SessionKeys> {
         if !self.policy_registry.prefill_session_affinity().is_enabled()
             && !self.policy_registry.decode_session_affinity().is_enabled()
         {
@@ -1278,10 +1278,10 @@ impl VllmPDRouter {
         )
         .ok()
         .flatten()?;
-        Some(crate::session_affinity::pin_key(
-            identity.source.as_str(),
-            &identity.program_id,
+        Some(super::router::SessionKeys::new(
+            &identity,
             model_id.unwrap_or(""),
+            headers,
         ))
     }
 
@@ -1419,16 +1419,16 @@ impl VllmPDRouter {
             policy.prepare_cache_selection(workers, inputs, model_id, None, cache_salt)
         });
         let affinity_key = Self::extract_affinity_key(decode_policy.as_ref(), headers, request);
-        let session_key = self.stage_session_key(headers, request, model_id);
+        let session_keys = self.stage_session_keys(headers, request, model_id);
         // The prepared selection gates deferral; token inputs are retained so
         // cache matches can be recomputed against the tree at dispatch.
         let decode_cache = decode_cache.map(Arc::new);
-        let mut context = PdRequestContext {
+        let context = PdRequestContext {
             worker_pairs: None,
             prefill_inputs: prefill_inputs.as_ref(),
             model_id,
             legacy_policy_input: text.as_deref(),
-            session_key: None,
+            session_keys: session_keys.as_ref(),
             prefill_session_affinity: None,
             decode_session_affinity: None,
             prefill_cache: prefill_cache.as_ref(),
@@ -1442,7 +1442,6 @@ impl VllmPDRouter {
             route: path,
             probe: false,
         };
-        context.session_key = session_key.as_deref();
         // Existing deployments configure a common connector. Discovery parses
         // registrations with that connector; no new pair compatibility is
         // inferred from KV overlap or DP rank equality.
@@ -1618,14 +1617,16 @@ impl VllmPDRouter {
         // worker cannot be committed and a new one has no stale price.
         candidates = self.live_decode_candidates(input.pool);
         Self::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
+        let decode_affinity = self.policy_registry.decode_session_affinity();
+        let session_keys = self.stage_session_keys(headers, request, input.model_id.as_deref());
         let context = PdRequestContext {
             worker_pairs: None,
             prefill_inputs: None,
             model_id: input.model_id.as_deref(),
             legacy_policy_input: None,
-            session_key: None,
+            session_keys: session_keys.as_ref(),
             prefill_session_affinity: None,
-            decode_session_affinity: None,
+            decode_session_affinity: Some(decode_affinity.as_ref()),
             prefill_cache: None,
             decode_cache: decode_cache.as_ref(),
             headers: None,
@@ -1637,11 +1638,6 @@ impl VllmPDRouter {
             route: &input.route,
             probe: false,
         };
-        let decode_affinity = self.policy_registry.decode_session_affinity();
-        let session_key = self.stage_session_key(headers, request, input.model_id.as_deref());
-        let mut context = context;
-        context.session_key = session_key.as_deref();
-        context.decode_session_affinity = Some(decode_affinity.as_ref());
         let committed = {
             // Keep the source guards until the deferred Decode commit finishes.
             let mut validated = None;

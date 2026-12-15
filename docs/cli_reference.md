@@ -106,6 +106,11 @@ one more active session than the least loaded available worker. Otherwise,
 normal placement applies. The child has its own pin and never refreshes the
 parent's idle timer.
 
+On vLLM HTTP P/D, each stage checks the hint independently. Use
+`--prefill-session-affinity hard --prefill-policy least_load` for prefill and
+`--decode-session-affinity hard --decode-policy least_load` for decode.
+Enabling one stage does not require enabling the other.
+
 | Option | Rust value | Rust default | Python value | Python default | Description |
 | --- | --- | --- | --- | --- | --- |
 | `--policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load, rendezvous_hash` | `cache_aware` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load` | `cache_aware` | Request-level routing policy; also the fallback for both PD stages. |

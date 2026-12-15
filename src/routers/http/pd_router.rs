@@ -256,13 +256,20 @@ fn stage_session_pin(
     }
     // `projected` is a fresh PolicyWorker per selection. The pin module matches
     // by allocation address, so the pin has to hold the registered worker.
-    let Some((picked, outcome)) = affinity.route(
-        context.session_key,
+    let (picked, outcome) = if let Some(idx) = context
+        .session_keys
+        .and_then(|keys| keys.inherit(affinity, policy, persistent))
+    {
+        (idx, crate::session_affinity::AffinityOutcome::Bind)
+    } else if let Some(selection) = affinity.route(
+        context.session_keys.map(|keys| keys.key.as_str()),
         persistent,
         &[],
         policy.ranks_by_load(),
         |counts| stage_first_pick(policy, persistent, projected, counts, context, stage),
-    ) else {
+    ) {
+        selection
+    } else {
         return StagePin::None;
     };
     let Some(&worker_index) = selected_indices.get(picked) else {
@@ -1819,7 +1826,7 @@ impl PdRouterBase {
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: None,
-            session_key: None,
+            session_keys: None,
             prefill_session_affinity: None,
             decode_session_affinity: None,
             prefill_cache: None,
@@ -2360,7 +2367,7 @@ mod tests {
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: None,
-            session_key: None,
+            session_keys: None,
             prefill_session_affinity: None,
             decode_session_affinity: None,
             prefill_cache: None,
@@ -2396,7 +2403,7 @@ mod tests {
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: None,
-            session_key: None,
+            session_keys: None,
             prefill_session_affinity: None,
             decode_session_affinity: None,
             prefill_cache: None,
@@ -3678,6 +3685,7 @@ mod tests {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod admission_tests {
     use super::super::pd_types::{PdLoadSample, StagePricing};
+    use super::super::router::SessionKeys;
     use super::*;
     use crate::core::{BasicWorker, DPAwareWorker};
     use crate::policies::{
@@ -4040,7 +4048,7 @@ mod admission_tests {
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: Some("original request"),
-            session_key: None,
+            session_keys: None,
             prefill_session_affinity: None,
             decode_session_affinity: None,
             prefill_cache: None,
@@ -4133,7 +4141,7 @@ mod admission_tests {
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: Some("original request"),
-            session_key: None,
+            session_keys: None,
             prefill_session_affinity: None,
             decode_session_affinity: None,
             prefill_cache: None,
@@ -4965,7 +4973,7 @@ mod admission_tests {
                 prefill_inputs: None,
                 model_id: Some(model),
                 legacy_policy_input: Some("original request"),
-                session_key: None,
+                session_keys: None,
                 prefill_session_affinity: None,
                 decode_session_affinity: None,
                 prefill_cache: None,
@@ -5078,16 +5086,63 @@ mod admission_tests {
         drop(response);
     }
 
+    fn keys(key: &str) -> SessionKeys {
+        SessionKeys {
+            key: key.into(),
+            parent: None,
+        }
+    }
+
     fn pinned_context<'a>(
-        key: &'a str,
+        keys: &'a SessionKeys,
         prefill: Option<&'a crate::session_affinity::SessionAffinity>,
         decode: Option<&'a crate::session_affinity::SessionAffinity>,
     ) -> PdRequestContext<'a> {
         let mut context = context();
-        context.session_key = Some(key);
+        context.session_keys = Some(keys);
         context.prefill_session_affinity = prefill;
         context.decode_session_affinity = decode;
         context
+    }
+
+    #[test]
+    fn child_inherits_each_stage_only_when_it_ranks_by_load() {
+        let p = pool("p", 2);
+        let d = pool("d", 3);
+        let least = LeastLoadPolicy::new();
+        let rr = RoundRobinPolicy::new();
+        let load: &dyn LoadBalancingPolicy = &least;
+        let round_robin: &dyn LoadBalancingPolicy = &rr;
+        for (pp, dp, expected) in [
+            (load, load, (true, true)),
+            (load, round_robin, (true, false)),
+            (round_robin, load, (false, true)),
+        ] {
+            let prefill = crate::session_affinity::SessionAffinity::hard(7200);
+            let decode = crate::session_affinity::SessionAffinity::hard(7200);
+            let pick = |keys: &SessionKeys| {
+                let ctx = pinned_context(keys, Some(&prefill), Some(&decode));
+                let pair = select_pd_pair(&Loads::new(), &p, &d, pp, dp, &ctx, true).unwrap();
+                (pair.prefill.worker_index, pair.decode.worker_index)
+            };
+            let parent = keys("body|parent|");
+            let child = |id: &str| SessionKeys {
+                key: id.into(),
+                parent: Some(parent.key.clone()),
+            };
+            let initial = pick(&parent);
+            let first = pick(&child("body|first|"));
+            assert_eq!((first.0 == initial.0, first.1 == initial.1), expected);
+            // Two pins on the parent's worker now exceed the load guard.
+            let sibling = pick(&child("body|second|"));
+            if expected.0 {
+                assert_ne!(sibling.0, initial.0);
+            }
+            if expected.1 {
+                assert_ne!(sibling.1, initial.1);
+            }
+            assert_eq!(pick(&keys("body|first|")), first);
+        }
     }
 
     #[test]
@@ -5098,7 +5153,8 @@ mod admission_tests {
         let decode_policy = RoundRobinPolicy::new();
         let prefill_affinity = crate::session_affinity::SessionAffinity::hard(7200);
         let decode_affinity = crate::session_affinity::SessionAffinity::hard(7200);
-        let context = pinned_context("body|s|", Some(&prefill_affinity), Some(&decode_affinity));
+        let session = keys("body|s|");
+        let context = pinned_context(&session, Some(&prefill_affinity), Some(&decode_affinity));
         let first = select_pd_pair(
             &Loads::new(),
             &p,
@@ -5160,7 +5216,8 @@ mod admission_tests {
             .collect();
         let affinity = crate::session_affinity::SessionAffinity::hard(7200);
         let policy = RoundRobinPolicy::new();
-        let mut keyed = pinned_context("body|s|", Some(&affinity), None);
+        let session = keys("body|s|");
+        let mut keyed = pinned_context(&session, Some(&affinity), None);
         keyed.prefill_inputs = Some(&inputs);
         let first = select_pd_pair(&Loads::new(), &p, &d, &policy, &policy, &keyed, true).unwrap();
         assert_eq!(first.prefill.new_prefill_tokens, Some(4));
@@ -5186,7 +5243,8 @@ mod admission_tests {
         let decode_policy = RoundRobinPolicy::new();
         let prefill_affinity = crate::session_affinity::SessionAffinity::hard(7200);
         let decode_affinity = crate::session_affinity::SessionAffinity::off();
-        let context = pinned_context("body|s|", Some(&prefill_affinity), Some(&decode_affinity));
+        let session = keys("body|s|");
+        let context = pinned_context(&session, Some(&prefill_affinity), Some(&decode_affinity));
         let first = select_pd_pair(
             &Loads::new(),
             &p,
@@ -5220,7 +5278,8 @@ mod admission_tests {
         let decode_policy = RoundRobinPolicy::new();
         let prefill_affinity = crate::session_affinity::SessionAffinity::off();
         let decode_affinity = crate::session_affinity::SessionAffinity::hard(7200);
-        let context = pinned_context("body|s|", Some(&prefill_affinity), Some(&decode_affinity));
+        let session = keys("body|s|");
+        let context = pinned_context(&session, Some(&prefill_affinity), Some(&decode_affinity));
         let first = select_pd_pair(
             &Loads::new(),
             &p,
@@ -5269,7 +5328,9 @@ mod admission_tests {
                 ..Default::default()
             },
         );
-        let first_key = pinned_context("body|a|", Some(&prefill_affinity), Some(&decode_affinity));
+        let first_keys = keys("body|a|");
+        let first_key =
+            pinned_context(&first_keys, Some(&prefill_affinity), Some(&decode_affinity));
         let first = select_pd_pair(
             &loads,
             &p,
@@ -5280,7 +5341,12 @@ mod admission_tests {
             true,
         )
         .unwrap();
-        let second_key = pinned_context("body|b|", Some(&prefill_affinity), Some(&decode_affinity));
+        let second_keys = keys("body|b|");
+        let second_key = pinned_context(
+            &second_keys,
+            Some(&prefill_affinity),
+            Some(&decode_affinity),
+        );
         let second = select_pd_pair(
             &loads,
             &p,

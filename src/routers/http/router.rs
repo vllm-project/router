@@ -330,13 +330,13 @@ struct TypedDispatch<'a> {
     request_body: Option<serde_json::Value>,
 }
 
-struct SessionKeys {
-    key: String,
-    parent: Option<String>,
+pub(super) struct SessionKeys {
+    pub(super) key: String,
+    pub(super) parent: Option<String>,
 }
 
 impl SessionKeys {
-    fn new(identity: &StableIdentity, model: &str, headers: Option<&HeaderMap>) -> Self {
+    pub(super) fn new(identity: &StableIdentity, model: &str, headers: Option<&HeaderMap>) -> Self {
         let key_for = |id: &str| pin_key(identity.source.as_str(), id, model);
         let parent = headers.and_then(|headers| {
             let id = read_nonempty_header(headers, "x-dynamo-parent-session-id").ok()??;
@@ -355,6 +355,23 @@ impl SessionKeys {
             key: key_for(&identity.program_id),
             parent,
         }
+    }
+
+    pub(super) fn inherit(
+        &self,
+        affinity: &crate::session_affinity::SessionAffinity,
+        policy: &dyn LoadBalancingPolicy,
+        workers: &[Arc<dyn Worker>],
+    ) -> Option<usize> {
+        let parent = self.parent.as_deref()?;
+        if !policy.ranks_by_load() {
+            return None;
+        }
+        let idx = affinity.try_bind_child(&self.key, parent, workers)?;
+        // A successful inheritance bypasses the policy's first pick.
+        RouterMetrics::record_processed_request(workers[idx].url());
+        RouterMetrics::record_policy_decision(policy.name(), workers[idx].url());
+        Some(idx)
     }
 }
 
@@ -1834,10 +1851,10 @@ impl Router {
         lora_name: Option<&str>,
         cache_salt: Option<&str>,
     ) -> Option<Arc<dyn Worker>> {
-        if policy.ranks_by_load() && excluded.is_empty() {
-            if let Some(idx) = session_key.and_then(|keys| {
-                affinity.try_bind_child(&keys.key, keys.parent.as_deref()?, available)
-            }) {
+        if excluded.is_empty() {
+            if let Some(idx) =
+                session_key.and_then(|keys| keys.inherit(affinity, policy, available))
+            {
                 return Some(available[idx].clone());
             }
         }
@@ -9143,7 +9160,8 @@ mod tests {
             ..RouterConfig::default()
         };
         let ctx = crate::server::AppContext::new(pd, Client::new(), 10, None, vec![]).unwrap();
-        assert!(!ctx.policy_registry.session_affinity().is_enabled());
+        assert!(!ctx.policy_registry.prefill_session_affinity().is_enabled());
+        assert!(ctx.policy_registry.decode_session_affinity().is_enabled());
     }
 
     #[tokio::test]
