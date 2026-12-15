@@ -119,6 +119,13 @@ and the Rust OpenAI backend use different configuration paths. See
 | `--eviction-interval-secs` | — | — | `integer` | `120` | Seconds between cache-aware approximation-tree eviction operations (Python spelling). |
 | `--max-tree-size` | `usize` | `1 << 25` | `integer` | `33554432` | Per-worker character budget per model, trimmed during cache eviction. |
 
+With `sticky_least_loaded`, send a distinct `X-Session-ID` for each child
+and its parent's session ID in `X-Dynamo-Parent-Session-ID`. For a new binding,
+the router prefers the parent's healthy worker if its active session count
+is at most one above the minimum. Otherwise it uses normal placement.
+The child expires independently and does not refresh the parent's idle timer. Use unique session IDs within
+the routing pool. Only forward parent hints from trusted clients.
+
 Cache-aware tuning applies only to policies using `cache_aware`. Load balancing
 is triggered when both `(max_load - min_load) > balance_abs_threshold` and
 `max_load > min_load * balance_rel_threshold` hold. The CLI does not expose the

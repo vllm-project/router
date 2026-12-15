@@ -9,7 +9,9 @@
 //! - The router bookkeeps the set of active sessions per replica.
 //! - For an existing session: requests with the same session id are routed to
 //!   the replica that session was originally assigned to.
-//! - For a new session: the session is assigned to the healthy replica with the
+//! - A new child may inherit a live parent's placement within the session
+//!   skew limit. The child gets its own binding, accounting and expiry.
+//! - Otherwise a new session goes to the healthy replica with the
 //!   least number of active sessions. Ties are broken deterministically using
 //!   consistent hashing (rendezvous / highest-random-weight) so that, given the
 //!   same set of least-loaded replicas, a session is always assigned to the same
@@ -142,7 +144,8 @@ impl StickyLeastLoadedPolicy {
         state.last_sweep = now;
     }
 
-    /// Pick the least-loaded replica among `candidates`, breaking ties with
+    /// Prefer an eligible parent within one session of the minimum. Otherwise
+    /// pick the least-loaded replica among `candidates`, breaking ties with
     /// consistent (rendezvous) hashing of `tie_break_key`.
     ///
     /// `candidates` is a slice of `(worker_index, worker_url)` for healthy
@@ -151,6 +154,7 @@ impl StickyLeastLoadedPolicy {
         counts: &HashMap<String, usize>,
         candidates: &[(usize, String)],
         tie_break_key: &str,
+        parent_url: Option<&str>,
     ) -> usize {
         let min_count = candidates
             .iter()
@@ -163,6 +167,11 @@ impl StickyLeastLoadedPolicy {
         let mut best: Option<(usize, u64)> = None;
         for (idx, url) in candidates {
             let count = counts.get(url).copied().unwrap_or(0);
+            // Allow the first child to follow an otherwise idle parent (1 vs 0)
+            // without pinning a whole fan-out to the same replica.
+            if parent_url == Some(url.as_str()) && count <= min_count.saturating_add(1) {
+                return *idx;
+            }
             if count != min_count {
                 continue;
             }
@@ -229,7 +238,8 @@ impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
             Some(id) => id,
             None => {
                 let tie_break = request_text.unwrap_or("");
-                let idx = Self::select_least_loaded(&state.active_counts, &candidates, tie_break);
+                let idx =
+                    Self::select_least_loaded(&state.active_counts, &candidates, tie_break, None);
                 drop(state);
                 self.record_selection(&workers[idx]);
                 debug!("SLL: stateless request routed to '{}'", workers[idx].url());
@@ -276,8 +286,17 @@ impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
             );
         }
 
-        // New session: assign to least-loaded replica (tie-broken by hashing).
-        let idx = Self::select_least_loaded(&state.active_counts, &candidates, &session_id);
+        // Only explicit child sessions opt in. Do not bind a user/tenant
+        // fallback to a parent or refresh the parent's idle timer.
+        let parent_url = headers
+            .filter(|h| h.get("x-session-id") == Some(&session_id))
+            .and_then(|h| h.get("x-dynamo-parent-session-id"))
+            .filter(|id| !id.is_empty())
+            .and_then(|id| state.sessions.get(id))
+            .filter(|entry| now.duration_since(entry.last_access) < self.session_expiration)
+            .map(|entry| entry.worker_url.as_str());
+        let idx =
+            Self::select_least_loaded(&state.active_counts, &candidates, &session_id, parent_url);
         let worker_url = workers[idx].url().to_string();
         state.sessions.insert(
             session_id.clone(),
@@ -361,6 +380,88 @@ mod tests {
         let mut headers: RequestHeaders = StdHashMap::new();
         headers.insert("x-session-id".to_string(), session_id.to_string());
         headers
+    }
+
+    fn child_headers(id: &str) -> RequestHeaders {
+        let mut h = header_with_session(id);
+        h.insert("x-dynamo-parent-session-id".into(), "root".into());
+        h
+    }
+
+    #[test]
+    fn inheritance_preserves_separate_lifetimes_and_limits_skew() {
+        let policy = StickyLeastLoadedPolicy::with_expiration_secs(60);
+        let workers = make_workers(&["http://a", "http://b"]);
+        let pick = |h: &RequestHeaders| {
+            policy
+                .select_worker_with_headers(&workers, None, Some(h))
+                .unwrap()
+        };
+        let parent = pick(&header_with_session("root"));
+        let last = policy.state.lock().unwrap().sessions["root"].last_access;
+        assert_eq!(pick(&child_headers("child")), parent);
+        assert_eq!(policy.active_count_for(workers[parent].url()), 2);
+        assert_eq!(
+            policy.state.lock().unwrap().sessions["root"].last_access,
+            last
+        );
+        // A third binding here would make the placement 3:0.
+        assert_ne!(pick(&child_headers("sibling")), parent);
+        policy.finish_session("root");
+        assert_eq!(policy.active_session_count(), 2);
+        let mut next = child_headers("child");
+        next.insert("x-dynamo-parent-session-id".into(), "sibling".into());
+        assert_eq!(pick(&next), parent);
+        policy.finish_session("child");
+        assert_eq!(policy.active_count_for(workers[parent].url()), 0);
+    }
+
+    #[test]
+    fn expired_or_unavailable_parent_cannot_attract_a_child() {
+        let workers = make_workers(&["http://a", "http://b"]);
+        for expired in [true, false] {
+            let policy = StickyLeastLoadedPolicy::with_expiration_secs(30);
+            let parent = policy
+                .select_worker_with_headers(&workers, None, Some(&header_with_session("root")))
+                .unwrap();
+            if expired {
+                // Exercise expiry between sweeps.
+                policy
+                    .state
+                    .lock()
+                    .unwrap()
+                    .sessions
+                    .get_mut("root")
+                    .unwrap()
+                    .last_access -= Duration::from_secs(31);
+            } else {
+                workers[parent].set_healthy(false);
+            }
+            let picked =
+                policy.select_worker_with_headers(&workers, None, Some(&child_headers("child")));
+            assert_eq!(picked, Some(1 - parent));
+        }
+    }
+
+    #[test]
+    fn parent_header_alone_does_not_create_a_session() {
+        let policy = StickyLeastLoadedPolicy::new();
+        let workers = make_workers(&["http://a", "http://b"]);
+        let parent = policy
+            .select_worker_with_headers(&workers, None, Some(&header_with_session("root")))
+            .unwrap();
+        let mut headers = child_headers("unused");
+        headers.remove("x-session-id");
+        assert_eq!(
+            policy.select_worker_with_headers(&workers, None, Some(&headers)),
+            Some(1 - parent)
+        );
+        assert_eq!(policy.active_session_count(), 1);
+        headers.insert("x-user-id".into(), "user".into());
+        assert_eq!(
+            policy.select_worker_with_headers(&workers, None, Some(&headers)),
+            Some(1 - parent)
+        );
     }
 
     #[test]
