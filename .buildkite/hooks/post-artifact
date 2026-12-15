@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Upload has completed before this hook runs on the agent host.
+set -euo pipefail
+
+if [[ "${KV_RELIABILITY_ARTIFACTS:-0}" == "1" ]]; then
+  if [[ ! "${BUILDKITE_BUILD_ID:?}" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    echo "Invalid build ID for KV reliability cleanup" >&2
+    exit 1
+  fi
+  if ! rm -rf -- "/tmp/kv-reliability-${BUILDKITE_BUILD_ID}"; then
+    echo "Warning: could not remove this build's KV reliability diagnostics" >&2
+  fi
+fi
