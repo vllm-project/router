@@ -307,3 +307,49 @@ This allows optimizing each stage independently:
 warns at startup when a worker reports an older `engine_version`, and
 `power_of_two` uses the router's local load counts for them. See
 [gRPC P/D disaggregation](../backend/grpc.md#pd-disaggregation).
+
+## Observing a Mooncake Store publisher
+
+Set `VLLM_ROUTER_MOONCAKE_SHADOW_ENDPOINT=tcp://store:5557` when starting the
+router to subscribe to one Store master's KV events. Build the master with
+`ENABLE_KV_EVENTS=ON`, enable `enable_kv_events` and `kv_events_emit_object_key`,
+and point the router at its `kv_events_bind_endpoint`. The observer runs on
+its own thread and exports aggregate metrics on the router's Prometheus
+endpoint (`--prometheus-port`, default 29000). An empty value leaves the
+observer off. Any other value that is not `tcp://HOST:PORT` stops the router
+at startup with an error naming the variable. An unreachable endpoint does
+not block startup: the observer reports state 0 until the first batch arrives.
+It tracks each backend, tenant, opaque object key and medium independently.
+A removal from CPU can leave a disk copy, and a tenant clear affects only that
+tenant on the named backend.
+
+`vllm_router_mooncake_shadow_copies{medium="cpu"}` and its `disk` counterpart
+count copies observed since the last reset. The master supplies neither a
+startup snapshot nor replay, so these counts can understate live occupancy.
+`vllm_router_mooncake_shadow_state` is 0 before the first batch, 1 while
+publishing a partial view, and 2 following invalidation until a fresh batch.
+A sequence gap or restart drops earlier observations before applying the next
+valid batch. Disconnects, ambiguous batches and capacity overflow also clear
+the publisher's state. `vllm_router_mooncake_shadow_invalidations_total{reason}`
+counts these resets, one per batch, and `vllm_router_mooncake_shadow_events_total`
+counts events in accepted batches.
+
+The view holds at most `VLLM_ROUTER_MOONCAKE_SHADOW_MAX_COPIES` copies across
+both media (default 16,384, up to 4,194,304), exported as
+`vllm_router_mooncake_shadow_capacity`. vLLM's Mooncake connector stores one
+object per block hash and store shard, so at block size 16 the default covers
+about 262k tokens of KV. A store that holds more never converges: each batch
+that adds a copy past the limit resets the view, `copies` follows a sawtooth,
+and `invalidations_total{reason="capacity"}` keeps rising. Raise the limit
+until that counter stays flat. Memory grows with the number of copies and the
+length of their keys. The observer also accepts 1,024-byte keys, 256-byte scope
+fields and 1 MiB per wire frame.
+
+Frames the master drops at its send high-water mark, or a lost tail before the
+master goes idle, are not visible until the next batch shows the gap.
+`vllm_router_mooncake_shadow_sequence` and
+`vllm_router_mooncake_shadow_last_batch_timestamp_seconds` report the last
+accepted batch, so the view can be compared with the master's published batch
+count and its age measured with `time() - ...timestamp_seconds`.
+These observations do not affect worker scores. See the
+[Mooncake wire protocol](https://kvcache-ai.github.io/Mooncake/design/conductor/subscriber-guide.html).
