@@ -45,12 +45,9 @@ enum HttpKvInput {
 /// 404/405/501 for those endpoints, repeating the probes on every request
 /// dominates Router-added latency. Remember outcomes briefly so later
 /// requests skip known-dead endpoints (see #501-style /render gaps).
-#[derive(Clone, Copy, Debug)]
-enum PrepEndpoint {
-    Render,
-    Tokenize,
-}
-
+///
+/// Keys include the request path: `/v1/completions/render`,
+/// `/v1/chat/completions/render`, and `/v1/responses/render` are independent.
 #[derive(Clone, Copy, Debug)]
 struct PrepCap {
     supported: bool,
@@ -75,54 +72,28 @@ impl PrepCap {
     }
 }
 
-#[derive(Default)]
-struct WorkerPrepCaps {
-    render: Option<PrepCap>,
-    tokenize: Option<PrepCap>,
-}
-
-impl WorkerPrepCaps {
-    fn get(&self, endpoint: PrepEndpoint, now: Instant) -> Option<bool> {
-        match endpoint {
-            PrepEndpoint::Render => self.render,
-            PrepEndpoint::Tokenize => self.tokenize,
-        }
-        .and_then(|cap| cap.alive(now))
-    }
-
-    fn set(&mut self, endpoint: PrepEndpoint, supported: bool) {
-        let cap = Some(PrepCap::new(supported));
-        match endpoint {
-            PrepEndpoint::Render => self.render = cap,
-            PrepEndpoint::Tokenize => self.tokenize = cap,
-        }
-    }
-}
-
-fn prep_cap_store() -> &'static DashMap<String, WorkerPrepCaps> {
-    static STORE: std::sync::OnceLock<DashMap<String, WorkerPrepCaps>> = std::sync::OnceLock::new();
+fn prep_cap_store() -> &'static DashMap<String, PrepCap> {
+    static STORE: std::sync::OnceLock<DashMap<String, PrepCap>> = std::sync::OnceLock::new();
     STORE.get_or_init(DashMap::new)
 }
 
-fn prep_endpoint_known(base: &str, endpoint: PrepEndpoint) -> Option<bool> {
-    prep_cap_store().get(base)?.get(endpoint, Instant::now())
+fn prep_cap_key(base: &str, path: &str) -> String {
+    format!("{}\0{path}", base.trim_end_matches('/'))
 }
 
-fn remember_prep_endpoint(base: &str, endpoint: PrepEndpoint, supported: bool) {
+fn prep_endpoint_known(base: &str, path: &str) -> Option<bool> {
     prep_cap_store()
-        .entry(base.to_owned())
-        .and_modify(|caps| caps.set(endpoint, supported))
-        .or_insert_with(|| {
-            let mut caps = WorkerPrepCaps::default();
-            caps.set(endpoint, supported);
-            caps
-        });
+        .get(&prep_cap_key(base, path))?
+        .alive(Instant::now())
 }
 
-fn prep_skip_worker(base: &str, allow_tokenize_fallback: bool) -> bool {
-    prep_endpoint_known(base, PrepEndpoint::Render) == Some(false)
-        && (!allow_tokenize_fallback
-            || prep_endpoint_known(base, PrepEndpoint::Tokenize) == Some(false))
+fn remember_prep_endpoint(base: &str, path: &str, supported: bool) {
+    prep_cap_store().insert(prep_cap_key(base, path), PrepCap::new(supported));
+}
+
+fn prep_skip_worker(base: &str, render_path: &str, allow_tokenize_fallback: bool) -> bool {
+    prep_endpoint_known(base, render_path) == Some(false)
+        && (!allow_tokenize_fallback || prep_endpoint_known(base, "/tokenize") == Some(false))
 }
 
 fn dense_token_ids(value: &serde_json::Value) -> Result<Vec<u32>, &'static str> {
@@ -533,7 +504,7 @@ pub(crate) async fn prepare_http_token_inputs(
     let mut inputs: std::collections::HashMap<_, _> = urls
         .iter()
         .map(|url| {
-            let reason = if prep_skip_worker(url, allow_tokenize_fallback) {
+            let reason = if prep_skip_worker(url, path, allow_tokenize_fallback) {
                 "render_unavailable"
             } else {
                 "preparation_timeout"
@@ -543,7 +514,7 @@ pub(crate) async fn prepare_http_token_inputs(
         .collect();
     let urls: Vec<String> = urls
         .into_iter()
-        .filter(|url| !prep_skip_worker(url, allow_tokenize_fallback))
+        .filter(|url| !prep_skip_worker(url, path, allow_tokenize_fallback))
         .collect();
     if urls.is_empty() {
         return inputs;
@@ -559,21 +530,11 @@ pub(crate) async fn prepare_http_token_inputs(
                     return (url, Err("preparation_timeout"));
                 }
                 let result = async {
-                    let rendered = if prep_endpoint_known(&url, PrepEndpoint::Render) == Some(false)
-                    {
+                    let rendered = if prep_endpoint_known(&url, path) == Some(false) {
                         Err("render_unavailable")
                     } else {
-                        http_input_json(
-                            client,
-                            &url,
-                            path,
-                            render_body,
-                            headers,
-                            api_key,
-                            deadline,
-                            PrepEndpoint::Render,
-                        )
-                        .await
+                        http_input_json(client, &url, path, render_body, headers, api_key, deadline)
+                            .await
                     };
                     let (prompts, source, image) = match rendered {
                         Ok(rendered) if image => {
@@ -650,7 +611,6 @@ async fn http_tokenize_prompts(
             headers,
             api_key,
             deadline,
-            PrepEndpoint::Tokenize,
         )
         .await?;
         let ids = dense_token_ids(&tokenized["tokens"])?;
@@ -666,7 +626,6 @@ async fn http_tokenize_prompts(
     Ok(prompts)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn http_input_json(
     client: &reqwest::Client,
     base: &str,
@@ -675,9 +634,8 @@ async fn http_input_json(
     headers: Option<&http::HeaderMap>,
     api_key: Option<&str>,
     deadline: tokio::time::Instant,
-    endpoint: PrepEndpoint,
 ) -> Result<serde_json::Value, &'static str> {
-    if matches!(prep_endpoint_known(base, endpoint), Some(false)) {
+    if matches!(prep_endpoint_known(base, path), Some(false)) {
         return Err("render_unavailable");
     }
     let mut request = client
@@ -706,7 +664,7 @@ async fn http_input_json(
         reqwest::StatusCode::NOT_FOUND
         | reqwest::StatusCode::METHOD_NOT_ALLOWED
         | reqwest::StatusCode::NOT_IMPLEMENTED => {
-            remember_prep_endpoint(base, endpoint, false);
+            remember_prep_endpoint(base, path, false);
             return Err("render_unavailable");
         }
         status if !status.is_success() => return Err("preparation_rejected"),
@@ -719,7 +677,7 @@ async fn http_input_json(
             "invalid_preparation_response"
         }
     })?;
-    remember_prep_endpoint(base, endpoint, true);
+    remember_prep_endpoint(base, path, true);
     Ok(body)
 }
 
@@ -1794,7 +1752,6 @@ mod tests {
             None,
             None,
             deadline,
-            PrepEndpoint::Render,
         )
         .await;
         assert_eq!(result.err(), Some("preparation_timeout"));
@@ -2542,6 +2499,92 @@ mod tests {
             hits.load(Ordering::SeqCst),
             after_first,
             "cached unavailable endpoints must not be probed again"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn render_unavailability_is_keyed_by_path() {
+        use super::prepare_http_token_inputs;
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        let completions_hits = Arc::new(AtomicU64::new(0));
+        let chat_hits = Arc::new(AtomicU64::new(0));
+        let completions_counter = completions_hits.clone();
+        let chat_counter = chat_hits.clone();
+        let app = Router::new()
+            .route(
+                "/v1/completions/render",
+                post(move || {
+                    let counter = completions_counter.clone();
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::NOT_FOUND
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions/render",
+                post(move |Json(_body): Json<serde_json::Value>| {
+                    let counter = chat_counter.clone();
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"token_ids": [1, 2, 3]}))
+                    }
+                }),
+            )
+            .fallback(post(|| async { StatusCode::NOT_FOUND }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let completions = prepare_http_token_inputs(
+            &client,
+            vec![url.clone()],
+            &json!({"prompt": "hello", "max_tokens": 1}),
+            "/v1/completions",
+            None,
+            None,
+            std::time::Duration::from_secs(2),
+            false,
+        )
+        .await;
+        assert_eq!(
+            completions[&url].as_ref().err(),
+            Some(&"render_unavailable")
+        );
+        assert_eq!(completions_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(chat_hits.load(Ordering::SeqCst), 0);
+
+        let chat = prepare_http_token_inputs(
+            &client,
+            vec![url.clone()],
+            &json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}),
+            "/v1/chat/completions",
+            None,
+            None,
+            std::time::Duration::from_secs(2),
+            false,
+        )
+        .await;
+        assert!(
+            chat[&url].is_ok(),
+            "chat render must still be probed after completions render 404: {:?}",
+            chat[&url].as_ref().err()
+        );
+        assert_eq!(
+            completions_hits.load(Ordering::SeqCst),
+            1,
+            "completions render must stay cached as unavailable"
+        );
+        assert_eq!(
+            chat_hits.load(Ordering::SeqCst),
+            1,
+            "chat render must be probed independently"
         );
         server.abort();
     }
