@@ -38,7 +38,7 @@ on `release-pipeline.yml` (the `router-release` pipeline) publishes images.
 
 | File | Level | When it is uploaded | What runs |
 | --- | --- | --- | --- |
-| `test-ready.yml` | L1 ready | non-default branch labeled `ready` | Rust and Python unit/integration tests, CPU mock KV reliability, one NVIDIA P/D completion, and one hybrid KV-aware job running Qwen3.5-4B and DeepSeek V4 tiny sequentially on 1× H100 (`ROCM_ONLY != 1` on the GPU jobs) |
+| `test-ready.yml` | L1 ready | non-default branch labeled `ready` | Rust and Python unit/integration tests, CPU mock KV reliability, HTTP and gRPC P/D smokes on 2× L4 each, and one hybrid KV-aware job running Qwen3.5-4B and DeepSeek V4 tiny sequentially on 1× H100 (`ROCM_ONLY != 1` on the GPU jobs) |
 | `test-merge.yml` | L2 merge | default branch (except `NIGHTLY=1`), its merge queue, or any other branch labeled `merge-test` | one-mode xGMI smoke and RDMA `SMOKE_ONLY` |
 | `test-nightly.yml` | L3 nightly | default branch with `NIGHTLY=1`, or any other branch labeled `nightly-test` | Rust and Python unit/integration tests and CPU mock KV reliability (skipped when the PR also has `ready`), full NVIDIA GSM8K (`ROCM_ONLY != 1`), gRPC prefix-KV perf on 2× H100 (`ROCM_ONLY != 1`), router_policy TraceLab merged c8 / AgentX PD c8 on 4× L4 (`ROCM_ONLY != 1`), L1 prefix-encoding perf on 1× L4 with Qwen3-0.6B (`ROCM_ONLY != 1`, 24 waves), full xGMI matrix, full RDMA |
 | `release-pipeline.yml` | release | tag / release pipeline | wheels and images only |
@@ -54,9 +54,9 @@ when no changed path matches. Entries are exact file paths or directory prefixes
 ending in `/`. The single-H100 hybrid KV-aware smoke matches the KV index,
 routing policies, worker and backend code, Router configuration and entry points,
 the vLLM/CUDA runtime defined in `docker/Dockerfile.ci`, and the hybrid test harness.
-All six 4× L4 jobs match Router source, the CI image inputs, and their
-respective test files and helpers. The L4 image inputs include
-`docker/Dockerfile.ci`, `.buildkite/ci_apt_packages.conf`, and
+The two L4 ready smokes and four L4 nightly jobs match Router source, the CI
+image inputs, and their respective test files and helpers. The L4 image inputs
+include `docker/Dockerfile.ci`, `.buildkite/ci_apt_packages.conf`, and
 `.buildkite/scripts/install_packages.sh`. The gRPC P/D and router policy jobs
 also match `Cargo.toml` and `Cargo.lock` to cover protocol dependency changes. Other
 Buildkite files and `.cargo/` do not trigger these L4 jobs on their own.
@@ -253,12 +253,15 @@ The test script:
 
 ### CI Configuration
 
-A `ready` label runs one completion from `test-ready.yml`
-(`SKIP_LM_EVAL=true`, `NUM_SANITY_REQUESTS=1`) when `ROCM_ONLY != 1`.
-Full GSM8K stays in `test-nightly.yml`. Both include forks.
+A `ready` label selects the HTTP and gRPC smokes from `test-ready.yml` when
+`ROCM_ONLY != 1`. Each smoke uses 2× L4 with one GPU per role. HTTP checks one
+completion. gRPC checks four chat completions and one streaming chat completion.
+Nightly runs full GSM8K on 4× L4 with two data-parallel ranks per role.
+The ready HTTP smoke allows 900 seconds for worker startup, including initial
+CUDA kernel compilation. Both pipelines include forks.
 
 **Key features:**
-- Requires 4 GPUs (runs on `l4-k8s`)
+- Runs on `l4-k8s` with two GPUs for ready and four for nightly
 - 60 minute timeout
 - Shared retry policy from `ci_mirror_hardwares.yml`
 - Manual retry available after successful jobs
@@ -398,7 +401,7 @@ Builds Docker image for the router.
 ## Agent Queues
 
 - `medium_cpu_queue_premerge`: CPU-only tasks (builds, lints, unit tests)
-- `l4-k8s`: NVIDIA L4 GPU tests on EKS (4-GPU P/D disaggregation; 4-GPU router_policy merged c8 / PD c8)
+- `l4-k8s`: NVIDIA L4 GPU tests on EKS (2-GPU P/D smokes; 4-GPU P/D accuracy and router_policy merged c8 / PD c8)
 - `mithril-h100-pool`: NVIDIA H100 SXM tests (1-GPU hybrid KV-aware ready; 2-GPU gRPC prefix-KV perf)
 - `router_rocm_mi300_2`: MI300X MoRI tests (`spawn=1`)
 - `default`: General purpose queue

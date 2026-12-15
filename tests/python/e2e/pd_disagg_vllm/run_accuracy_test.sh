@@ -39,13 +39,14 @@ GPU_MEMORY_UTILIZATION=${GPU_MEMORY_UTILIZATION:-0.6}
 PREFILL_BLOCK_SIZE=${PREFILL_BLOCK_SIZE:-128}
 DECODE_BLOCK_SIZE=${DECODE_BLOCK_SIZE:-128}
 
-# Intra-node data parallel size (exercises DP-aware routing)
+# Ready sets DP1 with one GPU per role. Nightly defaults to DP2 for DP-aware routing.
 INTRA_NODE_DP_SIZE=${INTRA_NODE_DP_SIZE:-2}
 
 # L1 smoke (test-ready.yml): SKIP_LM_EVAL=true and NUM_SANITY_REQUESTS=1.
 # L3 / a local run: 20 sanity requests, then full GSM8K.
 NUM_SANITY_REQUESTS=${NUM_SANITY_REQUESTS:-20}
 SKIP_LM_EVAL=${SKIP_LM_EVAL:-false}
+STARTUP_TIMEOUT=${STARTUP_TIMEOUT:-300}
 
 # Port configuration
 PREFILL_BASE_PORT=${PREFILL_BASE_PORT:-8100}
@@ -98,7 +99,7 @@ trap cleanup_instances EXIT SIGINT SIGTERM
 
 wait_for_server() {
   local port=$1
-  local max_timeout=${2:-300}   # 5 minutes maximum
+  local max_timeout=${2:-$STARTUP_TIMEOUT}
   echo "Waiting for server on port ${port} (max: ${max_timeout}s)..."
 
   local start_time=$(date +%s)

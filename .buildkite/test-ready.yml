@@ -105,11 +105,11 @@ steps:
           queue: "medium_cpu_queue_premerge"
 
   # ============================================================================
-  # L1 P/D smoke — one /v1/completions on EKS l4-k8s (4x L4).
+  # L1 P/D smoke — one /v1/completions on EKS l4-k8s (2x L4, DP1 per role).
   # /health and /v1/models run inside test_pd_accuracy.py.
   # Full GSM8K is test-nightly.yml.
   # ============================================================================
-  - label: ":satellite: P/D Disaggregation Smoke (4 GPUs)"
+  - label: ":satellite: P/D Disaggregation Smoke (2 GPUs)"
     key: "pd-disagg-smoke"
     # image-build is skipped when ROCM_ONLY=1. A skipped dependency is treated
     # as satisfied, so this smoke must use the same condition or it will pull
@@ -124,10 +124,12 @@ steps:
       - .buildkite/scripts/install_packages.sh
       - tests/python/e2e/pd_disagg_vllm/run_accuracy_test.sh
       - tests/python/e2e/pd_disagg_vllm/test_pd_accuracy.py
-    mirror_hardwares: l4_4
+    mirror_hardwares: l4_2
     # vLLM, NIXL, lm-eval, and vllm-router are on PATH in the CI image.
     # L1 smoke: /health, /v1/models, and one completion. Not full GSM8K.
     env:
+      INTRA_NODE_DP_SIZE: "1"
+      STARTUP_TIMEOUT: "900"
       SKIP_LM_EVAL: "true"
       NUM_SANITY_REQUESTS: "1"
     command: cd tests/python/e2e/pd_disagg_vllm && bash ./run_accuracy_test.sh
@@ -188,7 +190,7 @@ steps:
       - "/tmp/kv-aware-hybrid/**/cache_layout.json"
 
   # L1 Rust gRPC P/D smoke returns 400 for /v1/completions; use chat.
-  - label: ":satellite: gRPC P/D Disaggregation Smoke (4 GPUs)"
+  - label: ":satellite: gRPC P/D Disaggregation Smoke (2 GPUs)"
     key: "grpc-pd-disagg-smoke"
     if: build.env("ROCM_ONLY") != "1"
     timeout_in_minutes: 60
@@ -208,14 +210,11 @@ steps:
       - tests/python/integration/test_grpc_pd_disagg.py
       - tests/python/e2e/pd_disagg_vllm/run_grpc_pd_accuracy_test.sh
       - tests/python/e2e/pd_disagg_vllm/test_grpc_pd_chat.py
-    mirror_hardwares: l4_4
+    mirror_hardwares: l4_2
     # vLLM 0.30.0, NIXL, lm-eval, and vllm-router are in the CI image.
     env:
-      RUN_LM_EVAL: "0"
-      NUM_REQUESTS: "4"
-      NUM_STREAMING_REQUESTS: "1"
       LOG_DIR: "/tmp/vllm-router-grpc-pd"
-    command: pytest tests/python/integration/test_grpc_pd_disagg.py -v -m "ready and L4 and cards_4"
+    command: pytest tests/python/integration/test_grpc_pd_disagg.py -v -m "ready and L4 and cards_2"
     depends_on:
       - "upload-ready-pipeline"
       - "image-build"
