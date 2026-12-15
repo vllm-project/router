@@ -116,6 +116,12 @@ steps:
     # an image that was never pushed.
     if: build.env("ROCM_ONLY") != "1"
     timeout_in_minutes: 60
+    source_file_dependencies:
+      - src/
+      - wit/
+      - docker/Dockerfile.ci
+      - tests/python/e2e/pd_disagg_vllm/run_accuracy_test.sh
+      - tests/python/e2e/pd_disagg_vllm/test_pd_accuracy.py
     mirror_hardwares: l4_4
     # vLLM, NIXL, lm-eval, and vllm-router are on PATH in the CI image.
     # L1 smoke: /health, /v1/models, and one completion. Not full GSM8K.
@@ -184,6 +190,18 @@ steps:
     key: "grpc-pd-disagg-smoke"
     if: build.env("ROCM_ONLY") != "1"
     timeout_in_minutes: 60
+    source_file_dependencies:
+      - src/
+      - wit/
+      - docker/Dockerfile.ci
+      - pytest.ini
+      - conftest.py
+      - tests/python/conftest.py
+      - tests/python/helpers/
+      - tests/python/integration/conftest.py
+      - tests/python/integration/test_grpc_pd_disagg.py
+      - tests/python/e2e/pd_disagg_vllm/run_grpc_pd_accuracy_test.sh
+      - tests/python/e2e/pd_disagg_vllm/test_grpc_pd_chat.py
     mirror_hardwares: l4_4
     # vLLM 0.30.0, NIXL, lm-eval, and vllm-router are in the CI image.
     env:

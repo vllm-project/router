@@ -49,14 +49,18 @@ to `merge-test` and merge-queue L2 uploads. Default-branch push L2 uploads
 remain enabled.
 `test-merge.yml` has no per-job `if`. In `test-ready.yml` and `test-nightly.yml`, a job whose gate is narrower than the upload keeps its own `if`.
 
-The ready uploader can omit jobs with `source_file_dependencies` when no
-changed path matches. Entries are exact file paths or directory prefixes ending
-in `/`. The single-H100 hybrid KV-aware smoke matches the KV index, routing
-policies, worker and backend code, Router configuration and entry points, the
-vLLM/CUDA runtime defined in `docker/Dockerfile.ci`, and the hybrid test harness.
-Changes limited to Buildkite configuration or scripts, `.cargo/`, `Cargo.toml`,
-`Cargo.lock`, `pytest.ini`, standalone Rust integration tests, or Python unit
-tests skip this H100 job. An empty or unresolved PR diff keeps all jobs eligible.
+The ready and nightly uploaders can omit PR jobs with `source_file_dependencies`
+when no changed path matches. Entries are exact file paths or directory prefixes
+ending in `/`. The single-H100 hybrid KV-aware smoke matches the KV index,
+routing policies, worker and backend code, Router configuration and entry points,
+the vLLM/CUDA runtime defined in `docker/Dockerfile.ci`, and the hybrid test harness.
+All six 4× L4 jobs match Router source, the CI image, and their respective
+HTTP P/D, gRPC P/D, or router policy test files and helpers. Changes limited
+to `.buildkite/`, `.cargo/`, `Cargo.toml`, or `Cargo.lock` skip both the H100
+smoke and the six 4× L4 jobs. Changes limited to `pytest.ini`, standalone Rust
+integration tests, or Python unit tests also skip the H100 smoke. Scheduled
+builds, `NIGHTLY=1` builds, and builds with an empty or unresolved PR diff keep
+all jobs eligible.
 
 GPU machine presets are in [`ci_mirror_hardwares.yml`](ci_mirror_hardwares.yml).
 A step names one with `mirror_hardwares`. `scripts/upload_pipeline.py` expands
