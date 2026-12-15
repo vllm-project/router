@@ -366,6 +366,12 @@ struct CliArgs {
     #[arg(long, default_value_t = vllm_router_rs::server::DEFAULT_POOL_IDLE_TIMEOUT_SECS)]
     pool_idle_timeout_secs: u64,
 
+    /// `listen(2)` backlog of the client-facing socket: how many completed
+    /// connections can wait to be accepted. The kernel caps it at
+    /// net.core.somaxconn. Raise it for clients that open many connections at once
+    #[arg(long, default_value_t = vllm_router_rs::server::DEFAULT_LISTEN_BACKLOG, value_parser = clap::value_parser!(u32).range(1..=2_147_483_647))]
+    listen_backlog: u32,
+
     /// Maximum number of concurrent requests allowed
     #[arg(long, default_value_t = 32768)]
     max_concurrent_requests: usize,
@@ -782,6 +788,7 @@ impl CliArgs {
             prometheus_config,
             request_timeout_secs: self.request_timeout_secs,
             pool_idle_timeout_secs: self.pool_idle_timeout_secs,
+            listen_backlog: self.listen_backlog,
             request_id_headers: if self.request_id_headers.is_empty() {
                 None
             } else {
@@ -905,6 +912,33 @@ Provide --worker-urls or PD flags as usual.",
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_listen_backlog_default_and_range() {
+        let parse = |extra: &[&str]| {
+            let mut cli = vec!["vllm-router"];
+            cli.extend_from_slice(extra);
+            CliArgs::try_parse_from(cli)
+        };
+        assert_eq!(
+            parse(&[]).unwrap().listen_backlog,
+            vllm_router_rs::server::DEFAULT_LISTEN_BACKLOG
+        );
+        assert_eq!(
+            parse(&["--listen-backlog", "4096"]).unwrap().listen_backlog,
+            4096
+        );
+        // Same bounds as the Python launcher; the upper bound is i32::MAX because
+        // tokio casts the backlog to i32 before calling listen(2).
+        assert_eq!(
+            parse(&["--listen-backlog", "2147483647"])
+                .unwrap()
+                .listen_backlog,
+            2_147_483_647
+        );
+        assert!(parse(&["--listen-backlog", "0"]).is_err());
+        assert!(parse(&["--listen-backlog", "2147483648"]).is_err());
+    }
 
     #[test]
     fn cli_accepts_mooncake_v2() {
