@@ -78,6 +78,19 @@ pub(crate) mod stream_output {
 
     use tokio::sync::mpsc::UnboundedSender;
 
+    /// Where a response stream's producer enqueues chunks: a plain channel, or
+    /// the bounded HTTP relay, which counts what it holds.
+    pub(crate) trait FrameSink<T, E> {
+        /// Enqueue one chunk; false once the consumer is gone.
+        fn push(&self, item: Result<T, E>) -> bool;
+    }
+
+    impl<T, E> FrameSink<T, E> for UnboundedSender<Result<T, E>> {
+        fn push(&self, item: Result<T, E>) -> bool {
+            self.send(item).is_ok()
+        }
+    }
+
     pub(crate) struct OutputFrameProducer {
         first_output: Arc<AtomicUsize>,
         emitted: usize,
@@ -108,7 +121,7 @@ pub(crate) mod stream_output {
         /// Own both indexing and enqueueing so every emitted chunk is counted.
         pub(crate) fn send<T, E>(
             &mut self,
-            tx: &UnboundedSender<Result<T, E>>,
+            tx: &impl FrameSink<T, E>,
             chunk: T,
             has_generated_output: bool,
         ) -> bool {
@@ -121,7 +134,7 @@ pub(crate) mod stream_output {
                     Ordering::Relaxed,
                 );
             }
-            if tx.send(Ok(chunk)).is_err() {
+            if !tx.push(Ok(chunk)) {
                 return false;
             }
             self.emitted = next;
