@@ -155,7 +155,7 @@ steps:
       - "smoke-test-binary-x86_64"
     if: build.tag =~ /^v.*/
     agents:
-      queue: "cpu_queue_release"
+      queue: "small_cpu_queue_release"
 
   # ============================================================================
   # Nightly Docker Images (only when NIGHTLY=1)
