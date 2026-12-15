@@ -3,6 +3,7 @@ use super::{common_block_alignment, AlignedTailDrop, CacheGroup, DenseLookup, Gr
 use crate::kv_index::request_hash::{BlockKeyGenerator, SequenceHash};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::num::NonZeroU32;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct CacheCapabilities {
@@ -59,8 +60,20 @@ pub struct RankCapability {
     /// multiple dense groups. Groups in one batch must match the same hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dense_lookup_groups: Option<Vec<Vec<u32>>>,
+    /// Whether a P/D Prefill request drops its final token before cache lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_truncates_prompt: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_backoff: Option<PrefillBackoff>,
     pub prefix_caching: bool,
     pub groups: Vec<GroupCapability>,
+}
+
+/// How many prompt tokens Prefill leaves for Decode to recompute.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PrefillBackoff {
+    pub min_tokens: u32,
+    pub checkpoint_alignment_tokens: Option<NonZeroU32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -78,6 +91,15 @@ pub struct GroupCapability {
 }
 
 impl RankCapability {
+    pub(crate) fn reported_hash_mismatch<'a>(
+        &'a self,
+        reported: Option<&'a str>,
+    ) -> Option<(&'a str, &'a str)> {
+        let reported = reported?;
+        let expected = self.hash_algorithm.as_str();
+        (expected != reported).then_some((expected, reported))
+    }
+
     pub(crate) fn has_plain_full_attention_shape(&self) -> bool {
         self.declared_groups == Some(1)
             && self.hash_lookahead_tokens == 0
@@ -310,9 +332,10 @@ impl CacheCapabilities {
                         && group
                             .cache_role
                             .as_deref()
-                            .is_none_or(|role| role == "sparse") =>
+                            .is_none_or(|role| matches!(role, "sparse" | "indexer")) =>
                 {
-                    // A compressed group names the tokens one state covers.
+                    // Sparse MLA and its persistent indexer use the same
+                    // full-prefix lookup with an explicit token-to-state ratio.
                     match group.tokens_per_state.as_deref() {
                         // Declared but malformed: the engine would not honor
                         // this shape, so the layout is refused.
@@ -323,8 +346,8 @@ impl CacheCapabilities {
                                 .ok_or("unsupported compressed attention group")?;
                             GroupRule::CompressedFullAttention { tokens_per_state }
                         }
-                        None if group.cache_role.as_deref() == Some("sparse") => {
-                            return Err("sparse MLA group must declare tokens_per_state");
+                        None if group.cache_role.is_some() => {
+                            return Err("MLA cache role requires tokens_per_state");
                         }
                         None => GroupRule::FullAttention,
                     }

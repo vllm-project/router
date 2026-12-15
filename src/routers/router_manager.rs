@@ -23,6 +23,7 @@ use axum::{
     extract::Request,
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
+    Json,
 };
 use dashmap::DashMap;
 use std::sync::Arc;
@@ -642,21 +643,26 @@ impl RouterTrait for RouterManager {
 
     /// Get available models - query from worker registry
     async fn get_models(&self, _req: Request<Body>) -> Response {
-        // Get models from worker registry
         let models = self.worker_registry.get_models();
 
-        if models.is_empty() {
-            (StatusCode::SERVICE_UNAVAILABLE, "No models available").into_response()
-        } else {
-            (
-                StatusCode::OK,
+        let data: Vec<serde_json::Value> = models
+            .into_iter()
+            .map(|model_id| {
                 serde_json::json!({
-                    "models": models
+                    "id": model_id,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "vllm",
                 })
-                .to_string(),
-            )
-                .into_response()
-        }
+            })
+            .collect();
+
+        let body = serde_json::json!({
+            "object": "list",
+            "data": data,
+        });
+
+        (StatusCode::OK, Json(body)).into_response()
     }
 
     /// Get model information
@@ -1018,6 +1024,8 @@ impl std::fmt::Debug for RouterManager {
 mod tests {
     use super::*;
     use crate::config::PolicyConfig;
+    use crate::core::BasicWorker;
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
@@ -1081,5 +1089,62 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    fn manager_with_models(models: &[&str]) -> RouterManager {
+        let registry = Arc::new(WorkerRegistry::new());
+        for model in models {
+            registry.register(Arc::new(
+                BasicWorker::new(format!("http://{model}:8000"), WorkerType::Regular)
+                    .with_labels(HashMap::from([("model_id".to_string(), model.to_string())])),
+            ));
+        }
+        RouterManager::new(
+            RouterConfig::default(),
+            reqwest::Client::new(),
+            registry,
+            Arc::new(crate::policies::PolicyRegistry::new(
+                PolicyConfig::RoundRobin,
+            )),
+        )
+    }
+
+    async fn get_models_json(manager: &RouterManager) -> serde_json::Value {
+        let response = manager.get_models(Request::new(Body::empty())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn get_models_returns_openai_model_list() {
+        let manager = manager_with_models(&["model-a", "model-b"]);
+        let mut body = get_models_json(&manager).await;
+        body["data"]
+            .as_array_mut()
+            .unwrap()
+            .sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "object": "list",
+                "data": [
+                    {"id": "model-a", "object": "model", "created": 0, "owned_by": "vllm"},
+                    {"id": "model-b", "object": "model", "created": 0, "owned_by": "vllm"},
+                ],
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn get_models_returns_empty_list_without_workers() {
+        let manager = manager_with_models(&[]);
+        assert_eq!(
+            get_models_json(&manager).await,
+            serde_json::json!({"object": "list", "data": []})
+        );
     }
 }
