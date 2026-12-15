@@ -42,10 +42,14 @@ use crate::protocols::spec::{
     GrpcRequestRef, InferenceGenerateRequest, RerankRequest, RerankResponse, RerankResult,
     ResponsesRequest,
 };
-use crate::request_identity::{resolve_affinity_identity, IdentityFields};
+use crate::request_identity::{
+    read_nonempty_header, resolve_affinity_identity, scoped_program_id, IdentityFields,
+    IdentitySource, StableIdentity, GENERIC_SESSION_HEADER, MAX_IDENTITY_COMPONENT_BYTES,
+};
 use crate::routers::header_utils;
 use crate::routers::http::dp_utils;
 use crate::routers::{RouterTrait, WorkerManagement};
+use crate::session_affinity::pin_key;
 use crate::token_estimator::{MomentumTokenEstimator, TokenEstimateScope};
 use axum::body::to_bytes;
 use axum::{
@@ -324,6 +328,34 @@ struct TypedDispatch<'a> {
     prepared: Option<crate::backend::PreparedRequest>,
     /// Body to forward instead of `typed_req` (usage-injected HTTP stream).
     request_body: Option<serde_json::Value>,
+}
+
+struct SessionKeys {
+    key: String,
+    parent: Option<String>,
+}
+
+impl SessionKeys {
+    fn new(identity: &StableIdentity, model: &str, headers: Option<&HeaderMap>) -> Self {
+        let key_for = |id: &str| pin_key(identity.source.as_str(), id, model);
+        let parent = headers.and_then(|headers| {
+            let id = read_nonempty_header(headers, "x-dynamo-parent-session-id").ok()??;
+            let child = read_nonempty_header(headers, GENERIC_SESSION_HEADER).ok()??;
+            if identity.source != IdentitySource::FrameworkHeader
+                || identity.agent_id.is_some()
+                || identity.session_id.as_deref() != Some(&child)
+                || id == child
+            {
+                return None;
+            }
+            let program = scoped_program_id(&id, None);
+            (program.len() <= MAX_IDENTITY_COMPONENT_BYTES).then(|| key_for(&program))
+        });
+        Self {
+            key: key_for(&identity.program_id),
+            parent,
+        }
+    }
 }
 
 struct SelectedWorker {
@@ -1792,7 +1824,7 @@ impl Router {
     fn select_with_session_affinity(
         affinity: &crate::session_affinity::SessionAffinity,
         policy: &dyn LoadBalancingPolicy,
-        session_key: Option<&str>,
+        session_key: Option<&SessionKeys>,
         available: &[Arc<dyn Worker>],
         excluded: &[String],
         text: Option<&str>,
@@ -1802,8 +1834,15 @@ impl Router {
         lora_name: Option<&str>,
         cache_salt: Option<&str>,
     ) -> Option<Arc<dyn Worker>> {
+        if policy.ranks_by_load() && excluded.is_empty() {
+            if let Some(idx) = session_key.and_then(|keys| {
+                affinity.try_bind_child(&keys.key, keys.parent.as_deref()?, available)
+            }) {
+                return Some(available[idx].clone());
+            }
+        }
         let (idx, outcome) = affinity.route(
-            session_key,
+            session_key.map(|keys| keys.key.as_str()),
             available,
             excluded,
             policy.ranks_by_load(),
@@ -1842,7 +1881,7 @@ impl Router {
         cache_salt: Option<&str>,
         affinity_key: Option<&AffinityKey>,
         excluded_workers: &[String],
-        session_key: Option<&str>,
+        session_key: Option<&SessionKeys>,
     ) -> Option<SelectedWorker> {
         if available.is_empty() {
             return None;
@@ -2169,13 +2208,7 @@ impl Router {
         let session_key = affinity_identity
             .as_ref()
             .filter(|_| wants_session_key)
-            .map(|identity| {
-                crate::session_affinity::pin_key(
-                    identity.source.as_str(),
-                    &identity.program_id,
-                    model_id.unwrap_or(""),
-                )
-            });
+            .map(|identity| SessionKeys::new(identity, model_id.unwrap_or(""), headers));
         let affinity_key = affinity_identity.filter(|_| wants_kv_key).map(|identity| {
             AffinityKey::from_identity(
                 identity,
@@ -2346,7 +2379,7 @@ impl Router {
                         cache_salt,
                         affinity_key.as_ref(),
                         &excluded_workers,
-                        session_key.as_deref(),
+                        session_key.as_ref(),
                     )
                 };
                 let SelectedWorker { worker, kv_receipt } = match selected_worker {
@@ -3976,18 +4009,14 @@ impl RouterTrait for Router {
         } else if self.policy_registry.session_affinity().is_enabled()
             && crate::session_affinity::SessionAffinity::applies(policy.name())
         {
-            let session_key = affinity_identity.as_ref().map(|identity| {
-                crate::session_affinity::pin_key(
-                    identity.source.as_str(),
-                    &identity.program_id,
-                    routing_model.unwrap_or(""),
-                )
-            });
+            let session_key = affinity_identity
+                .as_ref()
+                .map(|identity| SessionKeys::new(identity, routing_model.unwrap_or(""), headers));
             let request_headers = Self::headers_to_request_headers(headers);
             Self::select_with_session_affinity(
                 &self.policy_registry.session_affinity(),
                 policy.as_ref(),
-                session_key.as_deref(),
+                session_key.as_ref(),
                 &workers,
                 &[],
                 request_text.as_deref(),
@@ -9118,6 +9147,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn least_load_inherits_a_parent_pin_on_both_http_paths() {
+        let (a, _, server_a) = spawn_chat_worker(StatusCode::OK).await;
+        let (b, _, server_b) = spawn_chat_worker(StatusCode::OK).await;
+        let (router, ctx) = start_router(
+            crate::config::RouterConfig {
+                policy: crate::config::PolicyConfig::LeastLoad,
+                ..hard_round_robin_config()
+            },
+            vec![a.clone(), b.clone()],
+        )
+        .await;
+        let request = chat_request();
+        let path = "/v1/chat/completions";
+        for typed in [true, false] {
+            for (session, expected) in [("parent", [0, 1]), ("child", [0, 2]), ("sibling", [1, 2])]
+            {
+                let mut headers = session_header(session);
+                if session != "parent" {
+                    headers.insert("x-dynamo-parent-session-id", "parent".parse().unwrap());
+                }
+                let response = if typed {
+                    router
+                        .route_typed_request(Some(&headers), &request, path, None)
+                        .await
+                } else {
+                    router
+                        .route_transparent(
+                            Some(&headers),
+                            path,
+                            &Method::POST,
+                            serde_json::to_value(&request).unwrap(),
+                        )
+                        .await
+                };
+                assert_eq!(response.status(), StatusCode::OK);
+                let mut counts = [pins_on(&router, &ctx, &a), pins_on(&router, &ctx, &b)];
+                counts.sort();
+                assert_eq!(counts, expected);
+            }
+            for session in ["parent", "child", "sibling"] {
+                ctx.policy_registry.finish_session(session);
+            }
+        }
+        server_a.abort();
+        server_b.abort();
+    }
+
+    #[tokio::test]
     async fn typed_path_keeps_one_session_on_one_worker() {
         let (first_url, first_hits, first_server) = spawn_chat_worker(StatusCode::OK).await;
         let (second_url, second_hits, second_server) = spawn_chat_worker(StatusCode::OK).await;
@@ -9242,7 +9319,10 @@ mod tests {
             Router::select_with_session_affinity(
                 &affinity,
                 &policy,
-                Some(key),
+                Some(&SessionKeys {
+                    key: key.into(),
+                    parent: None,
+                }),
                 &workers,
                 &[],
                 None,
