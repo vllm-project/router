@@ -117,6 +117,8 @@ steps:
           - src/
           - wit/
           - docker/Dockerfile.ci
+          - .buildkite/ci_apt_packages.conf
+          - .buildkite/scripts/install_packages.sh
           - tests/python/e2e/pd_disagg_vllm/run_accuracy_test.sh
           - tests/python/e2e/pd_disagg_vllm/test_pd_accuracy.py
           - tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py
@@ -140,7 +142,11 @@ steps:
         source_file_dependencies:
           - src/
           - wit/
+          - Cargo.toml
+          - Cargo.lock
           - docker/Dockerfile.ci
+          - .buildkite/ci_apt_packages.conf
+          - .buildkite/scripts/install_packages.sh
           - pytest.ini
           - conftest.py
           - tests/python/conftest.py
@@ -204,7 +210,11 @@ steps:
         source_file_dependencies: &router_policy_dependencies
           - src/
           - wit/
+          - Cargo.toml
+          - Cargo.lock
           - docker/Dockerfile.ci
+          - .buildkite/ci_apt_packages.conf
+          - .buildkite/scripts/install_packages.sh
           - pytest.ini
           - conftest.py
           - tests/python/conftest.py

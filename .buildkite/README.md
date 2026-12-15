@@ -54,13 +54,17 @@ when no changed path matches. Entries are exact file paths or directory prefixes
 ending in `/`. The single-H100 hybrid KV-aware smoke matches the KV index,
 routing policies, worker and backend code, Router configuration and entry points,
 the vLLM/CUDA runtime defined in `docker/Dockerfile.ci`, and the hybrid test harness.
-All six 4× L4 jobs match Router source, the CI image, and their respective
-HTTP P/D, gRPC P/D, or router policy test files and helpers. Changes limited
-to `.buildkite/`, `.cargo/`, `Cargo.toml`, or `Cargo.lock` skip both the H100
-smoke and the six 4× L4 jobs. Changes limited to `pytest.ini`, standalone Rust
-integration tests, or Python unit tests also skip the H100 smoke. Scheduled
-builds, `NIGHTLY=1` builds, and builds with an empty or unresolved PR diff keep
-all jobs eligible.
+All six 4× L4 jobs match Router source, the CI image inputs, and their
+respective test files and helpers. The L4 image inputs include
+`docker/Dockerfile.ci`, `.buildkite/ci_apt_packages.conf`, and
+`.buildkite/scripts/install_packages.sh`. The gRPC P/D and router policy jobs
+also match `Cargo.toml` and `Cargo.lock` to cover protocol dependency changes. Other
+Buildkite files and `.cargo/` do not trigger these L4 jobs on their own.
+
+Changes limited to `.buildkite/`, `.cargo/`, `Cargo.toml`, `Cargo.lock`,
+`pytest.ini`, standalone Rust integration tests, or Python unit tests skip the
+H100 smoke. Scheduled builds, `NIGHTLY=1` builds, and builds with an empty or
+unresolved PR diff keep all jobs eligible.
 
 GPU machine presets are in [`ci_mirror_hardwares.yml`](ci_mirror_hardwares.yml).
 A step names one with `mirror_hardwares`. `scripts/upload_pipeline.py` expands

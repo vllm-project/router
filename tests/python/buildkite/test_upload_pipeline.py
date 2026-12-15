@@ -12,7 +12,8 @@ ROOT = Path(__file__).parents[3]
 HTTP_PD_JOBS = {"pd-disagg-smoke", "pd-disagg-test"}
 GRPC_PD_JOBS = {"grpc-pd-disagg-smoke", "grpc-pd-disagg-test"}
 ROUTER_POLICY_JOBS = {"router-policy-perf-e2e", "router-policy-pd-disagg-perf-e2e"}
-L4_JOBS = HTTP_PD_JOBS | GRPC_PD_JOBS | ROUTER_POLICY_JOBS
+PYTEST_L4_JOBS = GRPC_PD_JOBS | ROUTER_POLICY_JOBS
+L4_JOBS = HTTP_PD_JOBS | PYTEST_L4_JOBS
 H100_JOB = "kv-aware-hybrid-smoke"
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
@@ -130,12 +131,24 @@ def test_ready_upload_filters_h100(changed_files, expect_h100, upload_test_steps
     [
         pytest.param(None, L4_JOBS, id="unavailable-diff"),
         pytest.param(["src/tokenizer/cache.rs"], L4_JOBS, id="router-source"),
+        pytest.param(["wit/router-middleware.wit"], L4_JOBS, id="wasm-interface"),
         pytest.param(["docker/Dockerfile.ci"], L4_JOBS, id="ci-image"),
+        pytest.param(
+            [".buildkite/ci_apt_packages.conf"], L4_JOBS, id="ci-apt-packages"
+        ),
+        pytest.param(
+            [".buildkite/scripts/install_packages.sh"], L4_JOBS, id="ci-image-install"
+        ),
         pytest.param([".cargo/config.toml"], set(), id="cargo-config"),
-        pytest.param(["Cargo.toml"], set(), id="cargo-manifest"),
-        pytest.param(["Cargo.lock"], set(), id="cargo-lock"),
+        pytest.param(["Cargo.toml"], PYTEST_L4_JOBS, id="cargo-manifest"),
+        pytest.param(["Cargo.lock"], PYTEST_L4_JOBS, id="cargo-lock"),
         pytest.param([".buildkite/ci_mirror_hardwares.yml"], set(), id="ci-hardware"),
         pytest.param([".buildkite/test-ready.yml"], set(), id="ci-pipeline"),
+        pytest.param(["pytest.ini"], PYTEST_L4_JOBS, id="pytest-config"),
+        pytest.param(["conftest.py"], PYTEST_L4_JOBS, id="pytest-bootstrap"),
+        pytest.param(
+            ["tests/python/helpers/mark.py"], PYTEST_L4_JOBS, id="hardware-marks"
+        ),
         pytest.param(
             ["tests/python/e2e/pd_disagg_vllm/run_accuracy_test.sh"],
             HTTP_PD_JOBS,
@@ -183,6 +196,19 @@ def test_pr_upload_filters_l4_jobs(
     assert selected_l4_jobs == expected_l4_jobs
 
 
+@pytest.mark.parametrize(
+    "name", ["test-ready.yml", "test-merge.yml", "test-nightly.yml"]
+)
+def test_source_file_dependency_paths_exist(name):
+    pipeline = ROOT / ".buildkite" / name
+    source = yaml.safe_load(pipeline.read_text(encoding="utf-8"))
+    for step in _leaf_steps(source["steps"]):
+        for dependency in step.get("source_file_dependencies", []):
+            path = ROOT / dependency
+            exists = path.is_dir() if dependency.endswith("/") else path.is_file()
+            assert exists, f"{name}: {step.get('key')} lists missing {dependency}"
+
+
 @pytest.mark.parametrize("dependencies", [None, [], [""], ["  "], "src/", [123]])
 def test_render_rejects_invalid_source_file_dependencies(
     dependencies, tmp_path, upload_pipeline
@@ -221,6 +247,28 @@ def test_filter_flag_logs_when_build_is_not_a_pr(monkeypatch, capsys, upload_pip
     captured = capsys.readouterr()
     assert "Skipping PR path filtering for a non-PR build." in captured.err
     assert yaml.safe_load(captured.out) == yaml.safe_load(upload_pipeline.render(path))
+
+
+@pytest.mark.parametrize(
+    ("env_name", "env_value"), [("NIGHTLY", "1"), ("BUILDKITE_SOURCE", "schedule")]
+)
+def test_nightly_bypasses_pr_filtering(
+    env_name, env_value, monkeypatch, capsys, upload_pipeline
+):
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "639")
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST_BASE_BRANCH", "main")
+    monkeypatch.setenv("NIGHTLY", "0")
+    monkeypatch.setenv("BUILDKITE_SOURCE", "webhook")
+    monkeypatch.setenv(env_name, env_value)
+    monkeypatch.setattr(
+        upload_pipeline.subprocess,
+        "check_output",
+        lambda *args, **kwargs: pytest.fail("nightly must bypass Git diff resolution"),
+    )
+    path = ROOT / ".buildkite/test-nightly.yml"
+
+    assert upload_pipeline.main(["--filter-pr-changes", str(path)]) == 0
+    assert capsys.readouterr().out == upload_pipeline.render(path)
 
 
 @pytest.mark.parametrize(
