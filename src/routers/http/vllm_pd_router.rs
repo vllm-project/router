@@ -6754,6 +6754,7 @@ mod tests {
             d: Arc<Semaphore>,
             entered: mpsc::UnboundedSender<&'static str>,
             discovered: bool,
+            mooncake_overlap: bool,
         }
         async fn prefill(
             State(gates): State<Gates>,
@@ -6784,26 +6785,17 @@ mod tests {
                 .get("stream")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if body["prompt"] == "decode-client-error" {
+            // Only Mooncake returns a failed leg while its peer is blocked.
+            if streaming || gates.mooncake_overlap {
                 gates.entered.send("D").unwrap();
                 gates.d.acquire().await.unwrap().forget();
-                return StatusCode::BAD_REQUEST.into_response();
             }
-            if matches!(
-                body["prompt"].as_str(),
-                Some("prefill-client-error" | "malformed-prefill")
-            ) && body["kv_transfer_params"]["transfer_id"]
-                .as_str()
-                .is_some_and(|id| id.starts_with("xfer-"))
-            {
-                gates.entered.send("D").unwrap();
-                gates.d.acquire().await.unwrap().forget();
+            if body["prompt"] == "decode-client-error" {
+                return StatusCode::BAD_REQUEST.into_response();
             }
             if !streaming {
                 return Json(json!({"choices":[]})).into_response();
             }
-            gates.entered.send("D").unwrap();
-            gates.d.acquire().await.unwrap().forget();
             let stream = futures_util::stream::once(async {
                 Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"data: chunk\n\n"))
             });
@@ -6826,11 +6818,13 @@ mod tests {
             (true, true, KvConnector::MoriIO),
         ] {
             let (entered, mut events) = mpsc::unbounded_channel();
+            let mooncake_overlap = concurrent && connector == KvConnector::Mooncake;
             let gates = Gates {
                 p: Arc::new(Semaphore::new(0)),
                 d: Arc::new(Semaphore::new(0)),
                 entered,
                 discovered,
+                mooncake_overlap,
             };
             let app = Router::new()
                 .route(
@@ -6874,7 +6868,7 @@ mod tests {
                 crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
                     .unwrap(),
             );
-            if concurrent && connector == KvConnector::Mooncake {
+            if mooncake_overlap {
                 ctx.policy_registry
                     .set_decode_policy(Arc::new(crate::policies::RoundRobinPolicy::new()));
             }
@@ -7024,7 +7018,6 @@ mod tests {
             drop(response); // Covers the never-polled response-body path.
             assert!(router.pd_router.pd_load.snapshot().is_empty());
 
-            let mooncake_overlap = concurrent && connector == KvConnector::Mooncake;
             for (prompt, failed, status) in [
                 (
                     "prefill-client-error",
