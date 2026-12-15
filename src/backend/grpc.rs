@@ -213,7 +213,7 @@ impl GrpcStreamTask {
         self
     }
 
-    /// Resolves once the producer has queued an error frame and stopped.
+    /// Resolves when the producer reports failure, even if the body queue is full.
     /// Stays pending for a stream that finishes cleanly.
     pub(crate) fn failure(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         let outcome = self.outcome();
@@ -224,8 +224,8 @@ impl GrpcStreamTask {
         }
     }
 
-    /// Resolves once the producer stops: `true` if it queued an error frame,
-    /// `false` if it finished cleanly or was dropped.
+    /// Returns `true` when the producer reports failure and `false` when
+    /// it finishes cleanly or is dropped without reporting failure.
     pub(crate) fn outcome(&self) -> impl std::future::Future<Output = bool> + Send + 'static {
         let failed = self.failed.clone();
         async move {
@@ -552,6 +552,7 @@ impl GrpcEngineBackend {
             prompt_ids: detok_prompt_ids,
             skip_special,
             prefer_worker_text: requires_worker_output_text(request),
+            include_reasoning: request.include_reasoning,
             include_usage: request
                 .stream_options
                 .as_ref()
@@ -590,6 +591,7 @@ struct ChatReply {
     prompt_ids: Arc<[u32]>,
     skip_special: bool,
     prefer_worker_text: bool,
+    include_reasoning: bool,
     include_usage: bool,
     shape: ResponseShape,
     emit_token_ids: bool,
@@ -653,6 +655,7 @@ async fn stream_openai(
         prompt_ids,
         skip_special,
         prefer_worker_text,
+        include_reasoning: _,
         include_usage,
         shape,
         emit_token_ids,
@@ -877,6 +880,7 @@ async fn collect_openai(
         prompt_ids,
         skip_special,
         prefer_worker_text,
+        include_reasoning: _,
         include_usage: _,
         shape,
         emit_token_ids,

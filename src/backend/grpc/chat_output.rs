@@ -210,7 +210,9 @@ async fn collect_events(
                     if message.text().is_empty() {
                         *content = None;
                     }
-                    *reasoning = message.reasoning();
+                    if reply.include_reasoning {
+                        *reasoning = message.reasoning();
+                    }
                     let calls: Vec<_> = message
                         .tool_calls()
                         .map(|call| ToolCall {
@@ -299,7 +301,10 @@ async fn stream_events(
                     generated = true;
                     match kind {
                         AssistantBlockKind::Text => delta.content = Some(text),
-                        AssistantBlockKind::Reasoning => delta.reasoning = Some(text),
+                        AssistantBlockKind::Reasoning if reply.include_reasoning => {
+                            delta.reasoning = Some(text)
+                        }
+                        AssistantBlockKind::Reasoning => continue,
                         AssistantBlockKind::ToolCall => continue,
                     }
                 }
@@ -385,11 +390,12 @@ async fn stream_events(
             }
         }
         let line = format!("data: {}\n\n", serde_json::json!({"error": failure}));
-        let _ = producer_output_frame.send_bounded(&tx, line, false).await;
         if let Some(observer) = &reply.observer {
             observer.record_error();
         }
+        // Concurrent P/D holds the body until Prefill settles or Decode fails.
         failed_tx.send_replace(true);
+        let _ = producer_output_frame.send_bounded(&tx, line, false).await;
     });
     let mut response = Response::builder()
         .status(StatusCode::OK)
@@ -425,6 +431,7 @@ mod tests {
             prompt_ids: vec![1, 2, 3].into(),
             skip_special: true,
             prefer_worker_text: true,
+            include_reasoning: true,
             include_usage: true,
             shape: ResponseShape::Chat,
             emit_token_ids: false,
@@ -440,6 +447,24 @@ mod tests {
             },
             observer,
         }
+    }
+
+    #[tokio::test]
+    async fn full_body_queue_does_not_delay_decode_failure() {
+        // EOF without Done fails while concurrent P/D still holds the body.
+        let events = futures_util::stream::iter((0..FRAME_CAPACITY).map(|_| {
+            Ok(ChatEvent::BlockDelta {
+                index: 0,
+                kind: AssistantBlockKind::Text,
+                delta: "x".into(),
+                token_count: Some(1),
+            })
+        }));
+        let response = stream_events(events.boxed(), test_reply(None)).await;
+        let task = response.extensions().get::<GrpcStreamTask>().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task.failure())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

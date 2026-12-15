@@ -144,6 +144,49 @@ async fn collected_tools_reasoning_reuse_cache_and_fresh_attempt_state() {
 }
 
 #[tokio::test]
+async fn hidden_reasoning_keeps_tool_calls_and_usage() {
+    let model = model();
+    let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        frames: Some(frames(&model, OUTPUT)),
+        ..Default::default()
+    })
+    .await;
+    let frontend = EngineFrontend::new();
+    for stream in [false, true] {
+        let mut req = request(&model, stream);
+        req.include_reasoning = false;
+        let prepared = frontend.prepare(req).await.unwrap();
+        let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+        assert_eq!(response.status(), 200);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = std::str::from_utf8(&bytes).unwrap();
+        let mut calls = 0;
+        let mut reasoning_tokens = None;
+        for line in body
+            .lines()
+            .filter(|s| !s.is_empty() && *s != "data: [DONE]")
+        {
+            let event: Value =
+                serde_json::from_str(line.strip_prefix("data: ").unwrap_or(line)).unwrap();
+            let msg = &event["choices"][0][if stream { "delta" } else { "message" }];
+            assert!(msg["reasoning"].is_null(), "{msg}");
+            if let Some(tools) = msg["tool_calls"].as_array() {
+                calls += tools
+                    .iter()
+                    .filter(|call| call["function"]["name"].is_string())
+                    .count();
+            }
+            if event["usage"].is_object() {
+                reasoning_tokens =
+                    event["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64();
+            }
+        }
+        assert_eq!(calls, 2);
+        assert!(reasoning_tokens.unwrap() > 0);
+    }
+}
+
+#[tokio::test]
 async fn streamed_tools_have_contiguous_indices_usage_and_no_raw_markers() {
     let model = model();
     let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
