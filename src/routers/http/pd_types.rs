@@ -387,6 +387,7 @@ impl PdLoadManager {
             prefill_tokens: selection.prefill.new_prefill_tokens,
             decode_prompt_tokens: prompt,
             state: Mutex::new(AttemptState {
+                draining: None,
                 prefill: true,
                 decode: decode_state,
                 decode_endpoint,
@@ -486,6 +487,7 @@ impl PdLoadManager {
             // attempt.
             decode_prompt_tokens: None,
             state: Mutex::new(AttemptState {
+                draining: None,
                 prefill: true,
                 decode: DecodeState::Pending,
                 decode_endpoint: Some(decode),
@@ -509,6 +511,7 @@ enum DecodeState {
 
 #[derive(Debug)]
 struct AttemptState {
+    draining: Option<Stage>,
     prefill: bool,
     decode: DecodeState,
     /// Committed decode endpoint; `None` while the commitment is deferred.
@@ -738,13 +741,39 @@ impl PdAttempt {
     pub fn finish_decode(&self) {
         self.0.finish_decode();
     }
+    /// A failed response no longer owns the peer still running on the client.
+    pub(super) fn drain_peer(
+        &self,
+        stage: Stage,
+        pending: impl std::future::Future + Send + 'static,
+    ) {
+        self.0.state.lock().draining = Some(stage);
+        let attempt = self.clone();
+        tokio::spawn(async move {
+            drop(pending.await);
+            match stage {
+                Stage::Prefill => attempt.finish_prefill(),
+                Stage::Decode => attempt.finish_decode(),
+            }
+        });
+    }
+
     pub fn release(&self) {
-        self.finish_prefill();
-        self.finish_decode();
+        let draining = self.0.state.lock().draining;
+        if draining != Some(Stage::Prefill) {
+            self.finish_prefill();
+        }
+        if draining != Some(Stage::Decode) {
+            self.finish_decode();
+        }
     }
 
     pub fn track_response(self, response: axum::response::Response) -> axum::response::Response {
-        if self.0.state.lock().decode != DecodeState::Active {
+        let track_decode = {
+            let state = self.0.state.lock();
+            state.decode == DecodeState::Active && state.draining != Some(Stage::Decode)
+        };
+        if !track_decode {
             self.release();
             return response;
         }
