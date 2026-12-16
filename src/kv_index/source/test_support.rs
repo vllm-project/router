@@ -2,9 +2,12 @@
 
 use std::sync::Arc;
 
+use super::events::mooncake_store::PoolSource;
 use super::events::wire::{BlockRemoved, BlockStored, ExternalBlockHash, KVEvent, KVEventBatch};
 use crate::kv_index::storage::source_transaction::StreamPhase;
-use crate::kv_index::{CacheGroup, GroupRule, RoutableTarget, SourceBinding};
+use crate::kv_index::{
+    CacheGroup, GroupRule, PoolAccess, PoolGroup, RoutableTarget, SourceBinding,
+};
 use crate::policies::RegistrationCurrent;
 
 /// A live single-rank owner for fixtures with no supervisor lifecycle.
@@ -18,6 +21,36 @@ pub(crate) fn current_registration() -> Arc<dyn RegistrationCurrent> {
     }
 
     Arc::new(Current)
+}
+
+impl SourceBinding {
+    pub(in crate::kv_index) fn with_pool_access(mut self, source: Arc<PoolSource>) -> Self {
+        assert!(self.accepts_pool(&source.access));
+        self.pool_access
+            .get_or_insert_with(Default::default)
+            .get_mut()
+            .push(source);
+        self
+    }
+}
+
+pub(in crate::kv_index) fn full_attention_pool(
+    master: &str,
+    tenant: &str,
+    group_idx: u32,
+    chunk_tokens: u32,
+) -> PoolAccess {
+    PoolAccess {
+        data_master: master.into(),
+        backend_id: master.into(),
+        tenant_id: tenant.into(),
+        allow_mixed_media: false,
+        groups: vec![PoolGroup {
+            group_idx,
+            chunk_tokens,
+            object_prefixes: vec!["model@".into()],
+        }],
+    }
 }
 
 pub(crate) fn full_binding(target: RoutableTarget, block_size: u32) -> SourceBinding {

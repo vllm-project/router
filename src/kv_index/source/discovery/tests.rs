@@ -1,5 +1,7 @@
 #![cfg(all(test, feature = "cpu", feature = "ready"))]
 
+mod mooncake;
+
 impl LayoutWorkerProvider {
     fn is_trusted(&self) -> bool {
         self.lifecycle

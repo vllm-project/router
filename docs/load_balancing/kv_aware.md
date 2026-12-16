@@ -166,6 +166,49 @@ When one Router serves multiple transfer-compatible groups, add one `--pd-pair P
 --pd-pair 'http://p2:8000=http://d3:8000'
 ```
 
+## Mooncake Store events
+
+Add `--mooncake-store-events tcp://mooncake-master:5557` to your `kv_aware`
+Router command.
+
+- On Mooncake Master v0.3.14, [enable KV events with raw keys](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/deployment/mooncake-store-deployment-guide.md#kv-cache-event-publisher) on port `5557`. Set `--kv_events_backend_id` to the connector's `master_server_address`, such as `mooncake-master:50051`.
+- On workers using `MooncakeStoreConnector`, set `MOONCAKE_CONFIG_PATH`, leave `MC_MS_AUTO_DISC=0`, and enable the [KV layout plugin](#automatic-layout-discovery-for-hybrid-attention). Automatic setup covers base-model requests on vLLM 0.34 HTTP and native gRPC builds that report the Store layout.
+- For automatic discovery with `MultiConnector`, configure a single `MooncakeStoreConnector` as the first child.
+
+Workers without a Store layout report use `--kv-hybrid-layout layout.json` with
+`mooncake_pools`. Add this field alongside `ranks` in the worker's layout. This
+single-group example uses a 16-token chunk and one Store object per chunk.
+
+```json
+{
+  "mooncake_pools": [{
+    "namespace": null,
+    "access": {
+      "data_master": "mooncake-master:50051",
+      "backend_id": "mooncake-master:50051",
+      "tenant_id": "default",
+      "groups": [{
+        "group_idx": 0,
+        "chunk_tokens": 16,
+        "object_prefixes": ["model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0@"]
+      }]
+    }
+  }]
+}
+```
+
+Use the exact prefixes from the connector's Store keys, through the `@` before
+the hash. Include every shard prefix and an entry for each cacheable group on
+hybrid workers. Omit `namespace` for the base model, or set it to the LoRA name.
+Set `allow_mixed_media` in `access` only if the connector can restore a chunk
+from RAM and disk together.
+
+Router scores only objects it observes being stored. After a
+restart, disconnect, or event gap, it rebuilds coverage from new writes.
+Router keeps a pool's coverage for 60 seconds after detecting that its last
+worker has detached. A pool tracks up to 1,000,000 chunks, subject to the shared
+index capacity. When full, Router retains existing entries and skips new ones.
+
 ## Manual configuration
 
 Native gRPC workers with hybrid attention require a layout file. HTTP workers can also use an explicit layout. Create `layout.json` using the [layout template](#layout-template) and pass `--kv-hybrid-layout layout.json` to Router. For P/D, include each worker using `kv_aware`.
