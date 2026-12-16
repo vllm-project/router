@@ -71,6 +71,7 @@ pub struct MockVllmRs {
     /// After `hold_after` recorded requests, wait until [`HoldGate::release`].
     pub hold: Option<HoldGate>,
     pub kv_block_size: u32,
+    pub served_model_name: String,
     pub next_generate_error: Arc<Mutex<Option<Status>>>,
 }
 
@@ -135,6 +136,7 @@ impl Default for MockVllmRs {
             aborts: Arc::new(Mutex::new(Vec::new())),
             hold: None,
             kv_block_size: 0,
+            served_model_name: String::new(),
             next_generate_error: Default::default(),
         }
     }
@@ -158,11 +160,13 @@ impl MockVllmRsServer {
 
     pub async fn spawn_with_kv_event_sources(
         kv_block_size: u32,
+        served_model_name: &str,
         sources: KvEventSourcesResponse,
     ) -> Self {
         Self::spawn_with_control(
             MockVllmRs {
                 kv_block_size,
+                served_model_name: served_model_name.into(),
                 ..Default::default()
             },
             Some(sources),
@@ -438,6 +442,7 @@ macro_rules! mock_control {
             ) -> Result<Response<pb::ModelInfo>, Status> {
                 Ok(Response::new(pb::ModelInfo {
                     model_id: "mock-model".into(),
+                    served_model_name: self.served_model_name.clone(),
                     supports_token_ids_input: true,
                     ..Default::default()
                 }))

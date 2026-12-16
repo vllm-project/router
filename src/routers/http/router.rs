@@ -456,7 +456,8 @@ impl Router {
                 } => static_kv_event_sources.as_ref().clone(),
                 _ => HashMap::new(),
             };
-            let supervisor = supervisor.with_static_sources(static_sources);
+            let mut supervisor = supervisor.with_static_sources(static_sources);
+            supervisor.set_mooncake_endpoint(ctx.router_config.mooncake_store_events.clone());
             Some((supervisor, signals))
         } else {
             None
@@ -5023,6 +5024,7 @@ mod tests {
             let http_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let config = RouterConfig {
                 api_key: Some("backend-key".to_owned()),
+                mooncake_store_events: Some("tcp://127.0.0.1:5556".into()),
                 policy: PolicyConfig::KvAware {
                     router_temperature: 0.0,
                     kv_penalty_host: 0.8,
@@ -5047,6 +5049,7 @@ mod tests {
                 router.add_worker(&worker).await.unwrap();
             }
             let supervisor = router.kv_index_supervisor.as_ref().unwrap();
+            assert_eq!(supervisor.mooncake_endpoint(), Some("tcp://127.0.0.1:5556"));
             let provider = supervisor.match_provider_for_worker(&worker).unwrap();
             {
                 let requests = requests.lock();

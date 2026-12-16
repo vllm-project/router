@@ -115,6 +115,7 @@ class RouterArgs:
     # listen(2) backlog of the client-facing socket (kernel caps it at net.core.somaxconn).
     # Also last, for the same positional-binding reason as above.
     listen_backlog: int = 128
+    mooncake_store_events: Optional[str] = None
 
     # Prefill bypass configuration
     pd_bypass_d_max_tokens: Optional[int] = 2048
@@ -341,6 +342,11 @@ class RouterArgs:
             f"--{prefix}kv-hybrid-layout",
             type=str,
             help="KV cache layout JSON keyed by worker URL.",
+        )
+        parser.add_argument(
+            f"--{prefix}mooncake-store-events",
+            type=str,
+            help="Mooncake Store event publisher for KV-aware routing.",
         )
         parser.add_argument(
             f"--{prefix}kv-event-topic",

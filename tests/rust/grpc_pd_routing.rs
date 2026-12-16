@@ -850,6 +850,7 @@ async fn grpc_pd_prefill_bypass_uses_verified_decode_kv_and_retries_typed_refusa
     capabilities.nixl_pull_local_prefill = Some(true);
     let decode = MockVllmRsServer::spawn_with_kv_event_sources(
         16,
+        "mock-model",
         KvEventSourcesResponse {
             sources: vec![KvEventSource {
                 transport: "zmq".into(),

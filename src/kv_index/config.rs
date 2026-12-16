@@ -156,6 +156,7 @@ impl KvSourceOptions<'_> {
             let layout = layout.get_or_insert_with(|| crate::kv_index::CacheCapabilities {
                 schema_version: 1,
                 nixl_pull_local_prefill: None,
+                mooncake_pools: Vec::new(),
                 adapters: Vec::new(),
                 ranks: ranked
                     .clone()
