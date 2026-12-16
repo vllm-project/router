@@ -19,12 +19,14 @@ vllm-router \
 | `--health-failure-threshold` | `3` | Consecutive failures to exclude a verified worker. |
 | `--health-success-threshold` | `2` | Consecutive successes to clear a canary block. |
 
+In IGW mode, these Router health flags configure canary probes on dynamic workers, while passive `/health` checks on dynamic IGW registrations keep their default settings.
+
 ## How It Works
 
 - **Eligibility**: Runs only on regular HTTP workers with a single rank or a pinned DP rank. P/D, EPD, gRPC, external OpenAI providers, and unpinned multi-rank IGW workers are excluded.
 - **Cadence & isolation**: Waits one interval after each sweep and probes only workers idle in this Router for at least that interval (up to 4 concurrent probes Router-wide). Probes bypass admission, routing, and request metrics; overlapping user traffic takes priority and marks the probe `superseded`.
 - **Auth & redirects**: Uses only the worker's bound HTTP probe credential if configured (never falls back to the router-wide API key) and does not follow redirects.
-- **Independent health gate**: Effective readiness requires both passive `/health` and the canary gate to pass. A worker must pass one valid 1-token probe before failures can exclude it (`404`/`405`/`501` before verification backs off to `8x` the interval). Once verified, canary failures block routing independently of `/health`, and passive `200` responses alone do not clear a canary block.
+- **Independent health gate**: Effective readiness requires both passive `/health` and the canary gate to pass. A valid probe requires `usage.completion_tokens == 1` with `finish_reason` `"length"` or `"stop"` (including empty-text EOS stops that count 1 token; `0`-token responses fail). A worker must pass one valid probe before failures can exclude it (`404`/`405`/`501` before verification backs off to `8x` the interval). Once verified, canary failures block routing independently of `/health`, and passive `200` responses alone do not clear a canary block.
 
 ## Metrics
 

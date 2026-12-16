@@ -47,6 +47,11 @@ class TestListenBacklogArg:
         backlog = names.index("listen_backlog")
         assert backlog > names.index("max_concurrent_requests")
         assert backlog > names.index("prefix_preparation_timeout_ms")
+        assert (
+            names.index("worker_canary_interval_secs")
+            > names.index("mooncake_store_events")
+            > backlog
+        )
 
     @pytest.mark.parametrize("value", [0, -1, 2**31])
     def test_rejects_out_of_range_backlog(self, value):
@@ -145,25 +150,6 @@ def test_worker_canary_launcher_args(use_prefix):
     assert native_router.call_args.kwargs["worker_canary_interval_secs"] == 7
 
 
-def test_worker_canary_preserves_existing_positional_slots():
-    import dataclasses
-    import inspect
-
-    from vllm_router_rs import Router as NativeRouter
-
-    arg_names = [field.name for field in dataclasses.fields(RouterArgs)]
-    assert arg_names.index("worker_canary_interval_secs") > arg_names.index(
-        "listen_backlog"
-    )
-
-    sig_names = [
-        name for name in inspect.signature(NativeRouter).parameters if name != "self"
-    ]
-    assert sig_names.index("worker_canary_interval_secs") > sig_names.index(
-        "listen_backlog"
-    )
-
-
 class TestSessionAffinityArgs:
     def test_defaults_leave_it_off(self):
         args = parse_router_args([])
@@ -210,6 +196,11 @@ class TestSessionAffinityArgs:
         assert names.index("session_affinity_ttl_secs") > events_at
         # New options are appended, so existing positional callers keep working.
         assert names.index("listen_backlog") > events_at
+        assert (
+            names.index("worker_canary_interval_secs")
+            > names.index("mooncake_store_events")
+            > names.index("listen_backlog")
+        )
 
         from vllm_router_rs import PolicyType
 

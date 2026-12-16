@@ -446,6 +446,9 @@ async fn generate(client: &reqwest::Client, worker: &dyn Worker, timeout: Durati
     let Ok(value) = serde_json::from_slice::<Value>(&body) else {
         return ResultKind::Failed;
     };
+    // Require 1 generated token (vLLM/OpenAI-compatible engines report
+    // completion_tokens == 1 even for an immediate empty-text EOS stop;
+    // 0-token replies fail intentionally so empty/no-op responses cannot pass).
     if value.get("error").is_none_or(Value::is_null)
         && value
             .pointer("/usage/completion_tokens")
