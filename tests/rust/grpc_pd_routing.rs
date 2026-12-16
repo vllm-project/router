@@ -346,7 +346,11 @@ async fn grpc_pd_mooncake_v1_dispatches_with_bootstrap_and_cancels_both_legs() {
         ..Default::default()
     })
     .await;
-    let decode = MockVllmRsServer::spawn().await;
+    let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        reply_delay: PREFILL_DELAY,
+        ..Default::default()
+    })
+    .await;
     let router = pd_router_with_kv_sources(
         &[&prefill],
         &decode,
@@ -360,7 +364,7 @@ async fn grpc_pd_mooncake_v1_dispatches_with_bootstrap_and_cancels_both_legs() {
     bootstrap.abort();
     router.pin_test_token_ids(vec![1, 2, 3]);
 
-    disconnect_during_prefill(&router, &prefill).await;
+    disconnect_with_both_legs_active(&router, &prefill, &decode).await;
     let (p, d) = (prefill.captured(), decode.captured());
     assert_eq!((p.len(), d.len()), (1, 1));
     let pkv = p[0].kv_transfer_params.as_ref().unwrap();
@@ -369,14 +373,6 @@ async fn grpc_pd_mooncake_v1_dispatches_with_bootstrap_and_cancels_both_legs() {
     assert_eq!(pkv["transfer_id"], dkv["transfer_id"]);
     assert_eq!(dkv["remote_engine_id"], "P");
     assert_eq!(dkv["remote_bootstrap_addr"], format!("http://{addr}"));
-    assert_eq!(
-        router
-            .worker_registry()
-            .get_by_url(&decode.grpc_url)
-            .unwrap()
-            .load(),
-        0
-    );
     send_chat_ok(&router).await;
 }
 
@@ -1232,6 +1228,38 @@ async fn wait_for_cancel(server: &MockVllmRsServer, cancelled_before: usize) {
         cancelled_before + 1,
         "the RPC must be cancelled, not left waiting for its next output"
     );
+}
+
+async fn disconnect_with_both_legs_active(
+    router: &VllmPDRouter,
+    prefill: &MockVllmRsServer,
+    decode: &MockVllmRsServer,
+) {
+    let request = chat(true);
+    let mut pending = Box::pin(router.route_chat(None, &request, None));
+    let both_started = async {
+        while prefill.captured().is_empty() || decode.captured().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut pending => panic!("request finished before both RPCs were active"),
+        result = tokio::time::timeout(PREFILL_DELAY, both_started) => result.unwrap(),
+    }
+    drop(pending);
+    // P is unary. D has already returned its stream, but no output yet.
+    for (server, aborts) in [(prefill, 2), (decode, 1)] {
+        wait_for_cancel(server, 0).await;
+        wait_for_aborts(server, &server.captured()[0].request_id, aborts).await;
+        assert_eq!(
+            router
+                .worker_registry()
+                .get_by_url(&server.grpc_url)
+                .unwrap()
+                .load(),
+            0
+        );
+    }
 }
 
 /// Drops the request while P is still prefilling, as a disconnecting client
