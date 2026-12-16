@@ -182,7 +182,7 @@ impl EngineFrontend {
             && super::convert::structured_output(&request)
                 .map_err(PrepareError::Invalid)?
                 .is_some()
-            && (reasoning_ended.is_some() || !tokenized.effective_template_kwargs.is_empty())
+            && (reasoning_ended.is_some() || handle.reasoning_parser_name().is_some())
         {
             Some(super::pb::EngineReasoningGate {
                 reasoning_ended,

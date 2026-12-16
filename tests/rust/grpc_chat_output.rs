@@ -822,24 +822,28 @@ async fn constrained_chat_rejects_unversioned_worker_before_generation() {
 async fn after_reasoning_constraints_require_a_matching_worker_parser() {
     let model = model();
     let frontend = EngineFrontend::new();
-    let mut req = serde_json::to_value(request(&model, false)).unwrap();
-    req["tools"] = Value::Null;
-    req["tool_choice"] = Value::Null;
-    req["reasoning_effort"] = json!("high");
-    req["response_format"] = json!({"type":"json_object"});
-    let prepared = frontend
-        .prepare(serde_json::from_value(req).unwrap())
-        .await
-        .unwrap();
-    for parser in ["", "deepseek_r1"] {
-        let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
-            reasoning_parser: parser.into(),
-            ..Default::default()
-        })
-        .await;
-        let response = frontend.dispatch(&worker.grpc_url, prepared.clone()).await;
-        assert_eq!(response.status(), 502);
-        assert!(worker.captured().is_empty());
+    let mut auto = serde_json::to_value(request(&model, false)).unwrap();
+    auto["response_format"] = json!({"type":"json_object"});
+    let mut explicit = auto.clone();
+    explicit["tools"] = Value::Null;
+    explicit["tool_choice"] = Value::Null;
+    explicit["reasoning_effort"] = json!("high");
+    // Auto tools may still need a reasoning boundary without template kwargs.
+    for value in [auto, explicit] {
+        let prepared = frontend
+            .prepare(serde_json::from_value(value).unwrap())
+            .await
+            .unwrap();
+        for parser in ["", "deepseek_r1"] {
+            let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+                reasoning_parser: parser.into(),
+                ..Default::default()
+            })
+            .await;
+            let response = frontend.dispatch(&worker.grpc_url, prepared.clone()).await;
+            assert_eq!(response.status(), 502);
+            assert!(worker.captured().is_empty());
+        }
     }
 }
 
