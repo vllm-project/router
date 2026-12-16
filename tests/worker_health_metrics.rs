@@ -7,6 +7,7 @@ use std::sync::{
 
 use axum::{http::StatusCode, routing::get, Router};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use vllm_router_rs::config::WorkerMetricLabel;
 use vllm_router_rs::core::{
     BasicWorker, DPAwareWorker, HealthConfig, Worker, WorkerRegistry, WorkerType,
 };
@@ -44,6 +45,32 @@ fn registration_exports_current_health() {
         assert!(healthy.is_healthy());
         assert!(!unhealthy.is_healthy());
     });
+}
+
+#[test]
+fn url_labels_separate_registries_sharing_a_recorder() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let first = WorkerRegistry::with_metric_label(WorkerMetricLabel::Url);
+    let second = WorkerRegistry::with_metric_label(WorkerMetricLabel::Url);
+    let (a, b) = ("http://a:8000", "http://b:8000");
+
+    for (registry, url) in [(&first, a), (&second, b)] {
+        let worker = Arc::new(BasicWorker::new(url.into(), WorkerType::Regular));
+        registry.register(worker.clone());
+        worker.increment_load();
+        worker.record_processed_policy_decision("round_robin");
+    }
+    first.remove_by_url(a).unwrap();
+
+    let metrics = handle.render();
+    for (url, load) in [(a, 0), (b, 1)] {
+        for (name, value) in [("worker_load", load), ("processed_requests_total", 1)] {
+            let sample = format!("vllm_router_{name}{{worker=\"{url}\"}} {value}");
+            assert!(metrics.lines().any(|line| line == sample), "{metrics}");
+        }
+    }
 }
 
 #[test]

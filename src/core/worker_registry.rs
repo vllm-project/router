@@ -102,7 +102,10 @@ pub struct WorkerRegistry {
 }
 
 impl WorkerRegistry {
-    /// Create a new worker registry
+    /// Creates a registry with numeric worker slots local to this registry.
+    ///
+    /// If multiple registries share a metrics recorder, use [`Self::with_metric_label`]
+    /// with [`WorkerMetricLabel::Url`] and distinct worker URLs across registries.
     pub fn new() -> Self {
         Self::with_metric_label(WorkerMetricLabel::default())
     }

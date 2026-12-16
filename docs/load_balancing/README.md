@@ -13,6 +13,13 @@ URLs as labels for registered workers, start Router with
 `--worker-metric-label url`. In URL mode, `worker_load_slots` is empty and
 each new URL can create new time series.
 
+Each `WorkerRegistry` allocates slots starting at 0. If multiple registries
+share a metrics recorder, workers with the same slot share counters and
+overwrite each other's gauges. In this setup, create each registry with
+`WorkerRegistry::with_metric_label(WorkerMetricLabel::Url)` and use distinct
+worker URLs across registries. If you reuse a URL, use separate recorders
+to keep its metrics separate.
+
 | Metric | Other labels | Value |
 | --- | --- | --- |
 | `vllm_router_worker_load` | — | In-flight load |

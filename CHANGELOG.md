@@ -7,6 +7,8 @@
 - Eight worker and policy metric families now use reusable numeric slots in
   the `worker` label for registered workers. Use the `worker_load_slots` mapping
   from `GET /list_workers` or select `--worker-metric-label url` for URL labels.
+  Registries sharing a recorder need URL mode and distinct worker URLs to
+  keep registered workers' metrics separate.
   In URL mode, removing a worker retains its last health and circuit breaker
   state. Late decisions and outcomes from replaced or removed instances now
   use `worker="unregistered"` even in URL mode. Engine discovery and the
