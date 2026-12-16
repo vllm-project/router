@@ -136,6 +136,23 @@ impl PdWarmRemoteRuntime {
         let mut s = self.state.lock();
         Self::record_counter(self.config.warm_remote, &mut s, key);
     }
+    fn record_warm_feedback(&self, feedback: Option<&Value>, profile: &str) {
+        let Some(f) = feedback else {
+            return;
+        };
+        let external = f
+            .get("external_cached_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        self.count(if external > 0 {
+            "warm_external_read"
+        } else {
+            "warm_local_cache_hit"
+        });
+        if external > 0 {
+            self.read_outcome_in_profile(true, profile);
+        }
+    }
     pub fn diagnostics(&self) -> Value {
         let s = self.state.lock();
         json!({"protocol_revision":self.config.protocol_revision,"warm_enabled":self.config.warm_remote,"local_enabled":self.config.local_append,"automatic_ttl":self.config.automatic_ttl,"candidate_count":s.candidates.len(),"counters":s.counters,"feedback":s.feedback,"calibration_revision":self.config.calibration.as_ref().map(|c|&c.revision)})
@@ -995,20 +1012,11 @@ pub(super) async fn execute(
                 Handoff::Failed.observed();
                 return Err("P response instance epoch mismatch".into());
             }
-            if let Some(f) = value.pointer("/kv_transfer_params/pd_feedback") {
-                if route == PdPath::WarmRemote {
-                    if let Some(external) = f.get("external_cached_tokens").and_then(Value::as_u64)
-                    {
-                        warm_remote.count(if external > 0 {
-                            "warm_external_read"
-                        } else {
-                            "warm_local_cache_hit"
-                        });
-                        if external > 0 {
-                            warm_remote.read_outcome_in_profile(true, &de.profile);
-                        }
-                    }
-                }
+            if route == PdPath::WarmRemote {
+                warm_remote.record_warm_feedback(
+                    value.pointer("/kv_transfer_params/pd_feedback"),
+                    &de.profile,
+                );
             }
             let mut params = value["kv_transfer_params"].clone();
             params["do_remote_prefill"] = json!(true);
@@ -1847,6 +1855,32 @@ mod tests {
             "{scrape}"
         );
         assert!(!scrape.contains(r#"result="invalidated""#), "{scrape}");
+    }
+
+    #[test]
+    fn warm_feedback_defaults_missing_external_tokens_to_miss_and_omits_absent_feedback() {
+        let (mut runtime, _) = runtime_with_candidate();
+        runtime.config.warm_remote = true;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            runtime.record_warm_feedback(None, "p");
+            runtime.record_warm_feedback(Some(&json!({"local_cached_tokens": 4})), "p");
+            runtime.record_warm_feedback(Some(&json!({"external_cached_tokens": 0})), "p");
+            runtime.record_warm_feedback(Some(&json!({"external_cached_tokens": 3})), "p");
+        });
+        let scrape = recorder.handle().render();
+        assert!(
+            scrape
+                .lines()
+                .any(|line| line == r#"vllm_router_warm_remote_total{result="miss"} 2"#),
+            "{scrape}"
+        );
+        assert!(
+            scrape
+                .lines()
+                .any(|line| line == r#"vllm_router_warm_remote_total{result="hit"} 1"#),
+            "{scrape}"
+        );
     }
 
     #[test]

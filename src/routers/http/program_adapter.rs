@@ -246,6 +246,37 @@ pub(super) struct SseUsageStripper {
 }
 
 impl SseUsageStripper {
+    /// Classifies a non-blank SSE line with the shared `classify_terminal_usage_frame`
+    /// predicate so stripping and metrics observation agree on every frame shape.
+    /// Returns `true` when the line is a usage-only frame that should be stripped.
+    fn process_line(&mut self, line: &[u8]) -> bool {
+        use super::response_metrics::{classify_terminal_usage_frame, TerminalUsageFrame};
+
+        let data = sse_data(line);
+        let value = data.and_then(|data| serde_json::from_slice::<Value>(data).ok());
+        let frame = value.as_ref().map(classify_terminal_usage_frame);
+        if !self.saw_done {
+            if data == Some(b"[DONE]".as_slice()) {
+                self.saw_done = true;
+                self.usage_candidate = None;
+            } else if let Some(frame) = frame {
+                match frame {
+                    TerminalUsageFrame::UsageOnly(usage) => {
+                        self.usage_candidate = Some(usage);
+                    }
+                    TerminalUsageFrame::NonEmptyChoices => {
+                        self.usage_candidate = None;
+                        self.stripped_usage = None;
+                    }
+                    TerminalUsageFrame::Ignore => {
+                        self.usage_candidate = None;
+                    }
+                }
+            }
+        }
+        matches!(frame, Some(TerminalUsageFrame::UsageOnly(_)))
+    }
+
     pub(super) fn push(&mut self, chunk: &[u8]) -> Result<Option<Bytes>, &'static str> {
         let mut out = Vec::new();
         for part in chunk.split_inclusive(|byte| *byte == b'\n') {
@@ -263,33 +294,9 @@ impl SseUsageStripper {
                     }
                     out.extend_from_slice(&self.pending);
                 } else {
-                    let data = sse_data(&self.pending);
-                    let value = data.and_then(|data| serde_json::from_slice::<Value>(data).ok());
-                    let usage = value.as_ref().and_then(usage_sse_value);
-                    if !self.saw_done {
-                        if data == Some(b"[DONE]".as_slice()) {
-                            self.saw_done = true;
-                            self.usage_candidate = None;
-                        } else if let Some(value) = &value {
-                            use super::response_metrics::{
-                                classify_terminal_usage_frame, TerminalUsageFrame,
-                            };
-                            match classify_terminal_usage_frame(value) {
-                                TerminalUsageFrame::UsageOnly(usage) => {
-                                    self.usage_candidate = Some(usage);
-                                }
-                                TerminalUsageFrame::NonEmptyChoices => {
-                                    self.usage_candidate = None;
-                                    self.stripped_usage = None;
-                                }
-                                TerminalUsageFrame::Ignore => {
-                                    self.usage_candidate = None;
-                                }
-                            }
-                        }
-                    }
-                    if usage.is_none() {
-                        out.extend_from_slice(&self.pending);
+                    let line = std::mem::take(&mut self.pending);
+                    if !self.process_line(&line) {
+                        out.extend_from_slice(&line);
                     }
                 }
                 self.pending.clear();
@@ -304,10 +311,17 @@ impl SseUsageStripper {
 
     pub(super) fn finish(&mut self) -> Option<Bytes> {
         let line = std::mem::take(&mut self.pending);
-        let is_usage = sse_data(&line)
-            .and_then(|data| serde_json::from_slice(data).ok())
-            .is_some_and(|value| usage_sse_value(&value).is_some());
-        (!line.is_empty() && !is_usage).then(|| Bytes::from(line))
+        let passthrough = if line.is_empty() {
+            None
+        } else if line.trim_ascii().is_empty() {
+            Some(Bytes::from(line))
+        } else {
+            (!self.process_line(&line)).then(|| Bytes::from(line))
+        };
+        if let Some(usage) = self.usage_candidate.take() {
+            self.stripped_usage = Some(usage);
+        }
+        passthrough
     }
 }
 
@@ -317,26 +331,6 @@ fn sse_data(line: &[u8]) -> Option<&[u8]> {
 
 fn top_level_usage(value: &Value) -> Option<&Value> {
     value.get("usage").filter(|usage| !usage.is_null())
-}
-
-/// Whether one SSE line is the final usage-only frame.
-///
-/// Only the trailing frame emitted for `stream_options.include_usage` may be
-/// removed. A backend that also attaches `usage` (possibly `null`) to ordinary
-/// deltas, or emits usage alongside non-empty `choices`, must keep those
-/// frames: dropping them would lose content, tool calls and finish reasons.
-/// Error frames must also survive, even when they include usage.
-fn usage_sse_value(value: &Value) -> Option<&Value> {
-    if !super::response_metrics::is_error(value)
-        && value
-            .get("choices")
-            .and_then(Value::as_array)
-            .is_none_or(Vec::is_empty)
-    {
-        top_level_usage(value)
-    } else {
-        None
-    }
 }
 
 impl ProgramCompletionInner {
@@ -588,6 +582,27 @@ mod tests {
             .push(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":999}}\n\n")
             .unwrap();
         assert_eq!(stripper.stripped_usage(), Some((Some(4), None)));
+
+        // Absent `choices` is ignored by classify_terminal_usage_frame and must not be stripped.
+        let mut absent_choices = SseUsageStripper::default();
+        let non_standard = b"data: {\"usage\":{\"prompt_tokens\":5}}\n\n";
+        assert_eq!(
+            absent_choices.push(non_standard).unwrap().as_deref(),
+            Some(&non_standard[..])
+        );
+        assert_eq!(absent_choices.stripped_usage(), None);
+
+        // finish() promotes a pending usage-only line at EOF with or without a trailing newline.
+        for tail in [
+            &b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":6,\"completion_tokens\":2}}\n"[..],
+            &b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":6,\"completion_tokens\":2}}"[..],
+        ] {
+            let mut eof_stripper = SseUsageStripper::default();
+            assert!(eof_stripper.push(tail).unwrap().is_none());
+            assert_eq!(eof_stripper.stripped_usage(), None);
+            assert!(eof_stripper.finish().is_none());
+            assert_eq!(eof_stripper.stripped_usage(), Some((Some(6), Some(2))));
+        }
     }
 
     #[test]

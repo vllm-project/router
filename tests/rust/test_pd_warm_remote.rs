@@ -379,10 +379,11 @@ fn warm_remote_total(scrape: &str, result: &str) -> f64 {
     )
 }
 
-#[test]
-fn scrape_warm_remote_outcomes_through_http_router() {
-    // Scope the recorder to a current-thread runtime so parallel tests in this
-    // binary cannot increment these counters, and render in-memory without portpicker.
+fn run_with_metrics_recorder<F, Fut>(f: F)
+where
+    F: FnOnce(metrics_exporter_prometheus::PrometheusHandle) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -391,226 +392,220 @@ fn scrape_warm_remote_outcomes_through_http_router() {
     let handle = recorder.handle();
     metrics::with_local_recorder(&recorder, || {
         runtime.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(20), async {
-                use vllm_router_rs::{
-                    metrics::init_metrics,
-                    routers::RouterFactory,
-                    server::{build_app, AppState},
-                };
+            vllm_router_rs::metrics::init_metrics();
+            tokio::time::timeout(std::time::Duration::from_secs(20), f(handle))
+                .await
+                .unwrap();
+        });
+    });
+}
 
-                async fn serve_http_router(
-                    cfg: RouterConfig,
-                    client: &reqwest::Client,
-                ) -> (String, String) {
-                    let context =
-                        Arc::new(AppContext::new(cfg, client.clone(), 64, None, vec![]).unwrap());
-                    let router: Arc<dyn RouterTrait> =
-                        Arc::from(RouterFactory::create_router(&context).await.unwrap());
-                    let app = build_app(
-                        Arc::new(AppState {
-                            router,
-                            context,
-                            concurrency_queue_tx: None,
-                            router_manager: None,
-                        }),
-                        1024 * 1024,
-                        vec![],
-                        vec![],
-                        false,
-                    );
-                    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-                        .await
-                        .unwrap();
-                    let base = format!("http://{}", listener.local_addr().unwrap());
-                    let api = format!("{base}/v1/completions");
-                    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-                    (base, api)
-                }
+async fn serve_http_router(cfg: RouterConfig, client: &reqwest::Client) -> (String, String) {
+    use vllm_router_rs::{
+        routers::RouterFactory,
+        server::{build_app, AppState},
+    };
+    let context = Arc::new(AppContext::new(cfg, client.clone(), 64, None, vec![]).unwrap());
+    let router: Arc<dyn RouterTrait> =
+        Arc::from(RouterFactory::create_router(&context).await.unwrap());
+    let app = build_app(
+        Arc::new(AppState {
+            router,
+            context,
+            concurrency_queue_tx: None,
+            router_manager: None,
+        }),
+        1024 * 1024,
+        vec![],
+        vec![],
+        false,
+    );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let api = format!("{base}/v1/completions");
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, api)
+}
 
-                let wait_decode_dispatch_ended_at_headers = |expected_count: f64| {
-                    let handle = handle.clone();
-                    async move {
-                        loop {
-                            let scrape = handle.render();
-                            if metric_sample(
-                                &scrape,
-                                "vllm_router_stage_duration_seconds_count{stage=\"decode_dispatch\"}",
-                            ) >= expected_count
-                            {
-                                assert_eq!(
-                                    metric_sample(
-                                        &scrape,
-                                        "vllm_router_stage_requests{stage=\"decode_dispatch\"}",
-                                    ),
-                                    0.0,
-                                    "decode_dispatch remained active inside gate_response: {scrape}"
-                                );
-                                assert_eq!(
-                                    metric_sample(
-                                        &scrape,
-                                        "vllm_router_active_requests{model=\"unknown\"}",
-                                    ),
-                                    1.0,
-                                    "request must still be active inside gate_response: {scrape}"
-                                );
-                                break;
-                            }
-                            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-                        }
-                    }
-                };
+async fn post_completion(client: &reqwest::Client, api: &str, body: Value) -> reqwest::Response {
+    client
+        .post(api)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+}
 
-                init_metrics();
-                let p = engine(true, false, false).await;
-                let d = engine(false, false, false).await;
-                let client = reqwest::Client::new();
-                let (cfg, _) = warm_router_config(
-                    &[&p],
-                    &d,
-                    &PolicyConfig::RoundRobin,
-                    false,
-                    json!({"capability_cache_seconds": 0.0, "kv_events": false}),
+#[test]
+fn scrape_warm_remote_outcomes_through_http_router() {
+    run_with_metrics_recorder(|handle| async move {
+        let p = engine(true, false, false).await;
+        let d = engine(false, false, false).await;
+        let client = reqwest::Client::new();
+        let (cfg, _) = warm_router_config(
+            &[&p],
+            &d,
+            &PolicyConfig::RoundRobin,
+            false,
+            json!({"capability_cache_seconds": 0.0, "kv_events": false}),
+        );
+        let (base, api) = serve_http_router(cfg, &client).await;
+
+        // Turn 1 misses and publishes; Turn 2 reads warm (hit). Both fixed-length
+        // JSON turns preserve upstream Content-Length while settling warm state.
+        for (turn, prompt, expected) in
+            [(0, vec![1, 2, 3], [1, 0, 0]), (1, next_prompt(), [1, 1, 0])]
+        {
+            let response =
+                post_completion(&client, &api, completion_body("task", &prompt, true, false)).await;
+            let content_length: usize = response
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .expect("fixed-length Program P/D JSON response must preserve Content-Length")
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let body = response.bytes().await.unwrap();
+            assert_eq!(body.len(), content_length);
+
+            let scrape = handle.render();
+            for (result, count) in ["miss", "hit", "invalidated"].into_iter().zip(expected) {
+                assert_eq!(
+                    warm_remote_total(&scrape, result),
+                    count as f64,
+                    "turn {}, warm_remote result {result}: {scrape}",
+                    turn + 1,
                 );
-                let (base, api) = serve_http_router(cfg, &client).await;
+            }
+            assert_eq!(
+                metric_sample(
+                    &scrape,
+                    "vllm_router_stage_duration_seconds_count{stage=\"route\"}",
+                ),
+                (turn + 1) as f64,
+                "{scrape}"
+            );
+        }
 
-                // Hold Turn 1's non-streaming Decode body inside `gate_response`
-                // to verify primary `decode_dispatch` ends at response headers.
-                let (gate_tx, mut gate_rx) = tokio::sync::mpsc::unbounded_channel();
-                *d.state.body_gate.lock().unwrap() = Some(gate_tx);
-                let turn1 = {
-                    let client = client.clone();
-                    let api = api.clone();
-                    tokio::spawn(async move {
-                        client
-                            .post(&api)
-                            .json(&completion_body("task", &[1, 2, 3], true, false))
-                            .send()
-                            .await
-                            .unwrap()
-                            .error_for_status()
-                            .unwrap()
-                            .bytes()
-                            .await
-                            .unwrap()
-                    })
-                };
-                let release = gate_rx.recv().await.unwrap();
-                *d.state.body_gate.lock().unwrap() = None;
-                wait_decode_dispatch_ended_at_headers(1.0).await;
-                let _ = release.send(());
-                turn1.await.unwrap();
+        // Removing the decode worker purges the retained candidate -> invalidated.
+        let mut remove = url::Url::parse(&format!("{base}/remove_worker")).unwrap();
+        remove.query_pairs_mut().append_pair("url", &d.url);
+        client
+            .post(remove)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        while warm_remote_total(&handle.render(), "invalidated") < 1.0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(warm_remote_total(&handle.render(), "invalidated"), 1.0);
+    });
+}
 
-                // Turn 1 missed (no candidate yet) and published; Turn 2 reads warm (hit).
-                for (turn, expected) in [(0, [1, 0, 0]), (1, [1, 1, 0])] {
-                    if turn == 1 {
-                        client
-                            .post(&api)
-                            .json(&completion_body("task", &next_prompt(), true, false))
-                            .send()
-                            .await
-                            .unwrap()
-                            .error_for_status()
-                            .unwrap()
-                            .bytes()
-                            .await
-                            .unwrap();
-                    }
+#[test]
+fn warm_remote_decode_dispatch_ends_at_headers() {
+    run_with_metrics_recorder(|handle| async move {
+        let wait_headers_done = |expected_count: f64| {
+            let handle = handle.clone();
+            async move {
+                loop {
                     let scrape = handle.render();
-                    for (result, count) in ["miss", "hit", "invalidated"].into_iter().zip(expected)
+                    if metric_sample(
+                        &scrape,
+                        "vllm_router_stage_duration_seconds_count{stage=\"decode_dispatch\"}",
+                    ) >= expected_count
                     {
                         assert_eq!(
-                            warm_remote_total(&scrape, result),
-                            count as f64,
-                            "turn {}, warm_remote result {result}: {scrape}",
-                            turn + 1,
+                            metric_sample(
+                                &scrape,
+                                "vllm_router_stage_requests{stage=\"decode_dispatch\"}",
+                            ),
+                            0.0,
+                            "decode_dispatch remained active inside gate_response: {scrape}"
                         );
+                        assert_eq!(
+                            metric_sample(
+                                &scrape,
+                                "vllm_router_active_requests{model=\"unknown\"}",
+                            ),
+                            1.0,
+                            "request must still be active inside gate_response: {scrape}"
+                        );
+                        break;
                     }
-                    assert_eq!(
-                        metric_sample(
-                            &scrape,
-                            "vllm_router_stage_duration_seconds_count{stage=\"route\"}",
-                        ),
-                        (turn + 1) as f64,
-                        "{scrape}"
-                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
                 }
+            }
+        };
 
-                // Removing the decode worker purges the retained candidate -> invalidated.
-                let mut remove = url::Url::parse(&format!("{base}/remove_worker")).unwrap();
-                remove.query_pairs_mut().append_pair("url", &d.url);
-                client
-                    .post(remove)
-                    .send()
-                    .await
-                    .unwrap()
-                    .error_for_status()
-                    .unwrap();
-                while warm_remote_total(&handle.render(), "invalidated") < 1.0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-                assert_eq!(warm_remote_total(&handle.render(), "invalidated"), 1.0);
+        let client = reqwest::Client::new();
+        let p = engine(true, false, false).await;
+        let d = engine(false, false, false).await;
+        let (cfg, _) = warm_router_config(
+            &[&p],
+            &d,
+            &PolicyConfig::RoundRobin,
+            true,
+            json!({"capability_cache_seconds": 0.0, "kv_events": false}),
+        );
+        let (_, api) = serve_http_router(cfg, &client).await;
 
-                // Cold fallback after a local-append guard miss also ends
-                // `decode_dispatch` at response headers before `gate_response`
-                // sees the first generated SSE token.
-                let p2 = engine(true, false, false).await;
-                let d2 = engine(false, false, false).await;
-                let (cfg2, _) = warm_router_config(
-                    &[&p2],
-                    &d2,
-                    &PolicyConfig::RoundRobin,
-                    true,
-                    json!({"capability_cache_seconds": 0.0, "kv_events": false}),
-                );
-                let (_, api2) = serve_http_router(cfg2, &client).await;
-                client
-                    .post(&api2)
-                    .json(&completion_body("fallback-task", &[1, 2, 3], true, false))
-                    .send()
-                    .await
-                    .unwrap()
-                    .error_for_status()
-                    .unwrap()
-                    .bytes()
-                    .await
-                    .unwrap();
-                let before_fallback = metric_sample(
-                    &handle.render(),
-                    "vllm_router_stage_duration_seconds_count{stage=\"decode_dispatch\"}",
-                );
-                d2.state.fail_local.store(true, Ordering::SeqCst);
-                let (gate_tx2, mut gate_rx2) = tokio::sync::mpsc::unbounded_channel();
-                *d2.state.body_gate.lock().unwrap() = Some(gate_tx2);
-                let turn2 = {
-                    let client = client.clone();
-                    tokio::spawn(async move {
-                        client
-                            .post(&api2)
-                            .json(&completion_body("fallback-task", &next_prompt(), true, true))
-                            .send()
-                            .await
-                            .unwrap()
-                            .error_for_status()
-                            .unwrap()
-                            .bytes()
-                            .await
-                            .unwrap()
-                    })
-                };
-                // Attempt 1: local-append Decode headers arrive before gate_response reads rejection.
-                let release_local = gate_rx2.recv().await.unwrap();
-                wait_decode_dispatch_ended_at_headers(before_fallback + 1.0).await;
-                let _ = release_local.send(());
-                // Attempt 2: cold-fallback Decode headers arrive before gate_response reads first SSE token.
-                let release_fallback = gate_rx2.recv().await.unwrap();
-                *d2.state.body_gate.lock().unwrap() = None;
-                wait_decode_dispatch_ended_at_headers(before_fallback + 2.0).await;
-                let _ = release_fallback.send(());
-                turn2.await.unwrap();
-            })
-            .await
-            .unwrap();
+        // Primary turn: hold Decode body inside gate_response and confirm decode_dispatch ended.
+        let (gate_tx, mut gate_rx) = tokio::sync::mpsc::unbounded_channel();
+        *d.state.body_gate.lock().unwrap() = Some(gate_tx);
+        let turn1 = tokio::spawn({
+            let (client, api) = (client.clone(), api.clone());
+            async move {
+                post_completion(
+                    &client,
+                    &api,
+                    completion_body("task", &[1, 2, 3], true, false),
+                )
+                .await
+                .bytes()
+                .await
+                .unwrap()
+            }
         });
+        let release = gate_rx.recv().await.unwrap();
+        *d.state.body_gate.lock().unwrap() = None;
+        wait_headers_done(1.0).await;
+        let _ = release.send(());
+        turn1.await.unwrap();
+
+        // Cold fallback after local-append rejection: both Decode attempts end at headers.
+        d.state.fail_local.store(true, Ordering::SeqCst);
+        let (gate_tx2, mut gate_rx2) = tokio::sync::mpsc::unbounded_channel();
+        *d.state.body_gate.lock().unwrap() = Some(gate_tx2);
+        let turn2 = tokio::spawn({
+            let (client, api) = (client.clone(), api.clone());
+            async move {
+                post_completion(
+                    &client,
+                    &api,
+                    completion_body("task", &next_prompt(), true, true),
+                )
+                .await
+                .bytes()
+                .await
+                .unwrap()
+            }
+        });
+        let release_local = gate_rx2.recv().await.unwrap();
+        wait_headers_done(2.0).await;
+        let _ = release_local.send(());
+        let release_fallback = gate_rx2.recv().await.unwrap();
+        *d.state.body_gate.lock().unwrap() = None;
+        wait_headers_done(3.0).await;
+        let _ = release_fallback.send(());
+        turn2.await.unwrap();
     });
 }
 #[tokio::test]

@@ -4,7 +4,7 @@ use std::{
     future::{poll_fn, Future},
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     task::{Context, Poll},
@@ -255,6 +255,10 @@ impl Handoff {
         counter!("vllm_router_pd_handoff_total", "result" => result).increment(1);
     }
 
+    /// Records a terminal P/D handoff outcome and marks `upstream_completed = true`
+    /// so dropping the request guard afterward does not attribute this upstream
+    /// outcome to client cancellation. Callers that retry after a failure must
+    /// reset completion state via [`retrying()`].
     pub(super) fn observed(self) {
         let _ = REQUEST.try_with(|request| {
             let mut state = request.lock();
@@ -265,6 +269,8 @@ impl Handoff {
         });
     }
 
+    /// Classifies a non-success HTTP status and records it via [`Self::observed`],
+    /// including marking the request upstream-completed.
     pub(super) fn http_failure(status: http::StatusCode) {
         if let Some(failure) = Self::from_status(status) {
             failure.observed();
@@ -344,6 +350,9 @@ impl ParallelHandoff {
         self.observe(&self.decode, failure);
     }
 
+    /// Stashes the leg failure for drop-time recording and marks
+    /// `upstream_completed = true` so client disconnect during the join is not
+    /// misattributed as cancellation once an upstream leg has already failed.
     fn observe(&self, slot: &Mutex<Option<Handoff>>, failure: Handoff) {
         if self.enabled {
             slot.lock().get_or_insert(failure);
@@ -461,36 +470,72 @@ pub(super) fn disable() {
     });
 }
 
+/// Shared state for [`middleware`] that caches the dynamic-pool all-gRPC check
+/// against [`crate::core::WorkerRegistry::revision`] to avoid per-request
+/// snapshot allocations on the hot path.
+pub(crate) struct MiddlewareState {
+    app: Arc<AppState>,
+    /// `0` = uninitialized; otherwise `((revision + 1) << 1) | all_grpc as u64`.
+    all_grpc_cache: AtomicU64,
+}
+
+impl MiddlewareState {
+    pub(crate) fn new(app: Arc<AppState>) -> Arc<Self> {
+        Arc::new(Self {
+            app,
+            all_grpc_cache: AtomicU64::new(0),
+        })
+    }
+
+    fn is_all_grpc(&self) -> bool {
+        let registry = &self.app.context.worker_registry;
+        let revision = registry.revision();
+        let cacheable = revision < (u64::MAX >> 1);
+        let expected_tag = revision.wrapping_add(1) << 1;
+        if cacheable {
+            let cached = self.all_grpc_cache.load(Ordering::Acquire);
+            if cached != 0 && (cached & !1) == expected_tag {
+                return (cached & 1) == 1;
+            }
+        }
+        use crate::core::ConnectionMode;
+        let all_grpc = registry.get_by_connection(&ConnectionMode::Http).is_empty()
+            && !registry.get_by_connection(&ConnectionMode::Grpc).is_empty();
+        // Only cache a consistent snapshot if topology did not change mid-check.
+        if cacheable && registry.revision() == revision {
+            self.all_grpc_cache
+                .store(expected_tag | u64::from(all_grpc), Ordering::Release);
+        }
+        all_grpc
+    }
+}
+
 pub(crate) async fn middleware(
-    State(app_state): State<Arc<AppState>>,
+    State(state): State<Arc<MiddlewareState>>,
     request: Request,
     next: Next,
 ) -> Response {
-    if enabled(&app_state, &request) {
+    if enabled(&state, &request) {
         measure(request, next).await
     } else {
         next.run(request).await
     }
 }
 
-fn enabled(app: &AppState, request: &Request) -> bool {
+fn enabled(state: &MiddlewareState, request: &Request) -> bool {
     if request.method() != http::Method::POST || route_label(request.uri().path()).is_none() {
         return false;
     }
 
-    let config = &app.context.router_config;
+    let config = &state.app.context.router_config;
     if config.epd.is_some() {
         return false;
     }
     if config.mode.worker_count() == 0 {
-        use crate::core::ConnectionMode;
-        let registry = &app.context.worker_registry;
         // Skip an entirely gRPC pool before admission. A dynamic mixed
         // registry (for example IGW) still serves HTTP requests. The dispatch
         // paths already disable observation when the chosen transport is gRPC.
-        if registry.get_by_connection(&ConnectionMode::Http).is_empty()
-            && !registry.get_by_connection(&ConnectionMode::Grpc).is_empty()
-        {
+        if state.is_all_grpc() {
             return false;
         }
     }
@@ -590,26 +635,33 @@ async fn measure(request: Request, next: Next) -> Response {
     let observer = (parts.status.is_success() && identity && (sse || json))
         .then(|| Observer::new(route, sse, echo))
         .flatten();
-    let requires_eof = parts.extensions.remove::<RequiresBodyEof>().is_some() || observer.is_some();
-    // Hyper may stop polling at Content-Length. Only observers that need EOF
-    // require reframing lazy bodies. Preserve the upstream length otherwise.
+    let evidence = parts.extensions.remove::<ProducerEvidence>();
+    let requires_eof = parts.extensions.remove::<RequiresBodyEof>().is_some() || evidence.is_some();
+    // Hyper may stop polling at Content-Length. Reframe only when an inner
+    // producer requires the final EOF poll; otherwise track remaining_bytes so
+    // MeasuredBody settles at byte N while preserving upstream Content-Length.
     let remaining_bytes = if body.size_hint().exact().is_none() {
         if requires_eof {
             parts.headers.remove(http::header::CONTENT_LENGTH);
             None
-        } else {
+        } else if parts.headers.get(http::header::TRANSFER_ENCODING).is_none() {
             parts
                 .headers
                 .get(http::header::CONTENT_LENGTH)
                 .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+        } else {
+            None
         }
     } else {
         None
     };
     if remaining_bytes == Some(0) {
-        guard.mark_upstream_completed();
+        if handoff_pending.is_some() && parts.status.is_success() {
+            Handoff::Failed.record();
+        }
+        guard.complete();
+        return Response::from_parts(parts, body);
     }
-    let evidence = parts.extensions.remove::<ProducerEvidence>();
     Response::from_parts(
         parts,
         Body::new(MeasuredBody {
@@ -1173,6 +1225,147 @@ mod tests {
                 assert!(!scrape.contains("vllm_router_ttft_seconds"));
                 assert!(!scrape.contains("vllm_router_input_tokens"));
             })
+        });
+    }
+
+    #[test]
+    fn fixed_length_lazy_json_preserves_content_length_and_records_metrics() {
+        let recorder = local_recorder();
+        let handle = recorder.handle();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let payload = br#"{"choices":[{"text":"ok"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#;
+                let app = Router::new()
+                    .route(
+                        "/v1/completions",
+                        post(move || async move {
+                            let len = payload.len().to_string();
+                            Handoff::pending(true);
+                            (
+                                StatusCode::OK,
+                                [
+                                    (header::CONTENT_TYPE, "application/json"),
+                                    (header::CONTENT_LENGTH, len.as_str()),
+                                ],
+                                Body::from_stream(futures_util::stream::once(async move {
+                                    Ok::<_, axum::Error>(bytes::Bytes::from_static(payload))
+                                })),
+                            )
+                                .into_response()
+                        }),
+                    )
+                    .layer(axum::middleware::from_fn(measure));
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/v1/completions")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.headers()[header::CONTENT_LENGTH],
+                    payload.len().to_string()
+                );
+                // Simulate Hyper stopping after Content-Length bytes without a trailing None poll.
+                use futures_util::StreamExt;
+                let mut stream = response.into_body().into_data_stream();
+                let chunk = stream.next().await.unwrap().unwrap();
+                assert_eq!(chunk.as_ref(), payload);
+                drop(stream);
+
+                let scrape = handle.render();
+                assert!(
+                    scrape
+                        .lines()
+                        .any(|line| line == r#"vllm_router_active_requests{model="unresolved"} 0"#),
+                    "{scrape}"
+                );
+                assert!(!scrape.contains("vllm_router_requests_cancelled_total"), "{scrape}");
+                assert!(
+                    scrape
+                        .lines()
+                        .any(|line| line == r#"vllm_router_pd_handoff_total{result="ok"} 1"#),
+                    "{scrape}"
+                );
+                assert!(
+                    scrape
+                        .lines()
+                        .any(|line| line == r#"vllm_router_input_tokens_sum{route="/v1/completions"} 5"#),
+                    "{scrape}"
+                );
+                assert!(
+                    scrape
+                        .lines()
+                        .any(|line| line == r#"vllm_router_output_tokens_sum{route="/v1/completions"} 2"#),
+                    "{scrape}"
+                );
+            })
+        });
+    }
+
+    #[test]
+    fn middleware_state_caches_all_grpc_by_registry_revision() {
+        use crate::{
+            config::RouterConfig,
+            core::{BasicWorker, ConnectionMode, WorkerType},
+            routers::RouterFactory,
+            server::AppContext,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cfg = RouterConfig {
+                mode: RoutingMode::Regular {
+                    worker_urls: vec![],
+                },
+                ..Default::default()
+            };
+            let context =
+                Arc::new(AppContext::new(cfg, reqwest::Client::new(), 64, None, vec![]).unwrap());
+            let router: Arc<dyn crate::routers::RouterTrait> =
+                Arc::from(RouterFactory::create_router(&context).await.unwrap());
+            let app_state = Arc::new(AppState {
+                router,
+                context: context.clone(),
+                concurrency_queue_tx: None,
+                router_manager: None,
+            });
+            let state = MiddlewareState::new(app_state);
+            assert!(!state.is_all_grpc());
+            let cached_empty = state.all_grpc_cache.load(Ordering::Acquire);
+            assert_ne!(cached_empty, 0);
+
+            let grpc_id =
+                context
+                    .worker_registry
+                    .register(Arc::new(BasicWorker::with_connection_mode(
+                        "grpc://127.0.0.1:50051".into(),
+                        WorkerType::Regular,
+                        ConnectionMode::Grpc,
+                    )));
+            assert!(state.is_all_grpc());
+            assert_ne!(state.all_grpc_cache.load(Ordering::Acquire), cached_empty);
+
+            let http_id = context.worker_registry.register(Arc::new(BasicWorker::new(
+                "http://127.0.0.1:8000".into(),
+                WorkerType::Regular,
+            )));
+            assert!(!state.is_all_grpc());
+
+            context.worker_registry.remove(&http_id);
+            assert!(state.is_all_grpc());
+
+            context.worker_registry.remove(&grpc_id);
+            assert!(!state.is_all_grpc());
         });
     }
 }
