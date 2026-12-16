@@ -5,6 +5,8 @@ from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
+_WORKER_METRIC_LABELS = ("slot", "url")
+
 
 @dataclasses.dataclass
 class RouterArgs:
@@ -546,7 +548,7 @@ class RouterArgs:
         )
         parser.add_argument(
             f"--{prefix}worker-metric-label",
-            choices=["slot", "url"],
+            choices=_WORKER_METRIC_LABELS,
             default=RouterArgs.worker_metric_label,
             help="Label registered worker metrics by reusable slot or worker URL",
         )
@@ -733,6 +735,9 @@ class RouterArgs:
         return cls(**args_dict)
 
     def _validate_router_args(self):
+        if self.worker_metric_label not in _WORKER_METRIC_LABELS:
+            raise ValueError("worker_metric_label must be 'slot' or 'url'")
+
         if not 1 <= self.listen_backlog <= 2**31 - 1:
             raise ValueError("listen_backlog must be between 1 and 2147483647")
 

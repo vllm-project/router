@@ -70,8 +70,8 @@ class Router:
             for prefill servers (PD mode only). Default: {}
         decode_selector: Dictionary mapping of label keys to values for Kubernetes pod selection
             for decode servers (PD mode only). Default: {}
-        prometheus_port: Port to expose Prometheus metrics. Default: None
-        prometheus_host: Host address to bind the Prometheus metrics server. Default: None
+        prometheus_port: Prometheus port. None uses 29000. The port must be positive.
+        prometheus_host: Prometheus bind address. None uses 127.0.0.1.
         worker_metric_label: Label registered workers by "slot" (default) or "url".
         vllm_pd_disaggregation: Enable vLLM PD (Prefill-Decode) disaggregated mode. Default: False
         prefill_urls: List of (url, bootstrap_port) tuples for prefill servers (PD mode only)

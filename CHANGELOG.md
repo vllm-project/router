@@ -16,6 +16,15 @@
   [migration guide](docs/load_balancing/README.md#worker-metric-labels).
 - Rust callers using `MetricsConfig` struct literals should set
   `worker_metric_label` or use `..Default::default()`.
+- The Rust `RouterMetrics` helpers `worker_load_key`, `set_worker_load`,
+  `record_processed_request` and `record_policy_decision` keep their signatures
+  but expect the literal `worker` label. Pass the current slot as a string
+  in slot mode or the URL in URL mode.
+- Custom Rust workers need `Worker::load_state()` for per-worker metrics.
+  The default `None` skips gauges and puts counters under `worker="unregistered"`.
+- Python `Router` now validates metrics at startup even with a partial
+  configuration. The host defaults to `127.0.0.1` and the port to `29000`.
+  Setting `prometheus_port=0` without a host now fails validation.
 
 ### Changed
 

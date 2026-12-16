@@ -17,8 +17,8 @@ Each `WorkerRegistry` allocates slots starting at 0. If multiple registries
 share a metrics recorder, workers with the same slot share counters and
 overwrite each other's gauges. In this setup, create each registry with
 `WorkerRegistry::with_metric_label(WorkerMetricLabel::Url)` and use distinct
-worker URLs across registries. If you reuse a URL, use separate recorders
-to keep its metrics separate.
+worker URLs across registries. The label has no registry identifier, so
+reusing the same URL in URL mode also combines the two workers' metrics.
 
 | Metric | Other labels | Value |
 | --- | --- | --- |
@@ -45,6 +45,23 @@ recorded after an instance is replaced or removed use `worker="unregistered"`.
 Previously, these late events counted toward the old URL. A worker with
 neither a registry binding nor discovery metrics uses the same fallback and increments
 `vllm_router_unbound_worker_events_total` once per decision or outcome.
+
+Custom Rust `Worker` implementations need `load_state()` for per-worker
+metrics in both modes. Wrappers should forward it and the load operations
+to the same inner worker. With the default `None`, a registered worker
+remains routable and appears in `urls` without a `worker_load_slots` entry.
+It publishes no per-worker gauges. Its default decision and outcome methods
+use the `unregistered` fallback and increment the unbound counter above.
+
+The Rust `RouterMetrics` helpers `worker_load_key`, `set_worker_load`,
+`record_processed_request` and `record_policy_decision` take the literal
+`worker` label. They do not resolve URLs. In slot mode, pass the current
+slot as a decimal string (e.g. `"0"`). Passing a URL creates a separate series.
+
+Python `Router` now validates the Prometheus configuration at startup even
+when only one option is supplied. Omitted `prometheus_host` and
+`prometheus_port` default independently to `127.0.0.1` and `29000`.
+For example, `prometheus_port=0` fails validation even if the host is omitted.
 
 Removing a worker sets load and tracked running requests to zero in both modes.
 

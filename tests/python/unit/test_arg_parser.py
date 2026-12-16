@@ -64,6 +64,13 @@ def test_worker_metric_label():
         parse_router_args(["--worker-metric-label", "unknown"])
 
 
+def test_worker_metric_label_for_direct_callers():
+    for label in ("slot", "url"):
+        RouterArgs(worker_metric_label=label)._validate_router_args()
+    with pytest.raises(ValueError, match="worker_metric_label"):
+        RouterArgs(worker_metric_label="unknown")._validate_router_args()
+
+
 class TestKvLauncherArgs:
     def test_mooncake_store_events_reaches_native_config(self):
         # A subprocess times out if losing the option lets the server start.

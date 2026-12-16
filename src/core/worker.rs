@@ -82,8 +82,13 @@ pub trait Worker: Send + Sync + fmt::Debug {
         // Workers that track load should override this
     }
 
-    /// Forward this in worker wrappers to preserve metric attribution across replacements.
-    #[doc(hidden)]
+    /// Return the load state used for registry metrics in both slot and URL mode.
+    /// Wrappers around a [`BasicWorker`] should forward this method and the load
+    /// operations to the same inner worker.
+    ///
+    /// The default `None` allows routing but provides no slot or per-worker gauges.
+    /// The default decision and outcome methods then record counters under
+    /// `worker="unregistered"` and increment `vllm_router_unbound_worker_events_total`.
     fn load_state(&self) -> Option<&WorkerLoad> {
         None
     }
@@ -429,8 +434,8 @@ impl WorkerLoadGauge {
     }
 }
 
-/// Per-instance load. The registry attaches a gauge when the worker is installed.
-#[doc(hidden)]
+/// Per-instance load state exposed by [`Worker::load_state`].
+/// The registry attaches the worker's metric binding at registration.
 #[derive(Default)]
 pub struct WorkerLoad {
     counter: AtomicUsize,

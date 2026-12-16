@@ -584,7 +584,10 @@ pub struct WorkerRegistryStats {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::core::{BasicWorker, CircuitBreakerConfig, WorkerFactory};
+    use crate::core::worker::WorkerMetadata;
+    use crate::core::{
+        BasicWorker, CircuitBreaker, CircuitBreakerConfig, WorkerFactory, WorkerResult,
+    };
     use std::collections::HashMap;
 
     #[test]
@@ -787,6 +790,109 @@ mod tests {
         replacement.decrement_load();
         assert_eq!(old.load(), 0);
         assert_load_sample(&handle, 1);
+    }
+
+    // A third-party wrapper implementing just the required Worker methods.
+    #[derive(Debug)]
+    struct WorkerWithoutLoadState(BasicWorker);
+
+    #[async_trait::async_trait]
+    impl Worker for WorkerWithoutLoadState {
+        fn url(&self) -> &str {
+            self.0.url()
+        }
+
+        fn worker_type(&self) -> WorkerType {
+            self.0.worker_type()
+        }
+
+        fn connection_mode(&self) -> ConnectionMode {
+            self.0.connection_mode()
+        }
+
+        fn is_healthy(&self) -> bool {
+            self.0.is_healthy()
+        }
+
+        fn set_healthy(&self, healthy: bool) {
+            self.0.set_healthy(healthy)
+        }
+
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.0.check_health_async().await
+        }
+
+        fn load(&self) -> usize {
+            self.0.load()
+        }
+
+        fn increment_load(&self) {
+            self.0.increment_load()
+        }
+
+        fn decrement_load(&self) {
+            self.0.decrement_load()
+        }
+
+        fn processed_requests(&self) -> usize {
+            self.0.processed_requests()
+        }
+
+        fn increment_processed(&self) {
+            self.0.increment_processed()
+        }
+
+        fn metadata(&self) -> &WorkerMetadata {
+            self.0.metadata()
+        }
+
+        fn circuit_breaker(&self) -> &CircuitBreaker {
+            self.0.circuit_breaker()
+        }
+    }
+
+    #[test]
+    fn custom_worker_without_load_state_is_routable_but_unbound() {
+        for mode in [WorkerMetricLabel::Slot, WorkerMetricLabel::Url] {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let registry = WorkerRegistry::with_metric_label(mode);
+            let url = "http://custom:8000";
+            registry.register(Arc::new(WorkerWithoutLoadState(BasicWorker::new(
+                url.into(),
+                WorkerType::Regular,
+            ))));
+
+            let (urls, slots) = registry.list_with_load_slots();
+            assert_eq!(urls, [url]);
+            assert!(slots.is_empty());
+            let worker = registry.get_by_url(url).unwrap();
+            worker.increment_load();
+            worker.record_processed_policy_decision("round_robin");
+            worker.record_outcome(true);
+
+            let metrics = handle.render();
+            for sample in [
+                r#"vllm_router_processed_requests_total{worker="unregistered"} 1"#,
+                r#"vllm_router_policy_decisions_total{policy="round_robin",worker="unregistered"} 1"#,
+                r#"vllm_router_cb_outcomes_total{worker="unregistered",outcome="success"} 1"#,
+                "vllm_router_unbound_worker_events_total 2",
+            ] {
+                assert!(metrics.lines().any(|line| line == sample), "{metrics}");
+            }
+            for gauge in [
+                "worker_load",
+                "running_requests",
+                "worker_health",
+                "cb_state",
+            ] {
+                assert!(
+                    !metrics.contains(&format!("vllm_router_{gauge}{{")),
+                    "{metrics}"
+                );
+            }
+        }
     }
 
     #[test]

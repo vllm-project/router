@@ -823,8 +823,9 @@ impl RouterMetrics {
         gauge!("vllm_router_cb_state", "worker" => worker).set(f64::NAN);
     }
 
-    /// Build the gauge key for a worker once, then reuse it on every load
-    /// transition of that worker.
+    /// Build a reusable gauge key from the literal `worker` label.
+    /// Pass the current decimal slot in slot mode or the worker URL in URL mode.
+    /// This helper does not look up slots in a registry.
     pub fn worker_load_key(label: &str) -> metrics::Key {
         metrics::Key::from_parts(
             "vllm_router_worker_load",
@@ -841,6 +842,7 @@ impl RouterMetrics {
         });
     }
 
+    /// Publish load using the literal `worker` label (see [`Self::worker_load_key`]).
     pub fn set_worker_load(label: &str, load: usize) {
         Self::set_worker_load_by_key(&Self::worker_load_key(label), load);
     }
@@ -849,6 +851,7 @@ impl RouterMetrics {
         counter!("vllm_router_unbound_worker_events_total").increment(1);
     }
 
+    /// Count a request using the literal `worker` label (see [`Self::worker_load_key`]).
     pub fn record_processed_request(label: &str) {
         counter!("vllm_router_processed_requests_total",
             "worker" => label.to_owned()
@@ -856,6 +859,7 @@ impl RouterMetrics {
         .increment(1);
     }
 
+    /// Count a decision using the literal `worker` label (see [`Self::worker_load_key`]).
     pub fn record_policy_decision(policy: &str, label: &str) {
         counter!("vllm_router_policy_decisions_total",
             "policy" => policy.to_owned(),
