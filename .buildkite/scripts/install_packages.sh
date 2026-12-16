@@ -7,6 +7,7 @@
 #   bash .buildkite/scripts/install_packages.sh lm-eval
 #   source .buildkite/scripts/install_packages.sh python
 #   source .buildkite/scripts/install_packages.sh python-wheel
+#   source .buildkite/scripts/install_packages.sh python-acc
 #
 # rust and nvidia_pd install apt packages from ci_apt_packages.conf.
 # router-bin downloads target/release/vllm-router and checks that it runs.
@@ -16,6 +17,8 @@
 # pip install -e .[dev]. python-wheel uses the same apt set and venv, then
 # installs the build frontend. setuptools, wheel, and setuptools-rust come
 # from pyproject.toml during that build. Sourcing keeps the venv on PATH.
+# python-acc installs GDB and the mock reliability Python dependencies without
+# building the Python extension or downloading a release Router.
 
 set -euo pipefail
 
@@ -112,4 +115,8 @@ elif [ "${name}" = "python-wheel" ]; then
   require_sourced
   activate_venv
   python3 -m pip install --disable-pip-version-check --quiet build
+elif [ "${name}" = "python-acc" ]; then
+  require_sourced
+  activate_venv
+  install_python_set kv-reliability
 fi

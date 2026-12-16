@@ -685,6 +685,9 @@ impl VllmPDRouter {
 
         let start = Instant::now();
         let params = local_params(dispatch_limit?);
+        if let Some(observation) = attempt.kv_observation() {
+            observation.record_once(Err(super::UnavailableReason::PdUsageNotComparable));
+        }
         attempt.finish_prefill();
         attempt.begin_decode();
         let dispatch_duration;
@@ -1284,16 +1287,12 @@ mod tests {
             affinity_outcome: None,
             affinity: None,
         };
+        let selection = PdSelection {
+            prefill: decision.clone(),
+            decode: decision,
+        };
         ledger
-            .admit_with(
-                |_| {
-                    Some(PdSelection {
-                        prefill: decision.clone(),
-                        decode: decision,
-                    })
-                },
-                reserve_decode,
-            )
+            .admit_with(|_| Some((selection, None)), reserve_decode)
             .unwrap()
             .1
     }

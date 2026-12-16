@@ -16,6 +16,42 @@ from vllm_router.router import Router, policy_from_str
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
 
+class TestListenBacklogArg:
+    def test_default_keeps_existing_backlog(self):
+        assert RouterArgs().listen_backlog == 128
+        assert parse_router_args([]).listen_backlog == 128
+
+    @pytest.mark.parametrize("use_prefix", [False, True])
+    def test_cli_option(self, use_prefix):
+        flag = "--router-listen-backlog" if use_prefix else "--listen-backlog"
+        parser = argparse.ArgumentParser()
+        RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+        namespace = parser.parse_args([flag, "4096"])
+        router_args = RouterArgs.from_cli_args(namespace, use_router_prefix=use_prefix)
+        assert router_args.listen_backlog == 4096
+
+    def test_is_appended_after_existing_fields_so_positional_callers_keep_their_slots(
+        self,
+    ):
+        """Existing positional RouterArgs(...) calls must not bind to listen_backlog.
+
+        RouterArgs is a dataclass, so a field inserted in the middle shifts every
+        later positional slot. Anchor on fields that existed before listen_backlog,
+        so appending newer fields after it later does not break this test.
+        """
+        import dataclasses
+
+        names = [field.name for field in dataclasses.fields(RouterArgs)]
+        backlog = names.index("listen_backlog")
+        assert backlog > names.index("max_concurrent_requests")
+        assert backlog > names.index("prefix_preparation_timeout_ms")
+
+    @pytest.mark.parametrize("value", [0, -1, 2**31])
+    def test_rejects_out_of_range_backlog(self, value):
+        with pytest.raises(ValueError, match="listen_backlog"):
+            RouterArgs(listen_backlog=value)._validate_router_args()
+
+
 class TestKvLauncherArgs:
     @pytest.mark.parametrize("use_prefix", [False, True])
     def test_prefill_bypass_requires_explicit_policy(self, use_prefix):
@@ -151,6 +187,8 @@ class TestSessionAffinityArgs:
         events_at = names.index("pd_kv_events")
         assert names.index("session_affinity") > events_at
         assert names.index("session_affinity_ttl_secs") > events_at
+        # New options are appended, so existing positional callers keep working.
+        assert names.index("listen_backlog") > events_at
 
         from vllm_router_rs import PolicyType
 
@@ -701,6 +739,19 @@ class TestParseRouterArgs:
     def test_kv_aware_affinity_ttl_rejects_invalid_values(self, ttl):
         with pytest.raises(ValueError, match="kv_aware_session_affinity_ttl_secs"):
             RouterArgs(kv_aware_session_affinity_ttl_secs=ttl)._validate_router_args()
+
+    def test_prefix_preparation_timeout_parses_and_forwards(self):
+        assert parse_router_args([]).prefix_preparation_timeout_ms == 1000
+        args = parse_router_args(["--prefix-preparation-timeout-ms", "2500"])
+        assert args.prefix_preparation_timeout_ms == 2500
+        with patch("vllm_router.router._Router") as native_router:
+            Router.from_args(args)
+        assert native_router.call_args.kwargs["prefix_preparation_timeout_ms"] == 2500
+
+    @pytest.mark.parametrize("ms", [0, -1, 60_001])
+    def test_prefix_preparation_timeout_rejects_invalid_values(self, ms):
+        with pytest.raises(ValueError, match="prefix_preparation_timeout_ms"):
+            RouterArgs(prefix_preparation_timeout_ms=ms)._validate_router_args()
 
     def test_kv_aware_is_a_pd_stage_policy(self):
         for stage in ["prefill", "decode"]:

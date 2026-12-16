@@ -127,6 +127,7 @@ def test_null_baseline_keeps_metric_inactive_until_filled():
         ({"improvement_pct": float("inf")}, "improvement_pct"),
         ({"improvement_pct": 100}, "improvement_pct"),
         ({"direction": "higher", "improvement_pct": -101}, "improvement_pct"),
+        ({"allow_equal": 1}, "allow_equal"),
     ],
 )
 def test_invalid_metric_settings(overrides, field):
@@ -211,6 +212,24 @@ def test_negative_improvement_allows_a_bounded_regression():
     run_with_baseline(config, lambda attempt: attempt.check({"latency": 104.99}))
     with pytest.raises(BaselineRegression, match="requires more than -5%"):
         run_with_baseline(config, lambda attempt: attempt.check({"latency": 105}))
+
+
+def test_allow_equal_accepts_a_regression_at_the_limit():
+    metric = {
+        "baseline": 100,
+        "direction": "lower",
+        "improvement_pct": -5,
+        "allow_equal": True,
+    }
+    config = BaselineConfig.from_case(
+        {"retry": 0, "baseline_metrics": {"latency": metric}},
+        where="case.json",
+    )
+
+    run_with_baseline(config, lambda attempt: attempt.check({"latency": 104.99}))
+    run_with_baseline(config, lambda attempt: attempt.check({"latency": 105}))
+    with pytest.raises(BaselineRegression, match="requires at least -5%"):
+        run_with_baseline(config, lambda attempt: attempt.check({"latency": 105.01}))
 
 
 def test_higher_metric_at_minus_100_percent_still_rejects_zero():
