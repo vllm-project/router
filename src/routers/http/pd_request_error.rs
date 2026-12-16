@@ -368,6 +368,7 @@ pub(super) fn decode_stream(
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use std::{
@@ -773,6 +774,7 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod network_tests {
     use super::*;
     use std::time::Duration;
