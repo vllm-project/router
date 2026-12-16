@@ -412,6 +412,7 @@ tokio::task_local! {
 
 impl VllmPDRouter {
     /// Install the optional policy before the router serves requests.
+    /// Load-based policies need a Tokio runtime for capacity probes.
     pub fn configure_prefill_bypass(
         &self,
         router: &RouterConfig,
@@ -421,6 +422,9 @@ impl VllmPDRouter {
     }
 
     fn set_prefill_bypass(&self, feature: PrefillBypass) -> Result<(), String> {
+        if feature.needs_prefill_load() && tokio::runtime::Handle::try_current().is_err() {
+            return Err("Prefill capacity probing requires a Tokio runtime".into());
+        }
         self.prefill_bypass
             .set(feature)
             .map_err(|_| "prefill bypass is already configured".to_string())?;

@@ -1118,6 +1118,17 @@ mod tests {
             Some(PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill)
         );
         assert_eq!(bypass.p_busy_token_ratio, Some(0.8));
+        // The CLI checker already verifies the Python choices in this row.
+        let policies = PdPrefillBypassPolicy::value_variants()
+            .iter()
+            .map(|policy| policy.to_possible_value().unwrap().get_name().to_owned())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let row = include_str!("../docs/cli_reference.md")
+            .lines()
+            .find(|line| line.starts_with("| `--pd-bypass-policy`"))
+            .unwrap();
+        assert!(row.contains(&format!("`{policies}`")), "{row}");
         assert_eq!(args.prefill_policy.as_deref(), Some("kv_aware"));
         assert_eq!(args.decode_policy.as_deref(), Some("kv_aware"));
         assert_eq!(args.kv_aware_session_affinity_ttl_secs, Some(1800));

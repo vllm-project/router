@@ -850,11 +850,15 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
 #[tokio::test]
 async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() {
     use common::mock_vllm_rs::HoldGate;
+    use std::time::Duration;
     use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb::KvEventSource};
 
     let gate = HoldGate::hold_all();
+    // Let the startup version check through, then hold the capacity probe.
+    let capacity = HoldGate::new(1);
     let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
         hold: Some(gate.clone()),
+        server_info_hold: Some(capacity.clone()),
         max_batched_tokens: 32,
         finish_kv_transfer_params: Some(prefill_kv()),
         ..Default::default()
@@ -898,35 +902,46 @@ async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() 
     let prompt: Vec<u32> = (0..33).collect();
     publisher.restore(&prompt[..32], 16).await;
 
-    // Hold one cold 33-token request on P. While P exceeds its 32-token budget
-    // a warm request can use the hard limit, then the 0.7 suffix limit applies.
+    let local = |limit| {
+        Some(json!({
+            "do_remote_prefill": false,
+            "do_remote_decode": false,
+            "max_local_prefill_tokens": limit,
+        }))
+    };
+    let warm = || async {
+        send_chat_ok(&router).await;
+        decode.captured().pop().unwrap().kv_transfer_params
+    };
+    // A cold 33-token request keeps P over its 32-token budget.
     router.pin_test_token_ids((100..133).collect());
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(send_chat_ok(&router), async {
             while prefill.captured().is_empty() {
                 tokio::task::yield_now().await;
             }
             router.pin_test_token_ids(prompt);
-            send_chat_ok(&router).await;
+            assert_eq!(warm().await, local(23), "no capacity yet");
+            capacity.release();
+            loop {
+                let params = warm().await;
+                if params == local(32) {
+                    break;
+                }
+                assert_eq!(params, local(23));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             gate.release();
         });
     })
     .await
     .unwrap();
-    send_chat_ok(&router).await;
+    assert_eq!(
+        decode.captured().last().unwrap().kv_transfer_params,
+        Some(prefill_kv())
+    );
+    assert_eq!(warm().await, local(23), "P is idle again");
     assert_eq!(prefill.captured().len(), 1);
-    let calls = decode.captured();
-    assert_eq!(calls[1].kv_transfer_params, Some(prefill_kv()));
-    for (index, limit) in [(0, 32), (2, 23)] {
-        assert_eq!(
-            calls[index].kv_transfer_params,
-            Some(json!({
-                "do_remote_prefill": false,
-                "do_remote_decode": false,
-                "max_local_prefill_tokens": limit,
-            }))
-        );
-    }
     check_grpc_bypass_refusals(&router, &prefill, &decode).await;
 }
 
@@ -956,6 +971,10 @@ async fn check_grpc_bypass_refusals(
     let (p, d) = (prefill.captured().len(), decode.captured().len());
     let mut request = chat(false);
     request.model = Some("mock-model".into());
+    let prompt_info = GenerateResponse {
+        prompt_info: Some(Default::default()),
+        ..Default::default()
+    };
     let partial = GenerateResponse {
         outputs: Some(SequenceOutput {
             text: "partial".into(),
@@ -966,6 +985,7 @@ async fn check_grpc_bypass_refusals(
     for reply in [
         Err(tonic::Status::deadline_exceeded("worker outcome unknown")),
         Ok(vec![Err(tonic::Status::failed_precondition("untagged"))]),
+        Ok(vec![Ok(prompt_info), Err(refusal.clone())]),
         Ok(vec![Ok(partial), Err(refusal.clone())]),
     ] {
         *decode.state.next_generate.lock().unwrap() = Some(reply);
@@ -981,7 +1001,7 @@ async fn check_grpc_bypass_refusals(
         .unwrap();
     assert!(String::from_utf8_lossy(&body).contains("prefix evicted"));
     assert_eq!(prefill.captured().len(), p);
-    assert_eq!(decode.captured().len(), d + 4);
+    assert_eq!(decode.captured().len(), d + 5);
 }
 
 /// Names the model the mocks report from `Control.GetModelInfo`.

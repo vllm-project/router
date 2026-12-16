@@ -7,6 +7,7 @@ mod kv_fixture;
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 mod test_pd_routing {
     use axum::http::{Method, StatusCode};
+    use metrics_exporter_prometheus::PrometheusBuilder;
     use serde_json::{json, Value};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -245,6 +246,11 @@ mod test_pd_routing {
                 }),
             )
             .route("/{worker}/v1/completions", post(mock_completion))
+            .route("/{worker}/v1/chat/completions", post(mock_completion))
+            .route(
+                "/d/v1/chat/completions/render",
+                post(|| async { Json(json!({"token_ids": (0..33).collect::<Vec<_>>()})) }),
+            )
             .route(
                 "/d/v1/completions/render",
                 post(|| async { Json(json!([{"token_ids": (0..33).collect::<Vec<_>>()}])) }),
@@ -324,19 +330,19 @@ mod test_pd_routing {
         } else {
             PdPrefillBypassPolicy::ShortSuffix
         };
-        router
-            .as_any()
-            .downcast_ref::<VllmPDRouter>()
-            .unwrap()
-            .configure_prefill_bypass(
-                &context.router_config,
-                PdPrefillBypassConfig {
-                    policy: Some(policy),
-                    p_busy_token_ratio: busy.then_some(0.8),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+        let pd = router.as_any().downcast_ref::<VllmPDRouter>().unwrap();
+        let bypass = PdPrefillBypassConfig {
+            policy: Some(policy),
+            p_busy_token_ratio: busy.then_some(0.8),
+            ..Default::default()
+        };
+        let configure = || pd.configure_prefill_bypass(&context.router_config, bypass);
+        if busy {
+            let result = std::thread::scope(|s| s.spawn(configure).join().unwrap());
+            assert!(result.unwrap_err().contains("Tokio runtime"));
+        }
+        configure().unwrap();
+        assert!(configure().is_err());
         let registration = discovery_address.map(|address| {
             let dealer = zmq::Context::new().socket(zmq::DEALER).unwrap();
             dealer.set_linger(0).unwrap();
@@ -368,8 +374,13 @@ mod test_pd_routing {
     async fn http_pd_bypass_requires_worker_capability() {
         for pool in [Pool::NoCapability, Pool::StaticLayout] {
             let f = mock_http_bypass(pool).await;
+            let recorder = PrometheusBuilder::new().build_recorder();
+            let _guard = metrics::set_default_local_recorder(&recorder);
             f.route(completion("warm")).await;
             assert_eq!(f.take_calls(), ["P", "D"]);
+            assert!(recorder.handle().render().contains(
+                r#"vllm_router_pd_prefill_bypass_skipped_total{reason="unverified_kv"} 1"#
+            ));
         }
     }
 
@@ -389,6 +400,8 @@ mod test_pd_routing {
     #[tokio::test]
     async fn http_pd_bypass_uses_reported_capacity_with_non_kv_prefill() {
         let f = mock_http_bypass(Pool::BusyPrefill).await;
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
         // The held Prefill charges 33 tokens against the P worker's 32-token budget.
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(f.route(completion("hold")), async {
@@ -406,11 +419,22 @@ mod test_pd_routing {
         .await
         .unwrap();
         assert_eq!(f.take_calls(), ["D"]);
+        assert!(recorder
+            .handle()
+            .render()
+            .contains(r#"vllm_router_pd_prefill_capacity_checks_total{available="true"} "#));
     }
 
     #[tokio::test]
-    async fn http_pd_bypass_refusal_readmits_through_discovery() {
+    async fn http_pd_bypass_routes_chat_and_retries_refusals_through_discovery() {
         let f = mock_http_bypass(Pool::Discovery).await;
+        let chat = json!({"model":"mock-model", "messages":[{"role":"user","content":"warm"}]});
+        let response = f
+            .router
+            .route_transparent(None, "/v1/chat/completions", &Method::POST, chat)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(f.take_calls(), ["local"]);
         f.route(completion("tagged")).await;
         assert_eq!(f.take_calls(), ["local", "P", "D"]);
     }
@@ -418,7 +442,6 @@ mod test_pd_routing {
     #[tokio::test]
     async fn http_pd_bypass_only_redispatches_after_tagged_refusal() {
         use crate::common::{http::post, test_app::create_test_app_with_context};
-        use metrics_exporter_prometheus::PrometheusBuilder;
         use tower::ServiceExt;
 
         let f = mock_http_bypass(Pool::Static).await;

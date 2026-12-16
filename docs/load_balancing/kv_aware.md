@@ -168,6 +168,7 @@ When one Router serves multiple transfer-compatible groups, add one `--pd-pair P
 
 #### Prefill bypass
 
+The Rust and Python CLIs accept the same options and policies.
 For NIXL pull, add `--decode-policy kv_aware --pd-bypass-policy short_suffix`.
 An idle Decode worker (D) can skip Prefill (P) for a single text request with
 `n=1` when D has at least one reusable local KV block.

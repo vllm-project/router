@@ -6253,8 +6253,12 @@ mod tests {
             .select_decode(&workers, Some(&key), None, None, None)
             .unwrap();
         assert_eq!(hit.outcome, "sticky_hit");
+        let digest = key.staged_digest("decode", None, None);
+        let can_move = || KvAwarePolicy::allows_decode_pin(&policy, &workers[1..], &digest);
+        assert!(!can_move());
         first.binding.unwrap().release_ref();
         hit.binding.unwrap().release_ref();
+        assert!(can_move());
         let expired = policy
             .select_decode(&workers, Some(&key), None, None, None)
             .unwrap();
@@ -6296,11 +6300,18 @@ mod tests {
             .select_decode(&shrunk, Some(&key), None, None, None)
             .unwrap();
         assert_eq!((rebound.index, rebound.outcome), (0, "bind"));
+        let digest = key.staged_digest("decode", None, None);
+        let can_pin = || KvAwarePolicy::allows_decode_pin(&policy, &shrunk, &digest);
+        assert!(can_pin());
+        shrunk[0].set_healthy(false);
+        assert!(!can_pin());
+        shrunk[0].set_healthy(true);
 
         // A re-registered target reports a new registration epoch: the old
         // binding is stale and the stage reselects by its own score.
         let moved = decode_pool(&["http://d0", "http://d1"]);
         policy.register_target("http://d1", target("http://d1", 0));
+        assert!(!can_pin());
         moved[0].increment_load();
         let rebind = policy
             .select_decode(&moved, Some(&key), None, None, None)
