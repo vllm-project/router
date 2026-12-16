@@ -63,7 +63,13 @@ fn default_one() -> usize {
 
 impl MoriIOServiceRegistration {
     pub fn parsed_transfer_mode(&self) -> Option<MoriIOTransferMode> {
-        match self.transfer_mode.as_str() {
+        MoriIOTransferMode::parse(&self.transfer_mode)
+    }
+}
+
+impl MoriIOTransferMode {
+    pub(crate) fn parse(mode: &str) -> Option<Self> {
+        match mode {
             "READ" => Some(MoriIOTransferMode::Read),
             "WRITE" => Some(MoriIOTransferMode::Write),
             _ => None,
@@ -485,9 +491,7 @@ impl ServiceRegistry {
         guard.get(http_address).and_then(|i| i.dp_size)
     }
 
-    #[cfg(test)]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    pub(crate) fn register_test_instance(
+    pub(crate) fn register_static_instance(
         &self,
         http_address: String,
         zmq_address: String,

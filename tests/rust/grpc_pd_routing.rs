@@ -131,6 +131,39 @@ async fn pd_router_with_kv_sources(
         intra_node_data_parallel_size: dp_size,
         ..RouterConfig::default()
     };
+    start_pd(config, prefill_urls, decode, prefill_policy).await
+}
+
+async fn moriio_router(p: &MockVllmRsServer, d: &MockVllmRsServer, mode: &str) -> VllmPDRouter {
+    metrics();
+    let prefill_urls = vec![(p.grpc_url.clone(), None)];
+    let config = RouterConfig {
+        mode: RoutingMode::VllmPrefillDecode {
+            prefill_urls: prefill_urls.clone(),
+            decode_urls: vec![d.grpc_url.clone()],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: None,
+        },
+        kv_connector: KvConnector::MoriIO,
+        moriio_peers: vec![
+            format!("{}={mode},127.0.0.1,9300,9500,2", p.grpc_url),
+            format!("{}={mode},127.0.0.1,9301,9501,4", d.grpc_url),
+        ],
+        policy: PolicyConfig::RoundRobin,
+        ..RouterConfig::default()
+    };
+    let router = start_pd(config, prefill_urls, d, PolicyConfig::RoundRobin).await;
+    router.pin_test_token_ids(vec![1, 2, 3]);
+    router
+}
+
+async fn start_pd(
+    config: RouterConfig,
+    prefill_urls: Vec<(String, Option<u16>)>,
+    decode: &MockVllmRsServer,
+    prefill_policy: PolicyConfig,
+) -> VllmPDRouter {
     vllm_router_rs::config::ConfigValidator::validate(&config).unwrap();
     let ctx = create_test_context(config);
     // Separate P and D policy instances, as `RouterFactory` installs them.
@@ -344,6 +377,62 @@ async fn grpc_pd_mooncake_v1_dispatches_with_bootstrap_and_cancels_both_legs() {
             .load(),
         0
     );
+    send_chat_ok(&router).await;
+}
+
+#[tokio::test]
+async fn grpc_pd_static_moriio_read_waits_for_handoff_and_preserves_rank() {
+    let kv = json!({"do_remote_prefill":true, "remote_engine_id":"P", "remote_block_ids":[[7,8]],
+        "remote_dp_rank":1, "remote_dp_size":2, "remote_dp_rank_override":true});
+    let p = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        reply_delay: PREFILL_DELAY,
+        finish_kv_transfer_params: Some(kv.clone()),
+        ..Default::default()
+    })
+    .await;
+    let d = MockVllmRsServer::spawn().await;
+    let router = moriio_router(&p, &d, "READ").await;
+    disconnect_during_prefill(&router, &p).await;
+    assert!(d.captured().is_empty());
+    send_chat_ok(&router).await;
+    let requests = d.captured();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].kv_transfer_params.as_ref(), Some(&kv));
+}
+
+#[tokio::test]
+async fn grpc_pd_static_moriio_read_rejects_missing_handoff() {
+    let p = MockVllmRsServer::spawn().await;
+    let d = MockVllmRsServer::spawn().await;
+    let router = moriio_router(&p, &d, "READ").await;
+    let response = router.route_chat(None, &chat(false), None).await;
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_GATEWAY);
+    assert!(d.captured().is_empty());
+    assert_eq!(router.worker_registry().get_decode_workers()[0].load(), 0);
+}
+
+#[tokio::test]
+async fn grpc_pd_static_moriio_write_shares_transfer_id_and_cancels_both_legs() {
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        reply_delay: PREFILL_DELAY,
+        ..Default::default()
+    })
+    .await;
+    let decode = MockVllmRsServer::spawn().await;
+    let router = moriio_router(&prefill, &decode, "WRITE").await;
+    disconnect_during_prefill(&router, &prefill).await;
+    let (p, d) = (prefill.captured(), decode.captured());
+    assert_eq!((p.len(), d.len()), (1, 1));
+    assert_eq!(p[0].request_id, d[0].request_id);
+    assert!(p[0].request_id.contains("___prefill_addr_host:127.0.0.1,handshake:9300,notify:9500___decode_addr_host:127.0.0.1,handshake:9301,notify:9501_"));
+    let pkv = p[0].kv_transfer_params.as_ref().unwrap();
+    let dkv = d[0].kv_transfer_params.as_ref().unwrap();
+    assert_eq!(pkv["transfer_id"], dkv["transfer_id"]);
+    assert!(pkv["transfer_id"].as_str().unwrap().starts_with("tx-"));
+    assert_eq!(pkv["remote_tp_size"], 4);
+    assert_eq!(dkv["remote_tp_size"], 2);
+    assert_eq!(pkv["do_remote_decode"], true);
+    assert_eq!(dkv["do_remote_prefill"], true);
     send_chat_ok(&router).await;
 }
 

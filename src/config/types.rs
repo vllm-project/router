@@ -37,6 +37,9 @@ pub struct RouterConfig {
     /// Explicit routing pairs by Prefill base URL for a heterogeneous P/D pool.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub pd_worker_pairs: HashMap<String, Vec<String>>,
+    /// Static MoRI-IO metadata, one entry per P/D worker base URL.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moriio_peers: Vec<String>,
     /// Opt in to hiding KV placement until a complete authoritative recovery.
     #[serde(default)]
     pub kv_event_strict_recovery: bool,
@@ -1430,6 +1433,7 @@ impl Default for RouterConfig {
             },
             pd_kv_event_sources: HashMap::new(),
             pd_worker_pairs: Default::default(),
+            moriio_peers: Default::default(),
             kv_event_strict_recovery: false,
             policy: PolicyConfig::Random,
             host: "127.0.0.1".to_string(),
@@ -2334,6 +2338,7 @@ mod tests {
             },
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
+            moriio_peers: Default::default(),
             kv_event_strict_recovery: false,
             policy: PolicyConfig::PowerOfTwo {
                 load_check_interval_secs: 30,
@@ -2405,6 +2410,7 @@ mod tests {
             },
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
+            moriio_peers: Default::default(),
             kv_event_strict_recovery: false,
             policy: PolicyConfig::CacheAware {
                 cache_threshold: 0.9,
@@ -2477,6 +2483,7 @@ mod tests {
             },
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
+            moriio_peers: Default::default(),
             kv_event_strict_recovery: false,
             policy: PolicyConfig::RoundRobin,
             host: "::1".to_string(), // IPv6

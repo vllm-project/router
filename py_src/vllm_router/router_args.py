@@ -113,8 +113,9 @@ class RouterArgs:
     # dataclass kw_only needs Python 3.10 and this package supports 3.8.
     prefix_preparation_timeout_ms: int = 1000
     # listen(2) backlog of the client-facing socket (kernel caps it at net.core.somaxconn).
-    # Also last, for the same positional-binding reason as above.
+    # Append new arguments below to preserve positional bindings.
     listen_backlog: int = 128
+    moriio_peer: List[str] = dataclasses.field(default_factory=list)
 
     @staticmethod
     def add_cli_args(
@@ -324,6 +325,13 @@ class RouterArgs:
             default=[],
             metavar="PREFILL=DECODE[,DECODE...]",
             help="Explicit pairs for a mixed P/D pool.",
+        )
+        parser.add_argument(
+            f"--{prefix}moriio-peer",
+            action="append",
+            default=[],
+            metavar="URL=MODE,IP,HANDSHAKE_PORT,NOTIFY_PORT,TP",
+            help="MoRI-IO peer metadata (MODE is READ or WRITE) for each static Prefill and Decode URL.",
         )
         # PD-specific arguments
         parser.add_argument(

@@ -64,6 +64,7 @@ struct Router {
     kv_hybrid_layout: Option<std::path::PathBuf>,
     kv_event_topic: Vec<String>,
     pd_pair: Vec<String>,
+    moriio_peer: Vec<String>,
     worker_startup_timeout_secs: u64,
     worker_startup_check_interval: u64,
     cache_threshold: f32,
@@ -245,6 +246,7 @@ impl Router {
             epd: None,
             mode,
             pd_kv_event_sources: sources.pd,
+            moriio_peers: self.moriio_peer.clone(),
             pd_worker_pairs: config::parse_pd_worker_pairs(&self.pd_pair)?,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
             policy,
@@ -419,7 +421,8 @@ impl Router {
         session_affinity = String::from("off"),
         session_affinity_ttl_secs = 7200,
         prefix_preparation_timeout_ms = 1000,
-        listen_backlog = server::DEFAULT_LISTEN_BACKLOG
+        listen_backlog = server::DEFAULT_LISTEN_BACKLOG,
+        moriio_peer = vec![]
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -505,6 +508,7 @@ impl Router {
         session_affinity_ttl_secs: u64,
         prefix_preparation_timeout_ms: u64,
         listen_backlog: u32,
+        moriio_peer: Vec<String>,
     ) -> PyResult<Self> {
         let session_affinity = match session_affinity.as_str() {
             "off" => config::SessionAffinityMode::Off,
@@ -552,6 +556,7 @@ impl Router {
             kv_hybrid_layout,
             kv_event_topic,
             pd_pair,
+            moriio_peer,
             worker_startup_timeout_secs,
             worker_startup_check_interval,
             cache_threshold,

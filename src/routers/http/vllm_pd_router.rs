@@ -790,7 +790,10 @@ impl VllmPDRouter {
                 } else {
                     // READ mode: extract params from prefill response and inject remote_dp_size.
                     let mut params = prefill_response_json?.get("kv_transfer_params")?.clone();
-                    params["remote_dp_size"] = json!(remote_dp_size);
+                    params
+                        .as_object_mut()?
+                        .entry("remote_dp_size")
+                        .or_insert(json!(remote_dp_size));
                     Some(params)
                 }
             }
@@ -823,13 +826,37 @@ impl VllmPDRouter {
                 .is_some_and(Self::valid_mooncake_v2_handoff)
     }
 
-    fn invalid_mooncake_v2_handoff(prefill: &str, path: &str, started: Instant) -> Response {
-        const MESSAGE: &str = "Prefill returned no valid Mooncake V2 KV handoff";
-        warn!(prefill_url = prefill, path, "{MESSAGE}");
+    fn handoff_error(&self, response: &Value) -> Option<&'static str> {
+        if self.missing_mooncake_v2_handoff(response) {
+            return Some("Prefill returned no valid Mooncake V2 KV handoff");
+        }
+        if self.kv_connector == KvConnector::MoriIO
+            && !self.use_discovery
+            && self.moriio_transfer_mode() == Some(MoriIOTransferMode::Read)
+        {
+            let kv = &response["kv_transfer_params"];
+            if !kv["remote_block_ids"].is_array()
+                || !kv["remote_engine_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty())
+            {
+                return Some("Prefill returned no valid MoRI-IO READ KV handoff");
+            }
+        }
+        None
+    }
+
+    fn invalid_handoff(
+        message: &'static str,
+        prefill: &str,
+        path: &str,
+        started: Instant,
+    ) -> Response {
+        warn!(prefill_url = prefill, path, "{message}");
         RouterMetrics::record_pd_prefill_error(prefill);
         RouterMetrics::record_pd_request(path);
         RouterMetrics::record_pd_request_duration(path, started.elapsed());
-        (StatusCode::BAD_GATEWAY, MESSAGE).into_response()
+        (StatusCode::BAD_GATEWAY, message).into_response()
     }
 
     fn valid_mooncake_v2_handoff(params: &Value) -> bool {
@@ -2734,8 +2761,9 @@ impl VllmPDRouter {
             }
         };
 
-        if self.missing_mooncake_v2_handoff(&prefill_response_json) {
-            return Ok(Self::invalid_mooncake_v2_handoff(
+        if let Some(message) = self.handoff_error(&prefill_response_json) {
+            return Ok(Self::invalid_handoff(
+                message,
                 &prefill_base_url,
                 path,
                 start_time,
@@ -2959,13 +2987,12 @@ impl VllmPDRouter {
                             transfer_id.as_deref().unwrap_or(""),
                         )
                     }),
-                KvConnector::Mooncake if self.mooncake_can_overlap(path) => self
-                    .build_decode_kv_transfer_params(
-                        prefill_worker.as_ref(),
-                        None,
-                        transfer_id.as_deref(),
-                        Some(&request_id),
-                    ),
+                _ if self.can_overlap_with_metadata(path) => self.build_decode_kv_transfer_params(
+                    prefill_worker.as_ref(),
+                    None,
+                    transfer_id.as_deref(),
+                    Some(&request_id),
+                ),
                 _ => None,
             };
             if let Some(decode_params) = concurrent_params {
@@ -3010,9 +3037,9 @@ impl VllmPDRouter {
             Some(kv) => json!({ "kv_transfer_params": kv }),
             None => json!({}),
         };
-        if self.missing_mooncake_v2_handoff(&prefill_response_json) {
+        if let Some(message) = self.handoff_error(&prefill_response_json) {
             attempt.release();
-            return Self::invalid_mooncake_v2_handoff(&prefill_base_url, path, start_time);
+            return Self::invalid_handoff(message, &prefill_base_url, path, start_time);
         }
 
         // Prefill is done, so the decode pool can be read live. The committed
@@ -3076,12 +3103,18 @@ impl VllmPDRouter {
         response
     }
 
-    // A static V1 bootstrap and the shared transfer ID are sufficient to
-    // start Decode once its placement is final. V2 still needs the P reply.
-    fn mooncake_can_overlap(&self, path: &str) -> bool {
-        !self.use_discovery
-            && self.epd.is_none()
-            && matches!(path, "/v1/chat/completions" | "/v1/completions")
+    // With a final D placement, WRITE already knows its peer addresses
+    // and static Mooncake V1 knows its bootstrap. READ and V2 need P's reply.
+    fn can_overlap_with_metadata(&self, path: &str) -> bool {
+        match self.kv_connector {
+            KvConnector::MoriIO => self.moriio_transfer_mode() == Some(MoriIOTransferMode::Write),
+            KvConnector::Mooncake => {
+                !self.use_discovery
+                    && self.epd.is_none()
+                    && matches!(path, "/v1/chat/completions" | "/v1/completions")
+            }
+            _ => false,
+        }
     }
 
     /// Both legs can start together. A failed leg cancels its peer.
@@ -3208,11 +3241,7 @@ impl VllmPDRouter {
             KvConnector::Nixl => self
                 .get_nixl_push_identity(prefill_worker.base_url(), prefill_worker.dp_rank())
                 .is_some(),
-            KvConnector::MoriIO => self.moriio_transfer_mode() == Some(MoriIOTransferMode::Write),
-            // V1 has the transfer ID and bootstrap metadata at admission.
-            // The caller only gets here when Decode is already committed.
-            KvConnector::Mooncake => self.mooncake_can_overlap(path),
-            KvConnector::MooncakeV2 => false,
+            _ => self.can_overlap_with_metadata(path),
         };
         if !concurrent {
             return None;
@@ -3562,10 +3591,34 @@ impl VllmPDRouter {
                 .chain(decode_urls.iter().cloned())
                 .filter(|url| crate::backend::is_grpc_url(url))
                 .collect();
-            let pd_router = PdRouterBase::new(prefill_urls.clone(), decode_urls, ctx).await?;
-
-            // No service discovery in direct URL mode
             let service_registry = Arc::new(ServiceRegistry::new());
+            if kv_connector == KvConnector::MoriIO && !ctx.router_config.moriio_peers.is_empty() {
+                let peers = ctx.router_config.static_moriio_peers()?;
+                for (url, role) in prefill_urls
+                    .iter()
+                    .map(|p| (&p.0, ServiceType::Prefill))
+                    .chain(decode_urls.iter().map(|d| (d, ServiceType::Decode)))
+                {
+                    let url = crate::backend::strip_dp_suffix(url);
+                    let peer = peers
+                        .get(url)
+                        .ok_or_else(|| format!("No MoRI-IO peer for {url}"))?;
+                    let key = url
+                        .trim_start_matches("http://")
+                        .trim_start_matches("https://");
+                    service_registry
+                        .moriio_transfer_mode
+                        .get_or_init(|| peer.mode);
+                    service_registry.register_static_instance(
+                        key.to_owned(),
+                        peer.zmq.clone(),
+                        role,
+                        peer.tp,
+                        None,
+                    );
+                }
+            }
+            let pd_router = PdRouterBase::new(prefill_urls.clone(), decode_urls, ctx).await?;
             let program_runtime = PdProgramRuntime::new(ctx, service_registry.clone(), false)?;
 
             info!("VllmPDRouter created successfully with direct URLs");
