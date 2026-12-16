@@ -208,34 +208,6 @@ impl DecodeCommitInput {
             probe: false,
         }
     }
-
-    fn attach_committed_worker(
-        &self,
-        attempt: &PdAttempt,
-        decision: &StageDecision,
-        candidates: &[Arc<dyn Worker>],
-    ) -> Option<Arc<dyn Worker>> {
-        let outcome = if decision.endpoint == self.provisional_endpoint {
-            "same"
-        } else {
-            "changed"
-        };
-        RouterMetrics::record_pd_decode_commit(outcome);
-        if let Some(affinity) = decision.affinity_outcome {
-            RouterMetrics::record_pd_affinity_decision("decode", affinity);
-        }
-        let worker = candidates.get(decision.worker_index)?.clone();
-        attempt.attach_decode_worker(worker.clone());
-        debug!(
-            version = 1,
-            decode = %worker.url(),
-            outcome,
-            provisional = ?self.provisional_endpoint,
-            committed = ?decision.endpoint,
-            "P/D decode committed at dispatch"
-        );
-        Some(worker)
-    }
 }
 
 /// Where a deferred commitment refreshes its decode candidates from.
@@ -1234,6 +1206,15 @@ impl VllmPDRouter {
         }
     }
 
+    fn discovered_base_url(address: &str) -> String {
+        let (base, _) = dp_utils::parse_worker_url(address);
+        if base.starts_with("http://") || base.starts_with("https://") {
+            base
+        } else {
+            format!("http://{base}")
+        }
+    }
+
     fn discovery_candidates(
         &self,
         instances: Vec<(String, String, Option<usize>)>,
@@ -1255,7 +1236,6 @@ impl VllmPDRouter {
     ) -> Result<Vec<Arc<dyn Worker>>, String> {
         let mut workers: Vec<Arc<dyn Worker>> = Vec::new();
         for (address, _, registered_dp_size) in instances {
-            let (base, _) = dp_utils::parse_worker_url(&address);
             let dp_size = match kv_connector {
                 // Respect an explicit registration, including an explicit
                 // single-rank size. Preserve the legacy single-rank MoRI-IO default.
@@ -1266,11 +1246,7 @@ impl VllmPDRouter {
                     .max(1),
             };
             let ranks = dp_utils::expand_dp_ranks(&address, dp_size)?;
-            let url = if base.starts_with("http://") || base.starts_with("https://") {
-                base.clone()
-            } else {
-                format!("http://{base}")
-            };
+            let url = Self::discovered_base_url(&address);
             let role = match service_type {
                 ServiceType::Prefill => WorkerType::Prefill {
                     bootstrap_port: None,
@@ -1702,14 +1678,40 @@ impl VllmPDRouter {
                 "No eligible decode worker at dispatch".to_owned(),
             ));
         };
-        input
-            .attach_committed_worker(attempt, &decision, &candidates)
-            .ok_or_else(|| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Committed decode worker left the pool".to_owned(),
-                )
-            })
+        let Some(worker) = candidates.get(decision.worker_index).cloned() else {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Committed decode worker left the pool".to_owned(),
+            ));
+        };
+        Self::attach_committed_worker(input, attempt, &decision, &worker);
+        Ok(worker)
+    }
+
+    fn attach_committed_worker(
+        input: &DecodeCommitInput,
+        attempt: &PdAttempt,
+        decision: &StageDecision,
+        worker: &Arc<dyn Worker>,
+    ) {
+        let outcome = if decision.endpoint == input.provisional_endpoint {
+            "same"
+        } else {
+            "changed"
+        };
+        RouterMetrics::record_pd_decode_commit(outcome);
+        if let Some(affinity) = decision.affinity_outcome {
+            RouterMetrics::record_pd_affinity_decision("decode", affinity);
+        }
+        attempt.attach_decode_worker(worker.clone());
+        debug!(
+            version = 1,
+            decode = %worker.url(),
+            outcome,
+            provisional = ?input.provisional_endpoint,
+            committed = ?decision.endpoint,
+            "P/D decode committed at dispatch"
+        );
     }
 
     /// Cheap opt-in gate: only Program-capable requests are serialized twice.
@@ -2155,12 +2157,12 @@ impl VllmPDRouter {
                 decode_worker,
                 path,
                 headers,
-                attempt,
+                attempt.clone(),
                 commit.as_ref(),
             )
             .await
         {
-            Ok(response) => response,
+            Ok(response) => attempt.track_response(response),
             Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
         }
     }
@@ -4095,12 +4097,12 @@ impl RouterTrait for VllmPDRouter {
                     decode_worker.clone(),
                     path,
                     headers,
-                    attempt,
+                    attempt.clone(),
                     commit.as_ref(),
                 )
                 .await
             {
-                Ok(response) => response,
+                Ok(response) => attempt.track_response(response),
                 Err(e) => {
                     error!(
                         "Transparent proxy request failed: prefill={}, decode={}, error={}",

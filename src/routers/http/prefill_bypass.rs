@@ -19,7 +19,7 @@ use super::super::{
     dp_utils,
     pd_kv_state::PdKvState,
     pd_router::select_decode_stage,
-    pd_types::{error_chain, Loads, PdAttempt, PdEndpoint, Stage},
+    pd_types::{error_chain, Loads, PdAttempt, PdEndpoint, PdLoadSample, Stage},
     vllm_service_discovery::ServiceRegistry,
 };
 use super::{
@@ -104,14 +104,8 @@ fn capacity_targets(
     let mut bases = HashMap::<_, Vec<_>>::new();
     if let Some(discovery) = discovery {
         for (address, registration) in discovery.prefill_registrations() {
-            let (base, _) = dp_utils::parse_worker_url(&address);
-            let url = if base.starts_with("http://") || base.starts_with("https://") {
-                base
-            } else {
-                format!("http://{base}")
-            };
             bases
-                .entry(url)
+                .entry(VllmPDRouter::discovered_base_url(&address))
                 .or_default()
                 .push(PrefillRegistration::Discovered(registration));
         }
@@ -527,23 +521,13 @@ impl VllmPDRouter {
             attempt: &attempt,
             commit,
         };
-        let response = match self.try_prefill_bypass(input).await {
-            Some(response) => response,
-            None => {
-                self.process_vllm_two_stage_request(
-                    request,
-                    prefill,
-                    decode,
-                    path,
-                    headers,
-                    attempt.clone(),
-                    None,
-                    commit,
-                )
-                .await?
-            }
-        };
-        Ok(attempt.track_response(response))
+        if let Some(response) = self.try_prefill_bypass(input).await {
+            return Ok(response);
+        }
+        self.process_vllm_two_stage_request(
+            request, prefill, decode, path, headers, attempt, None, commit,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -687,21 +671,19 @@ impl VllmPDRouter {
         else {
             return skip_bypass("worker_changed");
         };
-        let prefill_endpoint = PdEndpoint::for_worker(prefill);
+        let prefill_key = (Stage::Prefill, PdEndpoint::for_worker(prefill));
         let mut dispatch_limit = None;
         let mut allows = |loads: &Loads| {
-            if state.local_prefill_revision(worker.as_ref()) != Some(revision) {
+            if !reservation.is_idle(loads, &endpoint)
+                || state.local_prefill_revision(worker.as_ref()) != Some(revision)
+            {
                 return false;
             }
-            dispatch_limit = load_dispatch_limit(
-                feature,
-                loads,
-                prefill_capacity().map(|capacity| (&prefill_endpoint, capacity)),
-                &endpoint,
-                reservation,
-                estimate,
-                attempt.prefill_token_charge(),
-            );
+            let ratio = prefill_capacity().and_then(|capacity| {
+                let load = loads.get(&prefill_key)?;
+                prefill_load_ratio(load, attempt.prefill_token_charge(), capacity)
+            });
+            dispatch_limit = feature.dispatch_limit(estimate, ratio);
             dispatch_limit.is_some()
         };
         if let Some(commit) = commit {
@@ -722,7 +704,7 @@ impl VllmPDRouter {
             }) else {
                 return skip_bypass("admission");
             };
-            commit.attach_committed_worker(attempt, &decision, candidates)?;
+            Self::attach_committed_worker(commit, attempt, &decision, &worker);
         } else if !attempt.check_decode_reservation(reserved, allows) {
             return skip_bypass("admission");
         }
@@ -916,30 +898,15 @@ impl DecodeReservation {
     }
 }
 
-fn load_dispatch_limit(
-    feature: &PrefillBypass,
-    loads: &Loads,
-    prefill: Option<(&PdEndpoint, u64)>,
-    decode: &PdEndpoint,
-    reservation: DecodeReservation,
-    estimate: PrefillEstimate,
-    own_prefill_tokens: Option<u64>,
-) -> Option<usize> {
-    if !reservation.is_idle(loads, decode) {
+fn prefill_load_ratio(load: &PdLoadSample, own_tokens: Option<u64>, capacity: u64) -> Option<f64> {
+    // Only unknown work from other requests makes the load estimate unusable.
+    if load.unknown_prefill_requests != usize::from(own_tokens.is_none()) {
         return None;
     }
-    // A missing charge for this request does not obscure known work from others.
-    let prefill_token_ratio = prefill.and_then(|(endpoint, capacity)| {
-        let load = loads.get(&(Stage::Prefill, endpoint.clone()))?;
-        (load.unknown_prefill_requests == usize::from(own_prefill_tokens.is_none()))
-            .then(|| {
-                load.active_prefill_tokens
-                    .checked_sub(own_prefill_tokens.unwrap_or(0))
-            })
-            .flatten()
-            .map(|tokens| tokens as f64 / capacity as f64)
-    });
-    feature.dispatch_limit(estimate, prefill_token_ratio)
+    let tokens = load
+        .active_prefill_tokens
+        .checked_sub(own_tokens.unwrap_or(0))?;
+    Some(tokens as f64 / capacity as f64)
 }
 
 async fn prepare_estimate(
@@ -1042,7 +1009,6 @@ async fn local_http_response(
 mod tests {
     use super::*;
     use crate::core::{BasicWorker, WorkerType};
-    use crate::routers::http::pd_types::PdLoadSample;
     use PdPrefillBypassPolicy::{BusyPrefill, ShortSuffix, ShortSuffixOrBusyPrefill};
 
     #[test]
@@ -1310,42 +1276,18 @@ mod tests {
 
     #[test]
     fn token_ratio_uses_only_known_work_from_other_prefills() {
-        let bypass = PrefillBypass::from_config(PdPrefillBypassConfig {
-            policy: Some(BusyPrefill),
-            p_busy_token_ratio: Some(0.8),
-            ..Default::default()
-        })
-        .unwrap()
-        .unwrap();
-        let endpoint = PdEndpoint {
-            http_url: "P".into(),
-            dp_rank: None,
-        };
-        for (charged, unknown, own, allowed) in [
-            (11, 0, Some(9), false),
-            (18, 0, Some(9), true),
-            (18, 1, Some(9), false),
-            (9, 1, None, true),
+        for (charged, unknown, own, ratio) in [
+            (11, 0, Some(9), Some(0.2)),
+            (18, 0, Some(9), Some(0.9)),
+            (18, 1, Some(9), None),
+            (9, 1, None, Some(0.9)),
         ] {
             let sample = PdLoadSample {
                 active_prefill_tokens: charged,
                 unknown_prefill_requests: unknown,
                 ..Default::default()
             };
-            let loads = Loads::from([((Stage::Prefill, endpoint.clone()), sample)]);
-            let limit = load_dispatch_limit(
-                &bypass,
-                &loads,
-                Some((&endpoint, 10)),
-                &endpoint,
-                DecodeReservation::Deferred,
-                PrefillEstimate {
-                    prompt_tokens: 10,
-                    remaining_tokens: 8,
-                },
-                own,
-            );
-            assert_eq!(limit.is_some(), allowed);
+            assert_eq!(prefill_load_ratio(&sample, own, 10), ratio);
         }
     }
 }
