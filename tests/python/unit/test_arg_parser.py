@@ -6,6 +6,8 @@ without starting actual router instances.
 """
 
 import argparse
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -53,6 +55,26 @@ class TestListenBacklogArg:
 
 
 class TestKvLauncherArgs:
+    def test_mooncake_store_events_reaches_native_config(self):
+        # A subprocess times out if losing the option lets the server start.
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from vllm_router.launch_router import parse_router_args\n"
+                "from vllm_router.router import Router\n"
+                "args = parse_router_args(['--mooncake-store-events', 'invalid-endpoint'])\n"
+                "Router.from_args(args).start()",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert result.returncode != 0
+        assert "ValueError: Configuration validation failed" in result.stderr
+        assert "--mooncake-store-events" in result.stderr
+
     def test_defaults(self):
         args = parse_router_args([])
         assert args.kv_aware_session_affinity_ttl_secs is None

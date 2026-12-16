@@ -674,7 +674,7 @@ fn push_kv() -> Value {
     })
 }
 
-fn push_decode_kv(request_id: &str) -> Value {
+fn push_decode_kv(request_id: &str, transfer_id: &str) -> Value {
     json!({
         "do_remote_prefill": true,
         "do_remote_decode": false,
@@ -683,6 +683,7 @@ fn push_decode_kv(request_id: &str) -> Value {
         "remote_port": 5600,
         "tp_size": 1,
         "remote_request_id": request_id,
+        "transfer_id": transfer_id,
     })
 }
 
@@ -861,9 +862,13 @@ async fn grpc_pd_nixl_push_dispatches_both_legs_once_identity_is_cached() {
     for (i, (p, d)) in p.iter().zip(&d).enumerate() {
         assert!(p.unary);
         assert_eq!(p.request_id, d.request_id);
+        let transfer_id = p.kv_transfer_params.as_ref().expect("prefill kv params")["transfer_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .expect("prefill transfer_id");
         assert_eq!(
             d.kv_transfer_params.as_ref(),
-            Some(&push_decode_kv(&d.request_id))
+            Some(&push_decode_kv(&d.request_id, transfer_id))
         );
         let gap = d.received_at.unwrap() - p.received_at.unwrap();
         if i == 0 {
