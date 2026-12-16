@@ -47,7 +47,11 @@ class TestListenBacklogArg:
         backlog = names.index("listen_backlog")
         assert backlog > names.index("max_concurrent_requests")
         assert backlog > names.index("prefix_preparation_timeout_ms")
-        assert names.index("worker_metric_label") > names.index("mooncake_store_events")
+        assert (
+            names.index("mooncake_store_events")
+            < names.index("sse_forward_stall_timeout_secs")
+            < names.index("worker_metric_label")
+        )
 
     @pytest.mark.parametrize("value", [0, -1, 2**31])
     def test_rejects_out_of_range_backlog(self, value):
@@ -190,7 +194,11 @@ class TestSessionAffinityArgs:
         assert names.index("session_affinity_ttl_secs") > events_at
         # New options are appended, so existing positional callers keep working.
         assert names.index("listen_backlog") > events_at
-        assert names.index("worker_metric_label") > names.index("mooncake_store_events")
+        assert (
+            names.index("mooncake_store_events")
+            < names.index("sse_forward_stall_timeout_secs")
+            < names.index("worker_metric_label")
+        )
 
         from vllm_router_rs import PolicyType
 
