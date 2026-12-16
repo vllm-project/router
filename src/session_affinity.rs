@@ -18,10 +18,14 @@ use crate::core::Worker;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AffinityOutcome {
     NoSession,
+    /// The pin was used and the policy was not called.
     StickyHit,
     Bind,
     Rebind,
     RetryBypass,
+    /// Soft mode called the policy and it selected the current pin. The pin
+    /// stays. The policy already recorded this request.
+    Kept,
 }
 
 /// Live pins per worker registration, copied for one first pick.
@@ -375,10 +379,13 @@ impl SessionAffinity {
             self.drop_unused_binder(key, binder);
             return Some((idx, AffinityOutcome::NoSession));
         }
+        // The policy already ran. Staying on the rejected pin is not a sticky
+        // hit: that label means the policy was skipped, and the router would
+        // record the request a second time.
         let outcome = if !had_pin {
             AffinityOutcome::Bind
         } else if rejected == Some(idx) {
-            AffinityOutcome::StickyHit
+            AffinityOutcome::Kept
         } else {
             AffinityOutcome::Rebind
         };
@@ -685,7 +692,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!((again, outcome), (0, AffinityOutcome::StickyHit));
+        assert_eq!((again, outcome), (0, AffinityOutcome::Kept));
         assert_eq!(affinity.active_sessions(workers[0].as_ref()), 1);
     }
 

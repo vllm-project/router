@@ -1791,9 +1791,10 @@ impl Router {
         candidates.get(chosen).copied()
     }
 
-    /// Hard session pin in front of `policy`, shared by the typed and
-    /// transparent paths. A sticky hit skips the policy, so `cache_aware`
-    /// still records the prompt on the pinned worker.
+    /// Session pin in front of `policy`, shared by the typed and transparent
+    /// paths. A sticky hit skips the policy, so `cache_aware` still records
+    /// the prompt on the pinned worker. `Kept` means the policy already ran
+    /// and stayed on the pin, so this path must not record that request again.
     #[allow(clippy::too_many_arguments)]
     fn select_with_session_affinity(
         affinity: &crate::session_affinity::SessionAffinity,
@@ -9295,6 +9296,79 @@ mod tests {
         let mut fresh = second.clone();
         fresh.extend([17, 18]);
         assert_eq!(pick("b", &fresh), pinned);
+    }
+
+    #[test]
+    fn soft_same_worker_records_one_policy_decision() {
+        use crate::core::{BasicWorker, WorkerType};
+        use crate::policies::RoundRobinPolicy;
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let policy = RoundRobinPolicy::new();
+        let workers: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://soft{i}:8000"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let affinity = crate::session_affinity::SessionAffinity::soft(7200);
+        let decisions = |rendered: &str| -> u64 {
+            rendered
+                .lines()
+                .filter(|line| line.starts_with("vllm_router_policy_decisions_total{"))
+                .map(|line| {
+                    line.split_whitespace()
+                        .last()
+                        .unwrap_or("0")
+                        .parse::<f64>()
+                        .unwrap_or(0.0) as u64
+                })
+                .sum()
+        };
+        metrics::with_local_recorder(&recorder, || {
+            let pinned = Router::select_with_session_affinity(
+                &affinity,
+                &policy,
+                Some("s"),
+                &workers,
+                &[],
+                None,
+                None,
+                KvRequestTokens::Shared(None),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            for _ in 0..5 {
+                pinned.increment_load();
+            }
+            let other = workers
+                .iter()
+                .find(|worker| worker.url() != pinned.url())
+                .unwrap()
+                .url()
+                .to_string();
+            let before = decisions(&recorder.handle().render());
+            let stayed = Router::select_with_session_affinity(
+                &affinity,
+                &policy,
+                Some("s"),
+                &workers,
+                &[other],
+                None,
+                None,
+                KvRequestTokens::Shared(None),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(stayed.url(), pinned.url());
+            assert_eq!(decisions(&recorder.handle().render()) - before, 1);
+        });
     }
 
     /// Helper: start a minimal mock server that responds 200 on /health.
