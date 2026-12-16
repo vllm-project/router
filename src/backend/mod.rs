@@ -116,9 +116,10 @@ pub(crate) mod stream_output {
             tx.send(Ok(chunk)).is_ok()
         }
 
-        pub(crate) async fn send_bounded<T, E>(
+        /// Reserve capacity before publishing the output frame marker.
+        pub(crate) async fn send_bounded<T>(
             &mut self,
-            tx: &tokio::sync::mpsc::Sender<Result<T, E>>,
+            tx: &tokio::sync::mpsc::Sender<T>,
             chunk: T,
             has_generated_output: bool,
         ) -> bool {
@@ -126,7 +127,7 @@ pub(crate) mod stream_output {
                 return false;
             };
             self.record_frame(has_generated_output);
-            permit.send(Ok(chunk));
+            permit.send(chunk);
             true
         }
 
@@ -141,30 +142,6 @@ pub(crate) mod stream_output {
                 );
             }
             self.emitted = next;
-        }
-
-        /// Reserve capacity before publishing the output frame marker.
-        pub(crate) async fn send_bounded(
-            &mut self,
-            tx: &tokio::sync::mpsc::Sender<bytes::Bytes>,
-            chunk: bytes::Bytes,
-            has_generated_output: bool,
-        ) -> bool {
-            let Ok(permit) = tx.reserve().await else {
-                return false;
-            };
-            let next = self.emitted.saturating_add(1);
-            if has_generated_output {
-                let _ = self.first_output.compare_exchange(
-                    0,
-                    next,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                );
-            }
-            permit.send(chunk);
-            self.emitted = next;
-            true
         }
 
         #[cfg(all(test, feature = "cpu", feature = "ready"))]

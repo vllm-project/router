@@ -350,7 +350,7 @@ async fn stream_events(
                     chunk.choices[0].finish_reason =
                         Some(finish_name(&finish_reason, message.has_tool_calls()));
                     if !producer_output_frame
-                        .send_bounded(&tx, super::super::openai::format_sse(&chunk), false)
+                        .send_bounded(&tx, Ok(super::super::openai::format_sse(&chunk)), false)
                         .await
                     {
                         break;
@@ -363,7 +363,10 @@ async fn stream_events(
                             reply.created,
                             usage(&tokens),
                         );
-                        if !producer_output_frame.send_bounded(&tx, line, false).await {
+                        if !producer_output_frame
+                            .send_bounded(&tx, Ok(line), false)
+                            .await
+                        {
                             break;
                         }
                     }
@@ -377,13 +380,13 @@ async fn stream_events(
             }
             if done {
                 let _ = producer_output_frame
-                    .send_bounded(&tx, SSE_DONE.into(), false)
+                    .send_bounded(&tx, Ok(SSE_DONE.into()), false)
                     .await;
                 reply.abort.disarm();
                 return;
             }
             if !producer_output_frame
-                .send_bounded(&tx, super::super::openai::format_sse(&chunk), generated)
+                .send_bounded(&tx, Ok(super::super::openai::format_sse(&chunk)), generated)
                 .await
             {
                 break;
@@ -395,7 +398,9 @@ async fn stream_events(
         }
         // Concurrent P/D holds the body until Prefill settles or Decode fails.
         failed_tx.send_replace(true);
-        let _ = producer_output_frame.send_bounded(&tx, line, false).await;
+        let _ = producer_output_frame
+            .send_bounded(&tx, Ok(line), false)
+            .await;
     });
     let mut response = Response::builder()
         .status(StatusCode::OK)
