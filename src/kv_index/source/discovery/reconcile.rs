@@ -183,8 +183,8 @@ impl KvIndexSupervisor {
         self.worker_registrations()
     }
 
-    /// Ordinary serving re-probes automatically discovered layouts whose
-    /// monitor revoked trust.
+    /// Ordinary serving rechecks external rank ownership even for trusted
+    /// layouts: engine metrics can change without a publisher change.
     pub(crate) async fn refresh_discovered_workers(&self) -> HashMap<String, WorkerRegistration> {
         let _refresh = self.refresh_lock.lock().await;
         let refresh = {
@@ -193,7 +193,9 @@ impl KvIndexSupervisor {
                 .lock()
                 .iter()
                 .filter(|(base, lifecycle)| {
-                    if lifecycle.state.lock().hash_fence.is_active() {
+                    if lifecycle.external_rank.is_some()
+                        || lifecycle.state.lock().hash_fence.is_active()
+                    {
                         return lifecycle.refresh_due();
                     }
                     lifecycle.layout_rebind_due()

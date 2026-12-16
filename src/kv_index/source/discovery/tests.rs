@@ -3234,7 +3234,7 @@ async fn external_dp_rebinds_local_zero_after_rank_change() {
 #[tokio::test]
 async fn external_dp_refresh_rechecks_ownership_even_with_unchanged_sources() {
     let matching = METRICS_ONLY.replace("engine=\"0\"", "engine=\"3\"");
-    let worker = HashAdmissionWorker::start(1, &matching).await;
+    let worker = HashAdmissionWorker::start(1, "").await;
     let supervisor = &worker.supervisor;
     let url = &worker.url;
     let source = worker.sources.lock()["0"].clone();
@@ -3246,24 +3246,32 @@ async fn external_dp_refresh_rechecks_ownership_even_with_unchanged_sources() {
             .unwrap()
             .index_rank(0)
     };
-    assert_eq!(rank(), 3);
+    assert_eq!(rank(), 0);
     let multiple = format!("{matching}\n{METRICS_ONLY}");
     for (report, expected) in [
+        (&matching[..], 3),
         ("", 3),
         (METRICS_ONLY, 0),
         ("", 0),
         (&matching, 3),
         (&multiple, 0),
     ] {
+        let previous = rank();
         *worker.metrics.lock() = report.to_owned();
         supervisor.lifecycle_for_worker(url).state.lock().checked = None;
-        supervisor
-            .refresh_workers(
-                &HashSet::from([url.clone()]),
-                &HashSet::new(),
-                &HashSet::new(),
-            )
-            .await;
+        let changes = supervisor.refresh_discovered_workers().await;
+        assert_eq!(changes.contains_key(url), previous != expected, "{report}");
         assert_eq!(rank(), expected, "{report}");
     }
+    // P/D refresh uses a separate entry point with the same admission rules.
+    *worker.metrics.lock() = matching;
+    supervisor.lifecycle_for_worker(url).state.lock().checked = None;
+    supervisor
+        .refresh_workers(
+            &HashSet::from([url.clone()]),
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .await;
+    assert_eq!(rank(), 3);
 }
