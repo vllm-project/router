@@ -41,8 +41,9 @@ pub(crate) struct WorkerRegistration {
 /// Control observations for the same owner used by its event subscribers.
 /// Descriptor failures and layout freshness have distinct clocks and evidence.
 pub(super) struct WorkerLifecycle {
-    /// Only a verified single-engine HTTP endpoint can publish a nonlocal rank.
+    // Retain the candidate across contradictory reports so a later refresh can re-admit it.
     pub(super) external_rank: Option<u32>,
+    pub(super) external_rank_verified: bool,
     pub(super) active: Arc<AtomicBool>,
     layout: bool,
     pub(super) state: Mutex<LifecycleState>,
@@ -116,8 +117,13 @@ pub(super) enum SourceAction {
 }
 
 impl WorkerLifecycle {
+    pub(super) fn reports_external_rank(&self, configs: &EngineCacheConfigs) -> bool {
+        self.external_rank
+            .is_some_and(|rank| configs.len() == 1 && configs.contains_key(&rank))
+    }
+
     pub(super) fn index_rank(&self, local: u32) -> u32 {
-        if local == 0 {
+        if local == 0 && self.external_rank_verified {
             self.external_rank.unwrap_or(local)
         } else {
             local
@@ -132,6 +138,7 @@ impl WorkerLifecycle {
         Self {
             active,
             external_rank: None,
+            external_rank_verified: false,
             layout,
             state: Mutex::new(LifecycleState {
                 revision: crate::kv_index::next_owner_incarnation(),
@@ -260,7 +267,16 @@ impl WorkerLifecycle {
             // Keep a load-only registration until admission publishes a replacement.
             _ if readmit => SourceAction::Rebuild,
             _ if state.hash_fence.is_active() => SourceAction::Keep,
-            Some(probe) if self.keeps_descriptor(&state, &probe.descriptor) => {
+            Some(probe)
+                if self.keeps_descriptor(&state, &probe.descriptor)
+                    && probe
+                        .worker
+                        .engine_cache_configs
+                        .as_ref()
+                        .is_none_or(|configs| {
+                            self.reports_external_rank(configs) == self.external_rank_verified
+                        }) =>
+            {
                 state.probe_failures = 0;
                 state.base_models = probe.worker.base_models.take().unwrap_or_default();
                 SourceAction::Keep

@@ -336,11 +336,11 @@ impl KvIndexSupervisor {
                 && (self.full_attention_http || self.http_pd)
                 && !self.static_pd_sources.contains_key(worker_url)
                 && self.resolved_static_source(worker_url).is_none()
-                && discovery
-                    .engine_cache_configs
-                    .as_ref()
-                    .is_some_and(|configs| configs.len() == 1 && configs.contains_key(rank))
         });
+        lifecycle.external_rank_verified = discovery
+            .engine_cache_configs
+            .as_ref()
+            .is_some_and(|configs| lifecycle.reports_external_rank(configs));
         let lifecycle = Arc::new(lifecycle);
         if let Some(previous) = workers.remove(worker_url) {
             self.installed.retire_worker(previous);
