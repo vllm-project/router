@@ -110,13 +110,14 @@ class RouterArgs:
     cb_timeout_duration_secs: int = 60
     cb_window_duration_secs: int = 120
     disable_circuit_breaker: bool = False
-    # Last so existing positional RouterArgs(...) calls keep their binding;
-    # dataclass kw_only needs Python 3.10 and this package supports 3.8.
+    # Preserve the upstream positional binding for the prefix preparation timeout.
     prefix_preparation_timeout_ms: int = 1000
     # listen(2) backlog of the client-facing socket (kernel caps it at net.core.somaxconn).
-    # Also last, for the same positional-binding reason as above.
+    # Appended for the same positional-binding reason as above.
     listen_backlog: int = 128
     mooncake_store_events: Optional[str] = None
+    # Maximum wait for a frame to enter the Rust router's downstream SSE queue.
+    sse_forward_stall_timeout_secs: int = 120
 
     # Prefill bypass configuration
     pd_bypass_d_max_tokens: Optional[int] = 2048
@@ -593,6 +594,12 @@ class RouterArgs:
             default=RouterArgs.listen_backlog,
             help="listen(2) backlog of the client-facing socket: how many completed connections can wait to be accepted. The kernel caps it at net.core.somaxconn. Raise it for clients that open many connections at once",
         )
+        parser.add_argument(
+            f"--{prefix}sse-forward-stall-timeout-secs",
+            type=int,
+            default=RouterArgs.sse_forward_stall_timeout_secs,
+            help="Maximum time in seconds for an SSE frame to wait for downstream queue capacity",
+        )
         # Retry configuration
         parser.add_argument(
             f"--{prefix}retry-max-retries",
@@ -776,6 +783,8 @@ class RouterArgs:
 
         if not 1 <= self.listen_backlog <= 2**31 - 1:
             raise ValueError("listen_backlog must be between 1 and 2147483647")
+        if self.sse_forward_stall_timeout_secs <= 0:
+            raise ValueError("sse_forward_stall_timeout_secs must be > 0")
 
         if self.kv_aware_session_affinity_ttl_secs is not None and not (
             1 <= self.kv_aware_session_affinity_ttl_secs <= 31_536_000
