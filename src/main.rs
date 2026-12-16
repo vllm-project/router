@@ -232,7 +232,7 @@ struct CliArgs {
     #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=60_000))]
     prefix_preparation_timeout_ms: u64,
 
-    /// D-side uncached token limit for all bypass policies (exclusive).
+    /// Exclusive D-side uncached token limit (minimum 2). Requires a cached prefix.
     #[arg(long, default_value_t = 2048)]
     pd_bypass_d_max_tokens: usize,
     /// D-side uncached prompt fraction limit for short-suffix checks (exclusive).

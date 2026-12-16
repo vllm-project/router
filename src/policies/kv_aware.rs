@@ -423,6 +423,11 @@ pub trait KvAwareOps: Send + Sync {
     }
     /// Whether the optional session binding is switched on for this policy.
     fn session_affinity_enabled(&self) -> bool;
+    /// A pinned Decode choice must not replace a live binding outside its candidates.
+    #[doc(hidden)]
+    fn allows_decode_pin(&self, _workers: &[Arc<dyn Worker>], _digest: &[u8; 32]) -> bool {
+        false
+    }
     fn register_worker(
         &self,
         worker: &dyn Worker,
@@ -961,8 +966,6 @@ impl KvAffinityTable {
         }
     }
 
-    #[cfg(all(test, feature = "cpu", feature = "ready"))]
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn get(&self, digest: &[u8; 32]) -> Option<Arc<AffinityRecord>> {
         self.records.lock().peek(digest).cloned()
     }
@@ -2914,6 +2917,12 @@ impl KvAwareOps for KvAwarePolicy {
 
     fn session_affinity_enabled(&self) -> bool {
         self.affinity.ttl.is_some()
+    }
+
+    fn allows_decode_pin(&self, workers: &[Arc<dyn Worker>], digest: &[u8; 32]) -> bool {
+        self.affinity.get(digest).is_none_or(|record| {
+            record.is_expired(Instant::now()) || self.binding_position(&record, workers).is_some()
+        })
     }
 
     fn select_decode(

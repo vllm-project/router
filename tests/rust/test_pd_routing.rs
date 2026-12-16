@@ -136,7 +136,11 @@ mod test_pd_routing {
         }
     }
 
-    async fn mock_http_bypass(discovery: bool, policy: PdPrefillBypassPolicy) -> HttpBypassFixture {
+    async fn mock_http_bypass(
+        discovery: bool,
+        policy: PdPrefillBypassPolicy,
+        affinity: bool,
+    ) -> HttpBypassFixture {
         use crate::kv_fixture::{KvPublisher, TOPIC};
         use axum::{
             body::Body,
@@ -170,6 +174,15 @@ mod test_pd_routing {
         let app = Router::new()
             .route("/p/health", get(|| async { "ok" }))
             .route("/d/health", get(|| async { "ok" }))
+            .route(
+                "/d/v1/completions/render",
+                post(|| async { Json(json!([{"token_ids": (0..33).collect::<Vec<_>>()}])) }),
+            )
+            .route("/bound/health", get(|| async { "ok" }))
+            .route(
+                "/bound/v1/completions",
+                post(|| async { Json(json!({"choices": [{"text": "bound"}]})) }),
+            )
             .route(
                 "/p/server_info",
                 get(|| async {
@@ -285,6 +298,7 @@ mod test_pd_routing {
                 decode_urls: (!discovery)
                     .then(|| format!("{base}/d"))
                     .into_iter()
+                    .chain(affinity.then(|| format!("{base}/bound")))
                     .collect(),
                 prefill_policy: Some(PolicyConfig::RoundRobin),
                 decode_policy: Some(PolicyConfig::KvAware {
@@ -297,6 +311,7 @@ mod test_pd_routing {
                 discovery_address: discovery_address.clone(),
             },
             kv_connector: KvConnector::Nixl,
+            kv_aware_session_affinity_ttl_secs: affinity.then_some(60),
             worker_startup_timeout_secs: 5,
             ..RouterConfig::default()
         };
@@ -313,11 +328,14 @@ mod test_pd_routing {
             .as_any()
             .downcast_ref::<vllm_router_rs::routers::http::vllm_pd_router::VllmPDRouter>()
             .unwrap()
-            .configure_prefill_bypass(PdPrefillBypassConfig {
-                policy: Some(policy),
-                p_busy_token_ratio: busy_prefill.then_some(0.8),
-                ..Default::default()
-            })
+            .configure_prefill_bypass(
+                &context.router_config,
+                PdPrefillBypassConfig {
+                    policy: Some(policy),
+                    p_busy_token_ratio: busy_prefill.then_some(0.8),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         let router: Arc<dyn vllm_router_rs::routers::RouterTrait> = Arc::from(router);
         let app = build_app(
@@ -378,8 +396,31 @@ mod test_pd_routing {
     }
 
     #[tokio::test]
+    async fn http_pd_bypass_preserves_another_decode_binding() {
+        let fixture = mock_http_bypass(false, PdPrefillBypassPolicy::ShortSuffix, true).await;
+        let warm = fixture.workers.get_decode_workers()[0].clone();
+        let router = &fixture.router;
+        let route =
+            |request| router.route_transparent(None, "/v1/completions", &Method::POST, request);
+        *fixture.decode_reply.lock().unwrap() = DecodeReply::Accepted;
+        let mut request = fixture.request.clone();
+        request["prompt"] = json!("warm text");
+        // Bind A on /bound. Once /d returns, only a new session may bypass there.
+        for (available, session) in [(false, "A"), (true, "A"), (true, "B")] {
+            warm.set_healthy(available);
+            request["session_id"] = json!(session);
+            assert_eq!(route(request.clone()).await.status(), StatusCode::OK);
+        }
+        let split = ("P", Value::Null);
+        assert_eq!(
+            std::mem::take(&mut *fixture.calls.lock().unwrap()),
+            [split.clone(), split, ("D", fixture.direct.clone())]
+        );
+    }
+
+    #[tokio::test]
     async fn http_pd_bypass_uses_reported_capacity_with_non_kv_prefill() {
-        let fixture = mock_http_bypass(false, PdPrefillBypassPolicy::BusyPrefill).await;
+        let fixture = mock_http_bypass(false, PdPrefillBypassPolicy::BusyPrefill, false).await;
         let HttpBypassFixture {
             router,
             request,
@@ -445,7 +486,7 @@ mod test_pd_routing {
         use std::pin::pin;
         use tower::ServiceExt;
 
-        let fixture = mock_http_bypass(discovery, PdPrefillBypassPolicy::ShortSuffix).await;
+        let fixture = mock_http_bypass(discovery, PdPrefillBypassPolicy::ShortSuffix, false).await;
         let HttpBypassFixture {
             app,
             workers,
@@ -488,6 +529,19 @@ mod test_pd_routing {
                 assert_eq!(decode.load(), 0, "a failed dispatch releases Decode");
             }
             let metrics = recorder.handle().render();
+            let result_label = if splits {
+                "refused"
+            } else if status.is_success() {
+                "accepted"
+            } else {
+                "failed"
+            };
+            assert!(
+                metrics.contains(&format!(
+                    r#"vllm_router_pd_prefill_bypass_total{{result="{result_label}"}} 1"#
+                )),
+                "{metrics}"
+            );
             let request_counter = metrics
                 .lines()
                 .find(|line| line.starts_with("vllm_router_pd_requests_total{"));
@@ -521,7 +575,7 @@ mod test_pd_routing {
 
     #[tokio::test]
     async fn http_pd_bypass_stays_split_until_decode_body_ends() {
-        let fixture = mock_http_bypass(false, PdPrefillBypassPolicy::ShortSuffix).await;
+        let fixture = mock_http_bypass(false, PdPrefillBypassPolicy::ShortSuffix, false).await;
         let HttpBypassFixture {
             router,
             workers,
@@ -542,6 +596,7 @@ mod test_pd_routing {
             live_request["stream"] = json!(streaming);
             let live = route(live_request).await;
             assert_eq!(live.status(), StatusCode::OK);
+            assert!(!live.headers().contains_key("content-length"));
             assert_eq!(decode.load(), 1, "the live body still holds Decode");
 
             *decode_reply.lock().unwrap() = DecodeReply::Accepted;

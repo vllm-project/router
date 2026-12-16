@@ -31,17 +31,16 @@ use crate::backend::{
     control::get_grpc_server_info, is_grpc_url, preprocess::http_cache_read_fallback,
     PreparedRequest,
 };
-use crate::config::{KvConnector, PolicyConfig, RouterConfig};
+use crate::config::{KvConnector, PolicyConfig, RouterConfig, RoutingMode};
 use crate::core::{Worker, WorkerRegistry};
-use crate::kv_index::discovery::CONTROL_TIMEOUT;
+use crate::kv_index::discovery::{split_worker_rank, CONTROL_TIMEOUT};
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::{kv_aware_ops, LoadBalancingPolicy, PromptHashes};
 use crate::routers::{header_utils, RouterTrait};
 
 const PREFILL_CAPACITY_REFRESH: Duration = Duration::from_secs(5);
-const PREFILL_CAPACITY_MAX_AGE: Duration =
-    PREFILL_CAPACITY_REFRESH.saturating_add(Duration::from_secs(1));
+const PREFILL_CAPACITY_MAX_AGE: Duration = PREFILL_CAPACITY_REFRESH.saturating_mul(2);
 const PREFILL_CAPACITY_BODY_LIMIT_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
@@ -177,8 +176,10 @@ impl PrefillBypass {
         let Some(policy) = config.policy else {
             return Ok(None);
         };
-        if config.max_tokens == 0 {
-            return Err("pd-bypass-d-max-tokens must be positive when bypass is enabled".into());
+        if config.max_tokens < 2 {
+            return Err(
+                "--pd-bypass-d-max-tokens must be at least 2 when bypass is enabled".into(),
+            );
         }
         if !(0.0 < config.max_ratio && config.max_ratio <= 1.0) {
             return Err("pd-bypass-d-max-ratio must be in (0, 1]".into());
@@ -240,9 +241,10 @@ impl PrefillBypass {
         let limit = match self.config.policy {
             Some(BusyPrefill | ShortSuffixOrBusyPrefill) if busy => ceiling,
             Some(ShortSuffix | ShortSuffixOrBusyPrefill) => {
-                // An integer suffix strictly below the ratio bound is below its ceiling.
-                let suffix = (self.config.max_ratio * estimate.prompt_tokens as f64).ceil();
-                ceiling.min(suffix as usize)
+                // Compare the fraction itself at the boundary: 0.017 * 3000 rounds above 51.
+                let prompt = estimate.prompt_tokens as f64;
+                let whole = (self.config.max_ratio * prompt).floor();
+                ceiling.min(whole as usize + usize::from(whole / prompt < self.config.max_ratio))
             }
             _ => return None,
         };
@@ -251,26 +253,33 @@ impl PrefillBypass {
     }
 }
 
+fn unsupported_options(request: &Value) -> bool {
+    let option = |key: &str| request.get(key).filter(|value| !value.is_null());
+    [
+        "kv_transfer_params",
+        "ec_transfer_params",
+        "prompt_embeds",
+        "truncate_prompt_tokens",
+        "suffix",
+    ]
+    .into_iter()
+    .any(|key| option(key).is_some())
+        || ["n", "best_of"]
+            .into_iter()
+            .filter_map(option)
+            .any(|v| v.as_u64() != Some(1))
+        || ["use_beam_search", "echo", "logprobs", "top_logprobs"]
+            .into_iter()
+            .filter_map(option)
+            .any(|v| v.as_bool() != Some(false))
+        || ["extra_body", "sampling_params", "sampling_parameters"]
+            .into_iter()
+            .filter_map(option)
+            .any(unsupported_options)
+}
+
 fn eligible_request(path: &str, request: &Value) -> bool {
-    if http_cache_read_fallback(request).is_some()
-        || ["kv_transfer_params", "ec_transfer_params", "prompt_embeds"]
-            .iter()
-            .any(|key| request.get(key).is_some_and(|value| !value.is_null()))
-        // Leave noncanonical sampling counts to the normal worker path.
-        || ["n", "best_of"].iter().any(|key| {
-            request
-                .get(key)
-                .is_some_and(|value| !value.is_null() && value.as_u64() != Some(1))
-        })
-        || ["use_beam_search", "echo"]
-            .iter()
-            .any(|key| request.get(key).and_then(Value::as_bool) == Some(true))
-        || ["logprobs", "top_logprobs"].iter().any(|key| {
-            request
-                .get(key)
-                .is_some_and(|value| !matches!(value, Value::Null | Value::Bool(false)))
-        })
-    {
+    if http_cache_read_fallback(request).is_some() || unsupported_options(request) {
         return false;
     }
     match path {
@@ -338,21 +347,33 @@ pub(crate) fn prepare_prefill_bypass(
     config: PdPrefillBypassConfig,
     router: &RouterConfig,
 ) -> Result<Option<PrefillBypass>, String> {
-    let feature = PrefillBypass::from_config(config)?;
-    if feature.is_some()
-        && (router.enable_igw
-            || !router.mode.is_pd_mode()
-            || router.kv_connector != KvConnector::Nixl
-            || !matches!(
-                router.mode.get_decode_policy(&router.policy),
-                PolicyConfig::KvAware { .. }
-            ))
+    let Some(feature) = PrefillBypass::from_config(config)? else {
+        return Ok(None);
+    };
+    let RoutingMode::VllmPrefillDecode { decode_urls, .. } = &router.mode else {
+        return Err("prefill bypass requires vLLM P/D".into());
+    };
+    if router.enable_igw
+        || router.epd.is_some()
+        || router.kv_connector != KvConnector::Nixl
+        || !matches!(
+            router.mode.get_decode_policy(&router.policy),
+            PolicyConfig::KvAware { .. }
+        )
     {
         return Err(
-            "prefill bypass requires single-router vLLM P/D with NIXL and kv_aware Decode".into(),
+            "prefill bypass requires single-router NIXL P/D with kv_aware Decode and no EPD".into(),
         );
     }
-    Ok(feature)
+    for url in decode_urls {
+        if router
+            .pd_kv_event_sources
+            .contains_key(split_worker_rank(url).0)
+        {
+            tracing::warn!(worker = %url, "Decode with --pd-kv-events or --kv-hybrid-layout stays on P/D. Bypass requires worker-reported KV sources and capabilities.");
+        }
+    }
+    Ok(Some(feature))
 }
 
 pub(crate) fn install_prefill_bypass(
@@ -397,11 +418,12 @@ tokio::task_local! {
 
 impl VllmPDRouter {
     /// Install the optional policy before the router serves requests.
-    pub fn configure_prefill_bypass(&self, config: PdPrefillBypassConfig) -> Result<(), String> {
-        if let Some(feature) = PrefillBypass::from_config(config)? {
-            self.set_prefill_bypass(feature)?;
-        }
-        Ok(())
+    pub fn configure_prefill_bypass(
+        &self,
+        router: &RouterConfig,
+        config: PdPrefillBypassConfig,
+    ) -> Result<(), String> {
+        install_prefill_bypass(self, prepare_prefill_bypass(config, router)?)
     }
 
     fn set_prefill_bypass(&self, feature: PrefillBypass) -> Result<(), String> {
@@ -602,23 +624,31 @@ impl VllmPDRouter {
             attempt,
             commit,
         } = input;
-        if SPLIT_RETRY.try_with(|_| ()).is_ok()
-            || self.kv_connector != KvConnector::Nixl
+        if SPLIT_RETRY.try_with(|_| ()).is_ok() {
+            return None;
+        }
+        if self.kv_connector != KvConnector::Nixl
             || self.epd.is_some()
             || !eligible_request(path, request)
             || self
                 .get_nixl_push_identity(prefill.base_url(), prefill.dp_rank())
                 .is_some()
         {
-            return None;
+            return skip_bypass("ineligible");
         }
 
         let prefill_capacity =
             || feature.prefill_capacity(prefill, &self.pd_router.worker_registry);
-        if feature.config.policy == Some(PdPrefillBypassPolicy::BusyPrefill)
-            && prefill_capacity().is_none()
-        {
-            return None;
+        if feature.needs_prefill_load() {
+            let available = prefill_capacity().is_some();
+            metrics::counter!(
+                "vllm_router_pd_prefill_capacity_checks_total",
+                "available" => if available { "true" } else { "false" }
+            )
+            .increment(1);
+            if !available && feature.config.policy == Some(PdPrefillBypassPolicy::BusyPrefill) {
+                return skip_bypass("capacity_unavailable");
+            }
         }
         let endpoint = PdEndpoint::for_worker(decode.as_ref());
         let reservation = if commit.is_some() {
@@ -631,13 +661,16 @@ impl VllmPDRouter {
         if !attempt
             .check_decode_reservation(reserved, |loads| reservation.is_idle(loads, &endpoint))
         {
-            return None;
+            return skip_bypass("decode_busy");
         }
 
         let policy = self.policy_registry.get_decode_policy();
-        let (estimate, revision) = prepare_estimate(state, policy.as_ref(), input).await?;
+        let Some((estimate, revision)) = prepare_estimate(state, policy.as_ref(), input).await
+        else {
+            return skip_bypass("unverified_kv");
+        };
         if estimate.remaining_tokens >= feature.token_ceiling(estimate.prompt_tokens) {
-            return None;
+            return skip_bypass("token_limit");
         }
 
         let pool = if self.use_discovery {
@@ -648,9 +681,12 @@ impl VllmPDRouter {
         let model = request.get("model").and_then(Value::as_str);
         let mut candidates = self.live_decode_candidates(pool);
         Self::retain_commit_candidates(&mut candidates, model, Some(&endpoint));
-        let worker = candidates
+        let Some(worker) = candidates
             .into_iter()
-            .find(|worker| self.use_discovery || Arc::ptr_eq(worker, decode))?;
+            .find(|worker| self.use_discovery || Arc::ptr_eq(worker, decode))
+        else {
+            return skip_bypass("worker_changed");
+        };
         let prefill_endpoint = PdEndpoint::for_worker(prefill);
         let mut dispatch_limit = None;
         let mut allows = |loads: &Loads| {
@@ -672,15 +708,23 @@ impl VllmPDRouter {
             // Only the rank whose local KV was checked can take this commitment.
             let candidates = std::slice::from_ref(&worker);
             let context = commit.policy_context(request);
-            let decision = self.pd_router.pd_load.commit_decode(attempt, |loads| {
+            let Some(decision) = self.pd_router.pd_load.commit_decode(attempt, |loads| {
                 if !allows(loads) {
                     return None;
                 }
+                if let Some(key) = &context.affinity_key {
+                    let digest = key.staged_digest("decode", context.lora_name, context.cache_salt);
+                    if !kv_aware_ops(policy.as_ref())?.allows_decode_pin(candidates, &digest) {
+                        return None;
+                    }
+                }
                 select_decode_stage(loads, candidates, policy.as_ref(), &context)
-            })?;
+            }) else {
+                return skip_bypass("admission");
+            };
             commit.attach_committed_worker(attempt, &decision, candidates)?;
         } else if !attempt.check_decode_reservation(reserved, allows) {
-            return None;
+            return skip_bypass("admission");
         }
 
         let start = Instant::now();
@@ -690,12 +734,14 @@ impl VllmPDRouter {
         }
         attempt.finish_prefill();
         attempt.begin_decode();
+        let worker_url = worker.base_url();
         let dispatch_duration;
         let response = match transport {
             Transport::Http => {
                 let url = worker.endpoint_url(path);
                 let mut body = request.clone();
                 body["kv_transfer_params"] = params;
+                self.start_profiling(worker_url).await;
                 let response = self
                     .send_http_decode(
                         &url,
@@ -706,6 +752,10 @@ impl VllmPDRouter {
                         &body,
                     )
                     .await;
+                self.stop_profiling(worker_url).await;
+                if response.is_ok() {
+                    RouterMetrics::record_pd_decode_request(worker_url);
+                }
                 dispatch_duration = start.elapsed();
                 let streaming = request
                     .get("stream")
@@ -723,6 +773,7 @@ impl VllmPDRouter {
                         Some(params),
                     )
                     .await;
+                RouterMetrics::record_pd_decode_request(worker_url);
                 dispatch_duration = start.elapsed();
                 if response
                     .extensions()
@@ -741,9 +792,6 @@ impl VllmPDRouter {
                 }
             }
         };
-        let worker_url = worker.base_url();
-        // A tagged refusal counts as a Decode dispatch. The split retry counts the P/D request.
-        RouterMetrics::record_pd_decode_request(worker_url);
         let response = if let Some(response) = response {
             RouterMetrics::record_pd_request(path);
             RouterMetrics::record_pd_request_duration(path, dispatch_duration);
@@ -838,6 +886,12 @@ async fn query_prefill_capacity(
 
 fn record_bypass(result: &'static str) {
     metrics::counter!("vllm_router_pd_prefill_bypass_total", "result" => result).increment(1);
+}
+
+fn skip_bypass(reason: &'static str) -> Option<Response> {
+    metrics::counter!("vllm_router_pd_prefill_bypass_skipped_total", "reason" => reason)
+        .increment(1);
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -945,6 +999,7 @@ async fn local_http_response(
         }
         let mut headers = header_utils::preserve_response_headers(response.headers());
         headers.remove(ERROR_HEADER);
+        headers.remove(http::header::CONTENT_LENGTH);
         let body = if streaming {
             Body::from_stream(response.bytes_stream())
         } else {
@@ -1070,6 +1125,14 @@ mod tests {
                 get(|| async { Bytes::from_static(NATIVE_INFO) }),
             )
             .route(
+                "/oversized/get_server_info",
+                get(|| async {
+                    let mut body = br#"{"max_batched_tokens":4096}"#.to_vec();
+                    body.resize(PREFILL_CAPACITY_BODY_LIMIT_BYTES + 1, b' ');
+                    body
+                }),
+            )
+            .route(
                 "/chunked/server_info",
                 get(|| async {
                     Body::from_stream(stream::iter([
@@ -1085,6 +1148,7 @@ mod tests {
         for (worker, budget) in [
             ("primary", Some(4096)),
             ("fallback", Some(8192)),
+            ("oversized", None),
             ("chunked", None),
         ] {
             let capacity =
@@ -1116,8 +1180,14 @@ mod tests {
         assert_eq!(limit(10_000, 2048), None);
         assert_eq!(limit(33, 23), Some(23));
         assert_eq!(limit(33, 24), None);
-        config.max_tokens = 0;
-        assert!(PrefillBypass::from_config(config).is_err());
+        assert_eq!(limit(33, 33), None);
+        for max in [0, 1] {
+            config.max_tokens = max;
+            assert!(PrefillBypass::from_config(config).is_err());
+        }
+        config.max_tokens = 2;
+        assert!(PrefillBypass::from_config(config).is_ok());
+        assert!(prepare_prefill_bypass(config, &RouterConfig::default()).is_err());
     }
 
     #[test]
@@ -1198,20 +1268,20 @@ mod tests {
     }
 
     #[test]
-    fn token_limit_one_allows_only_a_full_cache_hit() {
+    fn strict_ratio_handles_rounded_products() {
         let bypass = PrefillBypass::from_config(PdPrefillBypassConfig {
             policy: Some(PdPrefillBypassPolicy::ShortSuffix),
-            max_tokens: 1,
+            max_ratio: 0.017,
             ..Default::default()
         })
         .unwrap()
         .unwrap();
         let mut estimate = PrefillEstimate {
-            prompt_tokens: 16,
-            remaining_tokens: 0,
+            prompt_tokens: 3000,
+            remaining_tokens: 50,
         };
-        assert_eq!(bypass.dispatch_limit(estimate, None), Some(0));
-        estimate.remaining_tokens = 1;
+        assert_eq!(bypass.dispatch_limit(estimate, None), Some(50));
+        estimate.remaining_tokens = 51;
         assert_eq!(bypass.dispatch_limit(estimate, None), None);
     }
 
@@ -1223,6 +1293,10 @@ mod tests {
             serde_json::json!({"prompt":"text","n":2}),
             serde_json::json!({"prompt":"text","n":1.0}),
             serde_json::json!({"prompt":"text","best_of":0}),
+            serde_json::json!({"prompt":"text","use_beam_search":1}),
+            serde_json::json!({"prompt":"text","extra_body":{"sampling_params":{"n":2}}}),
+            serde_json::json!({"prompt":"text","suffix":"tail"}),
+            serde_json::json!({"prompt":"text","truncate_prompt_tokens":1}),
             serde_json::json!({"prompt":"text","echo":true}),
             serde_json::json!({"prompt":"text","logprobs":0}),
             serde_json::json!({"prompt":["a","b"]}),

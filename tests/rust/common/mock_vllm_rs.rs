@@ -45,6 +45,8 @@ pub struct CapturedGrpcGenerate {
     pub received_at: Option<Instant>,
 }
 
+type GenerateReply = Result<Vec<Result<GenerateResponse, Status>>, Status>;
+
 #[derive(Clone)]
 pub struct MockVllmRs {
     pub captured: Arc<Mutex<Vec<CapturedGrpcGenerate>>>,
@@ -72,7 +74,8 @@ pub struct MockVllmRs {
     pub hold: Option<HoldGate>,
     pub kv_block_size: u32,
     pub served_model_name: String,
-    pub next_generate_error: Arc<Mutex<Option<Status>>>,
+    pub max_batched_tokens: u64,
+    pub next_generate: Arc<Mutex<Option<GenerateReply>>>,
 }
 
 /// Blocks requests after the first `hold_after` ones until [`HoldGate::release`].
@@ -137,7 +140,8 @@ impl Default for MockVllmRs {
             hold: None,
             kv_block_size: 0,
             served_model_name: String::new(),
-            next_generate_error: Default::default(),
+            max_batched_tokens: 0,
+            next_generate: Default::default(),
         }
     }
 }
@@ -334,8 +338,8 @@ impl Inference for MockVllmRs {
         {
             return Err(Status::unavailable("retry test"));
         }
-        if let Some(status) = self.next_generate_error.lock().unwrap().take() {
-            return Err(status);
+        if let Some(reply) = self.next_generate.lock().unwrap().take() {
+            return Ok(Response::new(Box::pin(tokio_stream::iter(reply?))));
         }
         if let Some(hold) = &self.hold {
             hold.wait().await;
@@ -455,6 +459,7 @@ macro_rules! mock_control {
                 Ok(Response::new(pb::ServerInfo {
                     engine_version: "mock".into(),
                     kv_block_size: self.kv_block_size,
+                    max_batched_tokens: self.max_batched_tokens,
                     ..Default::default()
                 }))
             }

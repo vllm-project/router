@@ -70,7 +70,7 @@ def rust_options():
         "KvConnector": rust_enum(
             (ROOT / "src/config/types.rs").read_text(encoding="utf-8"), "KvConnector"
         ),
-        "PdPrefillBypassPolicy": rust_enum(
+        "Option<PdPrefillBypassPolicy>": rust_enum(
             (ROOT / "src/routers/http/prefill_bypass.rs").read_text(encoding="utf-8"),
             "PdPrefillBypassPolicy",
         ),
@@ -88,8 +88,8 @@ def rust_options():
         choices = re.search(r"value_parser\s*=\s*\[(.*?)\]", attributes, re.DOTALL)
         if choices:
             value = ", ".join(re.findall(r'"([^"]+)"', choices[1]))
-        elif (enum_type := field_type.removeprefix("Option<").removesuffix(">")) in enums:
-            value = ", ".join(enums[enum_type])
+        elif field_type in enums:
+            value = ", ".join(enums[field_type])
         else:
             if field_type == "bool":
                 value = "flag"

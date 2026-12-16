@@ -168,16 +168,50 @@ When one Router serves multiple transfer-compatible groups, add one `--pd-pair P
 
 #### Prefill bypass
 
-Add `--pd-bypass-policy short_suffix` to the Router command. Bypass requires sequential NIXL P/D,
-`--decode-policy kv_aware`, and Decode workers that report their own KV event sources
-and enforce the local prefill token limit. Eligible text requests with `n=1` can skip Prefill.
+For NIXL pull, add `--decode-policy kv_aware --pd-bypass-policy short_suffix`.
+An idle Decode worker (D) can skip Prefill (P) for a single text request with
+`n=1` when D has at least one reusable local KV block.
+
+Explicit worker URLs are fine. D must report its own KV sources and
+`nixl_pull_local_prefill: true`. A D listed in `--pd-kv-events` or
+`--kv-hybrid-layout` stays on P→D. Program turns keep their usual path.
+Router rejects bypass with encoder disaggregation (EPD).
 
 | Router option | Default | What it controls |
 | --- | --- | --- |
 | `--pd-bypass-policy` | Off | `short_suffix` needs a short D suffix. `busy_prefill` needs a busy P. `short_suffix_or_busy_prefill` accepts either. |
-| `--pd-bypass-d-max-tokens` | `2048` | D's uncached token count must be below this limit for every policy. |
+| `--pd-bypass-d-max-tokens` | `2048` | All policies require uncached tokens below both this limit (minimum `2`) and the prompt length. |
 | `--pd-bypass-d-max-ratio` | `0.7` | Short-suffix checks require D's uncached fraction to be below this limit. |
 | `--pd-bypass-p-busy-ratio` | Unset | P is busy above this fraction of its reported batch token budget. Required for `busy_prefill` and `short_suffix_or_busy_prefill`. |
+
+<details>
+<summary>Worker requirements and troubleshooting</summary>
+
+**Decode.** Support is capability-based. The benchmark used an experimental
+vLLM 0.33.0 worker. No minimum stock vLLM version has been verified.
+Only NIXL pull workers that enforce the following contract should advertise the flag.
+
+- When `kv_transfer_params` sets both `do_remote_prefill` and `do_remote_decode`
+  to `false`, recheck local KV before generation. The per-request
+  `max_local_prefill_tokens` is inclusive.
+- If more tokens are needed, refuse before generating. Return HTTP `422` or
+  gRPC `FailedPrecondition` with `x-vllm-error-code: local_prefill_limit_exceeded`
+  in the headers or gRPC metadata. Router retries P→D once. For non-streaming
+  gRPC this includes a refusal in place of the first message. Router never
+  retries after a worker message or after opening the client stream.
+
+**Prefill.** Load policies read `max_num_batched_tokens` (or `max_batched_tokens`)
+from HTTP `/get_server_info` or `max_batched_tokens` from gRPC `GetServerInfo`.
+The HTTP fallback reads `vllm_config.scheduler_config.max_num_batched_tokens`
+from `/server_info?config_format=json`. Some builds expose this endpoint only
+in development mode (`VLLM_SERVER_DEV_MODE=1`). Without a current budget,
+`busy_prefill` stays on P→D and the combined policy checks the suffix only.
+
+Check `vllm_router_pd_prefill_capacity_checks_total` by `available`,
+`vllm_router_pd_prefill_bypass_skipped_total` by `reason`, and
+`vllm_router_pd_prefill_bypass_total` by dispatch `result`.
+
+</details>
 
 ## Mooncake Store events
 

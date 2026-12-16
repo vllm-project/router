@@ -1,6 +1,7 @@
 import argparse
 import dataclasses
 import logging
+import math
 from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -257,7 +258,7 @@ class RouterArgs:
             f"--{prefix}pd-bypass-d-max-tokens",
             type=int,
             default=RouterArgs.pd_bypass_d_max_tokens,
-            help="D-side uncached token limit for all bypass policies (exclusive)",
+            help="Exclusive D-side uncached token limit (minimum 2). Requires a cached prefix.",
         )
         parser.add_argument(
             f"--{prefix}pd-bypass-d-max-ratio",
@@ -757,6 +758,22 @@ class RouterArgs:
         return cls(**args_dict)
 
     def _validate_router_args(self):
+        if self.pd_bypass_policy is not None:
+            limit = self.pd_bypass_d_max_tokens
+            if limit is not None and limit < 2:
+                raise ValueError("--pd-bypass-d-max-tokens must be at least 2")
+            if not 0 < self.pd_bypass_d_max_ratio <= 1:
+                raise ValueError("--pd-bypass-d-max-ratio must be in (0, 1]")
+            ratio = self.pd_bypass_p_busy_ratio
+            if ratio is None and self.pd_bypass_policy != "short_suffix":
+                raise ValueError(
+                    f"{self.pd_bypass_policy} requires --pd-bypass-p-busy-ratio"
+                )
+            if ratio is not None and (not math.isfinite(ratio) or ratio < 0):
+                raise ValueError(
+                    "--pd-bypass-p-busy-ratio must be finite and non-negative"
+                )
+
         if not 1 <= self.listen_backlog <= 2**31 - 1:
             raise ValueError("listen_backlog must be between 1 and 2147483647")
 

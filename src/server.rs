@@ -1002,7 +1002,6 @@ pub fn build_app_with_wasm_middleware(
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     use crate::routers::http::vllm_pd_router::{install_prefill_bypass, prepare_prefill_bypass};
 
-    let prefill_bypass = prepare_prefill_bypass(config.pd_prefill_bypass, &config.router_config)?;
     println!("DEBUG: Server startup function called");
 
     // Only initialize logging if not already done (for Python bindings support)
@@ -1041,6 +1040,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         None
     };
     println!("DEBUG: Logging initialized");
+    let prefill_bypass = prepare_prefill_bypass(config.pd_prefill_bypass, &config.router_config)?;
 
     // Initialize prometheus metrics exporter
     println!("DEBUG: Initializing Prometheus metrics");

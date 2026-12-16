@@ -1951,6 +1951,7 @@ async fn hybrid_discovery_uses_reported_fields_in_colocated_and_pd_modes() {
         .await[&worker]
         .provider
         .is_some());
+    assert_eq!(pd.local_prefill_revision(&worker, 0), None);
     // Disabling hybrid layouts retires the previously installed provider.
     assert!(
         pd.refresh_workers(&bases, &bases, &HashSet::new()).await[&worker]
@@ -1978,6 +1979,7 @@ async fn hybrid_discovery_uses_reported_fields_in_colocated_and_pd_modes() {
     pd.shutdown();
 
     let mut manual = config.hybrid.unwrap();
+    manual.nixl_pull_local_prefill = Some(true);
     manual.ranks[0].model.clear();
     manual.ranks[0].publisher_topic = None;
     let (pd, _) = KvIndexSupervisor::new_pd(
@@ -2001,6 +2003,7 @@ async fn hybrid_discovery_uses_reported_fields_in_colocated_and_pd_modes() {
         .await[&worker]
         .provider
         .is_some());
+    assert_eq!(pd.local_prefill_revision(&worker, 0), None);
     server.abort();
 }
 

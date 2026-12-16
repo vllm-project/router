@@ -20,7 +20,7 @@ use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 
 use common::create_test_context;
-use common::mock_vllm_rs::{MockVllmRs, MockVllmRsServer};
+use common::mock_vllm_rs::{HoldGate, MockVllmRs, MockVllmRsServer};
 use kv_fixture::KvPublisher;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use serde_json::{json, Value};
@@ -30,7 +30,9 @@ use vllm_router_rs::config::{
 };
 use vllm_router_rs::policies::PolicyFactory;
 use vllm_router_rs::protocols::spec::{ChatCompletionRequest, CompletionRequest};
-use vllm_router_rs::routers::http::vllm_pd_router::VllmPDRouter;
+use vllm_router_rs::routers::http::vllm_pd_router::{
+    PdPrefillBypassConfig, PdPrefillBypassPolicy, VllmPDRouter,
+};
 use vllm_router_rs::routers::RouterTrait;
 
 fn prefill_kv() -> Value {
@@ -380,7 +382,6 @@ async fn grpc_pd_cache_selection_includes_new_decode_worker() {
 }
 
 async fn check_grpc_deferred_decode(cache_aware: bool, new_worker: bool) {
-    use common::mock_vllm_rs::HoldGate;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -833,14 +834,20 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
     }
 }
 
-#[tokio::test]
-async fn grpc_pd_prefill_bypass_uses_verified_decode_kv_and_retries_typed_refusal() {
+async fn grpc_bypass_pair(
+    policy: PdPrefillBypassPolicy,
+) -> (
+    MockVllmRsServer,
+    MockVllmRsServer,
+    VllmPDRouter,
+    KvPublisher,
+) {
     use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb::KvEventSource};
-    use vllm_router_rs::routers::http::vllm_pd_router::{
-        PdPrefillBypassConfig, PdPrefillBypassPolicy,
-    };
 
+    let busy = policy == PdPrefillBypassPolicy::BusyPrefill;
     let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        hold: busy.then(HoldGate::hold_all),
+        max_batched_tokens: 32,
         finish_kv_transfer_params: Some(prefill_kv()),
         ..Default::default()
     })
@@ -895,13 +902,48 @@ async fn grpc_pd_prefill_bypass_uses_verified_decode_kv_and_retries_typed_refusa
         .await
         .unwrap();
     router
-        .configure_prefill_bypass(PdPrefillBypassConfig {
-            policy: Some(PdPrefillBypassPolicy::ShortSuffix),
-            ..Default::default()
-        })
+        .configure_prefill_bypass(
+            &ctx.router_config,
+            PdPrefillBypassConfig {
+                policy: Some(policy),
+                p_busy_token_ratio: busy.then_some(0.8),
+                ..Default::default()
+            },
+        )
         .unwrap();
     let prompt: Vec<u32> = (0..33).collect();
     publisher.restore(&prompt[..32], 16).await;
+    router.pin_test_token_ids(prompt);
+    (prefill, decode, router, publisher)
+}
+
+#[tokio::test]
+async fn grpc_pd_bypass_uses_prefill_batch_budget() {
+    let (p, d, router, _publisher) = grpc_bypass_pair(PdPrefillBypassPolicy::BusyPrefill).await;
+    // With P idle the first request splits. Hold its 33 tokens against a 32-token budget.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(send_chat_ok(&router), async {
+            while p.captured().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            send_chat_ok(&router).await;
+            assert_eq!(
+                d.captured()[0].kv_transfer_params.as_ref().unwrap()["max_local_prefill_tokens"],
+                32
+            );
+            p.state.hold.as_ref().unwrap().release();
+        });
+    })
+    .await
+    .unwrap();
+    assert_eq!(p.captured().len(), 1);
+}
+
+#[tokio::test]
+async fn grpc_pd_prefill_bypass_uses_verified_decode_kv_and_retries_typed_refusal() {
+    use vllm_router_rs::backend::pb::{GenerateResponse, SequenceOutput};
+    let (prefill, decode, router, _publisher) =
+        grpc_bypass_pair(PdPrefillBypassPolicy::ShortSuffix).await;
     let mut request = chat(false);
     request.model = Some("mock-model".into());
 
@@ -913,7 +955,7 @@ async fn grpc_pd_prefill_bypass_uses_verified_decode_kv_and_retries_typed_refusa
         .is_success());
     assert_eq!(prefill.captured().len(), 1);
 
-    router.pin_test_token_ids(prompt.clone());
+    router.pin_test_token_ids((0..33).collect());
     assert!(router
         .route_chat(None, &request, None)
         .await
@@ -934,29 +976,44 @@ async fn grpc_pd_prefill_bypass_uses_verified_decode_kv_and_retries_typed_refusa
         "x-vllm-error-code",
         "local_prefill_limit_exceeded".parse().unwrap(),
     );
-    *decode.state.next_generate_error.lock().unwrap() = Some(refusal);
-    assert!(router
-        .route_chat(None, &request, None)
-        .await
-        .status()
-        .is_success());
-    assert_eq!(prefill.captured().len(), 2);
-    assert_eq!(decode.captured().len(), 4);
-    assert_eq!(decode.captured()[3].kv_transfer_params, Some(prefill_kv()));
-    assert_ne!(
-        decode.captured()[2].request_id,
-        decode.captured()[3].request_id
-    );
+    for reply in [Err(refusal.clone()), Ok(vec![Err(refusal.clone())])] {
+        let (p, d) = (prefill.captured().len(), decode.captured().len());
+        *decode.state.next_generate.lock().unwrap() = Some(reply);
+        send_chat_ok(&router).await;
+        assert_eq!(prefill.captured().len(), p + 1);
+        let calls = decode.captured();
+        assert_eq!(calls.len(), d + 2);
+        assert_eq!(calls[d + 1].kv_transfer_params, Some(prefill_kv()));
+        assert_ne!(calls[d].request_id, calls[d + 1].request_id);
+    }
 
-    *decode.state.next_generate_error.lock().unwrap() =
-        Some(tonic::Status::deadline_exceeded("worker outcome unknown"));
-    assert!(!router
-        .route_chat(None, &request, None)
+    let (p, d) = (prefill.captured().len(), decode.captured().len());
+    let partial = GenerateResponse {
+        outputs: Some(SequenceOutput {
+            text: "partial".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for reply in [
+        Err(tonic::Status::deadline_exceeded("worker outcome unknown")),
+        Ok(vec![Err(tonic::Status::failed_precondition("untagged"))]),
+        Ok(vec![Ok(partial), Err(refusal.clone())]),
+    ] {
+        *decode.state.next_generate.lock().unwrap() = Some(reply);
+        let response = router.route_chat(None, &request, None).await;
+        assert!(!response.status().is_success());
+    }
+    request.stream = true;
+    *decode.state.next_generate.lock().unwrap() = Some(Ok(vec![Err(refusal)]));
+    let response = router.route_chat(None, &request, None).await;
+    assert!(response.status().is_success());
+    let body = axum::body::to_bytes(response.into_body(), 4096)
         .await
-        .status()
-        .is_success());
-    assert_eq!(prefill.captured().len(), 2);
-    assert_eq!(decode.captured().len(), 5);
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("prefix evicted"));
+    assert_eq!(prefill.captured().len(), p);
+    assert_eq!(decode.captured().len(), d + 4);
 }
 
 /// Names the model the mocks report from `Control.GetModelInfo`.

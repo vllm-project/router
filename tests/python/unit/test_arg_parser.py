@@ -84,6 +84,16 @@ class TestKvLauncherArgs:
         args = RouterArgs.from_cli_args(policy, use_router_prefix=use_prefix)
         assert args.pd_bypass_policy == "busy_prefill"
         assert args.pd_bypass_p_busy_ratio == 0.8
+        args._validate_router_args()
+
+    def test_prefill_bypass_rejects_unusable_thresholds(self):
+        args = RouterArgs(pd_bypass_policy="short_suffix_or_busy_prefill")
+        with pytest.raises(ValueError, match="pd-bypass-p-busy-ratio"):
+            args._validate_router_args()
+        args.pd_bypass_p_busy_ratio = 0.8
+        args.pd_bypass_d_max_tokens = 1
+        with pytest.raises(ValueError, match="pd-bypass-d-max-tokens"):
+            args._validate_router_args()
 
     def test_prefill_bypass_options_preserve_legacy_pd_argument_positions(self):
         sources = ["http://p:8000=tcp://p:5557"]
