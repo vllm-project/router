@@ -1,5 +1,6 @@
 #![cfg(all(feature = "cpu", feature = "ready"))]
 
+mod common;
 #[path = "common/grpc_kv_fixture.rs"]
 mod kv_fixture;
 
@@ -12,7 +13,6 @@ mod test_pd_routing {
     use vllm_router_rs::config::{
         CircuitBreakerConfig, ConnectionMode, PolicyConfig, RetryConfig, RouterConfig, RoutingMode,
     };
-    use vllm_router_rs::core::WorkerRegistry;
     use vllm_router_rs::routers::http::vllm_pd_router::PdPrefillBypassPolicy;
     use vllm_router_rs::routers::{RouterFactory, RouterTrait};
 
@@ -98,36 +98,90 @@ mod test_pd_routing {
         (router, server)
     }
 
-    #[derive(Clone, Copy)]
-    enum DecodeReply {
-        Tagged,
-        Untagged,
-        NoResponse,
-        Accepted,
-        Live,
+    #[derive(PartialEq, Eq)]
+    enum Pool {
+        Static,
+        Discovery,
+        Affinity,
+        BusyPrefill,
+        NoCapability,
+        StaticLayout,
     }
 
     #[derive(Default)]
-    struct HeldPrefill {
+    struct BypassWorkers {
+        calls: Mutex<Vec<&'static str>>,
         entered: tokio::sync::Notify,
         release: tokio::sync::Notify,
+        limit: usize,
+    }
+
+    fn direct_body() -> Value {
+        json!({
+            "choices": [{"text": "answer"}],
+            "usage": {"prompt_tokens": 33, "prompt_tokens_details": {"cached_tokens": 32}},
+        })
+    }
+
+    async fn mock_completion(
+        axum::extract::State(workers): axum::extract::State<Arc<BypassWorkers>>,
+        axum::extract::Path(worker): axum::extract::Path<String>,
+        axum::Json(body): axum::Json<Value>,
+    ) -> axum::response::Response {
+        use axum::{body::Body, response::IntoResponse, Json};
+
+        let record = |call| workers.calls.lock().unwrap().push(call);
+        let user = body["user"].as_str().unwrap_or_default();
+        let handoff = json!({"do_remote_prefill": true, "remote_engine_id": "P"});
+        if worker == "p" {
+            record("P");
+            if user == "hold" {
+                workers.entered.notify_one();
+                workers.release.notified().await;
+            }
+            return Json(json!({"kv_transfer_params": handoff})).into_response();
+        }
+        if body["kv_transfer_params"] == handoff {
+            record(if worker == "bound" { "bound" } else { "D" });
+            return Json(direct_body()).into_response();
+        }
+        assert_eq!(worker, "d");
+        assert_eq!(
+            body["kv_transfer_params"],
+            json!({
+                "do_remote_prefill": false, "do_remote_decode": false,
+                "max_local_prefill_tokens": workers.limit,
+            })
+        );
+        record("local");
+        match user {
+            "tagged" => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                [("x-vllm-error-code", "local_prefill_limit_exceeded")],
+            )
+                .into_response(),
+            "untagged" => StatusCode::UNPROCESSABLE_ENTITY.into_response(),
+            "timeout" => std::future::pending().await,
+            "live" if body["stream"] == true => {
+                ([("content-type", "text/event-stream")], "data: [DONE]\n\n").into_response()
+            }
+            "live" => axum::response::Response::builder()
+                .header("content-length", 65 * 1024 * 1024)
+                .body(Body::from_stream(futures_util::stream::pending::<
+                    std::io::Result<axum::body::Bytes>,
+                >()))
+                .unwrap(),
+            _ => Json(direct_body()).into_response(),
+        }
     }
 
     struct HttpBypassFixture {
-        app: axum::Router,
         router: Arc<dyn RouterTrait>,
-        workers: Arc<WorkerRegistry>,
-        base: String,
-        request: Value,
-        calls: Arc<Mutex<Vec<(&'static str, Value)>>>,
-        decode_reply: Arc<Mutex<DecodeReply>>,
-        held_prefill: Arc<HeldPrefill>,
-        direct: Value,
-        direct_body: Value,
-        handoff: Value,
+        context: Arc<vllm_router_rs::server::AppContext>,
+        workers: Arc<BypassWorkers>,
         server: tokio::task::JoinHandle<()>,
         _publisher: crate::kv_fixture::KvPublisher,
-        _registration_socket: Option<zmq::Socket>,
+        _registration: Option<zmq::Socket>,
     }
 
     impl Drop for HttpBypassFixture {
@@ -136,55 +190,52 @@ mod test_pd_routing {
         }
     }
 
-    async fn mock_http_bypass(
-        discovery: bool,
-        policy: PdPrefillBypassPolicy,
-        affinity: bool,
-    ) -> HttpBypassFixture {
+    impl HttpBypassFixture {
+        fn take_calls(&self) -> Vec<&'static str> {
+            std::mem::take(&mut *self.workers.calls.lock().unwrap())
+        }
+
+        async fn route(&self, request: Value) -> axum::response::Response {
+            let response = self
+                .router
+                .route_transparent(None, "/v1/completions", &Method::POST, request)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            response
+        }
+    }
+
+    fn completion(user: &str) -> Value {
+        json!({"model":"mock-model", "prompt": (0..33).collect::<Vec<_>>(), "user": user, "max_tokens":8})
+    }
+
+    async fn mock_http_bypass(pool: Pool) -> HttpBypassFixture {
         use crate::kv_fixture::{KvPublisher, TOPIC};
         use axum::{
-            body::Body,
-            http::header,
-            response::{IntoResponse, Response},
             routing::{get, post},
             Json, Router,
         };
-        use futures_util::{stream, StreamExt};
-        use std::convert::Infallible;
-        use vllm_router_rs::config::KvConnector;
-        use vllm_router_rs::routers::http::vllm_pd_router::PdPrefillBypassConfig;
-        use vllm_router_rs::server::{build_app, AppContext, AppState};
+        use vllm_router_rs::routers::http::vllm_pd_router::{PdPrefillBypassConfig, VllmPDRouter};
+        use vllm_router_rs::server::AppContext;
 
-        let busy_prefill = policy == PdPrefillBypassPolicy::BusyPrefill;
-        let held_prefill = Arc::new(HeldPrefill::default());
+        let busy = pool == Pool::BusyPrefill;
+        let affinity = pool == Pool::Affinity;
+        let workers = Arc::new(BypassWorkers {
+            limit: if busy { 32 } else { 23 },
+            ..Default::default()
+        });
         let publisher = KvPublisher::bind();
         let mut layout = publisher.layout("mock-model", 16);
-        layout.nixl_pull_local_prefill = Some(true);
+        layout.nixl_pull_local_prefill = (pool != Pool::NoCapability).then_some(true);
+        let manual = (pool == Pool::StaticLayout).then(|| layout.clone());
         let sources = json!({"0": {
             "publisher": "zmq", "endpoint": publisher.endpoint, "replay_endpoint": publisher.replay_endpoint,
             "topic": TOPIC, "enable_kv_cache_events": true,
         }});
-        let handoff = json!({"do_remote_prefill": true, "remote_engine_id": "P"});
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let decode_reply = Arc::new(Mutex::new(DecodeReply::Tagged));
-        let direct_body = json!({
-            "choices": [{"text": "answer"}],
-            "usage": {"prompt_tokens": 33, "prompt_tokens_details": {"cached_tokens": 32}},
-        });
         let app = Router::new()
-            .route("/p/health", get(|| async { "ok" }))
-            .route("/d/health", get(|| async { "ok" }))
+            .route("/{worker}/health", get(|| async { "ok" }))
             .route(
-                "/d/v1/completions/render",
-                post(|| async { Json(json!([{"token_ids": (0..33).collect::<Vec<_>>()}])) }),
-            )
-            .route("/bound/health", get(|| async { "ok" }))
-            .route(
-                "/bound/v1/completions",
-                post(|| async { Json(json!({"choices": [{"text": "bound"}]})) }),
-            )
-            .route(
-                "/p/server_info",
+                "/{worker}/server_info",
                 get(|| async {
                     Json(json!({"vllm_config": {
                         "model_config": {"model": "mock-model"},
@@ -193,14 +244,10 @@ mod test_pd_routing {
                     }}))
                 }),
             )
+            .route("/{worker}/v1/completions", post(mock_completion))
             .route(
-                "/d/server_info",
-                get(|| async {
-                    Json(json!({"vllm_config": {
-                        "model_config": {"model": "mock-model"},
-                        "cache_config": {"block_size": 16},
-                    }}))
-                }),
+                "/d/v1/completions/render",
+                post(|| async { Json(json!([{"token_ids": (0..33).collect::<Vec<_>>()}])) }),
             )
             .route(
                 "/d/kv_event_sources",
@@ -214,92 +261,31 @@ mod test_pd_routing {
                 "/d/v1/models",
                 get(|| async { Json(json!({"data": [{"id": "mock-model"}]})) }),
             )
-            .route(
-                "/p/v1/completions",
-                post({
-                    let calls = calls.clone();
-                    let handoff = handoff.clone();
-                    let held_prefill = held_prefill.clone();
-                    move |Json(body): Json<Value>| async move {
-                        calls.lock().unwrap().push(("P", Value::Null));
-                        if body["user"] == "hold-prefill" {
-                            held_prefill.entered.notify_one();
-                            held_prefill.release.notified().await;
-                        }
-                        Json(json!({"kv_transfer_params": handoff}))
-                    }
-                }),
-            )
-            .route(
-                "/d/v1/completions",
-                post({
-                    let calls = calls.clone();
-                    let decode_reply = decode_reply.clone();
-                    let direct_body = direct_body.clone();
-                    move |Json(body): Json<Value>| async move {
-                        let params = body["kv_transfer_params"].clone();
-                        let limit = params["max_local_prefill_tokens"].as_u64();
-                        calls.lock().unwrap().push(("D", params));
-                        let Some(limit) = limit else {
-                            return Json(json!({"choices": [{"text": "answer"}]})).into_response();
-                        };
-                        let result = *decode_reply.lock().unwrap();
-                        match result {
-                            DecodeReply::Tagged => {
-                                // A fully evicted prompt must exceed the worker's bound.
-                                assert!(limit < body["prompt"].as_array().unwrap().len() as u64);
-                                (
-                                    StatusCode::UNPROCESSABLE_ENTITY,
-                                    [("x-vllm-error-code", "local_prefill_limit_exceeded")],
-                                )
-                                    .into_response()
-                            }
-                            DecodeReply::Untagged => {
-                                StatusCode::UNPROCESSABLE_ENTITY.into_response()
-                            }
-                            DecodeReply::NoResponse => std::future::pending::<Response>().await,
-                            DecodeReply::Accepted => Json(direct_body).into_response(),
-                            DecodeReply::Live => {
-                                let chunk = stream::iter([Ok::<_, Infallible>(
-                                    axum::body::Bytes::from_static(b"data: [DONE]\n\n"),
-                                )]);
-                                let response = Response::builder();
-                                if body["stream"] == true {
-                                    response
-                                        .header(header::CONTENT_TYPE, "text/event-stream")
-                                        .body(Body::from_stream(chunk))
-                                } else {
-                                    response
-                                        .header(header::CONTENT_LENGTH, 65 * 1024 * 1024)
-                                        .body(Body::from_stream(chunk.chain(stream::pending())))
-                                }
-                                .unwrap()
-                            }
-                        }
-                    }
-                }),
-            );
+            .with_state(workers.clone());
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let discovery_address = discovery.then(|| {
+        let discovery_address = (pool == Pool::Discovery).then(|| {
             std::net::TcpListener::bind("127.0.0.1:0")
                 .unwrap()
                 .local_addr()
                 .unwrap()
                 .to_string()
         });
-        let config = RouterConfig {
+        let mut prefill_urls = vec![];
+        let mut decode_urls = vec![];
+        if discovery_address.is_none() {
+            prefill_urls.push((format!("{base}/p"), None));
+            decode_urls.push(format!("{base}/d"));
+            if affinity {
+                decode_urls.push(format!("{base}/bound"));
+            }
+        }
+        let mut config = RouterConfig {
             mode: RoutingMode::VllmPrefillDecode {
-                prefill_urls: (!discovery)
-                    .then(|| (format!("{base}/p"), None))
-                    .into_iter()
-                    .collect(),
-                decode_urls: (!discovery)
-                    .then(|| format!("{base}/d"))
-                    .into_iter()
-                    .chain(affinity.then(|| format!("{base}/bound")))
-                    .collect(),
+                prefill_urls,
+                decode_urls,
                 prefill_policy: Some(PolicyConfig::RoundRobin),
                 decode_policy: Some(PolicyConfig::KvAware {
                     router_temperature: 0.0,
@@ -310,49 +296,49 @@ mod test_pd_routing {
                 }),
                 discovery_address: discovery_address.clone(),
             },
-            kv_connector: KvConnector::Nixl,
             kv_aware_session_affinity_ttl_secs: affinity.then_some(60),
             worker_startup_timeout_secs: 5,
             ..RouterConfig::default()
         };
+        if let Some(layout) = manual {
+            config.pd_kv_event_sources.insert(
+                format!("{base}/d"),
+                vllm_router_rs::config::PdKvEventSources {
+                    endpoints: vec![],
+                    replay_endpoints: None,
+                    model: None,
+                    block_size: 16,
+                    hybrid: Some(layout),
+                },
+            );
+        }
         let client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(if busy_prefill { 10 } else { 2 }))
+            .timeout(Duration::from_secs(if busy { 10 } else { 2 }))
             .build()
             .unwrap();
-        // Exercise the API with one ingress slot and no queue.
         let context = Arc::new(AppContext::new(config, client, 1, None, vec![]).unwrap());
-        let workers = context.worker_registry.clone();
         let router = RouterFactory::create_router(&context).await.unwrap();
+        let policy = if busy {
+            PdPrefillBypassPolicy::BusyPrefill
+        } else {
+            PdPrefillBypassPolicy::ShortSuffix
+        };
         router
             .as_any()
-            .downcast_ref::<vllm_router_rs::routers::http::vllm_pd_router::VllmPDRouter>()
+            .downcast_ref::<VllmPDRouter>()
             .unwrap()
             .configure_prefill_bypass(
                 &context.router_config,
                 PdPrefillBypassConfig {
                     policy: Some(policy),
-                    p_busy_token_ratio: busy_prefill.then_some(0.8),
+                    p_busy_token_ratio: busy.then_some(0.8),
                     ..Default::default()
                 },
             )
             .unwrap();
-        let router: Arc<dyn vllm_router_rs::routers::RouterTrait> = Arc::from(router);
-        let app = build_app(
-            Arc::new(AppState {
-                router: router.clone(),
-                context,
-                concurrency_queue_tx: None,
-                router_manager: None,
-            }),
-            4096,
-            vec![],
-            vec![],
-            false,
-        );
-        let _registration_socket = discovery_address.map(|address| {
-            let zmq_context = zmq::Context::new();
-            let dealer = zmq_context.socket(zmq::DEALER).unwrap();
+        let registration = discovery_address.map(|address| {
+            let dealer = zmq::Context::new().socket(zmq::DEALER).unwrap();
             dealer.set_linger(0).unwrap();
             dealer.connect(&format!("tcp://{address}")).unwrap();
             for (role, suffix) in [("P", "p"), ("D", "d")] {
@@ -367,249 +353,134 @@ mod test_pd_routing {
             }
             dealer
         });
-        let prompt: Vec<u32> = (0..33).collect();
-        publisher.restore(&prompt[..32], 16).await;
-        let request =
-            json!({"model": "mock-model", "prompt": prompt, "max_tokens": 8, "stream": false});
-        let direct = json!({
-            "do_remote_prefill": false,
-            "do_remote_decode": false,
-            "max_local_prefill_tokens": if busy_prefill { 32 } else { 23 },
-        });
-
+        publisher.restore(&(0..32).collect::<Vec<_>>(), 16).await;
         HttpBypassFixture {
-            app,
-            router,
+            router: Arc::from(router),
+            context,
             workers,
-            base,
-            request,
-            calls,
-            decode_reply,
-            held_prefill,
-            direct,
-            direct_body,
-            handoff,
             server,
             _publisher: publisher,
-            _registration_socket,
+            _registration: registration,
+        }
+    }
+
+    #[tokio::test]
+    async fn http_pd_bypass_requires_worker_capability() {
+        for pool in [Pool::NoCapability, Pool::StaticLayout] {
+            let f = mock_http_bypass(pool).await;
+            f.route(completion("warm")).await;
+            assert_eq!(f.take_calls(), ["P", "D"]);
         }
     }
 
     #[tokio::test]
     async fn http_pd_bypass_preserves_another_decode_binding() {
-        let fixture = mock_http_bypass(false, PdPrefillBypassPolicy::ShortSuffix, true).await;
-        let warm = fixture.workers.get_decode_workers()[0].clone();
-        let router = &fixture.router;
-        let route =
-            |request| router.route_transparent(None, "/v1/completions", &Method::POST, request);
-        *fixture.decode_reply.lock().unwrap() = DecodeReply::Accepted;
-        let mut request = fixture.request.clone();
-        request["prompt"] = json!("warm text");
+        let f = mock_http_bypass(Pool::Affinity).await;
+        let warm = &f.context.worker_registry.get_decode_workers()[0];
         // Bind A on /bound. Once /d returns, only a new session may bypass there.
         for (available, session) in [(false, "A"), (true, "A"), (true, "B")] {
             warm.set_healthy(available);
-            request["session_id"] = json!(session);
-            assert_eq!(route(request.clone()).await.status(), StatusCode::OK);
+            f.route(json!({"model":"mock-model", "prompt":"warm text", "session_id":session}))
+                .await;
         }
-        let split = ("P", Value::Null);
-        assert_eq!(
-            std::mem::take(&mut *fixture.calls.lock().unwrap()),
-            [split.clone(), split, ("D", fixture.direct.clone())]
-        );
+        assert_eq!(f.take_calls(), ["P", "bound", "P", "bound", "local"]);
     }
 
     #[tokio::test]
     async fn http_pd_bypass_uses_reported_capacity_with_non_kv_prefill() {
-        let fixture = mock_http_bypass(false, PdPrefillBypassPolicy::BusyPrefill, false).await;
-        let HttpBypassFixture {
-            router,
-            request,
-            calls,
-            decode_reply,
-            held_prefill,
-            direct,
-            handoff,
-            ..
-        } = &fixture;
-        // P has no KV events. One in-flight Prefill makes its reported
-        // 32-token capacity more than 80% occupied, with Decode still idle.
-        *decode_reply.lock().unwrap() = DecodeReply::Accepted;
-        let route =
-            |request| router.route_transparent(None, "/v1/completions", &Method::POST, request);
-        let mut held_request = request.clone();
-        held_request["user"] = json!("hold-prefill");
-        let verify_bypass = async {
-            tokio::time::timeout(Duration::from_secs(5), held_prefill.entered.notified())
-                .await
-                .expect("the idle P should receive the first request");
-            tokio::time::timeout(Duration::from_secs(5), async {
+        let f = mock_http_bypass(Pool::BusyPrefill).await;
+        // The held Prefill charges 33 tokens against the P worker's 32-token budget.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(f.route(completion("hold")), async {
+                f.workers.entered.notified().await;
                 loop {
-                    let response = route(request.clone()).await;
-                    assert_eq!(response.status(), StatusCode::OK);
-                    if calls
-                        .lock()
-                        .unwrap()
-                        .last()
-                        .is_some_and(|(worker, params)| *worker == "D" && params == direct)
-                    {
+                    f.route(completion("warm")).await;
+                    if f.take_calls().last() == Some(&"local") {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-            })
-            .await
-            .expect("reported Prefill capacity should enable direct Decode");
-            held_prefill.release.notify_one();
-        };
-        let (held_response, ()) = tokio::join!(route(held_request), verify_bypass);
-        assert_eq!(held_response.status(), StatusCode::OK);
-        assert_eq!(calls.lock().unwrap().last(), Some(&("D", handoff.clone())));
-    }
-
-    #[tokio::test]
-    async fn http_pd_bypass_only_redispatches_after_tagged_refusal() {
-        verify_http_bypass_refusal(false).await;
+                f.workers.release.notify_one();
+            });
+        })
+        .await
+        .unwrap();
+        assert_eq!(f.take_calls(), ["D"]);
     }
 
     #[tokio::test]
     async fn http_pd_bypass_refusal_readmits_through_discovery() {
-        verify_http_bypass_refusal(true).await;
+        let f = mock_http_bypass(Pool::Discovery).await;
+        f.route(completion("tagged")).await;
+        assert_eq!(f.take_calls(), ["local", "P", "D"]);
     }
 
-    async fn verify_http_bypass_refusal(discovery: bool) {
-        use axum::{
-            body::Body,
-            http::{header, Request},
-        };
+    #[tokio::test]
+    async fn http_pd_bypass_only_redispatches_after_tagged_refusal() {
+        use crate::common::{http::post, test_app::create_test_app_with_context};
         use metrics_exporter_prometheus::PrometheusBuilder;
-        use std::future::{poll_fn, Future};
-        use std::pin::pin;
         use tower::ServiceExt;
 
-        let fixture = mock_http_bypass(discovery, PdPrefillBypassPolicy::ShortSuffix, false).await;
-        let HttpBypassFixture {
-            app,
-            workers,
-            base,
-            request,
-            calls,
-            decode_reply,
-            direct,
-            direct_body,
-            handoff,
-            ..
-        } = &fixture;
-        let cases = [
-            (DecodeReply::Tagged, StatusCode::OK, true),
-            (
-                DecodeReply::Untagged,
-                StatusCode::UNPROCESSABLE_ENTITY,
-                false,
-            ),
-            (DecodeReply::NoResponse, StatusCode::GATEWAY_TIMEOUT, false),
-            (DecodeReply::Accepted, StatusCode::OK, false),
-        ];
-        let cases = if discovery { &cases[..1] } else { &cases[..] };
-        for &(result, status, splits) in cases {
-            *decode_reply.lock().unwrap() = result;
-            let request = Request::post("/v1/completions")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(request.to_string()))
-                .unwrap();
+        let f = mock_http_bypass(Pool::Static).await;
+        let decode = &f.context.worker_registry.get_decode_workers()[0];
+        // The API has a single ingress slot. A retry must stay in that request.
+        let app = create_test_app_with_context(
+            f.router.clone(),
+            f.context.clone(),
+            &f.context.router_config,
+        );
+        for (user, status, outcome) in [
+            ("tagged", StatusCode::OK, "refused"),
+            ("untagged", StatusCode::UNPROCESSABLE_ENTITY, "failed"),
+            ("timeout", StatusCode::GATEWAY_TIMEOUT, "failed"),
+            ("warm", StatusCode::OK, "accepted"),
+        ] {
             let recorder = PrometheusBuilder::new().build_recorder();
-            let mut response = pin!(app.clone().oneshot(request));
-            let response = poll_fn(|cx| {
-                metrics::with_local_recorder(&recorder, || response.as_mut().poll(cx))
-            })
-            .await
-            .unwrap();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let request = post("/v1/completions", completion(user).to_string());
+            let response = app.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), status);
-            if !status.is_success() {
-                let decode = workers.get_by_url(&format!("{base}/d")).unwrap();
-                assert_eq!(decode.load(), 0, "a failed dispatch releases Decode");
+            if user == "tagged" {
+                assert_eq!(f.take_calls(), ["local", "P", "D"]);
+            } else {
+                assert_eq!(f.take_calls(), ["local"]);
+                assert_eq!(decode.load(), 0, "release Decode before the client reads");
             }
             let metrics = recorder.handle().render();
-            let result_label = if splits {
-                "refused"
-            } else if status.is_success() {
-                "accepted"
-            } else {
-                "failed"
-            };
             assert!(
                 metrics.contains(&format!(
-                    r#"vllm_router_pd_prefill_bypass_total{{result="{result_label}"}} 1"#
+                    r#"vllm_router_pd_prefill_bypass_total{{result="{outcome}"}} 1"#
                 )),
                 "{metrics}"
             );
-            let request_counter = metrics
-                .lines()
-                .find(|line| line.starts_with("vllm_router_pd_requests_total{"));
-            assert_eq!(
-                request_counter,
-                Some(r#"vllm_router_pd_requests_total{route="/v1/completions"} 1"#),
+            assert!(
+                metrics.contains(r#"vllm_router_pd_requests_total{route="/v1/completions"} 1"#),
                 "{metrics}"
             );
-            if matches!(result, DecodeReply::Accepted) {
-                let decode = workers.get_by_url(&format!("{base}/d")).unwrap();
-                assert_eq!(
-                    decode.load(),
-                    0,
-                    "buffering releases Decode before a client reads"
-                );
+            if user == "warm" {
                 let body = axum::body::to_bytes(response.into_body(), 4096)
                     .await
                     .unwrap();
                 assert_eq!(
-                    &serde_json::from_slice::<Value>(&body).unwrap(),
-                    direct_body
+                    serde_json::from_slice::<Value>(&body).unwrap(),
+                    direct_body()
                 );
             }
-            let mut expected = vec![("D", direct.clone())];
-            if splits {
-                expected.extend([("P", Value::Null), ("D", handoff.clone())]);
-            }
-            assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected);
         }
     }
 
     #[tokio::test]
     async fn http_pd_bypass_stays_split_until_decode_body_ends() {
-        let fixture = mock_http_bypass(false, PdPrefillBypassPolicy::ShortSuffix, false).await;
-        let HttpBypassFixture {
-            router,
-            workers,
-            base,
-            request,
-            calls,
-            decode_reply,
-            direct,
-            handoff,
-            ..
-        } = &fixture;
-        let route =
-            |request| router.route_transparent(None, "/v1/completions", &Method::POST, request);
-        let decode = workers.get_by_url(&format!("{base}/d")).unwrap();
+        let f = mock_http_bypass(Pool::Static).await;
+        let decode = &f.context.worker_registry.get_decode_workers()[0];
         for streaming in [true, false] {
-            *decode_reply.lock().unwrap() = DecodeReply::Live;
-            let mut live_request = request.clone();
-            live_request["stream"] = json!(streaming);
-            let live = route(live_request).await;
-            assert_eq!(live.status(), StatusCode::OK);
+            let mut request = completion("live");
+            request["stream"] = json!(streaming);
+            let live = f.route(request).await;
             assert!(!live.headers().contains_key("content-length"));
             assert_eq!(decode.load(), 1, "the live body still holds Decode");
-
-            *decode_reply.lock().unwrap() = DecodeReply::Accepted;
-            let split = route(request.clone()).await;
-            assert_eq!(split.status(), StatusCode::OK);
-            assert_eq!(
-                std::mem::take(&mut *calls.lock().unwrap()),
-                [
-                    ("D", direct.clone()),
-                    ("P", Value::Null),
-                    ("D", handoff.clone())
-                ]
-            );
+            f.route(completion("warm")).await;
+            assert_eq!(f.take_calls(), ["local", "P", "D"]);
             assert_eq!(decode.load(), 1);
             if streaming {
                 assert_eq!(
@@ -620,13 +491,8 @@ mod test_pd_routing {
                 drop(live);
             }
             assert_eq!(decode.load(), 0, "ending the body releases Decode");
-
-            let local = route(request.clone()).await;
-            assert_eq!(local.status(), StatusCode::OK);
-            assert_eq!(
-                std::mem::take(&mut *calls.lock().unwrap()),
-                [("D", direct.clone())]
-            );
+            f.route(completion("warm")).await;
+            assert_eq!(f.take_calls(), ["local"]);
         }
     }
 

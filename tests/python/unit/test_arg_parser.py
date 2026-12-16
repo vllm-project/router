@@ -55,37 +55,6 @@ class TestListenBacklogArg:
 
 
 class TestKvLauncherArgs:
-    @pytest.mark.parametrize("use_prefix", [False, True])
-    def test_prefill_bypass_requires_explicit_policy(self, use_prefix):
-        prefix = "router-" if use_prefix else ""
-        parser = argparse.ArgumentParser()
-        RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
-
-        args = RouterArgs.from_cli_args(
-            parser.parse_args([]), use_router_prefix=use_prefix
-        )
-        assert args.pd_bypass_policy is None
-        assert args.pd_bypass_d_max_tokens == 2048
-        assert args.pd_bypass_p_busy_ratio is None
-
-        threshold = parser.parse_args([f"--{prefix}pd-bypass-d-max-tokens", "512"])
-        args = RouterArgs.from_cli_args(threshold, use_router_prefix=use_prefix)
-        assert args.pd_bypass_d_max_tokens == 512
-        assert args.pd_bypass_policy is None
-
-        policy = parser.parse_args(
-            [
-                f"--{prefix}pd-bypass-policy",
-                "busy_prefill",
-                f"--{prefix}pd-bypass-p-busy-ratio",
-                "0.8",
-            ]
-        )
-        args = RouterArgs.from_cli_args(policy, use_router_prefix=use_prefix)
-        assert args.pd_bypass_policy == "busy_prefill"
-        assert args.pd_bypass_p_busy_ratio == 0.8
-        args._validate_router_args()
-
     def test_prefill_bypass_rejects_unusable_thresholds(self):
         args = RouterArgs(pd_bypass_policy="short_suffix_or_busy_prefill")
         with pytest.raises(ValueError, match="pd-bypass-p-busy-ratio"):
@@ -127,6 +96,8 @@ class TestKvLauncherArgs:
         args = parse_router_args([])
         assert args.kv_aware_session_affinity_ttl_secs is None
         assert args.pd_kv_events == []
+        assert args.pd_bypass_policy is None
+        assert args.pd_bypass_d_max_tokens == 2048
         args.pd_kv_events.append("http://p:8000=tcp://p:5557")
         assert RouterArgs().pd_kv_events == []
 
@@ -145,6 +116,10 @@ class TestKvLauncherArgs:
                 "kv_aware",
                 f"--{prefix}kv-aware-session-affinity-ttl-secs",
                 "1800",
+                f"--{prefix}pd-bypass-policy",
+                "busy_prefill",
+                f"--{prefix}pd-bypass-p-busy-ratio",
+                "0.8",
                 f"--{prefix}pd-kv-events",
                 sources[0],
                 f"--{prefix}pd-kv-events",
@@ -154,6 +129,8 @@ class TestKvLauncherArgs:
         args = RouterArgs.from_cli_args(namespace, use_router_prefix=use_prefix)
         assert args.kv_aware_session_affinity_ttl_secs == 1800
         assert args.pd_kv_events == sources
+        assert args.pd_bypass_policy == "busy_prefill"
+        assert args.pd_bypass_p_busy_ratio == 0.8
 
     def test_native_constructor_forwarding(self):
         sources = ["http://p:8000=tcp://p:5557,tcp://p:5559"]

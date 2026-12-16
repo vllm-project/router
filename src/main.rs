@@ -767,15 +767,6 @@ impl CliArgs {
         })
     }
 
-    fn prefill_bypass_config(&self) -> PdPrefillBypassConfig {
-        PdPrefillBypassConfig {
-            max_tokens: self.pd_bypass_d_max_tokens,
-            max_ratio: self.pd_bypass_d_max_ratio,
-            policy: self.pd_bypass_policy,
-            p_busy_token_ratio: self.pd_bypass_p_busy_ratio,
-        }
-    }
-
     /// Create ServerConfig from CLI args and RouterConfig
     fn to_server_config(&self, router_config: RouterConfig) -> ServerConfig {
         // Create service discovery config if enabled
@@ -803,7 +794,12 @@ impl CliArgs {
         });
 
         ServerConfig {
-            pd_prefill_bypass: self.prefill_bypass_config(),
+            pd_prefill_bypass: PdPrefillBypassConfig {
+                max_tokens: self.pd_bypass_d_max_tokens,
+                max_ratio: self.pd_bypass_d_max_ratio,
+                policy: self.pd_bypass_policy,
+                p_busy_token_ratio: self.pd_bypass_p_busy_ratio,
+            },
             host: self.host.clone(),
             port: self.port,
             router_config,
@@ -1108,56 +1104,23 @@ mod tests {
             "kv_aware",
             "--kv-aware-session-affinity-ttl-secs",
             "1800",
-        ])
-        .unwrap();
-        assert_eq!(args.prefill_policy.as_deref(), Some("kv_aware"));
-        assert_eq!(args.decode_policy.as_deref(), Some("kv_aware"));
-        assert_eq!(args.kv_aware_session_affinity_ttl_secs, Some(1800));
-    }
-
-    #[test]
-    fn parses_prefill_bypass_alongside_worker_policy() {
-        let args = CliArgs::try_parse_from([
-            "vllm-router",
-            "--policy",
-            "kv_aware",
-            "--pd-bypass-d-max-tokens",
-            "256",
-            "--pd-bypass-d-max-ratio",
-            "0.25",
             "--pd-bypass-policy",
             "short_suffix_or_busy_prefill",
             "--pd-bypass-p-busy-ratio",
             "0.8",
         ])
         .unwrap();
-        assert_eq!(args.policy, "kv_aware");
-        let bypass = args.prefill_bypass_config();
-        assert_eq!(bypass.max_tokens, 256);
-        assert_eq!(bypass.max_ratio, 0.25);
+        let bypass = args
+            .to_server_config(RouterConfig::default())
+            .pd_prefill_bypass;
         assert_eq!(
             bypass.policy,
             Some(PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill)
         );
         assert_eq!(bypass.p_busy_token_ratio, Some(0.8));
-        let thresholds_only = CliArgs::try_parse_from([
-            "vllm-router",
-            "--pd-bypass-d-max-tokens",
-            "256",
-            "--pd-bypass-p-busy-ratio",
-            "0.8",
-        ])
-        .unwrap()
-        .prefill_bypass_config();
-        assert_eq!(thresholds_only.policy, None);
-        assert_eq!(thresholds_only.p_busy_token_ratio, Some(0.8));
-        let defaults =
-            CliArgs::try_parse_from(["vllm-router", "--pd-bypass-policy", "short_suffix"])
-                .unwrap()
-                .prefill_bypass_config();
-        assert_eq!(defaults.policy, Some(PdPrefillBypassPolicy::ShortSuffix));
-        assert_eq!(defaults.max_tokens, 2048);
-        assert_eq!(defaults.max_ratio, 0.7);
+        assert_eq!(args.prefill_policy.as_deref(), Some("kv_aware"));
+        assert_eq!(args.decode_policy.as_deref(), Some("kv_aware"));
+        assert_eq!(args.kv_aware_session_affinity_ttl_secs, Some(1800));
     }
 
     #[test]

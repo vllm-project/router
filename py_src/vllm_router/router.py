@@ -83,12 +83,6 @@ class Router:
         kv_penalty_host: Host-tier transfer credit for kv_aware. Default: 0.8
         kv_penalty_external: External-tier transfer credit for kv_aware. Default: 0.6
         kv_penalty_disk: Disk-tier transfer credit for kv_aware. Default: 0.3
-        pd_bypass_policy: short_suffix, busy_prefill, or short_suffix_or_busy_prefill.
-            Omit to disable Prefill bypass.
-        pd_bypass_d_max_tokens: Exclusive uncached token limit (minimum 2). Default: 2048
-        pd_bypass_d_max_ratio: Exclusive uncached fraction for short_suffix. Default: 0.7
-        pd_bypass_p_busy_ratio: Busy threshold for active Prefill tokens divided by the
-            batch budget. Required for both load policies.
         kv_aware_session_affinity_ttl_secs: Idle TTL in seconds for kv_aware session
             affinity (1-31536000). None disables affinity. Default: None
         session_affinity: 'off' or 'hard'. 'hard' pins a session to the worker that

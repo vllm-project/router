@@ -20,7 +20,7 @@ use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 
 use common::create_test_context;
-use common::mock_vllm_rs::{HoldGate, MockVllmRs, MockVllmRsServer};
+use common::mock_vllm_rs::{MockVllmRs, MockVllmRsServer};
 use kv_fixture::KvPublisher;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use serde_json::{json, Value};
@@ -98,6 +98,7 @@ async fn pd_router_with_pools(
         prefill_policy,
         HashMap::new(),
         KvConnector::Nixl,
+        None,
     )
     .await
 }
@@ -109,6 +110,7 @@ async fn pd_router_with_kv_sources(
     prefill_policy: PolicyConfig,
     pd_kv_event_sources: HashMap<String, PdKvEventSources>,
     kv_connector: KvConnector,
+    bypass: Option<PdPrefillBypassConfig>,
 ) -> VllmPDRouter {
     metrics();
     let prefill_urls: Vec<(String, Option<u16>)> = prefills
@@ -120,7 +122,8 @@ async fn pd_router_with_kv_sources(
             prefill_urls: prefill_urls.clone(),
             decode_urls: vec![decode.grpc_url.clone()],
             prefill_policy: Some(prefill_policy.clone()),
-            decode_policy: None,
+            decode_policy: bypass
+                .map(|_| serde_json::from_value(json!({"type": "kv_aware"})).unwrap()),
             discovery_address: None,
         },
         policy: PolicyConfig::RoundRobin,
@@ -141,12 +144,19 @@ async fn pd_router_with_kv_sources(
         Some(&affinity),
     ));
     policies.set_decode_policy(PolicyFactory::create_from_config(
-        &PolicyConfig::RoundRobin,
+        ctx.router_config
+            .mode
+            .get_decode_policy(&ctx.router_config.policy),
         Some(&affinity),
     ));
     let router = VllmPDRouter::new(prefill_urls, vec![decode.grpc_url.clone()], None, &ctx)
         .await
         .expect("grpc P/D workers should pass grpc.health.v1");
+    if let Some(bypass) = bypass {
+        router
+            .configure_prefill_bypass(&ctx.router_config, bypass)
+            .unwrap();
+    }
     router
 }
 
@@ -310,6 +320,7 @@ async fn grpc_pd_mooncake_v2_rejects_missing_handoff_before_decode() {
         PolicyConfig::RoundRobin,
         HashMap::new(),
         KvConnector::MooncakeV2,
+        None,
     )
     .await;
     router.pin_test_token_ids(vec![1, 2, 3]);
@@ -382,6 +393,7 @@ async fn grpc_pd_cache_selection_includes_new_decode_worker() {
 }
 
 async fn check_grpc_deferred_decode(cache_aware: bool, new_worker: bool) {
+    use common::mock_vllm_rs::HoldGate;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -802,6 +814,7 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
             policy,
             sources,
             KvConnector::Nixl,
+            None,
         )
         .await;
         let prompt: Vec<u32> = (0..33).collect();
@@ -834,19 +847,14 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
     }
 }
 
-async fn grpc_bypass_pair(
-    policy: PdPrefillBypassPolicy,
-) -> (
-    MockVllmRsServer,
-    MockVllmRsServer,
-    VllmPDRouter,
-    KvPublisher,
-) {
+#[tokio::test]
+async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() {
+    use common::mock_vllm_rs::HoldGate;
     use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb::KvEventSource};
 
-    let busy = policy == PdPrefillBypassPolicy::BusyPrefill;
+    let gate = HoldGate::hold_all();
     let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
-        hold: busy.then(HoldGate::hold_all),
+        hold: Some(gate.clone()),
         max_batched_tokens: 32,
         finish_kv_transfer_params: Some(prefill_kv()),
         ..Default::default()
@@ -873,103 +881,61 @@ async fn grpc_bypass_pair(
         },
     )
     .await;
-    let prefill_urls = vec![(prefill.grpc_url.clone(), None)];
-    let decode_urls = vec![decode.grpc_url.clone()];
-    let decode_policy = PolicyConfig::KvAware {
-        router_temperature: 0.0,
-        kv_penalty_host: 0.8,
-        kv_penalty_external: 0.6,
-        kv_penalty_disk: 0.4,
-        static_kv_event_sources: Default::default(),
-    };
-    let config = RouterConfig {
-        mode: RoutingMode::VllmPrefillDecode {
-            prefill_urls: prefill_urls.clone(),
-            decode_urls: decode_urls.clone(),
-            prefill_policy: None,
-            decode_policy: Some(decode_policy.clone()),
-            discovery_address: None,
-        },
-        policy: PolicyConfig::RoundRobin,
-        worker_startup_timeout_secs: 5,
-        intra_node_data_parallel_size: 1,
-        ..RouterConfig::default()
-    };
-    let ctx = create_test_context(config);
-    ctx.policy_registry
-        .set_decode_policy(PolicyFactory::create_from_config(&decode_policy, None));
-    let router = VllmPDRouter::new(prefill_urls, decode_urls, None, &ctx)
-        .await
-        .unwrap();
-    router
-        .configure_prefill_bypass(
-            &ctx.router_config,
-            PdPrefillBypassConfig {
-                policy: Some(policy),
-                p_busy_token_ratio: busy.then_some(0.8),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let router = pd_router_with_kv_sources(
+        &[&prefill],
+        &decode,
+        1,
+        PolicyConfig::RoundRobin,
+        HashMap::new(),
+        KvConnector::Nixl,
+        Some(PdPrefillBypassConfig {
+            policy: Some(PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill),
+            p_busy_token_ratio: Some(0.8),
+            ..Default::default()
+        }),
+    )
+    .await;
     let prompt: Vec<u32> = (0..33).collect();
     publisher.restore(&prompt[..32], 16).await;
-    router.pin_test_token_ids(prompt);
-    (prefill, decode, router, publisher)
-}
 
-#[tokio::test]
-async fn grpc_pd_bypass_uses_prefill_batch_budget() {
-    let (p, d, router, _publisher) = grpc_bypass_pair(PdPrefillBypassPolicy::BusyPrefill).await;
-    // With P idle the first request splits. Hold its 33 tokens against a 32-token budget.
+    // Hold one cold 33-token request on P. While P exceeds its 32-token budget
+    // a warm request can use the hard limit, then the 0.7 suffix limit applies.
+    router.pin_test_token_ids((100..133).collect());
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(send_chat_ok(&router), async {
-            while p.captured().is_empty() {
+            while prefill.captured().is_empty() {
                 tokio::task::yield_now().await;
             }
+            router.pin_test_token_ids(prompt);
             send_chat_ok(&router).await;
-            assert_eq!(
-                d.captured()[0].kv_transfer_params.as_ref().unwrap()["max_local_prefill_tokens"],
-                32
-            );
-            p.state.hold.as_ref().unwrap().release();
+            gate.release();
         });
     })
     .await
     .unwrap();
-    assert_eq!(p.captured().len(), 1);
+    send_chat_ok(&router).await;
+    assert_eq!(prefill.captured().len(), 1);
+    let calls = decode.captured();
+    assert_eq!(calls[1].kv_transfer_params, Some(prefill_kv()));
+    for (index, limit) in [(0, 32), (2, 23)] {
+        assert_eq!(
+            calls[index].kv_transfer_params,
+            Some(json!({
+                "do_remote_prefill": false,
+                "do_remote_decode": false,
+                "max_local_prefill_tokens": limit,
+            }))
+        );
+    }
+    check_grpc_bypass_refusals(&router, &prefill, &decode).await;
 }
 
-#[tokio::test]
-async fn grpc_pd_prefill_bypass_uses_verified_decode_kv_and_retries_typed_refusal() {
+async fn check_grpc_bypass_refusals(
+    router: &VllmPDRouter,
+    prefill: &MockVllmRsServer,
+    decode: &MockVllmRsServer,
+) {
     use vllm_router_rs::backend::pb::{GenerateResponse, SequenceOutput};
-    let (prefill, decode, router, _publisher) =
-        grpc_bypass_pair(PdPrefillBypassPolicy::ShortSuffix).await;
-    let mut request = chat(false);
-    request.model = Some("mock-model".into());
-
-    router.pin_test_token_ids((100..133).collect());
-    assert!(router
-        .route_chat(None, &request, None)
-        .await
-        .status()
-        .is_success());
-    assert_eq!(prefill.captured().len(), 1);
-
-    router.pin_test_token_ids((0..33).collect());
-    assert!(router
-        .route_chat(None, &request, None)
-        .await
-        .status()
-        .is_success());
-    assert_eq!(prefill.captured().len(), 1);
-    assert_eq!(
-        decode.captured()[1].kv_transfer_params,
-        Some(json!({
-            "do_remote_prefill": false,
-            "do_remote_decode": false,
-            "max_local_prefill_tokens": 23,
-        }))
-    );
 
     let mut refusal = tonic::Status::failed_precondition("prefix evicted");
     refusal.metadata_mut().insert(
@@ -979,7 +945,7 @@ async fn grpc_pd_prefill_bypass_uses_verified_decode_kv_and_retries_typed_refusa
     for reply in [Err(refusal.clone()), Ok(vec![Err(refusal.clone())])] {
         let (p, d) = (prefill.captured().len(), decode.captured().len());
         *decode.state.next_generate.lock().unwrap() = Some(reply);
-        send_chat_ok(&router).await;
+        send_chat_ok(router).await;
         assert_eq!(prefill.captured().len(), p + 1);
         let calls = decode.captured();
         assert_eq!(calls.len(), d + 2);
@@ -988,6 +954,8 @@ async fn grpc_pd_prefill_bypass_uses_verified_decode_kv_and_retries_typed_refusa
     }
 
     let (p, d) = (prefill.captured().len(), decode.captured().len());
+    let mut request = chat(false);
+    request.model = Some("mock-model".into());
     let partial = GenerateResponse {
         outputs: Some(SequenceOutput {
             text: "partial".into(),

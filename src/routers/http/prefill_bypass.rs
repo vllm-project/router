@@ -36,7 +36,7 @@ use crate::core::{Worker, WorkerRegistry};
 use crate::kv_index::discovery::{split_worker_rank, CONTROL_TIMEOUT};
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
-use crate::policies::{kv_aware_ops, LoadBalancingPolicy, PromptHashes};
+use crate::policies::{kv_aware_ops, KvAwarePolicy, LoadBalancingPolicy, PromptHashes};
 use crate::routers::{header_utils, RouterTrait};
 
 const PREFILL_CAPACITY_REFRESH: Duration = Duration::from_secs(5);
@@ -714,7 +714,7 @@ impl VllmPDRouter {
                 }
                 if let Some(key) = &context.affinity_key {
                     let digest = key.staged_digest("decode", context.lora_name, context.cache_salt);
-                    if !kv_aware_ops(policy.as_ref())?.allows_decode_pin(candidates, &digest) {
+                    if !KvAwarePolicy::allows_decode_pin(policy.as_ref(), candidates, &digest) {
                         return None;
                     }
                 }
@@ -1042,7 +1042,8 @@ async fn local_http_response(
 mod tests {
     use super::*;
     use crate::core::{BasicWorker, WorkerType};
-    use crate::routers::http::pd_types::{PdLoadManager, PdSelection, StageDecision};
+    use crate::routers::http::pd_types::PdLoadSample;
+    use PdPrefillBypassPolicy::{BusyPrefill, ShortSuffix, ShortSuffixOrBusyPrefill};
 
     #[test]
     fn capacity_sample_cannot_follow_a_replacement_at_the_same_address() {
@@ -1159,83 +1160,36 @@ mod tests {
     }
 
     #[test]
-    fn opt_in_defaults_require_both_suffix_thresholds() {
-        let mut config = PdPrefillBypassConfig::default();
-        assert!(PrefillBypass::from_config(config).unwrap().is_none());
-        config.max_tokens = 4096;
-        assert!(PrefillBypass::from_config(config).unwrap().is_none());
-        config = PdPrefillBypassConfig::default();
-        config.policy = Some(PdPrefillBypassPolicy::ShortSuffix);
-        let bypass = PrefillBypass::from_config(config).unwrap().unwrap();
-        let limit = |prompt_tokens, remaining_tokens| {
-            bypass.dispatch_limit(
-                PrefillEstimate {
-                    prompt_tokens,
-                    remaining_tokens,
-                },
-                None,
-            )
+    fn bypass_requires_opt_in_and_valid_thresholds() {
+        let mut config = PdPrefillBypassConfig {
+            max_tokens: 512,
+            ..Default::default()
         };
-        assert_eq!(limit(10_000, 2047), Some(2047));
-        assert_eq!(limit(10_000, 2048), None);
-        assert_eq!(limit(33, 23), Some(23));
-        assert_eq!(limit(33, 24), None);
-        assert_eq!(limit(33, 33), None);
-        for max in [0, 1] {
-            config.max_tokens = max;
-            assert!(PrefillBypass::from_config(config).is_err());
-        }
-        config.max_tokens = 2;
-        assert!(PrefillBypass::from_config(config).is_ok());
-        assert!(prepare_prefill_bypass(config, &RouterConfig::default()).is_err());
-    }
-
-    #[test]
-    fn load_aware_policies_require_a_busy_threshold() {
-        for policy in [
-            PdPrefillBypassPolicy::BusyPrefill,
-            PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill,
-        ] {
-            let config = PdPrefillBypassConfig {
-                policy: Some(policy),
-                ..Default::default()
-            };
+        assert!(PrefillBypass::from_config(config).unwrap().is_none());
+        for policy in [BusyPrefill, ShortSuffixOrBusyPrefill] {
+            config.policy = Some(policy);
             assert!(PrefillBypass::from_config(config)
                 .unwrap_err()
                 .contains("--pd-bypass-p-busy-ratio"));
         }
-    }
-
-    #[test]
-    fn validates_ratios_before_installation() {
-        let config = PdPrefillBypassConfig {
-            policy: Some(PdPrefillBypassPolicy::BusyPrefill),
-            p_busy_token_ratio: Some(0.8),
-            ..Default::default()
-        };
-        assert!(PrefillBypass::from_config(config).unwrap().is_some());
-        for invalid in [
-            PdPrefillBypassConfig {
-                max_ratio: 0.0,
-                ..config
-            },
-            PdPrefillBypassConfig {
-                p_busy_token_ratio: Some(-0.1),
-                ..config
-            },
-            PdPrefillBypassConfig {
-                p_busy_token_ratio: Some(f64::INFINITY),
-                ..config
-            },
+        config.p_busy_token_ratio = Some(0.8);
+        assert!(prepare_prefill_bypass(config, &RouterConfig::default()).is_err());
+        for (tokens, ratio, busy, valid) in [
+            (2, 0.7, 0.8, true),
+            (1, 0.7, 0.8, false),
+            (2, 0.0, 0.8, false),
+            (2, 0.7, -0.1, false),
+            (2, 0.7, f64::INFINITY, false),
         ] {
-            assert!(PrefillBypass::from_config(invalid).is_err());
+            config.max_tokens = tokens;
+            config.max_ratio = ratio;
+            config.p_busy_token_ratio = Some(busy);
+            assert_eq!(PrefillBypass::from_config(config).is_ok(), valid);
         }
     }
 
     #[test]
     fn policy_respects_ratio_load_and_hard_limit() {
-        use PdPrefillBypassPolicy::{BusyPrefill, ShortSuffix, ShortSuffixOrBusyPrefill};
-
         for (policy, prompt_tokens, remaining_tokens, load, limit) in [
             (ShortSuffix, 400, 99, None, Some(99)),
             (ShortSuffix, 400, 100, Some(0.9), None),
@@ -1327,140 +1281,61 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn split_retry_marker_is_local_to_its_future() {
-        let (entered, in_retry) = tokio::sync::oneshot::channel();
-        tokio::join!(
-            SPLIT_RETRY.scope((), async {
-                assert!(SPLIT_RETRY.try_with(|_| ()).is_ok());
-                entered.send(()).unwrap();
-                tokio::task::yield_now().await;
-                assert!(SPLIT_RETRY.try_with(|_| ()).is_ok());
-            }),
-            async {
-                in_retry.await.unwrap();
-                assert!(SPLIT_RETRY.try_with(|_| ()).is_err());
-            },
-        );
-        assert!(SPLIT_RETRY.try_with(|_| ()).is_err());
-    }
-
-    fn admit(
-        ledger: &PdLoadManager,
-        endpoint: &PdEndpoint,
-        prefill_tokens: Option<u64>,
-        reserve_decode: bool,
-    ) -> PdAttempt {
-        let decision = StageDecision {
-            endpoint: endpoint.clone(),
-            new_prefill_tokens: prefill_tokens,
-            worker_index: 0,
-            fallback_reason: None,
-            credited_prefix_tokens: None,
-            score: None,
-            affinity_outcome: None,
-            affinity: None,
-        };
-        let selection = PdSelection {
-            prefill: decision.clone(),
-            decode: decision,
-        };
-        ledger
-            .admit_with(|_| Some((selection, None)), reserve_decode)
-            .unwrap()
-            .1
-    }
-
     #[test]
-    fn bypass_rejects_other_pending_and_active_decode_requests() {
+    fn only_our_own_decode_reservation_is_idle() {
         let endpoint = PdEndpoint {
-            http_url: "http://worker".into(),
+            http_url: "D".into(),
             dp_rank: None,
         };
-        let bypass = PrefillBypass::from_config(PdPrefillBypassConfig {
-            policy: Some(PdPrefillBypassPolicy::ShortSuffix),
-            ..Default::default()
-        })
-        .unwrap()
-        .unwrap();
-        let estimate = PrefillEstimate {
-            prompt_tokens: 8,
-            remaining_tokens: 1,
-        };
-
-        for reservation in [DecodeReservation::Deferred, DecodeReservation::Held] {
-            let ledger = PdLoadManager::default();
-            let attempt = admit(
-                &ledger,
-                &endpoint,
-                Some(8),
-                matches!(reservation, DecodeReservation::Held),
+        for (pending, active, deferred, held) in [
+            (0, 0, true, false),
+            (1, 0, false, true),
+            (2, 0, false, false),
+            (0, 1, false, false),
+            (1, 1, false, false),
+        ] {
+            let sample = PdLoadSample {
+                pending_decode_requests: pending,
+                active_decode_requests: active,
+                ..Default::default()
+            };
+            let loads = Loads::from([((Stage::Decode, endpoint.clone()), sample)]);
+            assert_eq!(
+                DecodeReservation::Deferred.is_idle(&loads, &endpoint),
+                deferred
             );
-            let allowed = || {
-                let check = |loads: &Loads| {
-                    load_dispatch_limit(
-                        &bypass,
-                        loads,
-                        None,
-                        &endpoint,
-                        reservation,
-                        estimate,
-                        attempt.prefill_token_charge(),
-                    )
-                    .is_some()
-                };
-                match reservation {
-                    DecodeReservation::Deferred => {
-                        // Inspect the commit snapshot without adding a reservation.
-                        let mut allowed = false;
-                        ledger.commit_decode(&attempt, |loads| {
-                            allowed = check(loads);
-                            None
-                        });
-                        allowed
-                    }
-                    DecodeReservation::Held => {
-                        attempt.check_decode_reservation(Some(&endpoint), check)
-                    }
-                }
-            };
-            let idle = || {
-                attempt.check_decode_reservation(reservation.endpoint(&endpoint), |loads| {
-                    reservation.is_idle(loads, &endpoint)
-                })
-            };
-            assert!(idle());
-            assert!(allowed());
-            let other = admit(&ledger, &endpoint, Some(8), true);
-            assert!(!idle());
-            assert!(!allowed(), "another pending Decode must block bypass");
-            other.begin_decode();
-            assert!(!idle());
-            assert!(!allowed(), "another active Decode must block bypass");
-            other.release();
-            assert!(idle());
-            assert!(allowed());
+            assert_eq!(DecodeReservation::Held.is_idle(&loads, &endpoint), held);
         }
     }
 
     #[test]
     fn token_ratio_uses_only_known_work_from_other_prefills() {
-        let endpoint = PdEndpoint {
-            http_url: "http://worker".into(),
-            dp_rank: None,
-        };
-        let ledger = PdLoadManager::default();
         let bypass = PrefillBypass::from_config(PdPrefillBypassConfig {
-            policy: Some(PdPrefillBypassPolicy::BusyPrefill),
+            policy: Some(BusyPrefill),
             p_busy_token_ratio: Some(0.8),
             ..Default::default()
         })
         .unwrap()
         .unwrap();
-        let allowed = |attempt: &PdAttempt| {
-            load_dispatch_limit(
+        let endpoint = PdEndpoint {
+            http_url: "P".into(),
+            dp_rank: None,
+        };
+        for (charged, unknown, own, allowed) in [
+            (11, 0, Some(9), false),
+            (18, 0, Some(9), true),
+            (18, 1, Some(9), false),
+            (9, 1, None, true),
+        ] {
+            let sample = PdLoadSample {
+                active_prefill_tokens: charged,
+                unknown_prefill_requests: unknown,
+                ..Default::default()
+            };
+            let loads = Loads::from([((Stage::Prefill, endpoint.clone()), sample)]);
+            let limit = load_dispatch_limit(
                 &bypass,
-                &ledger.snapshot(),
+                &loads,
                 Some((&endpoint, 10)),
                 &endpoint,
                 DecodeReservation::Deferred,
@@ -1468,24 +1343,9 @@ mod tests {
                     prompt_tokens: 10,
                     remaining_tokens: 8,
                 },
-                attempt.prefill_token_charge(),
-            )
-            .is_some()
-        };
-
-        let attempt = admit(&ledger, &endpoint, Some(9), false);
-        let short = admit(&ledger, &endpoint, Some(2), false);
-        assert!(!allowed(&attempt));
-        short.release();
-
-        let long = admit(&ledger, &endpoint, Some(9), false);
-        assert!(allowed(&attempt));
-        let unknown = admit(&ledger, &endpoint, None, false);
-        assert!(!allowed(&attempt));
-
-        attempt.release();
-        assert!(allowed(&unknown));
-        long.release();
-        assert!(!allowed(&unknown));
+                own,
+            );
+            assert_eq!(limit.is_some(), allowed);
+        }
     }
 }

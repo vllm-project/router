@@ -70,10 +70,6 @@ def rust_options():
         "KvConnector": rust_enum(
             (ROOT / "src/config/types.rs").read_text(encoding="utf-8"), "KvConnector"
         ),
-        "Option<PdPrefillBypassPolicy>": rust_enum(
-            (ROOT / "src/routers/http/prefill_bypass.rs").read_text(encoding="utf-8"),
-            "PdPrefillBypassPolicy",
-        ),
     }
     fields = re.findall(
         r"#\[arg\((.*?)\)\][^\n]*\n\s*(\w+): ([^\n]+),", body, re.DOTALL
