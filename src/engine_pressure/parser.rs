@@ -23,7 +23,13 @@ pub(super) struct SeriesIndex {
 }
 
 fn queue_selector(mapping: &PressureMapping, name: &str, reason: Option<&str>) -> MetricSelector {
-    let mut labels = mapping.usage.labels.clone();
+    let mut labels: BTreeMap<_, _> = mapping
+        .usage
+        .labels
+        .iter()
+        .filter(|(key, _)| mapping.is_queue_label(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
     if let Some(reason) = reason {
         labels.insert("reason".into(), reason.into());
     }

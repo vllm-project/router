@@ -89,11 +89,9 @@ fn selectors_overlap(left: &PressureMapping, right: &PressureMapping, collect_qu
         // gauges on the shared exporter have different names.
         && (collect_queue || left.usage.name == right.usage.name)
         && !left.usage.labels.iter().any(|(key, value)| {
-            right
-                .usage
-                .labels
-                .get(key)
-                .is_some_and(|other| other != value)
+            // Only a label required by both selectors can disambiguate them.
+            let shared = !collect_queue || (left.is_queue_label(key) && right.is_queue_label(key));
+            shared && right.usage.labels.get(key).is_some_and(|other| other != value)
         })
 }
 
@@ -211,6 +209,12 @@ pub struct PressureMapping {
 }
 
 impl PressureMapping {
+    // Native scheduler gauges need not carry occupancy metadata. A rankless
+    // selector must also match gauges without an explicit aggregate rank.
+    pub(super) fn is_queue_label(&self, key: &str) -> bool {
+        matches!(key, "engine" | "model_name") || (key == "dp_rank" && self.dp_rank.is_some())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         for (value, metrics) in [(&self.inference_endpoint, false), (&self.metrics_url, true)] {
             let url = url::Url::parse(value).map_err(|_| "invalid explicit endpoint URL")?;

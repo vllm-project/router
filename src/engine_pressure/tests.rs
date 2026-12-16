@@ -291,6 +291,92 @@ fn queue_pressure_requires_engine_scoped_integer_scheduler_counts() {
 }
 
 #[test]
+fn queue_selector_uses_engine_model_and_rank_without_occupancy_metadata() {
+    let mut bind = mapping("http://d0", "http://metrics/d0");
+    bind.dp_rank = Some(1);
+    bind.usage.labels.insert("dp_rank".into(), "1".into());
+    bind.usage
+        .labels
+        .insert("layout_fingerprint".into(), "layout-a".into());
+    bind.validate().unwrap();
+    let stage = PressureStage::Decode;
+    let series = |labels: &str| {
+        format!(
+            "vllm:num_requests_running{{{labels}}} 1\n\
+             vllm:num_requests_waiting{{{labels}}} 3\n\
+             vllm:num_requests_waiting_by_reason{{{labels},reason=\"capacity\"}} 2\n"
+        )
+    };
+    let labels = r#"engine="0",model_name="m",dp_rank="1""#;
+    let target = series(labels);
+    let other = [
+        r#"engine="0",model_name="m",dp_rank="0""#,
+        r#"engine="0",model_name="other",dp_rank="1""#,
+        r#"engine="1",model_name="m",dp_rank="1""#,
+        r#"engine="0",model_name="m""#,
+    ]
+    .map(series)
+    .concat();
+    assert_eq!(
+        parse_queue(&other, stage, &bind),
+        Err(InvalidReason::MissingSeries)
+    );
+    assert_eq!(
+        parse_queue(&format!("{other}{target}"), stage, &bind),
+        Ok(SchedulerQueue {
+            running: 1,
+            waiting: 3,
+            capacity_waiting: 2
+        })
+    );
+    let wrong = series(&format!(r#"{labels},layout_fingerprint="other""#));
+    assert_eq!(
+        parse_queue(&wrong, stage, &bind),
+        Err(InvalidReason::IdentityMismatch)
+    );
+    assert_eq!(
+        parse_queue(&format!("{target}{wrong}"), stage, &bind),
+        Err(InvalidReason::AmbiguousSeries)
+    );
+}
+
+#[test]
+fn queue_selector_overlap_ignores_occupancy_only_differences() {
+    let mut a = mapping("http://p0", "http://metrics/metrics");
+    let mut b = mapping("http://d0", "http://metrics/metrics");
+    b.expected_layout_fingerprint = "layout-b".into();
+    for bind in [&mut a, &mut b] {
+        bind.usage.labels.insert(
+            "layout_fingerprint".into(),
+            bind.expected_layout_fingerprint.clone(),
+        );
+    }
+    let mut config = EnginePressureConfig::default();
+    config.prefill.mappings.push(a);
+    config.decode.mappings.push(b);
+    config.validate().unwrap();
+    config.decode.collect_queue = true;
+    assert!(config
+        .validate()
+        .unwrap_err()
+        .contains("queue selectors may overlap"));
+
+    // A rankless selector can still match a ranked engine on the same exporter.
+    for (stage, rank) in [(&mut config.decode, 0), (&mut config.prefill, 1)] {
+        let bind = &mut stage.mappings[0];
+        bind.dp_rank = Some(rank);
+        bind.usage.labels.insert("dp_rank".into(), rank.to_string());
+    }
+    config.validate().unwrap();
+    config.prefill.mappings[0].dp_rank = None;
+    config.prefill.mappings[0].usage.labels.remove("dp_rank");
+    assert!(config
+        .validate()
+        .unwrap_err()
+        .contains("queue selectors may overlap"));
+}
+
+#[test]
 fn queue_metrics_on_a_shared_exporter_require_disjoint_engine_labels() {
     let a = mapping("http://d0", "http://METRICS:80/metrics");
     let mut b = mapping("http://d1", "http://metrics/metrics");
@@ -356,8 +442,19 @@ async fn collector_polls_only_enabled_stage_and_invalidates_failed_response() {
     let metrics_url = format!("http://{}/metrics", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let p: Arc<dyn Worker> = Arc::new(BasicWorker::new("http://d0".into(), WorkerType::Decode));
-    let binding = mapping(p.base_url(), &metrics_url);
-    let occupancy = text(&binding, "0.93").replace("stage=\"prefill\"", "stage=\"decode\"");
+    let mut binding = mapping(p.base_url(), &metrics_url);
+    // The exporter enriches occupancy and identity, but leaves scheduler gauges native.
+    binding
+        .usage
+        .labels
+        .insert("layout_fingerprint".into(), "layout-a".into());
+    let occupancy = text(&binding, "0.93")
+        .replace("stage=\"prefill\"", "stage=\"decode\"")
+        .replacen(
+            r#"engine="0""#,
+            r#"engine="0",layout_fingerprint="layout-a""#,
+            1,
+        );
     let queues = concat!(
         "vllm:num_requests_running{engine=\"0\",model_name=\"m\"} 1\n",
         "vllm:num_requests_waiting{engine=\"0\",model_name=\"m\"} 2\n",
