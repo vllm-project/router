@@ -269,29 +269,42 @@ fn stage_session_pin(
         return StagePin::None;
     };
     if outcome == crate::session_affinity::AffinityOutcome::StickyHit {
-        let url = persistent[picked].url();
-        crate::metrics::RouterMetrics::record_processed_request(url);
-        crate::metrics::RouterMetrics::record_policy_decision(policy.name(), url);
+        let worker = &persistent[picked];
+        crate::metrics::RouterMetrics::record_processed_request(worker.url());
+        crate::metrics::RouterMetrics::record_policy_decision(policy.name(), worker.url());
         // A pinned turn still has to leave its prompt in the tree. Later
         // unpinned sessions then see that prefix. The pin already chose the
         // worker, so this does not rerank.
+        //
+        // Each stage has its own prepared tokens. Those candidates are keyed
+        // by the rank URL. The raw prefill map is keyed by the base URL, so a
+        // rank-qualified lookup misses and would record the prefill prompt on
+        // a deferred decode turn.
         if let Some(cache) = policy
             .as_any()
             .downcast_ref::<crate::policies::CacheAwarePolicy>()
         {
-            if let Some(prompts) = context
-                .prefill_inputs
-                .and_then(|inputs| inputs.get(url))
-                .and_then(|input| input.prompts.as_ref())
-            {
-                if let [prompt] = prompts.as_ref() {
-                    cache.record_prompt(
-                        &persistent[picked],
-                        crate::policies::KvRequestTokens::Shared(Some(prompt.as_slice())),
-                        context.model_id,
-                        context.lora_name,
-                        context.cache_salt,
-                    );
+            let prepared = match stage {
+                Stage::Prefill => context.prefill_cache,
+                Stage::Decode => context.decode_cache,
+            };
+            if let Some(prepared) = prepared {
+                prepared.record_selected(worker.url());
+            } else if stage == Stage::Prefill {
+                if let Some(prompts) = context
+                    .prefill_inputs
+                    .and_then(|inputs| inputs.get(worker.base_url()))
+                    .and_then(|input| input.prompts.as_ref())
+                {
+                    for prompt in prompts.iter() {
+                        cache.record_prompt(
+                            worker,
+                            crate::policies::KvRequestTokens::Shared(Some(prompt.as_slice())),
+                            context.model_id,
+                            context.lora_name,
+                            context.cache_salt,
+                        );
+                    }
                 }
             }
         }
@@ -5176,6 +5189,213 @@ mod admission_tests {
         let open = select_pd_pair(&Loads::new(), &p, &d, &policy, &policy, &unkeyed, true).unwrap();
         assert_eq!(open.prefill.new_prefill_tokens, Some(4));
         assert_eq!(open.prefill.credited_prefix_tokens, Some(0));
+    }
+
+    /// A DP rank's URL is `base@rank`. Prefill tokens are stored under the base
+    /// URL, and a deferred decode has its own prepared tokens. The sticky turn
+    /// has to record that stage's prompt on the rank, so a later unpinned
+    /// request still finds the prefix there.
+    #[test]
+    fn pinned_dp_turn_records_the_stage_prefix() {
+        use crate::policies::{CacheAwareConfig, CacheAwarePolicy, KvRequestTokens};
+
+        let cache = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..CacheAwareConfig::default()
+        });
+        let prefill = (0..2)
+            .map(|rank| {
+                Arc::new(DPAwareWorker::new(
+                    "http://prefill".to_string(),
+                    rank,
+                    2,
+                    WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                )) as Arc<dyn Worker>
+            })
+            .collect::<Vec<_>>();
+        let decode = (0..2)
+            .map(|rank| {
+                Arc::new(DPAwareWorker::new(
+                    "http://decode".to_string(),
+                    rank,
+                    2,
+                    WorkerType::Decode,
+                )) as Arc<dyn Worker>
+            })
+            .collect::<Vec<_>>();
+        let round_robin = RoundRobinPolicy::new();
+        let prefill_affinity = crate::session_affinity::SessionAffinity::hard(7200);
+        let decode_affinity = crate::session_affinity::SessionAffinity::hard(7200);
+        let long: Arc<[Vec<u32>]> = Arc::from([vec![1, 2, 3, 4, 5, 6, 7, 8]]);
+        let short: Arc<[Vec<u32>]> = Arc::from([vec![9]]);
+        let mut prefill_inputs = HashMap::new();
+        // Rank-qualified keys are the miss: the map is keyed by the base URL.
+        // The short prompt is what a rank-URL lookup would record instead.
+        prefill_inputs.insert(
+            prefill[0].url().to_owned(),
+            PdPrefillInput {
+                prompts: Some(Arc::clone(&short)),
+                image: None,
+                allow_credit: true,
+                fallback_reason: None,
+            },
+        );
+        prefill_inputs.insert(
+            prefill[0].base_url().to_owned(),
+            PdPrefillInput {
+                prompts: Some(Arc::clone(&long)),
+                image: None,
+                allow_credit: true,
+                fallback_reason: None,
+            },
+        );
+
+        let mut bind = pinned_context("body|s|", Some(&prefill_affinity), Some(&decode_affinity));
+        bind.model_id = Some("m");
+        bind.prefill_inputs = Some(&prefill_inputs);
+        let first = select_pd_pair(
+            &Loads::new(),
+            &prefill,
+            &decode,
+            &cache,
+            &round_robin,
+            &bind,
+            true,
+        )
+        .unwrap();
+        let pinned_prefill = first.prefill.worker_index;
+
+        let second = select_pd_pair(
+            &Loads::new(),
+            &prefill,
+            &decode,
+            &cache,
+            &round_robin,
+            &bind,
+            true,
+        )
+        .unwrap();
+        assert_eq!(second.prefill.worker_index, pinned_prefill);
+        assert_eq!(second.prefill.affinity_outcome, Some("sticky_hit"));
+
+        let prefill_tokens: WorkerTokenInputs =
+            [(prefill[0].base_url().to_string(), Arc::clone(&long))]
+                .into_iter()
+                .collect();
+        let prepared = cache
+            .prepare_selection(
+                &prefill,
+                KvRequestTokens::PerWorker(&prefill_tokens),
+                Some("m"),
+                None,
+                None,
+            )
+            .expect("prefill tokens");
+        let mut open = context();
+        open.model_id = Some("m");
+        open.prefill_session_affinity = Some(&prefill_affinity);
+        open.prefill_inputs = Some(&prefill_inputs);
+        open.prefill_cache = Some(&prepared);
+        let mut loads = Loads::new();
+        loads.insert(
+            (
+                Stage::Prefill,
+                PdEndpoint::for_worker(prefill[pinned_prefill].as_ref()),
+            ),
+            PdLoadSample {
+                prefill_requests: 1,
+                ..Default::default()
+            },
+        );
+        let unpinned =
+            select_pd_pair(&loads, &prefill, &decode, &cache, &round_robin, &open, true).unwrap();
+        assert_eq!(unpinned.prefill.worker_index, pinned_prefill);
+
+        // Decode's prepared prompt is not the prefill map. The sticky turn
+        // records that prompt on the rank; the busier rank still wins the
+        // next unpinned request.
+        let decode_prompt: Arc<[Vec<u32>]> = Arc::from([(1..=16).collect::<Vec<_>>()]);
+        let decode_tokens: WorkerTokenInputs =
+            [(decode[0].base_url().to_string(), Arc::clone(&decode_prompt))]
+                .into_iter()
+                .collect();
+        let mut decode_bind = pinned_context("body|d|", None, Some(&decode_affinity));
+        decode_bind.model_id = Some("m");
+        decode_bind.prefill_inputs = Some(&prefill_inputs);
+        let decode_first = select_pd_pair(
+            &Loads::new(),
+            &prefill,
+            &decode,
+            &round_robin,
+            &cache,
+            &decode_bind,
+            true,
+        )
+        .unwrap();
+        let pinned_decode = decode_first.decode.worker_index;
+        let decode_prepared = cache
+            .prepare_selection(
+                &decode,
+                KvRequestTokens::PerWorker(&decode_tokens),
+                Some("m"),
+                None,
+                None,
+            )
+            .expect("decode tokens");
+        let mut decode_sticky = decode_bind.clone();
+        decode_sticky.decode_cache = Some(&decode_prepared);
+        let decode_second = select_pd_pair(
+            &Loads::new(),
+            &prefill,
+            &decode,
+            &round_robin,
+            &cache,
+            &decode_sticky,
+            true,
+        )
+        .unwrap();
+        assert_eq!(decode_second.decode.worker_index, pinned_decode);
+        assert_eq!(decode_second.decode.affinity_outcome, Some("sticky_hit"));
+
+        let mut decode_loads = Loads::new();
+        decode_loads.insert(
+            (
+                Stage::Decode,
+                PdEndpoint::for_worker(decode[pinned_decode].as_ref()),
+            ),
+            PdLoadSample {
+                active_decode_requests: 1,
+                ..Default::default()
+            },
+        );
+        let mut decode_open = context();
+        decode_open.model_id = Some("m");
+        decode_open.decode_session_affinity = Some(&decode_affinity);
+        decode_open.prefill_inputs = Some(&prefill_inputs);
+        decode_open.decode_cache = Some(&decode_prepared);
+        let seen = cache
+            .prepare_selection(
+                &decode,
+                KvRequestTokens::PerWorker(&decode_tokens),
+                Some("m"),
+                None,
+                None,
+            )
+            .expect("decode prefix");
+        decode_open.decode_cache = Some(&seen);
+        let decode_unpinned = select_pd_pair(
+            &decode_loads,
+            &prefill,
+            &decode,
+            &round_robin,
+            &cache,
+            &decode_open,
+            true,
+        )
+        .unwrap();
+        assert_eq!(decode_unpinned.decode.worker_index, pinned_decode);
     }
 
     #[test]
