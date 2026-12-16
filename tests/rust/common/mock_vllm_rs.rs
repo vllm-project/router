@@ -108,6 +108,7 @@ pub struct MockVllmRs {
     /// Discovery RPC name and whether its metadata matched the credential gate.
     pub(crate) control_calls: Arc<Mutex<Vec<(&'static str, bool)>>>,
     pub server_info: pb::ServerInfo,
+    pub served_model_name: String,
 }
 
 /// Blocks requests after the first `hold_after` ones until [`HoldGate::release`].
@@ -176,6 +177,7 @@ impl Default for MockVllmRs {
                 engine_version: "mock".into(),
                 ..Default::default()
             },
+            served_model_name: String::new(),
         }
     }
 }
@@ -242,9 +244,13 @@ impl MockVllmRsServer {
 
     pub async fn spawn_with_kv_event_sources(
         kv_block_size: u32,
+        served_model_name: &str,
         sources: KvEventSourcesResponse,
     ) -> Self {
-        let mut state = MockVllmRs::default();
+        let mut state = MockVllmRs {
+            served_model_name: served_model_name.into(),
+            ..Default::default()
+        };
         state.server_info.kv_block_size = kv_block_size;
         Self::spawn_with_control(state, Some(sources)).await
     }
@@ -536,6 +542,7 @@ macro_rules! mock_control {
                 self.verify_control("GetModelInfo", &request)?;
                 Ok(Response::new(pb::ModelInfo {
                     model_id: "mock-model".into(),
+                    served_model_name: self.served_model_name.clone(),
                     supports_token_ids_input: true,
                     ..Default::default()
                 }))

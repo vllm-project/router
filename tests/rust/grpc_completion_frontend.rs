@@ -290,11 +290,13 @@ async fn grpc_discovers_native_full_attention_without_layout_json() {
     let legacy_publisher = KvPublisher::bind();
     let warm = MockVllmRsServer::spawn_with_kv_event_sources(
         2,
-        mock_kv_event_sources(&publisher, 2, Some("sha256_cbor")),
+        "served-alias",
+        mock_kv_event_sources(&publisher, 2, Some(("served-alias", "sha256_cbor"))),
     )
     .await;
     let cold = MockVllmRsServer::spawn_with_kv_event_sources(
         2,
+        "",
         mock_kv_event_sources(&legacy_publisher, 2, None),
     )
     .await;
@@ -341,13 +343,12 @@ async fn grpc_discovers_native_full_attention_without_layout_json() {
 fn mock_kv_event_sources(
     publisher: &kv_fixture::KvPublisher,
     block_size: u32,
-    hash_algorithm: Option<&str>,
+    layout: Option<(&str, &str)>,
 ) -> vllm_router_rs::backend::control::KvEventSourcesResponse {
     use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb::KvEventSource};
 
-    let kv_routing_capabilities = hash_algorithm.map(|hash| {
-        let mut capability =
-            serde_json::to_value(publisher.layout("mock-model", block_size)).unwrap();
+    let kv_routing_capabilities = layout.map(|(model, hash)| {
+        let mut capability = serde_json::to_value(publisher.layout(model, block_size)).unwrap();
         capability["adapters"] = json!([]);
         let rank = &mut capability["ranks"][0];
         rank["transfer"] = serde_json::Value::Null;
@@ -389,7 +390,11 @@ async fn grpc_hash_confirmation_uses_configured_api_key() {
     });
     let worker = MockVllmRsServer::spawn_with_control(
         state,
-        Some(mock_kv_event_sources(&publisher, 2, Some("sha256"))),
+        Some(mock_kv_event_sources(
+            &publisher,
+            2,
+            Some(("mock-model", "sha256")),
+        )),
     )
     .await;
     let context = common::create_test_context(RouterConfig {
