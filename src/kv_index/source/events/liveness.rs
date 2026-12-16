@@ -1,4 +1,6 @@
 //! Age of the last frame received on the live SUB socket, including rejected events.
+//! `recv` records `vllm_router_kv_batch_rejections_total{reason="invalid_envelope"}`
+//! once on receipt, before replay can recheck a buffered frame.
 use super::transport::live_sequence;
 use crate::metrics::RouterMetrics;
 use metrics::Gauge;
@@ -44,7 +46,6 @@ impl SourceAge {
 
     pub(super) fn recv(&self, socket: &zmq::Socket, topic: &[u8]) -> zmq::Result<Vec<Vec<u8>>> {
         let frames = socket.recv_multipart(zmq::DONTWAIT)?;
-        // Count at receipt, before replay can buffer and recheck the same frame.
         match live_sequence(&frames, topic) {
             Ok(None) => return Ok(frames),
             Ok(Some(_)) => {}

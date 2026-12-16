@@ -58,7 +58,13 @@ impl HoldPacer {
 }
 
 fn decode_subscriber_batch(payload: &[u8]) -> Result<KVEventBatch, ()> {
-    decode_batch(payload).map_err(|_| RouterMetrics::record_kv_batch_rejection("decode_failed"))
+    match decode_batch(payload) {
+        Ok(batch) => Ok(batch),
+        Err(_) => {
+            RouterMetrics::record_kv_batch_rejection("decode_failed");
+            Err(())
+        }
+    }
 }
 
 struct ReplayProgress {

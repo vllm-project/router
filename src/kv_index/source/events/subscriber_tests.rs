@@ -363,7 +363,12 @@ async fn replay_gap_remove_rejection_and_quiet_publisher_have_distinct_metrics()
     tcp.live(3, &batch_payload(&[KVEvent::BlockStored(invalid)]));
     wait_until(|| metrics.render().contains(r#"status="invalid_block"} 1"#)).await;
     assert_eq!(credit(&index), 0);
-    // Keep XPUB connected and stop sending. The rejected live frame was the last arrival.
+
+    // Finish real ZeroMQ I/O before pausing time. Keep XPUB connected but quiet.
+    tokio::time::pause();
+    let quiet = Duration::from_secs(2);
+    tokio::time::advance(quiet).await;
+    // The reporting task may still need to run after advance returns.
     wait_until(|| {
         metrics
             .render()
@@ -373,7 +378,7 @@ async fn replay_gap_remove_rejection_and_quiet_publisher_have_distinct_metrics()
                 line.split_ascii_whitespace()
                     .last()
                     .and_then(|s| s.parse::<f64>().ok())
-                    .is_some_and(|age| age >= 1.0)
+                    .is_some_and(|age| age >= quiet.as_secs_f64())
             })
     })
     .await;
