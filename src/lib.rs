@@ -62,6 +62,7 @@ struct Router {
     kv_event_model: Option<String>,
     kv_event_strict_recovery: bool,
     kv_hybrid_layout: Option<std::path::PathBuf>,
+    mooncake_store_events: Option<String>,
     kv_event_topic: Vec<String>,
     pd_pair: Vec<String>,
     worker_startup_timeout_secs: u64,
@@ -248,6 +249,7 @@ impl Router {
             pd_kv_event_sources: sources.pd,
             pd_worker_pairs: config::parse_pd_worker_pairs(&self.pd_pair)?,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
+            mooncake_store_events: self.mooncake_store_events.clone(),
             policy,
             host: self.host.clone(),
             port: self.port,
@@ -422,6 +424,7 @@ impl Router {
         session_affinity_ttl_secs = 7200,
         prefix_preparation_timeout_ms = 1000,
         listen_backlog = server::DEFAULT_LISTEN_BACKLOG,
+        mooncake_store_events = None,
         preparation_timeout_secs = None
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -508,6 +511,7 @@ impl Router {
         session_affinity_ttl_secs: u64,
         prefix_preparation_timeout_ms: u64,
         listen_backlog: u32,
+        mooncake_store_events: Option<String>,
         preparation_timeout_secs: Option<u64>,
     ) -> PyResult<Self> {
         let session_affinity = match session_affinity.as_str() {
@@ -554,6 +558,7 @@ impl Router {
             kv_event_model,
             kv_event_strict_recovery,
             kv_hybrid_layout,
+            mooncake_store_events,
             kv_event_topic,
             pd_pair,
             worker_startup_timeout_secs,

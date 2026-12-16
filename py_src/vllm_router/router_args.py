@@ -115,6 +115,7 @@ class RouterArgs:
     # listen(2) backlog of the client-facing socket (kernel caps it at net.core.somaxconn).
     # Also last, for the same positional-binding reason as above.
     listen_backlog: int = 128
+    mooncake_store_events: Optional[str] = None
     # After the other late fields for the same binding reason. None
     # inherits the prefix budget; setting it opens a separate PD window (1-3600).
     preparation_timeout_secs: Optional[int] = None
@@ -321,6 +322,11 @@ class RouterArgs:
             f"--{prefix}kv-hybrid-layout",
             type=str,
             help="KV cache layout JSON keyed by worker URL.",
+        )
+        parser.add_argument(
+            f"--{prefix}mooncake-store-events",
+            type=str,
+            help="Mooncake Store event publisher for KV-aware routing.",
         )
         parser.add_argument(
             f"--{prefix}kv-event-topic",
