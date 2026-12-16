@@ -10050,10 +10050,12 @@ mod tests {
             "http://decode:8000".to_string(),
             WorkerType::Decode,
         ));
+        router.worker_registry().register(prefill.clone());
         router.maybe_cache_nixl_push_identity(
             prefill.base_url(),
             prefill.dp_rank(),
             &nixl_push_prefill_response(),
+            Some(&prefill),
         );
 
         let (prefill_a, decode_a, _) = router
