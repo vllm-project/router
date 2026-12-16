@@ -483,8 +483,8 @@ acquisition counts toward Buildkite's step timeout. The hook can wait up to
 360 minutes; jobs have previously timed out here before their test command ran.
 
 The MoRI lanes allow 450 minutes: 360 for the lease plus 90 for
-setup and execution. MoRI commands have a separate 89-minute limit covering
-setup and the harness, followed by up to one minute before forcibly terminating
+setup and execution. The command deadline covers setup and the harness (60
+minutes for shared xGMI, 89 for exclusive jobs), with a minute before terminating
 the local process group. Container and remote-worker cleanup remains the
 harness's responsibility. KV-aware commands retain their shorter per-phase
 limits. Automatic retries are disabled; inspect failures before retrying
