@@ -8,6 +8,7 @@ import subprocess
 import shlex
 import shutil
 import sys
+import tempfile
 import unittest
 
 import pytest
@@ -185,7 +186,11 @@ class SharedGpuPipelineTest(unittest.TestCase):
                 if "resources" not in original:
                     continue
                 actual = next(s for s in expanded if s.get("key") == original["key"])
-                self.assertEqual(actual["command"], original["command"])
+                if "command_timeout_in_minutes" in original:
+                    self.assertIn("5340 bash", actual["command"])
+                    self.assertIn(shlex.quote(original["command"]), actual["command"])
+                else:
+                    self.assertEqual(actual["command"], original["command"])
                 self.assertEqual(
                     actual.get("plugins"),
                     presets[original["mirror_hardwares"]].get("plugins"),
@@ -256,6 +261,48 @@ class SharedGpuPipelineTest(unittest.TestCase):
             self.assertEqual(actual["timeout_in_minutes"], 450)
             self.assertIn("3600 bash", actual["command"])
             self.assertNotIn("shared_gpu_timeout_in_minutes", actual)
+
+    @unittest.skipUnless(
+        shutil.which("timeout") and shutil.which("bash"),
+        "requires GNU timeout and Bash",
+    )
+    def test_mori_timeout_reaches_harness_cleanup(self):
+        for name in ("test-merge.yml", "test-nightly.yml"):
+            path = ROOT / ".buildkite" / name
+            steps = [
+                step
+                for step in leaves(yaml.safe_load(uploader.render(path))["steps"])
+                if "run_moriio_" in step.get("command", "")
+            ]
+            self.assertEqual(len(steps), 2)
+            for step in steps:
+                if "command_timeout_in_minutes" in step:
+                    self.fail("unexpanded command timeout")
+                command = step.get("command", "")
+                with self.subTest(
+                    job=step["key"]
+                ), tempfile.TemporaryDirectory() as tmp:
+                    self.assertEqual(command.count("timeout --"), 1)
+                    # Skip only the GPU preflight, shorten the deadline, and run
+                    # the emitted command with a real shell in place of the GPU job.
+                    command = command[command.index("timeout --") :]
+                    command = command.replace("3600 bash", "1s bash").replace(
+                        "5340 bash", "1s bash"
+                    )
+                    root = Path(tmp)
+                    for line in step["command"].splitlines():
+                        if not line.strip().startswith("bash "):
+                            continue
+                        script = root / line.split()[1]
+                        script.parent.mkdir(parents=True, exist_ok=True)
+                        script.write_text(
+                            "trap 'touch cleaned' EXIT\nsleep 10\n"
+                            if "run_moriio_" in script.name
+                            else "true\n"
+                        )
+                    result = subprocess.run(["bash", "-c", command], cwd=tmp, timeout=6)
+                    self.assertEqual(result.returncode, 124)
+                    self.assertTrue((root / "cleaned").exists())
 
     def test_rejects_invalid_execution_budget(self):
         for minutes in (0, -1, True, "60"):

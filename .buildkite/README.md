@@ -122,7 +122,8 @@ allocation is released before retrying; uncertain cleanup retains claims.
 Missing hooks fail before workloads start. No allocator is installed by PR code.
 
 The Buildkite timeout includes a six-hour resource wait plus startup allowance.
-`shared_gpu_timeout_in_minutes` sets the inner test execution budget; the two
+`command_timeout_in_minutes` sets a single workload deadline. On shared jobs,
+`shared_gpu_timeout_in_minutes` overrides it without nesting supervisors. The two
 xGMI steps keep 60 minutes even when their exclusive-lane timeout includes a
 host lease wait. This metadata is stripped before upload. Other callers default
 to their step timeout (or 60 minutes when omitted). Missing admission
@@ -137,7 +138,7 @@ Infra #12 alone supports exclusive admission; it does not enable shared callers.
 Merge and nightly RDMA jobs remain exclusive until concurrent two-host jobs and
 cancellation have passed on real hardware. The shared paired implementation is
 available for that qualification; a single RDMA model smoke is insufficient.
-The 89-minute MoRI command limit plus 60-second kill grace matches the infra
+The 89-minute exclusive MoRI command limit plus 60-second kill grace matches the infra
 example's 5400-second lease budget. Review these limits together before enabling
 sharing or changing the budget; shared leases also include setup before the
 command starts, so this arithmetic alone does not guarantee teardown headroom.

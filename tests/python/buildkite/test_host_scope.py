@@ -1,5 +1,6 @@
 """Job resources drive node admission; undeclared jobs preserve two-host exclusion."""
 
+import shlex
 import sys
 from pathlib import Path
 import pytest
@@ -110,7 +111,7 @@ def test_real_rocm_jobs_declare_resources():
                 if original["mirror_hardwares"] == "mi300_rdma":
                     assert result["env"]["AMD_CI_EXCLUSIVE"] == "true"
                     assert "AMD_CI_JOB_LEASE" not in result["command"]
-                    assert result["command"] == original["command"]
+                    assert shlex.split(result["command"])[-1] == original["command"]
 
 
 @pytest.mark.parametrize("exclusive", [False, True])

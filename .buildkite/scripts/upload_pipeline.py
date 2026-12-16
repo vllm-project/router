@@ -156,7 +156,7 @@ def shared_pair_step(merged: dict[str, Any], count: int, minutes: int) -> None:
         "AMD_CI_NODES": "2",
         "AMD_CI_GPU_COUNT": str(count),
     }
-    wrap_shared_command(
+    wrap_command(
         merged,
         minutes,
         ': "$${AMD_CI_JOB_LEASE:?two-node admission hook is missing}" &&\n',
@@ -192,7 +192,7 @@ def shared_rocm_step(
         "AMD_CI_NODES": "1",
         "AMD_CI_GPU_COUNT": str(count),
     }
-    wrap_shared_command(
+    wrap_command(
         merged,
         execution_minutes,
         ': "$${AMD_CI_GPU_LEASE_ID:?shared GPU admission hook is missing}" &&\n'
@@ -200,17 +200,15 @@ def shared_rocm_step(
     )
 
 
-def wrap_shared_command(merged: dict[str, Any], minutes: int, preflight: str) -> None:
+def wrap_command(merged: dict[str, Any], minutes: int, preflight: str) -> None:
     if "command" in merged and "commands" in merged:
-        raise SystemExit("shared GPU step must use command or commands, not both")
+        raise SystemExit("step must use command or commands, not both")
     command_key = "commands" if "commands" in merged else "command"
     command = merged.pop(command_key, None)
     if isinstance(command, list) and all(isinstance(c, str) for c in command):
         command = "\n".join(command)
     if not isinstance(command, str) or not command.strip():
-        raise SystemExit("shared GPU step requires a non-empty command")
-    # Keep execution separate from the six-hour lease wait and setup allowance.
-    merged["timeout_in_minutes"] = minutes + 360 + 30
+        raise SystemExit("step requires a non-empty command")
     merged["command"] = (
         preflight
         + f"timeout --signal=TERM --kill-after=60s {minutes * 60} "
@@ -257,6 +255,13 @@ def expand_steps(
                 continue
         request = job_resources(step)
         nodes, shared_count, exclusive = request if request else (2, None, True)
+        command_minutes = step.pop("command_timeout_in_minutes", None)
+        if command_minutes is not None and (
+            type(command_minutes) is not int
+            or command_minutes < 1
+            or "mirror_hardwares" not in step
+        ):
+            raise SystemExit("command_timeout_in_minutes must be positive on a preset step")
         execution_minutes = step.pop("shared_gpu_timeout_in_minutes", None)
         if execution_minutes is not None and (
             type(execution_minutes) is not int
@@ -342,15 +347,19 @@ def expand_steps(
             merged["retry"] = step["retry"]
         if not exclusive and shared_count is not None:
             if execution_minutes is None:
-                execution_minutes = merged.get("timeout_in_minutes", 60)
+                execution_minutes = command_minutes or merged.get("timeout_in_minutes", 60)
             if type(execution_minutes) is not int or execution_minutes < 1:
                 raise SystemExit(
                     "shared GPU execution timeout must be a positive integer"
                 )
+            # Separate lease wait and setup from the single workload deadline.
+            merged["timeout_in_minutes"] = execution_minutes + 360 + 30
             if nodes == 1:
                 shared_rocm_step(merged, shared_count, execution_minutes)
             else:
                 shared_pair_step(merged, shared_count, execution_minutes)
+        elif command_minutes is not None:
+            wrap_command(merged, command_minutes, "")
         expanded.append(merged)
     return expanded
 
