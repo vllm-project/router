@@ -414,9 +414,13 @@ async fn grpc_pd_static_moriio_write_shares_transfer_id_and_cancels_both_legs() 
         ..Default::default()
     })
     .await;
-    let decode = MockVllmRsServer::spawn().await;
+    let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        reply_delay: PREFILL_DELAY,
+        ..Default::default()
+    })
+    .await;
     let router = moriio_router(&prefill, &decode, "WRITE").await;
-    disconnect_during_prefill(&router, &prefill).await;
+    disconnect_with_both_legs_active(&router, &prefill, &decode).await;
     let (p, d) = (prefill.captured(), decode.captured());
     assert_eq!((p.len(), d.len()), (1, 1));
     assert_eq!(p[0].request_id, d[0].request_id);
