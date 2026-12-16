@@ -190,6 +190,9 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     let mut plan = policy
         .prepare_selection(&workers, input, None, None, true, false)
         .unwrap();
+    // The worker and Store hits come from one index lookup for this prompt.
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let guard = metrics::set_default_local_recorder(&recorder);
     let mut single_plan = policy
         .prepare_selection(
             &workers,
@@ -203,6 +206,14 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
             true,
         )
         .unwrap();
+    drop(guard);
+    let metrics = recorder.handle().render();
+    for sample in [
+        r#"vllm_router_kv_index_requests_total{op="lookup",result="hit"} 1"#,
+        r#"vllm_router_kv_index_request_duration_seconds_count{op="lookup"} 1"#,
+    ] {
+        assert!(metrics.lines().any(|line| line == sample), "{metrics}");
+    }
     let all_workers = &workers;
     let workers = std::slice::from_ref(worker);
     let stage_inputs = [(worker.as_ref(), batch.as_slice(), true)];

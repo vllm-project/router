@@ -554,9 +554,11 @@ impl PoolSource {
         }
         for (mask, tier) in [(RAM, StorageTier::External), (DISK, StorageTier::Disk)] {
             match (before & mask != 0, after & mask != 0) {
-                (true, false) => batch
-                    .remove_hash_pages(&self.owner, group.group_idx, tier, &[hash], false)
-                    .map_err(|_| ())?,
+                (true, false) => {
+                    batch
+                        .remove_hash_pages(&self.owner, group.group_idx, tier, &[hash], false)
+                        .map_err(|_| ())?;
+                }
                 (false, true) => {
                     let result = batch.store_hash_pages(
                         &self.owner,
