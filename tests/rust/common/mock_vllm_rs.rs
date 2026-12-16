@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::Stream;
 use tonic::{transport::Server, Request, Response, Status};
+use vllm_router_rs::backend::control::KvEventSourcesResponse;
 use vllm_router_rs::backend::convert::{json_to_proto_struct, proto_struct_to_json};
 use vllm_router_rs::backend::pb::{
     self,
@@ -69,6 +70,8 @@ pub struct MockVllmRs {
     pub aborts: Arc<Mutex<Vec<String>>>,
     /// After `hold_after` recorded requests, wait until [`HoldGate::release`].
     pub hold: Option<HoldGate>,
+    pub kv_block_size: u32,
+    pub served_model_name: String,
 }
 
 /// Blocks requests after the first `hold_after` ones until [`HoldGate::release`].
@@ -131,6 +134,8 @@ impl Default for MockVllmRs {
             aborted_finishes_remaining: Arc::new(AtomicUsize::new(0)),
             aborts: Arc::new(Mutex::new(Vec::new())),
             hold: None,
+            kv_block_size: 0,
+            served_model_name: String::new(),
         }
     }
 }
@@ -148,6 +153,29 @@ impl MockVllmRsServer {
     }
 
     pub async fn spawn_with_state(state: MockVllmRs) -> Self {
+        Self::spawn_with_control(state, None).await
+    }
+
+    pub async fn spawn_with_kv_event_sources(
+        kv_block_size: u32,
+        served_model_name: &str,
+        sources: KvEventSourcesResponse,
+    ) -> Self {
+        Self::spawn_with_control(
+            MockVllmRs {
+                kv_block_size,
+                served_model_name: served_model_name.into(),
+                ..Default::default()
+            },
+            Some(sources),
+        )
+        .await
+    }
+
+    async fn spawn_with_control(
+        state: MockVllmRs,
+        kv_event_sources: Option<KvEventSourcesResponse>,
+    ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
@@ -158,11 +186,38 @@ impl MockVllmRsServer {
             .await;
         let svc = InferenceServer::new(state.clone());
         let control = ControlServer::new(state.clone());
+        let routes = tonic::service::Routes::new(health_service)
+            .add_service(svc)
+            .add_service(control);
+        let routes = if let Some(sources) = kv_event_sources {
+            // Keep the stock Control services. Override only the additive RPC
+            // response while the published protobuf still has the old fields.
+            routes
+                .into_axum_router()
+                .route(
+                    "/vllm.Control/GetKvEventSources",
+                    axum::routing::post(move |request: http::Request<axum::body::Body>| {
+                        let sources = sources.clone();
+                        async move {
+                            let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::<
+                                KvEventSourcesResponse,
+                                pb::GetKvEventSourcesRequest,
+                            >::default(
+                            ));
+                            let describe = tower::service_fn(move |_| {
+                                std::future::ready(Ok::<_, Status>(Response::new(sources.clone())))
+                            });
+                            grpc.unary(describe, request).await
+                        }
+                    }),
+                )
+                .into()
+        } else {
+            routes
+        };
         let handle = tokio::spawn(async move {
             Server::builder()
-                .add_service(health_service)
-                .add_service(svc)
-                .add_service(control)
+                .add_routes(routes)
                 .serve_with_incoming(incoming)
                 .await
                 .unwrap();
@@ -382,6 +437,7 @@ macro_rules! mock_control {
             ) -> Result<Response<pb::ModelInfo>, Status> {
                 Ok(Response::new(pb::ModelInfo {
                     model_id: "mock-model".into(),
+                    served_model_name: self.served_model_name.clone(),
                     supports_token_ids_input: true,
                     ..Default::default()
                 }))
@@ -393,6 +449,7 @@ macro_rules! mock_control {
             ) -> Result<Response<pb::ServerInfo>, Status> {
                 Ok(Response::new(pb::ServerInfo {
                     engine_version: "mock".into(),
+                    kv_block_size: self.kv_block_size,
                     ..Default::default()
                 }))
             }

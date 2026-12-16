@@ -17,6 +17,7 @@ def policy_from_str(policy_str: Optional[str]) -> PolicyType:
         "power_of_two": PolicyType.PowerOfTwo,
         "consistent_hash": PolicyType.ConsistentHash,
         "sticky_least_loaded": PolicyType.StickyLeastLoaded,
+        "least_load": PolicyType.LeastLoad,
     }
     return policy_map[policy_str]
 
@@ -84,6 +85,12 @@ class Router:
         kv_penalty_disk: Disk-tier transfer credit for kv_aware. Default: 0.3
         kv_aware_session_affinity_ttl_secs: Idle TTL in seconds for kv_aware session
             affinity (1-31536000). None disables affinity. Default: None
+        session_affinity: 'off' or 'hard'. 'hard' pins a session to the worker that
+            served it, in front of a stateless policy. Default: 'off'
+        session_affinity_ttl_secs: Idle seconds before a hard session pin is
+            forgotten (1-31536000). Default: 7200
+        prefix_preparation_timeout_ms: Milliseconds to wait for HTTP workers to
+            prepare token IDs for cache_aware and kv_aware (1-60000). Default: 1000
         pd_kv_events: Static prefill KV sources as URL=ENDPOINT[,ENDPOINT...],
             one entry per worker. Endpoints are ordered by DP rank; block size is 16.
             Requires PD mode and a kv_aware prefill policy. Default: []
@@ -93,6 +100,8 @@ class Router:
         bootstrap_port_annotation: Kubernetes annotation name for bootstrap port (PD mode).
             Default: 'vllm.ai/bootstrap-port'
         request_timeout_secs: Request timeout in seconds. Default: 600
+        listen_backlog: listen(2) backlog of the client-facing socket; the kernel caps it
+            at net.core.somaxconn. Default: 128
         max_concurrent_requests: Maximum number of concurrent requests allowed for rate limiting. Default: 256
         queue_size: Queue size for pending requests when max concurrent limit reached (0 = no queue, return 429 immediately). Default: 100
         queue_timeout_secs: Maximum time (in seconds) a request can wait in queue before timing out. Default: 60
@@ -103,9 +112,11 @@ class Router:
         health_check_timeout_secs: Timeout in seconds for health check requests. Default: 5
         health_check_interval_secs: Interval in seconds between runtime health checks. Default: 60
         health_check_endpoint: Health check endpoint path. Default: '/health'
-        enable_program_scheduling: Enable Program-level scheduling. Default: False
+        enable_program_scheduling: Enable Program-level scheduling with verified exact counts and estimation fallback. Default: False
         program_scheduling_config_json: Optional JSON object overriding Program-level scheduling defaults.
-            Requires enable_program_scheduling. Default: None
+            Requires enable_program_scheduling. Use {"token_count_mode":"estimated"}
+            for compatible byte-estimated counts; HTTP chat tokenization requires a separate
+            exact_text_endpoints opt-in. Default: None
     """
 
     def __init__(self, router: Optional[_Router] = None, **kwargs):

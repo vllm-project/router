@@ -93,7 +93,7 @@ where
 /// Dropping an unfinished request does not add a terminal observation.
 pub(super) struct RequestMetrics<'a> {
     route: &'a str,
-    start: std::time::Instant,
+    pub(super) start: std::time::Instant,
     recorded: bool,
 }
 impl<'a> RequestMetrics<'a> {
