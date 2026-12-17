@@ -1934,17 +1934,34 @@ impl Router {
         lora_name: Option<&str>,
         cache_salt: Option<&str>,
     ) -> Option<usize> {
-        // Soft mode adds the rejected pin. Once every healthy worker has
-        // failed this request, retry them all instead of returning no worker.
-        let mut excluded_owned = excluded.to_vec();
-        if let Some(worker) = avoid.and_then(|idx| available.get(idx)) {
-            excluded_owned.push(worker.url().to_string());
-        }
-        let excluded = excluded_owned.as_slice();
+        // Retry failures and a soft-mode skip are different lists. The
+        // all-failed fallback looks only at workers that actually failed.
+        // Adding the healthy pin to that list would make an unhealthy
+        // leftover look like "everyone failed" and reopen the failed worker
+        // before the pin is tried.
         let every_healthy_failed = crate::policies::get_healthy_worker_indices(available)
             .iter()
             .all(|&idx| excluded.iter().any(|item| item == available[idx].url()));
-        let excluded = if every_healthy_failed { &[] } else { excluded };
+        let mut excluded_owned;
+        let excluded: &[String] = if every_healthy_failed {
+            &[]
+        } else if let Some(worker) = avoid.and_then(|idx| available.get(idx)) {
+            let healthy_alternative = crate::policies::get_healthy_worker_indices(available)
+                .into_iter()
+                .any(|idx| {
+                    available[idx].url() != worker.url()
+                        && !excluded.iter().any(|item| item == available[idx].url())
+                });
+            if healthy_alternative {
+                excluded_owned = excluded.to_vec();
+                excluded_owned.push(worker.url().to_string());
+                excluded_owned.as_slice()
+            } else {
+                excluded
+            }
+        } else {
+            excluded
+        };
         let allowed = |url: &str| !excluded.iter().any(|item| item == url);
         if let Some(counts) = counts.filter(|_| policy.ranks_by_load()) {
             let loads: Vec<(usize, usize)> = crate::policies::get_healthy_worker_indices(available)
@@ -9786,6 +9803,64 @@ mod tests {
             assert_eq!(stayed.url(), pinned.url());
             assert_eq!(decisions(&recorder.handle().render()) - before, 1);
         });
+    }
+
+    #[test]
+    fn soft_avoidance_does_not_reopen_a_failed_worker() {
+        use crate::core::{BasicWorker, WorkerType};
+        use crate::policies::RoundRobinPolicy;
+
+        let policy = RoundRobinPolicy::new();
+        let workers: Vec<Arc<dyn Worker>> = (0..3)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://retry{i}:8000"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let affinity = crate::session_affinity::SessionAffinity::soft(7200);
+        let pinned = Router::select_with_session_affinity(
+            &affinity,
+            &policy,
+            Some("s"),
+            &workers,
+            &[],
+            None,
+            None,
+            KvRequestTokens::Shared(None),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        for _ in 0..5 {
+            pinned.increment_load();
+        }
+        let failed = workers
+            .iter()
+            .find(|worker| worker.url() != pinned.url() && worker.is_healthy())
+            .unwrap();
+        let unhealthy = workers
+            .iter()
+            .find(|worker| worker.url() != pinned.url() && worker.url() != failed.url())
+            .unwrap();
+        unhealthy.set_healthy(false);
+        let stayed = Router::select_with_session_affinity(
+            &affinity,
+            &policy,
+            Some("s"),
+            &workers,
+            &[failed.url().to_string()],
+            None,
+            None,
+            KvRequestTokens::Shared(None),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(stayed.url(), pinned.url());
     }
 
     /// Helper: start a minimal mock server that responds 200 on /health.

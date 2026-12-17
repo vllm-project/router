@@ -441,11 +441,12 @@ impl SessionAffinity {
 /// Same fair share as kv_aware decode: `ceil((sum(load) + 1) / n)`.
 /// The pin stays only while its load is strictly below that share.
 /// Another worker is still a candidate, so soft mode can leave the pin.
+/// A healthy worker outside the pin and outside the retry list. An unhealthy
+/// worker is not a place to move, so it does not make soft mode leave the pin.
 fn has_alternative(workers: &[Arc<dyn Worker>], pinned: usize, excluded: &[String]) -> bool {
-    workers
-        .iter()
-        .enumerate()
-        .any(|(index, worker)| index != pinned && !excluded.iter().any(|item| item == worker.url()))
+    crate::policies::get_healthy_worker_indices(workers)
+        .into_iter()
+        .any(|index| index != pinned && !excluded.iter().any(|item| item == workers[index].url()))
 }
 
 fn holds_under_fair_share(workers: &[Arc<dyn Worker>], pinned: usize) -> bool {
@@ -691,6 +692,24 @@ mod tests {
                     Some(0)
                 },
             )
+            .unwrap();
+        assert_eq!((again, outcome), (0, AffinityOutcome::Kept));
+        assert_eq!(affinity.active_sessions(workers[0].as_ref()), 1);
+    }
+
+    #[test]
+    fn soft_over_share_keeps_the_pin_when_the_other_worker_is_unhealthy() {
+        let affinity = SessionAffinity::soft(7200);
+        let workers = with_loads(&[5, 0]);
+        workers[1].set_healthy(false);
+        affinity
+            .route(Some("chat"), &workers, &[], false, |_| Some(0))
+            .unwrap();
+        let (again, outcome) = affinity
+            .route(Some("chat"), &workers, &[], false, |pick| {
+                assert_eq!(pick.avoid, None);
+                Some(0)
+            })
             .unwrap();
         assert_eq!((again, outcome), (0, AffinityOutcome::Kept));
         assert_eq!(affinity.active_sessions(workers[0].as_ref()), 1);
