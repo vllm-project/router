@@ -642,7 +642,9 @@ async fn mooncake_pool_proof_expires_with_the_worker_layout() {
     };
     let current_proofs = || {
         let mut cache = cache();
-        let hits = provider.matches_with_cache(&tokens, 16, None, 0, &mut cache);
+        let observed = provider.observed_matches_with_cache(&tokens, 16, None, 0, &mut cache);
+        assert!(observed.available);
+        let hits = observed.matches.hits;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].tier, StorageTier::External);
         let proofs = cache.placement.unwrap();
@@ -650,6 +652,28 @@ async fn mooncake_pool_proof_expires_with_the_worker_layout() {
         assert!(proofs[0].is_pool());
         proofs
     };
+    let mut skipped = cache();
+    skipped.allow_pool = false;
+    assert!(
+        !provider
+            .observed_matches_with_cache(&tokens, 16, None, 0, &mut skipped)
+            .available
+    );
+    assert!(provider.shared_prefix_lookup(0).is_none());
+    let other = [13; 17];
+    let mut miss_cache = cache();
+    miss_cache.track_misses = true;
+    let miss = provider.observed_matches_with_cache(&other, 16, None, 0, &mut miss_cache);
+    assert!(
+        !miss.available,
+        "cold local stream cannot establish a combined zero"
+    );
+    assert!(miss.matches.hits.is_empty());
+    assert!(miss_cache
+        .placement
+        .unwrap()
+        .iter()
+        .any(PlacementEvidence::is_pool));
     let original = current_proofs();
     assert!(PlacementEvidence::try_pin_all(original.iter()).is_ok());
     let mut direct_cache = cache();
@@ -663,6 +687,11 @@ async fn mooncake_pool_proof_expires_with_the_worker_layout() {
     // A delayed commit must reject the original deadline even before the monitor ticks.
     let past = Instant::now() - Duration::from_secs(6);
     lifecycle.state.lock().verified_at = past;
+    assert!(
+        !provider
+            .observed_matches_with_cache(&tokens, 16, None, 0, &mut cache())
+            .available
+    );
     let mut old_cache = cache();
     let (hits, grant) = lifecycle
         .read_rank_inner(

@@ -116,6 +116,19 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
             true
         }
 
+        fn observed_matches_with_cache<'a>(
+            &self,
+            tokens: &'a [u32],
+            block_size: u32,
+            lora: Option<&str>,
+            rank: u32,
+            cache: &mut RequestHashCache<'a>,
+        ) -> ObservedMatches {
+            ObservedMatches {
+                matches: self.matches_with_fallback(tokens, block_size, lora, rank, cache),
+                available: true,
+            }
+        }
         fn matches_with_fallback<'a>(
             &self,
             tokens: &'a [u32],
@@ -186,6 +199,7 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     let input = QualifiedKvInput {
         tokens: KvRequestTokens::PerWorker(&token_inputs),
         eligibility: None,
+        cache_read_fallback: None,
     };
     let mut plan = policy
         .prepare_selection(&workers, input, None, None, true, false)
@@ -196,6 +210,7 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
             QualifiedKvInput {
                 tokens: KvRequestTokens::Shared(Some(&batch[0])),
                 eligibility: None,
+                cache_read_fallback: None,
             },
             None,
             None,
@@ -225,6 +240,14 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
         assert_eq!(priced.tokens()[worker.url()], 34);
         assert!(priced.decode_pool_credits().is_none());
     }
+    assert!(single_plan.lookup_available[0]);
+    assert!(
+        prefill
+            .validate(workers)
+            .prefill_work(worker.url())
+            .unwrap()
+            .lookup_available
+    );
     assert_eq!(plan.prefill_tokens[0], Some(26));
     assert_eq!(
         policy.candidate_views(all_workers, &single_plan)[0].prefill_tokens,
@@ -272,6 +295,8 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     source.pool.begin_empty(1);
     plan.discard_revoked_credit();
     single_plan.discard_revoked_credit();
+    assert!(plan.lookup_available[0]);
+    assert!(single_plan.lookup_available[0]);
     assert_eq!(plan.prefill_tokens[0], Some(34));
     let view = policy.candidate_views(all_workers, &single_plan);
     assert_eq!(view[0].prefill_tokens, None);
@@ -294,6 +319,7 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     {
         let priced = observed.validate(workers);
         assert_eq!(priced.tokens()[worker.url()], 17);
+        assert!(priced.prefill_work(worker.url()).unwrap().lookup_available);
         assert!(priced.prefill_prediction(worker.url()).is_none());
     }
     let priced = decode.validate(workers);
@@ -320,9 +346,18 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     let mut plan = policy
         .prepare_selection(all_workers, input, None, None, true, false)
         .unwrap();
+    // Both sources have since reset. The new plan has live credit, but
+    // neither proof from the original batch can still be used.
+    assert!(plan.lookup_available[0]);
+    let stale = prefill.validate(workers);
+    let work = stale.prefill_work(worker.url()).unwrap();
+    assert_eq!(work.new_prefill_tokens, 66);
+    assert!(!work.lookup_available);
+    drop(stale);
     assert_eq!(plan.prefill_tokens[0], Some(26));
     source.local.begin_empty(2);
     plan.discard_revoked_credit();
+    assert!(!plan.lookup_available[0]);
     assert!(plan.grouped[0].is_empty());
     assert_eq!(plan.prefill_tokens[0], None);
     assert!(!plan
