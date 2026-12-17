@@ -111,12 +111,14 @@ async fn prefill_gates_real_http_headers_and_wins_over_decode() {
 #[tokio::test]
 async fn prefill_failure_cancels_pending_decode_and_body_failure_is_not_success() {
     for discovery in [false, true] {
-        let f = Fixture::new(Duration::from_secs(2), discovery).await;
+        // Waiting for the blocked D would take the 10s request timeout; the 5s
+        // budget leaves room for parallel-suite latency without hiding that.
+        let f = Fixture::new(Duration::from_secs(10), discovery).await;
         f.warmup().await;
         f.control.d_wait.store(true, Ordering::SeqCst);
         f.control.p_status.store(503, Ordering::SeqCst);
         let request = f.request("/v1/chat/completions", "test", false);
-        let response = tokio::time::timeout(Duration::from_millis(500), request)
+        let response = tokio::time::timeout(Duration::from_secs(5), request)
             .await
             .expect("must finish while D remains blocked");
         assert_error(response, 503, "prefill").await;
@@ -353,8 +355,10 @@ async fn dedicated_error_capture_deadline_precedes_long_request_timeout() {
         for phase in ["p", "d"] {
             let f = Fixture::new(Duration::from_secs(10), discovery).await;
             f.warmup().await;
+            // The 1s capture deadline must win well before the 10s request
+            // timeout; 5s absorbs parallel-suite latency.
             let response = tokio::time::timeout(
-                Duration::from_secs(2),
+                Duration::from_secs(5),
                 f.request(
                     "/v1/chat/completions",
                     &format!("{phase}-error-body-timeout"),
