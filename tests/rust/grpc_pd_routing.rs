@@ -360,8 +360,13 @@ async fn mooncake_router(
 }
 
 #[tokio::test]
-async fn grpc_pd_mooncake_failure_keeps_peer_charged_until_abort_finishes() {
-    for fail_prefill in [true, false] {
+async fn grpc_pd_failure_keeps_peer_charged_until_abort_finishes() {
+    for (connector, fail_prefill) in [
+        (KvConnector::Mooncake, true),
+        (KvConnector::Mooncake, false),
+        (KvConnector::MoriIO, true),
+        (KvConnector::MoriIO, false),
+    ] {
         let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
         let failing = MockVllmRsServer::spawn_with_state(MockVllmRs {
             reply_delay: PREFILL_DELAY,
@@ -378,10 +383,15 @@ async fn grpc_pd_mooncake_failure_keeps_peer_charged_until_abort_finishes() {
             ..Default::default()
         })
         .await;
-        let (router, _) = if fail_prefill {
-            mooncake_router(&failing, &peer).await
+        let (prefill, decode) = if fail_prefill {
+            (&failing, &peer)
         } else {
-            mooncake_router(&peer, &failing).await
+            (&peer, &failing)
+        };
+        let router = if connector == KvConnector::MoriIO {
+            moriio_router(prefill, decode, "WRITE").await
+        } else {
+            mooncake_router(prefill, decode).await.0
         };
         let worker = router.worker_registry().get_by_url(&peer.grpc_url).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {

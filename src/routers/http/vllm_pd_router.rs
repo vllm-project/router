@@ -3183,7 +3183,7 @@ impl VllmPDRouter {
         let (prefill, prefill_done) = crate::backend::grpc::track_leg(prefill);
         let (decode, decode_done) = crate::backend::grpc::track_leg(decode);
         let fail = |response: Response, prefill_failed: bool| {
-            if self.kv_connector == KvConnector::Mooncake {
+            if self.can_overlap_with_metadata(path) {
                 if prefill_failed {
                     attempt.drain_peer(Stage::Decode, decode_done);
                 } else {
