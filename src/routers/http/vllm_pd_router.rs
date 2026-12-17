@@ -3377,11 +3377,25 @@ impl VllmPDRouter {
             (Some(prefill), Some(decode))
         };
 
-        let fail_prefill = async |decode_fut| {
-            if early_decode.is_some() {
-                attempt.finish_decode();
+        let decode_result = async move {
+            match early_decode {
+                Some(result) => result,
+                None => decode_fut.await,
+            }
+        };
+        let fail_prefill = async |decode| {
+            if self.kv_connector == KvConnector::Mooncake {
+                // Headers do not end a streaming Decode. Drain without buffering
+                // under the HTTP client's existing whole-request timeout.
+                attempt.drain_peer(Stage::Decode, async move {
+                    let result: reqwest::Result<reqwest::Response> = decode.await;
+                    if let Ok(mut response) = result {
+                        while let Ok(Some(_)) = response.chunk().await {}
+                    }
+                });
             } else {
-                attempt.drain_peer(Stage::Decode, decode_fut);
+                // join! already completed both sends for the other connectors.
+                attempt.finish_decode();
             }
             self.stop_profiling(&decode_base_url).await;
             RouterMetrics::record_pd_prefill_error(&prefill_base_url);
@@ -3394,7 +3408,7 @@ impl VllmPDRouter {
                 match serde_json::from_slice::<Value>(&bytes) {
                     Ok(json) => Some(json),
                     Err(e) if self.kv_connector == KvConnector::Mooncake => {
-                        fail_prefill(decode_fut).await;
+                        fail_prefill(decode_result).await;
                         return Err(PDRouterError::NetworkError {
                             message: format!("Failed to parse prefill response as JSON: {e}"),
                         });
@@ -3403,7 +3417,7 @@ impl VllmPDRouter {
                 }
             }
             Ok(Some((status, content_type, bytes))) => {
-                fail_prefill(decode_fut).await;
+                fail_prefill(decode_result).await;
                 if status.is_client_error() {
                     let mut response = (status, bytes).into_response();
                     if let Some(content_type) = content_type {
@@ -3421,7 +3435,7 @@ impl VllmPDRouter {
                 });
             }
             Err(e) => {
-                fail_prefill(decode_fut).await;
+                fail_prefill(decode_result).await;
                 return Err(PDRouterError::NetworkError {
                     message: format!(
                         "Prefill request failed to {}: {}",
@@ -3441,11 +3455,7 @@ impl VllmPDRouter {
             transfers.disarm();
         }
 
-        let decode_result = match early_decode {
-            Some(result) => result,
-            None => decode_fut.await,
-        };
-        let decode_response = match decode_result {
+        let decode_response = match decode_result.await {
             Ok(resp) => resp,
             Err(e) => {
                 attempt.finish_decode();
@@ -6837,6 +6847,19 @@ mod tests {
                 .get("stream")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            if gates.mooncake_overlap && body["prompt"] == "prefill-client-error" {
+                // Emit headers and a frame before P fails. Keep the rest open.
+                use futures_util::StreamExt;
+                let first = futures_util::stream::once(async {
+                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"data: first\n\n"))
+                });
+                let last = futures_util::stream::once(async move {
+                    gates.entered.send("D").unwrap();
+                    gates.d.acquire().await.unwrap().forget();
+                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"data: [DONE]\n\n"))
+                });
+                return Response::new(Body::from_stream(first.chain(last)));
+            }
             // Only Mooncake returns a failed leg while its peer is blocked.
             if streaming || gates.mooncake_overlap {
                 gates.entered.send("D").unwrap();
