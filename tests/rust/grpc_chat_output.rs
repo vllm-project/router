@@ -882,8 +882,9 @@ async fn after_reasoning_constraints_require_a_matching_worker_parser() {
     explicit["tools"] = Value::Null;
     explicit["tool_choice"] = Value::Null;
     explicit["reasoning_effort"] = json!("high");
-    // Auto tools may still need a reasoning boundary without template kwargs.
-    for value in [auto, explicit] {
+    // The composed tool grammar covers token zero. Only a standalone
+    // answer constraint depends on the worker finding the reasoning boundary.
+    for (value, from_start) in [(auto, true), (explicit, false)] {
         let prepared = frontend
             .prepare(serde_json::from_value(value).unwrap())
             .await
@@ -895,8 +896,21 @@ async fn after_reasoning_constraints_require_a_matching_worker_parser() {
             })
             .await;
             let response = frontend.dispatch(&worker.grpc_url, prepared.clone()).await;
-            assert_eq!(response.status(), 502);
-            assert!(worker.captured().is_empty());
+            if from_start {
+                assert_eq!(response.status(), 200);
+                let captured = worker.captured();
+                assert_eq!(
+                    captured[0]
+                        .engine_reasoning_gate
+                        .as_ref()
+                        .unwrap()
+                        .reasoning_ended,
+                    Some(true)
+                );
+            } else {
+                assert_eq!(response.status(), 502);
+                assert!(worker.captured().is_empty());
+            }
         }
     }
 }
