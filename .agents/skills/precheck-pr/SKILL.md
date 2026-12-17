@@ -1,6 +1,6 @@
 ---
 name: precheck-pr
-description: Contributor self-review for vllm-project/router. Use before implementing a contribution and before opening a PR to establish human intent, decide whether a PR is needed, and verify scoped evidence. Does not post or change files.
+description: Contributor self-review for vllm-project/router. Use before implementing or submitting a contribution to establish human intent, decide whether a PR is needed, verify evidence, and obtain the required independent score for AI-assisted changes.
 ---
 
 # Contributor pre-check
@@ -60,10 +60,37 @@ only within the audience and information-sharing scope the human authorized.
 3. Run the applicable repository checks and the regression or measurement
    that demonstrates the intended outcome. Record commands, revisions,
    environment, expected and actual results, and checks that could not run.
-4. Report intent completeness, PR necessity, bug evidence when applicable,
+4. Apply the [independent review gate for AI-assisted changes](#independent-review-gate-for-ai-assisted-changes).
+   For fully human-authored changes, use independent review or scoring when requested.
+5. Report intent completeness, PR necessity, bug evidence when applicable,
    changed scope, validation, and remaining blockers. Missing human intent
    blocks implementation/submission; missing evidence must not become a pass.
 
 Stop after the contributor report. This skill does not modify files, open
 PRs, post comments, or authorize publication. Maintainer review and existing
 repository checks remain separate requirements.
+
+## Independent review gate for AI-assisted changes
+
+Run this gate when an AI agent wrote or modified any submitted code, tests, or
+documentation, including contributions with both human and AI authorship.
+After running applicable local checks on the committed candidate, obtain an
+independent review before opening a PR, updating its head, or marking it ready.
+
+Give a reviewer who did not contribute to the change the pinned target and merge
+base SHAs, candidate head SHA, proposed PR description, and validation evidence.
+Ask for findings and a score using [review-pr](../review-pr/SKILL.md) and the
+[Router rubric](../review-pr/references/review-score.md). Read both from the
+pinned target when available, or from a trusted pinned Router revision that
+contains both. Keep the original comparison range.
+
+Submission requires **at least 80/100** and resolution of all blocking findings.
+If the reviewer is unavailable, withholds the score, scores below 80, or finds
+a blocker, report the reason and keep submission pending until the gate passes.
+After fixes, rerun applicable checks and obtain a fresh independent score. Before
+submitting, confirm the target base and outgoing head still match the review.
+Rescore when either SHA, or a material claim or its evidence, changes.
+
+Record the score, reviewed base and head, and material validation gaps in the
+PR description. Use Router's actual tests, CI, and deployment evidence for the
+applicable scoring dimensions.

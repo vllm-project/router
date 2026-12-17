@@ -1,6 +1,7 @@
 [
   {
     "test_name": "test_qwen3_16k_l1on",
+    "retry": 2,
     "model": "Qwen/Qwen3-0.6B",
     "env": {
       "host": "127.0.0.1",
@@ -31,17 +32,61 @@
       "timeout": 1800,
       "shape": "turns",
       "turns": 8,
-      "hit_rates": [0.0, 0.30, 0.99999],
       "waves": [
-        {"concurrency": 1, "requests": 2},
-        {"concurrency": 4, "requests": 8},
-        {"concurrency": 8, "requests": 16},
-        {"concurrency": 16, "requests": 32}
+        {"hit_rate": 0, "concurrency": 1, "requests": 2},
+        {"hit_rate": 0, "concurrency": 4, "requests": 8},
+        {"hit_rate": 0, "concurrency": 8, "requests": 16},
+        {"hit_rate": 0, "concurrency": 16, "requests": 32},
+        {"hit_rate": 0.3, "concurrency": 1, "requests": 2},
+        {
+          "hit_rate": 0.3,
+          "concurrency": 4,
+          "requests": 8,
+          "baseline_metrics": {
+            "wave.summary.encode_ms.avg": {"baseline": 4.3470166818181815, "direction": "lower", "improvement_pct": -5, "allow_equal": true},
+            "wave.summary.frontend_ms.avg": {"baseline": 4.705202818181818, "direction": "lower", "improvement_pct": -5, "allow_equal": true}
+          }
+        },
+        {"hit_rate": 0.3, "concurrency": 8, "requests": 16},
+        {
+          "hit_rate": 0.3,
+          "concurrency": 16,
+          "requests": 32,
+          "baseline_metrics": {
+            "wave.summary.encode_ms.avg": {"baseline": 3.215962894886364, "direction": "lower", "improvement_pct": -5, "allow_equal": true},
+            "wave.summary.frontend_ms.avg": {"baseline": 4.315713931818181, "direction": "lower", "improvement_pct": -5, "allow_equal": true}
+          }
+        },
+        {"hit_rate": 0.99999, "concurrency": 1, "requests": 2},
+        {
+          "hit_rate": 0.99999,
+          "concurrency": 4,
+          "requests": 8,
+          "baseline_metrics": {
+            "wave.summary.encode_ms.avg": {"baseline": 2.393350875, "direction": "lower", "improvement_pct": 50},
+            "wave.summary.frontend_ms.avg": {"baseline": 2.517631215909091, "direction": "lower", "improvement_pct": 50}
+          }
+        },
+        {"hit_rate": 0.99999, "concurrency": 8, "requests": 16},
+        {
+          "hit_rate": 0.99999,
+          "concurrency": 16,
+          "requests": 32,
+          "baseline_metrics": {
+            "wave.summary.encode_ms.avg": {"baseline": 4.860721869318182, "direction": "lower", "improvement_pct": 80},
+            "wave.summary.frontend_ms.avg": {"baseline": 4.983657411931818, "direction": "lower", "improvement_pct": 75}
+          }
+        }
       ]
     }
   },
   {
     "test_name": "test_qwen3_16k_l1off",
+    "baseline_metrics": {
+      "wave.summary.encode_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": 0},
+      "wave.summary.frontend_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": 0}
+    },
+    "retry": 2,
     "model": "Qwen/Qwen3-0.6B",
     "env": {
       "host": "127.0.0.1",
