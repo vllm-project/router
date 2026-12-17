@@ -4,15 +4,20 @@ The `kv_aware` policy routes requests using estimated KV prefix reuse and worker
 
 ## HTTP external DP
 
-For an endpoint serving local rank 0 with one nonzero KV publisher, the router
-uses the publisher rank for cache lookup only when the sole engine in
-`/metrics` agrees. The request rank stays local. Use plain worker URLs at the
-default DP size. With `--intra-node-data-parallel-size 2`, pin each such URL
-to `@0` to avoid also creating a local rank 1. Multiple publishers and
-nonzero local slots do not receive this remapping.
+Use plain HTTP URLs at the default DP size. With
+`--intra-node-data-parallel-size 2`, pin an endpoint serving only local
+rank 0 to `@0` so the router does not also route requests to rank 1.
 
-A contradictory report revokes the mapping. A failed scrape preserves it
-while the registration stays valid. A replacement must verify its own rank.
+With automatic layout and publisher discovery, a single nonzero publisher
+can supply KV credit to local slot 0 when the sole engine in `/metrics`
+agrees. Other slots then receive no KV credit. Forwarding, load and session
+affinity use local ranks. Multiple publishers, manual layouts
+(`--kv-hybrid-layout`) and static event sources are excluded from remapping.
+
+External rank and hash changes are checked against `/metrics`. A missing
+scrape preserves an unchanged registration. A rebuilt registration must
+verify ownership again. Unverified or load-only candidates get one early
+retry, then resume the regular refresh interval.
 
 ## Versions
 

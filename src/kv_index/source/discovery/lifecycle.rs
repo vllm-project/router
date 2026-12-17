@@ -91,6 +91,7 @@ pub(super) struct LifecycleState {
     // None schedules immediate descriptor discovery after a layout change.
     pub(super) checked: Option<Instant>,
     pub(super) probe_failures: u8,
+    first_probe: bool,
     pub(super) trusted: bool,
     pub(super) verified_at: Instant,
     pub(super) pool_grant: Arc<AtomicBool>,
@@ -166,6 +167,7 @@ impl WorkerLifecycle {
                 hash_fence: HashFence::None,
                 checked: Some(Instant::now()),
                 probe_failures: 0,
+                first_probe: true,
                 trusted: true,
                 verified_at: Instant::now(),
                 pool_grant: Arc::new(AtomicBool::new(true)),
@@ -262,7 +264,12 @@ impl WorkerLifecycle {
     pub(super) fn refresh_due(&self) -> bool {
         let state = self.state.lock();
         state.checked.is_none_or(|checked| {
-            let interval = if self.external_rank.is_some() && !self.external_rank_verified {
+            // Give a new, unverified or load-only publisher one early retry.
+            // Persistent disagreement and outages use the normal probe cadence.
+            let interval = if state.first_probe
+                && self.external_rank.is_some()
+                && (!self.external_rank_verified || !self.layout)
+            {
                 CONTROL_TIMEOUT
             } else if state.hash_fence.is_active()
                 || (state.info.is_some() && (!self.layout || self.trusted(&state)))
@@ -300,6 +307,7 @@ impl WorkerLifecycle {
     pub(super) fn observe_descriptor(&self, probe: Option<&mut RegistrationProbe>) -> SourceAction {
         let mut state = self.state.lock();
         state.checked = Some(Instant::now());
+        state.first_probe = false;
         let report = probe
             .as_ref()
             .and_then(|probe| probe.worker.native_startup.as_ref());

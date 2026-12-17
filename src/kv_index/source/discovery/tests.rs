@@ -3298,6 +3298,14 @@ async fn external_dp_same_rank_hash_change_revokes_and_readmits() {
         .unwrap()
         .cache_key
         .is_none());
+    let lifecycle = supervisor.lifecycle_for_worker(url);
+    let due_soon = || {
+        lifecycle.state.lock().checked = Some(Instant::now() - CONTROL_TIMEOUT);
+        lifecycle.refresh_due()
+    };
+    assert!(due_soon());
+    supervisor.refresh_discovered_workers().await;
+    assert!(!due_soon(), "persistent mismatch must back off");
     for (metrics, eligible) in [(&matching, true), (&mismatch, false), (&matching, true)] {
         *worker.metrics.lock() = metrics.clone();
         supervisor.lifecycle_for_worker(url).state.lock().checked = None;

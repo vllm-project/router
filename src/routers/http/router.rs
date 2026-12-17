@@ -3301,8 +3301,18 @@ impl Router {
                                 continue;
                             }
                             if !kv_discovery_attempted {
-                                kv_info =
-                                    self.discover_kv_worker(&base).await.map(|(info, _)| info);
+                                // Sibling ranks must keep the same live subscriber.
+                                kv_info = self
+                                    .kv_index_supervisor
+                                    .as_ref()
+                                    .and_then(|supervisor| {
+                                        supervisor.worker_registrations().remove(&base)
+                                    })
+                                    .and_then(|registration| registration.info);
+                                if kv_info.is_none() {
+                                    kv_info =
+                                        self.discover_kv_worker(&base).await.map(|(info, _)| info);
+                                }
                                 kv_discovery_attempted = true;
                             }
                             info!("Added worker: {}", dp_url);
@@ -3439,7 +3449,8 @@ impl Router {
     }
 
     pub fn remove_worker(&self, worker_url: &str) {
-        if self.intra_node_data_parallel_size > 1 {
+        if self.intra_node_data_parallel_size > 1 && dp_utils::extract_dp_rank(worker_url).is_err()
+        {
             // remove dp-aware workers in a prefix-matching fashion
             // without contacting the remote worker
             let mut removed_workers = Vec::new();
@@ -5330,6 +5341,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sequential_pinned_adds_keep_warm_siblings_and_remove_exactly_one_rank() {
+        use crate::kv_index::source::test_support::{event_payload, full_store};
+        use crate::kv_index::KVEvent;
+        use axum::{routing::get, Json};
+        use serde_json::json;
+
+        let publishers = [NativePublisher::new(), NativePublisher::new()];
+        let topic = "kv/slots";
+        let mut sources = publishers[0].sources(0, topic);
+        sources["1"] = publishers[1].sources(1, topic)["1"].take();
+        let mut layout = plain_native_layout("router-dense", 0, 8, topic);
+        layout["ranks"]
+            .as_array_mut()
+            .unwrap()
+            .push(plain_native_layout("router-dense", 1, 8, topic)["ranks"][0].take());
+        let app = axum::Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route(
+                "/get_server_info",
+                get(|| async {
+                    Json(json!({
+                        "model_id": "router-dense", "instance_id": "shared", "kv_block_size": 8
+                    }))
+                }),
+            )
+            .route(
+                "/kv_event_sources",
+                get(move || async move { Json(sources) }),
+            )
+            .route(
+                "/kv_routing_capabilities",
+                get(move || async move { Json(layout) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = crate::config::RouterConfig {
+            intra_node_data_parallel_size: 2,
+            policy: crate::config::PolicyConfig::KvAware {
+                router_temperature: 0.0,
+                kv_penalty_host: 0.8,
+                kv_penalty_external: 0.6,
+                kv_penalty_disk: 0.3,
+                static_kv_event_sources: Default::default(),
+            },
+            worker_startup_timeout_secs: 5,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
+        );
+        let router = Router::new(vec![], &ctx).await.unwrap();
+        let zero = format!("{base}@0");
+        let one = format!("{base}@1");
+        router.add_worker(&zero).await.unwrap();
+        let supervisor = router.kv_index_supervisor.as_ref().unwrap();
+        let provider = supervisor.match_provider_for_worker(&base).unwrap();
+        for (rank, publisher) in publishers.iter().enumerate() {
+            publisher.bootstrap(topic).await;
+            let token = rank as u32 + 1;
+            let store = full_store(&[token; 8], 8, None);
+            let warm = event_payload(1.0, &[KVEvent::BlockStored(store)], Some(rank as u32));
+            publisher.send(topic, 0, &warm);
+            wait_for_kv(|| {
+                !provider
+                    .matches(&[token; 9], 8, None, rank as u32)
+                    .is_empty()
+            })
+            .await;
+        }
+        router.add_worker(&one).await.unwrap();
+        let policy = ctx.policy_registry.get_default_policy();
+        let kv = kv_aware_policy(policy.as_ref()).unwrap();
+        let check = |url: &str, token| {
+            let worker = ctx.worker_registry.get_by_url(url).unwrap();
+            let receipt = kv
+                .select_worker_with_receipt(
+                    std::slice::from_ref(&worker),
+                    Some(&[token; 9]),
+                    None,
+                    None,
+                    None,
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(receipt.new_prefill_tokens, 1);
+            receipt.slot.unwrap().release();
+            worker.decrement_load();
+        };
+        check(&zero, 1);
+        check(&one, 2);
+        router.remove_worker(&zero);
+        assert!(ctx.worker_registry.get_by_url(&zero).is_none());
+        check(&one, 2);
+        router.add_worker(&zero).await.unwrap();
+        check(&zero, 1);
+        router.remove_worker(&base);
+        assert!(router.get_worker_urls().is_empty());
+        assert!(supervisor.match_provider_for_worker(&base).is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn discovered_http_sources_use_full_attention_admission_through_router_startup_and_add() {
         use crate::config::{PolicyConfig, RouterConfig};
         use crate::kv_index::source::test_support::{event_payload, full_store};
@@ -5425,7 +5539,7 @@ mod tests {
                         .unwrap()
                         .target_for_worker(slot.as_ref())
                         .dp_rank,
-                    3
+                    0
                 );
             }
             let supervisor = router.kv_index_supervisor.as_ref().unwrap();
@@ -5466,6 +5580,7 @@ mod tests {
             check_hit(1);
 
             if pinned {
+                assert_eq!(provider.index_rank(0), Some(3));
                 // The KV lookup uses publisher rank 3, but the worker serves local rank 0.
                 let request: CompletionRequest = serde_json::from_value(json!({
                     "model": "router-dense", "prompt": vec![1; 9]
