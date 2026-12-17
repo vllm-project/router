@@ -31,10 +31,16 @@ class RouterArgs:
     kv_penalty_external: float = 0.6
     kv_penalty_disk: float = 0.3
     kv_aware_session_affinity_ttl_secs: Optional[int] = None
+    session_affinity: str = "off"
+    session_affinity_ttl_secs: int = 7200
     kv_event_source: List[str] = dataclasses.field(default_factory=list)
     kv_event_replay_source: List[str] = dataclasses.field(default_factory=list)
     kv_event_block_size: int = 16
     kv_event_model: Optional[str] = None
+    kv_event_strict_recovery: bool = False
+    kv_hybrid_layout: Optional[str] = None
+    kv_event_topic: List[str] = dataclasses.field(default_factory=list)
+    pd_pair: List[str] = dataclasses.field(default_factory=list)
     worker_startup_timeout_secs: int = 600
     worker_startup_check_interval: int = 30
     cache_threshold: float = 0.3
@@ -62,7 +68,7 @@ class RouterArgs:
     bootstrap_port_annotation: str = "vllm.ai/bootstrap-port"
     # ZMQ service discovery address for vLLM PD mode
     vllm_discovery_address: Optional[str] = None
-    # KV connector for PD disaggregation (nixl pull-based or mooncake push-based)
+    # KV connector for PD disaggregation.
     kv_connector: str = "nixl"
     # Explicit Program-level scheduling switch and optional JSON overrides.
     enable_program_scheduling: bool = False
@@ -103,6 +109,14 @@ class RouterArgs:
     cb_timeout_duration_secs: int = 60
     cb_window_duration_secs: int = 120
     disable_circuit_breaker: bool = False
+    # Preserve the upstream positional binding for the prefix preparation timeout.
+    prefix_preparation_timeout_ms: int = 1000
+    # listen(2) backlog of the client-facing socket (kernel caps it at net.core.somaxconn).
+    # Appended for the same positional-binding reason as above.
+    listen_backlog: int = 128
+    mooncake_store_events: Optional[str] = None
+    # Maximum wait for a frame to enter the Rust router's downstream SSE queue.
+    sse_forward_stall_timeout_secs: int = 120
 
     @staticmethod
     def add_cli_args(
@@ -147,14 +161,17 @@ class RouterArgs:
             f"--{prefix}enable-program-scheduling",
             action="store_true",
             default=False,
-            help="Enable Program-level scheduling",
+            help="Enable Program-level scheduling (defaults to verified exact counts with estimation fallback)",
         )
 
         parser.add_argument(
             f"--{prefix}program-scheduling-config-json",
             type=str,
             default=None,
-            help="JSON object overriding Program-level scheduling defaults (requires the enable flag)",
+            help=(
+                "JSON object overriding Program-level scheduling defaults (requires the enable flag). "
+                'For compatible byte-estimated counts, use {"token_count_mode":"estimated"}; HTTP text tokenization is opt-in'
+            ),
         )
 
         # Routing policy configuration
@@ -170,6 +187,7 @@ class RouterArgs:
                 "power_of_two",
                 "consistent_hash",
                 "sticky_least_loaded",
+                "least_load",
             ],
             help="Load balancing policy to use. In PD mode, prefill and decode inherit this policy unless overridden",
         )
@@ -185,6 +203,7 @@ class RouterArgs:
                 "power_of_two",
                 "consistent_hash",
                 "sticky_least_loaded",
+                "least_load",
             ],
             help="Specific policy for prefill nodes in PD mode. If not specified, uses the main policy",
         )
@@ -200,6 +219,7 @@ class RouterArgs:
                 "power_of_two",
                 "consistent_hash",
                 "sticky_least_loaded",
+                "least_load",
             ],
             help="Specific policy for decode nodes in PD mode. Defaults to --policy",
         )
@@ -238,6 +258,31 @@ class RouterArgs:
             "Omit to disable affinity.",
         )
         parser.add_argument(
+            f"--{prefix}session-affinity",
+            type=str,
+            default=RouterArgs.session_affinity,
+            choices=["off", "hard"],
+            help="Pin a session to the worker that served it. 'off' leaves "
+            "current launch lines unchanged. 'hard' never moves a pin because "
+            "of load. kv_aware, sticky_least_loaded, consistent_hash, and "
+            "rendezvous_hash keep their own placement.",
+        )
+        parser.add_argument(
+            f"--{prefix}session-affinity-ttl-secs",
+            type=int,
+            default=RouterArgs.session_affinity_ttl_secs,
+            help="Idle seconds before a hard session pin is forgotten (1-31536000).",
+        )
+        parser.add_argument(
+            f"--{prefix}prefix-preparation-timeout-ms",
+            type=int,
+            default=RouterArgs.prefix_preparation_timeout_ms,
+            help="Deadline in milliseconds (1-60000, default 1000) shared by one "
+            "request's candidate HTTP workers to prepare token IDs (/render or "
+            "/tokenize), used by cache_aware and kv_aware. A worker that has not "
+            "answered by then has no prepared tokens for that request.",
+        )
+        parser.add_argument(
             f"--{prefix}kv-event-source",
             action="append",
             default=[],
@@ -263,15 +308,45 @@ class RouterArgs:
             default=None,
             help="Shared model identity for workers with static event sources",
         )
+        parser.add_argument(
+            f"--{prefix}kv-hybrid-layout",
+            type=str,
+            help="KV cache layout JSON keyed by worker URL.",
+        )
+        parser.add_argument(
+            f"--{prefix}mooncake-store-events",
+            type=str,
+            help="Mooncake Store event publisher for KV-aware routing.",
+        )
+        parser.add_argument(
+            f"--{prefix}kv-event-topic",
+            action="append",
+            default=[],
+            metavar="WORKER_URL=TOPIC[,TOPIC...]",
+            help="Topics for static KV event publishers in DP-rank order.",
+        )
+        parser.add_argument(
+            f"--{prefix}pd-pair",
+            action="append",
+            default=[],
+            metavar="PREFILL=DECODE[,DECODE...]",
+            help="Explicit pairs for a mixed P/D pool.",
+        )
         # PD-specific arguments
+        parser.add_argument(
+            f"--{prefix}kv-event-strict-recovery",
+            action="store_true",
+            help="Require authoritative full KV event recovery before restoring credit",
+        )
         parser.add_argument(
             f"--{prefix}pd-kv-events",
             action="append",
             default=[],
             metavar="URL=ENDPOINT[,ENDPOINT...]",
-            help="Static KV event sources for a prefill worker in PD mode "
-            "(requires a kv_aware prefill policy). Repeat for multiple workers; "
-            "comma-separated endpoints are ordered by DP rank. Block size is 16.",
+            help="Static KV event sources for a prefill or decode worker in PD "
+            "mode; a source belongs to a stage whose policy is kv_aware. "
+            "Repeat for multiple workers; comma-separated endpoints are "
+            "ordered by DP rank. Block size is 16.",
         )
         parser.add_argument(
             f"--{prefix}mini-lb",
@@ -449,10 +524,11 @@ class RouterArgs:
             f"--{prefix}kv-connector",
             type=str,
             default=RouterArgs.kv_connector,
-            choices=["nixl", "mooncake", "moriio"],
+            choices=["nixl", "mooncake", "mooncake-v2", "moriio"],
             help="KV connector type for PD disaggregation. 'nixl' (default) uses NIXL's "
             "pull-based KV transfer; 'mooncake' uses Mooncake's push-based protocol "
             "(queries each prefill node's bootstrap server for engine_id per DP rank); "
+            "'mooncake-v2' uses vLLM-Ascend MooncakeConnectorV2 in pull mode. "
             "'moriio' uses the MoRI-IO connector (either READ or WRITE modes).",
         )
         # Prometheus configuration
@@ -479,6 +555,18 @@ class RouterArgs:
             type=int,
             default=RouterArgs.request_timeout_secs,
             help="Request timeout in seconds",
+        )
+        parser.add_argument(
+            f"--{prefix}listen-backlog",
+            type=int,
+            default=RouterArgs.listen_backlog,
+            help="listen(2) backlog of the client-facing socket: how many completed connections can wait to be accepted. The kernel caps it at net.core.somaxconn. Raise it for clients that open many connections at once",
+        )
+        parser.add_argument(
+            f"--{prefix}sse-forward-stall-timeout-secs",
+            type=int,
+            default=RouterArgs.sse_forward_stall_timeout_secs,
+            help="Maximum time in seconds for an SSE frame to wait for downstream queue capacity",
         )
         # Retry configuration
         parser.add_argument(
@@ -645,11 +733,25 @@ class RouterArgs:
         return cls(**args_dict)
 
     def _validate_router_args(self):
+        if not 1 <= self.listen_backlog <= 2**31 - 1:
+            raise ValueError("listen_backlog must be between 1 and 2147483647")
+        if self.sse_forward_stall_timeout_secs <= 0:
+            raise ValueError("sse_forward_stall_timeout_secs must be > 0")
+
         if self.kv_aware_session_affinity_ttl_secs is not None and not (
             1 <= self.kv_aware_session_affinity_ttl_secs <= 31_536_000
         ):
             raise ValueError(
                 "kv_aware_session_affinity_ttl_secs must be between 1 and 31536000"
+            )
+        if self.session_affinity == "hard" and not (
+            1 <= self.session_affinity_ttl_secs <= 31_536_000
+        ):
+            raise ValueError("session_affinity_ttl_secs must be between 1 and 31536000")
+
+        if not 1 <= self.prefix_preparation_timeout_ms <= 60_000:
+            raise ValueError(
+                "prefix_preparation_timeout_ms must be between 1 and 60000"
             )
 
         if self.wasm_middleware_sha256 and not self.wasm_middleware:

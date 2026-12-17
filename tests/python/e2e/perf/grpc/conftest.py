@@ -6,15 +6,12 @@ import importlib.util
 import os
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
-_PERF_DIR = Path(__file__).resolve().parent
-if str(_PERF_DIR) not in sys.path:
-    sys.path.insert(0, str(_PERF_DIR))
-
-from case_loader import (  # noqa: E402
+from tests.python.e2e.perf.grpc.case_loader import (
     PERF_MODEL_ENV,
     apply_case_env,
     perf_model,
@@ -24,8 +21,10 @@ from case_loader import (  # noqa: E402
     use_external_router,
     wave_case_id,
 )
-from stack_launcher import launch_stack  # noqa: E402
+from tests.python.e2e.perf.grpc.stack_launcher import launch_stack
+from tests.python.e2e.perf.path import get_perf_results_dir
 
+_PERF_DIR = Path(__file__).resolve().parent
 BENCH_SCRIPT = _PERF_DIR.parents[4] / "benches" / "backend" / "bench_prefix_kvhit.py"
 
 
@@ -72,16 +71,6 @@ def _perf_ready() -> bool:
     return perf_model_ready() and perf_case_selected()
 
 
-def _perf_save_results_enabled() -> bool:
-    """Default on; set PERF_SAVE_RESULTS=0 to skip writing results/*.json."""
-    raw = os.environ.get("PERF_SAVE_RESULTS", "").strip().lower()
-    if raw in ("0", "false", "no"):
-        return False
-    if raw in ("1", "true", "yes"):
-        return True
-    return True
-
-
 def _perf_case_for_collection():
     """Resolve the case at collection time (does not require MODEL).
 
@@ -114,42 +103,34 @@ def perf_case():
 
 @pytest.fixture(scope="session")
 def perf_output_dir(perf_case, bench_mod) -> str:
-    """One results directory per pytest session (default: always save)."""
-    existing = os.environ.get("PERF_OUTPUT_DIR", "").strip()
-    if existing:
-        return existing
-    if not _perf_save_results_enabled():
-        return ""
+    """Always save results in one directory per pytest session."""
     path = bench_mod.default_output_dir(
         {"backend_label": perf_case.backend},
-        results_parent=_PERF_DIR / "results",
+        # Dashboard copies tests/python/e2e/results only.
+        results_parent=get_perf_results_dir("grpc"),
     )
-    os.environ["PERF_OUTPUT_DIR"] = path
     _progress(f"results directory: {Path(path).resolve()}")
     return path
 
 
-@pytest.fixture(scope="function")
-def perf_stack(perf_case, request):
-    """Cold start: launch worker + router for each wave (teardown after the test)."""
+@contextmanager
+def _start_perf_stack(perf_case, wave_label):
+    """Start a fresh stack for each wave attempt when launching locally."""
     if use_external_router():
         url = os.environ.get("ROUTER_URL", "").strip()
         if not url:
             pytest.skip("PERF_EXTERNAL=1 requires ROUTER_URL")
-        yield None
+        yield url
         return
 
     model = perf_model()
-    wave_id = getattr(request, "node", None)
-    wave_label = wave_id.nodeid if wave_id is not None else "wave"
     _progress(
         f"perf_stack cold start [{wave_label}]: {perf_case.backend} model={model!r}"
     )
     stack = launch_stack(perf_case, model)
     _progress(f"perf_stack ready: {stack.router_url}")
-    os.environ["ROUTER_URL"] = stack.router_url
     try:
-        yield stack
+        yield stack.router_url
     finally:
         _progress(f"perf_stack teardown [{wave_label}]")
         stack.stop()
@@ -159,45 +140,49 @@ def perf_stack(perf_case, request):
 
 
 @pytest.fixture(scope="function")
-def perf_settings(perf_case, perf_stack, bench_mod, perf_output_dir):
+def perf_stack(perf_case, request):
+    def start():
+        return _start_perf_stack(perf_case, request.node.nodeid)
+
+    return start
+
+
+@pytest.fixture(scope="function")
+def perf_settings(perf_case, bench_mod, perf_output_dir, run_idx):
     settings = bench_mod.read_perf_settings(
         backend_label=perf_case.backend,
         bench_tokens=perf_case.bench_tokens,
         bench_max_tokens=perf_case.bench_max_tokens,
         bench_timeout=perf_case.bench_timeout,
+        router_url="",
     )
-    if not settings["output_dir"] and perf_output_dir:
-        settings["output_dir"] = perf_output_dir
+    settings["output_dir"] = (
+        str(Path(perf_output_dir) / f"run{run_idx}")
+        if _repeat_count() > 1
+        else perf_output_dir
+    )
     return settings
 
 
-def _wave_params(case) -> tuple[list[tuple], list[str]]:
-    values = []
-    ids = []
-    for hit_rate in case.hit_rates:
-        for wave in case.waves:
-            values.append((hit_rate, wave.concurrency, wave.requests))
-            ids.append(wave_case_id(hit_rate, wave.concurrency, wave.requests))
-    return values, ids
+def _repeat_count() -> int:
+    return max(1, int(os.environ.get("RUNS", "1")))
 
 
 def pytest_generate_tests(metafunc):
     if "run_idx" in metafunc.fixturenames:
-        runs = max(1, int(os.environ.get("RUNS", "1")))
+        runs = _repeat_count()
         metafunc.parametrize("run_idx", range(1, runs + 1))
 
-    if "hit_rate" not in metafunc.fixturenames:
+    if "wave" not in metafunc.fixturenames:
         return
     if metafunc.definition.name != "test_prefix_kvhit_waves":
         return
     if not perf_case_selected():
         metafunc.parametrize(
-            "hit_rate,concurrency,requests",
+            "wave",
             [
                 pytest.param(
-                    0.0,
-                    1,
-                    1,
+                    None,
                     marks=pytest.mark.skip(reason="Set --perf-case (or PERF_CASE)"),
                 )
             ],
@@ -209,11 +194,11 @@ def pytest_generate_tests(metafunc):
     if case is None or not case.waves:
         return
 
-    values, ids = _wave_params(case)
-    if not values:
-        return
     metafunc.parametrize(
-        "hit_rate,concurrency,requests",
-        values,
-        ids=ids,
+        "wave",
+        case.waves,
+        ids=[
+            wave_case_id(wave.hit_rate, wave.concurrency, wave.requests)
+            for wave in case.waves
+        ],
     )
