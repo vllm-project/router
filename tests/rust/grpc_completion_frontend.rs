@@ -301,12 +301,13 @@ async fn grpc_discovers_native_full_attention_without_layout_json() {
             ..Default::default()
         }]
     };
-    let mut capability = serde_json::to_value(publisher.layout("mock-model", 2)).unwrap();
+    let mut capability = serde_json::to_value(publisher.layout("served-alias", 2)).unwrap();
     capability["adapters"] = json!([]);
     let rank = capability["ranks"][0].as_object_mut().unwrap();
     rank.insert("transfer".into(), serde_json::Value::Null);
     let warm = MockVllmRsServer::spawn_with_kv_event_sources(
         2,
+        "served-alias",
         KvEventSourcesResponse {
             sources: sources(&publisher),
             kv_routing_capabilities: Some(serde_json::to_vec(&capability).unwrap()),
@@ -315,6 +316,7 @@ async fn grpc_discovers_native_full_attention_without_layout_json() {
     .await;
     let cold = MockVllmRsServer::spawn_with_kv_event_sources(
         2,
+        "",
         KvEventSourcesResponse {
             sources: sources(&legacy_publisher),
             kv_routing_capabilities: None,
