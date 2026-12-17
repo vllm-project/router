@@ -836,9 +836,7 @@ impl VllmPDRouter {
         {
             let kv = &response["kv_transfer_params"];
             if !kv["remote_block_ids"].is_array()
-                || !kv["remote_engine_id"]
-                    .as_str()
-                    .is_some_and(|id| !id.is_empty())
+                || kv["remote_engine_id"].as_str().is_none_or(str::is_empty)
             {
                 return Some("Prefill returned no valid MoRI-IO READ KV handoff");
             }
