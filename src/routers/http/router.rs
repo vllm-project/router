@@ -5346,6 +5346,13 @@ mod tests {
             let metadata_requests = requests.clone();
             let app = axum::Router::new()
                 .route("/health", get(|| async { "ok" }))
+                .route(
+                    "/v1/completions",
+                    axum::routing::post(|headers: HeaderMap| async move {
+                        assert_eq!(headers["X-data-parallel-rank"], "0");
+                        Json(json!({"choices": []}))
+                    }),
+                )
                 .fallback(get(move |request: Request| {
                     let (sources, layout, requests) =
                         (sources.clone(), layout.clone(), metadata_requests.clone());
@@ -5457,6 +5464,18 @@ mod tests {
             publisher.send(topic, 0, &warm);
             wait_for_kv(|| !lookup(1).is_empty()).await;
             check_hit(1);
+
+            if pinned {
+                // The KV lookup uses publisher rank 3, but the worker serves local rank 0.
+                let request: CompletionRequest = serde_json::from_value(json!({
+                    "model": "router-dense", "prompt": vec![1; 9]
+                }))
+                .unwrap();
+                let response = router
+                    .route_typed_request(None, &request, "/v1/completions", None)
+                    .await;
+                assert_eq!(response.status(), StatusCode::OK);
+            }
 
             if empty_start {
                 let removed = KVEvent::BlockRemoved(BlockRemoved {
