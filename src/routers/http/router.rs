@@ -3346,14 +3346,19 @@ impl Router {
                             .with_health_config(self.health_config.clone())
                             .with_worker_api_key(worker_api_key.clone());
 
-                            let worker_arc: Arc<dyn Worker> = Arc::new(new_worker);
-                            self.worker_registry.register(worker_arc.clone());
                             // A sibling may have installed the registration during discovery.
                             // Read metadata and provider together after the last await.
                             let registration = self
                                 .kv_index_supervisor
                                 .as_ref()
                                 .and_then(|s| s.worker_registrations().remove(&base));
+                            // Removing the last rank also retires an in-flight probe.
+                            // Do not advertise a worker with no lifecycle to refresh it.
+                            if discover && registration.is_none() {
+                                return Err(format!("KV registration for {base} was removed during discovery; retry the add"));
+                            }
+                            let worker_arc: Arc<dyn Worker> = Arc::new(new_worker);
+                            self.worker_registry.register(worker_arc.clone());
                             let attach = |worker: &dyn Worker| {
                                 Self::attach_kv_provider(
                                     &self.policy_registry,
@@ -5396,15 +5401,22 @@ mod tests {
         check_pinned_adds(AddOrder::Retry).await;
     }
 
+    #[tokio::test]
+    async fn removed_registration_rejects_late_probe_and_allows_retry() {
+        check_pinned_adds(AddOrder::RemoveDuringRetry).await;
+    }
+
     enum AddOrder {
         Sequential,
         Concurrent,
         Replace,
         Retry,
+        RemoveDuringRetry,
     }
 
     async fn check_pinned_adds(order: AddOrder) {
-        let retry = matches!(order, AddOrder::Retry);
+        let interrupted = matches!(order, AddOrder::RemoveDuringRetry);
+        let retry = interrupted || matches!(order, AddOrder::Retry);
         let concurrent = matches!(order, AddOrder::Concurrent);
         let replace = matches!(order, AddOrder::Replace);
         use crate::kv_index::source::test_support::{event_payload, full_store};
@@ -5414,8 +5426,16 @@ mod tests {
 
         let publishers = [NativePublisher::new(), NativePublisher::new()];
         let topic = "kv/slots";
-        let mut sources = publishers[0].sources(0, topic);
-        sources["1"] = publishers[1].sources(1, topic)["1"].take();
+        let endpoints = |pair: &[NativePublisher; 2]| {
+            let mut sources = pair[0].sources(0, topic);
+            sources["1"] = pair[1].sources(1, topic)["1"].take();
+            sources
+        };
+        let sources = endpoints(&publishers);
+        // Isolate the retired subscriber's pending replay from the new one.
+        let retired = replace.then(|| [NativePublisher::new(), NativePublisher::new()]);
+        let original = retired.as_ref().map(endpoints);
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(replace));
         let mut layout = plain_native_layout("router-dense", 0, 8, topic);
         layout["ranks"]
             .as_array_mut()
@@ -5425,6 +5445,8 @@ mod tests {
         let labels = Arc::new(tokio::sync::Notify::new());
         let resume = Arc::new(tokio::sync::Notify::new());
         let gates = (labels.clone(), resume.clone());
+        let probe_gates = gates.clone();
+        let pause = Arc::new(std::sync::atomic::AtomicBool::new(interrupted));
         let app = axum::Router::new()
             .route(
                 "/v1/models",
@@ -5452,8 +5474,15 @@ mod tests {
             .route(
                 "/kv_event_sources",
                 get(move || async move {
+                    if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        return Json(original.unwrap()).into_response();
+                    }
                     if fail_once.swap(false, std::sync::atomic::Ordering::Relaxed) {
                         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    if pause.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        probe_gates.0.notify_one();
+                        probe_gates.1.notified().await;
                     }
                     Json(sources).into_response()
                 }),
@@ -5491,7 +5520,7 @@ mod tests {
             router.add_worker(&zero).await.unwrap();
         }
         let supervisor = router.kv_index_supervisor.as_ref().unwrap();
-        if replace {
+        if replace || interrupted {
             let remove = async {
                 tokio::time::timeout(std::time::Duration::from_secs(5), labels.notified())
                     .await
@@ -5500,8 +5529,14 @@ mod tests {
                 assert!(supervisor.match_provider_for_worker(&base).is_none());
                 resume.notify_one();
             };
-            let (add, ()) = tokio::join!(router.add_worker(&base), remove);
-            add.unwrap();
+            let target = if interrupted { &one } else { &base };
+            let (add, ()) = tokio::join!(router.add_worker(target), remove);
+            if interrupted {
+                assert!(add.unwrap_err().contains("removed during discovery"));
+                assert!(router.get_worker_urls().is_empty());
+            } else {
+                add.unwrap();
+            }
         }
         if retry {
             assert!(supervisor.match_provider_for_worker(&base).is_none());
@@ -5542,7 +5577,7 @@ mod tests {
             receipt.slot.unwrap().release();
             worker.decrement_load();
         };
-        if !replace {
+        if !replace && !interrupted {
             check(&zero, 1);
             check(&one, 2);
             router.remove_worker(&zero);
