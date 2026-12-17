@@ -113,6 +113,9 @@ On vLLM HTTP P/D, each stage checks the hint independently. Use
 `--decode-session-affinity hard --decode-policy least_load` for decode.
 Enabling one stage does not require enabling the other.
 
+vLLM ZMQ discovery does not support hard session pins on either stage.
+Use static workers for hard pins or `sticky_least_loaded` for policy-level affinity with discovery.
+
 | Option | Rust value | Rust default | Python value | Python default | Description |
 | --- | --- | --- | --- | --- | --- |
 | `--policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load, rendezvous_hash` | `cache_aware` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load` | `cache_aware` | Request-level routing policy; also the fallback for both PD stages. |

@@ -3449,6 +3449,14 @@ impl VllmPDRouter {
         let http_client = ctx.client.clone();
 
         if let Some(ref addr) = discovery_address {
+            // Discovery rebuilds worker objects on each admission. A URL alone cannot
+            // distinguish a replacement worker from the previous pin owner.
+            if ctx.policy_registry.prefill_session_affinity().is_enabled()
+                || ctx.policy_registry.decode_session_affinity().is_enabled()
+            {
+                return Err("hard session affinity requires static workers with vLLM ZMQ discovery disabled".into());
+            }
+
             // Discovery mode
             info!(
                 "VllmPDRouter::new called in discovery mode with address: {}",
@@ -6983,6 +6991,30 @@ mod tests {
             assert!(cancelled.await.unwrap_err().is_cancelled());
             assert!(router.pd_router.pd_load.snapshot().is_empty());
             server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_rejects_hard_session_pins_before_binding() {
+        use crate::config::SessionAffinityMode::{Hard, Off};
+        for (prefill, decode, global) in [
+            (Some(Hard), None, Off),
+            (None, Some(Hard), Off),
+            (None, None, Hard),
+        ] {
+            let config = crate::config::RouterConfig {
+                prefill_session_affinity: prefill,
+                decode_session_affinity: decode,
+                session_affinity: global,
+                policy: crate::config::PolicyConfig::RoundRobin,
+                ..Default::default()
+            };
+            let ctx = Arc::new(
+                crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
+                    .unwrap(),
+            );
+            let result = VllmPDRouter::new(vec![], vec![], Some("invalid".into()), &ctx).await;
+            assert!(result.is_err_and(|e| e.contains("hard session affinity")));
         }
     }
 
