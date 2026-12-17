@@ -246,35 +246,41 @@ pub(super) struct SseUsageStripper {
 }
 
 impl SseUsageStripper {
-    /// Hide injected usage from the client, even when it can't supply final token counts.
-    fn process_line(&mut self, line: &[u8]) -> bool {
+    /// A blank line or EOF commits the last complete usage event.
+    fn commit_usage(&mut self) {
+        if let Some(usage) = self.usage_candidate.take() {
+            self.stripped_usage = Some(usage);
+        }
+    }
+
+    fn strip_pending_line(&mut self) -> bool {
         use super::response_metrics::{classify_terminal_usage_frame, TerminalUsageFrame};
 
-        let data = sse_data(line);
-        let value = data.and_then(|data| serde_json::from_slice::<Value>(data).ok());
-        let frame = value.as_ref().map(classify_terminal_usage_frame);
+        let Some(data) = sse_data(&self.pending) else {
+            return false;
+        };
+        if data == b"[DONE]" {
+            self.saw_done = true;
+            self.usage_candidate = None;
+            return false;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(data) else {
+            return false;
+        };
+        let frame = classify_terminal_usage_frame(&value);
         if !self.saw_done {
-            if data == Some(b"[DONE]".as_slice()) {
-                self.saw_done = true;
-                self.usage_candidate = None;
-            } else if let Some(frame) = frame {
-                match frame {
-                    TerminalUsageFrame::UsageOnly(usage) => {
-                        self.usage_candidate = Some(usage);
-                    }
-                    TerminalUsageFrame::NonEmptyChoices => {
-                        self.usage_candidate = None;
-                        self.stripped_usage = None;
-                    }
-                    TerminalUsageFrame::StripOnly | TerminalUsageFrame::Ignore => {
-                        self.usage_candidate = None;
-                    }
+            self.usage_candidate = match frame {
+                TerminalUsageFrame::UsageOnly(usage) => Some(usage),
+                TerminalUsageFrame::NonEmptyChoices => {
+                    self.stripped_usage = None;
+                    None
                 }
-            }
+                TerminalUsageFrame::StripOnly | TerminalUsageFrame::Ignore => None,
+            };
         }
         matches!(
             frame,
-            Some(TerminalUsageFrame::UsageOnly(_) | TerminalUsageFrame::StripOnly)
+            TerminalUsageFrame::UsageOnly(_) | TerminalUsageFrame::StripOnly
         )
     }
 
@@ -290,15 +296,10 @@ impl SseUsageStripper {
             self.pending.extend_from_slice(part);
             if part.ends_with(b"\n") {
                 if self.pending.trim_ascii().is_empty() {
-                    if let Some(usage) = self.usage_candidate.take() {
-                        self.stripped_usage = Some(usage);
-                    }
+                    self.commit_usage();
+                }
+                if !self.strip_pending_line() {
                     out.extend_from_slice(&self.pending);
-                } else {
-                    let line = std::mem::take(&mut self.pending);
-                    if !self.process_line(&line) {
-                        out.extend_from_slice(&line);
-                    }
                 }
                 self.pending.clear();
             }
@@ -311,18 +312,10 @@ impl SseUsageStripper {
     }
 
     pub(super) fn finish(&mut self) -> Option<Bytes> {
-        let line = std::mem::take(&mut self.pending);
-        let passthrough = if line.is_empty() {
-            None
-        } else if line.trim_ascii().is_empty() {
-            Some(Bytes::from(line))
-        } else {
-            (!self.process_line(&line)).then(|| Bytes::from(line))
-        };
-        if let Some(usage) = self.usage_candidate.take() {
-            self.stripped_usage = Some(usage);
-        }
-        passthrough
+        let strip = self.strip_pending_line();
+        let tail = std::mem::take(&mut self.pending);
+        self.commit_usage();
+        (!strip && !tail.is_empty()).then(|| Bytes::from(tail))
     }
 }
 

@@ -17,7 +17,7 @@ pub(super) type Usage = (Option<u64>, Option<u64>);
 pub(super) enum TerminalUsageFrame {
     /// Non-error frame with `choices: []` and parseable `usage`.
     UsageOnly(Usage),
-    /// Hide injected usage as before, even if it lacks the shape required for metrics.
+    /// Hide injected usage that cannot supply final token counts.
     StripOnly,
     /// Non-error frame with non-empty `choices`, invalidating any earlier usage snapshot.
     NonEmptyChoices,

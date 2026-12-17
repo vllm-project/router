@@ -152,7 +152,6 @@ impl StageTimer {
     /// (used when a mixed-pool request is handed off to gRPC or falls back before selection).
     pub(super) fn discard(mut self) {
         self.discarded = true;
-        self.pause();
     }
 }
 
