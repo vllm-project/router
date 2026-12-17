@@ -53,6 +53,11 @@ type MooncakePrefillTable = HashMap<u16, HashMap<String, MooncakePrefillInfo>>;
 const MOONCAKE_DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
 
 // Profiling must not occupy the worker lock for the inference request budget.
+// Each confirmed start owns a generation. An explicit stop acts only on the
+// current generation and keeps the session and fallback when the worker does
+// not confirm the stop. An accepted replacement aborts the previous fallback;
+// a rejected or unconfirmed one leaves it armed. The fallback makes one final
+// best-effort stop for its own generation.
 const PROFILING_HTTP_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
@@ -2267,7 +2272,13 @@ impl VllmPDRouter {
         }
         .await;
         attempt.finish_prefill();
-        // Failures must reach the race before any slow profiling I/O.
+        // Failures must reach the race before any slow profiling I/O. On
+        // success the owned stop is awaited so it is ordered before the next
+        // start on this worker: concurrent dispatch holds the Decode response
+        // behind it, and sequential dispatch sends Decode after it. The delay
+        // is one stop bounded by PROFILING_HTTP_TIMEOUT plus waiting for this
+        // worker's profiling lock, whose holders are each bounded the same
+        // way. It is zero when profiling is off or no generation is owned.
         if result.is_ok() {
             self.stop_profiling(base, profiling).await;
         }
@@ -2308,6 +2319,8 @@ impl VllmPDRouter {
             "📥 Decode response headers: {:?}",
             decode_response.headers()
         );
+        // Same ordering and bound as the Prefill stop; this delays the Decode
+        // response headers only when this attempt owns a profiling generation.
         self.stop_profiling(decode_base_url, profiling).await;
         let is_streaming = request
             .get("stream")
@@ -4209,7 +4222,7 @@ mod tests {
 
     mod profiling_lifecycle {
         use super::*;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
         use std::time::Duration;
         use tokio::sync::{Notify, Semaphore};
 
@@ -4221,9 +4234,21 @@ mod tests {
             release_start: Semaphore,
             stop_entered: Notify,
             release_stop: Semaphore,
+            start_status: AtomicU16,
+            stop_status: AtomicU16,
+        }
+
+        fn status(code: &AtomicU16) -> StatusCode {
+            StatusCode::from_u16(code.load(Ordering::SeqCst)).unwrap()
         }
 
         async fn fixture() -> (Arc<VllmPDRouter>, String, Arc<Backend>) {
+            fixture_with_timeout(1).await
+        }
+
+        async fn fixture_with_timeout(
+            profile_timeout_secs: u64,
+        ) -> (Arc<VllmPDRouter>, String, Arc<Backend>) {
             let backend = Arc::new(Backend {
                 starts: AtomicUsize::new(0),
                 stops: AtomicUsize::new(0),
@@ -4232,6 +4257,8 @@ mod tests {
                 release_start: Semaphore::new(0),
                 stop_entered: Notify::new(),
                 release_stop: Semaphore::new(0),
+                start_status: AtomicU16::new(200),
+                stop_status: AtomicU16::new(200),
             });
             let app = axum::Router::new()
                 .route(
@@ -4246,7 +4273,7 @@ mod tests {
                                     backend.start_entered.notify_one();
                                     backend.release_start.acquire().await.unwrap().forget();
                                 }
-                                "ok"
+                                (status(&backend.start_status), "ok")
                             }
                         }
                     }),
@@ -4263,7 +4290,7 @@ mod tests {
                                 if previous == 0 {
                                     backend.release_stop.acquire().await.unwrap().forget();
                                 }
-                                "ok"
+                                (status(&backend.stop_status), "ok")
                             }
                         }
                     }),
@@ -4271,8 +4298,23 @@ mod tests {
             let url = spawn_test_server(app).await;
             let mut router = test_vllm_pd_router().await;
             router.enable_profiling = true;
-            router.profile_timeout_secs = 1;
+            router.profile_timeout_secs = profile_timeout_secs;
             (Arc::new(router), url, backend)
+        }
+
+        /// Outcome tests use a 3s fallback so it cannot race the 1s profiling
+        /// HTTP timeout; counters are polled instead of relying on Notify permits.
+        const OUTCOME_FALLBACK_SECS: u64 = 3;
+
+        async fn wait_for_stops(backend: &Backend, expected: usize) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while backend.stops.load(Ordering::SeqCst) < expected {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("expected {expected} /stop_profile calls"));
+            assert_eq!(backend.stops.load(Ordering::SeqCst), expected);
         }
 
         async fn cancel_first_stop(
@@ -4429,6 +4471,94 @@ mod tests {
             router.stop_profiling(&url, generation).await;
             assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
             backend.release_start.add_permits(1);
+        }
+
+        #[tokio::test]
+        async fn rejected_replacement_keeps_previous_ownership() {
+            let (router, url, backend) = fixture_with_timeout(OUTCOME_FALLBACK_SECS).await;
+            backend.release_stop.add_permits(1);
+            let owner = router.start_profiling(&url).await;
+            assert!(owner.is_some());
+            backend.start_status.store(409, Ordering::SeqCst);
+            assert_eq!(router.start_profiling(&url).await, None);
+            assert_eq!(backend.starts.load(Ordering::SeqCst), 2);
+            assert_eq!(backend.stops.load(Ordering::SeqCst), 0);
+            router.stop_profiling(&url, owner).await;
+            assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+            router.stop_profiling(&url, owner).await;
+            router.stop_profiling(&url, None).await;
+            assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn rejected_replacement_keeps_previous_fallback() {
+            let (router, url, backend) = fixture_with_timeout(OUTCOME_FALLBACK_SECS).await;
+            backend.release_stop.add_permits(1);
+            let owner = router.start_profiling(&url).await;
+            backend.start_status.store(503, Ordering::SeqCst);
+            assert_eq!(router.start_profiling(&url).await, None);
+            assert_eq!(backend.stops.load(Ordering::SeqCst), 0);
+            wait_for_stops(&backend, 1).await;
+            // The fallback consumed the session, so the owner has nothing left to stop.
+            router.stop_profiling(&url, owner).await;
+            assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn failed_explicit_stop_keeps_fallback() {
+            let (router, url, backend) = fixture_with_timeout(OUTCOME_FALLBACK_SECS).await;
+            backend.release_stop.add_permits(1);
+            let generation = router.start_profiling(&url).await;
+            backend.stop_status.store(500, Ordering::SeqCst);
+            router.stop_profiling(&url, generation).await;
+            assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+            backend.stop_status.store(200, Ordering::SeqCst);
+            wait_for_stops(&backend, 2).await;
+            router.stop_profiling(&url, generation).await;
+            assert_eq!(backend.stops.load(Ordering::SeqCst), 2);
+        }
+
+        #[tokio::test]
+        async fn timed_out_explicit_stop_keeps_fallback() {
+            let (router, url, backend) = fixture_with_timeout(OUTCOME_FALLBACK_SECS).await;
+            let generation = router.start_profiling(&url).await;
+            // The first stop blocks past PROFILING_HTTP_TIMEOUT.
+            router.stop_profiling(&url, generation).await;
+            assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+            wait_for_stops(&backend, 2).await;
+            backend.release_stop.add_permits(1);
+        }
+
+        #[tokio::test]
+        async fn uncertain_first_start_arms_fallback() {
+            let (router, url, backend) = fixture_with_timeout(OUTCOME_FALLBACK_SECS).await;
+            backend.release_stop.add_permits(1);
+            for (expected, code) in [(1, 502), (2, 504)] {
+                backend.start_status.store(code, Ordering::SeqCst);
+                assert_eq!(router.start_profiling(&url).await, None, "status {code}");
+                wait_for_stops(&backend, expected).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn timed_out_first_start_arms_fallback() {
+            let (router, url, backend) = fixture_with_timeout(OUTCOME_FALLBACK_SECS).await;
+            backend.release_stop.add_permits(1);
+            backend.block_start.store(true, Ordering::SeqCst);
+            assert_eq!(router.start_profiling(&url).await, None);
+            assert_eq!(backend.stops.load(Ordering::SeqCst), 0);
+            wait_for_stops(&backend, 1).await;
+            backend.release_start.add_permits(1);
+        }
+
+        #[tokio::test]
+        async fn rejected_first_start_sends_no_stop() {
+            let (router, url, backend) = fixture_with_timeout(OUTCOME_FALLBACK_SECS).await;
+            backend.release_stop.add_permits(1);
+            backend.start_status.store(409, Ordering::SeqCst);
+            assert_eq!(router.start_profiling(&url).await, None);
+            tokio::time::sleep(Duration::from_secs(OUTCOME_FALLBACK_SECS + 1)).await;
+            assert_eq!(backend.stops.load(Ordering::SeqCst), 0);
         }
 
         #[tokio::test]
