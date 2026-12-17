@@ -190,12 +190,13 @@ class TestSessionAffinityArgs:
         events_at = names.index("pd_kv_events")
         assert names.index("session_affinity") > events_at
         added_at = names.index("pd_pair") + 1
-        assert names[added_at : added_at + 6] == [
+        assert names[added_at : added_at + 7] == [
             "session_affinity",
             "session_affinity_ttl_secs",
             "prefix_preparation_timeout_ms",
             "listen_backlog",
             "mooncake_store_events",
+            "sse_forward_stall_timeout_secs",
             "kv_aware_completion_history",
         ]
 

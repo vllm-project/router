@@ -19,7 +19,7 @@ use crate::{
 pub(super) struct KvAwareHistoryHook;
 
 pub(super) struct HistoryCapture {
-    request: CompletionHistoryRequest,
+    pub(super) request: CompletionHistoryRequest,
     echo: bool,
 }
 
@@ -92,14 +92,6 @@ fn completion_history_input(request: &CompletionRequest) -> bool {
 }
 
 impl HistoryCapture {
-    pub(super) fn allow_cache_read(self, fallback: Option<&str>) -> Option<Self> {
-        fallback.is_none().then_some(self)
-    }
-
-    pub(super) fn request(&self) -> &CompletionHistoryRequest {
-        &self.request
-    }
-
     // Only the actual policy selection can mint the observation for an attempt.
     pub(super) fn bind(
         &self,

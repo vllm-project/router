@@ -1416,7 +1416,7 @@ impl TargetBinding {
     fn is_history_worker(&self, worker: &dyn Worker) -> bool {
         self.history.as_ref().is_some_and(|history| {
             std::ptr::addr_eq(history.worker.as_ptr(), worker)
-                && history.current.current(self.target.dp_rank)
+                && self.history_registration_current()
         })
     }
 
@@ -3919,9 +3919,7 @@ mod tests {
             assert_eq!(second.1.load(Ordering::Relaxed), calls);
         }
 
-        let history = policy
-            .capture_completion_history(&workers, "model")
-            .unwrap();
+        let history = history_request(&policy, &workers, "model");
         let select = |excluded: &[String], expected_worker: usize| {
             let (receipt, observation) = policy
                 .select_with_history(
@@ -5388,6 +5386,15 @@ mod tests {
         }
     }
 
+    #[track_caller]
+    fn history_request(
+        policy: &KvAwarePolicy,
+        workers: &[Arc<dyn Worker>],
+        model: &str,
+    ) -> CompletionHistoryRequest {
+        policy.capture_completion_history(workers, model).unwrap()
+    }
+
     fn history_worker_info(instance_id: &str, block_size: u32) -> WorkerKvInfo {
         WorkerKvInfo {
             instance_id: instance_id.into(),
@@ -5492,9 +5499,7 @@ mod tests {
     #[test]
     fn completion_history_equal_overlap_keeps_ordinary_selection_and_full_cost() {
         let (policy, workers, inputs) = completion_history_fixture();
-        let request = policy
-            .capture_completion_history(&workers, "model")
-            .unwrap();
+        let request = history_request(&policy, &workers, "model");
         let select = |excluded: &[String]| {
             policy
                 .select_with_history(
@@ -5549,9 +5554,7 @@ mod tests {
     fn completion_history_is_advisory_with_worker_specific_inputs() {
         let (policy, workers, inputs) = completion_history_fixture();
         let ops: &dyn KvAwareOps = &policy;
-        let request = policy
-            .capture_completion_history(&workers, "model")
-            .unwrap();
+        let request = history_request(&policy, &workers, "model");
         let tokens = KvRequestTokens::PerWorker(&inputs);
         let exclude_first = [workers[0].url().to_owned()];
         seed_history(&policy, &workers, tokens, &request, 1);
@@ -5755,9 +5758,7 @@ mod tests {
             Some(provider.clone()),
             Some(provider.clone()),
         );
-        let request = policy
-            .capture_completion_history(&workers, "model")
-            .unwrap();
+        let request = history_request(&policy, &workers, "model");
         let select = |policy: &KvAwarePolicy, excluded: &[String]| {
             policy
                 .select_with_history(
@@ -5803,9 +5804,7 @@ mod tests {
     #[test]
     fn completion_history_rejects_cross_policy_observations_for_the_same_worker() {
         let (policy, workers, inputs) = completion_history_fixture();
-        let request = policy
-            .capture_completion_history(&workers, "model")
-            .unwrap();
+        let request = history_request(&policy, &workers, "model");
         let (receipt, observation) = history_attempt_for_worker(
             &policy,
             &workers,
@@ -5829,7 +5828,7 @@ mod tests {
                 binding.generation,
             );
         }
-        let other_capture = other.capture_completion_history(&workers, "model").unwrap();
+        let other_capture = history_request(&other, &workers, "model");
         assert!(request
             .registration_id(
                 workers[0].as_ref(),
@@ -5852,9 +5851,7 @@ mod tests {
     #[test]
     fn completion_history_requires_qualified_single_worker_input() {
         let (policy, workers, inputs) = completion_history_fixture();
-        let request = policy
-            .capture_completion_history(&workers, "model")
-            .unwrap();
+        let request = history_request(&policy, &workers, "model");
         seed_history(
             &policy,
             &workers,
@@ -5864,9 +5861,7 @@ mod tests {
         );
         // Missing qualification, batch inputs, and wrong request model cannot
         // produce observations, even if their generation has stored history.
-        let wrong_model = policy
-            .capture_completion_history(&workers, "other-model")
-            .unwrap();
+        let wrong_model = history_request(&policy, &workers, "other-model");
         let mut batch = inputs.clone();
         batch.insert(
             workers[1].base_url().to_owned(),
@@ -6039,9 +6034,7 @@ mod tests {
                 Some(current_registration()),
             );
         }
-        let request = policy
-            .capture_completion_history(&workers, "model")
-            .unwrap();
+        let request = history_request(&policy, &workers, "model");
         let ids = [7; 33];
         let input = QualifiedKvInput {
             tokens: KvRequestTokens::Shared(Some(&ids)),
@@ -6131,9 +6124,7 @@ mod tests {
     #[test]
     fn completion_history_respects_binding_load_exclusions_and_credit() {
         let (policy, workers, inputs) = completion_history_fixture();
-        let request = policy
-            .capture_completion_history(&workers, "model")
-            .unwrap();
+        let request = history_request(&policy, &workers, "model");
         let input = QualifiedKvInput {
             tokens: KvRequestTokens::PerWorker(&inputs),
             eligibility: None,
@@ -6236,9 +6227,7 @@ mod tests {
                 Some(provider),
                 Some(current_registration()),
             );
-            let current = policy
-                .capture_completion_history(&workers, "model")
-                .unwrap();
+            let current = history_request(&policy, &workers, "model");
             let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
             let (receipt, _) = metrics::with_local_recorder(&recorder, || {
                 policy
@@ -6265,9 +6254,7 @@ mod tests {
     fn completion_history_production_picker_stays_within_eligible_set() {
         let (mut policy, workers, inputs) = completion_history_fixture();
         policy.picker = Arc::new(TemperaturePicker::new(0.0));
-        let captured = policy
-            .capture_completion_history(&workers, "model")
-            .unwrap();
+        let captured = history_request(&policy, &workers, "model");
         let input = QualifiedKvInput {
             tokens: KvRequestTokens::PerWorker(&inputs),
             eligibility: None,
@@ -6303,9 +6290,7 @@ mod tests {
         ] {
             let (policy, workers, _) = completion_history_fixture_with_block_size(block_size);
             let worker = workers[1].as_ref();
-            let captured = policy
-                .capture_completion_history(&workers, "model")
-                .unwrap();
+            let captured = history_request(&policy, &workers, "model");
             let excluded = [workers[0].url().to_owned()];
             for &(length, expected) in cases {
                 let ids = vec![42; length];
@@ -6346,9 +6331,7 @@ mod tests {
     fn completion_history_partial_block_tails_do_not_evict_seed() {
         let (policy, workers, _) = completion_history_fixture_with_block_size(16);
         let worker = &workers[1];
-        let captured = policy
-            .capture_completion_history(&workers, "model")
-            .unwrap();
+        let captured = history_request(&policy, &workers, "model");
         let excluded = [workers[0].url().to_owned()];
         let seed = vec![42; 17];
         let probe = |ids: Vec<u32>, commit: bool| {
@@ -6407,9 +6390,7 @@ mod tests {
     #[test]
     fn completion_history_capture_cannot_cross_registration_or_worker_replacement() {
         let (policy, workers, inputs) = completion_history_fixture();
-        let captured = policy
-            .capture_completion_history(&workers, "model")
-            .unwrap();
+        let captured = history_request(&policy, &workers, "model");
         let input = QualifiedKvInput {
             tokens: KvRequestTokens::PerWorker(&inputs),
             eligibility: None,
@@ -6559,9 +6540,7 @@ mod tests {
             .is_some());
         drop(peer);
         let replaced_workers = vec![workers[0].clone(), replacement.clone()];
-        let fresh = policy
-            .capture_completion_history(&replaced_workers, "model")
-            .unwrap();
+        let fresh = history_request(&policy, &replaced_workers, "model");
         let binding = policy.targets.get(replacement.url()).unwrap();
         assert!(fresh
             .registration_id(replacement.as_ref(), &binding)
@@ -7519,9 +7498,7 @@ mod tests {
                 .iter()
                 .map(|worker| (worker.base_url().to_owned(), Arc::from([prompt.to_vec()]))),
         );
-        let request = policy
-            .capture_completion_history(&workers, "model")
-            .unwrap();
+        let request = history_request(&policy, &workers, "model");
         let select = |history, excluded: &[String], observe| {
             policy
                 .select_with_observations(
@@ -7716,20 +7693,11 @@ mod tests {
             index: Arc::new(full_binding(targets[1].clone(), 16)),
             before_lookup: Mutex::new(None),
         });
-        let key = CacheKey {
-            model: Arc::from("model"),
-            block_size: 16,
-        };
         let providers: [Arc<dyn TieredMatchProvider>; 2] = [first.clone(), peer.clone()];
         for ((worker, target), provider) in workers.iter().zip(&targets).zip(providers) {
             policy.register_history_worker(
                 worker,
-                Some(&WorkerKvInfo {
-                    instance_id: target.instance_id.to_string(),
-                    ranks: vec![0],
-                    cache_key: Some(key.clone()),
-                    ..WorkerKvInfo::default()
-                }),
+                Some(&history_worker_info(&target.instance_id, 16)),
                 Some(provider),
                 Some(current_registration()),
             );
@@ -7840,9 +7808,7 @@ mod tests {
         // zero-credit tie that the trained peer can override.
         *load.after_lookup.lock() = None;
         peer.index.begin_empty(0);
-        let captured = policy
-            .capture_completion_history(&workers, "model")
-            .unwrap();
+        let captured = history_request(&policy, &workers, "model");
         let select_history = |excluded: &[String]| {
             policy
                 .select_with_history(
@@ -7913,14 +7879,7 @@ mod tests {
             }));
             let workers = registered_worker_pair(&policy);
             let matches = Arc::new(Churn::default());
-            let info = WorkerKvInfo {
-                ranks: vec![0],
-                cache_key: Some(CacheKey {
-                    model: Arc::from("model"),
-                    block_size: 16,
-                }),
-                ..WorkerKvInfo::default()
-            };
+            let info = history_worker_info("", 16);
             let register =
                 move |policy: &KvAwarePolicy, worker: &Arc<dyn Worker>, matches: Arc<Churn>| {
                     if history_enabled {
@@ -7978,9 +7937,7 @@ mod tests {
                 let (receipt, prediction, observation) =
                     metrics::with_local_recorder(&recorder, || {
                         let request = history_enabled.then(|| {
-                            let request = policy
-                                .capture_completion_history(&workers, "model")
-                                .unwrap();
+                            let request = history_request(&policy, &workers, "model");
                             assert_eq!(request.registrations.len(), workers.len(), "{case}");
                             request
                         });

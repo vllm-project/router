@@ -71,7 +71,8 @@ impl CompletionHistory {
                 .iter_mut()
                 .find(|(old, _)| old.prefix == observation.prefix)
         }) {
-            *record = (observation, now + TTL);
+            // The observation time is sampled before acquiring the lock.
+            record.1 = record.1.max(now + TTL);
             return;
         }
         records.retain(|_, bucket| {
@@ -180,6 +181,8 @@ mod tests {
                 if block == 1 { 2 } else { block as usize }
             );
             h.insert(HistoryObservation::new(1, &ids), block, now + TTL / 2);
+            // An earlier observation can acquire the store lock last.
+            h.insert(HistoryObservation::new(1, &ids), block, now);
             assert_eq!(h.records.lock().values().map(Vec::len).sum::<usize>(), 1);
             assert!(h.match_prefix(1, &ids, block, now + TTL).is_some());
             assert!(h

@@ -59,17 +59,217 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use parking_lot::Mutex;
 use reqwest::Client;
 use std::collections::HashMap;
+use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, error, info, warn};
+
+/// Number of upstream body chunks the Router is willing to hold on behalf of a
+/// client that is not reading.
+///
+/// The forwarding task hands bytes over one chunk at a time, so this queue is
+/// the only Router-owned buffer on a streaming response. When it is unbounded
+/// the task pulls from the worker as fast as the worker produces, no matter how
+/// fast the client reads, and a stalled reader turns into unbounded memory.
+///
+/// This bounds the number of held chunks, not bytes: Router-owned memory on a
+/// stalled stream is up to `SSE_FORWARD_QUEUE_CHUNKS * max_chunk_size` plus the
+/// socket buffers, and nothing here caps how large a single upstream chunk can
+/// be. Size it as a queue depth, not as an RSS ceiling.
+const SSE_FORWARD_QUEUE_CHUNKS: usize = 8;
+
+/// The forwarding outcome, shared by the producer and the response body.
+///
+/// The forwarder can be parked on a full queue when the worker's stream fails,
+/// and it must not wait for a slot: the request is over, so its accounting has
+/// to finish. Recording the failure in a slot that never blocks lets the
+/// forwarder end immediately while the body still reports a truncated stream
+/// rather than a clean end of body. The body reads the slot only once the queue
+/// is drained, so the frames already handed over still reach the client first.
+/// `fail()` must be followed by dropping `SseForward`: closing its sender wakes
+/// the body, which does not have a separate waker for this slot.
+struct SseForwardState {
+    terminal: Mutex<Option<String>>,
+    route: String,
+    stop_recorded: AtomicBool,
+}
+
+impl SseForwardState {
+    fn set_error(&self, message: String) {
+        let mut slot = self.terminal.lock();
+        if slot.is_none() {
+            *slot = Some(message);
+        }
+    }
+
+    fn take_error(&self) -> Option<String> {
+        self.terminal.lock().take()
+    }
+
+    fn record_stop(&self, reason: &'static str) {
+        if !self.stop_recorded.swap(true, Ordering::Relaxed) {
+            RouterMetrics::record_sse_forward_stop(&self.route, reason);
+        }
+    }
+}
+
+/// Result of handing a frame to the downstream response body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandOff {
+    Sent,
+    ClientGone,
+    StallTimeout,
+}
+
+/// Hand-off from a forwarding task to the body of a streaming response: data
+/// goes through the bounded queue, the terminal error goes around it.
+pub(crate) struct SseForward {
+    tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
+    state: Arc<SseForwardState>,
+    /// Maximum wait for capacity on each hand-off, independent of stream age.
+    /// This does not replace the HTTP client's upstream request timeout.
+    stall_timeout: Duration,
+    worker: String,
+    bytes_enqueued: AtomicU64,
+}
+
+impl SseForward {
+    /// Waits for capacity for at most `stall_timeout`. Stop forwarding on either
+    /// `ClientGone` or `StallTimeout`; only the latter produces a terminal error.
+    pub(crate) async fn send(&self, chunk: bytes::Bytes) -> HandOff {
+        let len = chunk.len();
+        self.wait_for_capacity(async { self.tx.send(chunk).await.is_ok() }, len)
+            .await
+    }
+
+    pub(crate) async fn send_with_output(
+        &self,
+        chunk: bytes::Bytes,
+        output_frame: Option<&mut OutputFrameProducer>,
+        has_output: bool,
+    ) -> HandOff {
+        match output_frame {
+            Some(frame) => {
+                let len = chunk.len();
+                // Cancelling mid-reservation leaves the output marker unpublished.
+                self.wait_for_capacity(frame.send_bounded(&self.tx, chunk, has_output), len)
+                    .await
+            }
+            None => self.send(chunk).await,
+        }
+    }
+
+    async fn wait_for_capacity(&self, send: impl Future<Output = bool>, len: usize) -> HandOff {
+        tokio::select! {
+            // Prefer a ready send (or receiver closure) when the timer and the
+            // channel both become ready before the task is polled again.
+            biased;
+            sent = send => self.record_send(sent, len),
+            _ = tokio::time::sleep(self.stall_timeout) => self.expire(),
+        }
+    }
+
+    fn record_send(&self, sent: bool, len: usize) -> HandOff {
+        if sent {
+            self.bytes_enqueued.fetch_add(len as u64, Ordering::Relaxed);
+            HandOff::Sent
+        } else {
+            self.state.record_stop("client_gone");
+            HandOff::ClientGone
+        }
+    }
+
+    /// Records the error without waiting for capacity. The caller must then
+    /// return and drop this forwarder so the body wakes to read the error.
+    pub(crate) fn fail(&self, message: String) {
+        self.state.set_error(message);
+    }
+
+    fn expire(&self) -> HandOff {
+        self.state.record_stop("stall_timeout");
+        warn!(
+            worker = %self.worker,
+            route = %self.state.route,
+            bytes_enqueued = self.bytes_enqueued.load(Ordering::Relaxed),
+            stall_timeout_secs = self.stall_timeout.as_secs_f64(),
+            "SSE forwarding stopped while waiting for downstream capacity",
+        );
+        self.fail("Stream error: downstream queue stalled past the hand-off timeout".to_string());
+        HandOff::StallTimeout
+    }
+}
+
+/// Body of a forwarded streaming response: every frame the worker produced,
+/// then the error that ended it, if there was one.
+pub(crate) struct SseForwardBody {
+    rx: ReceiverStream<bytes::Bytes>,
+    state: Arc<SseForwardState>,
+    read_terminal: bool,
+}
+
+impl Stream for SseForwardBody {
+    type Item = Result<bytes::Bytes, String>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.rx).poll_next(cx) {
+            Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(chunk))),
+            // The queue is drained, which is the first moment the client can be
+            // told the stream failed without losing frames it is owed.
+            Poll::Ready(None) if !this.read_terminal => {
+                this.read_terminal = true;
+                Poll::Ready(this.state.take_error().map(Err))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for SseForwardBody {
+    fn drop(&mut self) {
+        let rx = self.rx.as_ref();
+        // The HTTP server may drop a fully delivered body without polling EOF.
+        if !self.read_terminal && (!rx.is_closed() || !rx.is_empty()) {
+            self.state.record_stop("client_gone");
+        }
+    }
+}
+
+pub(crate) fn sse_forward_channel(
+    stall_timeout: Duration,
+    worker: &str,
+    route: &str,
+) -> (SseForward, SseForwardBody) {
+    let (tx, rx) = tokio::sync::mpsc::channel(SSE_FORWARD_QUEUE_CHUNKS);
+    let state = Arc::new(SseForwardState {
+        terminal: Mutex::new(None),
+        route: route.to_owned(),
+        stop_recorded: AtomicBool::new(false),
+    });
+    (
+        SseForward {
+            tx,
+            state: state.clone(),
+            stall_timeout,
+            worker: worker.to_owned(),
+            bytes_enqueued: AtomicU64::new(0),
+        },
+        SseForwardBody {
+            rx: ReceiverStream::new(rx),
+            state,
+            read_terminal: false,
+        },
+    )
+}
 
 pub(super) fn prepare_error_status(error: &PrepareError) -> StatusCode {
     match error {
@@ -129,28 +329,37 @@ fn http_stages_json(http_ttfb_ms: f64, first_sse_ms: f64) -> serde_json::Value {
     })
 }
 
-fn emit_http_first_sse<E>(
-    tx: &tokio::sync::mpsc::UnboundedSender<Result<bytes::Bytes, E>>,
+async fn emit_http_first_sse(
+    forward: &SseForward,
     stages: &serde_json::Value,
     output_frame: Option<&mut OutputFrameProducer>,
-) -> bool {
+) -> HandOff {
     let comment = bytes::Bytes::from(format!(": router-stages {stages}\n\n"));
     info!(%stages, "http proxy stages");
-    match output_frame {
-        Some(output_frame) => output_frame.send(tx, comment, false),
-        None => tx.send(Ok(comment)).is_ok(),
-    }
+    forward.send_with_output(comment, output_frame, false).await
 }
 
 struct LoadTrackedBody {
     inner: Pin<
         Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, axum::Error>> + Send + 'static>,
     >,
+    // Fields drop in declaration order. Let the SSE body observe the live
+    // sender on disconnect before cancellation can close it.
+    producer_abort: AbortProducerOnDrop,
     load: RequestLoadGuard,
     /// gRPC and Completion streams report the frame containing model output.
     /// Other HTTP streams retain their first-frame behavior.
     output_frame: Option<OutputFrameConsumer>,
-    producer_abort: Option<tokio::task::AbortHandle>,
+}
+
+struct AbortProducerOnDrop(Option<tokio::task::AbortHandle>);
+
+impl Drop for AbortProducerOnDrop {
+    fn drop(&mut self) {
+        if let Some(abort) = self.0.take() {
+            abort.abort();
+        }
+    }
 }
 
 struct RequestLoadState {
@@ -263,12 +472,6 @@ impl Drop for RequestLoadGuard {
     }
 }
 
-impl LoadTrackedBody {
-    fn release(&mut self) {
-        self.load.release();
-    }
-}
-
 impl futures_util::Stream for LoadTrackedBody {
     type Item = Result<bytes::Bytes, axum::Error>;
 
@@ -284,19 +487,10 @@ impl futures_util::Stream for LoadTrackedBody {
             }
         }
         if matches!(item, Poll::Ready(None)) {
-            self.release();
-            self.producer_abort.take();
+            self.load.release();
+            self.producer_abort.0.take();
         }
         item
-    }
-}
-
-impl Drop for LoadTrackedBody {
-    fn drop(&mut self) {
-        if let Some(abort) = self.producer_abort.take() {
-            abort.abort();
-        }
-        self.release();
     }
 }
 
@@ -343,7 +537,7 @@ fn hold_request_load_with_output_frame(
         inner: Box::pin(body.into_data_stream()),
         load,
         output_frame,
-        producer_abort,
+        producer_abort: AbortProducerOnDrop(producer_abort),
     };
     Response::from_parts(parts, Body::from_stream(stream))
 }
@@ -373,6 +567,8 @@ pub struct Router {
     worker_registry: Arc<WorkerRegistry>,
     policy_registry: Arc<PolicyRegistry>,
     client: Client,
+    /// Maximum time a single SSE hand-off can wait for downstream capacity.
+    sse_forward_stall_timeout: Duration,
     worker_startup_timeout_secs: u64,
     worker_startup_check_interval_secs: u64,
     intra_node_data_parallel_size: usize,
@@ -484,7 +680,9 @@ impl Router {
             && ctx.router_config.regular_history_support().is_ok();
         if kv_aware_completion_history {
             match pool_kind {
-                Some(_) => info!("Completion history enabled for eligible Regular requests"),
+                Some(_) => info!(
+                    "Completion history enabled for eligible Regular requests; every feasible worker needs a registered KV event source"
+                ),
                 None => info!("Completion history pending until a worker pool is resolved"),
             }
         }
@@ -876,6 +1074,9 @@ impl Router {
             worker_registry: ctx.worker_registry.clone(),
             policy_registry: ctx.policy_registry.clone(),
             client: ctx.client.clone(),
+            sse_forward_stall_timeout: Duration::from_secs(
+                ctx.router_config.sse_forward_stall_timeout_secs,
+            ),
             worker_startup_timeout_secs: ctx.router_config.worker_startup_timeout_secs,
             worker_startup_check_interval_secs: ctx
                 .router_config
@@ -1920,7 +2121,7 @@ impl Router {
                     affinity_key,
                 },
                 excluded_workers,
-                history.map(HistoryCapture::request),
+                history.map(|capture| &capture.request),
             )?;
             let worker = available.get(receipt.worker_index)?.clone();
             let attempt = history.zip(observation).map(|(capture, observation)| {
@@ -2241,7 +2442,7 @@ impl Router {
         if let Some(reason) = cache_read_fallback {
             RouterMetrics::record_kv_placement_lookup(reason);
         }
-        let history = history.and_then(|capture| capture.allow_cache_read(cache_read_fallback));
+        let history = history.filter(|_| cache_read_fallback.is_none());
         let history = history.as_ref();
 
         // One parse per request serves whichever key the policy uses: the
@@ -2964,7 +3165,8 @@ impl Router {
 
             let stream =
                 super::usage_stream::observe_sse_stream(res.bytes_stream(), kv_attempt, status);
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (forward, body_stream) =
+                sse_forward_channel(self.sse_forward_stall_timeout, worker_url, route);
             let (mut producer_output_frame, output_frame) = if completion_echo.is_some() {
                 let (producer, consumer) = output_frame_tracking();
                 (Some(producer), Some(consumer))
@@ -2990,11 +3192,13 @@ impl Router {
                                 let first_ms = t_send.elapsed().as_secs_f64() * 1000.0;
                                 if stages_on {
                                     let stages = http_stages_json(http_ttfb_ms, first_ms);
-                                    if !emit_http_first_sse(
-                                        &tx,
+                                    if emit_http_first_sse(
+                                        &forward,
                                         &stages,
                                         producer_output_frame.as_mut(),
-                                    ) && completion_echo.is_some()
+                                    )
+                                    .await
+                                        != HandOff::Sent
                                     {
                                         stream_succeeded = false;
                                         break;
@@ -3037,17 +3241,20 @@ impl Router {
                                         RouterMetrics::record_agent_aware_usage_filter_error();
                                         warn!(event = "token_fact_usage_filter_failed", error);
                                         stream_succeeded = false;
-                                        let _ = tx.send(Err(error.to_string()));
+                                        forward.fail(error.to_string());
                                         break;
                                     }
                                 },
                                 None => bytes,
                             };
-                            let sent = match producer_output_frame.as_mut() {
-                                Some(output_frame) => output_frame.send(&tx, outgoing, has_output),
-                                None => tx.send(Ok(outgoing)).is_ok(),
-                            };
-                            if !sent {
+                            let sent = forward
+                                .send_with_output(
+                                    outgoing,
+                                    producer_output_frame.as_mut(),
+                                    has_output,
+                                )
+                                .await;
+                            if sent != HandOff::Sent {
                                 stream_succeeded = false;
                                 break;
                             }
@@ -3060,23 +3267,24 @@ impl Router {
                         }
                         Err(e) => {
                             stream_succeeded = false;
-                            let _ = tx.send(Err(format!("Stream error: {}", e)));
+                            forward.fail(format!("Stream error: {}", e));
                             break;
                         }
                     }
                 }
-                if let Some(stripper) = usage_stripper.as_mut().filter(|_| stream_succeeded) {
-                    if let Some(tail) = stripper.finish() {
-                        let _ = tx.send(Ok(tail));
-                    }
+                if let Some(tail) = usage_stripper
+                    .as_mut()
+                    .filter(|_| stream_succeeded)
+                    .and_then(SseUsageStripper::finish)
+                {
+                    stream_succeeded = forward.send(tail).await == HandOff::Sent;
                 }
                 if let Some(completion) = &completion {
                     completion.finish_http_stream(stream_succeeded, stream_end);
                 }
             });
 
-            let stream = UnboundedReceiverStream::new(rx);
-            let body = Body::from_stream(stream);
+            let body = Body::from_stream(body_stream);
 
             let mut response = Response::new(body);
             *response.status_mut() = status;
@@ -3094,7 +3302,8 @@ impl Router {
             }
 
             let stream = res.bytes_stream();
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (forward, body_stream) =
+                sse_forward_channel(self.sse_forward_stall_timeout, worker_url, route);
             let completion = if status.is_success() {
                 program_completion
             } else {
@@ -3114,20 +3323,25 @@ impl Router {
                                 let first_ms = t_send.elapsed().as_secs_f64() * 1000.0;
                                 if stages_on {
                                     let stages = http_stages_json(http_ttfb_ms, first_ms);
-                                    emit_http_first_sse(&tx, &stages, None);
+                                    if emit_http_first_sse(&forward, &stages, None).await
+                                        != HandOff::Sent
+                                    {
+                                        stream_succeeded = false;
+                                        break;
+                                    }
                                 }
                             }
                             if let Some(completion) = &completion {
                                 completion.observe_sse_chunk(&bytes);
                             }
-                            if tx.send(Ok(bytes)).is_err() {
+                            if forward.send(bytes).await != HandOff::Sent {
                                 stream_succeeded = false;
                                 break;
                             }
                         }
                         Err(e) => {
                             stream_succeeded = false;
-                            let _ = tx.send(Err(format!("Stream error: {}", e)));
+                            forward.fail(format!("Stream error: {}", e));
                             break;
                         }
                     }
@@ -3137,8 +3351,7 @@ impl Router {
                 }
             });
 
-            let stream = UnboundedReceiverStream::new(rx);
-            let body = Body::from_stream(stream);
+            let body = Body::from_stream(body_stream);
 
             let mut response = Response::new(body);
             *response.status_mut() = status;
@@ -4294,6 +4507,7 @@ impl RouterTrait for Router {
         }
 
         // Send request
+        let mut streaming_producer = None;
         let response = match otel_http::send_client_request(
             request_builder,
             headers,
@@ -4415,10 +4629,11 @@ impl RouterTrait for Router {
                         kv_attempt,
                         status,
                     );
-                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    let (forward, body_stream) =
+                        sse_forward_channel(self.sse_forward_stall_timeout, worker.url(), path);
                     let completion = status.is_success().then_some(program_completion).flatten();
                     let stream_end = StreamEnd::for_http_route(path);
-                    tokio::spawn(async move {
+                    streaming_producer = Some(tokio::spawn(async move {
                         let mut stream = stream;
                         let mut stream_ok = true;
                         while let Some(chunk) = stream.next().await {
@@ -4427,14 +4642,14 @@ impl RouterTrait for Router {
                                     if let Some(completion) = &completion {
                                         completion.observe_sse_chunk(&bytes);
                                     }
-                                    if tx.send(Ok(bytes)).is_err() {
+                                    if forward.send(bytes).await != HandOff::Sent {
                                         stream_ok = false;
                                         break;
                                     }
                                 }
                                 Err(error) => {
                                     stream_ok = false;
-                                    let _ = tx.send(Err(format!("Stream error: {error}")));
+                                    forward.fail(format!("Stream error: {error}"));
                                     break;
                                 }
                             }
@@ -4442,9 +4657,9 @@ impl RouterTrait for Router {
                         if let Some(completion) = completion {
                             completion.finish_http_stream(stream_ok, stream_end);
                         }
-                    });
+                    }));
                     response_builder
-                        .body(Body::from_stream(UnboundedReceiverStream::new(rx)))
+                        .body(Body::from_stream(body_stream))
                         .unwrap_or_else(|error| {
                             (
                                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -4488,9 +4703,11 @@ impl RouterTrait for Router {
             RouterMetrics::record_request_error(path, "backend_error");
         }
         if load_tracked {
-            hold_request_load_until_body_done(
+            hold_request_load_with_output_frame(
                 response,
                 load.expect("tracked requests must own a load guard"),
+                streaming_producer,
+                None,
             )
         } else {
             response
@@ -4507,6 +4724,119 @@ mod tests {
     use crate::policies::{kv_aware_policy, KvAwareOps, KvAwarePolicy};
     use crate::routers::http::program_adapter::MAX_SSE_LINE_BYTES;
     use std::collections::HashMap;
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+
+    /// A delayed upstream and a continuously reading client may outlive the
+    /// per-hand-off budget. Only an individual wait for capacity may expire.
+    #[tokio::test]
+    async fn sse_forward_slow_reader_outlives_the_stall_budget() {
+        let budget = Duration::from_millis(500);
+        let (forward, mut body) = sse_forward_channel(budget, "worker", "/slow");
+        let start = tokio::time::Instant::now();
+        tokio::time::sleep(budget + Duration::from_millis(100)).await;
+        for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
+            assert_eq!(
+                forward.send(bytes::Bytes::from_static(b"a")).await,
+                HandOff::Sent
+            );
+        }
+        let producer = async move {
+            for _ in 0..24 {
+                assert_eq!(
+                    forward.send(bytes::Bytes::from_static(b"b")).await,
+                    HandOff::Sent
+                );
+            }
+        };
+        let consumer = async move {
+            let mut received = Vec::new();
+            while let Some(chunk) = body.next().await {
+                received.extend_from_slice(&chunk.expect("a reading client was timed out"));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            received
+        };
+        let (_, received) = tokio::join!(producer, consumer);
+        assert!(start.elapsed() > budget * 2);
+        assert_eq!(
+            received,
+            [vec![b'a'; SSE_FORWARD_QUEUE_CHUNKS], vec![b'b'; 24]].concat()
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_forward_distinguishes_disconnect_from_stall() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        let (forward, body) = sse_forward_channel(Duration::from_millis(50), "worker", "/stall");
+        for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
+            assert_eq!(
+                forward.send(bytes::Bytes::from_static(b"a")).await,
+                HandOff::Sent
+            );
+        }
+        assert_eq!(
+            forward.send(bytes::Bytes::from_static(b"b")).await,
+            HandOff::StallTimeout
+        );
+        drop(forward);
+        let frames: Vec<_> = body.collect().await;
+        assert_eq!(frames.len(), SSE_FORWARD_QUEUE_CHUNKS + 1);
+        assert!(frames[..SSE_FORWARD_QUEUE_CHUNKS].iter().all(Result::is_ok));
+        assert!(frames
+            .last()
+            .unwrap()
+            .as_ref()
+            .unwrap_err()
+            .contains("hand-off timeout"));
+
+        let (forward, body) = sse_forward_channel(Duration::from_secs(5), "worker", "/gone");
+        drop(body);
+        assert_eq!(
+            forward.send(bytes::Bytes::from_static(b"a")).await,
+            HandOff::ClientGone
+        );
+        assert!(forward.state.take_error().is_none());
+        let rendered = handle.render();
+        assert!(rendered.contains(
+            "vllm_router_sse_forward_stops_total{route=\"other\",reason=\"client_gone\"} 1\n"
+        ));
+        assert!(rendered.contains(
+            "vllm_router_sse_forward_stops_total{route=\"other\",reason=\"stall_timeout\"} 1\n"
+        ));
+    }
+
+    #[tokio::test]
+    async fn sse_forward_timeout_does_not_publish_output_marker() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        let (forward, body) = sse_forward_channel(Duration::from_millis(50), "worker", "/output");
+        for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
+            assert_eq!(
+                forward.send(bytes::Bytes::from_static(b"metadata")).await,
+                HandOff::Sent
+            );
+        }
+        let (mut producer, _consumer) = output_frame_tracking();
+        assert_eq!(
+            forward
+                .send_with_output(
+                    bytes::Bytes::from_static(b"output"),
+                    Some(&mut producer),
+                    true
+                )
+                .await,
+            HandOff::StallTimeout
+        );
+        assert_eq!(producer.first_output_frame_index(), 0);
+        // The queue is still full when the response is dropped after a stall.
+        drop(Response::new(Body::from_stream(body)).into_body());
+        let rendered = handle.render();
+        assert!(rendered.contains("reason=\"stall_timeout\"} 1\n"));
+        assert!(!rendered.contains("reason=\"client_gone\""));
+    }
 
     const NO_KV_INPUT: QualifiedKvInput<'static> = QualifiedKvInput {
         tokens: KvRequestTokens::Shared(None),
@@ -4814,17 +5144,9 @@ mod tests {
         }
         let pool = crate::backend::classify_worker_urls(&router.get_worker_urls()).unwrap();
         assert_eq!(pool, Some(crate::backend::WorkerPoolKind::Http));
-        let history = KvAwareHistoryHook::capture(
-            router.kv_aware_completion_history,
-            pool,
-            &request,
-            model_id,
-            || policy.clone(),
-            || workers.clone(),
-        )
-        .unwrap()
-        .allow_cache_read(prepare_completion_route(&request, None).cache_read_fallback)
-        .unwrap();
+        assert!(prepare_completion_route(&request, None)
+            .cache_read_fallback
+            .is_none());
         let inputs = prepare_completion_direct_inputs(&request, &workers).unwrap();
         assert!(
             router
@@ -4838,12 +5160,16 @@ mod tests {
         };
         let slots = kv.slot_manager().unwrap();
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-        // Test both candidates' exact tie before allowing the production picker to break it.
-        for (excluded, expected) in [
-            (std::slice::from_ref(&urls[1]), Some(&urls[0])),
-            (std::slice::from_ref(&urls[0]), Some(&urls[1])),
-            (&[][..], None),
-        ] {
+        let select = |excluded: &[String], expected: Option<&String>| {
+            let history = KvAwareHistoryHook::capture(
+                router.kv_aware_completion_history,
+                pool,
+                &request,
+                model_id,
+                || policy.clone(),
+                || workers.clone(),
+            )
+            .unwrap();
             let (SelectedWorker { worker, kv_receipt }, attempt) =
                 metrics::with_local_recorder(&recorder, || {
                     router.select_worker_for_model(
@@ -4865,7 +5191,12 @@ mod tests {
                 assert_eq!(worker.url(), expected);
             }
             let (receipt, prediction) = kv_receipt.unwrap();
-            assert!(attempt.is_none() && prediction.is_none());
+            if attempt.is_some() {
+                assert_eq!(worker.url(), urls[0]);
+                assert_eq!(prediction.as_ref().unwrap().cached_tokens(), Some(0));
+            } else {
+                assert!(prediction.is_none());
+            }
             assert_eq!(receipt.new_prefill_tokens, 33);
             assert_eq!(receipt.decision.cost, 33.0);
             let components = receipt.decision.components;
@@ -4890,17 +5221,48 @@ mod tests {
                     LoadSample::default()
                 );
             }
-        }
+            attempt
+        };
+        let assert_decisions = |reason: &str, count: u64| {
+            let metrics = recorder.handle().render();
+            assert!(
+                metrics.lines().any(|line| {
+                    line.starts_with("vllm_router_history_decisions_total{")
+                        && line.contains("phase=\"regular_history\"")
+                        && line.contains(&format!("reason=\"{reason}\""))
+                        && line.ends_with(&format!(" {count}"))
+                }),
+                "{metrics}"
+            );
+        };
+        // Check both candidates separately, then let the production picker break the tie.
+        assert!(select(&urls[1..], Some(&urls[0])).is_none());
+        assert!(select(&urls[..1], Some(&urls[1])).is_none());
+        assert!(select(&[], None).is_none());
+        assert_decisions("missing_evidence", 3);
+
+        // Give only A a confirmed zero and a matching, generated-output observation.
+        let a = router.worker_registry.get_by_url(&urls[0]).unwrap();
+        register_history_target(kv, &a, kv.target_for_worker(a.as_ref()), "model", 16);
+        let mut output = select(&urls[1..], Some(&urls[0]))
+            .unwrap()
+            .for_http_response(
+                "/v1/completions",
+                false,
+                StatusCode::OK,
+                &HeaderMap::new(),
+                false,
+            )
+            .unwrap();
+        assert!(output.observe_body(br#"{"choices":[{"text":"ok"}]}"#));
+        output.commit();
+        assert_eq!(kv.observed_completion_prefix(a.as_ref(), &[42; 33]), 32);
+        assert_decisions("no_tie", 1);
+
+        // B still lacks a source: the tie stays ordinary regardless of the random pick.
+        let _ = select(&[], None);
+        assert_decisions("missing_evidence", 4);
         let metrics = recorder.handle().render();
-        assert!(
-            metrics.lines().any(
-                |line| line.starts_with("vllm_router_history_decisions_total{")
-                    && line.contains("phase=\"regular_history\"")
-                    && line.contains("reason=\"missing_evidence\"")
-                    && line.ends_with(" 3")
-            ),
-            "{metrics}"
-        );
         assert!(
             !metrics.contains("reason=\"override\"")
                 && !metrics.contains("outcome=\"history_hint\"")
@@ -8363,6 +8725,9 @@ mod tests {
             intra_node_data_parallel_size: 1,
             api_key: None,
             client: Client::new(),
+            sse_forward_stall_timeout: Duration::from_secs(
+                crate::config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
+            ),
             retry_config: RetryConfig::default(),
             circuit_breaker_config: CircuitBreakerConfig::default(),
             health_config: HealthConfig::default(),
@@ -8399,6 +8764,9 @@ mod tests {
             intra_node_data_parallel_size: 1,
             api_key: None,
             client: Client::new(),
+            sse_forward_stall_timeout: Duration::from_secs(
+                crate::config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
+            ),
             retry_config: RetryConfig::default(),
             circuit_breaker_config: CircuitBreakerConfig::default(),
             health_config: HealthConfig::default(),
@@ -9292,20 +9660,23 @@ mod tests {
         };
         let load = admitted_kv_load(worker.clone(), manager.clone(), target.clone());
         let (mut producer, consumer) = crate::backend::stream_output::output_frame_tracking();
-        let (tx, rx) =
-            tokio::sync::mpsc::unbounded_channel::<Result<bytes::Bytes, std::io::Error>>();
-        assert!(emit_http_first_sse(
-            &tx,
-            &serde_json::json!({}),
-            Some(&mut producer)
-        ));
-        assert!(producer.send(
-            &tx,
-            bytes::Bytes::from_static(b"data: {\"choices\":[{\"text\":\"output\"}]}\n\n"),
-            true
-        ));
+        let (forward, body_stream) =
+            sse_forward_channel(Duration::from_secs(5), worker.url(), "/v1/completions");
+        assert_eq!(
+            emit_http_first_sse(&forward, &serde_json::json!({}), Some(&mut producer)).await,
+            HandOff::Sent
+        );
+        assert!(
+            producer
+                .send_bounded(
+                    &forward.tx,
+                    bytes::Bytes::from_static(b"data: {\"choices\":[{\"text\":\"output\"}]}\n\n"),
+                    true
+                )
+                .await
+        );
         let response = hold_request_load_with_output_frame(
-            Response::new(Body::from_stream(UnboundedReceiverStream::new(rx))),
+            Response::new(Body::from_stream(body_stream)),
             load,
             None,
             Some(consumer),
@@ -9330,6 +9701,80 @@ mod tests {
         assert_eq!(worker.load(), 1);
         drop(body);
         assert_eq!(worker.load(), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_load_tracked_sse_response_records_client_gone_once() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        let fixture = completion_response_fixture().await;
+        let metric =
+            "vllm_router_sse_forward_stops_total{route=\"/v1/completions\",reason=\"client_gone\"}";
+        let disconnect_count = || {
+            handle
+                .render()
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix(metric)
+                        .map(|value| value.trim().parse::<u64>().unwrap())
+                })
+                .unwrap_or_default()
+        };
+
+        for disconnect in [false, true] {
+            let (tx, rx) =
+                tokio::sync::mpsc::unbounded_channel::<Result<bytes::Bytes, std::io::Error>>();
+            fixture
+                .responses
+                .send(Response::new(Body::from_stream(
+                    UnboundedReceiverStream::new(rx),
+                )))
+                .unwrap();
+            let raw =
+                bytes::Bytes::from_static(br#"{"model":"qwen3","prompt":"hello","stream":true}"#);
+            let request = serde_json::from_slice(&raw).unwrap();
+            let response = tokio::time::timeout(
+                Duration::from_secs(5),
+                fixture
+                    .router
+                    .route_completion_raw(None, Arc::new(request), raw, None),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = response.into_body().into_data_stream();
+            tx.send(Ok(bytes::Bytes::from_static(
+                b"data: {\"choices\":[{\"text\":\"first frame\"}]}\n\n",
+            )))
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+
+            if disconnect {
+                assert_eq!(fixture.worker.load(), 1);
+                // Keep the upstream stream open. The producer is waiting for
+                // input and cannot observe a failed send before it is aborted.
+                drop(body);
+                assert_eq!(fixture.worker.load(), 0);
+                assert_eq!(disconnect_count(), 1);
+                tokio::time::timeout(Duration::from_secs(5), tx.closed())
+                    .await
+                    .expect("dropping the response must cancel the upstream stream");
+                assert_eq!(disconnect_count(), 1);
+            } else {
+                drop(tx);
+                assert!(tokio::time::timeout(Duration::from_secs(5), body.next())
+                    .await
+                    .unwrap()
+                    .is_none());
+                drop(body);
+                assert_eq!(disconnect_count(), 0);
+            }
+        }
     }
 
     #[tokio::test]
@@ -10100,6 +10545,9 @@ mod tests {
             intra_node_data_parallel_size: 1,
             api_key: None,
             client: Client::new(),
+            sse_forward_stall_timeout: Duration::from_secs(
+                crate::config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
+            ),
             retry_config: RetryConfig::default(),
             circuit_breaker_config: CircuitBreakerConfig::default(),
             health_config: HealthConfig::default(),
@@ -10832,6 +11280,379 @@ mod tests {
         assert!(registry.revision() > revision_before_recovery);
 
         health_checker.shutdown().await;
+    }
+    #[tokio::test]
+    async fn streaming_response_pulls_from_the_worker_only_as_the_client_reads() {
+        use axum::routing::post;
+        use std::sync::atomic::AtomicUsize;
+
+        const CHUNK_BYTES: usize = 8 * 1024;
+        const CHUNKS: usize = 8192;
+
+        let produced = Arc::new(AtomicUsize::new(0));
+        let counter = produced.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            WorkerType::Regular,
+        ));
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let counter = counter.clone();
+                async move {
+                    let stream = futures_util::stream::iter(0..CHUNKS).map(move |_| {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'a'; CHUNK_BYTES]))
+                    });
+                    Response::new(Body::from_stream(stream))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut router = create_test_regular_router();
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        router.worker_registry.register(worker);
+        router.policy_registry =
+            Arc::new(PolicyRegistry::new(crate::config::PolicyConfig::KvAware {
+                router_temperature: 0.0,
+                kv_penalty_host: 0.8,
+                kv_penalty_external: 0.6,
+                kv_penalty_disk: 0.3,
+                static_kv_event_sources: Default::default(),
+            }));
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hello"}], "stream": true,
+        }))
+        .unwrap();
+
+        let response = router
+            .route_typed_request(None, &request, "/v1/chat/completions", None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Hold the response without reading a single byte of the body.
+        //
+        // The bar is "production stopped", not an absolute byte count. Loopback
+        // TCP buffers absorb whatever the host's sysctls allow (12-16 MiB per
+        // direction on some machines, ~1 MiB on others) before the queue becomes
+        // the only thing left, so an absolute threshold here would measure the
+        // kernel configuration instead of this bound. Waiting for a plateau and
+        // then requiring that the plateau is short of the whole response keeps the
+        // check meaningful on both: an unbounded hand-off drains all of it.
+        let mut last = produced.load(Ordering::Relaxed);
+        let mut stable = 0;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while stable < 5 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = produced.load(Ordering::Relaxed);
+            stable = if now == last { stable + 1 } else { 0 };
+            last = now;
+        }
+        assert!(last > 0, "the response never started streaming");
+        assert_eq!(
+            stable, 5,
+            "the router was still pulling from the worker while the client read nothing"
+        );
+        assert!(
+            last < CHUNKS,
+            "the router pulled all {} chunks of a {} byte response while the client read nothing",
+            CHUNKS,
+            CHUNKS * CHUNK_BYTES
+        );
+
+        // Reading the body still yields every byte the worker produced.
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.len(), CHUNKS * CHUNK_BYTES);
+        assert!(body.iter().all(|byte| *byte == b'a'));
+        server.abort();
+    }
+
+    /// A worker that hands over exactly one frame per queue slot and only then
+    /// fails its stream, so the forwarder reaches the error arm with every slot
+    /// occupied.
+    ///
+    /// `reached` fires when the forwarder polls the failing chunk, which it can
+    /// only do after every data hand-off that does not need a reader has
+    /// completed. `release` keeps the failure back until the test asks for it,
+    /// so the error always lands on a full queue.
+    struct FailingStreamWorker {
+        url: String,
+        worker: Arc<dyn Worker>,
+        reached: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    /// One frame per queue slot. Frames are kept small on purpose: a large
+    /// frame can be split across reads and would fill the queue before the
+    /// error is reached, turning these tests into plain back-pressure checks.
+    const FAILING_STREAM_CHUNK_BYTES: usize = 64;
+
+    async fn spawn_worker_that_fails_on_a_full_queue() -> FailingStreamWorker {
+        use axum::routing::post;
+
+        const CHUNKS: usize = SSE_FORWARD_QUEUE_CHUNKS;
+
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (handler_reached, handler_release) = (reached.clone(), release.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular));
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let reached = handler_reached.clone();
+                let release = handler_release.clone();
+                async move {
+                    let body = futures_util::stream::iter(0..CHUNKS)
+                        .map(|_| {
+                            Ok::<_, std::io::Error>(bytes::Bytes::from(vec![
+                                b'a';
+                                FAILING_STREAM_CHUNK_BYTES
+                            ]))
+                        })
+                        .chain(futures_util::stream::once(async move {
+                            reached.notify_one();
+                            release.notified().await;
+                            Err(std::io::Error::other("backend died mid-stream"))
+                        }));
+                    Response::new(Body::from_stream(body))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        FailingStreamWorker {
+            url,
+            worker,
+            reached,
+            release,
+            server,
+        }
+    }
+
+    /// Dispatches one streaming request at `worker` and returns the response
+    /// with the body still unread.
+    async fn stalled_stream_response(worker: &FailingStreamWorker) -> Response {
+        let router = create_test_regular_router();
+
+        // Admission: the dispatch owns a guard on the worker, and this path
+        // releases it when the forwarding task ends — not when the body is
+        // dropped, so keep the body alive through the cleanup check.
+        worker.worker.increment_load();
+        let response = router
+            .send_typed_request(
+                &serde_json::json!({"model": "test", "messages": [], "stream": true}),
+                TypedDispatch {
+                    headers: None,
+                    route: "/v1/chat/completions",
+                    worker_url: &worker.url,
+                    is_stream: true,
+                    completion: None,
+                    load: RequestLoadGuard::new(Some(worker.worker.clone()), None),
+                    prepared: None,
+                    history: None,
+                    request_body: None,
+                },
+                None,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            worker.worker.load(),
+            1,
+            "the request was never accounted for"
+        );
+        response
+    }
+
+    /// A worker that fails mid-stream must not keep the request accounted for
+    /// just because the client stopped reading.
+    #[tokio::test]
+    async fn worker_error_with_a_stalled_client_reaches_the_client() {
+        let worker = spawn_worker_that_fails_on_a_full_queue().await;
+        let response = stalled_stream_response(&worker).await;
+
+        tokio::time::timeout(Duration::from_secs(10), worker.reached.notified())
+            .await
+            .expect("the forwarder never reached the failing chunk");
+        // The client has read nothing and the queue is full. Release the failure
+        // and wait for the forwarder to finish before touching the body: reading
+        // first would free slots, and an implementation that drops the error on a
+        // full queue would then deliver it through the freed slot and pass.
+        assert_eq!(
+            worker.worker.load(),
+            1,
+            "the live producer must hold worker load"
+        );
+        worker.release.notify_one();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while worker.worker.load() != 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            worker.worker.load(),
+            0,
+            "the forwarder never finished after the worker failed"
+        );
+
+        let mut frames = response.into_body().into_data_stream();
+        let mut delivered = 0;
+        let terminal = loop {
+            match tokio::time::timeout(Duration::from_secs(5), frames.next()).await {
+                Ok(Some(Ok(_))) => delivered += 1,
+                Ok(Some(Err(error))) => break Some(error.to_string()),
+                Ok(None) => break None,
+                Err(_) => panic!("the body neither produced a frame nor ended"),
+            }
+        };
+
+        assert_eq!(
+            delivered, SSE_FORWARD_QUEUE_CHUNKS,
+            "queued frames were lost"
+        );
+        let error = terminal.expect("the body ended cleanly after the worker failed mid-stream");
+        // reqwest wraps the worker's own message ("error decoding response
+        // body"), so what is asserted here is the forwarder's error, not the
+        // text the mock backend returned.
+        assert!(
+            error.contains("Stream error"),
+            "the body ended with something other than the forwarder's error: {error}"
+        );
+
+        worker.server.abort();
+    }
+
+    /// A full queue starts a timer for the pending hand-off. Expiry releases
+    /// worker load even though the forwarder cannot poll the upstream body.
+    #[tokio::test]
+    async fn stalled_client_is_cut_off_at_the_hand_off_timeout() {
+        assert_stalled_client_is_cut_off(false).await;
+    }
+
+    #[tokio::test]
+    async fn transparent_stalled_client_releases_worker_at_the_hand_off_timeout() {
+        assert_stalled_client_is_cut_off(true).await;
+    }
+
+    async fn assert_stalled_client_is_cut_off(transparent: bool) {
+        use axum::routing::post;
+
+        const CHUNKS: usize = SSE_FORWARD_QUEUE_CHUNKS * 2;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular));
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move {
+                // More frames than the queue holds, then a body that stays open
+                // long past the deadline without producing anything.
+                let body = futures_util::stream::iter(0..CHUNKS)
+                    .map(|_| {
+                        Ok::<_, std::io::Error>(bytes::Bytes::from(vec![
+                            b'a';
+                            FAILING_STREAM_CHUNK_BYTES
+                        ]))
+                    })
+                    .chain(futures_util::stream::once(async {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        Ok(bytes::Bytes::from_static(b"\n\n"))
+                    }));
+                Response::new(Body::from_stream(body))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut router = create_test_regular_router();
+        router.client = Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        router.sse_forward_stall_timeout = Duration::from_secs(1);
+
+        let response = if transparent {
+            router.program_scheduler = Some(Arc::new(ProgramScheduler::new(
+                ProgramSchedulerConfig::default(),
+            )));
+            router.worker_registry = Arc::new(WorkerRegistry::new());
+            router.worker_registry.register(worker.clone());
+            router.policy_registry = Arc::new(PolicyRegistry::new(
+                crate::config::PolicyConfig::PowerOfTwo {
+                    load_check_interval_secs: 60,
+                },
+            ));
+            router
+                .route_transparent(
+                    None,
+                    "/v1/chat/completions",
+                    &Method::POST,
+                    serde_json::json!({"model": "test", "messages": [], "stream": true,
+                        "vllm_xargs": {"agentic_context": {"program_id": "stalled", "expected_resume": true}}}),
+                )
+                .await
+        } else {
+            worker.increment_load();
+            router
+                .send_typed_request(
+                    &serde_json::json!({"model": "test", "messages": [], "stream": true}),
+                    TypedDispatch {
+                        headers: None,
+                        route: "/v1/chat/completions",
+                        worker_url: &url,
+                        is_stream: true,
+                        completion: None,
+                        load: RequestLoadGuard::new(Some(worker.clone()), None),
+                        prepared: None,
+                        history: None,
+                        request_body: None,
+                    },
+                    None,
+                )
+                .await
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(worker.load(), 1, "the request was never accounted for");
+
+        // Keep the body unread while waiting for the producer to release load.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while worker.load() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the stalled producer did not release its load");
+        assert_eq!(
+            worker.load(),
+            0,
+            "a client that never reads kept the worker counted past the hand-off timeout"
+        );
+
+        // The body still reports the failure instead of ending cleanly.
+        let mut frames = response.into_body().into_data_stream();
+        let mut delivered = 0;
+        let terminal = loop {
+            match tokio::time::timeout(Duration::from_secs(5), frames.next()).await {
+                Ok(Some(Ok(_))) => delivered += 1,
+                Ok(Some(Err(error))) => break Some(error.to_string()),
+                Ok(None) => break None,
+                Err(_) => panic!("the body neither produced a frame nor ended"),
+            }
+        };
+        assert_eq!(
+            delivered, SSE_FORWARD_QUEUE_CHUNKS,
+            "the frames the queue already held were lost"
+        );
+        let error = terminal.expect("the body ended cleanly after the hand-off timeout");
+        assert!(
+            error.contains("hand-off timeout"),
+            "the body ended with something other than the hand-off timeout error: {error}"
+        );
+
+        server.abort();
     }
 
     #[tokio::test]
