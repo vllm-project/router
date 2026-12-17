@@ -249,7 +249,12 @@ mod tests {
     }
 
     impl Tokenizer for CountingTokenizer {
-        fn encode(&self, text: &str, special: bool) -> vllm_tokenizer::Result<Vec<u32>> {
+        fn encode_with(
+            &self,
+            text: &str,
+            special: bool,
+            _: vllm_tokenizer::AddedTokens,
+        ) -> vllm_tokenizer::Result<Vec<u32>> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             if text == "fail" {
                 return Err(TokenizerError::Backend {

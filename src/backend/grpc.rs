@@ -20,8 +20,8 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use super::convert::{
-    chat_to_generate_request, limit_to_prefill, proto_struct_to_json, requires_worker_output_text,
-    set_kv_transfer_params,
+    chat_to_generate_request, finish_transfer_object, limit_to_prefill,
+    requires_worker_output_text, set_kv_transfer_params,
 };
 use super::detect::{grpc_connect_uri, parse_dp_rank};
 use super::frontend::{PreparedRequest, ResponseShape};
@@ -364,9 +364,16 @@ impl GrpcEngineBackend {
             warn!(%engine_request_id, "prefill Generate finished aborted");
             return Err((StatusCode::BAD_GATEWAY, "grpc Generate: prefill aborted").into_response());
         }
-        Ok(finish
-            .and_then(|finish| finish.kv_transfer_params)
-            .map(|params| proto_struct_to_json(&params)))
+        Ok(finish.and_then(|finish| {
+            let present =
+                finish.kv_transfer_params_json.is_some() || finish.kv_transfer_params.is_some();
+            present.then(|| {
+                serde_json::Value::Object(finish_transfer_object(
+                    finish.kv_transfer_params_json.as_deref(),
+                    finish.kv_transfer_params.as_ref(),
+                ))
+            })
+        }))
     }
 
     pub(crate) async fn dispatch_prepared(

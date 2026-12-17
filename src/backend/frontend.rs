@@ -18,7 +18,9 @@ use super::preprocess::{
     FrontendHandle, TokenizeOut, TokenizerCache,
 };
 pub use super::vllm_frontend::{MediaModality, MediaPartSource};
-use crate::protocols::spec::{ChatCompletionRequest, CompletionRequest};
+use crate::protocols::spec::{
+    ChatCompletionRequest, ChatMessage, CompletionRequest, UserMessageContent,
+};
 use crate::tokenizer::{TokenizerCacheConfig, TokenizerCacheStats};
 
 /// Client-facing response shape. The internal pipeline is always chat-shaped;

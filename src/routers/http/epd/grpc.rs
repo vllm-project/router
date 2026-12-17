@@ -1,28 +1,28 @@
-//! EXPERIMENTAL: E→PD over gRPC, against the vLLM worker contract proposed
-//! alongside this router (placeholder ranges in `PromptInfo`, metadata-only
-//! `PreprocessedMediaFeatures`, `MediaItem.marker_offset`). In E→P→D, "PD"
-//! below is P; D gets the same media and prompt without `ec_transfer_params`.
+//! EXPERIMENTAL: E→PD over gRPC, against vLLM's token-level handoff
+//! (`ResponseOptions.prompt_media`, `PromptInfo.media`). In E→P→D, "PD" below
+//! is P; D gets the same media and prompt without `ec_transfer_params`.
 //!
 //! Each encoder gets a prompt of bare placeholder markers, one per item, and
-//! returns where each item expanded (`PromptInfo.mm_placeholders`) plus its
-//! `ec_transfer_params`. Images landing on one encoder share a call; audio and
-//! video stay singleton. Splicing those ranges into PD's marker prompt gives
-//! PD's exact prompt for KV-aware selection and admission. Without Mooncake
-//! the stage runs before selection; Mooncake needs the consumer's address
-//! first, so it still runs after selection and routes on the marker prompt.
+//! returns one feature per item (`PromptInfo.media`: range in the expanded
+//! prompt, and the CPU-side kwargs bytes) plus its `ec_transfer_params`.
+//! Images landing on one encoder share a call; audio and video stay
+//! singleton. Splicing those ranges into PD's marker prompt gives PD's exact
+//! prompt for KV-aware selection and admission. Without Mooncake the stage
+//! runs before selection; Mooncake needs the consumer's address first, so it
+//! still runs after selection and routes on the marker prompt.
 //!
-//! PD gets, per item in placeholder order:
-//! - a metadata-only feature at its expanded range when the encoder published
-//!   placeholder metadata: PD skips preprocessing and loads the embedding
-//!   from the EC connector;
-//! - otherwise the raw media at its marker (`marker_offset`). PD preprocesses
-//!   it; if the encoder still reported the item, PD loads its embedding.
+//! When every item comes back with an expansion and kwargs, PD gets those
+//! features at the spliced offsets and loads the embeddings from the EC
+//! connector, so it does not preprocess the media. The kwargs bytes are
+//! forwarded as the encoder sent them. vLLM refuses raw media mixed with
+//! features, so one item the encoder did not publish sends every item raw
+//! and PD preprocesses them all. The published items still carry
+//! `ec_transfer_params`.
 //!
 //! Item identity is the engine's: only a caller's uuid is forwarded, and the
-//! encoder-cache key comes from the encoder's placeholder. A raw item without
-//! uuid rehashes to the same key on PD because both see the same bytes and
-//! options. An encoder that rejects the request fails it as the encoder's
-//! verdict; an unreachable or failing encoder leaves its items to PD.
+//! encoder-cache key comes from the encoder's feature. An encoder that
+//! rejects the request fails it as the encoder's verdict; an unreachable or
+//! failing encoder leaves its items to PD.
 
 use super::*;
 use crate::backend::frontend::{EngineFrontend, MediaModality, MediaPartSource, PreparedRequest};
@@ -41,7 +41,7 @@ pub(in crate::routers::http) struct EncoderStageFailure;
 struct Item {
     message_index: usize,
     content_index: usize,
-    /// The part as the worker takes it raw: source, caller uuid, detail.
+    /// The part as the worker takes it raw: source and caller uuid.
     raw: pb::MediaItem,
     transfer_id: String,
 }
@@ -61,8 +61,9 @@ struct Published {
     /// The item's expansion, when the encoder's ranges tile its prompt.
     tokens: Option<Vec<u32>>,
     is_embed: Vec<bool>,
-    /// Placeholder metadata, flattened; `None` means PD must preprocess.
-    metadata: Option<Map<String, Value>>,
+    /// The encoder's CPU-side kwargs, forwarded unchanged. `None` means the
+    /// worker has to preprocess.
+    kwargs: Option<Vec<u8>>,
 }
 
 /// One encoder call's outcome for its items, in call order. `None` items were
@@ -285,17 +286,43 @@ fn media_modality(modality: pb::Modality) -> MediaModality {
     }
 }
 
-type MediaOptions = (Option<prost_types::Struct>, Option<prost_types::Struct>);
-
-/// `mm_processor_kwargs` and `media_io_kwargs`, which E and PD must share:
-/// they change preprocessing and so the engine's item hash. PD gets them
-/// from the request itself.
-fn request_options(request: &ChatCompletionRequest) -> Result<MediaOptions, EpdError> {
-    let option = |key| {
-        crate::backend::convert::other_struct(request, key)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))
+/// `media_io_kwargs` for the encoder. Only `video.fps` can be expressed.
+/// `mm_processor_kwargs`, `video.num_frames`, and per-item options have no
+/// field on this proto, so they are rejected rather than dropped.
+fn request_options(
+    request: &ChatCompletionRequest,
+) -> Result<Option<prost_types::Struct>, EpdError> {
+    if request
+        .other
+        .get("mm_processor_kwargs")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "mm_processor_kwargs is not supported by gRPC EPD".into(),
+        ));
+    }
+    let Some(value) = request.other.get("media_io_kwargs") else {
+        return Ok(None);
     };
-    Ok((option("mm_processor_kwargs")?, option("media_io_kwargs")?))
+    if value.is_null() {
+        return Ok(None);
+    }
+    let video = value.get("video");
+    let fps_only = value.as_object().is_some_and(|object| object.len() == 1)
+        && video.is_some_and(|video| {
+            video
+                .as_object()
+                .is_some_and(|video| video.len() == 1 && video.contains_key("fps"))
+        });
+    if !fps_only {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "gRPC EPD media_io_kwargs accepts only video.fps".into(),
+        ));
+    }
+    crate::backend::convert::other_struct(request, "media_io_kwargs")
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
 /// Media parts in request order. Only a caller's uuid is forwarded.
@@ -359,6 +386,16 @@ fn collect_items(body: &Value) -> Result<Vec<Item>, EpdError> {
                 }
                 _ => continue,
             };
+            if part
+                .pointer("/image_url/detail")
+                .and_then(Value::as_str)
+                .is_some_and(|detail| detail != "auto")
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "image_url.detail is not supported by gRPC EPD".into(),
+                ));
+            }
             items.push(Item {
                 message_index,
                 content_index,
@@ -370,10 +407,6 @@ fn collect_items(body: &Value) -> Result<Vec<Item>, EpdError> {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string(),
-                    detail: part
-                        .pointer("/image_url/detail")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
                     ..Default::default()
                 },
                 transfer_id: Uuid::new_v4().simple().to_string(),
@@ -455,7 +488,7 @@ fn encoder_request<'a>(
     ids: Vec<u32>,
     items: impl Iterator<Item = &'a Item>,
     consumer_addr: Option<&str>,
-    (mm_processor_kwargs, media_io_kwargs): &MediaOptions,
+    media_io_kwargs: &Option<prost_types::Struct>,
 ) -> Result<pb::GenerateRequest, EpdError> {
     let items: Vec<&Item> = items.collect();
     let mut generate = pb::GenerateRequest {
@@ -463,10 +496,10 @@ fn encoder_request<'a>(
         model: request.model.clone().unwrap_or_default(),
         prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds { ids })),
         media: items.iter().map(|item| item.raw.clone()).collect(),
-        mm_processor_kwargs: mm_processor_kwargs.clone(),
         media_io_kwargs: media_io_kwargs.clone(),
         response: Some(pb::ResponseOptions {
             prompt_token_ids: true,
+            prompt_media: true,
             ..Default::default()
         }),
         stopping: Some(pb::StoppingCriteria {
@@ -504,65 +537,74 @@ fn encoder_request<'a>(
     Ok(generate)
 }
 
-/// Split one encoder reply over its `items` items. Placeholder ranges come in
-/// item order; an item whose key the encoder did not report is left to PD.
+/// Split one encoder reply over its `items` items. Features come back in
+/// `PromptInfo.media`, one per item, ordered by offset after sorting. An item
+/// whose kwargs the encoder omitted cannot skip preprocessing.
 fn split_reply(reply: &pb::GenerateResponse, items: usize) -> Result<GroupOutcome, String> {
     let prompt = reply
         .prompt_info
         .as_ref()
         .ok_or("encoder response has no prompt info")?;
-    let mut spans: Vec<&pb::PromptPlaceholder> = prompt.mm_placeholders.iter().collect();
-    spans.sort_by_key(|span| span.offset);
+    let mut spans: Vec<&pb::PreprocessedMediaFeatures> = Vec::with_capacity(prompt.media.len());
+    for item in &prompt.media {
+        match &item.source {
+            Some(pb::media_item::Source::Features(feature)) => spans.push(feature),
+            _ => return Err("encoder media item is not a feature".into()),
+        }
+    }
+    spans.sort_by_key(|feature| feature.offset);
     if spans.len() != items {
         return Err(format!(
-            "encoder returned {} placeholder ranges for {items} items",
+            "encoder returned {} media features for {items} items",
             spans.len()
         ));
     }
     // A marker-only prompt expands into exactly its items' ranges.
     let mut cursor = 0u64;
-    let tiles = spans.iter().all(|span| {
-        let starts_here = span.offset == cursor && span.length > 0;
-        cursor = span.offset.saturating_add(span.length);
+    let tiles = spans.iter().all(|feature| {
+        let starts_here = feature.offset == cursor && feature.length > 0;
+        cursor = feature.offset.saturating_add(feature.length);
         starts_here
     }) && cursor == prompt.token_ids.len() as u64;
-    let params = match reply
+    let params = reply
         .outputs
         .as_ref()
         .and_then(|outputs| outputs.finish_info.as_ref())
-        .and_then(|finish| finish.ec_transfer_params.as_ref())
-        .map(crate::backend::convert::proto_struct_to_json)
-    {
-        Some(Value::Object(params)) => params,
-        _ => Map::new(),
-    };
+        .map(|finish| {
+            crate::backend::convert::finish_transfer_object(
+                finish.ec_transfer_params_json.as_deref(),
+                finish.ec_transfer_params.as_ref(),
+            )
+        })
+        .unwrap_or_default();
     let published = spans
         .iter()
-        .map(|span| {
-            let identifier = if span.identifier.is_empty() {
-                span.mm_hash.clone()
+        .map(|feature| {
+            let identifier = if feature.identifier.is_empty() {
+                feature.mm_hash.clone().unwrap_or_default()
             } else {
-                span.identifier.clone()
+                feature.identifier.clone()
             };
-            let reported = params.get(&identifier)?;
-            let metadata = reported
-                .get("metadata")
-                .and_then(Value::as_object)
-                .filter(|metadata| !metadata.is_empty())
-                .and_then(|metadata| flatten_metadata(metadata).ok());
+            if identifier.is_empty() {
+                return None;
+            }
+            let tokens = if tiles {
+                let start = feature.offset as usize;
+                let end = start + feature.length as usize;
+                prompt.token_ids.get(start..end).map(|ids| ids.to_vec())
+            } else {
+                None
+            };
             Some(Published {
-                tokens: tiles.then(|| {
-                    let start = span.offset as usize;
-                    prompt.token_ids[start..start + span.length as usize].to_vec()
-                }),
-                is_embed: span.is_embed.clone(),
-                mm_hash: if span.mm_hash.is_empty() {
-                    identifier.clone()
-                } else {
-                    span.mm_hash.clone()
-                },
+                tokens,
+                is_embed: feature.is_embed.clone(),
+                mm_hash: feature
+                    .mm_hash
+                    .clone()
+                    .filter(|hash| !hash.is_empty())
+                    .unwrap_or_else(|| identifier.clone()),
                 identifier,
-                metadata,
+                kwargs: feature.kwargs.clone(),
             })
         })
         .collect();
@@ -623,10 +665,10 @@ struct Assembled {
     featured: usize,
 }
 
-/// PD's request. An item with metadata and a known expansion becomes that
-/// expansion plus a metadata-only feature; the rest stay raw at their marker.
-/// `positions` is `None` when PD's markers could not be located, and the
-/// worker then expands every raw item itself.
+/// PD's request. Every item with kwargs and a known expansion becomes that
+/// expansion plus the encoder's kwargs. vLLM rejects raw media mixed with
+/// features, so any item that cannot be featured sends every item raw.
+/// `positions` is `None` when PD's markers could not be located.
 fn assemble(
     prompt: &[u32],
     items: &[Item],
@@ -635,25 +677,12 @@ fn assemble(
     outcomes: &[Option<Published>],
     handles: Map<String, Value>,
 ) -> Assembled {
-    let mut featured: Vec<bool> = outcomes
-        .iter()
-        .map(|outcome| {
-            positions.is_some()
-                && outcome.as_ref().is_some_and(|published| {
-                    published.tokens.is_some() && published.metadata.is_some()
-                })
-        })
-        .collect();
-    // The worker places mixed raw items at a single marker token only.
-    let raw_need_one_token = featured.iter().any(|&f| f)
-        && featured
-            .iter()
-            .zip(markers)
-            .any(|(&featured, marker)| !featured && marker.len() != 1);
-    if raw_need_one_token {
-        featured.fill(false);
-    }
-    let mixed = featured.iter().any(|&f| f);
+    let all_featured = positions.is_some()
+        && outcomes.iter().all(|outcome| {
+            outcome
+                .as_ref()
+                .is_some_and(|published| published.tokens.is_some() && published.kwargs.is_some())
+        });
 
     let mut assembled = Assembled::default();
     let mut ec_items = Vec::new();
@@ -676,71 +705,69 @@ fn assemble(
         assembled.ec_transfer_params = Some(Value::Object(used_handles));
     }
 
-    let Some(positions) = positions else {
+    let routing_known = outcomes.iter().all(|outcome| {
+        outcome
+            .as_ref()
+            .is_some_and(|published| published.tokens.is_some())
+    });
+    if !all_featured {
         assembled.media = items.iter().map(|item| item.raw.clone()).collect();
+        if routing_known {
+            if let Some(positions) = positions {
+                let mut routing = Vec::with_capacity(prompt.len());
+                let mut cursor = 0;
+                for (index, marker) in markers.iter().enumerate() {
+                    let at = positions[index];
+                    routing.extend_from_slice(&prompt[cursor..at]);
+                    let tokens = outcomes[index]
+                        .as_ref()
+                        .and_then(|published| published.tokens.as_deref())
+                        .expect("routing_known items expand");
+                    routing.extend_from_slice(tokens);
+                    cursor = at + marker.len();
+                }
+                routing.extend_from_slice(&prompt[cursor..]);
+                assembled.routing_token_ids = Some(routing.into());
+            }
+        }
         return assembled;
-    };
+    }
+
+    let positions = positions.expect("featured items were placed");
     let mut dispatch = Vec::with_capacity(prompt.len());
     let mut routing = Vec::with_capacity(prompt.len());
-    let mut routing_known = true;
     let mut cursor = 0;
     for (index, item) in items.iter().enumerate() {
         let (at, marker) = (positions[index], &markers[index]);
         dispatch.extend_from_slice(&prompt[cursor..at]);
         routing.extend_from_slice(&prompt[cursor..at]);
         cursor = at + marker.len();
-        let published = outcomes[index].as_ref();
-        match published.and_then(|published| published.tokens.as_deref()) {
-            Some(tokens) => routing.extend_from_slice(tokens),
-            None => {
-                routing_known = false;
-                routing.extend_from_slice(marker);
-            }
-        }
-        if featured[index] {
-            let published = published.expect("featured items are published");
-            let tokens = published.tokens.as_deref().expect("featured items expand");
-            let metadata = published
-                .metadata
-                .as_ref()
-                .expect("featured items have metadata");
-            assembled.media.push(pb::MediaItem {
-                modality: item.raw.modality,
-                source: Some(pb::media_item::Source::Features(
-                    pb::PreprocessedMediaFeatures {
-                        kwargs: None,
-                        identifier: published.identifier.clone(),
-                        offset: dispatch.len() as u64,
-                        length: tokens.len() as u64,
-                        mm_hash: Some(published.mm_hash.clone()),
-                        is_embed: published.is_embed.clone(),
-                        metadata: crate::backend::convert::json_to_proto_struct(&Value::Object(
-                            metadata.clone(),
-                        ))
-                        .ok(),
-                        tensors: Default::default(),
-                    },
-                )),
-                ..Default::default()
-            });
-            dispatch.extend_from_slice(tokens);
-            assembled.featured += 1;
-        } else {
-            assembled.media.push(pb::MediaItem {
-                marker_offset: mixed.then_some(dispatch.len() as u64),
-                ..item.raw.clone()
-            });
-            dispatch.extend_from_slice(marker);
-        }
+        let published = outcomes[index]
+            .as_ref()
+            .expect("featured items are published");
+        let tokens = published.tokens.as_deref().expect("featured items expand");
+        routing.extend_from_slice(tokens);
+        assembled.media.push(pb::MediaItem {
+            modality: item.raw.modality,
+            source: Some(pb::media_item::Source::Features(
+                pb::PreprocessedMediaFeatures {
+                    kwargs: published.kwargs.clone(),
+                    identifier: published.identifier.clone(),
+                    offset: dispatch.len() as u64,
+                    length: tokens.len() as u64,
+                    mm_hash: Some(published.mm_hash.clone()),
+                    is_embed: published.is_embed.clone(),
+                },
+            )),
+            ..Default::default()
+        });
+        dispatch.extend_from_slice(tokens);
+        assembled.featured += 1;
     }
     dispatch.extend_from_slice(&prompt[cursor..]);
     routing.extend_from_slice(&prompt[cursor..]);
-    if mixed {
-        assembled.prompt_token_ids = Some(dispatch.into());
-    }
-    if routing_known {
-        assembled.routing_token_ids = Some(routing.into());
-    }
+    assembled.prompt_token_ids = Some(dispatch.into());
+    assembled.routing_token_ids = Some(routing.into());
     assembled
 }
 

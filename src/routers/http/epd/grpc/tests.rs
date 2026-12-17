@@ -20,13 +20,13 @@ fn item(modality: pb::Modality, uuid: &str) -> Item {
     }
 }
 
-fn published(id: &str, tokens: Option<Vec<u32>>, metadata: Option<Value>) -> Option<Published> {
+fn published(id: &str, tokens: Option<Vec<u32>>, kwargs: Option<&[u8]>) -> Option<Published> {
     Some(Published {
         identifier: id.into(),
         mm_hash: format!("h-{id}"),
         tokens,
         is_embed: Vec::new(),
-        metadata: metadata.map(|metadata| metadata.as_object().unwrap().clone()),
+        kwargs: kwargs.map(|kwargs| kwargs.to_vec()),
     })
 }
 
@@ -42,7 +42,7 @@ fn items_forward_only_caller_uuids_and_reject_embeds() {
     let body = json!({"messages": [
         {"role": "system", "content": "be brief"},
         {"role": "user", "content": [
-            {"type": "image_url", "image_url": {"url": "http://x/a.png", "detail": "low"}},
+            {"type": "image_url", "image_url": {"url": "http://x/a.png"}},
             {"type": "text", "text": "and"},
             {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "ogg"}},
             {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AA"}, "uuid": "vid"},
@@ -57,8 +57,14 @@ fn items_forward_only_caller_uuids_and_reject_embeds() {
             .collect::<Vec<_>>(),
         ["", "", "vid"]
     );
-    assert_eq!(items[0].raw.detail.as_deref(), Some("low"));
     assert_eq!((items[0].message_index, items[0].content_index), (1, 0));
+    let detailed = json!({"messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "http://x/a.png", "detail": "low"}}
+    ]}]});
+    assert_eq!(
+        collect_items(&detailed).unwrap_err().0,
+        StatusCode::BAD_REQUEST
+    );
     assert_eq!(items[1].modality(), pb::Modality::Audio);
     assert!(matches!(
         &items[1].raw.source,
@@ -159,18 +165,28 @@ fn markers_fill_per_modality_lanes_left_to_right() {
     }
 }
 
-fn reply(token_ids: Vec<u32>, spans: &[(&str, u64, u64)], params: Value) -> pb::GenerateResponse {
+fn reply(
+    token_ids: Vec<u32>,
+    spans: &[(&str, u64, u64, Option<Vec<u8>>)],
+    params: Value,
+) -> pb::GenerateResponse {
     pb::GenerateResponse {
         prompt_info: Some(pb::PromptInfo {
             token_ids,
-            mm_placeholders: spans
+            media: spans
                 .iter()
-                .map(|(id, offset, length)| pb::PromptPlaceholder {
+                .map(|(id, offset, length, kwargs)| pb::MediaItem {
                     modality: pb::Modality::Image as i32,
-                    mm_hash: format!("h-{id}"),
-                    offset: *offset,
-                    length: *length,
-                    identifier: (*id).into(),
+                    source: Some(pb::media_item::Source::Features(
+                        pb::PreprocessedMediaFeatures {
+                            kwargs: kwargs.clone(),
+                            identifier: (*id).into(),
+                            offset: *offset,
+                            length: *length,
+                            mm_hash: Some(format!("h-{id}")),
+                            ..Default::default()
+                        },
+                    )),
                     ..Default::default()
                 })
                 .collect(),
@@ -189,45 +205,44 @@ fn reply(token_ids: Vec<u32>, spans: &[(&str, u64, u64)], params: Value) -> pb::
 #[test]
 fn encoder_reply_splits_by_placeholder_ranges() {
     let params = json!({
-        "a": {"metadata": {"image_grid_thw": [[1, 2, 4]]}, "item_indices": [0]},
-        "b": {"metadata": {}, "item_indices": [1]},
+        "a": {"item_indices": [0]},
+        "b": {"item_indices": [1]},
     });
-    // Out-of-order ranges are sorted; "c" was never reported.
+    let grid = Some(b"grid".to_vec());
+    // Out-of-order ranges are sorted. "c" has no kwargs, so it cannot skip
+    // preprocessing.
     let response = reply(
         vec![1, 1, 1, 1, 1, 1, 1],
-        &[("b", 2, 3), ("a", 0, 2), ("c", 5, 2)],
+        &[
+            ("b", 2, 3, grid.clone()),
+            ("a", 0, 2, grid.clone()),
+            ("c", 5, 2, None),
+        ],
         params,
     );
     let (items, handles) = split_reply(&response, 3).unwrap();
-    assert_eq!(
-        items[0],
-        published(
-            "a",
-            Some(vec![1, 1]),
-            Some(json!({"image_grid_thw": [1, 2, 4]}))
-        )
-    );
-    assert_eq!(items[1], published("b", Some(vec![1, 1, 1]), None));
-    assert_eq!(items[2], None);
+    assert_eq!(items[0], published("a", Some(vec![1, 1]), Some(b"grid")));
+    assert_eq!(items[1], published("b", Some(vec![1, 1, 1]), Some(b"grid")));
+    assert_eq!(items[2], published("c", Some(vec![1, 1]), None));
     assert_eq!(handles.len(), 2);
 
     // Ranges that do not tile the prompt give no expansion, only the report.
     let gap = reply(
         vec![1, 1, 9, 1],
-        &[("a", 0, 2), ("b", 3, 1)],
+        &[("a", 0, 2, grid.clone()), ("b", 3, 1, grid)],
         json!({"a": {}, "b": {}}),
     );
     let (items, _) = split_reply(&gap, 2).unwrap();
     assert!(items.iter().all(|p| p.as_ref().unwrap().tokens.is_none()));
 
-    let short = reply(vec![1], &[("a", 0, 1)], json!({}));
+    let short = reply(vec![1], &[("a", 0, 1, Some(b"grid".to_vec()))], json!({}));
     assert!(split_reply(&short, 2)
         .unwrap_err()
-        .contains("1 placeholder ranges for 2"));
+        .contains("1 media features for 2"));
 }
 
 #[test]
-fn featured_items_splice_and_raw_items_shift_to_their_marker() {
+fn featured_items_splice_the_expanded_prompt() {
     // [text, image a, text, video v, text, image b]
     let prompt = [50, IMAGE, 51, VIDEO, 52, IMAGE];
     let items = [
@@ -237,12 +252,10 @@ fn featured_items_splice_and_raw_items_shift_to_their_marker() {
     ];
     let markers = [vec![IMAGE], vec![VIDEO], vec![IMAGE]];
     let positions = marker_positions(&prompt, &markers).unwrap();
-    let grid = Some(json!({"image_grid_thw": [1, 2, 2]}));
     let outcomes = [
-        published("a", Some(vec![IMAGE; 4]), grid.clone()),
-        // Reported without metadata: raw, but PD still loads it.
-        published("v", Some(vec![60, VIDEO, VIDEO, 61]), None),
-        published("b", Some(vec![IMAGE; 2]), grid.clone()),
+        published("a", Some(vec![IMAGE; 4]), Some(b"grid-a")),
+        published("v", Some(vec![60, VIDEO, VIDEO, 61]), Some(b"grid-v")),
+        published("b", Some(vec![IMAGE; 2]), Some(b"grid-b")),
     ];
     let handles = json!({"a": {"peer": 1}, "v": {"peer": 2}, "b": {"peer": 3}, "x": {}});
     let assembled = assemble(
@@ -253,26 +266,22 @@ fn featured_items_splice_and_raw_items_shift_to_their_marker() {
         &outcomes,
         handles.as_object().unwrap().clone(),
     );
-    assert_eq!(
-        assembled.prompt_token_ids.as_deref().unwrap(),
-        [50, IMAGE, IMAGE, IMAGE, IMAGE, 51, VIDEO, 52, IMAGE, IMAGE]
-    );
-    assert_eq!(
-        assembled.routing_token_ids.as_deref().unwrap(),
-        [50, IMAGE, IMAGE, IMAGE, IMAGE, 51, 60, VIDEO, VIDEO, 61, 52, IMAGE, IMAGE]
-    );
+    let expanded = [
+        50, IMAGE, IMAGE, IMAGE, IMAGE, 51, 60, VIDEO, VIDEO, 61, 52, IMAGE, IMAGE,
+    ];
+    assert_eq!(assembled.prompt_token_ids.as_deref().unwrap(), expanded);
+    assert_eq!(assembled.routing_token_ids.as_deref().unwrap(), expanded);
     let a = features(&assembled.media[0]);
-    assert_eq!((a.offset, a.length, a.kwargs.is_none()), (1, 4, true));
+    assert_eq!((a.offset, a.length), (1, 4));
+    assert_eq!(a.kwargs.as_deref(), Some(b"grid-a".as_slice()));
     assert_eq!(a.mm_hash.as_deref(), Some("h-a"));
+    assert_eq!(features(&assembled.media[1]).offset, 6);
     assert_eq!(
-        crate::backend::convert::proto_struct_to_json(a.metadata.as_ref().unwrap()),
-        json!({"image_grid_thw": [1, 2, 2]})
+        features(&assembled.media[1]).kwargs.as_deref(),
+        Some(b"grid-v".as_slice())
     );
-    // The raw video sits at its marker in the dispatched prompt.
-    assert_eq!(assembled.media[1].marker_offset, Some(6));
-    assert_eq!(assembled.media[1].uuid, "v");
-    assert_eq!(features(&assembled.media[2]).offset, 8);
-    assert_eq!((assembled.reported, assembled.featured), (3, 2));
+    assert_eq!(features(&assembled.media[2]).offset, 11);
+    assert_eq!((assembled.reported, assembled.featured), (3, 3));
     let params = assembled.ec_transfer_params.unwrap();
     assert_eq!(
         params["ec_items"],
@@ -285,6 +294,28 @@ fn featured_items_splice_and_raw_items_shift_to_their_marker() {
     assert_eq!(params["v"], json!({"peer": 2}));
     assert!(params.get("x").is_none());
     assert_eq!(assembled.used_transfer_ids, ["t-a", "t-v", "t-b"]);
+
+    // One item without kwargs cannot sit beside features, so every item is raw.
+    let mixed = [
+        published("a", Some(vec![IMAGE; 4]), Some(b"grid-a")),
+        published("v", Some(vec![60, VIDEO, VIDEO, 61]), None),
+        published("b", Some(vec![IMAGE; 2]), Some(b"grid-b")),
+    ];
+    let assembled = assemble(
+        &prompt,
+        &items,
+        &markers,
+        Some(&positions),
+        &mixed,
+        Map::new(),
+    );
+    assert_eq!(assembled.featured, 0);
+    assert!(assembled.prompt_token_ids.is_none());
+    assert_eq!(assembled.routing_token_ids.as_deref().unwrap(), expanded);
+    assert!(assembled
+        .media
+        .iter()
+        .all(|media| matches!(media.source, Some(pb::media_item::Source::Url(_)))));
 }
 
 #[test]
@@ -295,8 +326,7 @@ fn failed_items_stay_raw_without_transfer_and_hide_the_exact_prompt() {
         item(pb::Modality::Image, "b"),
     ];
     let markers = [vec![IMAGE], vec![IMAGE]];
-    let grid = Some(json!({"image_grid_thw": [1, 2, 2]}));
-    let outcomes = [published("a", Some(vec![IMAGE; 4]), grid), None];
+    let outcomes = [published("a", Some(vec![IMAGE; 4]), Some(b"grid")), None];
     let assembled = assemble(
         &prompt,
         &items,
@@ -305,12 +335,12 @@ fn failed_items_stay_raw_without_transfer_and_hide_the_exact_prompt() {
         &outcomes,
         Map::new(),
     );
-    assert_eq!(
-        assembled.prompt_token_ids.as_deref().unwrap(),
-        [50, IMAGE, IMAGE, IMAGE, IMAGE, IMAGE]
-    );
+    assert!(assembled.prompt_token_ids.is_none());
     assert!(assembled.routing_token_ids.is_none());
-    assert_eq!(assembled.media[1].marker_offset, Some(5));
+    assert!(assembled
+        .media
+        .iter()
+        .all(|media| matches!(media.source, Some(pb::media_item::Source::Url(_)))));
     assert_eq!(
         assembled.ec_transfer_params.unwrap()["ec_items"],
         json!([{"mm_hash": "a", "transfer_id": "t-a"}])
@@ -329,17 +359,16 @@ fn failed_items_stay_raw_without_transfer_and_hide_the_exact_prompt() {
     assert!(nothing
         .media
         .iter()
-        .all(|media| media.marker_offset.is_none()));
+        .all(|media| matches!(media.source, Some(pb::media_item::Source::Url(_)))));
 }
 
 #[test]
 fn unplaceable_raw_items_send_every_item_raw() {
-    let grid = Some(json!({"image_grid_thw": [1, 2, 2]}));
     let items = [
         item(pb::Modality::Image, "a"),
         item(pb::Modality::Video, "v"),
     ];
-    let outcomes = [published("a", Some(vec![IMAGE; 4]), grid.clone()), None];
+    let outcomes = [published("a", Some(vec![IMAGE; 4]), Some(b"grid")), None];
     // A raw item behind a two-token marker cannot ride next to features.
     let markers = [vec![IMAGE], vec![8, 9]];
     let assembled = assemble(
@@ -355,7 +384,7 @@ fn unplaceable_raw_items_send_every_item_raw() {
     assert!(assembled
         .media
         .iter()
-        .all(|media| media.marker_offset.is_none()));
+        .all(|media| matches!(media.source, Some(pb::media_item::Source::Url(_)))));
     assert_eq!(assembled.reported, 1);
 
     // Markers missing from PD's prompt: raw, but the reports still go.
@@ -398,7 +427,7 @@ impl Inference for MockEncoder {
             return Err(tonic::Status::invalid_argument("token ids required"));
         };
         let mut token_ids = Vec::new();
-        let mut spans = Vec::new();
+        let mut media_out = Vec::new();
         let mut params = Map::new();
         for (index, (marker, media)) in prompt.ids.iter().zip(&request.media).enumerate() {
             let identifier = if media.uuid.is_empty() {
@@ -409,12 +438,18 @@ impl Inference for MockEncoder {
             } else {
                 media.uuid.clone()
             };
-            spans.push(pb::PromptPlaceholder {
+            media_out.push(pb::MediaItem {
                 modality: media.modality,
-                mm_hash: format!("mm-{identifier}"),
-                offset: token_ids.len() as u64,
-                length: EXPANSION as u64,
-                identifier: identifier.clone(),
+                source: Some(pb::media_item::Source::Features(
+                    pb::PreprocessedMediaFeatures {
+                        kwargs: Some(b"grid".to_vec()),
+                        identifier: identifier.clone(),
+                        offset: token_ids.len() as u64,
+                        length: EXPANSION as u64,
+                        mm_hash: Some(format!("mm-{identifier}")),
+                        ..Default::default()
+                    },
+                )),
                 ..Default::default()
             });
             token_ids.extend(std::iter::repeat_n(*marker, EXPANSION));
@@ -429,7 +464,7 @@ impl Inference for MockEncoder {
         Ok(tonic::Response::new(pb::GenerateResponse {
             prompt_info: Some(pb::PromptInfo {
                 token_ids,
-                mm_placeholders: spans,
+                media: media_out,
                 ..Default::default()
             }),
             outputs: Some(pb::SequenceOutput {
@@ -482,8 +517,7 @@ async fn prepared(prompt: Vec<u32>, body: Value) -> (EngineFrontend, PreparedReq
 fn chat() -> Value {
     json!({
         "model": "m",
-        "mm_processor_kwargs": {"max_pixels": 50176},
-        "media_io_kwargs": {"video": {"num_frames": 4}},
+        "media_io_kwargs": {"video": {"fps": 1.0}},
         "messages": [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": "http://x/a.png"}},
             {"type": "video_url", "video_url": {"url": "http://x/v.mp4"}, "uuid": "vid"},
@@ -527,10 +561,12 @@ async fn stage_sends_marker_prompts_and_pd_gets_metadata_only_features() {
     assert_eq!(ids.ids, [IMAGE, IMAGE]);
     assert!(images.media.iter().all(|media| media.uuid.is_empty()));
     assert_eq!(images.stopping.as_ref().unwrap().max_new_tokens, 1);
-    assert!(images.response.as_ref().unwrap().prompt_token_ids);
+    let response = images.response.as_ref().unwrap();
+    assert!(response.prompt_token_ids && response.prompt_media);
+    // A protobuf Struct stores numbers as doubles, so `1.0` comes back as `1`.
     assert_eq!(
-        crate::backend::convert::proto_struct_to_json(images.mm_processor_kwargs.as_ref().unwrap()),
-        json!({"max_pixels": 50176})
+        crate::backend::convert::proto_struct_to_json(images.media_io_kwargs.as_ref().unwrap()),
+        json!({"video": {"fps": 1}})
     );
     let video = seen.iter().find(|r| r.media.len() == 1).unwrap();
     assert_eq!(video.media[0].uuid, "vid");
@@ -575,8 +611,14 @@ async fn stage_sends_marker_prompts_and_pd_gets_metadata_only_features() {
         proto.prompt,
         Some(pb::generate_request::Prompt::TokenIds(ref ids)) if ids.ids == expected
     ));
-    assert!(proto.kv.unwrap().ec_transfer_params.is_some());
-    assert!(proto.mm_processor_kwargs.is_some());
+    assert!(matches!(
+        proto.kv.unwrap().ec_transfer_params_encoding,
+        Some(pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParamsJson(_))
+    ));
+    assert!(proto
+        .media
+        .iter()
+        .all(|item| matches!(item.source, Some(pb::media_item::Source::Features(_)))));
 }
 
 #[tokio::test]
@@ -587,13 +629,12 @@ async fn unavailable_encoders_leave_their_items_to_pd() {
     let (prepared, result) = run(vec![down, up]).await;
     assert!(result.unwrap().is_none());
     let media = prepared.media.as_ref().unwrap();
-    // a (index 0) and a' (index 2) land on the failed encoder 0.
-    assert_eq!(media.items[0].marker_offset, Some(1));
-    assert!(matches!(
-        media.items[1].source,
-        Some(pb::media_item::Source::Features(_))
-    ));
-    assert_eq!(media.items[2].marker_offset, Some(5));
+    // One failed encoder item sends every item raw. The video was published.
+    assert!(media.items.iter().all(|item| matches!(
+        item.source,
+        Some(pb::media_item::Source::Url(_)) | Some(pb::media_item::Source::DataUri(_))
+    )));
+    assert!(media.prompt_token_ids.is_none());
     assert!(media.routing_token_ids.is_none());
     let ec_items = &media.ec_transfer_params.as_ref().unwrap()["ec_items"];
     assert_eq!(ec_items.as_array().unwrap().len(), 1);
@@ -620,8 +661,10 @@ async fn unreachable_encoders_degrade_to_raw_media() {
     let media = prepared.media.as_ref().unwrap();
     assert!(media.ec_transfer_params.is_none());
     assert!(media.prompt_token_ids.is_none());
-    assert!(media.items.iter().all(|item| item.marker_offset.is_none()
-        && !matches!(item.source, Some(pb::media_item::Source::Features(_)))));
+    assert!(media
+        .items
+        .iter()
+        .all(|item| !matches!(item.source, Some(pb::media_item::Source::Features(_)))));
 }
 
 #[tokio::test]
@@ -665,12 +708,13 @@ async fn mooncake_pushes_to_the_selected_dp_rank() {
 
     let mut guard = encode("grpc://p:9000@1").await.unwrap().unwrap();
     guard.disarm();
-    let sent = seen.lock().unwrap()[0]
-        .kv
-        .clone()
-        .unwrap()
-        .ec_transfer_params;
-    let sent = crate::backend::convert::proto_struct_to_json(sent.as_ref().unwrap());
+    let sent = seen.lock().unwrap()[0].kv.clone().unwrap();
+    let Some(pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParamsJson(sent)) =
+        sent.ec_transfer_params_encoding
+    else {
+        panic!("encoder request carries ec transfer params as JSON");
+    };
+    let sent: Value = serde_json::from_str(&sent).unwrap();
     assert_eq!(sent["consumer_zmq"], "tcp://p:5001");
 
     // The unranked URL names no replica, so it has no control address.
