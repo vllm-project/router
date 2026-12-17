@@ -44,6 +44,7 @@ pub(super) struct WorkerLifecycle {
     // Retain the candidate across contradictory reports so a later refresh can re-admit it.
     pub(super) external_rank: Option<u32>,
     pub(super) external_rank_verified: bool,
+    pub(super) external_hash: Option<String>,
     pub(super) active: Arc<AtomicBool>,
     layout: bool,
     pub(super) state: Mutex<LifecycleState>,
@@ -128,12 +129,22 @@ impl WorkerLifecycle {
             .is_some_and(|rank| configs.len() == 1 && configs.contains_key(&rank))
     }
 
-    pub(super) fn index_rank(&self, local: u32) -> u32 {
-        if local == 0 && self.external_rank_verified {
-            self.external_rank.unwrap_or(local)
-        } else {
-            local
+    pub(super) fn external_hash_report<'a>(
+        &self,
+        configs: &'a EngineCacheConfigs,
+    ) -> Option<&'a str> {
+        configs
+            .get(&self.external_rank?)?
+            .prefix_caching_hash_algo
+            .as_deref()
+    }
+
+    pub(super) fn index_rank(&self, local: u32) -> Option<u32> {
+        if self.external_rank_verified {
+            // One publisher can credit only the endpoint's local slot zero.
+            return self.external_rank.filter(|_| local == 0 && self.layout);
         }
+        Some(local)
     }
 
     pub(super) fn new(
@@ -145,6 +156,7 @@ impl WorkerLifecycle {
             active,
             external_rank: None,
             external_rank_verified: false,
+            external_hash: None,
             layout,
             state: Mutex::new(LifecycleState {
                 revision: crate::kv_index::next_owner_incarnation(),
@@ -250,7 +262,9 @@ impl WorkerLifecycle {
     pub(super) fn refresh_due(&self) -> bool {
         let state = self.state.lock();
         state.checked.is_none_or(|checked| {
-            let interval = if state.hash_fence.is_active()
+            let interval = if self.external_rank.is_some() && !self.external_rank_verified {
+                CONTROL_TIMEOUT
+            } else if state.hash_fence.is_active()
                 || (state.info.is_some() && (!self.layout || self.trusted(&state)))
             {
                 REFRESH_INTERVAL
@@ -302,6 +316,8 @@ impl WorkerLifecycle {
                         .as_ref()
                         .is_none_or(|configs| {
                             self.reports_external_rank(configs) == self.external_rank_verified
+                                && self.external_hash_report(configs)
+                                    == self.external_hash.as_deref()
                         }) =>
             {
                 state.probe_failures = 0;
@@ -441,7 +457,7 @@ impl LayoutWorkerProvider {
 }
 
 impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
-    fn index_rank(&self, local: u32) -> u32 {
+    fn index_rank(&self, local: u32) -> Option<u32> {
         self.lifecycle.index_rank(local)
     }
 

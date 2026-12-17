@@ -30,8 +30,8 @@ use smallvec::SmallVec;
 /// source provider that produced the hit.
 pub trait TieredMatchProvider: Send + Sync {
     /// Resolve the index rank without changing the rank forwarded to the worker.
-    fn index_rank(&self, local: u32) -> u32 {
-        local
+    fn index_rank(&self, local: u32) -> Option<u32> {
+        Some(local)
     }
 
     /// Match the prompt using the provider's complete restore rules.

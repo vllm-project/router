@@ -3036,18 +3036,18 @@ impl KvAwareOps for KvAwarePolicy {
         info: Option<&WorkerKvInfo>,
         matches: Option<Arc<dyn TieredMatchProvider>>,
     ) {
+        let local = worker.dp_rank().unwrap_or(0) as u32;
+        let index_rank = matches
+            .as_ref()
+            .and_then(|provider| provider.index_rank(local));
+        let matches = matches.filter(|_| index_rank.is_some());
         let target = RoutableTarget {
             instance_id: Arc::from(
                 info.map(|info| info.instance_id.as_str())
                     .filter(|id| !id.is_empty())
                     .unwrap_or_else(|| worker.base_url()),
             ),
-            dp_rank: {
-                let local = worker.dp_rank().unwrap_or(0) as u32;
-                matches
-                    .as_ref()
-                    .map_or(local, |provider| provider.index_rank(local))
-            },
+            dp_rank: index_rank.unwrap_or(local),
         };
         match (info.and_then(|info| info.cache_key.clone()), matches) {
             (Some(cache_key), Some(matches)) => {

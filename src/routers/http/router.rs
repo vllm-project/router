@@ -3234,6 +3234,7 @@ impl Router {
     }
 
     pub async fn add_worker(&self, worker_url: &str) -> Result<String, String> {
+        let base = self.worker_base_url(worker_url);
         let mut urls = self.get_worker_urls();
         urls.push(worker_url.to_string());
         crate::backend::classify_worker_urls(&urls)?;
@@ -3265,7 +3266,7 @@ impl Router {
                 // would hinge on a sub-second wall-clock bound.
                 check_grpc_health_within(worker_url, budget.probe(Duration::from_secs(2))).await
             } else {
-                let health_url = format!("{}/health", worker_url);
+                let health_url = format!("{base}/health");
                 match worker_get(&client, &health_url, self.api_key.as_deref())
                     .timeout(budget.probe(health_timeout))
                     .send()
@@ -3300,10 +3301,8 @@ impl Router {
                                 continue;
                             }
                             if !kv_discovery_attempted {
-                                kv_info = self
-                                    .discover_kv_worker(worker_url)
-                                    .await
-                                    .map(|(info, _)| info);
+                                kv_info =
+                                    self.discover_kv_worker(&base).await.map(|(info, _)| info);
                                 kv_discovery_attempted = true;
                             }
                             info!("Added worker: {}", dp_url);
@@ -5339,7 +5338,7 @@ mod tests {
         use serde_json::json;
 
         let topic = "kv/router";
-        for empty_start in [false, true] {
+        for (empty_start, pinned) in [(false, false), (true, false), (false, true), (true, true)] {
             let publisher = NativePublisher::new();
             let sources = publisher.sources(3, topic);
             let layout = plain_native_layout("router-dense", 3, 8, topic);
@@ -5368,6 +5367,7 @@ mod tests {
                                 "kv_block_size": 8
                             }))
                             .into_response(),
+                            "/metrics" if pinned => r#"vllm:cache_config_info{engine="3",prefix_caching_hash_algo="sha256_cbor"} 1"#.into_response(),
                             "/kv_event_sources" => Json(sources).into_response(),
                             "/kv_routing_capabilities" => Json(layout).into_response(),
                             _ => StatusCode::NOT_FOUND.into_response(),
@@ -5378,6 +5378,7 @@ mod tests {
             let worker = format!("http://{}", listener.local_addr().unwrap());
             let http_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let config = RouterConfig {
+                intra_node_data_parallel_size: if pinned { 2 } else { 1 },
                 api_key: Some("backend-key".to_owned()),
                 mooncake_store_events: Some("tcp://127.0.0.1:5556".into()),
                 policy: PolicyConfig::KvAware {
@@ -5394,14 +5395,31 @@ mod tests {
             let ctx = Arc::new(
                 crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
             );
+            let configured = if pinned {
+                format!("{worker}@0")
+            } else {
+                worker.clone()
+            };
             let urls = if empty_start {
                 vec![]
             } else {
-                vec![worker.clone()]
+                vec![configured.clone()]
             };
             let router = Router::new(urls, &ctx).await.unwrap();
             if empty_start {
-                router.add_worker(&worker).await.unwrap();
+                router.add_worker(&configured).await.unwrap();
+            }
+            if pinned {
+                let slot = ctx.worker_registry.get_by_url(&configured).unwrap();
+                assert_eq!(slot.dp_rank(), Some(0));
+                let policy = ctx.policy_registry.get_default_policy();
+                assert_eq!(
+                    kv_aware_policy(policy.as_ref())
+                        .unwrap()
+                        .target_for_worker(slot.as_ref())
+                        .dp_rank,
+                    3
+                );
             }
             let supervisor = router.kv_index_supervisor.as_ref().unwrap();
             assert_eq!(supervisor.mooncake_endpoint(), Some("tcp://127.0.0.1:5556"));

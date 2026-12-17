@@ -281,7 +281,11 @@ impl PdKvState {
                 let provider = registration
                     .and_then(|reg| reg.provider.as_ref())
                     .filter(|provider| {
-                        info.is_some_and(|info| info.ranks.contains(&provider.index_rank(local)))
+                        info.is_some_and(|info| {
+                            provider
+                                .index_rank(local)
+                                .is_some_and(|rank| info.ranks.contains(&rank))
+                        })
                     })
                     .cloned();
                 policy.register_worker(worker.as_ref(), info, provider);

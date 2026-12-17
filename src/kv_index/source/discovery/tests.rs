@@ -3184,14 +3184,14 @@ async fn external_dp_uses_the_only_reported_engine_for_local_zero() {
             .supervisor
             .match_provider_for_worker(&worker.url)
             .unwrap();
-        assert_eq!(provider.index_rank(0), expected);
-        assert_eq!(provider.index_rank(2), 2);
-        assert_eq!(provider.index_rank(3), 3);
+        assert_eq!(provider.index_rank(0), Some(expected));
+        assert_eq!(provider.index_rank(2), (expected != 3).then_some(2));
+        assert_eq!(provider.index_rank(3), (expected != 3).then_some(3));
     }
 }
 
 #[tokio::test]
-async fn fenced_rank_zero_must_not_alias_the_surviving_rank() {
+async fn rejected_rank_zero_must_not_alias_the_surviving_rank() {
     let worker = HashAdmissionWorker::start(
         2,
         concat!(
@@ -3210,7 +3210,7 @@ async fn fenced_rank_zero_must_not_alias_the_surviving_rank() {
         .supervisor
         .match_provider_for_worker(&worker.url)
         .unwrap();
-    assert_eq!(provider.index_rank(0), 0);
+    assert_eq!(provider.index_rank(0), Some(0));
 }
 
 #[tokio::test]
@@ -3225,7 +3225,7 @@ async fn external_dp_rebinds_local_zero_after_rank_change() {
         *worker.sources.lock() = serde_json::json!({rank.to_string(): source.clone()});
         assert_eq!(supervisor.on_worker_added(url).await.unwrap().ranks, [rank]);
         let provider = supervisor.match_provider_for_worker(url).unwrap();
-        assert_eq!(provider.index_rank(0), rank);
+        assert_eq!(provider.index_rank(0), Some(rank));
         assert!(supervisor.workers_have_cache_bindings([(url, 0)].into_iter()));
     }
     supervisor.on_worker_removed(url);
@@ -3247,6 +3247,7 @@ async fn external_dp_refresh_rechecks_ownership_even_with_unchanged_sources() {
             .match_provider_for_worker(url)
             .unwrap()
             .index_rank(0)
+            .unwrap()
     };
     assert_eq!(rank(), 0);
     let multiple = format!("{matching}\n{METRICS_ONLY}");
@@ -3265,15 +3266,46 @@ async fn external_dp_refresh_rechecks_ownership_even_with_unchanged_sources() {
         assert_eq!(changes.contains_key(url), previous != expected, "{report}");
         assert_eq!(rank(), expected, "{report}");
     }
-    // P/D refresh uses a separate entry point with the same admission rules.
-    *worker.metrics.lock() = matching;
-    supervisor.lifecycle_for_worker(url).state.lock().checked = None;
-    supervisor
-        .refresh_workers(
-            &HashSet::from([url.clone()]),
-            &HashSet::new(),
-            &HashSet::new(),
-        )
-        .await;
-    assert_eq!(rank(), 3);
+    // Exercise the P/D supervisor separately, including its refresh schedule.
+    supervisor.on_worker_removed(url);
+    let (pd, _signals) = KvIndexSupervisor::new_pd(reqwest::Client::new(), HashMap::new());
+    let bases = HashSet::from([url.clone()]);
+    for (report, expected) in [(&matching[..], 3), (METRICS_ONLY, 0), (&matching, 3)] {
+        *worker.metrics.lock() = report.to_owned();
+        let registrations = pd.refresh_workers(&bases, &HashSet::new(), &bases).await;
+        let provider = registrations[url].provider.as_ref().unwrap();
+        assert_eq!(provider.index_rank(0), Some(expected));
+        let lifecycle = pd.lifecycle_for_worker(url);
+        lifecycle.state.lock().checked =
+            Some(std::time::Instant::now() - super::lifecycle::CONTROL_TIMEOUT);
+        assert_eq!(lifecycle.refresh_due(), expected == 0);
+        lifecycle.state.lock().checked = None;
+    }
+}
+
+#[tokio::test]
+async fn external_dp_same_rank_hash_change_revokes_and_readmits() {
+    let matching = METRICS_ONLY.replace("engine=\"0\"", "engine=\"3\"");
+    let mismatch = matching.replace("sha256_cbor", "sha256");
+    let worker = HashAdmissionWorker::start(1, &mismatch).await;
+    let source = worker.sources.lock()["0"].clone();
+    *worker.sources.lock() = serde_json::json!({"3": source});
+    let url = worker.url.as_str();
+    let supervisor = &worker.supervisor;
+    assert!(supervisor
+        .on_worker_added(url)
+        .await
+        .unwrap()
+        .cache_key
+        .is_none());
+    for (metrics, eligible) in [(&matching, true), (&mismatch, false), (&matching, true)] {
+        *worker.metrics.lock() = metrics.clone();
+        supervisor.lifecycle_for_worker(url).state.lock().checked = None;
+        supervisor.refresh_discovered_workers().await;
+        assert_eq!(
+            supervisor.workers_have_cache_bindings([(url, 0)].into_iter()),
+            eligible
+        );
+        assert!(!supervisor.workers_have_cache_bindings([(url, 3)].into_iter()));
+    }
 }

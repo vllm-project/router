@@ -198,6 +198,7 @@ impl KvIndexSupervisor {
             .as_ref()
             .and_then(|old| old.state.lock().readmission_hash(report));
         let mut bindings = HashMap::new();
+        let publisher_rank = event_sources.first().map(|ev| ev.dp_rank);
         let reported_ranks = event_sources.len();
         let mut incompatible_ranks = 0;
         let mut incompatible_hash = None;
@@ -327,9 +328,9 @@ impl KvIndexSupervisor {
         // Publish the new registration while holding the source-owner lock.
         let active = Arc::new(AtomicBool::new(!load_only));
         let mut lifecycle = WorkerLifecycle::new(active.clone(), !load_only, descriptor);
-        // Do not infer a single-engine endpoint from surviving subscribers.
-        // Require the original publisher list and engine metrics to agree.
-        lifecycle.external_rank = event_sources.first().map(|ev| ev.dp_rank).filter(|rank| {
+        // Keep the original single publisher even if hash admission rejected it.
+        // A later metrics report can restore credit without a worker re-add.
+        lifecycle.external_rank = publisher_rank.filter(|rank| {
             *rank != 0
                 && sources.len() == 1
                 && !grpc
@@ -341,6 +342,20 @@ impl KvIndexSupervisor {
             .engine_cache_configs
             .as_ref()
             .is_some_and(|configs| lifecycle.reports_external_rank(configs));
+        lifecycle.external_hash = discovery
+            .engine_cache_configs
+            .as_ref()
+            .and_then(|configs| lifecycle.external_hash_report(configs))
+            .map(str::to_owned);
+        if let Some(rank) = lifecycle.external_rank {
+            debug!(
+                worker_url,
+                rank,
+                verified = lifecycle.external_rank_verified,
+                load_only,
+                "Evaluated external DP publisher for local rank zero"
+            );
+        }
         let lifecycle = Arc::new(lifecycle);
         if let Some(previous) = workers.remove(worker_url) {
             self.installed.retire_worker(previous);
