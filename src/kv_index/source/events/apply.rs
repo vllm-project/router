@@ -53,8 +53,6 @@ pub(super) enum EventKind {
 }
 
 impl EventKind {
-    const ALL: [Self; 3] = [Self::Stored, Self::Removed, Self::Cleared];
-
     fn label(self) -> &'static str {
         match self {
             Self::Stored => "stored",
@@ -274,7 +272,7 @@ impl SourceBinding {
                 return Self::fail(state, tx, &self.owner, rejection.cause);
             }
         };
-        let mut accepted = [0_u64; 3];
+        let (mut stored, mut removed, mut cleared) = (0, 0, 0);
         let mut duplicate_stores = 0;
         let mut unknown_removes = 0;
         let mut proved_root = false;
@@ -318,13 +316,21 @@ impl SourceBinding {
                     return Self::fail(state, tx, &self.owner, error);
                 }
             }
-            accepted[kind as usize] += 1;
-            if matches!(kind, EventKind::Cleared) {
-                state.bump_generation();
+            match kind {
+                EventKind::Stored => stored += 1,
+                EventKind::Removed => removed += 1,
+                EventKind::Cleared => {
+                    cleared += 1;
+                    state.bump_generation();
+                }
             }
         }
         // A later rejection invalidates the whole batch, including earlier writes.
-        for (kind, n) in EventKind::ALL.into_iter().zip(accepted) {
+        for (kind, n) in [
+            (EventKind::Stored, stored),
+            (EventKind::Removed, removed),
+            (EventKind::Cleared, cleared),
+        ] {
             if n > 0 {
                 RouterMetrics::record_kv_events(kind.label(), "ok", n);
             }

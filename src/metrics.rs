@@ -133,7 +133,7 @@ pub fn init_metrics() {
     );
     describe_counter!(
         "vllm_router_kv_index_requests_total",
-        "Completed placement lookups; a shared negative lookup is one operation"
+        "Completed index lookups by result, counting a shared miss once"
     );
     describe_histogram!(
         "vllm_router_kv_index_request_duration_seconds",
@@ -734,8 +734,7 @@ impl RouterMetrics {
     /// A shared probe that settles a miss counts once, regardless of rank count.
     pub(crate) fn record_kv_index_lookup(hit: bool, duration: Duration) {
         let result = if hit { "hit" } else { "miss" };
-        counter!("vllm_router_kv_index_requests_total", "op" => "lookup", "result" => result)
-            .increment(1);
+        counter!("vllm_router_kv_index_requests_total", "result" => result).increment(1);
         Self::record_kv_index_duration("lookup", duration);
     }
 

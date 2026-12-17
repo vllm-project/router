@@ -281,6 +281,9 @@ fn warnings_count_committed_events_and_preserve_device_replica_counts() {
     );
 
     let text = recorder.handle().render();
+    assert!(text.lines().any(|line| {
+        line == r#"vllm_router_kv_events_total{event_type="stored",status="capacity_exhausted"} 1"#
+    }));
     let mut warnings: Vec<_> = text
         .lines()
         .filter(|s| s.starts_with("vllm_router_kv_event_warnings_total{"))

@@ -5600,9 +5600,8 @@ mod tests {
             });
             let rendered = recorder.handle().render();
             let unevidenced = "vllm_router_kv_placement_lookups_total{result=\"unevidenced\"}";
-            let indexed_hits = r#"vllm_router_kv_index_requests_total{op="lookup",result="hit"}"#;
-            let indexed_misses =
-                r#"vllm_router_kv_index_requests_total{op="lookup",result="miss"}"#;
+            let indexed_hits = r#"vllm_router_kv_index_requests_total{result="hit"}"#;
+            let indexed_misses = r#"vllm_router_kv_index_requests_total{result="miss"}"#;
             if reserve_prefill {
                 assert!(rendered.contains(&format!("{unevidenced} 1")));
                 assert!(rendered.contains(&format!("{indexed_hits} 1")));

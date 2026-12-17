@@ -209,7 +209,7 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     drop(guard);
     let metrics = recorder.handle().render();
     for sample in [
-        r#"vllm_router_kv_index_requests_total{op="lookup",result="hit"} 1"#,
+        r#"vllm_router_kv_index_requests_total{result="hit"} 1"#,
         r#"vllm_router_kv_index_request_duration_seconds_count{op="lookup"} 1"#,
     ] {
         assert!(metrics.lines().any(|line| line == sample), "{metrics}");
