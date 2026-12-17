@@ -790,6 +790,13 @@ impl VllmPDRouter {
                 } else {
                     // READ mode: extract params from prefill response and inject remote_dp_size.
                     let mut params = prefill_response_json?.get("kv_transfer_params")?.clone();
+                    // Some producers omit the echo. D must use the ID sent to P.
+                    if self.static_moriio_read() {
+                        params
+                            .as_object_mut()?
+                            .entry("transfer_id")
+                            .or_insert_with(|| json!(transfer_id));
+                    }
                     params
                         .as_object_mut()?
                         .entry("remote_dp_size")
@@ -832,7 +839,7 @@ impl VllmPDRouter {
             && self.moriio_transfer_mode() == Some(MoriIOTransferMode::Read)
     }
 
-    fn handoff_error(&self, response: &Value) -> Option<&'static str> {
+    fn handoff_error(&self, response: &Value, transfer_id: Option<&str>) -> Option<&'static str> {
         if self.missing_mooncake_v2_handoff(response) {
             return Some("Prefill returned no valid Mooncake V2 KV handoff");
         }
@@ -840,8 +847,15 @@ impl VllmPDRouter {
             let kv = &response["kv_transfer_params"];
             // Without this flag D skips the READ even when block IDs are present.
             if kv["do_remote_prefill"] != true
-                || !kv["remote_block_ids"].is_array()
-                || kv["remote_engine_id"].as_str().is_none_or(str::is_empty)
+                || !kv["remote_block_ids"]
+                    .as_array()
+                    .is_some_and(|groups| !groups.is_empty() && Self::valid_block_groups(groups))
+                || kv
+                    .get("transfer_id")
+                    .is_some_and(|id| id.as_str() != transfer_id)
+                || kv["remote_engine_id"]
+                    .as_str()
+                    .is_none_or(|id| id.trim().is_empty())
             {
                 return Some("Prefill returned no valid MoRI-IO READ KV handoff");
             }
@@ -862,15 +876,18 @@ impl VllmPDRouter {
         (StatusCode::BAD_GATEWAY, message).into_response()
     }
 
+    fn valid_block_groups(groups: &[Value]) -> bool {
+        groups.iter().all(|group| {
+            group
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().all(Value::is_u64))
+        })
+    }
+
     fn valid_mooncake_v2_handoff(params: &Value) -> bool {
         let Some(groups) = params["remote_block_ids"].as_array() else {
             return false;
         };
-        let valid_groups = groups.iter().all(|group| {
-            group
-                .as_array()
-                .is_some_and(|blocks| blocks.iter().all(Value::is_u64))
-        });
         let has_peer_identity = ["remote_engine_id", "remote_request_id", "remote_host"]
             .into_iter()
             .all(|field| {
@@ -890,7 +907,7 @@ impl VllmPDRouter {
                 .is_some_and(|seconds| seconds >= 6);
 
         params["do_remote_prefill"].as_bool() == Some(true)
-            && valid_groups
+            && Self::valid_block_groups(groups)
             && has_peer_identity
             && valid_port
             && params["remote_num_prompt_tokens"].is_u64()
@@ -2778,7 +2795,7 @@ impl VllmPDRouter {
             }
         };
 
-        if let Some(message) = self.handoff_error(&prefill_response_json) {
+        if let Some(message) = self.handoff_error(&prefill_response_json, transfer_id.as_deref()) {
             return Ok(Self::invalid_handoff(
                 message,
                 &prefill_base_url,
@@ -3054,7 +3071,7 @@ impl VllmPDRouter {
             Some(kv) => json!({ "kv_transfer_params": kv }),
             None => json!({}),
         };
-        if let Some(message) = self.handoff_error(&prefill_response_json) {
+        if let Some(message) = self.handoff_error(&prefill_response_json, transfer_id.as_deref()) {
             attempt.release();
             return Self::invalid_handoff(message, &prefill_base_url, path, start_time);
         }
@@ -3374,7 +3391,8 @@ impl VllmPDRouter {
         // Only a failed leg can return early. Keep the unfinished client future
         // and its charge together, even after the caller drops the error body.
         let mut decode_fut = Box::pin(decode_fut);
-        let (prefill_result, early_decode) = if self.kv_connector == KvConnector::Mooncake {
+        let drain_on_failure = !self.use_discovery && self.can_overlap_with_metadata(path);
+        let (prefill_result, early_decode) = if drain_on_failure {
             let base = prefill_base_url.clone();
             let prefill_attempt = attempt.clone();
             let stop = self.stop_profiling(&base);
@@ -3416,7 +3434,7 @@ impl VllmPDRouter {
             }
         };
         let fail_prefill = async |decode| {
-            if self.kv_connector == KvConnector::Mooncake {
+            if drain_on_failure {
                 // Headers do not end a streaming Decode. Drain without buffering
                 // under the HTTP client's existing whole-request timeout.
                 let stop = self.stop_profiling(&decode_base_url);
@@ -3443,7 +3461,7 @@ impl VllmPDRouter {
             Ok(Some((status, _, bytes))) if status.is_success() => {
                 match serde_json::from_slice::<Value>(&bytes) {
                     Ok(json) => Some(json),
-                    Err(e) if self.kv_connector == KvConnector::Mooncake => {
+                    Err(e) if drain_on_failure => {
                         fail_prefill(decode_result).await;
                         return Err(PDRouterError::NetworkError {
                             message: format!("Failed to parse prefill response as JSON: {e}"),
@@ -6852,7 +6870,7 @@ mod tests {
             d: Arc<Semaphore>,
             entered: mpsc::UnboundedSender<&'static str>,
             discovered: bool,
-            mooncake_overlap: bool,
+            early_failure: bool,
         }
         async fn prefill(
             State(gates): State<Gates>,
@@ -6884,7 +6902,7 @@ mod tests {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let broken = body["prompt"] == "broken-stream";
-            if gates.mooncake_overlap && (body["prompt"] == "prefill-client-error" || broken) {
+            if gates.early_failure && (body["prompt"] == "prefill-client-error" || broken) {
                 // Emit headers and a frame before P fails. Keep the rest open.
                 use futures_util::StreamExt;
                 let first = futures_util::stream::once(async {
@@ -6901,8 +6919,8 @@ mod tests {
                 });
                 return Response::new(Body::from_stream(first.chain(last)));
             }
-            // Only Mooncake returns a failed leg while its peer is blocked.
-            if streaming || gates.mooncake_overlap {
+            // Static Mooncake and MoRI-IO WRITE return a failed leg while its peer is blocked.
+            if streaming || gates.early_failure {
                 gates.entered.send("D").unwrap();
                 gates.d.acquire().await.unwrap().forget();
             }
@@ -6926,6 +6944,7 @@ mod tests {
         for (discovered, concurrent, connector) in [
             (false, false, KvConnector::Mooncake),
             (false, true, KvConnector::Mooncake),
+            (false, true, KvConnector::MoriIO),
             (false, false, KvConnector::Nixl),
             (false, true, KvConnector::Nixl),
             (true, false, KvConnector::Nixl),
@@ -6934,13 +6953,15 @@ mod tests {
             (true, true, KvConnector::MoriIO),
         ] {
             let (entered, mut events) = mpsc::unbounded_channel();
-            let mooncake_overlap = concurrent && connector == KvConnector::Mooncake;
+            let early_failure = !discovered
+                && concurrent
+                && matches!(connector, KvConnector::Mooncake | KvConnector::MoriIO);
             let gates = Gates {
                 p: Arc::new(Semaphore::new(0)),
                 d: Arc::new(Semaphore::new(0)),
                 entered,
                 discovered,
-                mooncake_overlap,
+                early_failure,
             };
             let app = Router::new()
                 .route(
@@ -6963,6 +6984,14 @@ mod tests {
             let bootstrap = (connector == KvConnector::Mooncake).then_some(listener_port);
             let config = RouterConfig {
                 kv_connector: connector,
+                moriio_peers: if !discovered && connector == KvConnector::MoriIO {
+                    vec![
+                        format!("{p}=WRITE,127.0.0.1,9300,9500,1"),
+                        format!("{d}=WRITE,127.0.0.1,9301,9501,1"),
+                    ]
+                } else {
+                    vec![]
+                },
                 mode: RoutingMode::VllmPrefillDecode {
                     prefill_urls: vec![(p.clone(), bootstrap)],
                     decode_urls: vec![d.clone()],
@@ -6984,7 +7013,7 @@ mod tests {
                 crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
                     .unwrap(),
             );
-            if mooncake_overlap {
+            if early_failure {
                 ctx.policy_registry
                     .set_decode_policy(Arc::new(crate::policies::RoundRobinPolicy::new()));
             }
@@ -7005,7 +7034,7 @@ mod tests {
                     ServiceType::Decode,
                 );
             }
-            if connector == KvConnector::MoriIO {
+            if discovered && connector == KvConnector::MoriIO {
                 router
                     .service_registry
                     .moriio_transfer_mode
@@ -7134,7 +7163,7 @@ mod tests {
             drop(response); // Covers the never-polled response-body path.
             assert!(router.pd_router.pd_load.snapshot().is_empty());
 
-            if mooncake_overlap {
+            if early_failure {
                 // HTTP gates the response on P without buffering the D stream.
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
                     let request = router.route_transparent(
@@ -7182,7 +7211,7 @@ mod tests {
                     StatusCode::BAD_REQUEST,
                 ),
             ] {
-                if !mooncake_overlap && prompt != "prefill-client-error" {
+                if !early_failure && prompt != "prefill-client-error" {
                     continue;
                 }
                 let request = router.route_transparent(
@@ -7197,7 +7226,7 @@ mod tests {
                 };
                 let release_failed = async {
                     let first = events.recv().await.unwrap();
-                    if mooncake_overlap {
+                    if early_failure {
                         assert_ne!(first, events.recv().await.unwrap());
                     } else {
                         assert_eq!(first, "P");
@@ -7212,7 +7241,7 @@ mod tests {
                     .expect("a failed stage must not wait on its peer");
                 assert_eq!(response.status(), status);
                 drop(response);
-                if mooncake_overlap {
+                if early_failure {
                     let snapshot = router.pd_router.pd_load.snapshot();
                     assert_eq!(snapshot.len(), 1, "{prompt}: {snapshot:?}");
                     assert_eq!(snapshot.keys().next().unwrap().0, remaining);
@@ -8879,6 +8908,25 @@ mod tests {
             if epd {
                 assert_eq!(inputs[&url].fallback_reason, Some("multimodal_input"));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn static_read_requires_valid_block_groups_and_consistent_transfer_id() {
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::MoriIO;
+        router
+            .service_registry
+            .moriio_transfer_mode
+            .set(MoriIOTransferMode::Read)
+            .unwrap();
+        let mut response = json!({"kv_transfer_params":{"do_remote_prefill":true,"remote_engine_id":"P","transfer_id":"tx","remote_block_ids":[[]]}});
+        // A full cache hit retains one empty list per group.
+        assert!(router.handoff_error(&response, Some("tx")).is_none());
+        assert!(router.handoff_error(&response, Some("wrong")).is_some());
+        for bad in [json!([]), json!([7]), json!([[-1]])] {
+            response["kv_transfer_params"]["remote_block_ids"] = bad;
+            assert!(router.handoff_error(&response, Some("tx")).is_some());
         }
     }
 

@@ -444,7 +444,7 @@ async fn grpc_pd_mooncake_v1_dispatches_with_bootstrap_and_cancels_both_legs() {
 
 #[tokio::test]
 async fn grpc_pd_static_moriio_read_waits_for_handoff_and_preserves_rank() {
-    let kv = json!({"do_remote_prefill":true, "remote_engine_id":"P", "remote_block_ids":[[7,8]],
+    let mut kv = json!({"do_remote_prefill":true, "remote_engine_id":"P", "remote_block_ids":[[7,8]],
         "remote_dp_rank":1, "remote_dp_size":2, "remote_dp_rank_override":true});
     let p = MockVllmRsServer::spawn_with_state(MockVllmRs {
         reply_delay: PREFILL_DELAY,
@@ -459,6 +459,15 @@ async fn grpc_pd_static_moriio_read_waits_for_handoff_and_preserves_rank() {
     send_chat_ok(&router).await;
     let requests = d.captured();
     assert_eq!(requests.len(), 1);
+    kv["transfer_id"] = p
+        .captured()
+        .last()
+        .unwrap()
+        .kv_transfer_params
+        .as_ref()
+        .unwrap()["transfer_id"]
+        .clone();
+    assert!(kv["transfer_id"].as_str().is_some_and(|id| !id.is_empty()));
     assert_eq!(requests[0].kv_transfer_params.as_ref(), Some(&kv));
 }
 
