@@ -279,7 +279,12 @@ The IPs and ports must be reachable between workers. Static mappings
 replace ZMQ discovery and also work with HTTP worker URLs. READ waits for
 P's block IDs and engine identity before sending D. For `read_mode=false`,
 use `WRITE` in both mappings. WRITE can overlap P and D using their shared
-transfer ID. Mooncake V2 still requires P's handoff.
+transfer ID. Static WRITE requires the router-generated request ID and
+rejects HTTP `/v1/responses`, which generates its own ID. Static workers
+must use the same DP size on both stages. The TP field does not set DP
+size and a rank suffix only selects a rank within that size.
+
+Mooncake V2 still requires P's handoff.
 
 **P/D workers must run vLLM ≥ 0.30.0.** v0.29.x passes integer connector
 fields such as ports to the engine as floats, so every decode finishes

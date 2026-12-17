@@ -4190,6 +4190,20 @@ impl RouterTrait for VllmPDRouter {
                 .into_response();
         }
 
+        // Responses generates its own request ID. WRITE needs the peer
+        // addresses embedded in the router's X-Request-Id on both legs.
+        if path == "/v1/responses"
+            && !self.use_discovery
+            && self.kv_connector == KvConnector::MoriIO
+            && self.moriio_transfer_mode() == Some(MoriIOTransferMode::Write)
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Static MoRI-IO WRITE does not support /v1/responses",
+            )
+                .into_response();
+        }
+
         debug!(
             "Transparent proxy: routing {} {} through P/D pipeline",
             method, path
@@ -8937,6 +8951,26 @@ mod tests {
                 assert_eq!(inputs[&url].fallback_reason, Some("multimodal_input"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn static_write_rejects_responses_before_worker_selection() {
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::MoriIO;
+        router
+            .service_registry
+            .moriio_transfer_mode
+            .set(MoriIOTransferMode::Write)
+            .unwrap();
+        let response = router
+            .route_transparent(
+                None,
+                "/v1/responses",
+                &Method::POST,
+                json!({"input":"hi","request_id":"resp_test"}),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
