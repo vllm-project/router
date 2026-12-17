@@ -93,6 +93,7 @@ struct Router {
     prometheus_host: Option<String>,
     request_timeout_secs: u64,
     listen_backlog: u32,
+    sse_forward_stall_timeout_secs: u64,
     request_id_headers: Option<Vec<String>>,
     vllm_pd_disaggregation: bool,
     vllm_discovery_address: Option<String>,
@@ -256,6 +257,7 @@ impl Router {
             connection_mode: config::ConnectionMode::Http,
             max_payload_size: self.max_payload_size,
             request_timeout_secs: self.request_timeout_secs,
+            sse_forward_stall_timeout_secs: self.sse_forward_stall_timeout_secs,
             worker_startup_timeout_secs: self.worker_startup_timeout_secs,
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
@@ -417,12 +419,13 @@ impl Router {
         kv_hybrid_layout = None,
         kv_event_topic = vec![],
         pd_pair = vec![],
-        // Append new parameters to preserve the existing positional slots.
+        // Keep the upstream session-affinity options in their positional slots.
         session_affinity = String::from("off"),
         session_affinity_ttl_secs = 7200,
         prefix_preparation_timeout_ms = 1000,
         listen_backlog = server::DEFAULT_LISTEN_BACKLOG,
         mooncake_store_events = None,
+        sse_forward_stall_timeout_secs = config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
         worker_canary_interval_secs = 0
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -510,6 +513,7 @@ impl Router {
         prefix_preparation_timeout_ms: u64,
         listen_backlog: u32,
         mooncake_store_events: Option<String>,
+        sse_forward_stall_timeout_secs: u64,
         worker_canary_interval_secs: u64,
     ) -> PyResult<Self> {
         let session_affinity = match session_affinity.as_str() {
@@ -587,6 +591,7 @@ impl Router {
             prometheus_host,
             request_timeout_secs,
             listen_backlog,
+            sse_forward_stall_timeout_secs,
             request_id_headers,
             vllm_pd_disaggregation,
             vllm_discovery_address,

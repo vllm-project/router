@@ -49,6 +49,7 @@ class TestListenBacklogArg:
         assert backlog > names.index("prefix_preparation_timeout_ms")
         assert (
             names.index("worker_canary_interval_secs")
+            > names.index("sse_forward_stall_timeout_secs")
             > names.index("mooncake_store_events")
             > backlog
         )
@@ -198,6 +199,7 @@ class TestSessionAffinityArgs:
         assert names.index("listen_backlog") > events_at
         assert (
             names.index("worker_canary_interval_secs")
+            > names.index("sse_forward_stall_timeout_secs")
             > names.index("mooncake_store_events")
             > names.index("listen_backlog")
         )
