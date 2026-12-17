@@ -3527,18 +3527,18 @@ impl Router {
 
         match self
             .client
-            .get(format!("{}/get_load", worker_url))
+            .get(super::worker_load::worker_load_url(worker_url))
             .send()
             .await
         {
             Ok(res) if res.status().is_success() => match res.bytes().await {
-                Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    Ok(data) => data
-                        .get("load")
-                        .and_then(|v| v.as_i64())
-                        .map(|v| v as isize),
-                    Err(e) => {
-                        debug!("Failed to parse load response from {}: {}", worker_url, e);
+                Ok(bytes) => match super::worker_load::parse_worker_load(&bytes) {
+                    Some(load) => Some(load),
+                    None => {
+                        debug!(
+                            "no integer server_load in load response from {}",
+                            worker_url
+                        );
                         None
                     }
                 },
@@ -3577,19 +3577,20 @@ impl Router {
 
             let mut loads = HashMap::new();
             for url in &worker_urls {
-                if let Some(load) = Self::get_worker_load_static(&client, url).await {
-                    loads.insert(url.clone(), load);
-                }
+                super::worker_load::insert_probe(
+                    &mut loads,
+                    url.clone(),
+                    Self::get_worker_load_static(&client, url).await,
+                );
             }
 
-            if !loads.is_empty() {
-                // Update policy with new loads
-                policy.update_loads(&loads);
+            // An all-zero poll is tracking disabled. An all-error poll must
+            // not keep the previous ranking. Both publish an empty map.
+            let loads = super::worker_load::loads_for_policy(loads);
+            policy.update_loads(&loads);
 
-                // Send to watchers
-                if let Err(e) = tx.send(loads) {
-                    error!("Failed to send load update: {}", e);
-                }
+            if let Err(e) = tx.send(loads) {
+                error!("Failed to send load update: {}", e);
             }
         }
     }
@@ -3610,15 +3611,19 @@ impl Router {
             worker_url
         };
 
-        match client.get(format!("{}/get_load", worker_url)).send().await {
+        match client
+            .get(super::worker_load::worker_load_url(worker_url))
+            .send()
+            .await
+        {
             Ok(res) if res.status().is_success() => match res.bytes().await {
-                Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    Ok(data) => data
-                        .get("load")
-                        .and_then(|v| v.as_i64())
-                        .map(|v| v as isize),
-                    Err(e) => {
-                        debug!("Failed to parse load response from {}: {}", worker_url, e);
+                Ok(bytes) => match super::worker_load::parse_worker_load(&bytes) {
+                    Some(load) => Some(load),
+                    None => {
+                        debug!(
+                            "no integer server_load in load response from {}",
+                            worker_url
+                        );
                         None
                     }
                 },
@@ -4589,6 +4594,76 @@ mod tests {
     use crate::routers::http::program_adapter::MAX_SSE_LINE_BYTES;
     use std::collections::HashMap;
     use tokio_stream::wrappers::UnboundedReceiverStream;
+
+    #[tokio::test]
+    async fn load_monitor_publishes_server_load_and_clears_it_when_probes_fail() {
+        use crate::core::{BasicWorker, Worker, WorkerType};
+        use crate::policies::PowerOfTwoPolicy;
+        use axum::{extract::State, routing::get, Router as AxumRouter};
+        use std::sync::RwLock;
+
+        type Body = Arc<RwLock<Option<&'static str>>>;
+        let body: Body = Arc::new(RwLock::new(Some(r#"{"server_load":7}"#)));
+        let app = AxumRouter::new()
+            .route(
+                "/load",
+                get(|State(body): State<Body>| async move {
+                    match *body.read().unwrap() {
+                        Some(json) => (StatusCode::OK, json),
+                        None => (StatusCode::NOT_FOUND, ""),
+                    }
+                }),
+            )
+            .with_state(body.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = reqwest::Client::new();
+        let ready = client.get(format!("{url}/load")).send().await.unwrap();
+        assert!(ready.status().is_success());
+
+        let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
+        let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+        let monitor = tokio::spawn(Router::monitor_worker_loads(
+            vec![url.clone()],
+            tx,
+            1,
+            policy.clone(),
+            client,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rx.borrow_and_update().clone(),
+            HashMap::from([(url.clone(), 7)])
+        );
+        let workers: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular)),
+            Arc::new(BasicWorker::new(
+                "http://other:9".to_string(),
+                WorkerType::Regular,
+            )),
+        ];
+        // Cached 7 against a local 0. The other worker wins only if update_loads ran.
+        assert_eq!(policy.select_worker(&workers, None), Some(1));
+
+        *body.write().unwrap() = None;
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .expect("an all-error poll still publishes")
+            .unwrap();
+        assert!(rx.borrow_and_update().is_empty());
+        for _ in 0..3 {
+            workers[1].increment_load();
+        }
+        // Stale cached 7 would outrank a local 3. The cleared cache does not.
+        assert_eq!(policy.select_worker(&workers, None), Some(0));
+        monitor.abort();
+    }
 
     /// A delayed upstream and a continuously reading client may outlive the
     /// per-hand-off budget. Only an individual wait for capacity may expire.
