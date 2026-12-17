@@ -98,6 +98,7 @@ class KvCapabilitiesPlugin:
             }
             if sources.keys() == reports.keys():
                 layouts = []
+                complete = True
                 for rank, report in sorted(reports.items()):
                     layout = report.get("layout")
                     topic = topics[rank]
@@ -108,10 +109,14 @@ class KvCapabilitiesPlugin:
                         or layout.get("publisher_topic") != topic
                     ):
                         break
+                    if layout.get("mooncake_store_probe_pending"):
+                        complete = False
+                        layout = dict(layout)
+                        layout.pop("mooncake_store_probe_pending")
                     layouts.append(layout)
                 else:
                     payload = {"schema_version": 1, "ranks": layouts}
-                    if callable(get_sources):
+                    if callable(get_sources) and complete:
                         cached_layout = (engine_client, topics, payload)
                     return JSONResponse(payload)
             return JSONResponse(
