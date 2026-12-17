@@ -826,16 +826,21 @@ impl VllmPDRouter {
                 .is_some_and(Self::valid_mooncake_v2_handoff)
     }
 
+    fn static_moriio_read(&self) -> bool {
+        self.kv_connector == KvConnector::MoriIO
+            && !self.use_discovery
+            && self.moriio_transfer_mode() == Some(MoriIOTransferMode::Read)
+    }
+
     fn handoff_error(&self, response: &Value) -> Option<&'static str> {
         if self.missing_mooncake_v2_handoff(response) {
             return Some("Prefill returned no valid Mooncake V2 KV handoff");
         }
-        if self.kv_connector == KvConnector::MoriIO
-            && !self.use_discovery
-            && self.moriio_transfer_mode() == Some(MoriIOTransferMode::Read)
-        {
+        if self.static_moriio_read() {
             let kv = &response["kv_transfer_params"];
-            if !kv["remote_block_ids"].is_array()
+            // Without this flag D skips the READ even when block IDs are present.
+            if kv["do_remote_prefill"] != true
+                || !kv["remote_block_ids"].is_array()
                 || kv["remote_engine_id"].as_str().is_none_or(str::is_empty)
             {
                 return Some("Prefill returned no valid MoRI-IO READ KV handoff");
@@ -2631,7 +2636,9 @@ impl VllmPDRouter {
 
         // Stage 1: Prepare prefill request with max_tokens=1 and kv_transfer_params
         let mut prefill_request = Self::prepare_prefill_request(original_request.clone(), path);
-        if self.kv_connector == KvConnector::MooncakeV2 && path == "/v1/responses" {
+        if path == "/v1/responses"
+            && (self.kv_connector == KvConnector::MooncakeV2 || self.static_moriio_read())
+        {
             // vLLM Responses exposes stop controls but no min_tokens.
             prefill_request["ignore_eos"] = json!(true);
             prefill_request["stop"] = json!([]);
@@ -8811,7 +8818,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_mooncake_v2_handoff_returns_bad_gateway_without_decode() {
+    async fn invalid_serial_handoff_returns_bad_gateway_without_decode() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let prefill_url = spawn_test_server(
@@ -8825,7 +8832,11 @@ mod tests {
                         axum::Json(json!({"kv_transfer_params": {"do_remote_prefill": true}}))
                     }),
                 )
-                .fallback(|| async { axum::Json(json!({})) }),
+                .fallback(|| async {
+                    axum::Json(json!({"kv_transfer_params": {
+                        "remote_engine_id": "P", "remote_block_ids": [[7]], "do_remote_prefill": false
+                    }}))
+                }),
         )
         .await;
         let decode_calls = Arc::new(AtomicUsize::new(0));
@@ -8846,13 +8857,26 @@ mod tests {
         ));
         let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
         let mut router = test_vllm_pd_router().await;
-        router.kv_connector = KvConnector::MooncakeV2;
         router.pd_router.worker_registry.register(prefill);
         router.pd_router.worker_registry.register(decode.clone());
-        for path in ["/v1/chat/completions", "/v1/completions", "/v1/responses"] {
-            let response = dispatch_reservation_test_request(&router, path).await;
-            assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{path}");
-            assert_eq!(decode.load(), 0);
+        for connector in [KvConnector::MooncakeV2, KvConnector::MoriIO] {
+            router.kv_connector = connector;
+            if connector == KvConnector::MoriIO {
+                router
+                    .service_registry
+                    .moriio_transfer_mode
+                    .set(MoriIOTransferMode::Read)
+                    .unwrap();
+            }
+            for path in ["/v1/chat/completions", "/v1/completions", "/v1/responses"] {
+                let response = dispatch_reservation_test_request(&router, path).await;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_GATEWAY,
+                    "{connector:?} {path}"
+                );
+                assert_eq!(decode.load(), 0);
+            }
         }
         assert_eq!(decode_calls.load(Ordering::Relaxed), 0);
     }
