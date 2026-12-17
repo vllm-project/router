@@ -8,6 +8,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from tests.python.e2e.perf.baseline import BaselineConfig
+from tests.python.e2e.perf.l1_encode.check import wave_id
+from tests.python.e2e.perf.waves import WaveSpec, parse_waves
+
 CASES_DIR = Path(__file__).resolve().parent / "cases"
 CASE_FILE = CASES_DIR / "qwen3_16k.json"
 
@@ -20,15 +24,10 @@ _TEMPLATE_HEADROOM = 4096
 
 
 @dataclass(frozen=True)
-class WaveSpec:
-    concurrency: int
-    requests: int
-
-
-@dataclass(frozen=True)
 class L1Case:
     path: Path
     model: str
+    baseline_model: str
     host: str
     router_port: int
     worker_http_port: int
@@ -42,10 +41,10 @@ class L1Case:
     bench_max_tokens: int
     bench_timeout: float
     turns: int
-    hit_rates: tuple[float, ...]
     waves: tuple[WaveSpec, ...]
     test_name: str
     l1_on: bool
+    baseline: BaselineConfig
 
 
 def _apply_tp_override(cli: tuple[str, ...]) -> tuple[str, ...]:
@@ -130,21 +129,6 @@ def check_limits(case: L1Case) -> None:
         )
 
 
-def _parse_hit_rates(raw: Any, *, where: str) -> tuple[float, ...]:
-    if not isinstance(raw, list) or not raw:
-        raise ValueError(f"{where}: bench.hit_rates must be a non-empty array")
-    rates: list[float] = []
-    for item in raw:
-        try:
-            hit_rate = float(item)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"invalid hit rate in {where}: {item!r}") from exc
-        if not 0.0 <= hit_rate <= 1.0:
-            raise ValueError(f"invalid hit rate in {where}: {item!r}")
-        rates.append(hit_rate)
-    return tuple(rates)
-
-
 def _parse_l1_mode(raw: Any, *, where: str) -> bool:
     text = str(raw).strip().lower() if raw is not None else ""
     if text == "on":
@@ -152,17 +136,6 @@ def _parse_l1_mode(raw: Any, *, where: str) -> bool:
     if text == "off":
         return False
     raise ValueError(f"{where}: router.l1 must be 'on' or 'off', got {raw!r}")
-
-
-def _parse_wave(raw: dict[str, Any], *, where: str) -> WaveSpec:
-    try:
-        concurrency = int(raw["concurrency"])
-        requests = int(raw["requests"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError(f"invalid wave in {where}: {raw!r}") from exc
-    if concurrency < 1 or requests < 1:
-        raise ValueError(f"invalid wave in {where}: {raw!r}")
-    return WaveSpec(concurrency=concurrency, requests=requests)
 
 
 def _section(data: dict[str, Any], name: str, where: str) -> dict[str, Any]:
@@ -192,17 +165,13 @@ def _parse_case(item: dict[str, Any], case_path: Path, index: int) -> L1Case:
         raise ValueError(
             f"{where}: L1 encode perf requires bench.shape 'turns', got {shape!r}"
         )
-    waves_raw = bench.get("waves")
-    if not isinstance(waves_raw, list) or not waves_raw:
-        raise ValueError(f"{where}: bench.waves must be a non-empty array")
-    model = (
-        os.environ.get("MODEL", "").strip()
-        or _optional_str(item.get("model"))
-        or DEFAULT_MODEL
-    )
+    baseline_model = _optional_str(item.get("model")) or DEFAULT_MODEL
+    model = os.environ.get("MODEL", "").strip() or baseline_model
+    baseline = BaselineConfig.from_case(item, where=where)
     return L1Case(
         path=case_path,
         model=model,
+        baseline_model=baseline_model,
         host=str(env.get("host", "127.0.0.1")),
         router_port=int(router.get("port", 30000)),
         worker_http_port=int(worker.get("http_port", 8000)),
@@ -216,12 +185,12 @@ def _parse_case(item: dict[str, Any], case_path: Path, index: int) -> L1Case:
         bench_max_tokens=int(bench.get("max_tokens", 64)),
         bench_timeout=float(bench.get("timeout", 1800)),
         turns=int(bench.get("turns", 8)),
-        hit_rates=_parse_hit_rates(bench.get("hit_rates"), where=where),
-        waves=tuple(
-            _parse_wave(wave, where=f"{where}:bench.waves") for wave in waves_raw
+        waves=parse_waves(
+            bench, retry=baseline.retry, where=where, artifact_id=wave_id
         ),
         test_name=test_name,
         l1_on=_parse_l1_mode(router.get("l1"), where=where),
+        baseline=baseline,
     )
 
 
