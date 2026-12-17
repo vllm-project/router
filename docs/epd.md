@@ -2,25 +2,29 @@
 
 The native Rust router can orchestrate remote encoders before forwarding a chat
 request to a combined prefill/decode worker or separate P and D workers. Embeddings move through vLLM's EC
-connector; the router only handles JSON placeholder metadata and transfer handles.
+connector. The router forwards the expanded prompt token ids and `PromptInfo.media`
+(placeholder range, CPU-side kwargs, and hash) plus the connector handles.
 No PyTorch dependency or tensor deserialization is needed in the router.
 
-Use vLLM with JSON metadata inputs (vllm-project/vllm#56090). Configure E workers
-as EC producers and PD workers as matching EC consumers, as for the vLLM encoder
-disaggregation example. The example connector needs a shared filesystem; NIXL
-and Mooncake need their usual backend dependencies and network connectivity.
+Requires vLLM v0.36.0rc0 or later, which returns that handoff from
+`ResponseOptions.prompt_media`. Configure E workers as EC producers and PD or P
+workers as matching EC consumers, as for the vLLM encoder disaggregation example.
+The example connector needs a shared filesystem; NIXL and Mooncake need their
+usual backend dependencies and network connectivity. D is a KV consumer: it
+receives the same featured prompt with `kv_transfer_params.do_remote_prefill`
+and does not receive the EC handles.
 
 ```bash
 cargo build --release --bin vllm-router
 target/release/vllm-router \
   --host 0.0.0.0 --port 8000 \
-  --worker-urls http://pd0:8000 http://pd1:8000 \
+  --worker-urls grpc://pd0:50051 grpc://pd1:50051 \
   --policy random \
   --epd-config '{
-    "encoder_urls": ["http://e0:8000", "http://e1:8000"],
+    "encoder_urls": ["grpc://e0:50051", "grpc://e1:50051"],
     "consumer_zmq_addrs": {
-      "http://pd0:8000": "tcp://pd0:14579",
-      "http://pd1:8000": "tcp://pd1:14579"
+      "grpc://pd0:50051": "tcp://pd0:14579",
+      "grpc://pd1:50051": "tcp://pd1:14579"
     }
   }'
 ```
@@ -33,12 +37,11 @@ assigned to encoders round-robin; images landing on the same encoder are
 batched into a single request, like the Python EPD proxy.
 
 Send ordinary OpenAI chat requests to `/v1/chat/completions`. Each raw media item
-is sent to an encoder. Published metadata replaces that item with an embeds
-reference; when an encoder reports no metadata, the original media is kept with
-its content-derived uuid pinned and its transfer is forwarded, so the consumer
-re-preprocesses into the same mm_hash and can still reuse the published
-embedding. Repeated images keep their original positions and independent
-transfer IDs.
+is sent to an encoder. When every item comes back with an expansion and kwargs,
+the consumer receives those features and does not preprocess the media. vLLM
+rejects raw media mixed with features, so if any item cannot be featured the
+whole request is sent raw and the consumer preprocesses every item. Repeated
+images keep their original positions and independent transfer IDs.
 Other request fields, including sampling options, pass through unchanged.
 Text-only and existing embeds inputs do not call the encoders. Mooncake consumers
 with rank-qualified URLs reject caller-provided nonempty `ec_transfer_params`
@@ -58,13 +61,17 @@ owns request completion/abort cleanup.
 
 - Native binary CLI only; the Python launcher does not expose `--epd-config` yet.
 - Regular E+PD or static vLLM E/P/D mode, including consumer DP>1, no IGW.
-- HTTP(S) backends only; gRPC encoder and consumer URLs are rejected at startup.
+- `grpc://` encoder, prefill, decode, and combined PD workers. The client still
+  speaks HTTP to the router.
 - Encoder TP/PP constraints remain backend-specific and unchanged.
 - Static E URLs; E health-aware routing and dynamic consumer discovery are not added.
   The service registry has no encoder role, and vLLM does not publish EC control
   addresses, so Mooncake PUSH cannot resolve a newly registered consumer. Dynamic
   discovery for NIXL PULL or the example connector is a smaller follow-up.
-- JSON metadata only, not legacy tensor-base64 metadata from old E servers.
+- Token-level handoff (`PromptInfo.media`). Request options the proto cannot
+  express are rejected with 400: `image_url.detail` other than `auto`,
+  `mm_processor_kwargs`, `video.num_frames`, and `media_io_kwargs` other than
+  `video.fps`. `.npy` and `image_embeds` inputs stay rejected.
 - No early metadata publication, encoder batching changes, or engine/scheduler changes.
 - Image E2E validation is performed separately; do not infer audio/video coverage
   or production readiness from the metadata rewrite code alone.
@@ -73,26 +80,26 @@ owns request completion/abort cleanup.
 
 Add `--epd-config` to the existing static P/D router. Its EC control address map
 must reference **P**, not D. P is an EC consumer and KV producer; D is only a KV
-consumer. Both accept JSON placeholder metadata (`--enable-mm-embeds`).
+consumer. D gets the same featured prompt and no EC handles.
 For Qwen3.5 with current vLLM NIXL KV transfer, P and D also require
 `VLLM_SSM_CONV_STATE_LAYOUT=DS` for Mamba state transfer.
 
 ```bash
 target/release/vllm-router --host 0.0.0.0 --port 8000 \
   --vllm-pd-disaggregation --kv-connector nixl \
-  --prefill http://p0:8000 --prefill http://p1:8000 \
-  --decode http://d0:8000 --decode http://d1:8000 --policy random \
+  --prefill grpc://p0:50051 --prefill grpc://p1:50051 \
+  --decode grpc://d0:50051 --decode grpc://d1:50051 --policy random \
   --epd-config '{
-    "encoder_urls": ["http://e0:8000", "http://e1:8000"],
+    "encoder_urls": ["grpc://e0:50051", "grpc://e1:50051"],
     "consumer_zmq_addrs": {
-      "http://p0:8000": "tcp://p0:14579",
-      "http://p1:8000": "tcp://p1:14579"
+      "grpc://p0:50051": "tcp://p0:14579",
+      "grpc://p1:50051": "tcp://p1:14579"
     }
   }'
 ```
 
-The router selects P/D, prepares E metadata for P, then uses the existing KV
-handoff. D receives the same placeholder layout with KV transfer parameters,
+The router selects P/D, prepares encoder features for P, then uses the existing KV
+handoff. D receives the same featured prompt with KV transfer parameters,
 without P's EC handles. P errors or missing NIXL KV handles stop the pipeline.
 Dynamic P/D discovery is not supported with EPD yet.
 
@@ -112,12 +119,12 @@ For Mooncake PUSH, provide one control address per replica using `@rank` keys:
 
 ```bash
 target/release/vllm-router --host 0.0.0.0 --port 8000 \
-  --worker-urls http://pd0:8000 --intra-node-data-parallel-size 2 \
+  --worker-urls grpc://pd0:50051 --intra-node-data-parallel-size 2 \
   --epd-config '{
-    "encoder_urls": ["http://e0:8000", "http://e1:8000"],
+    "encoder_urls": ["grpc://e0:50051", "grpc://e1:50051"],
     "consumer_zmq_addrs": {
-      "http://pd0:8000@0": "tcp://pd0:14579",
-      "http://pd0:8000@1": "tcp://pd0:14580"
+      "grpc://pd0:50051@0": "tcp://pd0:14579",
+      "grpc://pd0:50051@1": "tcp://pd0:14580"
     }
   }'
 ```
