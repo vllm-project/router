@@ -1001,7 +1001,7 @@ pub fn build_app_with_wasm_middleware(
 
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     let canary_interval = Duration::from_secs(config.worker_canary_interval_secs);
-    // Validate both CLI and Python configurations before starting services.
+    // Fail before starting services. WorkerCanary::start also checks direct callers.
     crate::core::worker_canary::WorkerCanary::validate_interval(canary_interval)?;
 
     println!("DEBUG: Server startup function called");

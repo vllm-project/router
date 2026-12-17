@@ -70,8 +70,8 @@ struct CanarySlot {
 #[derive(Debug)]
 struct EndpointTraffic {
     users: usize,
-    // A request that enters and drains during a probe still invalidates it.
-    // This is shared across registrations that point to the same endpoint.
+    // A short request can start and finish in the same clock tick, leaving
+    // both users and idle_since unchanged while invalidating the probe.
     revision: u64,
     idle_since: Instant,
 }
@@ -446,9 +446,7 @@ async fn generate(client: &reqwest::Client, worker: &dyn Worker, timeout: Durati
     let Ok(value) = serde_json::from_slice::<Value>(&body) else {
         return ResultKind::Failed;
     };
-    // Require 1 generated token (vLLM/OpenAI-compatible engines report
-    // completion_tokens == 1 even for an immediate empty-text EOS stop;
-    // 0-token replies fail intentionally so empty/no-op responses cannot pass).
+    // An empty EOS reply still needs evidence of one generated token.
     if value.get("error").is_none_or(Value::is_null)
         && value
             .pointer("/usage/completion_tokens")
@@ -463,11 +461,7 @@ async fn generate(client: &reqwest::Client, worker: &dyn Worker, timeout: Durati
                         choices[0].get("finish_reason").and_then(Value::as_str),
                         Some("length" | "stop")
                     )
-                    && (choices[0].get("text").is_some_and(Value::is_string)
-                        || choices[0]
-                            .get("token_ids")
-                            .and_then(Value::as_array)
-                            .is_some_and(|s| s.len() == 1 && s[0].is_u64()))
+                    && choices[0].get("text").is_some_and(Value::is_string)
             })
     {
         ResultKind::Ok
@@ -858,11 +852,11 @@ mod tests {
                 worker.check_health_async().await.unwrap();
                 assert!(!worker.is_healthy());
             }
-            // Aborted or zero-token empty-text replies still fail, while a
-            // 1-token EOS/special-token reply with empty text counts as Ok.
+            // None of these responses can count toward recovery.
             for bad in [
                 json!({"choices":[{"text":"","finish_reason":"abort"}],"usage":{"completion_tokens":1}}),
                 json!({"choices":[{"text":"","finish_reason":"stop"}],"usage":{"completion_tokens":0}}),
+                json!({"choices":[{"token_ids":[42],"finish_reason":"length"}],"usage":{"completion_tokens":1}}),
             ] {
                 probe_and_reply(
                     &registry,
@@ -1003,6 +997,28 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn traffic_within_one_clock_tick_supersedes_a_probe() {
+        let registry = WorkerRegistry::new();
+        assert!(registry.enable_canary());
+        let worker = Arc::new(BasicWorker::new(
+            "http://127.0.0.1:1".into(),
+            WorkerType::Regular,
+        ));
+        registry.register(worker.clone());
+        let state = worker.canary_state().unwrap();
+        let probe = state.reserve(Instant::now(), Duration::ZERO).unwrap();
+        drop(UserTraffic::begin(worker.as_ref()).unwrap());
+        assert_eq!(
+            probe.apply(
+                worker.as_ref(),
+                ProbeConfig::from(&test_config(1)),
+                ResultKind::Failed
+            ),
+            ResultKind::Superseded
+        );
     }
 
     #[test]

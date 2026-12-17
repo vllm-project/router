@@ -888,12 +888,21 @@ impl WorkerFactory {
         labels: std::collections::HashMap<String, String>,
         circuit_breaker_config: CircuitBreakerConfig,
     ) -> Box<dyn Worker> {
-        let mut worker = BasicWorker::new(url.clone(), WorkerType::Regular)
+        Self::create_regular_with_labels_and_dp_size(url, labels, circuit_breaker_config, 1)
+    }
+
+    pub(crate) fn create_regular_with_labels_and_dp_size(
+        url: String,
+        labels: std::collections::HashMap<String, String>,
+        circuit_breaker_config: CircuitBreakerConfig,
+        dp_size: usize,
+    ) -> Box<dyn Worker> {
+        let mut worker = BasicWorker::new(url, WorkerType::Regular)
+            .with_labels(labels)
             .with_circuit_breaker_config(circuit_breaker_config);
-
-        // Add labels to metadata
-        worker.metadata.labels = labels;
-
+        if dp_size > 1 {
+            worker = worker.with_dp_size(dp_size);
+        }
         Box::new(worker)
     }
 
