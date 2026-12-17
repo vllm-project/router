@@ -287,7 +287,25 @@ mod tests {
     }
 
     #[test]
-    fn cached_zero_beats_a_positive_server_load() {
+    fn cached_idle_zero_beats_a_positive_server_load() {
+        let policy = PowerOfTwoPolicy::new();
+        let idle = BasicWorker::new("http://idle:8000".to_string(), WorkerType::Regular);
+        let busy = BasicWorker::new("http://busy:8000".to_string(), WorkerType::Regular);
+        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(idle), Arc::new(busy)];
+
+        // Both local counters are 0. A parsed 0 is a real idle worker.
+        let mut loads = HashMap::new();
+        loads.insert("http://idle:8000".to_string(), 0);
+        loads.insert("http://busy:8000".to_string(), 4);
+        policy.update_loads(&loads);
+
+        for _ in 0..20 {
+            assert_eq!(policy.select_worker(&workers, None), Some(0));
+        }
+    }
+
+    #[test]
+    fn local_in_flight_is_added_to_a_cached_zero() {
         let policy = PowerOfTwoPolicy::new();
         let idle = BasicWorker::new("http://idle:8000".to_string(), WorkerType::Regular);
         for _ in 0..50 {
@@ -296,13 +314,35 @@ mod tests {
         let busy = BasicWorker::new("http://busy:8000".to_string(), WorkerType::Regular);
         let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(idle), Arc::new(busy)];
 
+        // 0 + 50 versus 4 + 0. The cached zero does not hide the local counter.
         let mut loads = HashMap::new();
         loads.insert("http://idle:8000".to_string(), 0);
         loads.insert("http://busy:8000".to_string(), 4);
         policy.update_loads(&loads);
 
         for _ in 0..20 {
-            assert_eq!(policy.select_worker(&workers, None), Some(0));
+            assert_eq!(policy.select_worker(&workers, None), Some(1));
+        }
+    }
+
+    #[test]
+    fn shared_node_load_lets_local_in_flight_separate_ranks() {
+        let policy = PowerOfTwoPolicy::new();
+        let rank0 = BasicWorker::new("http://10.0.0.1:8000@0".to_string(), WorkerType::Regular);
+        for _ in 0..8 {
+            rank0.increment_load();
+        }
+        let rank1 = BasicWorker::new("http://10.0.0.1:8000@1".to_string(), WorkerType::Regular);
+        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(rank0), Arc::new(rank1)];
+
+        // `/load` is node-wide, so both ranks cache the same value.
+        let mut loads = HashMap::new();
+        loads.insert("http://10.0.0.1:8000@0".to_string(), 10);
+        loads.insert("http://10.0.0.1:8000@1".to_string(), 10);
+        policy.update_loads(&loads);
+
+        for _ in 0..20 {
+            assert_eq!(policy.select_worker(&workers, None), Some(1));
         }
     }
 

@@ -1512,7 +1512,7 @@ impl PdRouterBase {
                     let client = client.clone();
                     let url = url.clone();
                     async move {
-                        let load = get_worker_load(&client, &url).await.unwrap_or(0);
+                        let load = get_worker_load(&client, &url).await;
                         (url, load)
                     }
                 })
@@ -1521,7 +1521,7 @@ impl PdRouterBase {
             let results = futures_util::future::join_all(futures).await;
 
             for (url, load) in results {
-                loads.insert(url, load);
+                super::worker_load::insert_probe(&mut loads, url, load);
             }
 
             debug!("Worker loads updated: {:?}", loads);

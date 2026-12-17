@@ -20,11 +20,24 @@ pub(super) fn parse_worker_load(bytes: &[u8]) -> Option<isize> {
         .map(|v| v as isize)
 }
 
+/// Keep a parsed sample. `None` is a failed probe and must not become `0`.
+pub(super) fn insert_probe(
+    samples: &mut HashMap<String, isize>,
+    url: String,
+    probe: Option<isize>,
+) {
+    if let Some(load) = probe {
+        samples.insert(url, load);
+    }
+}
+
 /// Cache a poll only when some worker reports a positive load.
 ///
-/// A positive sample means tracking is on, so a `0` beside it is a real idle
-/// worker and stays in the map. An all-zero poll is the tracking-disabled
-/// default and must not replace `worker.load()`.
+/// A positive sample means tracking is on for this pool, so a `0` beside it
+/// is a real idle worker and stays in the map. An all-zero poll, and a poll
+/// whose every probe failed, is an empty map so selection uses `worker.load()`.
+/// A worker with tracking left off can still report `0` next to a worker that
+/// has tracking on. `/load` does not say which is which.
 pub(super) fn loads_for_policy(samples: HashMap<String, isize>) -> HashMap<String, isize> {
     if samples.values().any(|&load| load > 0) {
         samples
@@ -60,6 +73,23 @@ mod tests {
         samples.insert("http://idle:8000".to_string(), 0);
         assert!(loads_for_policy(samples).is_empty());
         assert!(loads_for_policy(HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn a_failed_probe_is_omitted_and_an_all_error_poll_is_empty() {
+        let mut samples = HashMap::new();
+        insert_probe(&mut samples, "http://busy:8000".to_string(), Some(4));
+        insert_probe(&mut samples, "http://idle:8000".to_string(), Some(0));
+        insert_probe(&mut samples, "http://down:8000".to_string(), None);
+        let published = loads_for_policy(samples);
+        assert_eq!(published.get("http://busy:8000"), Some(&4));
+        assert_eq!(published.get("http://idle:8000"), Some(&0));
+        assert!(!published.contains_key("http://down:8000"));
+
+        let mut failed = HashMap::new();
+        insert_probe(&mut failed, "http://a:8000".to_string(), None);
+        insert_probe(&mut failed, "http://b:8000".to_string(), None);
+        assert!(loads_for_policy(failed).is_empty());
     }
 
     #[test]

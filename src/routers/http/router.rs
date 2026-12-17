@@ -3577,21 +3577,20 @@ impl Router {
 
             let mut loads = HashMap::new();
             for url in &worker_urls {
-                if let Some(load) = Self::get_worker_load_static(&client, url).await {
-                    loads.insert(url.clone(), load);
-                }
+                super::worker_load::insert_probe(
+                    &mut loads,
+                    url.clone(),
+                    Self::get_worker_load_static(&client, url).await,
+                );
             }
 
-            if !loads.is_empty() {
-                // An all-zero poll is tracking disabled, not a real sample.
-                // Publish an empty map so selection keeps the local counter.
-                let loads = super::worker_load::loads_for_policy(loads);
-                policy.update_loads(&loads);
+            // An all-zero poll is tracking disabled. An all-error poll must
+            // not keep the previous ranking. Both publish an empty map.
+            let loads = super::worker_load::loads_for_policy(loads);
+            policy.update_loads(&loads);
 
-                // Send to watchers
-                if let Err(e) = tx.send(loads) {
-                    error!("Failed to send load update: {}", e);
-                }
+            if let Err(e) = tx.send(loads) {
+                error!("Failed to send load update: {}", e);
             }
         }
     }
