@@ -205,13 +205,27 @@ impl KvDecisionTrace {
         Self { receipt, span }
     }
 
+    pub(crate) fn program_attempt_span(&self, retry: bool) -> Span {
+        if self.span.is_disabled() || !crate::otel_trace::is_otel_enabled() {
+            return Span::none();
+        }
+        info_span!(target: "otel_trace", parent: &self.span, "program_pd_attempt", retry)
+    }
+
+    pub(crate) fn prefill_dispatch_span(parent: &Span) -> Span {
+        if parent.is_disabled() {
+            return Span::none();
+        }
+        info_span!(target: "otel_trace", parent: parent, "prefill_dispatch")
+    }
+
     pub(crate) fn dispatch_span(&self, stage: KvDecisionStage) -> Span {
         if self.span.is_none() || !crate::otel_trace::is_otel_enabled() {
             return Span::none();
         }
         match stage {
             KvDecisionStage::Regular | KvDecisionStage::Prefill => {
-                info_span!(target: "otel_trace", parent: &self.span, "prefill_dispatch")
+                Self::prefill_dispatch_span(&self.span)
             }
             KvDecisionStage::Decode => {
                 info_span!(target: "otel_trace", parent: &self.span, "decode_dispatch")

@@ -83,7 +83,7 @@ async fn program_kv_prefill_observation_survives_warm_and_cold_dispatch_without_
         }
     }
     let _shutdown = Shutdown;
-    for fail_warm in [false, true] {
+    for (fail_warm, local) in [(false, false), (true, false), (false, true)] {
         exporter.reset();
         let p = engine_with_cold_metadata(true, fail_warm, false, true).await;
         let d = engine_with_cold_metadata(false, false, false, true).await;
@@ -92,14 +92,15 @@ async fn program_kv_prefill_observation_survives_warm_and_cold_dispatch_without_
             calls: AtomicUsize::new(0),
         });
         let router =
-            router_with_custom_prefill_policy(&[&p], &d, policy.clone(), false, json!({})).await;
+            router_with_custom_prefill_policy(&[&p], &d, policy.clone(), local, json!({})).await;
+        d.state.fail_local.store(local, Ordering::SeqCst);
         for (program, warm_shape, prompt) in [
             ("cold-only-trace", false, vec![11, 12, 13]),
             ("warm-trace", true, vec![11, 12, 13]),
             ("warm-trace", true, vec![11, 12, 13, 42, 43, 44, 45, 99]),
         ] {
             let request = completion_body(program, &prompt, warm_shape, false);
-            let root = tracing::info_span!(target: "otel_trace", "program_request");
+            let root = tracing::info_span!(target: "otel_trace", "program_request", warm_shape, continuation = prompt.len() > 3);
             let (status, _, _) = send_completion(&router, None, request)
                 .instrument(root)
                 .await;
@@ -115,8 +116,26 @@ async fn program_kv_prefill_observation_survives_warm_and_cold_dispatch_without_
             3 + usize::from(fail_warm),
             "declined warm shape reuses the selected P"
         );
-        assert_eq!(d.state.calls.lock().unwrap().len(), 3);
         {
+            let calls = d.state.calls.lock().unwrap();
+            let sends: Vec<_> = calls
+                .iter()
+                .filter(|call| call.pointer("/kv_transfer_params/pd_probe_only").is_none())
+                .collect();
+            assert_eq!(sends.len(), 3 + usize::from(local));
+            assert_eq!(
+                sends[2]
+                    .pointer("/kv_transfer_params/pd_local_max_miss_tokens")
+                    .is_some(),
+                local
+            );
+            if local {
+                assert!(sends[3]
+                    .pointer("/kv_transfer_params/pd_local_max_miss_tokens")
+                    .is_none());
+            }
+        }
+        if !local {
             let calls = p.state.calls.lock().unwrap();
             assert_eq!(
                 calls[2].pointer("/kv_transfer_params/remote_engine_id"),
@@ -154,11 +173,17 @@ async fn program_kv_prefill_observation_survives_warm_and_cold_dispatch_without_
             .filter(|span| span.name == "kv_route")
             .collect();
         assert_eq!(routes.len(), 3);
-        let mut counts = Vec::new();
+        let mut seen_roots = std::collections::HashSet::new();
+        let mut linked = 0;
         for route in routes {
-            assert!(roots
+            let root = roots
                 .iter()
-                .any(|root| root.span_context.span_id() == route.parent_span_id));
+                .find(|root| root.span_context.span_id() == route.parent_span_id)
+                .unwrap();
+            assert!(seen_roots.insert(route.parent_span_id));
+            let continuation = root.attributes.iter().any(|kv| {
+                kv.key.as_str() == "continuation" && kv.value == opentelemetry::Value::Bool(true)
+            });
             let attr = |name: &str| {
                 route
                     .attributes
@@ -171,22 +196,61 @@ async fn program_kv_prefill_observation_survives_warm_and_cold_dispatch_without_
             assert_eq!(attr("stage"), "prefill");
             assert_eq!(attr("outcome"), "missing_tokens");
             assert_eq!(attr("credited_tokens"), "unavailable");
-            counts.push(
+            let dispatch_count = |id| {
                 spans
                     .iter()
-                    .filter(|span| {
-                        span.name == "prefill_dispatch"
-                            && span.parent_span_id == route.span_context.span_id()
-                    })
-                    .count(),
-            );
+                    .filter(|span| span.name == "prefill_dispatch" && span.parent_span_id == id)
+                    .count()
+            };
+            let parents = spans.iter().filter(|span| {
+                span.name == "program_pd_attempt"
+                    && span.parent_span_id == route.span_context.span_id()
+            });
+            // Unsupported shapes use the native pair path directly.
+            if root.attributes.iter().any(|kv| {
+                kv.key.as_str() == "warm_shape" && kv.value == opentelemetry::Value::Bool(false)
+            }) {
+                assert_eq!(parents.count(), 0);
+                assert_eq!(dispatch_count(route.span_context.span_id()), 1);
+                linked += 1;
+                continue;
+            }
+            let mut actual = Vec::new();
+            for parent in parents {
+                let retry = parent
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key.as_str() == "retry")
+                    .unwrap();
+                let opentelemetry::Value::Bool(retry) = &retry.value else {
+                    panic!("expected a boolean retry flag")
+                };
+                let children = dispatch_count(parent.span_context.span_id());
+                actual.push((*retry, children));
+                linked += children;
+            }
+            actual.sort_unstable();
+            let expected: &[(bool, usize)] = if continuation && local {
+                &[(false, 0), (true, 1)]
+            } else if continuation && fail_warm {
+                &[(false, 1), (true, 1)]
+            } else {
+                &[(false, 1)]
+            };
+            assert_eq!(actual, expected);
         }
+        assert_eq!(linked, p.state.calls.lock().unwrap().len());
+        assert_eq!(
+            linked,
+            spans
+                .iter()
+                .filter(|span| span.name == "prefill_dispatch")
+                .count()
+        );
         assert!(
             !spans.iter().any(|span| span.name == "decode_dispatch"),
             "Program-bound D has no KV policy receipt"
         );
-        counts.sort_unstable();
-        assert_eq!(counts, [1, 1, 1 + usize::from(fail_warm)]);
     }
 }
 

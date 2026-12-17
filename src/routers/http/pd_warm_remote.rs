@@ -3,7 +3,7 @@
 use super::{dp_utils, pd_program_adapter::PdProgramRuntime, program_adapter::ProgramCompletion};
 use crate::config::types::PdProgramSchedulingConfig;
 use crate::core::Worker;
-use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
+use crate::kv_decision::KvDecisionTrace;
 use crate::metrics::RouterMetrics;
 use crate::program_scheduling::pd_cost::{bounded_pd_duration, solve_pd_ttl, PdPath};
 use crate::program_scheduling::{ProgramDispatch, ProgramRef, ProgramScheduler, ProgramTarget};
@@ -825,8 +825,18 @@ pub(super) async fn execute(
     // the published PD occupancy metrics see Program traffic too.
     // admit_bound_with_trace charges PdLoadManager and attaches the workers itself, so
     // do not attach again: finish/Drop decrement exactly once.
-    let attempt =
-        pd_load.admit_bound_with_trace(prefill_worker.clone(), decode_worker, prefill_trace);
+    let attempt = pd_load.admit_bound_with_trace(prefill_worker.clone(), decode_worker, None);
+    // The load reservation and selection survive a retry. Its scheduler attempt does not.
+    let trace_attempt = |current: &ProgramDispatch| {
+        prefill_trace
+            .as_ref()
+            .map_or_else(tracing::Span::none, |trace| {
+                trace.program_attempt_span(
+                    current.attempt_id() != completion.dispatch().attempt_id(),
+                )
+            })
+    };
+    let mut attempt_span = trace_attempt(&dispatch);
     let result = async {
         let d_params = if route == PdPath::LocalAppend {
             attempt.finish_prefill();
@@ -871,7 +881,7 @@ pub(super) async fn execute(
                 warm_remote.config.max_metadata_bytes,
                 warm_remote.config.max_response_bytes,
             )
-            .instrument(attempt.dispatch_span(KvDecisionStage::Prefill))
+            .instrument(KvDecisionTrace::prefill_dispatch_span(&attempt_span))
             .await;
             // Only a warm read failure is retried cold. Ordinary upstream
             // rejections are forwarded so the client keeps the status/body.
@@ -885,6 +895,7 @@ pub(super) async fn execute(
                 dispatch = completion
                     .restart_pd_attempt()
                     .ok_or("Cold retry resource recheck failed")?;
+                attempt_span = trace_attempt(&dispatch);
                 warm_remote.count("warm_read_cold_retry");
                 warm_remote.read_outcome_in_profile(false, &de.profile);
                 route = PdPath::ColdRemote;
@@ -899,7 +910,7 @@ pub(super) async fn execute(
                     warm_remote.config.max_metadata_bytes,
                     warm_remote.config.max_response_bytes,
                 )
-                .instrument(attempt.dispatch_span(KvDecisionStage::Prefill))
+                .instrument(KvDecisionTrace::prefill_dispatch_span(&attempt_span))
                 .await;
             }
             drop(permit);
@@ -1020,6 +1031,7 @@ pub(super) async fn execute(
                 Some(d) => d,
                 None => return Some(Err("Cold retry resource recheck failed".into())),
             };
+            attempt_span = trace_attempt(&dispatch);
             warm_remote.count("local_guard_cold_retry");
             // One remote retry while the same D reservation still covers the exact work.
             // Local rejected before output; use a fresh backend attempt and P permit.
@@ -1047,7 +1059,7 @@ pub(super) async fn execute(
                 warm_remote.config.max_metadata_bytes,
                 warm_remote.config.max_response_bytes,
             )
-            .instrument(attempt.dispatch_span(KvDecisionStage::Prefill))
+            .instrument(KvDecisionTrace::prefill_dispatch_span(&attempt_span))
             .await;
             drop(permit);
             let fallback = async {

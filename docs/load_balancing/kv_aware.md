@@ -393,8 +393,12 @@ A deferred Decode placeholder has no receipt; its final commitment does.
 Reselection creates a new decision. Colocated requests use `prefill_dispatch` for
 the combined worker call. Program-bound Decode has no KV policy receipt;
 Program Prefill uses one pure selection and reports unavailable token credit.
-A warm-read failure or local-append fallback can produce another
-`prefill_dispatch` under the same decision. Program requests using the native
+In the direct warm-remote path, each scheduler attempt has its own
+`program_pd_attempt` under that decision. A failed warm read and its cold retry
+each own one `prefill_dispatch`. A rejected local append owns no Prefill send.
+Only its remote retry owns a `prefill_dispatch`. The `retry` flag distinguishes
+the replacement attempt without exposing scheduler IDs.
+Program requests using the native
 HTTP pair path retain its client spans. Direct warm-remote sends omit the
 HTTP client span. Only policies exposing the concrete KV policy via
 `as_any()` support Program receipts. These observations leave routing counters unchanged.
