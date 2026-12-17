@@ -19,15 +19,21 @@ vllm-router \
 | `--health-failure-threshold` | `3` | Consecutive failures to exclude a verified worker. |
 | `--health-success-threshold` | `2` | Consecutive successes to clear a canary block. |
 
-In IGW mode, these Router health flags configure canary probes on dynamic workers, while passive `/health` checks on dynamic IGW registrations keep their default settings.
+In IGW mode, the Router uses these thresholds for canaries. Dynamic workers keep the default passive health settings. Check `workers[].is_healthy` in `GET /workers` for each worker’s health. IGW `/readiness` reports whether a router is registered.
 
-## How It Works
+## When probes run
 
-- **Eligibility**: Runs only on regular HTTP workers with a single rank or a pinned DP rank. P/D, EPD, gRPC, external OpenAI providers, and unpinned multi-rank IGW workers are excluded.
-- **Cadence & isolation**: Waits one interval after each sweep and probes only workers idle in this Router for at least that interval (up to 4 concurrent probes Router-wide). Probes bypass admission, routing, and request metrics; overlapping user traffic takes priority and marks the probe `superseded`.
-- **What counts as traffic**: Typed inference requests and transparent proxy requests reset the idle timer. Looking up or cancelling an existing response (`GET /v1/responses/{id}` or `POST /v1/responses/{id}/cancel`) does not. These calls query or cancel existing work.
-- **Auth & redirects**: Uses only the worker's bound HTTP probe credential if configured (never falls back to the router-wide API key) and does not follow redirects.
-- **Independent health gate**: Effective readiness requires both passive `/health` and the canary gate to pass. A valid probe returns one choice with a string `text`, `finish_reason` of `"length"` or `"stop"`, and `usage.completion_tokens == 1`. Empty text is valid for an immediate EOS if the engine counts one token. Zero tokens fail. A worker must pass one valid probe before failures can exclude it (`404`/`405`/`501` before verification backs off to `8x` the interval). Once verified, canary failures block routing independently of `/health`, and passive `200` responses alone do not clear a canary block.
+- Only regular HTTP workers with a single rank or a pinned DP rank qualify. P/D, EPD, gRPC and external OpenAI providers are excluded.
+- The Router waits one interval after each sweep and probes only workers idle for at least that long, up to four at a time.
+- Typed inference and transparent proxy requests reset the idle timer. Looking up or cancelling an existing response (`GET /v1/responses/{id}` or `POST /v1/responses/{id}/cancel`) does not.
+- Probes use only the worker’s configured credential and never follow redirects. They bypass routing, admission and user request metrics. Overlapping traffic marks the result `superseded`.
+
+## How probes affect health
+
+A successful probe returns one choice with a string `text`, a `finish_reason` of `length` or `stop`, and `usage.completion_tokens == 1`. Empty text is valid for an immediate EOS if the engine counts one token. A zero-token reply fails.
+
+- Before the first success, failures do not block routing. HTTP 404, 405 and 501 slow retries to every eight intervals.
+- After the first success, consecutive failures can block the worker. Only successful probes can clear this block at the recovery threshold. The worker must also pass passive health checks to receive traffic.
 
 ## Metrics
 

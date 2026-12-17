@@ -446,23 +446,14 @@ async fn generate(client: &reqwest::Client, worker: &dyn Worker, timeout: Durati
     let Ok(value) = serde_json::from_slice::<Value>(&body) else {
         return ResultKind::Failed;
     };
+    let Some([choice]) = value["choices"].as_array().map(Vec::as_slice) else {
+        return ResultKind::Failed;
+    };
     // An empty EOS reply still needs evidence of one generated token.
-    if value.get("error").is_none_or(Value::is_null)
-        && value
-            .pointer("/usage/completion_tokens")
-            .and_then(Value::as_u64)
-            == Some(1)
-        && value
-            .get("choices")
-            .and_then(Value::as_array)
-            .is_some_and(|choices| {
-                choices.len() == 1
-                    && matches!(
-                        choices[0].get("finish_reason").and_then(Value::as_str),
-                        Some("length" | "stop")
-                    )
-                    && choices[0].get("text").is_some_and(Value::is_string)
-            })
+    if value["error"].is_null()
+        && value["usage"]["completion_tokens"].as_u64() == Some(1)
+        && matches!(choice["finish_reason"].as_str(), Some("length" | "stop"))
+        && choice["text"].is_string()
     {
         ResultKind::Ok
     } else {
@@ -779,6 +770,31 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_accepts_exactly_the_response_limit() {
+        let mut mock = Mock::start().await;
+        let worker = mock.regular();
+        let client = reqwest::Client::new();
+        let body = axum::body::to_bytes(served_one_token().into_body(), RESPONSE_LIMIT_BYTES)
+            .await
+            .unwrap();
+        for (extra, expected) in [(0, ResultKind::Ok), (1, ResultKind::Failed)] {
+            let mut padded = body.to_vec();
+            padded.resize(RESPONSE_LIMIT_BYTES + extra, b' ');
+            let (result, ()) = tokio::join!(
+                generate(&client, worker.as_ref(), Duration::from_secs(3)),
+                async {
+                    let call = time::timeout(Duration::from_secs(3), mock.calls.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    call.reply.send(padded.into_response()).unwrap();
+                }
+            );
+            assert_eq!(result, expected);
+        }
     }
 
     #[tokio::test]

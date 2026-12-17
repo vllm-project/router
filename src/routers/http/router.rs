@@ -141,10 +141,25 @@ pub(crate) struct SseForward {
 }
 
 impl SseForward {
-    // A detached producer can be waiting on a silent upstream when the client
-    // disconnects. Wake it so it drops the stream and its canary traffic guard.
-    async fn client_gone(&self) {
-        self.tx.closed().await;
+    // Detached producers must release the traffic guard even if the worker
+    // goes silent. Prefer upstream EOF to a simultaneous client disconnect.
+    async fn next_chunk<S: Stream + Unpin>(
+        &self,
+        stream: &mut S,
+        traffic: Option<&UserTraffic>,
+        succeeded: &mut bool,
+    ) -> Option<S::Item> {
+        if traffic.is_none() {
+            return stream.next().await;
+        }
+        tokio::select! {
+            biased;
+            chunk = stream.next() => chunk,
+            _ = self.tx.closed() => {
+                *succeeded = false;
+                None
+            }
+        }
     }
 
     /// Waits for capacity for at most `stall_timeout`. Stop forwarding on either
@@ -3061,16 +3076,14 @@ impl Router {
             // Spawn task to forward stream and detect completion
             let producer_load = load.clone();
             let producer = tokio::spawn(async move {
-                let _traffic = traffic;
                 let mut stream = stream;
                 let mut usage_stripper = strip_usage.then(SseUsageStripper::default);
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
-                while let Some(chunk) = tokio::select! {
-                    biased;
-                    chunk = stream.next() => chunk,
-                    _ = forward.client_gone(), if _traffic.is_some() => { stream_succeeded = false; None }
-                } {
+                while let Some(chunk) = forward
+                    .next_chunk(&mut stream, traffic.as_ref(), &mut stream_succeeded)
+                    .await
+                {
                     match chunk {
                         Ok(bytes) => {
                             if completion_echo.is_none() {
@@ -3190,15 +3203,13 @@ impl Router {
 
             // Spawn task to forward stream
             tokio::spawn(async move {
-                let _traffic = traffic;
                 let mut stream = stream;
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
-                while let Some(chunk) = tokio::select! {
-                    biased;
-                    chunk = stream.next() => chunk,
-                    _ = forward.client_gone(), if _traffic.is_some() => { stream_succeeded = false; None }
-                } {
+                while let Some(chunk) = forward
+                    .next_chunk(&mut stream, traffic.as_ref(), &mut stream_succeeded)
+                    .await
+                {
                     match chunk {
                         Ok(bytes) => {
                             if first_sse {
@@ -4525,14 +4536,12 @@ impl RouterTrait for Router {
                     let completion = status.is_success().then_some(program_completion).flatten();
                     let stream_end = StreamEnd::for_http_route(path);
                     streaming_producer = Some(tokio::spawn(async move {
-                        let _traffic = traffic;
                         let mut stream = stream;
                         let mut stream_ok = true;
-                        while let Some(chunk) = tokio::select! {
-                            biased;
-                            chunk = stream.next() => chunk,
-                            _ = forward.client_gone(), if _traffic.is_some() => { stream_ok = false; None }
-                        } {
+                        while let Some(chunk) = forward
+                            .next_chunk(&mut stream, traffic.as_ref(), &mut stream_ok)
+                            .await
+                        {
                             match chunk {
                                 Ok(bytes) => {
                                     if let Some(completion) = &completion {
