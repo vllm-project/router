@@ -1104,21 +1104,33 @@ impl VllmPDRouter {
     }
 
     /// Helper: Stop profiling on a backend server and cancel timeout task
-    async fn stop_profiling(&self, worker_url: &str) {
-        // Only stop profiling if it was enabled
-        if !self.enable_profiling {
-            return;
-        }
+    fn stop_profiling(
+        &self,
+        worker_url: &str,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let profile = self.enable_profiling.then(|| {
+            (
+                self.profiling_tasks.clone(),
+                self.pd_router.clone(),
+                worker_url.to_owned(),
+            )
+        });
+        async move {
+            // Only stop profiling if it was enabled
+            let Some((tasks, router, worker_url)) = profile else {
+                return;
+            };
 
-        // Cancel the timeout task if it exists
-        let mut tasks = self.profiling_tasks.lock().await;
-        if let Some(handle) = tasks.remove(worker_url) {
-            handle.abort();
-            info!("Cancelled profiling timeout task for {}", worker_url);
-        }
+            // Cancel the timeout task if it exists
+            let mut tasks = tasks.lock().await;
+            if let Some(handle) = tasks.remove(&worker_url) {
+                handle.abort();
+                info!("Cancelled profiling timeout task for {}", worker_url);
+            }
 
-        // Stop profiling on the worker
-        self.pd_router.stop_profiling(worker_url).await;
+            // Stop profiling on the worker
+            router.stop_profiling(&worker_url).await;
+        }
     }
 
     /// Modify request for prefill stage (limit output to 1 token)
@@ -3100,18 +3112,6 @@ impl VllmPDRouter {
     ) -> Response {
         let prefill_base_url = prefill_worker.base_url().to_string();
         let decode_base_url = decode_worker.base_url().to_string();
-        let fail = |response: Response, prefill_failed: bool| {
-            attempt.release();
-            if prefill_failed {
-                RouterMetrics::record_pd_prefill_error(&prefill_base_url);
-            } else {
-                RouterMetrics::record_pd_decode_error(&decode_base_url);
-            }
-            RouterMetrics::record_pd_request(path);
-            RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
-            response
-        };
-
         attempt.begin_decode();
         let prefill = self.grpc_frontend.prefill(
             prefill_worker.url(),
@@ -3142,6 +3142,27 @@ impl VllmPDRouter {
                 decode_outcome,
             )
         };
+        let (prefill, prefill_done) = crate::backend::grpc::track_leg(prefill);
+        let (decode, decode_done) = crate::backend::grpc::track_leg(decode);
+        let fail = |response: Response, prefill_failed: bool| {
+            if self.kv_connector == KvConnector::Mooncake {
+                if prefill_failed {
+                    attempt.drain_peer(Stage::Decode, decode_done);
+                } else {
+                    attempt.drain_peer(Stage::Prefill, prefill_done);
+                }
+            }
+            attempt.release();
+            if prefill_failed {
+                RouterMetrics::record_pd_prefill_error(&prefill_base_url);
+            } else {
+                RouterMetrics::record_pd_decode_error(&decode_base_url);
+            }
+            RouterMetrics::record_pd_request(path);
+            RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
+            response
+        };
+
         tokio::pin!(prefill, decode);
 
         let (prefill_kv, response, decode_outcome) = tokio::select! {
@@ -3322,11 +3343,17 @@ impl VllmPDRouter {
         let (prefill_result, early_decode) = if self.kv_connector == KvConnector::Mooncake {
             let base = prefill_base_url.clone();
             let prefill_attempt = attempt.clone();
+            let stop = self.stop_profiling(&base);
             let mut prefill_fut = Box::pin(async move {
                 let _permit = prefill_permit;
-                Self::consume_prefill_response(prefill.send().await, &base, &prefill_attempt).await
+                let result =
+                    Self::consume_prefill_response(prefill.send().await, &base, &prefill_attempt)
+                        .await;
+                drop(_permit);
+                stop.await;
+                result
             });
-            let result = tokio::select! {
+            tokio::select! {
                 result = &mut prefill_fut => (Some(result), None),
                 result = &mut decode_fut => {
                     let prefill = if result.as_ref().is_ok_and(|r| r.status().is_success()) {
@@ -3337,9 +3364,7 @@ impl VllmPDRouter {
                     };
                     (prefill, Some(result))
                 }
-            };
-            self.stop_profiling(&prefill_base_url).await;
-            result
+            }
         } else {
             let prefill_fut = async {
                 let _permit = prefill_permit;
@@ -3360,17 +3385,21 @@ impl VllmPDRouter {
             if self.kv_connector == KvConnector::Mooncake {
                 // Headers do not end a streaming Decode. Drain without buffering
                 // under the HTTP client's existing whole-request timeout.
+                let stop = self.stop_profiling(&decode_base_url);
+                let draining = attempt.clone();
                 attempt.drain_peer(Stage::Decode, async move {
                     let result: reqwest::Result<reqwest::Response> = decode.await;
                     if let Ok(mut response) = result {
                         while let Ok(Some(_)) = response.chunk().await {}
                     }
+                    draining.finish_decode();
+                    stop.await;
                 });
             } else {
                 // join! already completed both sends for the other connectors.
                 attempt.finish_decode();
+                self.stop_profiling(&decode_base_url).await;
             }
-            self.stop_profiling(&decode_base_url).await;
             RouterMetrics::record_pd_prefill_error(&prefill_base_url);
             RouterMetrics::record_pd_request(path);
             RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
@@ -6796,7 +6825,8 @@ mod tests {
                 .get("stream")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if gates.mooncake_overlap && body["prompt"] == "prefill-client-error" {
+            let broken = body["prompt"] == "broken-stream";
+            if gates.mooncake_overlap && (body["prompt"] == "prefill-client-error" || broken) {
                 // Emit headers and a frame before P fails. Keep the rest open.
                 use futures_util::StreamExt;
                 let first = futures_util::stream::once(async {
@@ -6805,6 +6835,10 @@ mod tests {
                 let last = futures_util::stream::once(async move {
                     gates.entered.send("D").unwrap();
                     gates.d.acquire().await.unwrap().forget();
+                    if broken {
+                        gates.entered.send("broken").unwrap();
+                        return Err(std::io::Error::other("decode body failed"));
+                    }
                     Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"data: [DONE]\n\n"))
                 });
                 return Response::new(Body::from_stream(first.chain(last)));
@@ -7042,6 +7076,37 @@ mod tests {
             drop(response); // Covers the never-polled response-body path.
             assert!(router.pd_router.pd_load.snapshot().is_empty());
 
+            if mooncake_overlap {
+                // HTTP gates the response on P without buffering the D stream.
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    let request = router.route_transparent(
+                        None,
+                        "/v1/completions",
+                        &Method::POST,
+                        json!({"model":"test","prompt":"broken-stream","stream":true}),
+                    );
+                    tokio::pin!(request);
+                    let break_body = async {
+                        assert_ne!(events.recv().await.unwrap(), events.recv().await.unwrap());
+                        gates.d.add_permits(1);
+                        assert_eq!(events.recv().await.unwrap(), "broken");
+                    };
+                    tokio::select! {
+                        _ = &mut request => panic!("D body escaped before P completed"),
+                        () = break_body => {}
+                    }
+                    assert_eq!(router.pd_router.pd_load.snapshot().len(), 2);
+                    gates.p.add_permits(1);
+                    let response = request.await;
+                    assert_eq!(response.status(), StatusCode::OK);
+                    assert!(axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .is_err());
+                    assert!(router.pd_router.pd_load.snapshot().is_empty());
+                })
+                .await
+                .unwrap();
+            }
             for (prompt, failed, status) in [
                 (
                     "prefill-client-error",
