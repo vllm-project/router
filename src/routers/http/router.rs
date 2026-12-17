@@ -627,6 +627,15 @@ impl Drop for Router {
     }
 }
 
+fn validate_http_rank(url: &str, dp_size: usize) -> Result<(), String> {
+    if dp_size <= 1 && !crate::backend::is_grpc_url(url) && dp_utils::extract_dp_rank(url).is_ok() {
+        return Err(
+            "Use a plain HTTP worker URL without @rank when intra-node DP size is 1".into(),
+        );
+    }
+    Ok(())
+}
+
 fn kv_discovery_urls(urls: &[String], dp_size: usize) -> Vec<String> {
     // Registration and reconciliation use Worker::base_url(). Only
     // DPAwareWorker removes the rank suffix from the configured URL.
@@ -653,6 +662,9 @@ impl Router {
 
         // All-http or all-grpc. Mixed schemes fail here (not a silent fallback).
         let pool_kind = crate::backend::classify_worker_urls(&worker_urls)?;
+        for url in &worker_urls {
+            validate_http_rank(url, ctx.router_config.intra_node_data_parallel_size)?;
+        }
         let default_policy = ctx.policy_registry.get_default_policy();
         let pending_kv_supervisor = if kv_aware_ops(default_policy.as_ref()).is_some() {
             let (mut supervisor, signals) =
@@ -3234,6 +3246,7 @@ impl Router {
     }
 
     pub async fn add_worker(&self, worker_url: &str) -> Result<String, String> {
+        validate_http_rank(worker_url, self.intra_node_data_parallel_size)?;
         let base = self.worker_base_url(worker_url);
         let mut urls = self.get_worker_urls();
         urls.push(worker_url.to_string());
@@ -3294,7 +3307,6 @@ impl Router {
                         .map_err(|e| format!("Failed to get dp-aware workers: {}", e))?;
                         let mut worker_added: bool = false;
                         let mut kv_discovery_attempted = false;
-                        let mut kv_info = None;
                         for dp_url in &dp_url_vec {
                             if self.worker_registry.get_by_url(dp_url).is_some() {
                                 warn!("Worker {} already exists", dp_url);
@@ -3302,16 +3314,13 @@ impl Router {
                             }
                             if !kv_discovery_attempted {
                                 // Sibling ranks must keep the same live subscriber.
-                                kv_info = self
-                                    .kv_index_supervisor
-                                    .as_ref()
-                                    .and_then(|supervisor| {
-                                        supervisor.worker_registrations().remove(&base)
-                                    })
-                                    .and_then(|registration| registration.info);
-                                if kv_info.is_none() {
-                                    kv_info =
-                                        self.discover_kv_worker(&base).await.map(|(info, _)| info);
+                                if self.kv_index_supervisor.as_ref().is_some_and(|supervisor| {
+                                    supervisor
+                                        .worker_registrations()
+                                        .get(&base)
+                                        .is_none_or(|r| r.info.is_none())
+                                }) {
+                                    self.discover_kv_worker(&base).await;
                                 }
                                 kv_discovery_attempted = true;
                             }
@@ -3343,7 +3352,18 @@ impl Router {
 
                             let worker_arc: Arc<dyn Worker> = Arc::new(new_worker);
                             self.worker_registry.register(worker_arc.clone());
-                            self.register_kv_target(worker_arc.as_ref(), kv_info.as_ref());
+                            // A sibling may have installed the registration during discovery.
+                            // Read metadata and provider together after the last await.
+                            let registration = self
+                                .kv_index_supervisor
+                                .as_ref()
+                                .and_then(|s| s.worker_registrations().remove(&base));
+                            Self::attach_kv_provider(
+                                &self.policy_registry,
+                                worker_arc.as_ref(),
+                                registration.as_ref().and_then(|r| r.info.as_ref()),
+                                registration.as_ref().and_then(|r| r.provider.clone()),
+                            );
 
                             // Notify PolicyRegistry about the new worker
                             let model_id = worker_arc.model_id();
@@ -4605,6 +4625,9 @@ impl RouterTrait for Router {
 mod tests {
     #[test]
     fn discover_pinned_workers_once_per_origin() {
+        assert!(super::validate_http_rank("http://host:8000@0", 1).is_err());
+        assert!(super::validate_http_rank("http://host:8000@0", 2).is_ok());
+        assert!(super::validate_http_rank("grpc://host:8000@0", 1).is_ok());
         let urls = [
             "http://p:80@0",
             "http://p:80@1",
@@ -5342,6 +5365,15 @@ mod tests {
 
     #[tokio::test]
     async fn sequential_pinned_adds_keep_warm_siblings_and_remove_exactly_one_rank() {
+        check_pinned_adds(false).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_pinned_adds_share_the_winning_registration() {
+        check_pinned_adds(true).await;
+    }
+
+    async fn check_pinned_adds(concurrent: bool) {
         use crate::kv_index::source::test_support::{event_payload, full_store};
         use crate::kv_index::KVEvent;
         use axum::{routing::get, Json};
@@ -5395,7 +5427,13 @@ mod tests {
         let router = Router::new(vec![], &ctx).await.unwrap();
         let zero = format!("{base}@0");
         let one = format!("{base}@1");
-        router.add_worker(&zero).await.unwrap();
+        if concurrent {
+            let (a, b) = tokio::join!(router.add_worker(&zero), router.add_worker(&one));
+            a.unwrap();
+            b.unwrap();
+        } else {
+            router.add_worker(&zero).await.unwrap();
+        }
         let supervisor = router.kv_index_supervisor.as_ref().unwrap();
         let provider = supervisor.match_provider_for_worker(&base).unwrap();
         for (rank, publisher) in publishers.iter().enumerate() {
@@ -5411,7 +5449,9 @@ mod tests {
             })
             .await;
         }
-        router.add_worker(&one).await.unwrap();
+        if !concurrent {
+            router.add_worker(&one).await.unwrap();
+        }
         let policy = ctx.policy_registry.get_default_policy();
         let kv = kv_aware_policy(policy.as_ref()).unwrap();
         let check = |url: &str, token| {

@@ -14,10 +14,12 @@ agrees. Other slots then receive no KV credit. Forwarding, load and session
 affinity use local ranks. Multiple publishers, manual layouts
 (`--kv-hybrid-layout`) and static event sources are excluded from remapping.
 
-External rank and hash changes are checked against `/metrics`. A missing
-scrape preserves an unchanged registration. A rebuilt registration must
-verify ownership again. Unverified or load-only candidates get one early
-retry, then resume the regular refresh interval.
+External rank and hash checks use `/metrics`. A hash change reported only
+by `/server_info` does not revoke the mapping. A missing scrape preserves
+an otherwise valid descriptor. If metrics are the only metadata source,
+three consecutive failed probes retire the registration. Rebuilding it
+requires fresh evidence. Unverified publishers get one early retry before
+regular refresh resumes while the descriptor remains available.
 
 ## Versions
 

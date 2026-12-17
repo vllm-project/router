@@ -1740,18 +1740,30 @@ impl KvAwarePolicy {
         cache_key: CacheKey,
         matches: Arc<dyn TieredMatchProvider>,
     ) {
+        let publisher = target.instance_id.clone();
+        self.register_cached_slot(worker_url.into(), target, publisher, cache_key, matches);
+    }
+
+    fn register_cached_slot(
+        &self,
+        worker_url: String,
+        target: RoutableTarget,
+        publisher: Arc<str>,
+        cache_key: CacheKey,
+        matches: Arc<dyn TieredMatchProvider>,
+    ) {
         let Some(dp_rank) = matches.index_rank(target.dp_rank) else {
             return self.register_target(worker_url, target);
         };
         let index_target = RoutableTarget {
-            instance_id: target.instance_id.clone(),
+            instance_id: publisher,
             dp_rank,
         };
         let shared_prefix = matches.shared_prefix_lookup(dp_rank);
         let _guard = self.selection_lock.lock();
         let block_size = cache_key.block_size;
         self.targets.insert(
-            worker_url.into(),
+            worker_url,
             Arc::new(TargetBinding {
                 index_target,
                 target,
@@ -3050,17 +3062,30 @@ impl KvAwareOps for KvAwarePolicy {
         matches: Option<Arc<dyn TieredMatchProvider>>,
     ) {
         let local = worker.dp_rank().unwrap_or(0) as u32;
+        let publisher: Arc<str> = Arc::from(
+            info.map(|info| info.instance_id.as_str())
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| worker.base_url()),
+        );
+        // HTTP origins can share an engine instance ID but serve separate local ranks.
+        // Keep the load key stable even while discovery is unavailable.
         let target = RoutableTarget {
-            instance_id: Arc::from(
-                info.map(|info| info.instance_id.as_str())
-                    .filter(|id| !id.is_empty())
-                    .unwrap_or_else(|| worker.base_url()),
-            ),
+            instance_id: if crate::backend::is_grpc_url(worker.base_url()) {
+                publisher.clone()
+            } else {
+                Arc::from(worker.base_url())
+            },
             dp_rank: local,
         };
         match (info.and_then(|info| info.cache_key.clone()), matches) {
             (Some(cache_key), Some(matches)) => {
-                self.register_target_with_cache_identity(worker.url(), target, cache_key, matches);
+                self.register_cached_slot(
+                    worker.url().into(),
+                    target,
+                    publisher,
+                    cache_key,
+                    matches,
+                );
             }
             _ => self.register_target(worker.url(), target),
         }
@@ -6005,6 +6030,73 @@ mod tests {
         release_receipt(&workers, &receipt);
     }
 
+    #[test]
+    fn shared_publisher_id_does_not_merge_http_origin_load() {
+        struct Publisher(u32);
+        impl TieredMatchProvider for Publisher {
+            fn index_rank(&self, local: u32) -> Option<u32> {
+                (local == 0).then_some(self.0)
+            }
+        }
+        let policy = KvAwarePolicy::default();
+        let workers: Vec<Arc<dyn Worker>> = [1u32, 2]
+            .into_iter()
+            .map(|rank| {
+                let worker = Arc::new(DPAwareWorker::new(
+                    format!("http://worker{rank}:8000"),
+                    0,
+                    2,
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>;
+                let info = WorkerKvInfo {
+                    instance_id: "replica".into(),
+                    block_size: Some(16),
+                    ranks: vec![rank],
+                    cache_key: Some(CacheKey {
+                        model: "m".into(),
+                        block_size: 16,
+                    }),
+                };
+                KvAwareOps::register_worker(
+                    &policy,
+                    worker.as_ref(),
+                    Some(&info),
+                    Some(Arc::new(Publisher(rank))),
+                );
+                worker
+            })
+            .collect();
+        let receipt = policy
+            .select_worker_with_receipt(&workers[..1], Some(&vec![1; 32768]), None, None, None, &[])
+            .unwrap();
+
+        let plan = policy
+            .prepare_selection(
+                &workers,
+                QualifiedKvInput {
+                    tokens: KvRequestTokens::Shared(None),
+                    eligibility: None,
+                },
+                None,
+                None,
+                true,
+                false,
+            )
+            .unwrap();
+        assert_eq!(plan.bindings[0].index_target.dp_rank, 1);
+        assert_eq!(plan.bindings[1].index_target.dp_rank, 2);
+        assert!(plan.bindings[0].cache_key.is_some());
+        assert!(plan.bindings[1].cache_key.is_some());
+        let loads = || {
+            policy
+                .candidate_views(&workers, &plan)
+                .iter()
+                .map(|c| c.load.active_prefill_tokens)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(loads(), [32768, 0]);
+        receipt.slot.as_ref().unwrap().begin_decode();
+    }
     #[test]
     fn publisher_remap_keeps_inflight_load_on_the_local_slot() {
         struct Publisher(bool);
