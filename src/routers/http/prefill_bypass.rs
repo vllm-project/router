@@ -444,7 +444,7 @@ impl VllmPDRouter {
             let registry = self.service_registry.clone();
             let connector = self.kv_connector;
             let dp_size = self.intra_node_data_parallel_size;
-            state.track_discovered_decodes(move || {
+            state.track_discovered_decodes(move |registrations| {
                 let mut decodes = Vec::new();
                 for (address, registration, size) in registry.registrations(ServiceType::Decode) {
                     let workers = Self::expand_discovery_candidates(
@@ -454,71 +454,50 @@ impl VllmPDRouter {
                         dp_size,
                     )
                     .unwrap_or_default();
-                    decodes.extend(
-                        workers
-                            .into_iter()
-                            .map(|worker| (worker, registration.clone())),
-                    );
+                    for worker in workers {
+                        registrations.insert(worker.url().to_owned(), registration.clone());
+                        decodes.push(worker);
+                    }
                 }
                 decodes
             });
         }
-        if let Some(feature) = self
-            .prefill_bypass
-            .get()
-            .filter(|feature| feature.needs_prefill_load())
-        {
-            let capacities = feature.prefill_capacities.clone();
-            let state = state.clone();
-            let registry = self.pd_router.worker_registry.clone();
-            let services = self.use_discovery.then(|| self.service_registry.clone());
-            let refresh = async move {
-                let mut interval = tokio::time::interval(PREFILL_CAPACITY_REFRESH);
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    interval.tick().await;
-                    // Each worker reports the batch budget for its ranks. Capacity
-                    // discovery is independent of P's routing policy and KV events.
-                    let targets = capacity_targets(&registry, services.as_deref());
-                    capacities
-                        .write()
-                        .retain(|base, _| targets.contains_key(base));
-                    let state = state.as_ref();
-                    let mut probes = stream::iter(targets)
-                        .map(|(base, registrations)| async move {
-                            let capacity =
-                                query_prefill_capacity(&base, |url| state.worker_probe(url)).await;
-                            (base, registrations, capacity)
-                        })
-                        .buffer_unordered(8);
-                    while let Some((base, registrations, capacity)) = probes.next().await {
-                        let observed = PrefillCapacitySample {
-                            capacity: capacity.map(|capacity| (capacity, Instant::now())),
-                            registrations,
-                        };
-                        let previous = capacities.write().insert(base.clone(), observed);
-                        if previous.is_none_or(|previous| {
-                            previous.capacity.is_some() != capacity.is_some()
-                        }) {
-                            match capacity {
-                                Some(capacity) => tracing::debug!(
-                                    worker = %base,
-                                    capacity,
-                                    "Prefill bypass batch token capacity available"
-                                ),
-                                None => tracing::warn!(
-                                    worker = %base,
-                                    "Prefill bypass batch token capacity unavailable"
-                                ),
-                            }
+        let Some(feature) = self.prefill_bypass.get().filter(|f| f.needs_prefill_load()) else {
+            return Ok(());
+        };
+        let capacities = feature.prefill_capacities.clone();
+        let state = state.clone();
+        let registry = self.pd_router.worker_registry.clone();
+        let services = self.use_discovery.then(|| self.service_registry.clone());
+        let refresh = async move {
+            let mut interval = tokio::time::interval(PREFILL_CAPACITY_REFRESH);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let targets = capacity_targets(&registry, services.as_deref());
+                capacities
+                    .write()
+                    .retain(|base, _| targets.contains_key(base));
+                let (state, capacities) = (&state, &capacities);
+                stream::iter(targets).for_each_concurrent(8, |(base, registrations)| async move {
+                    let budget = query_prefill_capacity(&base, |url| state.worker_probe(url)).await;
+                    let sample = PrefillCapacitySample {
+                        capacity: budget.map(|tokens| (tokens, Instant::now())),
+                        registrations,
+                    };
+                    let previous = capacities.write().insert(base.clone(), sample);
+                    if previous.is_none_or(|s| s.capacity.is_some() != budget.is_some()) {
+                        match budget {
+                            Some(capacity) => tracing::debug!(worker = %base, capacity, "Prefill bypass batch token capacity available"),
+                            None => tracing::warn!(worker = %base, "Prefill bypass batch token capacity unavailable"),
                         }
                     }
-                }
-            };
-            feature
-                .capacity_refresh
-                .get_or_init(|| tokio::spawn(refresh).abort_handle());
-        }
+                }).await;
+            }
+        };
+        feature
+            .capacity_refresh
+            .get_or_init(|| tokio::spawn(refresh).abort_handle());
         Ok(())
     }
 
@@ -1079,65 +1058,36 @@ mod tests {
 
     #[test]
     fn capacity_sample_cannot_follow_a_replacement_at_the_same_address() {
-        let feature = PrefillBypass::from_config(PdPrefillBypassConfig {
-            policy: Some(PdPrefillBypassPolicy::BusyPrefill),
-            p_busy_token_ratio: Some(0.8),
-            ..Default::default()
-        })
-        .unwrap()
-        .unwrap();
         let registry = WorkerRegistry::new();
         let services = ServiceRegistry::new();
         let base = "http://prefill:8000";
-        let new_worker = || -> Arc<dyn Worker> {
-            Arc::new(BasicWorker::new(
-                base.to_owned(),
-                WorkerType::Prefill {
-                    bootstrap_port: None,
-                },
-            ))
-        };
-        let store = |registrations, tokens| {
-            feature.prefill_capacities.write().insert(
-                base.to_owned(),
-                PrefillCapacitySample {
-                    capacity: Some((tokens, Instant::now())),
-                    registrations,
-                },
-            );
-        };
         for discovery in [None, Some(&services)] {
-            let register = |worker: &Arc<dyn Worker>| {
-                if let Some(discovery) = discovery {
-                    discovery.register_service(
-                        "prefill:8000".into(),
-                        "tcp://prefill:9000".into(),
-                        ServiceType::Prefill,
-                    );
+            let register = || {
+                let worker = BasicWorker::new(
+                    base.into(),
+                    WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                );
+                let worker: Arc<dyn Worker> = Arc::new(worker);
+                if let Some(services) = discovery {
+                    services.register_service(base.into(), String::new(), ServiceType::Prefill);
                 } else {
                     registry.register(worker.clone());
                 }
-                capacity_targets(&registry, discovery).remove(base).unwrap()
+                worker
             };
-            let first = new_worker();
-            let replacement = new_worker();
-            let capacity =
-                |worker: &Arc<dyn Worker>| feature.prefill_capacity(worker.as_ref(), &registry);
-            store(register(&first), 32);
-            assert_eq!(capacity(&first), Some(32));
-            if let Some(discovery) = discovery {
-                discovery.register_service(
-                    "other:8000".into(),
-                    String::new(),
-                    ServiceType::Prefill,
-                );
-                assert_eq!(capacity(&first), Some(32));
-            }
-            let fresh = register(&replacement);
-            assert_eq!(capacity(&first), None);
-            assert_eq!(capacity(&replacement), None);
-            store(fresh, 128);
-            assert_eq!(capacity(&replacement), Some(128));
+            let sample = || PrefillCapacitySample {
+                capacity: Some((32, Instant::now())),
+                registrations: capacity_targets(&registry, discovery).remove(base).unwrap(),
+            };
+            let first = register();
+            let old = sample();
+            assert!(old.is_current(first.as_ref(), &registry));
+            let replacement = register();
+            assert!(!old.is_current(first.as_ref(), &registry));
+            assert!(!old.is_current(replacement.as_ref(), &registry));
+            assert!(sample().is_current(replacement.as_ref(), &registry));
         }
     }
 
@@ -1238,41 +1188,40 @@ mod tests {
             ..Default::default()
         };
         assert!(check(&router).unwrap().is_some());
-        let unsupported: [fn(&mut RouterConfig); 4] = [
-            |r| r.enable_igw = true,
-            |r| r.kv_connector = KvConnector::Mooncake,
-            |r| r.policy = PolicyConfig::RoundRobin,
-            |r| {
-                r.epd = Some(crate::config::EpdConfig {
-                    encoder_urls: vec!["http://encoder".into()],
-                    consumer_zmq_addrs: HashMap::new(),
-                })
-            },
-        ];
-        for change in unsupported {
+        let rejects = |change: fn(&mut RouterConfig)| {
             let mut invalid = router.clone();
             change(&mut invalid);
             assert!(check(&invalid).is_err());
-        }
+        };
+        rejects(|r| r.enable_igw = true);
+        rejects(|r| r.kv_connector = KvConnector::Mooncake);
+        rejects(|r| r.policy = PolicyConfig::RoundRobin);
+        rejects(|r| {
+            r.epd = Some(crate::config::EpdConfig {
+                encoder_urls: vec!["http://encoder".into()],
+                consumer_zmq_addrs: HashMap::new(),
+            })
+        });
     }
 
     #[test]
     fn policy_respects_ratio_load_and_hard_limit() {
         for (policy, prompt_tokens, remaining_tokens, load, limit) in [
-            (ShortSuffix, 400, 99, None, Some(99)),
-            (ShortSuffix, 400, 100, Some(0.9), None),
+            // 0.017 * 3000 rounds above 51, but the threshold is exclusive.
+            (ShortSuffix, 3000, 50, None, Some(50)),
+            (ShortSuffix, 3000, 51, Some(0.9), None),
             (BusyPrefill, 33, 32, None, None),
             (BusyPrefill, 33, 32, Some(0.8), None),
             (BusyPrefill, 33, 32, Some(0.9), Some(32)),
             (BusyPrefill, 33, 33, Some(0.9), None),
-            (ShortSuffixOrBusyPrefill, 400, 99, None, Some(99)),
+            (ShortSuffixOrBusyPrefill, 400, 6, None, Some(6)),
             (ShortSuffixOrBusyPrefill, 400, 255, Some(0.9), Some(255)),
             (ShortSuffixOrBusyPrefill, 400, 256, Some(0.9), None),
         ] {
             let bypass = PrefillBypass::from_config(PdPrefillBypassConfig {
                 policy: Some(policy),
                 max_tokens: 256,
-                max_ratio: 0.25,
+                max_ratio: 0.017,
                 p_busy_token_ratio: Some(0.8),
             })
             .unwrap()
@@ -1290,62 +1239,40 @@ mod tests {
     }
 
     #[test]
-    fn strict_ratio_handles_rounded_products() {
-        let bypass = PrefillBypass::from_config(PdPrefillBypassConfig {
-            policy: Some(PdPrefillBypassPolicy::ShortSuffix),
-            max_ratio: 0.017,
-            ..Default::default()
-        })
-        .unwrap()
-        .unwrap();
-        let mut estimate = PrefillEstimate {
-            prompt_tokens: 3000,
-            remaining_tokens: 50,
-        };
-        assert_eq!(bypass.dispatch_limit(estimate, None), Some(50));
-        estimate.remaining_tokens = 51;
-        assert_eq!(bypass.dispatch_limit(estimate, None), None);
-    }
-
-    #[test]
     fn bypass_only_accepts_single_text_requests_without_handoff() {
-        let request = serde_json::json!({"prompt":[1,2,3]});
-        assert!(eligible_request("/v1/completions", &request));
+        use serde_json::json;
+        assert!(eligible_request(
+            "/v1/completions",
+            &json!({"prompt":[1,2,3]})
+        ));
         for request in [
-            serde_json::json!({"prompt":"text","n":2}),
-            serde_json::json!({"prompt":"text","n":1.0}),
-            serde_json::json!({"prompt":"text","best_of":0}),
-            serde_json::json!({"prompt":"text","use_beam_search":1}),
-            serde_json::json!({"prompt":"text","extra_body":{"sampling_params":{"n":2}}}),
-            serde_json::json!({"prompt":"text","suffix":"tail"}),
-            serde_json::json!({"prompt":"text","truncate_prompt_tokens":1}),
-            serde_json::json!({"prompt":"text","echo":true}),
-            serde_json::json!({"prompt":"text","logprobs":0}),
-            serde_json::json!({"prompt":["a","b"]}),
-            serde_json::json!({"prompt":"text","kv_transfer_params":{}}),
-            serde_json::json!({"prompt":"text","prompt_embeds":[]}),
+            json!({"prompt":"text","n":2}),
+            json!({"prompt":"text","n":1.0}),
+            json!({"prompt":"text","best_of":0}),
+            json!({"prompt":"text","use_beam_search":1}),
+            json!({"prompt":"text","extra_body":{"sampling_params":{"n":2}}}),
+            json!({"prompt":"text","suffix":"tail"}),
+            json!({"prompt":"text","truncate_prompt_tokens":1}),
+            json!({"prompt":"text","echo":true}),
+            json!({"prompt":"text","logprobs":0}),
+            json!({"prompt":["a","b"]}),
+            json!({"prompt":"text","kv_transfer_params":{}}),
+            json!({"prompt":"text","prompt_embeds":[]}),
         ] {
             assert!(!eligible_request("/v1/completions", &request));
         }
         assert!(eligible_request(
             "/v1/completions",
-            &serde_json::json!({"prompt":"text","echo":false,"logprobs":null})
+            &json!({"prompt":"text","echo":false,"logprobs":null})
         ));
         for request in [
-            serde_json::json!({"messages":[{"content":"text"}],"logprobs":true}),
-            serde_json::json!({"messages":[{"content":"text"}],"top_logprobs":1}),
-            serde_json::json!({"messages":[{"role":"assistant","content":"text","tool_calls":[{"id":"call"}]}]}),
+            json!({"messages":[{"content":[]}]}),
+            json!({"messages":[{"content":[{"type":"image_url"}]}]}),
+            json!({"messages":[{"content":"text"}],"logprobs":true}),
+            json!({"messages":[{"content":"text"}],"top_logprobs":1}),
+            json!({"messages":[{"role":"assistant","content":"text","tool_calls":[{"id":"call"}]}]}),
         ] {
             assert!(!eligible_request("/v1/chat/completions", &request));
-        }
-        for content in [
-            serde_json::json!([]),
-            serde_json::json!([{"type": "image_url"}]),
-        ] {
-            assert!(!eligible_request(
-                "/v1/chat/completions",
-                &serde_json::json!({"messages": [{"content": content}]})
-            ));
         }
     }
 

@@ -218,6 +218,22 @@ mod test_pd_routing {
             assert_eq!(response.status(), StatusCode::OK);
             response
         }
+
+        // Both capacity probes and discovery registrations arrive asynchronously.
+        async fn wait_for_warm_route(&self, expected: &[&str]) {
+            loop {
+                self.route(completion("warm")).await;
+                let calls = self.take_calls();
+                if calls == expected {
+                    return;
+                }
+                assert!(
+                    matches!(calls.as_slice(), ["P", "D"] | ["local"]),
+                    "{calls:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
     }
 
     fn completion(user: &str) -> Value {
@@ -226,6 +242,13 @@ mod test_pd_routing {
 
     fn warm_chat() -> Value {
         json!({"model":"mock-model", "messages":[{"role":"user","content":"warm"}]})
+    }
+
+    fn register(dealer: &zmq::Socket, role: &str, address: &str, endpoint: &str) {
+        let registration = json!({"type":role, "http_address":address, "zmq_address":endpoint});
+        dealer
+            .send(rmp_serde::to_vec_named(&registration).unwrap(), 0)
+            .unwrap();
     }
 
     async fn mock_http_bypass(pool: Pool) -> HttpBypassFixture {
@@ -294,34 +317,24 @@ mod test_pd_routing {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let discovery_address = (pool == Pool::Discovery).then(|| {
-            std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .to_string()
-        });
-        let mut prefill_urls = vec![];
-        let mut decode_urls = vec![];
-        if discovery_address.is_none() {
-            prefill_urls.push((format!("{base}/p"), None));
-            decode_urls.push(format!("{base}/d"));
-            if affinity {
-                decode_urls.push(format!("{base}/bound"));
-            }
+        let discovery_address = (pool == Pool::Discovery)
+            .then(|| format!("127.0.0.1:{}", portpicker::pick_unused_port().unwrap()));
+        let prefill = format!("{base}/p");
+        let decode = format!("{base}/d");
+        let (prefill_urls, mut decode_urls) = if discovery_address.is_some() {
+            (vec![], vec![])
+        } else {
+            (vec![(prefill.clone(), None)], vec![decode.clone()])
+        };
+        if affinity {
+            decode_urls.push(format!("{base}/bound"));
         }
         let mut config = RouterConfig {
             mode: RoutingMode::VllmPrefillDecode {
                 prefill_urls,
                 decode_urls,
                 prefill_policy: Some(PolicyConfig::RoundRobin),
-                decode_policy: Some(PolicyConfig::KvAware {
-                    router_temperature: 0.0,
-                    kv_penalty_host: 0.8,
-                    kv_penalty_external: 0.6,
-                    kv_penalty_disk: 0.4,
-                    static_kv_event_sources: Default::default(),
-                }),
+                decode_policy: Some(serde_json::from_value(json!({"type": "kv_aware"})).unwrap()),
                 discovery_address: discovery_address.clone(),
             },
             kv_aware_session_affinity_ttl_secs: affinity.then_some(60),
@@ -330,14 +343,8 @@ mod test_pd_routing {
         };
         if let Some(layout) = manual {
             config.pd_kv_event_sources.insert(
-                format!("{base}/d"),
-                vllm_router_rs::config::PdKvEventSources {
-                    endpoints: vec![],
-                    replay_endpoints: None,
-                    model: None,
-                    block_size: 16,
-                    hybrid: Some(layout),
-                },
+                decode.clone(),
+                serde_json::from_value(json!({"endpoints": [], "hybrid": layout})).unwrap(),
             );
         }
         let client = reqwest::Client::builder()
@@ -369,17 +376,9 @@ mod test_pd_routing {
             let dealer = zmq::Context::new().socket(zmq::DEALER).unwrap();
             dealer.set_linger(0).unwrap();
             dealer.connect(&format!("tcp://{address}")).unwrap();
-            for (role, suffix) in [("P", "p"), ("D", "d")] {
-                let registration = json!({
-                    "type": role,
-                    "http_address": format!("{base}/{suffix}"),
-                    "zmq_address": format!("tcp://{role}:1"),
-                });
-                dealer
-                    .send(rmp_serde::to_vec_named(&registration).unwrap(), 0)
-                    .unwrap();
-            }
-            (dealer, format!("{base}/d"))
+            register(&dealer, "P", &prefill, "tcp://P:1");
+            register(&dealer, "D", &decode, "tcp://D:1");
+            (dealer, decode)
         });
         publisher.restore(&(0..32).collect::<Vec<_>>(), 16).await;
         HttpBypassFixture {
@@ -428,13 +427,8 @@ mod test_pd_routing {
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(f.route(completion("hold")), async {
                 f.workers.entered.notified().await;
-                loop {
-                    f.route(completion("warm")).await;
-                    if f.take_calls().last() == Some(&"local") {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
+                assert_eq!(f.take_calls(), ["P"]);
+                f.wait_for_warm_route(&["local"]).await;
                 f.workers.release.notify_one();
             });
         })
@@ -457,22 +451,10 @@ mod test_pd_routing {
 
         // Same HTTP address, new ZMQ endpoint. The replacement has not replayed any KV.
         let (dealer, address) = f.registration.as_ref().unwrap();
-        let replacement = json!({"type":"D","http_address":address,"zmq_address":"tcp://D:2"});
-        dealer
-            .send(rmp_serde::to_vec_named(&replacement).unwrap(), 0)
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                f.route(completion("warm")).await;
-                match f.take_calls().as_slice() {
-                    ["P", "D"] => break,
-                    ["local"] => tokio::time::sleep(Duration::from_millis(10)).await,
-                    calls => panic!("unexpected routing {calls:?}"),
-                }
-            }
-        })
-        .await
-        .expect("replacement inherited the previous Decode's KV");
+        register(dealer, "D", address, "tcp://D:2");
+        tokio::time::timeout(Duration::from_secs(2), f.wait_for_warm_route(&["P", "D"]))
+            .await
+            .expect("replacement inherited the previous Decode's KV");
     }
 
     #[tokio::test]

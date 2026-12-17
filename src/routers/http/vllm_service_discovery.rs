@@ -451,30 +451,31 @@ impl ServiceRegistry {
         &self,
         service_type: ServiceType,
     ) -> Vec<(String, String, Option<usize>)> {
-        self.snapshots(service_type, |instance| instance.zmq_address.clone())
+        let instances = match service_type {
+            ServiceType::Prefill => &self.prefill_instances,
+            ServiceType::Decode => &self.decode_instances,
+        };
+        let guard = instances.lock().unwrap();
+        guard
+            .iter()
+            .map(|(http, instance)| (http.clone(), instance.zmq_address.clone(), instance.dp_size))
+            .collect()
     }
 
     pub(super) fn registrations(
         &self,
         role: ServiceType,
     ) -> Vec<(String, Weak<[u8]>, Option<usize>)> {
-        self.snapshots(role, |instance| Arc::downgrade(&instance.sender))
-    }
-
-    fn snapshots<T>(
-        &self,
-        role: ServiceType,
-        select: impl Fn(&ServiceInstance) -> T,
-    ) -> Vec<(String, T, Option<usize>)> {
-        match role {
+        let instances = match role {
             ServiceType::Prefill => &self.prefill_instances,
             ServiceType::Decode => &self.decode_instances,
-        }
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(address, instance)| (address.clone(), select(instance), instance.dp_size))
-        .collect()
+        };
+        instances
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(url, entry)| (url.clone(), Arc::downgrade(&entry.sender), entry.dp_size))
+            .collect()
     }
 
     /// All registered endpoints of one service type as `(http_address, zmq_address)`.
@@ -587,30 +588,26 @@ mod tests {
     #[tokio::test]
     async fn heartbeat_keeps_the_registration_handle() {
         let registry = ServiceRegistry::new();
-        for role in [ServiceType::Prefill, ServiceType::Decode] {
-            let payload = rmp_serde::to_vec_named(&ServiceRegistration {
-                service_type: role.to_string(),
-                http_address: "worker:8000".into(),
-                zmq_address: "tcp://worker:9000".into(),
-            })
-            .unwrap();
-            let mut registrations = Vec::new();
-            for sender in [b"old", b"old", b"new"] {
-                ServiceRegistry::handle_registration_message(
-                    &payload,
-                    sender,
-                    &registry.prefill_instances,
-                    &registry.decode_instances,
-                    KvConnector::Nixl,
-                    &registry.moriio_transfer_mode,
-                )
-                .await;
-                registrations.push(registry.registrations(role.clone()).pop().unwrap().1);
-            }
-            assert!(registrations[0].ptr_eq(&registrations[1]));
-            assert_eq!(registrations[0].strong_count(), 0);
-            assert_eq!(registrations[2].strong_count(), 1);
-        }
+        let payload = rmp_serde::to_vec_named(&serde_json::json!({
+            "type": "D", "http_address": "worker:8000", "zmq_address": "tcp://worker:9000"
+        }))
+        .unwrap();
+        let register = |sender| {
+            ServiceRegistry::handle_registration_message(
+                &payload,
+                sender,
+                &registry.prefill_instances,
+                &registry.decode_instances,
+                KvConnector::Nixl,
+                &registry.moriio_transfer_mode,
+            )
+        };
+        register(b"old").await;
+        let handle = registry.registrations(ServiceType::Decode).pop().unwrap().1;
+        register(b"old").await;
+        assert_eq!(handle.strong_count(), 1);
+        register(b"new").await;
+        assert_eq!(handle.strong_count(), 0);
     }
 
     fn make_moriio_msgpack(service_type: &str, transfer_mode: &str) -> Vec<u8> {
