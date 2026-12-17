@@ -1461,8 +1461,16 @@ impl Router {
             return None;
         }
         if let Some(prepared) = prepared {
-            let tokens = prepared.tokenized.token_ids.len();
-            if tokens > 0 {
+            // EPD's marker prompt is not the worker's prompt. Count it only
+            // after the encoder stage has written the expanded ids.
+            let tokens = if prepared.media.is_some() {
+                prepared.exact_prompt_tokens()
+            } else if !prepared.tokenized.token_ids.is_empty() {
+                Some(prepared.tokenized.token_ids.len())
+            } else {
+                None
+            };
+            if let Some(tokens) = tokens {
                 let fingerprint = prepared_chat_fingerprint(
                     prepared.request.as_ref(),
                     prepared.tokenized.encode_backend,
@@ -2186,6 +2194,10 @@ impl Router {
         // resolve identity once and gate the extra tokenization by mode, pool
         // and endpoint. Inject upstream usage only for eligible Program streams;
         // the response adapter hides it again if the client did not request it.
+        //
+        // The concrete request comes from `GenerationRequest::grpc_request`
+        // rather than a `serde_json::Value` roundtrip: the only two routes a
+        // gRPC pool admits are exactly the two concrete request types.
         let model_pool = self.resolved_program_model_pool(model_id);
         let resolve_identity_early = is_http
             && self.program_scheduler.as_ref().is_some_and(|scheduler| {
@@ -2212,11 +2224,18 @@ impl Router {
                 .program_scheduler
                 .as_ref()
                 .is_some_and(|scheduler| scheduler.exact_text_endpoint_enabled(route));
-        let prepared = match (pool, typed_req.grpc_request()) {
+        let mut prepared = match (pool, typed_req.grpc_request()) {
             (Some(crate::backend::WorkerPoolKind::Grpc), Some(GrpcRequestRef::Chat(chat)))
                 if route == "/v1/chat/completions" =>
             {
-                match self.frontend.prepare(chat.clone()).await {
+                // Experimental gRPC EPD: media render as markers, expanded by
+                // the encoder stage below.
+                let prepared = if self.epd.is_some() {
+                    self.frontend.prepare_with_media(chat.clone()).await
+                } else {
+                    self.frontend.prepare(chat.clone()).await
+                };
+                match prepared {
                     Ok(prepared) => Some(prepared),
                     Err(error) => {
                         return (prepare_error_status(&error), error.to_string()).into_response();
@@ -2283,6 +2302,20 @@ impl Router {
             }
             _ => None,
         };
+        // Experimental gRPC EPD: encode before admission and selection so both
+        // see PD's exact prompt. Mooncake needs the consumer first; dispatch
+        // encodes then.
+        if let (Some(epd), Some(prepared)) = (&self.epd, prepared.as_mut()) {
+            if !epd.encodes_after_selection() {
+                if let Err(error) = epd
+                    .prepare_grpc(&self.frontend, prepared, "", headers)
+                    .await
+                {
+                    RouterMetrics::record_request_error(route, "encoder_error");
+                    return error.into_response();
+                }
+            }
+        }
 
         // Build the token fact once per request, not per retry attempt. Only
         // request extra Engine usage when there is an actual fact to verify;
@@ -2487,7 +2520,7 @@ impl Router {
                     if kv_ops.is_some() {
                         RouterMetrics::record_kv_routing_input("grpc", "prepared");
                     }
-                    KvRequestTokens::Shared(Some(prepared.tokenized.token_ids.as_ref()))
+                    KvRequestTokens::Shared(Some(prepared.routing_token_ids()))
                 } else {
                     inputs
                         .map(KvRequestTokens::PerWorker)
@@ -2594,6 +2627,13 @@ impl Router {
                 // Client errors (4xx) are not worker failures - only server errors (5xx)
                 // should count against the circuit breaker.
                 let status = response.status();
+                if response
+                    .extensions()
+                    .get::<super::epd::EncoderStageFailure>()
+                    .is_some()
+                {
+                    return response;
+                }
                 let was_available = worker.is_available();
                 worker.record_outcome(status.is_success() || status.is_client_error());
                 if was_available != worker.is_available() {
@@ -2610,7 +2650,13 @@ impl Router {
                 response
             },
             // should_retry predicate
-            |res, _attempt| is_retryable_status(res.status()),
+            |res, _attempt| {
+                is_retryable_status(res.status())
+                    && res
+                        .extensions()
+                        .get::<super::epd::EncoderStageFailure>()
+                        .is_none()
+            },
             // on_backoff hook
             |delay, attempt| {
                 RouterMetrics::record_retry(route);
@@ -2625,7 +2671,12 @@ impl Router {
             let duration = start.elapsed();
             RouterMetrics::record_request(route);
             RouterMetrics::record_generate_duration(duration);
-        } else if !is_retryable_status(response.status()) {
+        } else if !is_retryable_status(response.status())
+            && response
+                .extensions()
+                .get::<super::epd::EncoderStageFailure>()
+                .is_none()
+        {
             RouterMetrics::record_request_error(route, "non_retryable_error");
         }
 
@@ -2795,6 +2846,27 @@ impl Router {
                 )
                     .into_response();
             };
+            let mut prepared = prepared;
+            let mut transfers = None;
+            if let Some(epd) = &self.epd {
+                match epd
+                    .prepare_grpc(&self.frontend, &mut prepared, worker_url, headers)
+                    .await
+                {
+                    Ok(guard) => transfers = guard,
+                    Err(error) => {
+                        RouterMetrics::record_request_error(route, "encoder_error");
+                        if let Some(completion) = &program_completion {
+                            completion.finish(false);
+                        }
+                        let mut response = error.into_response();
+                        response
+                            .extensions_mut()
+                            .insert(super::epd::EncoderStageFailure);
+                        return response;
+                    }
+                }
+            }
             let on_first_output = if is_stream {
                 None
             } else {
@@ -2809,6 +2881,12 @@ impl Router {
                 .frontend
                 .dispatch_with_first_output(worker_url, prepared, on_first_output, engine_observer)
                 .await;
+            // As HTTP EPD: PD owns the transfers once it accepted the request.
+            if response.status().is_success() {
+                if let Some(transfers) = transfers.as_mut() {
+                    transfers.disarm();
+                }
+            }
             if let Some(completion) = program_completion {
                 // Settlement follows the true terminal state, including usage
                 // and cancellation, instead of the response header.
@@ -3224,6 +3302,13 @@ impl Router {
     }
 
     pub async fn add_worker(&self, worker_url: &str) -> Result<String, String> {
+        if let Some(error) = self
+            .epd
+            .as_ref()
+            .and_then(|epd| epd.worker_scheme_error(worker_url))
+        {
+            return Err(error);
+        }
         let mut urls = self.get_worker_urls();
         urls.push(worker_url.to_string());
         crate::backend::classify_worker_urls(&urls)?;
