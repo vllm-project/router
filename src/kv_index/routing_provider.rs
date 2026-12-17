@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use foldhash::fast::RandomState;
 use smallvec::SmallVec;
@@ -190,12 +190,28 @@ impl PlacementMatch {
 }
 
 /// Trust evidence for a placement lookup, carried to the routing commit boundary.
+///
+/// Two kinds of proof exist. A local source pins the snapshot it read, so the
+/// commit can re-check it under a read guard. An external index (Conductor)
+/// owns no local snapshot, stream control or lease; its proof is the freshness
+/// of the answer it just returned, credited for a bounded window.
+///
+/// Credit is never granted without one of these: a provider that reports hits
+/// but no proof is scored as a miss and its workers stay eligible.
 pub(crate) struct PlacementEvidence {
-    snapshot: PlacementSnapshot,
-    control: Arc<StreamControl>,
+    target: RoutableTarget,
+    snapshot: Option<PlacementSnapshot>,
+    control: Option<Arc<StreamControl>>,
     lease: Option<SourceLease>,
     /// Only a shared source prices a rank other than its index owner.
     pool_grant: Option<(RoutableTarget, WorkerLayoutGrant)>,
+    /// Set for an external provider's answer; no local snapshot exists.
+    external: Option<ExternalEvidence>,
+}
+
+struct ExternalEvidence {
+    observed_at: Instant,
+    ttl: Duration,
 }
 
 /// The worker's authorization to restore Store pages using its observed layout.
@@ -227,11 +243,40 @@ impl PlacementEvidence {
         control: Arc<StreamControl>,
         lease: Option<SourceLease>,
     ) -> Self {
+        let target = snapshot.version.target().clone();
         Self {
-            snapshot,
-            control,
+            target,
+            snapshot: Some(snapshot),
+            control: Some(control),
             lease,
             pool_grant: None,
+            external: None,
+        }
+    }
+
+    /// Register the hits of one external lookup as fresh, bounded proof.
+    ///
+    /// Providers call this from `matches_with_cache` when the cache expects
+    /// evidence. It is a no-op for lookups that carry no evidence (pure scoring
+    /// passes), so a provider can call it unconditionally.
+    pub(crate) fn publish_external(
+        hits: &[TierMatch],
+        ttl: Duration,
+        cache: &mut RequestHashCache<'_>,
+    ) {
+        let Some(placement) = &mut cache.placement else {
+            return;
+        };
+        let observed_at = Instant::now();
+        for hit in hits {
+            placement.push(Self {
+                target: hit.target.clone(),
+                snapshot: None,
+                control: None,
+                lease: None,
+                pool_grant: None,
+                external: Some(ExternalEvidence { observed_at, ttl }),
+            });
         }
     }
 
@@ -259,7 +304,7 @@ impl PlacementEvidence {
     pub(crate) fn target(&self) -> &RoutableTarget {
         self.pool_grant
             .as_ref()
-            .map_or_else(|| self.snapshot.version.target(), |(target, _)| target)
+            .map_or(&self.target, |(target, _)| target)
     }
 
     pub(crate) fn is_pool(&self) -> bool {
@@ -267,7 +312,13 @@ impl PlacementEvidence {
     }
 
     pub(crate) fn is_revoked(&self) -> bool {
-        !self.snapshot.is_current(&self.control, self.lease.as_ref())
+        if let Some(external) = &self.external {
+            return external.observed_at.elapsed() > external.ttl;
+        }
+        let (Some(snapshot), Some(control)) = (&self.snapshot, &self.control) else {
+            return true;
+        };
+        !snapshot.is_current(control, self.lease.as_ref())
             || self
                 .pool_grant
                 .as_ref()
@@ -275,22 +326,32 @@ impl PlacementEvidence {
     }
 
     /// Try the source guards without waiting under the policy's selection lock.
+    ///
+    /// Only local proofs are pinned; an external proof is validated by its own
+    /// freshness and contributes no guard. Any proof at all satisfies the
+    /// "there was something to trust" check, so a purely external lookup is not
+    /// reported as missing.
     pub(crate) fn try_pin_all<'a>(
         evidence: impl Iterator<Item = &'a Self>,
     ) -> Result<SmallVec<[SourceReadGuard<'a>; 1]>, PlacementPinError> {
         let mut pins = SmallVec::new();
+        let mut proofs = 0usize;
         for proof in evidence {
-            let guard = proof
-                .snapshot
-                .version
-                .try_read()
-                .ok_or(PlacementPinError::Busy)?;
-            if proof.is_revoked() {
+            proofs += 1;
+            if let Some(snapshot) = &proof.snapshot {
+                let guard = snapshot
+                    .version
+                    .try_read()
+                    .ok_or(PlacementPinError::Busy)?;
+                if proof.is_revoked() {
+                    return Err(PlacementPinError::Revoked);
+                }
+                pins.push(guard);
+            } else if proof.is_revoked() {
                 return Err(PlacementPinError::Revoked);
             }
-            pins.push(guard);
         }
-        if pins.is_empty() {
+        if proofs == 0 {
             return Err(PlacementPinError::Missing);
         }
         Ok(pins)
@@ -491,6 +552,12 @@ impl<'a> RequestHashCache<'a> {
 
     pub(crate) fn has_images(&self) -> bool {
         !self.images.is_empty()
+    }
+
+    /// Whether this prompt carries an image prefix that token-only providers
+    /// cannot hash.
+    pub(crate) fn prompt_has_images(&self, tokens: &[u32]) -> bool {
+        self.images.contains_key(&PromptKey(tokens))
     }
 
     fn prompt_slot(&mut self, tokens: &'a [u32]) -> usize {

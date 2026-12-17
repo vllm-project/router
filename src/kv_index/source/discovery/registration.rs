@@ -302,7 +302,12 @@ impl KvIndexSupervisor {
                 // This replay protocol sends only start_seq, not a source key.
                 if !seen_replays.insert(endpoint)
                     || workers.iter().any(|(url, worker)| {
-                        url != worker_url && worker.replay_endpoints.contains(endpoint)
+                        url != worker_url
+                            && worker
+                                .replay_endpoints
+                                .iter()
+                                .flatten()
+                                .any(|candidate| candidate == endpoint)
                     })
                 {
                     return Err("KV replay endpoints must be independent".into());
@@ -326,7 +331,17 @@ impl KvIndexSupervisor {
         }
         // Publish the new registration while holding the source-owner lock.
         let active = Arc::new(AtomicBool::new(!load_only));
-        let lifecycle = Arc::new(WorkerLifecycle::new(active.clone(), !load_only, descriptor));
+        // External placement index: nothing here consumes layout freshness, so the
+        // lifecycle must not mark the worker stale every LAYOUT_FRESHNESS and
+        // force a rebuild that drops session affinity.
+        let lifecycle = Arc::new(WorkerLifecycle::new(
+            active.clone(),
+            !load_only
+                && !self
+                    .external_placement_only
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            descriptor,
+        ));
         if let Some(previous) = workers.remove(worker_url) {
             self.installed.retire_worker(previous);
         }
@@ -350,6 +365,64 @@ impl KvIndexSupervisor {
                 incompatible_ranks,
                 recovery = "restart vLLM with --prefix-caching-hash-algo sha256_cbor, then re-add the worker or restart Router",
                 "KV registration is load-only because every rank reported an incompatible prefix hash"
+            );
+            return Ok(info);
+        }
+        // External placement index owns residency: publish this worker's event
+        // endpoints and cache identity, but spawn no subscriber and record no
+        // residency. Without this the router ingests a second, unused copy of the
+        // stream -- and that copy's root-proof gate rejects entire batches whenever
+        // the connector publishes hybrid layout metadata.
+        if self
+            .external_placement_only
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let mut live_sources = Vec::with_capacity(event_sources.len());
+            let mut replay_endpoints = Vec::new();
+            let mut ranks = Vec::with_capacity(event_sources.len());
+            for ev in &event_sources {
+                live_sources.push(LiveSource {
+                    publisher: ev.pub_endpoint.clone(),
+                    topic: ev.topic.clone(),
+                    rank: ev.dp_rank,
+                    lease: crate::kv_index::source::binding::SourceLease::new(active.clone()),
+                });
+                replay_endpoints.push(ev.replay_endpoint.clone());
+                ranks.push(ev.dp_rank);
+            }
+            let published = ranks.len();
+            let indexer = self.installed.acquire_identity(&key);
+            let provider = Arc::new(LayoutWorkerProvider {
+                indexes: HashMap::default(),
+                lifecycle: lifecycle.clone(),
+            });
+            workers.insert(
+                worker_url.to_string(),
+                WorkerSubs {
+                    active,
+                    key: key.clone(),
+                    source_id,
+                    worker_origin,
+                    replay_endpoints,
+                    live_sources,
+                    ranks: ranks.clone(),
+                    indexer,
+                    provider,
+                    handles: Vec::new(),
+                },
+            );
+            let info = WorkerKvInfo {
+                instance_id,
+                block_size: Some(block_size),
+                ranks,
+                cache_key: Some(key),
+            };
+            self.publish_registration(worker_url, lifecycle, &info, discovery.base_models);
+            self.check_block_size(worker_url, Some(block_size));
+            info!(
+                worker_url,
+                endpoints = published,
+                "kv_index: external placement index owns residency; endpoints published without local subscription"
             );
             return Ok(info);
         }
@@ -391,7 +464,7 @@ impl KvIndexSupervisor {
                 rank,
                 lease,
             });
-            replay_endpoints.extend(ev.replay_endpoint.clone());
+            replay_endpoints.push(ev.replay_endpoint.clone());
             targets.push((ev, index.clone()));
             indexes.insert(rank, index);
             handles.push(Arc::new(handle));

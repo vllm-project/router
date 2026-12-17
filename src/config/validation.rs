@@ -489,6 +489,7 @@ impl ConfigValidator {
                 kv_penalty_external,
                 kv_penalty_disk,
                 static_kv_event_sources,
+                kv_index,
             } => {
                 if !router_temperature.is_finite() || *router_temperature < 0.0 {
                     return Err(ConfigError::InvalidValue {
@@ -512,6 +513,15 @@ impl ConfigValidator {
                 }
                 for (worker, source) in static_kv_event_sources.iter() {
                     source.validate(worker)?;
+                }
+                if let Some(kv_index) = kv_index.as_deref() {
+                    kv_index
+                        .validate()
+                        .map_err(|reason| ConfigError::InvalidValue {
+                            field: "policy.kv_index".to_string(),
+                            value: "conductor".to_string(),
+                            reason,
+                        })?;
                 }
             }
             PolicyConfig::PowerOfTwo {
@@ -1605,6 +1615,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                kv_index: None,
             },
         );
 
@@ -1765,6 +1776,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                kv_index: None,
             },
         );
         config.pd_kv_event_sources.insert(
@@ -1950,6 +1962,7 @@ mod tests {
                         kv_penalty_external: 0.6,
                         kv_penalty_disk: 0.3,
                         static_kv_event_sources: Default::default(),
+                        kv_index: None,
                     });
                 }
             }
@@ -1982,6 +1995,7 @@ mod tests {
                     kv_penalty_external: 0.6,
                     kv_penalty_disk: 0.3,
                     static_kv_event_sources: Default::default(),
+                    kv_index: None,
                 }),
                 discovery_address: None,
             },

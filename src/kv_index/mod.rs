@@ -1,7 +1,12 @@
 //! Multi-tier KV cache placement index, fed by engine events.
 
-pub(crate) mod config;
+pub mod config;
+pub mod provider;
 pub use config::apply_kv_layout_file;
+pub use config::backend::{
+    apply_kv_index_document, CircuitBreakerSettings, ConductorBackendConfig, ConductorHashSettings,
+    KvIndexBackend, KvIndexConfig,
+};
 pub(crate) mod observation;
 pub mod request_hash;
 mod routing_provider;
@@ -33,8 +38,7 @@ pub use discovery::{
     CacheKey, KvEventSourceEntry, KvEventSourcesResponse, KvIndexSupervisor, WorkerKvInfo,
 };
 pub use layout::{
-    AdapterCapability, CacheCapabilities, CacheGroup, GroupCapability, GroupRule,
-    MooncakePoolConfig, PoolAccess, PoolGroup, RankCapability,
+    AdapterCapability, CacheCapabilities, CacheGroup, GroupCapability, GroupRule, RankCapability,
 };
 pub use source::binding::SourceBinding;
 pub(crate) use source::endpoints::canonical_endpoint;
@@ -42,12 +46,9 @@ pub use source::events::decode::decode_batch;
 pub use source::events::event_stream::{
     EventStream, EventSubscriberHandle, StreamError, StreamLease,
 };
-pub(crate) use source::events::mooncake_store::StoreDiskContinuation;
 pub use source::SourceError;
 pub use storage::KvBlockIndexer;
-pub use types::{
-    KvRoutePrediction, ResidencyOwner, RoutableTarget, SourceId, StorageTier, TierMatch,
-};
+pub use types::{ResidencyOwner, RoutableTarget, SourceId, StorageTier, TierMatch};
 pub use wire::{AllBlocksCleared, BlockRemoved, BlockStored, KVEvent, KVEventBatch};
 
 // Out-of-band loss fence: advisory queue overflow can never leave warm state trusted.

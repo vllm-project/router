@@ -3,6 +3,8 @@
 use crate::config::{ConfigError, ConfigResult, PolicyConfig, RouterConfig, RoutingMode};
 use serde::{Deserialize, Serialize};
 
+pub mod backend;
+
 mod layout_file;
 pub use layout_file::apply_kv_layout_file;
 

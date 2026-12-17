@@ -2,6 +2,141 @@
 
 The `kv_aware` policy routes requests using estimated KV prefix reuse and worker load. It supports full and hybrid attention in colocated and prefill/decode disaggregated (P/D) deployments with HTTP or native gRPC vLLM workers.
 
+## External placement index (`conductor`)
+
+`kv_aware` can take its cache facts from a Mooncake Conductor instead of the
+router's own event index. The backend and its settings live in **one JSON
+document** rather than a set of flags, because they are one decision:
+
+```json
+{
+  "schema_version": 1,
+  "backend": "conductor",
+  "conductor": {
+    "url": "http://conductor:13333",
+    "tenant_id": "default",
+    "heartbeat_secs": 10,
+    "evidence_ttl_ms": 50,
+    "hash": {
+      "algorithm": "sha256_cbor",
+      "python_hash_seed": "0"
+    },
+    "circuit_breaker": { "max_failures": 3, "cooldown_ms": 5000, "half_open_max": 1 }
+  }
+}
+```
+
+`backend` defaults to `local`, which keeps the in-process index. The document
+describes **how the router talks to the Conductor**, not what the Conductor
+indexes. Which sources exist — engines and shared-pool masters alike — is the
+Conductor's own configuration (`kvevent_instance`), because the Conductor owns
+those subscriptions. A Mooncake Store master is declared there with
+`"type": "Mooncake"`; the router is not involved.
+
+```bash
+# Switch the document and, optionally, override its backend for an A/B run.
+vllm-router --policy kv_aware --kv-index-config kv-index.json
+vllm-router --policy kv_aware --kv-index-config kv-index.json --kv-index-backend conductor
+```
+
+### Registration
+
+The router registers a worker once it can verify the worker's cache identity
+(model and block size) and resolve its event endpoints. Each registration is one
+`POST /register` per `(instance, dp_rank)`. Event endpoints come from the
+worker's discovery report when it has one, otherwise from `--kv-event-source`
+(colocated) or `--pd-kv-events` (P/D). A worker without a verified identity or
+without endpoints is not registered and cannot earn placement credit; the
+router logs why on the registration path.
+
+Workers added after startup (`/add_worker`, service discovery) follow the same
+path as startup workers. A removal unregisters every rank of the instance once
+its last target is gone. Conductor has no lease, so `heartbeat_secs` re-registers
+anything a Conductor restart forgot, including sources whose first registration
+failed.
+
+### What changes
+
+- Conductor answers "which instance holds a prefix of this request, at which
+  tier". The router still owns load, health, affinity and the final pick.
+- Conductor's per-rank ceilings become `device → host → shared pool → disk`
+  segments. The router's cost model credits the device prefix and the best
+  continuation tier that covers its boundary, matching vLLM's two-segment reuse
+  rule; `--kv-penalty-host` / `--kv-penalty-external` / `--kv-penalty-disk`
+  price those tiers (`--kv-penalty-external` is what makes `cpu_share` hits
+  worth anything).
+- A response is credited only for ranks this router registered. Instances it did
+  not register, and per-rank detail it cannot trust, are dropped.
+
+### Requirements
+
+1. **`PYTHONHASHSEED` must be a decimal value or `"random"`.** Engines started
+   without it resolve their hash root from `vllm-none-hash`, which Conductor's
+   `ValidatePythonHashSeed` rejects. Set it on the engines and pin the same
+   value in `hash.python_hash_seed` (required for `backend = "conductor"`).
+2. **The hash algorithm is `sha256_cbor`.** The router's block chain is
+   CBOR-only; a different engine algorithm cannot be reproduced, so any other
+   document value is rejected at startup. The registered hash profile comes
+   from the document's `hash` block; the worker's layout declaration still
+   supplies the cache identity (model, block size) and is required as usual.
+3. **Requests need token ids.** Placement credit only applies to requests whose
+   prompt the router can tokenize; a request without tokens reports
+   `kv_placement_lookups_total{result="missing_tokens"}` and never reaches
+   Conductor.
+4. **A shared pool needs a source in the Conductor's own config.** Without one
+   the `cpu_share` tier is structurally empty — not "no hits today" but "never
+   reported at all". Declare the Store master under the Conductor's
+   `kvevent_instance` with `"type": "Mooncake"`; the router is not involved.
+
+`evidence_ttl_ms` is both the freshness window of one answer and the budget of
+the query that produces it: a hit can never be credited after it expired.
+Control calls (`/register`, `/unregister`, `/services`) use a fixed 1 s budget
+and a 100 ms connect budget. Under
+P/D, a prefill price is prepared at admission and validated at dispatch; a gap
+longer than this window revokes the credit and prices the full prompt instead,
+so a tight window can silently turn into "load only" under slow rendering. A
+Conductor restart forgets every dynamic registration; the router replays them
+on the `heartbeat_secs` cadence.
+
+### Prefill/Decode disaggregation
+
+The same document applies to P/D: with `--vllm-pd-disaggregation`, it reaches
+the top-level policy and every stage policy that is itself `kv_aware`
+(`--prefill-policy kv_aware --decode-policy kv_aware` works), and both pools
+register their sources with the Conductor from `--pd-kv-events` declarations or
+discovery. Differences from regular mode:
+
+- **Two pools, two price tables.** Prefill is priced on the un-cached prompt;
+  Decode is priced on live occupancy plus the context it must newly allocate.
+  Both come from the same external index.
+- **`--pd-kv-events` needs no replay endpoint for Conductor.** The router only
+  uses replay in local subscription mode; the Conductor receives it as an
+  optional field on the wire when the declaration provides one.
+- **`nixl_decode_credit` is not applied.** The local index discounts a Decode
+  hit when a remote prefill pull is longer than what the instance holds, because
+  vLLM replaces the partially filled checkpoint page. The Conductor reports what
+  an instance holds, aggregate over its own tiers, and does not separate
+  "received from prefill" from "already resident" — applying the local rule to
+  it would discount a number the rule was never defined for.
+- **A removal unregisters the instance** once its last rank is gone, and the
+  refresh loop reconciles the index on the `heartbeat_secs` cadence.
+
+### Metrics
+
+| metric | meaning |
+|---|---|
+| `vllm_router_conductor_query_seconds` | one `/query` round trip |
+| `vllm_router_conductor_query_errors_total{reason}` | `timeout`, `unavailable`, `overloaded`, `rejected`, `decode`, `invariant` |
+| `vllm_router_conductor_query_skipped_total{reason}` | `no_context`, `no_tokens`, `unencodable` — nothing was attempted |
+| `vllm_router_conductor_registrations_total{outcome}` | `registered`, `unregistered`, `failed`, `unregister_failed`, `reconciled` |
+| `vllm_router_conductor_registered_sources` | sources this router currently holds registered |
+| `vllm_router_conductor_breaker_open` | 1 while the index is short-circuited |
+
+A dead or unreachable Conductor never fails a request: its hits become misses
+and the router scores on load alone. A document that selects `conductor` but
+cannot be used is a startup error rather than a silent fallback to the local
+index.
+
 ## Versions
 
 | vLLM | KV event discovery | Speculation support | vLLM-Ascend |

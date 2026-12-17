@@ -214,7 +214,7 @@ struct WorkerSubs {
     key: CacheKey,
     source_id: SourceId,
     worker_origin: Option<String>,
-    replay_endpoints: Vec<String>,
+    replay_endpoints: Vec<Option<String>>,
     live_sources: Vec<LiveSource>,
     ranks: Vec<u32>,
     indexer: Arc<KvBlockIndexer>,
@@ -251,6 +251,10 @@ pub struct KvIndexSupervisor {
     static_pd_sources: HashMap<String, crate::config::types::PdKvEventSources>,
     /// Operator-configured Store publishers, shared across compatible workers.
     mooncake: Option<Arc<MooncakeRegistry>>,
+    /// Conductor-only mode: publish event endpoints and cache identity, but never
+    /// build a local residency index. The external placement index is then the sole
+    /// source of placement facts.
+    external_placement_only: std::sync::atomic::AtomicBool,
     /// Shared across every subscriber — one I/O thread pool, not one per task.
     ctx: Arc<zmq::Context>,
     installed: Arc<InstalledWorkers>,
@@ -315,6 +319,7 @@ impl KvIndexSupervisor {
             http_pd: false,
             pd_connector: None,
             strict_recovery: false,
+            external_placement_only: std::sync::atomic::AtomicBool::new(false),
             static_sources: HashMap::new(),
             static_pd_sources: HashMap::new(),
             mooncake: None,
@@ -327,6 +332,16 @@ impl KvIndexSupervisor {
             first_block_size: Mutex::new(None),
         };
         (supervisor, signal_rx)
+    }
+
+    /// Switched on when the router delegates placement to an external index.
+    ///
+    /// In that deployment the local index would be a second, unused copy of the
+    /// same stream: registration still publishes endpoints and the cache identity,
+    /// but no subscriber is spawned and no residency is recorded.
+    pub(crate) fn set_external_placement_only(&self, on: bool) {
+        self.external_placement_only
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) fn new_http_full_attention(
@@ -371,6 +386,72 @@ impl KvIndexSupervisor {
             .filter(|(_, w)| &w.source_id == source)
             .map(|(url, _)| url.clone())
             .collect()
+    }
+
+    /// Event endpoints for a worker URL: one `(live, replay)` pair per rank.
+    ///
+    /// Discovered publishers win; a static `--kv-event-source` / `--pd-kv-events`
+    /// declaration is the fallback for workers that cannot report their own
+    /// sources. Replay stays `None` for a rank without one, instead of the list
+    /// compacting and shifting another rank's replay endpoint into its slot.
+    pub fn worker_event_sources(&self, worker_url: &str) -> Option<Vec<(String, Option<String>)>> {
+        if self.observers.is_some() {
+            return None;
+        }
+        {
+            let workers = self.installed.workers.lock();
+            if let Some(worker) = workers.get(worker_url) {
+                if !worker.live_sources.is_empty() {
+                    let pairs = worker
+                        .live_sources
+                        .iter()
+                        .enumerate()
+                        .map(|(index, source)| {
+                            (
+                                source.publisher.clone(),
+                                worker.replay_endpoints.get(index).cloned().flatten(),
+                            )
+                        })
+                        .collect();
+                    return Some(pairs);
+                }
+            }
+        }
+        let static_source = self
+            .static_sources
+            .get(worker_url)
+            .map(|source| {
+                (
+                    source.endpoints.as_slice(),
+                    source.replay_endpoints.as_deref(),
+                )
+            })
+            .or_else(|| {
+                self.static_pd_sources.get(worker_url).map(|source| {
+                    (
+                        source.endpoints.as_slice(),
+                        source.replay_endpoints.as_deref(),
+                    )
+                })
+            })?;
+        if static_source.0.is_empty() {
+            return None;
+        }
+        Some(
+            static_source
+                .0
+                .iter()
+                .enumerate()
+                .map(|(index, endpoint)| {
+                    (
+                        endpoint.clone(),
+                        static_source
+                            .1
+                            .and_then(|replay| replay.get(index).cloned()),
+                    )
+                })
+                .collect(),
+        )
     }
 
     pub(crate) fn set_api_key(&mut self, api_key: Option<String>) {

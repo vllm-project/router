@@ -8,6 +8,7 @@ use crate::backend::preprocess::{
 use crate::config::KvConnector;
 use crate::core::{Worker, WorkerRegistry};
 use crate::kv_index::discovery::CONTROL_TIMEOUT;
+use crate::kv_index::provider::conductor::ExternalRegistrations;
 use crate::kv_index::KvIndexSupervisor;
 use crate::policies::{
     kv_aware_ops, KvAwareOps, KvAwarePolicy, LoadBalancingPolicy, PdWorkPrices, PromptHashes,
@@ -44,6 +45,14 @@ pub(super) struct PdKvState {
     allow_hybrid_layouts: bool,
     render_images: bool,
     nixl_decode_replay: bool,
+    /// External placement index (`--kv-index-config` backend=conductor). When
+    /// set, its provider replaces the per-worker local one for both pools and
+    /// registrations are driven from the static P/D sources.
+    external: Option<Arc<ExternalRegistrations>>,
+    /// Static P/D event sources, kept for the external index: the Conductor
+    /// needs the resolved endpoint of each rank, which only this declaration
+    /// carries for a P/D pool.
+    static_sources: HashMap<String, crate::config::types::PdKvEventSources>,
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
     credit_gate: Mutex<()>,
 }
@@ -72,6 +81,7 @@ impl PdKvState {
         strict_recovery: bool,
         allow_hybrid_layouts: bool,
         render_images: bool,
+        external: Option<Arc<ExternalRegistrations>>,
     ) -> Arc<Self> {
         let mut state = Self::new_with_statics(client, sources);
         state.worker_pairs = (!pairs.is_empty()).then(|| {
@@ -92,6 +102,19 @@ impl PdKvState {
         state.registry = Some(registry);
         state.prefill_policy = prefill_policy;
         state.decode_policy = decode_policy;
+        state.external = external;
+        // Conductor-only: the external index owns the placement facts, so this
+        // PD supervisor must publish endpoints and cache identity without
+        // spawning subscribers. Otherwise the router ingests a second, unused
+        // copy of every stream -- and that copy's root-proof gate rejects whole
+        // batches of the hybrid layout announcement the Conductor accepts.
+        if state.external.is_some() {
+            state.supervisor.set_external_placement_only(true);
+            tracing::info!(
+                "kv_index: conductor-only mode -- PD residency index disabled, \
+                 endpoints still published for Conductor registration"
+            );
+        }
         let state = Arc::new(state);
         if tokio::time::timeout(CONTROL_TIMEOUT, state.bind_refresh())
             .await
@@ -128,8 +151,10 @@ impl PdKvState {
         client: reqwest::Client,
         static_sources: HashMap<String, crate::config::types::PdKvEventSources>,
     ) -> Self {
-        let (supervisor, signals) = KvIndexSupervisor::new_pd(client.clone(), static_sources);
+        let (supervisor, signals) =
+            KvIndexSupervisor::new_pd(client.clone(), static_sources.clone());
         drop(signals);
+        let sources_keep = static_sources;
         Self {
             client,
             api_key: None,
@@ -145,6 +170,8 @@ impl PdKvState {
             allow_hybrid_layouts: true,
             render_images: true,
             nixl_decode_replay: false,
+            external: None,
+            static_sources: sources_keep,
             #[cfg(all(test, feature = "cpu", feature = "ready"))]
             credit_gate: Mutex::new(()),
         }
@@ -211,6 +238,10 @@ impl PdKvState {
     }
 
     async fn bind_pools(&self, pools: [StagePool<'_>; 2]) {
+        let all_bases: HashSet<String> = pools
+            .iter()
+            .flat_map(|(workers, _)| workers.iter().map(|worker| worker.base_url().to_owned()))
+            .collect();
         let bases: HashSet<String> = pools
             .iter()
             .filter(|(_, policy)| policy.is_some())
@@ -232,60 +263,184 @@ impl PdKvState {
             .refresh_workers(&bases, &plain_only, &prefill_bases)
             .await;
 
-        let mut targets = self.targets.lock().await;
-        // A source probe may outlive the worker it started for.
-        let is_current = |worker: &Arc<dyn Worker>| {
-            self.registry.as_ref().is_none_or(|registry| {
-                registry
-                    .get_by_url(worker.url())
-                    .is_some_and(|current| Arc::ptr_eq(worker, &current))
-            })
-        };
-        targets.retain(|url, target| {
-            let (workers, policy) = pools[usize::from(target.decode)];
-            if let Some(policy) = policy {
-                let still_registered = match &self.registry {
-                    Some(registry) => registry.get_by_url(url).is_some_and(|worker| {
-                        if target.decode {
-                            worker.worker_type() == crate::core::WorkerType::Decode
-                        } else {
-                            matches!(
-                                worker.worker_type(),
-                                crate::core::WorkerType::Prefill { .. }
-                            )
+        // Network work for the external index is collected under the targets
+        // lock and performed after it is released, on the blocking pool.
+        let mut external_removed = Vec::new();
+        let mut external_added: Vec<(
+            String,
+            crate::kv_index::WorkerKvInfo,
+            Vec<(String, Option<String>)>,
+        )> = Vec::new();
+        let mut external_seen = HashSet::new();
+        let mut external_missing = Vec::new();
+        {
+            let mut targets = self.targets.lock().await;
+            // A source probe may outlive the worker it started for.
+            let is_current = |worker: &Arc<dyn Worker>| {
+                self.registry.as_ref().is_none_or(|registry| {
+                    registry
+                        .get_by_url(worker.url())
+                        .is_some_and(|current| Arc::ptr_eq(worker, &current))
+                })
+            };
+            targets.retain(|url, target| {
+                let (workers, policy) = pools[usize::from(target.decode)];
+                if let Some(policy) = policy {
+                    let still_registered = match &self.registry {
+                        Some(registry) => registry.get_by_url(url).is_some_and(|worker| {
+                            if target.decode {
+                                worker.worker_type() == crate::core::WorkerType::Decode
+                            } else {
+                                matches!(
+                                    worker.worker_type(),
+                                    crate::core::WorkerType::Prefill { .. }
+                                )
+                            }
+                        }),
+                        None => workers.iter().any(|worker| worker.url() == url),
+                    };
+                    if still_registered {
+                        return true;
+                    }
+                    policy.unregister_worker(url);
+                }
+                external_removed.push(super::dp_utils::parse_worker_url(url).0);
+                false
+            });
+            for (stage, (workers, policy)) in pools.into_iter().enumerate() {
+                let Some(policy) = policy else { continue };
+                for worker in workers.iter().filter(|worker| is_current(worker)) {
+                    let registration = registrations.get(worker.base_url());
+                    let target = TargetRegistration {
+                        revision: registration.map_or(0, |registration| registration.revision),
+                        decode: stage == 1,
+                    };
+                    if targets.get(worker.url()) == Some(&target) {
+                        continue;
+                    }
+                    policy.unregister_worker(worker.url());
+                    let info = registration.and_then(|registration| registration.info.as_ref());
+                    // An external index wins over the per-worker local one: the two
+                    // answer from different facts and must not be mixed.
+                    let provider = match &self.external {
+                        Some(registrations) => Some(registrations.runtime().provider.clone()),
+                        None => info
+                            .filter(|info| {
+                                info.ranks.contains(&(worker.dp_rank().unwrap_or(0) as u32))
+                            })
+                            .and_then(|_| {
+                                registration.and_then(|registration| registration.provider.clone())
+                            }),
+                    };
+                    policy.register_worker(worker.as_ref(), info, provider);
+                    targets.insert(worker.url().to_owned(), target);
+
+                    if self.external.is_some() && external_seen.insert(worker.base_url().to_owned())
+                    {
+                        match self.external_registration_input(worker.base_url(), info) {
+                            Some((info, sources)) => {
+                                external_added.push((worker.base_url().to_owned(), info, sources));
+                            }
+                            None => external_missing.push(worker.base_url().to_owned()),
                         }
-                    }),
-                    None => workers.iter().any(|worker| worker.url() == url),
-                };
-                if still_registered {
-                    return true;
+                    }
                 }
-                policy.unregister_worker(url);
-            }
-            false
-        });
-        for (stage, (workers, policy)) in pools.into_iter().enumerate() {
-            let Some(policy) = policy else { continue };
-            for worker in workers.iter().filter(|worker| is_current(worker)) {
-                let registration = registrations.get(worker.base_url());
-                let target = TargetRegistration {
-                    revision: registration.map_or(0, |registration| registration.revision),
-                    decode: stage == 1,
-                };
-                if targets.get(worker.url()) == Some(&target) {
-                    continue;
-                }
-                policy.unregister_worker(worker.url());
-                let info = registration.and_then(|registration| registration.info.as_ref());
-                let provider = info
-                    .filter(|info| info.ranks.contains(&(worker.dp_rank().unwrap_or(0) as u32)))
-                    .and_then(|_| {
-                        registration.and_then(|registration| registration.provider.clone())
-                    });
-                policy.register_worker(worker.as_ref(), info, provider);
-                targets.insert(worker.url().to_owned(), target);
             }
         }
+        // Retire an instance only when no target of that worker remains in
+        // either pool; a removed rank must not unregister its live siblings.
+        external_removed.retain(|base| !all_bases.contains(base));
+        external_removed.sort_unstable();
+        external_removed.dedup();
+        for base_url in external_missing {
+            tracing::warn!(
+                worker_url = %base_url,
+                "conductor mode needs this P/D worker's event endpoints (discovery or \
+                 --pd-kv-events); it will not be registered and cannot earn placement credit"
+            );
+        }
+        let Some(external) = self.external.clone() else {
+            return;
+        };
+        if external_removed.is_empty() && external_added.is_empty() {
+            // The refresh loop already ticks periodically; its reconcile rides
+            // on that tick instead of spawning a second timer.
+            let _ = tokio::task::spawn_blocking(move || external.reconcile_if_due()).await;
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            for base in external_removed {
+                for error in external.remove(&base) {
+                    tracing::warn!(%error, base, "conductor unregister failed for a P/D worker");
+                }
+            }
+            for (base, info, sources) in external_added {
+                for error in external.register(&base, &info, &sources) {
+                    tracing::warn!(%error, base, "conductor registration failed for a P/D worker");
+                }
+            }
+            external.reconcile_if_due();
+        })
+        .await;
+    }
+
+    /// The external index's inputs for one P/D worker: identity, block size and
+    /// model come from the static `--pd-kv-events` declaration when there is one,
+    /// otherwise from the worker's discovered cache identity. Endpoints prefer
+    /// what discovery reported and fall back to the declaration.
+    #[allow(clippy::type_complexity)]
+    fn external_registration_input(
+        &self,
+        base_url: &str,
+        info: Option<&crate::kv_index::WorkerKvInfo>,
+    ) -> Option<(crate::kv_index::WorkerKvInfo, Vec<(String, Option<String>)>)> {
+        let sources = self.supervisor.worker_event_sources(base_url)?;
+        let (block_size, model, instance_id) = match self.static_sources.get(base_url) {
+            Some(source) => {
+                let block_size = source.block_size;
+                if block_size == 0 {
+                    tracing::warn!(
+                        worker_url = base_url,
+                        "--kv-event-block-size is 0; cannot register"
+                    );
+                    return None;
+                }
+                let model = source
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                    .unwrap_or(base_url)
+                    .to_string();
+                let instance_id = info
+                    .map(|info| info.instance_id.clone())
+                    .unwrap_or_else(|| base_url.to_owned());
+                (block_size, model, instance_id)
+            }
+            None => {
+                let key = info.and_then(|info| info.cache_key.as_ref())?;
+                (
+                    key.block_size,
+                    key.model.to_string(),
+                    info.map(|info| info.instance_id.clone())
+                        .unwrap_or_else(|| base_url.to_owned()),
+                )
+            }
+        };
+        let ranks: Vec<u32> = match info {
+            Some(info) if !info.ranks.is_empty() => info.ranks.clone(),
+            _ => (0..sources.len() as u32).collect(),
+        };
+        let info = crate::kv_index::WorkerKvInfo {
+            instance_id,
+            block_size: Some(block_size),
+            ranks,
+            cache_key: Some(crate::kv_index::CacheKey {
+                model: model.into(),
+                block_size,
+            }),
+        };
+        Some((info, sources))
     }
 
     /// Each remaining Decode candidate needs both an eligible model and a
@@ -313,10 +468,28 @@ impl PdKvState {
     }
 
     pub(super) async fn unregister_worker(&self, url: &str, policy: &dyn KvAwareOps) {
-        let mut targets = self.targets.lock().await;
-        policy.unregister_worker(url);
-        targets.remove(url);
         let base = super::dp_utils::parse_worker_url(url).0;
+        let last_target = {
+            let mut targets = self.targets.lock().await;
+            policy.unregister_worker(url);
+            targets.remove(url);
+            // Only once the last rank of this publisher is gone: the external
+            // index is keyed by instance, not by target.
+            !targets
+                .keys()
+                .any(|other| other != url && super::dp_utils::parse_worker_url(other).0 == base)
+        };
+        if last_target {
+            if let Some(external) = self.external.clone() {
+                let base = base.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    for error in external.remove(&base) {
+                        tracing::warn!(%error, base, "conductor unregister failed for a P/D worker");
+                    }
+                })
+                .await;
+            }
+        }
         let base_still_live = self.registry.as_ref().is_some_and(|registry| {
             registry
                 .get_prefill_workers()
@@ -1130,6 +1303,104 @@ mod kv_input_tests {
         }
     }
 
+    /// P/D with an external index: both pools register their sources, the
+    /// provider handed to each policy is the external one (not the per-worker
+    /// local binding), and a removal unregisters the instance.
+    #[tokio::test]
+    async fn the_external_index_drives_pd_registration_and_removal() {
+        use crate::kv_index::provider::breaker::BreakerConfig;
+        use crate::kv_index::provider::conductor::{
+            build, transport::ScriptedTransport, ConductorConfig, HashProfile, Runtime,
+        };
+
+        fn registered_ok() -> Vec<u8> {
+            let mut body = Vec::new();
+            rmpv::encode::write_value(
+                &mut body,
+                &rmpv::Value::Map(vec![(
+                    rmpv::Value::from("status"),
+                    rmpv::Value::from("registered successfully"),
+                )]),
+            )
+            .unwrap();
+            body
+        }
+
+        let (base, server) = models_server().await;
+        let p_base = format!("{base}/p");
+        let d_base = format!("{base}/d");
+        let prefill_publisher = TestPublisher::new("kv/prefill");
+        let decode_publisher = TestPublisher::new("kv/decode");
+        let sources = HashMap::from([
+            (p_base.clone(), prefill_publisher.static_source("m")),
+            (d_base.clone(), decode_publisher.static_source("m")),
+        ]);
+        let mut state = PdKvState::new_with_statics(reqwest::Client::new(), sources);
+
+        // Three registrations then one unregistration, all scripted.
+        let transport = ScriptedTransport::new(vec![
+            Ok(registered_ok()),
+            Ok(registered_ok()),
+            Ok(Vec::new()),
+        ]);
+        let (placement, provider) = build(
+            transport.clone(),
+            ConductorConfig {
+                tenant_id: "default".to_string(),
+                hash: HashProfile::vllm_v1("0"),
+                evidence_ttl: Duration::from_millis(50),
+                breaker: BreakerConfig::default(),
+            },
+        );
+        state.external = Some(Arc::new(ExternalRegistrations::new(Arc::new(Runtime {
+            placement: placement.clone(),
+            provider,
+            reconcile_interval: Duration::ZERO,
+        }))));
+
+        let prefill_policy: Arc<dyn LoadBalancingPolicy> = Arc::new(KvAwarePolicy::default());
+        let decode_policy: Arc<dyn LoadBalancingPolicy> = Arc::new(KvAwarePolicy::default());
+        let p_ops = kv_aware_ops(prefill_policy.as_ref()).unwrap();
+        let d_ops = kv_aware_ops(decode_policy.as_ref()).unwrap();
+        let p_workers: Vec<Arc<dyn Worker>> = vec![Arc::new(BasicWorker::new(
+            p_base.clone(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ))];
+        let d_workers: Vec<Arc<dyn Worker>> = vec![Arc::new(BasicWorker::new(
+            d_base.clone(),
+            WorkerType::Decode,
+        ))];
+
+        state
+            .bind_pools([(&p_workers, Some(p_ops)), (&d_workers, Some(d_ops))])
+            .await;
+
+        let paths: Vec<String> = transport
+            .requests()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(
+            paths.iter().filter(|path| *path == "/register").count(),
+            2,
+            "prefill and decode each register one source"
+        );
+        assert_eq!(placement.registered().len(), 2);
+
+        // Removal retires the instance from the external index.
+        state.unregister_worker(p_workers[0].url(), p_ops).await;
+        assert!(
+            transport
+                .requests()
+                .iter()
+                .any(|(path, _)| path == "/unregister"),
+            "a removed P/D worker must unregister its instance"
+        );
+        drop(server);
+    }
+
     async fn models_server() -> (String, tokio::task::JoinHandle<()>) {
         use axum::{routing::get, Json, Router};
         let models = || async { Json(json!({"data":[{"id":"m","parent":null}]})) };
@@ -1260,6 +1531,7 @@ mod kv_input_tests {
             false,
             true,
             true,
+            None,
         )
         .await;
         tokio::join!(
