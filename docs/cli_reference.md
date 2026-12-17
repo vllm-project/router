@@ -76,7 +76,7 @@ while an earlier request is still running, even with `--max-concurrent-requests 
 | --- | --- | --- | --- | --- | --- |
 | `--worker-urls` | `string [0..] (repeatable)` | `[]` | `string [0..]` | `[]` | Worker URLs for regular routing, e.g. `http://worker:8000`; Rust also supports `grpc://` inference workers. |
 | `--worker-startup-timeout-secs` | `u64` | `600` | `integer` | `600` | Time in seconds to wait for workers to become ready. |
-| `--worker-startup-check-interval` | `u64` | `30` | `integer` | `30` | Seconds between worker startup checks; also controls regular-router `power_of_two` load polling. |
+| `--worker-startup-check-interval` | `u64` | `30` | `integer` | `30` | Seconds between worker startup checks. Also sets the P/D load polling interval for `power_of_two`. |
 | `--intra-node-data-parallel-size` | `usize` | `1` | `integer` | `1` | DP replicas per worker URL; values greater than 1 enable DP-aware routing. |
 | `--backend` | `vllm, trtllm, openai, anthropic` | `vllm` | — | — | Select the backend; `trtllm` and `anthropic` currently warn and fall back to regular routing. |
 | `--runtime` | `vllm, trtllm, openai, anthropic` | `vllm` | — | — | Alias for `--backend`, with the same choices and default. |
@@ -124,11 +124,11 @@ and the Rust OpenAI backend use different configuration paths. See
 Cache-aware tuning applies only to policies using `cache_aware`. Load balancing
 is triggered when both `(max_load - min_load) > balance_abs_threshold` and
 `max_load > min_load * balance_rel_threshold` hold. The CLI does not expose the
-consistent-hash virtual-node count, which is `160`. In the regular router,
-`power_of_two` load polling uses `--worker-startup-check-interval` (default
-`30` seconds) from either CLI. The internal policy configuration's
-`load_check_interval_secs` value is not used by this polling loop. See
-[routing policies](load_balancing/README.md).
+consistent-hash virtual-node count, which is `160`. The regular HTTP router uses the
+`power_of_two` policy's `load_check_interval_secs` for load polling. Both
+CLIs set this to `5` seconds. Changing `--worker-startup-check-interval`
+only adjusts startup checks on this path. The P/D router still uses the
+startup check interval for load polling. See [routing policies](load_balancing/README.md).
 
 Without service discovery, `power_of_two` requires at least two workers. A
 PD stage using an explicit power-of-two policy needs two workers for that stage.
