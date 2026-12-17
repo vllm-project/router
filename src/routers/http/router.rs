@@ -837,10 +837,13 @@ impl Router {
         let (tx, rx) = tokio::sync::watch::channel(HashMap::new());
         let worker_loads = Arc::new(rx);
 
-        // Check if default policy is power_of_two for load monitoring
-        let load_monitor_handle = if default_policy.name() == "power_of_two" {
+        let load_monitor_handle = if let crate::config::PolicyConfig::PowerOfTwo {
+            load_check_interval_secs,
+        } = &ctx.router_config.policy
+        {
             let monitor_urls = worker_urls.clone();
-            let monitor_interval = ctx.router_config.worker_startup_check_interval_secs;
+            // Direct AppContext users can bypass configuration validation.
+            let monitor_interval = (*load_check_interval_secs).max(1);
             let policy_clone = default_policy.clone();
             let client_clone = ctx.client.clone();
 
@@ -10483,6 +10486,43 @@ mod tests {
         );
         let router = Router::new(worker_urls, &ctx).await.unwrap();
         (router, ctx)
+    }
+
+    #[tokio::test]
+    async fn power_of_two_polls_at_the_policy_interval_after_startup() {
+        use crate::config::{PolicyConfig, RouterConfig};
+        use axum::routing::get;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route(
+                "/get_load",
+                get(|| async { Json(serde_json::json!({"load": 3})) }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = RouterConfig {
+            policy: PolicyConfig::PowerOfTwo {
+                load_check_interval_secs: 1,
+            },
+            worker_startup_check_interval_secs: 30,
+            ..Default::default()
+        };
+        let (router, _ctx) = start_router(config, vec![url.clone()]).await;
+        let mut loads = router._worker_loads.as_ref().clone();
+        // The initial tick is immediate. A second update must use the policy period.
+        let start = tokio::time::Instant::now();
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(5), loads.changed())
+                .await
+                .expect("worker load monitor missed the policy interval")
+                .unwrap();
+            assert_eq!(loads.borrow_and_update().get(&url), Some(&3));
+        }
+        assert!(start.elapsed() >= Duration::from_millis(900));
+        router._load_monitor_handle.as_ref().unwrap().abort();
+        server.abort();
     }
 
     /// Run the startup wait, add_worker, the periodic check and
