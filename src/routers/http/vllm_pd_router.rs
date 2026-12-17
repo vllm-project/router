@@ -4192,7 +4192,7 @@ impl RouterTrait for VllmPDRouter {
 
         // Responses generates its own request ID. WRITE needs the peer
         // addresses embedded in the router's X-Request-Id on both legs.
-        if path == "/v1/responses"
+        if path.contains("/v1/responses")
             && !self.use_discovery
             && self.kv_connector == KvConnector::MoriIO
             && self.moriio_transfer_mode() == Some(MoriIOTransferMode::Write)
@@ -8962,15 +8962,17 @@ mod tests {
             .moriio_transfer_mode
             .set(MoriIOTransferMode::Write)
             .unwrap();
-        let response = router
-            .route_transparent(
-                None,
-                "/v1/responses",
-                &Method::POST,
-                json!({"input":"hi","request_id":"resp_test"}),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        for path in ["/v1/responses", "/v1/responses/"] {
+            let response = router
+                .route_transparent(
+                    None,
+                    path,
+                    &Method::POST,
+                    json!({"input":"hi","request_id":"resp_test"}),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
     }
 
     #[tokio::test]
