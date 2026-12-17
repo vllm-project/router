@@ -899,6 +899,9 @@ async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() 
         }),
     )
     .await;
+    assert!(metrics()
+        .render()
+        .contains(r#"vllm_router_pd_prefill_bypass_total{result="stream_failed"} 0"#));
     let prompt: Vec<u32> = (0..33).collect();
     publisher.restore(&prompt[..32], 16).await;
 
@@ -982,7 +985,10 @@ async fn check_grpc_bypass_refusals(
         }),
         ..Default::default()
     };
+    let mut internal = tonic::Status::internal("worker error");
+    *internal.metadata_mut() = refusal.metadata().clone();
     for reply in [
+        Err(internal),
         Err(tonic::Status::deadline_exceeded("worker outcome unknown")),
         Ok(vec![Err(tonic::Status::failed_precondition("untagged"))]),
         Ok(vec![Ok(prompt_info), Err(refusal.clone())]),
@@ -992,6 +998,7 @@ async fn check_grpc_bypass_refusals(
         let response = router.route_chat(None, &request, None).await;
         assert!(!response.status().is_success());
     }
+    let errors = worker_counter("vllm_router_pd_decode_errors_total", &decode.grpc_url);
     request.stream = true;
     *decode.state.next_generate.lock().unwrap() = Some(Ok(vec![Err(refusal)]));
     let response = router.route_chat(None, &request, None).await;
@@ -1001,7 +1008,11 @@ async fn check_grpc_bypass_refusals(
         .unwrap();
     assert!(String::from_utf8_lossy(&body).contains("prefix evicted"));
     assert_eq!(prefill.captured().len(), p);
-    assert_eq!(decode.captured().len(), d + 5);
+    assert_eq!(decode.captured().len(), d + 6);
+    wait_for_decode_errors(decode, errors + 1.).await;
+    assert!(metrics()
+        .render()
+        .contains(r#"vllm_router_pd_prefill_bypass_total{result="stream_failed"} 1"#));
 }
 
 /// Names the model the mocks report from `Control.GetModelInfo`.

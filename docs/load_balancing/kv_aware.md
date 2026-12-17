@@ -168,10 +168,15 @@ When one Router serves multiple transfer-compatible groups, add one `--pd-pair P
 
 #### Prefill bypass
 
-The Rust and Python CLIs accept the same options and policies.
+The Rust and Python CLIs accept the same bypass options.
 For NIXL pull, add `--decode-policy kv_aware --pd-bypass-policy short_suffix`.
 An idle Decode worker (D) can skip Prefill (P) for a single text request with
 `n=1` when D has at least one reusable local KV block.
+
+Router checks **only the D chosen at admission**. In a static NIXL pull pool,
+the provisional pick uses the lowest occupancy and breaks ties by pool order.
+If only another D has the prefix, the request follows P→D. This keeps the
+bypass check to at most one D-side render for HTTP text.
 
 Explicit worker URLs are fine. D must report its own KV sources and
 `nixl_pull_local_prefill: true`. A D listed in `--pd-kv-events` or
@@ -201,16 +206,20 @@ Only NIXL pull workers that enforce the following contract should advertise the 
   gRPC this includes a refusal in place of the first message. Router never
   retries after a worker message or after opening the client stream.
 
-**Prefill.** Load policies read `max_num_batched_tokens` (or `max_batched_tokens`)
-from HTTP `/get_server_info` or `max_batched_tokens` from gRPC `GetServerInfo`.
-The HTTP fallback reads `vllm_config.scheduler_config.max_num_batched_tokens`
-from `/server_info?config_format=json`. Some builds expose this endpoint only
-in development mode (`VLLM_SERVER_DEV_MODE=1`). Without a current budget,
-`busy_prefill` stays on P→D and the combined policy checks the suffix only.
+**Prefill.** Stock HTTP `vllm serve` 0.33.0 does not serve `/get_server_info`.
+Its [development routes](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/entrypoints/launchers/api_server/routers.py#L42-L45)
+include `/server_info?config_format=json` only with `VLLM_SERVER_DEV_MODE=1`.
+With stock defaults P's budget is unavailable, so `busy_prefill` stays on P→D
+and the combined policy checks only the suffix.
+
+Router reads `max_num_batched_tokens` (or `max_batched_tokens`) from HTTP
+`/get_server_info`, then tries `vllm_config.scheduler_config.max_num_batched_tokens`
+from `/server_info`. gRPC workers report `GetServerInfo.max_batched_tokens`.
 
 Check `vllm_router_pd_prefill_capacity_checks_total` by `available`,
 `vllm_router_pd_prefill_bypass_skipped_total` by `reason`, and
-`vllm_router_pd_prefill_bypass_total` by dispatch `result`.
+`vllm_router_pd_prefill_bypass_total` by dispatch `result`. An error after a
+gRPC stream opens counts as `stream_failed` and never triggers a retry.
 
 </details>
 

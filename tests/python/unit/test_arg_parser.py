@@ -1,11 +1,12 @@
 """
 Unit tests for argument parsing functionality in vllm_router.
 
-These tests focus on testing the argument parsing logic in isolation,
-without starting actual router instances.
+Native startup checks run in isolated subprocesses.
 """
 
 import argparse
+import errno
+import os
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -55,6 +56,32 @@ class TestListenBacklogArg:
 
 
 class TestKvLauncherArgs:
+    def test_prefill_bypass_reaches_native_router(self):
+        # Discovery needs no workers. Reserve the listen port so startup exits
+        # immediately after installing the policy, before serving requests.
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import socket\n"
+                "from vllm_router.router import Router, RouterArgs\n"
+                "listener = socket.create_server(('127.0.0.1', 0))\n"
+                "args = RouterArgs(port=listener.getsockname()[1], prometheus_port=0, "
+                "vllm_pd_disaggregation=True, vllm_discovery_address='127.0.0.1:*', "
+                "decode_policy='kv_aware', pd_bypass_policy='busy_prefill', "
+                "pd_bypass_p_busy_ratio=0.8, pd_bypass_d_max_tokens=512, "
+                "pd_bypass_d_max_ratio=0.25)\n"
+                "Router.from_args(args).start()",
+            ],
+            env={**os.environ, "RUST_LOG": "info"},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert f"os error {errno.EADDRINUSE}" in result.stderr, result.stderr
+        for field in ("Prefill bypass enabled", "max_tokens=512", "max_ratio=0.25"):
+            assert field in result.stdout, result.stdout
+
     def test_prefill_bypass_rejects_unusable_thresholds(self):
         args = RouterArgs(pd_bypass_policy="short_suffix_or_busy_prefill")
         with pytest.raises(ValueError, match="pd-bypass-p-busy-ratio"):

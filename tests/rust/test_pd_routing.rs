@@ -133,14 +133,23 @@ mod test_pd_routing {
 
         let record = |call| workers.calls.lock().unwrap().push(call);
         let user = body["user"].as_str().unwrap_or_default();
-        let handoff = json!({"do_remote_prefill": true, "remote_engine_id": "P"});
+        let mut handoff = json!({"do_remote_prefill": true, "remote_engine_id": "P"});
         if worker == "p" {
             record("P");
             if user == "hold" {
                 workers.entered.notify_one();
                 workers.release.notified().await;
             }
+            if user == "push" {
+                handoff["transfer_mode"] = json!("push");
+                handoff["remote_host"] = json!("127.0.0.1");
+                handoff["remote_port"] = json!(9100);
+            }
             return Json(json!({"kv_transfer_params": handoff})).into_response();
+        }
+        if body["kv_transfer_params"]["remote_request_id"].is_string() {
+            record("push");
+            return Json(direct_body()).into_response();
         }
         if body["kv_transfer_params"] == handoff {
             record(if worker == "bound" { "bound" } else { "D" });
@@ -197,9 +206,14 @@ mod test_pd_routing {
         }
 
         async fn route(&self, request: Value) -> axum::response::Response {
+            let path = if request.get("messages").is_some() {
+                "/v1/chat/completions"
+            } else {
+                "/v1/completions"
+            };
             let response = self
                 .router
-                .route_transparent(None, "/v1/completions", &Method::POST, request)
+                .route_transparent(None, path, &Method::POST, request)
                 .await;
             assert_eq!(response.status(), StatusCode::OK);
             response
@@ -210,9 +224,14 @@ mod test_pd_routing {
         json!({"model":"mock-model", "prompt": (0..33).collect::<Vec<_>>(), "user": user, "max_tokens":8})
     }
 
+    fn warm_chat() -> Value {
+        json!({"model":"mock-model", "messages":[{"role":"user","content":"warm"}]})
+    }
+
     async fn mock_http_bypass(pool: Pool) -> HttpBypassFixture {
         use crate::kv_fixture::{KvPublisher, TOPIC};
         use axum::{
+            extract::State,
             routing::{get, post},
             Json, Router,
         };
@@ -249,7 +268,10 @@ mod test_pd_routing {
             .route("/{worker}/v1/chat/completions", post(mock_completion))
             .route(
                 "/d/v1/chat/completions/render",
-                post(|| async { Json(json!({"token_ids": (0..33).collect::<Vec<_>>()})) }),
+                post(|State(workers): State<Arc<BypassWorkers>>| async move {
+                    workers.calls.lock().unwrap().push("render");
+                    Json(json!({"token_ids": (0..33).collect::<Vec<_>>()}))
+                }),
             )
             .route(
                 "/d/v1/completions/render",
@@ -428,13 +450,8 @@ mod test_pd_routing {
     #[tokio::test]
     async fn http_pd_bypass_routes_chat_and_retries_refusals_through_discovery() {
         let f = mock_http_bypass(Pool::Discovery).await;
-        let chat = json!({"model":"mock-model", "messages":[{"role":"user","content":"warm"}]});
-        let response = f
-            .router
-            .route_transparent(None, "/v1/chat/completions", &Method::POST, chat)
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(f.take_calls(), ["local"]);
+        f.route(warm_chat()).await;
+        assert_eq!(f.take_calls(), ["render", "local"]);
         f.route(completion("tagged")).await;
         assert_eq!(f.take_calls(), ["local", "P", "D"]);
     }
@@ -502,7 +519,7 @@ mod test_pd_routing {
             let live = f.route(request).await;
             assert!(!live.headers().contains_key("content-length"));
             assert_eq!(decode.load(), 1, "the live body still holds Decode");
-            f.route(completion("warm")).await;
+            f.route(warm_chat()).await;
             assert_eq!(f.take_calls(), ["local", "P", "D"]);
             assert_eq!(decode.load(), 1);
             if streaming {
@@ -514,9 +531,21 @@ mod test_pd_routing {
                 drop(live);
             }
             assert_eq!(decode.load(), 0, "ending the body releases Decode");
-            f.route(completion("warm")).await;
-            assert_eq!(f.take_calls(), ["local"]);
+            f.route(warm_chat()).await;
+            assert_eq!(f.take_calls(), ["render", "local"]);
         }
+    }
+
+    #[tokio::test]
+    async fn http_pd_bypass_skips_render_after_learning_nixl_push() {
+        let f = mock_http_bypass(Pool::Static).await;
+        f.route(json!({"model":"mock-model", "prompt":[1], "user":"push"}))
+            .await;
+        assert_eq!(f.take_calls(), ["P", "push"]);
+        f.route(warm_chat()).await;
+        let mut calls = f.take_calls();
+        calls.sort_unstable(); // P and D run concurrently once the identity is known.
+        assert_eq!(calls, ["P", "push"]);
     }
 
     #[tokio::test]

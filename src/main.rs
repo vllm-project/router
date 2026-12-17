@@ -1138,6 +1138,10 @@ mod tests {
             "1800",
             "--pd-bypass-policy",
             "short_suffix_or_busy_prefill",
+            "--pd-bypass-d-max-tokens",
+            "512",
+            "--pd-bypass-d-max-ratio",
+            "0.25",
             "--pd-bypass-p-busy-ratio",
             "0.8",
         ])
@@ -1149,6 +1153,8 @@ mod tests {
             bypass.policy,
             Some(PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill)
         );
+        assert_eq!(bypass.max_tokens, 512);
+        assert_eq!(bypass.max_ratio, 0.25);
         assert_eq!(bypass.p_busy_token_ratio, Some(0.8));
         // The CLI checker already verifies the Python choices in this row.
         let policies = PdPrefillBypassPolicy::value_variants()

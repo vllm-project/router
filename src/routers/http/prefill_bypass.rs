@@ -9,9 +9,9 @@ use axum::{
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
 };
-use futures_util::{stream, StreamExt};
+use futures_util::{stream, FutureExt, StreamExt};
 use parking_lot::RwLock;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -33,18 +33,18 @@ use crate::backend::{
 };
 use crate::config::{KvConnector, PolicyConfig, RouterConfig, RoutingMode};
 use crate::core::{Worker, WorkerRegistry};
-use crate::kv_index::discovery::{split_worker_rank, CONTROL_TIMEOUT};
+use crate::kv_index::discovery::split_worker_rank;
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::{kv_aware_ops, KvAwarePolicy, LoadBalancingPolicy, PromptHashes};
 use crate::routers::{header_utils, RouterTrait};
 
 const PREFILL_CAPACITY_REFRESH: Duration = Duration::from_secs(5);
+const PREFILL_CAPACITY_TIMEOUT: Duration = Duration::from_secs(3);
 const PREFILL_CAPACITY_MAX_AGE: Duration = PREFILL_CAPACITY_REFRESH.saturating_mul(2);
 const PREFILL_CAPACITY_BODY_LIMIT_BYTES: usize = 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum PdPrefillBypassPolicy {
     #[value(name = "short_suffix")]
     ShortSuffix,
@@ -60,8 +60,7 @@ impl PdPrefillBypassPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PdPrefillBypassConfig {
     /// Exclusive upper limit on Decode-local prefill tokens. Defaults to 2048.
     pub max_tokens: usize,
@@ -176,13 +175,13 @@ impl PrefillBypass {
             );
         }
         if !(0.0 < config.max_ratio && config.max_ratio <= 1.0) {
-            return Err("pd-bypass-d-max-ratio must be in (0, 1]".into());
+            return Err("--pd-bypass-d-max-ratio must be in (0, 1]".into());
         }
         if config
             .p_busy_token_ratio
             .is_some_and(|ratio| !ratio.is_finite() || ratio < 0.0)
         {
-            return Err("pd-bypass-p-busy-ratio must be finite and non-negative".into());
+            return Err("--pd-bypass-p-busy-ratio must be finite and non-negative".into());
         }
         if policy.uses_prefill_load() && config.p_busy_token_ratio.is_none() {
             return Err(
@@ -344,11 +343,13 @@ pub(crate) fn prepare_prefill_bypass(
     let Some(feature) = PrefillBypass::from_config(config)? else {
         return Ok(None);
     };
+    if router.enable_igw {
+        return Err("prefill bypass is incompatible with IGW (--enable-igw)".into());
+    }
     let RoutingMode::VllmPrefillDecode { decode_urls, .. } = &router.mode else {
         return Err("prefill bypass requires vLLM P/D".into());
     };
-    if router.enable_igw
-        || router.epd.is_some()
+    if router.epd.is_some()
         || router.kv_connector != KvConnector::Nixl
         || !matches!(
             router.mode.get_decode_policy(&router.policy),
@@ -425,9 +426,17 @@ impl VllmPDRouter {
         if feature.needs_prefill_load() && tokio::runtime::Handle::try_current().is_err() {
             return Err("Prefill capacity probing requires a Tokio runtime".into());
         }
+        let config = feature.config;
         self.prefill_bypass
             .set(feature)
             .map_err(|_| "prefill bypass is already configured".to_string())?;
+        RouterMetrics::init_prefill_bypass();
+        tracing::info!(
+            policy = ?config.policy,
+            p_busy_ratio = ?config.p_busy_token_ratio,
+            "Prefill bypass enabled max_tokens={} max_ratio={}",
+            config.max_tokens, config.max_ratio
+        );
         let Some(state) = &self.pd_router.kv_state else {
             return Ok(());
         };
@@ -629,11 +638,7 @@ impl VllmPDRouter {
             || feature.prefill_capacity(prefill, &self.pd_router.worker_registry);
         if feature.needs_prefill_load() {
             let available = prefill_capacity().is_some();
-            metrics::counter!(
-                "vllm_router_pd_prefill_capacity_checks_total",
-                "available" => if available { "true" } else { "false" }
-            )
-            .increment(1);
+            RouterMetrics::pd_prefill_capacity(available).increment(1);
             if !available && feature.config.policy == Some(PdPrefillBypassPolicy::BusyPrefill) {
                 return skip_bypass("capacity_unavailable");
             }
@@ -722,6 +727,7 @@ impl VllmPDRouter {
         attempt.begin_decode();
         let worker_url = worker.base_url();
         let dispatch_duration;
+        let mut grpc_outcome = None;
         let response = match transport {
             Transport::Http => {
                 let url = worker.endpoint_url(path);
@@ -768,12 +774,7 @@ impl VllmPDRouter {
                 {
                     None
                 } else {
-                    if response.status().is_success() {
-                        record_grpc_decode_stream_failure(
-                            grpc_decode_outcome(&response),
-                            worker.base_url(),
-                        );
-                    }
+                    grpc_outcome = grpc_decode_outcome(&response);
                     Some(own_grpc_decode(response, attempt))
                 }
             }
@@ -781,16 +782,23 @@ impl VllmPDRouter {
         let response = if let Some(response) = response {
             RouterMetrics::record_pd_request(path);
             RouterMetrics::record_pd_request_duration(path, dispatch_duration);
-            if response.status().is_success() {
-                record_bypass("accepted");
-            } else {
+            if !response.status().is_success() {
                 RouterMetrics::record_pd_decode_error(worker_url);
-                record_bypass("failed");
+                RouterMetrics::pd_bypass("failed").increment(1);
+            } else if let Some(outcome) = grpc_outcome {
+                // A gRPC stream opens with HTTP 200 even when its first frame is an error.
+                let outcome = outcome.inspect(|failed| {
+                    RouterMetrics::pd_bypass(if *failed { "stream_failed" } else { "accepted" })
+                        .increment(1);
+                });
+                record_grpc_decode_stream_failure(Some(outcome), worker_url);
+            } else {
+                RouterMetrics::pd_bypass("accepted").increment(1);
             }
             response
         } else {
             attempt.release();
-            record_bypass("refused");
+            RouterMetrics::pd_bypass("refused").increment(1);
             match transport {
                 Transport::Http => {
                     SPLIT_RETRY
@@ -831,7 +839,9 @@ async fn query_prefill_capacity(
     }
 
     if is_grpc_url(base) {
-        let info = get_grpc_server_info(base, CONTROL_TIMEOUT).await.ok()?;
+        let info = get_grpc_server_info(base, PREFILL_CAPACITY_TIMEOUT)
+            .await
+            .ok()?;
         return (info.max_batched_tokens > 0).then_some(info.max_batched_tokens);
     }
 
@@ -850,7 +860,7 @@ async fn query_prefill_capacity(
             }
         }
     };
-    tokio::time::timeout(CONTROL_TIMEOUT, async {
+    tokio::time::timeout(PREFILL_CAPACITY_TIMEOUT, async {
         if let Some(capacity) = probe("get_server_info")
             .await
             .and_then(|body| serde_json::from_slice::<PrefillCapacity>(&body).ok())
@@ -870,13 +880,56 @@ async fn query_prefill_capacity(
     .ok()?
 }
 
-fn record_bypass(result: &'static str) {
-    metrics::counter!("vllm_router_pd_prefill_bypass_total", "result" => result).increment(1);
+impl RouterMetrics {
+    fn pd_bypass(result: &'static str) -> metrics::Counter {
+        metrics::counter!("vllm_router_pd_prefill_bypass_total", "result" => result)
+    }
+
+    fn pd_bypass_skipped(reason: &'static str) -> metrics::Counter {
+        metrics::counter!("vllm_router_pd_prefill_bypass_skipped_total", "reason" => reason)
+    }
+
+    fn pd_prefill_capacity(available: bool) -> metrics::Counter {
+        metrics::counter!("vllm_router_pd_prefill_capacity_checks_total",
+            "available" => if available { "true" } else { "false" })
+    }
+
+    // Publish zeroes only for routers with bypass enabled.
+    fn init_prefill_bypass() {
+        metrics::describe_counter!(
+            "vllm_router_pd_prefill_bypass_total",
+            "Direct Decode dispatches by result"
+        );
+        metrics::describe_counter!(
+            "vllm_router_pd_prefill_bypass_skipped_total",
+            "Prefill bypass skips by reason"
+        );
+        metrics::describe_counter!(
+            "vllm_router_pd_prefill_capacity_checks_total",
+            "Prefill capacity checks by budget availability"
+        );
+        for result in ["accepted", "refused", "failed", "stream_failed"] {
+            Self::pd_bypass(result).increment(0);
+        }
+        for reason in [
+            "ineligible",
+            "capacity_unavailable",
+            "decode_busy",
+            "unverified_kv",
+            "token_limit",
+            "worker_changed",
+            "admission",
+        ] {
+            Self::pd_bypass_skipped(reason).increment(0);
+        }
+        for available in [false, true] {
+            Self::pd_prefill_capacity(available).increment(0);
+        }
+    }
 }
 
 fn skip_bypass(reason: &'static str) -> Option<Response> {
-    metrics::counter!("vllm_router_pd_prefill_bypass_skipped_total", "reason" => reason)
-        .increment(1);
+    RouterMetrics::pd_bypass_skipped(reason).increment(1);
     None
 }
 
@@ -1142,8 +1195,6 @@ mod tests {
                 .unwrap_err()
                 .contains("--pd-bypass-p-busy-ratio"));
         }
-        config.p_busy_token_ratio = Some(0.8);
-        assert!(prepare_prefill_bypass(config, &RouterConfig::default()).is_err());
         for (tokens, ratio, busy, valid) in [
             (2, 0.7, 0.8, true),
             (1, 0.7, 0.8, false),
@@ -1155,6 +1206,44 @@ mod tests {
             config.max_ratio = ratio;
             config.p_busy_token_ratio = Some(busy);
             assert_eq!(PrefillBypass::from_config(config).is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn bypass_requires_native_nixl_pd_and_kv_aware_decode() {
+        let config = PdPrefillBypassConfig {
+            policy: Some(ShortSuffix),
+            ..Default::default()
+        };
+        let check = |router: &RouterConfig| prepare_prefill_bypass(config, router);
+        assert!(check(&RouterConfig::default()).is_err());
+        let router = RouterConfig {
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: Some("127.0.0.1:*".into()),
+            },
+            policy: serde_json::from_value(serde_json::json!({"type":"kv_aware"})).unwrap(),
+            ..Default::default()
+        };
+        assert!(check(&router).unwrap().is_some());
+        let unsupported: [fn(&mut RouterConfig); 4] = [
+            |r| r.enable_igw = true,
+            |r| r.kv_connector = KvConnector::Mooncake,
+            |r| r.policy = PolicyConfig::RoundRobin,
+            |r| {
+                r.epd = Some(crate::config::EpdConfig {
+                    encoder_urls: vec!["http://encoder".into()],
+                    consumer_zmq_addrs: HashMap::new(),
+                })
+            },
+        ];
+        for change in unsupported {
+            let mut invalid = router.clone();
+            change(&mut invalid);
+            assert!(check(&invalid).is_err());
         }
     }
 
