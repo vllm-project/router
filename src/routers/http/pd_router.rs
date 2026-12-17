@@ -1556,7 +1556,7 @@ async fn get_worker_load(client: &Client, worker_url: &str) -> Option<isize> {
                 Some(load) => Some(load),
                 None => {
                     debug!(
-                        "Failed to parse load response from {}: missing server_load",
+                        "no integer server_load in load response from {}",
                         worker_url
                     );
                     None
@@ -2012,6 +2012,69 @@ mod tests {
     use super::*;
     use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerFactory, WorkerType};
     use crate::policies::{KvAwareOps, KvRequestTokens};
+
+    #[tokio::test]
+    async fn pd_load_monitor_omits_a_failed_probe_beside_a_positive_load() {
+        use crate::policies::PowerOfTwoPolicy;
+        use axum::{routing::get, Router as AxumRouter};
+
+        async fn serve(status: StatusCode, json: &'static str) -> String {
+            let app = AxumRouter::new().route("/load", get(move || async move { (status, json) }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            url
+        }
+
+        let up = serve(StatusCode::OK, r#"{"server_load":4}"#).await;
+        let down = serve(StatusCode::NOT_FOUND, "").await;
+        let client = Client::new();
+        assert!(client
+            .get(format!("{up}/load"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        assert_eq!(
+            client
+                .get(format!("{down}/load"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+
+        let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
+        let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+        let monitor = tokio::spawn(PdRouterBase::monitor_worker_loads_with_client(
+            vec![up.clone(), down.clone()],
+            tx,
+            60,
+            client,
+            policy.clone(),
+            policy.clone(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let published = rx.borrow_and_update().clone();
+        assert_eq!(published.get(&up), Some(&4));
+        assert!(!published.contains_key(&down));
+
+        let workers: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(BasicWorker::new(up, WorkerType::Regular)),
+            Arc::new(BasicWorker::new(
+                "http://other:9".to_string(),
+                WorkerType::Regular,
+            )),
+        ];
+        assert_eq!(policy.select_worker(&workers, None), Some(1));
+        monitor.abort();
+    }
 
     fn create_test_pd_router() -> PdRouterBase {
         let worker_registry = Arc::new(WorkerRegistry::new());
