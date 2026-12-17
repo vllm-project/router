@@ -51,6 +51,22 @@ pub(crate) struct KvHandoff {
     pub kv_transfer_params: Option<serde_json::Value>,
 }
 
+tokio::task_local! {
+    static LEG_DONE: std::cell::Cell<Option<tokio::sync::oneshot::Sender<()>>>;
+}
+
+/// Follow one RPC through its stream task and any bounded Control.Abort retries.
+/// The sender closes on every exit, including cancellation before dispatch.
+pub(crate) fn track_leg<F: std::future::Future>(
+    rpc: F,
+) -> (
+    impl std::future::Future<Output = F::Output>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    (LEG_DONE.scope(std::cell::Cell::new(Some(tx)), rpc), rx)
+}
+
 /// Sends `Control.Abort` for a P/D engine request if dropped before
 /// [`disarm`](Self::disarm). A vLLM worker notices a cancelled RPC only at its
 /// next send, so one waiting on KV would otherwise keep the request running.
@@ -62,6 +78,7 @@ struct EngineAbortGuard {
     target: Option<(Channel, String)>,
     timeout: Duration,
     answered: bool,
+    done: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl EngineAbortGuard {
@@ -70,6 +87,7 @@ impl EngineAbortGuard {
             target: engine_request_id.map(|id| (channel.clone(), id.to_string())),
             timeout,
             answered: false,
+            done: LEG_DONE.try_with(std::cell::Cell::take).ok().flatten(),
         }
     }
 
@@ -92,7 +110,9 @@ impl Drop for EngineAbortGuard {
         };
         let timeout = self.timeout;
         let retry = !self.answered;
+        let done = self.done.take();
         runtime.spawn(async move {
+            let _done = done;
             send_engine_abort(&channel, &request_id, timeout).await;
             if retry {
                 tokio::time::sleep(ENGINE_ABORT_RETRY_DELAY).await;

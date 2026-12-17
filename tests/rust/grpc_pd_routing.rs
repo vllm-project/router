@@ -332,8 +332,10 @@ async fn grpc_pd_unavailable_pool_rejects_before_request_preparation() {
     assert!(decode.captured().is_empty());
 }
 
-#[tokio::test]
-async fn grpc_pd_mooncake_v1_dispatches_with_bootstrap_and_cancels_both_legs() {
+async fn mooncake_router(
+    prefill: &MockVllmRsServer,
+    decode: &MockVllmRsServer,
+) -> (VllmPDRouter, std::net::SocketAddr) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = axum::Router::new().route(
@@ -341,19 +343,9 @@ async fn grpc_pd_mooncake_v1_dispatches_with_bootstrap_and_cancels_both_legs() {
         axum::routing::get(|| async { axum::Json(json!({"0": {"engine_id": "P"}})) }),
     );
     let bootstrap = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
-        reply_delay: PREFILL_DELAY,
-        ..Default::default()
-    })
-    .await;
-    let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
-        reply_delay: PREFILL_DELAY,
-        ..Default::default()
-    })
-    .await;
     let router = pd_router_with_kv_sources(
-        &[&prefill],
-        &decode,
+        &[prefill],
+        decode,
         1,
         PolicyConfig::RoundRobin,
         HashMap::new(),
@@ -364,6 +356,70 @@ async fn grpc_pd_mooncake_v1_dispatches_with_bootstrap_and_cancels_both_legs() {
     bootstrap.abort();
     router.pin_test_token_ids(vec![1, 2, 3]);
 
+    (router, addr)
+}
+
+#[tokio::test]
+async fn grpc_pd_mooncake_failure_keeps_peer_charged_until_abort_finishes() {
+    for fail_prefill in [true, false] {
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let failing = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            reply_delay: PREFILL_DELAY,
+            ..Default::default()
+        })
+        .await;
+        failing
+            .state
+            .stream_failures_remaining
+            .store(1, Ordering::Relaxed);
+        let peer = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            reply_delay: std::time::Duration::from_secs(30),
+            abort_gate: Some(gate.clone()),
+            ..Default::default()
+        })
+        .await;
+        let (router, _) = if fail_prefill {
+            mooncake_router(&failing, &peer).await
+        } else {
+            mooncake_router(&peer, &failing).await
+        };
+        let worker = router.worker_registry().get_by_url(&peer.grpc_url).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let response = router.route_chat(None, &chat(true), None).await;
+            if fail_prefill {
+                assert!(!response.status().is_success());
+            } else {
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                assert!(String::from_utf8_lossy(&body).contains("decode failed"));
+            }
+            let id = peer.captured()[0].request_id.clone();
+            wait_for_abort(&peer, &id).await;
+            assert_eq!(worker.load(), 1);
+            gate.add_permits(2);
+            while worker.load() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("failure should return before the peer acknowledges cancellation");
+    }
+}
+
+#[tokio::test]
+async fn grpc_pd_mooncake_v1_dispatches_with_bootstrap_and_cancels_both_legs() {
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        reply_delay: PREFILL_DELAY,
+        ..Default::default()
+    })
+    .await;
+    let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        reply_delay: PREFILL_DELAY,
+        ..Default::default()
+    })
+    .await;
+    let (router, addr) = mooncake_router(&prefill, &decode).await;
     disconnect_with_both_legs_active(&router, &prefill, &decode).await;
     let (p, d) = (prefill.captured(), decode.captured());
     assert_eq!((p.len(), d.len()), (1, 1));
