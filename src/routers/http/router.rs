@@ -3306,7 +3306,6 @@ impl Router {
                         .await
                         .map_err(|e| format!("Failed to get dp-aware workers: {}", e))?;
                         let mut worker_added: bool = false;
-                        let mut kv_discovery_attempted = false;
                         for dp_url in &dp_url_vec {
                             if self.worker_registry.get_by_url(dp_url).is_some() {
                                 warn!("Worker {} already exists", dp_url);
@@ -3329,17 +3328,13 @@ impl Router {
                             };
                             // The last sibling may disappear while fetching labels.
                             // Only decide whether we can reuse its registration now.
-                            if !kv_discovery_attempted {
-                                // Sibling ranks must keep the same live subscriber.
-                                if self.kv_index_supervisor.as_ref().is_some_and(|supervisor| {
-                                    supervisor
-                                        .worker_registrations()
-                                        .get(&base)
-                                        .is_none_or(|r| r.info.is_none())
-                                }) {
-                                    self.discover_kv_worker(&base).await;
-                                }
-                                kv_discovery_attempted = true;
+                            if self.kv_index_supervisor.as_ref().is_some_and(|supervisor| {
+                                supervisor
+                                    .worker_registrations()
+                                    .get(&base)
+                                    .is_none_or(|r| r.info.is_none())
+                            }) {
+                                self.discover_kv_worker(&base).await;
                             }
                             let new_worker = DPAwareWorker::new(
                                 base_url,
@@ -5463,7 +5458,7 @@ mod tests {
             let (a, b) = tokio::join!(router.add_worker(&zero), router.add_worker(&one));
             a.unwrap();
             b.unwrap();
-        } else {
+        } else if !replace {
             router.add_worker(&zero).await.unwrap();
         }
         let supervisor = router.kv_index_supervisor.as_ref().unwrap();
@@ -5476,7 +5471,7 @@ mod tests {
                 assert!(supervisor.match_provider_for_worker(&base).is_none());
                 resume.notify_one();
             };
-            let (add, ()) = tokio::join!(router.add_worker(&one), remove);
+            let (add, ()) = tokio::join!(router.add_worker(&base), remove);
             add.unwrap();
         }
         let provider = supervisor.match_provider_for_worker(&base).unwrap();
