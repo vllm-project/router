@@ -3312,18 +3312,6 @@ impl Router {
                                 warn!("Worker {} already exists", dp_url);
                                 continue;
                             }
-                            if !kv_discovery_attempted {
-                                // Sibling ranks must keep the same live subscriber.
-                                if self.kv_index_supervisor.as_ref().is_some_and(|supervisor| {
-                                    supervisor
-                                        .worker_registrations()
-                                        .get(&base)
-                                        .is_none_or(|r| r.info.is_none())
-                                }) {
-                                    self.discover_kv_worker(&base).await;
-                                }
-                                kv_discovery_attempted = true;
-                            }
                             info!("Added worker: {}", dp_url);
                             let (base_url, dp_rank) = dp_utils::parse_worker_url(dp_url);
                             let policy = self.policy_registry.get_default_policy();
@@ -3339,6 +3327,20 @@ impl Router {
                             } else {
                                 HashMap::new()
                             };
+                            // The last sibling may disappear while fetching labels.
+                            // Only decide whether we can reuse its registration now.
+                            if !kv_discovery_attempted {
+                                // Sibling ranks must keep the same live subscriber.
+                                if self.kv_index_supervisor.as_ref().is_some_and(|supervisor| {
+                                    supervisor
+                                        .worker_registrations()
+                                        .get(&base)
+                                        .is_none_or(|r| r.info.is_none())
+                                }) {
+                                    self.discover_kv_worker(&base).await;
+                                }
+                                kv_discovery_attempted = true;
+                            }
                             let new_worker = DPAwareWorker::new(
                                 base_url,
                                 dp_rank.unwrap_or(0),
@@ -5365,15 +5367,28 @@ mod tests {
 
     #[tokio::test]
     async fn sequential_pinned_adds_keep_warm_siblings_and_remove_exactly_one_rank() {
-        check_pinned_adds(false).await;
+        check_pinned_adds(AddOrder::Sequential).await;
     }
 
     #[tokio::test]
     async fn concurrent_pinned_adds_share_the_winning_registration() {
-        check_pinned_adds(true).await;
+        check_pinned_adds(AddOrder::Concurrent).await;
     }
 
-    async fn check_pinned_adds(concurrent: bool) {
+    #[tokio::test]
+    async fn pinned_add_rediscovers_after_last_sibling_removed_during_labels() {
+        check_pinned_adds(AddOrder::Replace).await;
+    }
+
+    enum AddOrder {
+        Sequential,
+        Concurrent,
+        Replace,
+    }
+
+    async fn check_pinned_adds(order: AddOrder) {
+        let concurrent = matches!(order, AddOrder::Concurrent);
+        let replace = matches!(order, AddOrder::Replace);
         use crate::kv_index::source::test_support::{event_payload, full_store};
         use crate::kv_index::KVEvent;
         use axum::{routing::get, Json};
@@ -5388,7 +5403,24 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(plain_native_layout("router-dense", 1, 8, topic)["ranks"][0].take());
+        let labels = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let gates = (labels.clone(), resume.clone());
         let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                get(move |headers: axum::http::HeaderMap| async move {
+                    if replace
+                        && headers
+                            .get("x-data-parallel-rank")
+                            .is_some_and(|h| h == "1")
+                    {
+                        gates.0.notify_one();
+                        gates.1.notified().await;
+                    }
+                    Json(json!({"data":[]}))
+                }),
+            )
             .route("/health", get(|| async { "ok" }))
             .route(
                 "/get_server_info",
@@ -5435,6 +5467,18 @@ mod tests {
             router.add_worker(&zero).await.unwrap();
         }
         let supervisor = router.kv_index_supervisor.as_ref().unwrap();
+        if replace {
+            let remove = async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), labels.notified())
+                    .await
+                    .unwrap();
+                router.remove_worker(&zero);
+                assert!(supervisor.match_provider_for_worker(&base).is_none());
+                resume.notify_one();
+            };
+            let (add, ()) = tokio::join!(router.add_worker(&one), remove);
+            add.unwrap();
+        }
         let provider = supervisor.match_provider_for_worker(&base).unwrap();
         for (rank, publisher) in publishers.iter().enumerate() {
             publisher.bootstrap(topic).await;
@@ -5449,7 +5493,7 @@ mod tests {
             })
             .await;
         }
-        if !concurrent {
+        if !concurrent && !replace {
             router.add_worker(&one).await.unwrap();
         }
         let policy = ctx.policy_registry.get_default_policy();
@@ -5470,9 +5514,11 @@ mod tests {
             receipt.slot.unwrap().release();
             worker.decrement_load();
         };
-        check(&zero, 1);
-        check(&one, 2);
-        router.remove_worker(&zero);
+        if !replace {
+            check(&zero, 1);
+            check(&one, 2);
+            router.remove_worker(&zero);
+        }
         assert!(ctx.worker_registry.get_by_url(&zero).is_none());
         check(&one, 2);
         router.add_worker(&zero).await.unwrap();
