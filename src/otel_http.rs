@@ -19,14 +19,25 @@ impl<T> Drop for AbortOnDrop<T> {
 pub(crate) async fn send_request(
     request: reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, reqwest::Error> {
-    if !crate::otel_trace::is_otel_enabled() || Span::current().is_none() {
-        return request.send().await;
+    send_in_context(crate::otel_trace::is_otel_enabled(), async move {
+        request.send().await
+    })
+    .await
+}
+
+/// The private task cannot be aborted while its caller is polling it, except
+/// during runtime shutdown. In that case propagate task failure as a panic:
+/// reqwest has no cancellation error and retrying a send could duplicate work.
+async fn send_in_context<T: Send + 'static>(
+    enabled: bool,
+    send: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
+    if !enabled || Span::current().is_none() {
+        return send.await;
     }
     // RequestBuilder::send also performs synchronous setup, so construct its
     // future inside the task. Carry the dispatcher, without entering a span.
-    let mut task = AbortOnDrop(tokio::spawn(
-        async move { request.send().await }.with_current_subscriber(),
-    ));
+    let mut task = AbortOnDrop(tokio::spawn(send.with_current_subscriber()));
     match (&mut task.0).await {
         Ok(result) => result,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
@@ -179,6 +190,20 @@ fn record_server_address(span: &Span, url: &str) {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn enabled_send_without_a_current_span_stays_in_the_callers_task() {
+        tokio::spawn(async {
+            assert!(Span::current().is_none());
+            let caller = tokio::task::id();
+            assert_eq!(
+                send_in_context(true, async { tokio::task::id() }).await,
+                caller
+            );
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn passive_trace_propagation_honors_connection_options() {

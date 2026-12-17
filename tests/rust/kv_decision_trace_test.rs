@@ -60,17 +60,15 @@ fn external_selection_can_attach_its_explicit_decision_receipt() {
         .min_by_key(|(_, (credit, load))| (input_tokens - credit) * (*load as u64 + 1))
         .unwrap();
     let new_prefill_tokens = input_tokens - credited;
-    let facts = KvDecisionReceipt {
-        policy: "kv_aware",
-        stage: KvDecisionStage::Regular,
-        outcome: KvDecisionOutcome::PrefixCost,
-        credited_tokens: Some(credited),
-        new_prefill_tokens: Some(new_prefill_tokens),
-        limiting_group: None,
-        target_index: worker_index,
-        source_state: "unavailable",
-        overhead_micros: 17,
-    };
+    let mut facts = KvDecisionReceipt::new(
+        KvDecisionStage::Regular,
+        KvDecisionOutcome::PrefixCost,
+        worker_index,
+        Some(credited),
+        Some(new_prefill_tokens),
+        std::time::Instant::now(),
+    );
+    facts.overhead_micros = 17;
     let trace = KvDecisionTrace::new(facts);
     let selection = KvSelectionReceipt {
         worker_index,
@@ -107,7 +105,7 @@ impl vllm_router_rs::kv_index::TieredMatchProvider for VerifiedEmpty {
     ) -> vllm_router_rs::kv_index::ObservedMatches {
         self.0.fetch_add(1, Ordering::Relaxed);
         vllm_router_rs::kv_index::ObservedMatches {
-            matches: Vec::new(),
+            matches: Default::default(),
             available: true,
         }
     }
@@ -373,17 +371,16 @@ fn assert_numeric_export_boundaries(exporter: &InMemorySpanExporter) {
         assert_eq!(span.name, "kv_route");
         span
     };
-    let zero = KvDecisionReceipt {
-        policy: "kv_aware",
-        stage: KvDecisionStage::Regular,
-        outcome: KvDecisionOutcome::NoReusablePrefix,
-        credited_tokens: Some(0),
-        new_prefill_tokens: Some(0),
-        limiting_group: Some(0),
-        target_index: 0,
-        source_state: "unavailable",
-        overhead_micros: 0,
-    };
+    let mut zero = KvDecisionReceipt::new(
+        KvDecisionStage::Regular,
+        KvDecisionOutcome::NoReusablePrefix,
+        0,
+        Some(0),
+        Some(0),
+        std::time::Instant::now(),
+    );
+    zero.limiting_group = Some(0);
+    zero.overhead_micros = 0;
     let signed_max = u64::try_from(i64::MAX).unwrap();
     let (signed_target, signed_target_value) = match usize::try_from(signed_max) {
         Ok(index) => (index, OtelValue::I64(i64::MAX)),
@@ -407,39 +404,42 @@ fn assert_numeric_export_boundaries(exporter: &InMemorySpanExporter) {
             OtelValue::I64(0),
         ),
         (
-            KvDecisionReceipt {
-                credited_tokens: Some(signed_max),
-                new_prefill_tokens: Some(signed_max),
-                limiting_group: Some(u32::MAX),
-                target_index: signed_target,
-                overhead_micros: signed_max,
-                ..zero
+            {
+                let mut value = zero;
+                value.credited_tokens = Some(signed_max);
+                value.new_prefill_tokens = Some(signed_max);
+                value.limiting_group = Some(u32::MAX);
+                value.target_index = signed_target;
+                value.overhead_micros = signed_max;
+                value
             },
             OtelValue::I64(i64::MAX),
             signed_target_value,
             OtelValue::I64(i64::from(u32::MAX)),
         ),
         (
-            KvDecisionReceipt {
-                credited_tokens: Some(first_unsigned),
-                new_prefill_tokens: Some(first_unsigned),
-                limiting_group: Some(u32::MAX),
-                target_index: first_unsigned_target,
-                overhead_micros: first_unsigned,
-                ..zero
+            {
+                let mut value = zero;
+                value.credited_tokens = Some(first_unsigned);
+                value.new_prefill_tokens = Some(first_unsigned);
+                value.limiting_group = Some(u32::MAX);
+                value.target_index = first_unsigned_target;
+                value.overhead_micros = first_unsigned;
+                value
             },
             OtelValue::String("9223372036854775808".into()),
             first_unsigned_target_value,
             OtelValue::I64(i64::from(u32::MAX)),
         ),
         (
-            KvDecisionReceipt {
-                credited_tokens: Some(u64::MAX),
-                new_prefill_tokens: Some(u64::MAX),
-                limiting_group: Some(u32::MAX),
-                target_index: usize::MAX,
-                overhead_micros: u64::MAX,
-                ..zero
+            {
+                let mut value = zero;
+                value.credited_tokens = Some(u64::MAX);
+                value.new_prefill_tokens = Some(u64::MAX);
+                value.limiting_group = Some(u32::MAX);
+                value.target_index = usize::MAX;
+                value.overhead_micros = u64::MAX;
+                value
             },
             OtelValue::String("18446744073709551615".into()),
             max_target_value,
@@ -453,12 +453,13 @@ fn assert_numeric_export_boundaries(exporter: &InMemorySpanExporter) {
         assert_eq!(attribute(&span, "target_index"), &target);
         assert_eq!(attribute(&span, "limiting_group"), &group);
     }
-    let unavailable = KvDecisionReceipt {
-        outcome: KvDecisionOutcome::MissingTokens,
-        credited_tokens: None,
-        new_prefill_tokens: None,
-        limiting_group: None,
-        ..zero
+    let unavailable = {
+        let mut value = zero;
+        value.outcome = KvDecisionOutcome::MissingTokens;
+        value.credited_tokens = None;
+        value.new_prefill_tokens = None;
+        value.limiting_group = None;
+        value
     };
     let span = export(unavailable);
     for field in ["credited_tokens", "new_prefill_tokens", "limiting_group"] {
@@ -475,12 +476,13 @@ fn assert_numeric_export_boundaries(exporter: &InMemorySpanExporter) {
     tracing::subscriber::with_default(
         tracing_subscriber::registry().with(tracing_subscriber::filter::LevelFilter::OFF),
         || {
-            let facts = KvDecisionReceipt {
-                credited_tokens: Some(u64::MAX),
-                new_prefill_tokens: Some(u64::MAX),
-                target_index: usize::MAX,
-                overhead_micros: u64::MAX,
-                ..zero
+            let facts = {
+                let mut value = zero;
+                value.credited_tokens = Some(u64::MAX);
+                value.new_prefill_tokens = Some(u64::MAX);
+                value.target_index = usize::MAX;
+                value.overhead_micros = u64::MAX;
+                value
             };
             assert_eq!(KvDecisionTrace::new(facts).receipt, facts);
         },

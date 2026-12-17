@@ -67,7 +67,7 @@ fn lookup_availability_distinguishes_a_visible_empty_source_from_loss_and_retire
     source.begin_empty(0);
     let empty = observe(&source);
     assert!(empty.available);
-    assert!(empty.matches.is_empty());
+    assert!(empty.matches.hits.is_empty());
     assert_eq!(
         source.apply_batch(9, &event_batch(Vec::new())),
         Err(SourceError::Sequence)

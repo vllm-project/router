@@ -17,11 +17,12 @@ use super::reconcile::{
 use super::{
     CacheKey, InstalledWorkers, KvIndexSupervisor, StartupHashReport, WorkerKvInfo, WorkerSubs,
 };
-use crate::kv_index::routing_provider::PlacementMatch;
+use crate::kv_index::routing_provider::WorkerLayoutGrant;
 use crate::kv_index::subscriber::EventSource;
+use crate::kv_index::{routing_provider::PlacementMatch, ObservedMatches, RequestHashCache};
 use crate::kv_index::{
     CacheCapabilities, EventStream, EventSubscriberHandle, IngestionSignal, KvBlockIndexer,
-    RequestHashCache, SourceBinding, TierMatch,
+    SourceBinding,
 };
 
 pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -89,9 +90,15 @@ pub(super) struct LifecycleState {
     pub(super) probe_failures: u8,
     pub(super) trusted: bool,
     pub(super) verified_at: Instant,
+    pub(super) pool_grant: Arc<AtomicBool>,
 }
 
 impl LifecycleState {
+    fn revoke_layout(&mut self) -> bool {
+        self.pool_grant.store(false, Ordering::Release);
+        std::mem::replace(&mut self.trusted, false)
+    }
+
     pub(super) fn readmission_hash<'a>(
         &self,
         report: Option<&'a StartupHashReport>,
@@ -132,6 +139,7 @@ impl WorkerLifecycle {
                 probe_failures: 0,
                 trusted: true,
                 verified_at: Instant::now(),
+                pool_grant: Arc::new(AtomicBool::new(true)),
             }),
         }
     }
@@ -149,20 +157,35 @@ impl WorkerLifecycle {
     pub(super) fn read_rank<T>(
         &self,
         rank: &SourceBinding,
+        first_trust_check: Option<Instant>,
+        now: impl Fn() -> Instant,
+        query: impl FnMut() -> Option<T>,
+    ) -> Option<T> {
+        self.read_rank_inner(rank, first_trust_check, now, false, query)
+            .map(|(hits, _)| hits)
+    }
+
+    pub(super) fn read_rank_inner<T>(
+        &self,
+        rank: &SourceBinding,
         mut first_trust_check: Option<Instant>,
         now: impl Fn() -> Instant,
+        allow_cold_local: bool,
         mut query: impl FnMut() -> Option<T>,
-    ) -> Option<T> {
+    ) -> Option<(T, Option<WorkerLayoutGrant>)> {
         for _ in 0..2 {
             let generation = rank.control.generation();
-            let initial = {
+            let (initial, grant) = {
                 let state = self.state.lock();
-                if generation == 0
+                if (generation == 0 && !allow_cold_local)
                     || !self.trusted_at(&state, || first_trust_check.take().unwrap_or_else(&now))
                 {
                     return None;
                 }
-                state.verified_at
+                (
+                    state.verified_at,
+                    allow_cold_local.then(|| state.pool_grant.clone()),
+                )
             };
             let hits = query()?;
             let state = self.state.lock();
@@ -173,9 +196,16 @@ impl WorkerLifecycle {
             // The same source and the original grant must cover the observation.
             // Renewal alone cannot certify pages observed during an expiry gap.
             if rank.control.generation() == generation
+                && grant
+                    .as_ref()
+                    .is_none_or(|active| active.load(Ordering::Acquire))
                 && (!self.layout || end.saturating_duration_since(initial) <= LAYOUT_FRESHNESS)
             {
-                return Some(hits);
+                let grant = grant.map(|active| WorkerLayoutGrant {
+                    active,
+                    expires_at: self.layout.then(|| state.verified_at + LAYOUT_FRESHNESS),
+                });
+                return Some((hits, grant));
             }
         }
         None
@@ -185,67 +215,29 @@ impl WorkerLifecycle {
         &self,
         index: &SourceBinding,
         cache: &mut RequestHashCache<'a>,
-        mut query: impl FnMut(&mut RequestHashCache<'a>) -> Option<PlacementMatch>,
-    ) -> Vec<TierMatch> {
-        let first_trust_check = self
-            .layout
-            .then(|| *cache.first_trust_check.get_or_insert_with(Instant::now));
-        // Only the accepted attempt can publish evidence for the reservation.
-        self.read_rank(index, first_trust_check, Instant::now, || query(cache))
-            .map_or_else(Vec::new, |hit| hit.publish(index, cache))
-    }
-
-    fn observe_rank<'a>(
-        &self,
-        index: &SourceBinding,
-        cache: &mut RequestHashCache<'a>,
         mut query: impl FnMut(&mut RequestHashCache<'a>) -> (Option<PlacementMatch>, bool),
-    ) -> crate::kv_index::ObservedMatches {
-        let mut first_trust_check = self
+    ) -> ObservedMatches {
+        let first = self
             .layout
             .then(|| *cache.first_trust_check.get_or_insert_with(Instant::now));
-        for _ in 0..2 {
-            let generation = index.control.generation();
-            let initial = {
-                let state = self.state.lock();
-                if generation == 0
-                    || !self.trusted_at(&state, || {
-                        first_trust_check.take().unwrap_or_else(Instant::now)
-                    })
-                {
-                    return crate::kv_index::ObservedMatches::default();
-                }
-                state.verified_at
-            };
+        // Publish evidence only after the lifecycle accepts the read.
+        let Some((hit, available)) = self.read_rank(index, first, Instant::now, || {
             let (hit, available) = query(cache);
-            let state = self.state.lock();
-            let end = Instant::now();
-            if !self.trusted_at(&state, || end) {
-                return crate::kv_index::ObservedMatches::default();
-            }
-            if index.control.generation() == generation
-                && (!self.layout || end.saturating_duration_since(initial) <= LAYOUT_FRESHNESS)
-            {
-                drop(state);
-                return crate::kv_index::ObservedMatches {
-                    matches: hit.map_or_else(Vec::new, |hit| hit.publish(index, cache)),
-                    available,
-                };
-            }
-            // The original query stops on None. Certifying an empty view must
-            // not introduce a second lookup that selection did not perform.
-            if hit.is_none() {
-                return crate::kv_index::ObservedMatches::default();
-            }
+            (hit.is_some() || available).then_some((hit, available))
+        }) else {
+            return Default::default();
+        };
+        ObservedMatches {
+            matches: hit
+                .map_or_else(Vec::new, |hit| hit.publish(index, cache))
+                .into(),
+            available: available && index.pool_access.is_none(),
         }
-        crate::kv_index::ObservedMatches::default()
     }
 
     pub(super) fn expire_if_needed(&self) -> bool {
         let mut state = self.state.lock();
-        self.layout
-            && state.verified_at.elapsed() > LAYOUT_FRESHNESS
-            && std::mem::replace(&mut state.trusted, false)
+        self.layout && state.verified_at.elapsed() > LAYOUT_FRESHNESS && state.revoke_layout()
     }
 
     pub(super) fn refresh_due(&self) -> bool {
@@ -304,7 +296,7 @@ impl WorkerLifecycle {
                 state.info = None;
                 // Keep the aliases available if replacement admission fails.
                 state.base_models = probe.worker.base_models.clone().unwrap_or_default();
-                state.trusted = false;
+                state.revoke_layout();
                 state.revision = crate::kv_index::next_owner_incarnation();
                 SourceAction::Rebuild
             }
@@ -315,7 +307,7 @@ impl WorkerLifecycle {
                 } else {
                     state.info = None;
                     state.base_models.clear();
-                    state.trusted = false;
+                    state.revoke_layout();
                     state.probe_failures = 0;
                     state.revision = crate::kv_index::next_owner_incarnation();
                     SourceAction::Stop
@@ -345,7 +337,7 @@ impl WorkerLifecycle {
         if self.active.swap(false, Ordering::AcqRel) {
             state.checked = None;
         }
-        state.trusted = false;
+        state.revoke_layout();
         // An in-flight layout probe may finish after the last rank was fenced.
         if state.hash_fence.is_active() {
             return;
@@ -359,6 +351,7 @@ impl WorkerLifecycle {
     pub(super) fn finish_layout_recovery(&self, recovered: bool) -> bool {
         let mut state = self.state.lock();
         if recovered && self.active.load(Ordering::Acquire) {
+            state.pool_grant = Arc::new(AtomicBool::new(true));
             state.trusted = true;
             return true;
         }
@@ -470,12 +463,20 @@ impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
         dp_rank: u32,
         cache: &mut crate::kv_index::RequestHashCache<'a>,
     ) -> Vec<crate::kv_index::TierMatch> {
-        let Some(index) = self.indexes.get(&dp_rank) else {
-            return Vec::new();
-        };
-        self.lifecycle.match_rank(index, cache, |cache| {
-            index.lookup_placement(tokens, block_size, lora, dp_rank, cache)
-        })
+        self.matches_with_fallback(tokens, block_size, lora, dp_rank, cache)
+            .hits
+    }
+
+    fn matches_with_fallback<'a>(
+        &self,
+        tokens: &'a [u32],
+        block_size: u32,
+        lora: Option<&str>,
+        dp_rank: u32,
+        cache: &mut crate::kv_index::RequestHashCache<'a>,
+    ) -> crate::kv_index::MatchLookup {
+        self.observed_matches_with_cache(tokens, block_size, lora, dp_rank, cache)
+            .matches
     }
 
     fn observed_matches_with_cache<'a>(
@@ -489,7 +490,36 @@ impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
         let Some(index) = self.indexes.get(&dp_rank) else {
             return crate::kv_index::ObservedMatches::default();
         };
-        self.lifecycle.observe_rank(index, cache, |cache| {
+        if cache.allow_pool && index.pool_access.is_some() {
+            let first_trust_check = self
+                .lifecycle
+                .layout
+                .then(|| *cache.first_trust_check.get_or_insert_with(Instant::now));
+            let result = self.lifecycle.read_rank_inner(
+                index,
+                first_trust_check,
+                Instant::now,
+                true,
+                || {
+                    let local =
+                        index.lookup_observed_placement(tokens, block_size, lora, dp_rank, cache);
+                    let pool = index.query_pool(tokens, block_size, lora, cache);
+                    Some((local, pool))
+                },
+            );
+            let Some((((local, local_known), (pool, complete)), Some(grant))) = result else {
+                return crate::kv_index::ObservedMatches::default();
+            };
+            let hits = local.map_or_else(Vec::new, |hit| hit.publish(index, cache));
+            // A trusted Store hit remains usable with a cold local stream.
+            // A zero requires complete evidence from both domains.
+            let available = complete && (local_known || !pool.0.hits.is_empty());
+            return crate::kv_index::ObservedMatches {
+                matches: index.append_pool_matches(hits, pool, grant, cache),
+                available,
+            };
+        }
+        self.lifecycle.match_rank(index, cache, |cache| {
             index.lookup_observed_placement(tokens, block_size, lora, dp_rank, cache)
         })
     }
@@ -547,9 +577,12 @@ impl KvIndexSupervisor {
         let worker = worker_url.to_owned();
         let api_key = self.api_key.clone();
         let static_config = self.resolved_static_source(worker_url);
+        let mooncake = self.mooncake.clone();
+        let local_layout = capability.local_layout();
         let installed = Arc::downgrade(&self.installed);
         let strict_recovery = self.strict_recovery;
         tokio::spawn(async move {
+            let mut capability = capability;
             let invalidate = |handles: &[Arc<EventSubscriberHandle>]| {
                 for handle in handles {
                     handle.shutdown();
@@ -576,21 +609,24 @@ impl KvIndexSupervisor {
                 if provider.lifecycle.expire_if_needed() {
                     invalidate(&handles);
                 }
-                let outcome = if let Some(config) = &static_config {
-                    static_hybrid_sources_match(
-                        &client,
-                        &worker,
-                        api_key.as_deref(),
-                        config,
-                        Some(&bound),
+                let (outcome, observed_layout) = if let Some(config) = &static_config {
+                    (
+                        static_hybrid_sources_match(
+                            &client,
+                            &worker,
+                            api_key.as_deref(),
+                            config,
+                            Some(&bound),
+                        )
+                        .await,
+                        None,
                     )
-                    .await
                 } else {
                     native_sources_match(
                         &client,
                         &worker,
                         api_key.as_deref(),
-                        (!assumed_plain_full).then_some(&capability),
+                        (!assumed_plain_full).then_some(&local_layout),
                         &bound,
                     )
                     .await
@@ -604,6 +640,12 @@ impl KvIndexSupervisor {
                 // A probe may cross the deadline while it is in flight.
                 if provider.lifecycle.expire_if_needed() {
                     invalidate(&handles);
+                }
+                if let (Some(mooncake), Some(observed)) = (&mooncake, observed_layout) {
+                    if let Some(installed) = installed.upgrade() {
+                        mooncake.refresh(&installed, &worker, &provider, &capability, &observed);
+                    }
+                    capability = observed;
                 }
                 match provider.lifecycle.observe_layout(&outcome) {
                     SourceAction::Stop => {}
@@ -677,6 +719,9 @@ impl KvIndexSupervisor {
         let mut workers = self.installed.workers.lock();
         for (_url, subs) in workers.drain() {
             self.installed.retire_worker(subs);
+        }
+        if let Some(mooncake) = &self.mooncake {
+            mooncake.clear();
         }
         self.lifecycles.lock().clear();
         drop(workers);

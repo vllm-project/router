@@ -1,5 +1,7 @@
 #![cfg(all(test, feature = "cpu", feature = "ready"))]
 
+mod mooncake;
+
 impl LayoutWorkerProvider {
     fn is_trusted(&self) -> bool {
         self.lifecycle
@@ -37,7 +39,7 @@ fn observed_empty_rank_requires_the_same_current_lifecycle_grant() {
     };
     let known_empty = observe();
     assert!(known_empty.available);
-    assert!(known_empty.matches.is_empty());
+    assert!(known_empty.matches.hits.is_empty());
     lifecycle.state.lock().trusted = false;
     assert!(!observe().available);
     lifecycle.state.lock().trusted = true;
@@ -3035,11 +3037,11 @@ fn placement_evidence_comes_from_the_accepted_retry() {
                 )
                 .unwrap();
         }
-        hit
+        (hit, true)
     });
 
     assert_eq!(calls, 2);
-    assert_eq!(hits[0].segments, [(0, 2)]);
+    assert_eq!(hits.matches.hits[0].segments, [(0, 2)]);
     let evidence = cache.placement.unwrap();
     assert_eq!(evidence.len(), 1);
     assert!(!evidence[0].is_revoked());

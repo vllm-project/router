@@ -53,6 +53,14 @@ impl LoadBalancingPolicy for ObservedKvPrefill {
 
 #[tokio::test(flavor = "current_thread")]
 async fn program_kv_prefill_observation_survives_warm_and_cold_dispatch_without_reselection() {
+    // Keep the process-global provider isolated from parallel transport tests.
+    const CHILD: &str = "ROUTER_PROGRAM_TRACE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status=std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD,"1").args(["--exact", "program_kv_prefill_observation_survives_warm_and_cold_dispatch_without_reselection","--test-threads=1"]).status().unwrap();
+        assert!(status.success());
+        return;
+    }
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_sdk::{testing::trace::InMemorySpanExporter, trace::TracerProvider};
     use tracing::Instrument;
@@ -68,99 +76,118 @@ async fn program_kv_prefill_observation_survives_warm_and_cold_dispatch_without_
         tracing::subscriber::set_default(tracing_subscriber::registry().with(prepared.layer()));
     otel_trace::activate_otel(prepared);
 
-    let p = engine_with_cold_metadata(true, false, false, true).await;
-    let d = engine_with_cold_metadata(false, false, false, true).await;
-    let policy = Arc::new(ObservedKvPrefill {
-        inner: Default::default(),
-        calls: AtomicUsize::new(0),
-    });
-    let router =
-        router_with_custom_prefill_policy(&[&p], &d, policy.clone(), false, json!({})).await;
-    for (program, warm_shape, prompt) in [
-        ("cold-only-trace", false, vec![11, 12, 13]),
-        ("warm-trace", true, vec![11, 12, 13]),
-        ("warm-trace", true, vec![11, 12, 13, 42, 43, 44, 45, 99]),
-    ] {
-        let request = completion_body(program, &prompt, warm_shape, false);
-        let root = tracing::info_span!(target: "otel_trace", "program_request");
-        let (status, _, _) = send_completion(&router, None, request)
-            .instrument(root)
-            .await;
-        assert_eq!(status, StatusCode::OK);
+    struct Shutdown;
+    impl Drop for Shutdown {
+        fn drop(&mut self) {
+            otel_trace::shutdown_otel();
+        }
     }
-    assert_eq!(
-        policy.calls.load(Ordering::SeqCst),
-        3,
-        "each Program turn must enter the configured selector exactly once"
-    );
-    assert_eq!(
-        p.state.calls.lock().unwrap().len(),
-        3,
-        "declined warm shape reuses the selected P"
-    );
-    assert_eq!(d.state.calls.lock().unwrap().len(), 3);
-    {
-        let calls = p.state.calls.lock().unwrap();
+    let _shutdown = Shutdown;
+    for fail_warm in [false, true] {
+        exporter.reset();
+        let p = engine_with_cold_metadata(true, fail_warm, false, true).await;
+        let d = engine_with_cold_metadata(false, false, false, true).await;
+        let policy = Arc::new(ObservedKvPrefill {
+            inner: Default::default(),
+            calls: AtomicUsize::new(0),
+        });
+        let router =
+            router_with_custom_prefill_policy(&[&p], &d, policy.clone(), false, json!({})).await;
+        for (program, warm_shape, prompt) in [
+            ("cold-only-trace", false, vec![11, 12, 13]),
+            ("warm-trace", true, vec![11, 12, 13]),
+            ("warm-trace", true, vec![11, 12, 13, 42, 43, 44, 45, 99]),
+        ] {
+            let request = completion_body(program, &prompt, warm_shape, false);
+            let root = tracing::info_span!(target: "otel_trace", "program_request");
+            let (status, _, _) = send_completion(&router, None, request)
+                .instrument(root)
+                .await;
+            assert_eq!(status, StatusCode::OK);
+        }
         assert_eq!(
-            calls[2].pointer("/kv_transfer_params/remote_engine_id"),
-            Some(&json!("d-engine"))
+            policy.calls.load(Ordering::SeqCst),
+            3,
+            "each Program turn must enter the configured selector exactly once"
         );
         assert_eq!(
-            calls[2].pointer("/kv_transfer_params/remote_request_id"),
-            Some(&json!("engine-owned-request"))
+            p.state.calls.lock().unwrap().len(),
+            3 + usize::from(fail_warm),
+            "declined warm shape reuses the selected P"
         );
-        assert_eq!(
-            calls[2].pointer("/kv_transfer_params/remote_num_tokens"),
-            Some(&json!(3))
-        );
-    }
-    assert!(
-        router
-            .worker_registry()
-            .get_prefill_workers()
-            .iter()
-            .all(|worker| worker.load() == 0),
-        "the observation API must not reserve extra worker load"
-    );
-    let spans = exporter.get_finished_spans().unwrap();
-    let roots: Vec<_> = spans
-        .iter()
-        .filter(|span| span.name == "program_request")
-        .collect();
-    assert_eq!(
-        roots.len(),
-        3,
-        "all requests end while the router and engines remain alive"
-    );
-    let routes: Vec<_> = spans
-        .iter()
-        .filter(|span| span.name == "kv_route")
-        .collect();
-    assert_eq!(routes.len(), 3);
-    for route in routes {
-        assert!(roots
-            .iter()
-            .any(|root| root.span_context.span_id() == route.parent_span_id));
-        let attr = |name: &str| {
-            route
-                .attributes
+        assert_eq!(d.state.calls.lock().unwrap().len(), 3);
+        {
+            let calls = p.state.calls.lock().unwrap();
+            assert_eq!(
+                calls[2].pointer("/kv_transfer_params/remote_engine_id"),
+                Some(&json!("d-engine"))
+            );
+            assert_eq!(
+                calls[2].pointer("/kv_transfer_params/remote_request_id"),
+                Some(&json!("engine-owned-request"))
+            );
+            assert_eq!(
+                calls[2].pointer("/kv_transfer_params/remote_num_tokens"),
+                Some(&json!(3))
+            );
+        }
+        assert!(
+            router
+                .worker_registry()
+                .get_prefill_workers()
                 .iter()
-                .find(|kv| kv.key.as_str() == name)
-                .unwrap()
-                .value
-                .to_string()
-        };
-        assert_eq!(attr("stage"), "prefill");
-        assert_eq!(attr("outcome"), "missing_tokens");
-        assert_eq!(attr("credited_tokens"), "unavailable");
-        assert!(spans.iter().any(|span| span.name == "prefill_dispatch"
-            && span.parent_span_id == route.span_context.span_id()));
+                .all(|worker| worker.load() == 0),
+            "the observation API must not reserve extra worker load"
+        );
+        let spans = exporter.get_finished_spans().unwrap();
+        let roots: Vec<_> = spans
+            .iter()
+            .filter(|span| span.name == "program_request")
+            .collect();
+        assert_eq!(
+            roots.len(),
+            3,
+            "all requests end while the router and engines remain alive"
+        );
+        let routes: Vec<_> = spans
+            .iter()
+            .filter(|span| span.name == "kv_route")
+            .collect();
+        assert_eq!(routes.len(), 3);
+        let mut counts = Vec::new();
+        for route in routes {
+            assert!(roots
+                .iter()
+                .any(|root| root.span_context.span_id() == route.parent_span_id));
+            let attr = |name: &str| {
+                route
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key.as_str() == name)
+                    .unwrap()
+                    .value
+                    .to_string()
+            };
+            assert_eq!(attr("stage"), "prefill");
+            assert_eq!(attr("outcome"), "missing_tokens");
+            assert_eq!(attr("credited_tokens"), "unavailable");
+            counts.push(
+                spans
+                    .iter()
+                    .filter(|span| {
+                        span.name == "prefill_dispatch"
+                            && span.parent_span_id == route.span_context.span_id()
+                    })
+                    .count(),
+            );
+        }
+        assert!(
+            !spans.iter().any(|span| span.name == "decode_dispatch"),
+            "Program-bound D has no KV policy receipt"
+        );
+        counts.sort_unstable();
+        assert_eq!(counts, [1, 1, 1 + usize::from(fail_warm)]);
     }
-    assert!(
-        !spans.iter().any(|span| span.name == "decode_dispatch"),
-        "Program-bound D has no KV policy receipt"
-    );
-    otel_trace::shutdown_otel();
 }
 
 #[derive(Clone)]
