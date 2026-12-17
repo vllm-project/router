@@ -15,6 +15,9 @@ so c=16 is 16 clients against that cap.
 
 Usage: bench_latency.py --url URL --model PATH --label NAME
 Writes JSON to $BENCH_OUT (default: stdout only).
+
+--levels and --count shrink the matrix. The default is c=1,4,8,16 with 24
+requests each, which is the run recorded on the PR.
 """
 import argparse
 import base64
@@ -90,6 +93,7 @@ def one(url, model, text, index):
     ttft = None
     answer = []
     prompt = None
+    completion = None
     try:
         with urllib.request.urlopen(request, timeout=300) as response:
             for raw in response:
@@ -100,6 +104,8 @@ def one(url, model, text, index):
                 usage = event.get("usage") or {}
                 if usage.get("prompt_tokens"):
                     prompt = usage["prompt_tokens"]
+                if usage.get("completion_tokens"):
+                    completion = usage["completion_tokens"]
                 now = time.perf_counter()
                 for choice in event.get("choices", []):
                     delta = (choice.get("delta") or {}).get("content") or ""
@@ -113,11 +119,19 @@ def one(url, model, text, index):
     except Exception as error:  # noqa: BLE001
         return {"ok": False, "error": repr(error)[:240],
                 "e2e_ms": (time.perf_counter() - started) * 1000}
+    e2e_s = time.perf_counter() - started
+    # Mean inter-token gap after the first token. One completion token has
+    # no gap, so TPOT stays empty.
+    tpot_ms = None
+    if ttft is not None and completion and completion > 1:
+        tpot_ms = (e2e_s - ttft) / (completion - 1) * 1000
     return {
         "ok": True,
         "ttft_ms": None if ttft is None else ttft * 1000,
-        "e2e_ms": (time.perf_counter() - started) * 1000,
+        "e2e_ms": e2e_s * 1000,
+        "tpot_ms": tpot_ms,
         "prompt": prompt,
+        "completion": completion,
         "answer": "".join(answer)[:80],
     }
 
@@ -135,6 +149,7 @@ def summary(rows):
 
     ttft = [row["ttft_ms"] for row in good]
     e2e = [row["e2e_ms"] for row in good]
+    tpot = [row["tpot_ms"] for row in good if row.get("tpot_ms") is not None]
     prompts = [row["prompt"] for row in good if row["prompt"]]
     return {
         "ok": len(good),
@@ -144,6 +159,8 @@ def summary(rows):
         "ttft_p90_ms": pct(ttft, 90),
         "e2e_p50_ms": pct(e2e, 50),
         "e2e_p90_ms": pct(e2e, 90),
+        "tpot_p50_ms": pct(tpot, 50),
+        "tpot_p90_ms": pct(tpot, 90),
         "ttft_ms": [round(value, 1) for value in ttft],
         "e2e_ms": [round(value, 1) for value in e2e],
         "prompt_tokens": statistics.median(prompts) if prompts else None,
@@ -156,31 +173,47 @@ def main():
     parser.add_argument("--url", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--label", required=True)
+    parser.add_argument("--levels", default="1,4,8,16",
+                        help="Comma-separated client counts. Default is the PR matrix.")
+    parser.add_argument("--count", type=int, default=24,
+                        help="Measured requests per concurrency. Default is 24.")
     args = parser.parse_args()
+    levels = tuple(int(part) for part in args.levels.split(",") if part)
+    if not levels or args.count < 1:
+        parser.error("--levels and --count must name at least one request")
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     text, text_tokens = long_text(tokenizer)
     print(f"[{args.label}] text_tokens={text_tokens}", flush=True)
 
-    # CUDA-graph capture happens on the first batches. Two serial requests,
-    # then one concurrency-8 burst and one concurrency-16 burst. The engine
-    # admits 8 sequences, so the second burst queues. Measured indexes are
-    # fixed and disjoint across c=1, c=4, c=8, and c=16.
-    measured = {
-        "c1": list(range(100, 124)),
-        "c4": list(range(200, 224)),
-        "c8": list(range(300, 324)),
-        "c16": list(range(400, 424)),
-    }
+    # CUDA-graph capture happens on the first batches. The full matrix warms
+    # with two serial requests, then a concurrency-8 burst and a concurrency-16
+    # burst. The engine admits 8 sequences, so the second burst queues.
+    # Measured indexes stay disjoint across c=1, c=4, c=8, and c=16.
+    # Starts stay fixed so a count of 24 uses the same images as the PR run.
+    # A larger count continues past 24 instead of clipping back to it.
+    starts = {1: 100, 4: 200, 8: 300, 16: 400}
+    measured = {}
+    for width in levels:
+        start = starts.get(width, 1000 + width * 100)
+        measured[f"c{width}"] = list(range(start, start + args.count))
     for index in (1, 2):
         warm = one(args.url, args.model, text, index)
         print(f"[{args.label}] warmup {index}: {warm.get('ttft_ms') and round(warm['ttft_ms'])}"
               f" ms ok={warm['ok']} prompt={warm.get('prompt')} {warm.get('error', '')}", flush=True)
-    with ThreadPoolExecutor(8) as pool:
-        graph = list(pool.map(lambda i: one(args.url, args.model, text, 20 + i), range(8)))
-    print(f"[{args.label}] graph warmup c=8 {summary(graph)}", flush=True)
-    with ThreadPoolExecutor(16) as pool:
-        burst = list(pool.map(lambda i: one(args.url, args.model, text, 40 + i), range(16)))
-    print(f"[{args.label}] warmup c=16 {summary(burst)}", flush=True)
+    warm_bursts = []
+    if 8 in levels:
+        warm_bursts.append((8, 20))
+    if 16 in levels:
+        warm_bursts.append((16, 40))
+    if not warm_bursts:
+        warm_bursts.append((max(levels), 20))
+    for width, start in warm_bursts:
+        with ThreadPoolExecutor(width) as pool:
+            burst = list(pool.map(
+                lambda i, start=start: one(args.url, args.model, text, start + i),
+                range(width),
+            ))
+        print(f"[{args.label}] warmup c={width} {summary(burst)}", flush=True)
 
     report = {
         "label": args.label,
@@ -188,9 +221,9 @@ def main():
         "image_indexes": measured,
         "runs": {},
     }
-    levels = (("c1", 1, measured["c1"]), ("c4", 4, measured["c4"]),
-              ("c8", 8, measured["c8"]), ("c16", 16, measured["c16"]))
-    for name, width, indexes in levels:
+    for width in levels:
+        name = f"c{width}"
+        indexes = measured[name]
         started = time.perf_counter()
         if width == 1:
             rows = [one(args.url, args.model, text, index) for index in indexes]
@@ -208,8 +241,8 @@ def main():
         with open(path, "w") as handle:
             json.dump(report, handle, indent=1)
         print("wrote", path, flush=True)
-    failed = sum(report["runs"][name]["failed"] for name in ("c1", "c4", "c8", "c16"))
-    short = report["runs"]["c1"]["prompt_tokens"]
+    failed = sum(run["failed"] for run in report["runs"].values())
+    short = report["runs"].get("c1", {}).get("prompt_tokens")
     if short is not None and short < 1000:
         print(f"[{args.label}] prompt is under 1000 tokens", flush=True)
         failed += 1

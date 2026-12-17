@@ -104,14 +104,15 @@ tonic = { version = "0.14", features = ["transport"] }
 tonic-health = "0.14"
 tonic-prost = "0.14"
 prost = "0.14"
-# vLLM v0.36.0rc0 has no root Cargo.toml, so these follow a checkout of that tag.
-# The token-level handoff is `PromptInfo.media` (`ResponseOptions.prompt_media`).
-vllm-proto = { path = "../vllm/rust/proto" }
+# v0.36.0rc0. Cargo finds these by name under rust/. The tag keeps the proto
+# on the same commit as the chat crates. crates.io vllm-proto 0.7.0 is a
+# later commit, and 0.6 is older than this tag. The handoff is PromptInfo.media.
+vllm-proto = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0rc0" }
 # `kv_transfer_params` is a protobuf `Struct`.
 prost-types = "0.14"
-vllm-chat = { path = "../vllm/rust/src/chat" }
-vllm-tokenizer = { path = "../vllm/rust/src/tokenizer" }
-vllm-text = { path = "../vllm/rust/src/text" }
+vllm-chat = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0rc0" }
+vllm-tokenizer = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0rc0" }
+vllm-text = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0rc0" }
 # Same revision the v0.36.0rc0 worker workspace pins; only `Modality` is used.
 llm-multimodal = { git = "https://github.com/smg-project/smg", rev = "f23bf087be275375580718c57067d5ad5e66fc49", default-features = false }
 

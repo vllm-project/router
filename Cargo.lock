@@ -7043,10 +7043,12 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vllm-build-info"
 version = "0.1.0"
+source = "git+https://github.com/vllm-project/vllm?tag=v0.36.0rc0#86057816a993ee69884bd171e6dc5def9497b5ac"
 
 [[package]]
 name = "vllm-chat"
 version = "0.1.0"
+source = "git+https://github.com/vllm-project/vllm?tag=v0.36.0rc0#86057816a993ee69884bd171e6dc5def9497b5ac"
 dependencies = [
  "asynk-strim-attr",
  "chrono",
@@ -7091,6 +7093,7 @@ dependencies = [
 [[package]]
 name = "vllm-engine-core-client"
 version = "0.1.0"
+source = "git+https://github.com/vllm-project/vllm?tag=v0.36.0rc0#86057816a993ee69884bd171e6dc5def9497b5ac"
 dependencies = [
  "arc-swap",
  "bytemuck",
@@ -7127,6 +7130,7 @@ dependencies = [
 [[package]]
 name = "vllm-llm"
 version = "0.1.0"
+source = "git+https://github.com/vllm-project/vllm?tag=v0.36.0rc0#86057816a993ee69884bd171e6dc5def9497b5ac"
 dependencies = [
  "async-trait",
  "easy-ext",
@@ -7148,6 +7152,7 @@ dependencies = [
 [[package]]
 name = "vllm-metrics"
 version = "0.1.0"
+source = "git+https://github.com/vllm-project/vllm?tag=v0.36.0rc0#86057816a993ee69884bd171e6dc5def9497b5ac"
 dependencies = [
  "itertools 0.14.0",
  "prometheus-client",
@@ -7161,6 +7166,7 @@ dependencies = [
 [[package]]
 name = "vllm-mm-cache"
 version = "0.1.0"
+source = "git+https://github.com/vllm-project/vllm?tag=v0.36.0rc0#86057816a993ee69884bd171e6dc5def9497b5ac"
 dependencies = [
  "base64 0.22.1",
  "parking_lot",
@@ -7175,6 +7181,7 @@ dependencies = [
 [[package]]
 name = "vllm-parser"
 version = "0.1.0"
+source = "git+https://github.com/vllm-project/vllm?tag=v0.36.0rc0#86057816a993ee69884bd171e6dc5def9497b5ac"
 dependencies = [
  "auto_impl",
  "easy-ext",
@@ -7197,6 +7204,7 @@ dependencies = [
 [[package]]
 name = "vllm-proto"
 version = "0.7.0"
+source = "git+https://github.com/vllm-project/vllm?tag=v0.36.0rc0#86057816a993ee69884bd171e6dc5def9497b5ac"
 dependencies = [
  "prost 0.14.4",
  "prost-types",
@@ -7209,6 +7217,7 @@ dependencies = [
 [[package]]
 name = "vllm-shm-object-storage"
 version = "0.1.0"
+source = "git+https://github.com/vllm-project/vllm?tag=v0.36.0rc0#86057816a993ee69884bd171e6dc5def9497b5ac"
 dependencies = [
  "hmac",
  "memmap2",
@@ -7223,6 +7232,7 @@ dependencies = [
 [[package]]
 name = "vllm-text"
 version = "0.1.0"
+source = "git+https://github.com/vllm-project/vllm?tag=v0.36.0rc0#86057816a993ee69884bd171e6dc5def9497b5ac"
 dependencies = [
  "anyhow",
  "asynk-strim-attr",
@@ -7253,6 +7263,7 @@ dependencies = [
 [[package]]
 name = "vllm-tokenizer"
 version = "0.1.0"
+source = "git+https://github.com/vllm-project/vllm?tag=v0.36.0rc0#86057816a993ee69884bd171e6dc5def9497b5ac"
 dependencies = [
  "base64 0.22.1",
  "fastokens",
@@ -7273,6 +7284,7 @@ dependencies = [
 [[package]]
 name = "vllm-tracing"
 version = "0.1.0"
+source = "git+https://github.com/vllm-project/vllm?tag=v0.36.0rc0#86057816a993ee69884bd171e6dc5def9497b5ac"
 dependencies = [
  "indexmap 2.14.2",
  "serde",
