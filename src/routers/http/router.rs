@@ -3328,12 +3328,11 @@ impl Router {
                             };
                             // The last sibling may disappear while fetching labels.
                             // Only decide whether we can reuse its registration now.
-                            if self.kv_index_supervisor.as_ref().is_some_and(|supervisor| {
-                                supervisor
-                                    .worker_registrations()
-                                    .get(&base)
-                                    .is_none_or(|r| r.info.is_none())
-                            }) {
+                            let discover = self
+                                .kv_index_supervisor
+                                .as_ref()
+                                .is_some_and(|s| s.match_provider_for_worker(&base).is_none());
+                            if discover {
                                 self.discover_kv_worker(&base).await;
                             }
                             let new_worker = DPAwareWorker::new(
@@ -3355,12 +3354,29 @@ impl Router {
                                 .kv_index_supervisor
                                 .as_ref()
                                 .and_then(|s| s.worker_registrations().remove(&base));
-                            Self::attach_kv_provider(
-                                &self.policy_registry,
-                                worker_arc.as_ref(),
-                                registration.as_ref().and_then(|r| r.info.as_ref()),
-                                registration.as_ref().and_then(|r| r.provider.clone()),
-                            );
+                            let attach = |worker: &dyn Worker| {
+                                Self::attach_kv_provider(
+                                    &self.policy_registry,
+                                    worker,
+                                    registration.as_ref().and_then(|r| r.info.as_ref()),
+                                    registration.as_ref().and_then(|r| r.provider.clone()),
+                                )
+                            };
+                            attach(worker_arc.as_ref());
+                            // A retry can restore a subscriber for earlier, load-only ranks.
+                            if discover
+                                && registration.as_ref().is_some_and(|r| r.provider.is_some())
+                            {
+                                for sibling in
+                                    self.worker_registry.get_by_type(&WorkerType::Regular)
+                                {
+                                    if sibling.base_url() == base
+                                        && sibling.url() != worker_arc.url()
+                                    {
+                                        attach(sibling.as_ref());
+                                    }
+                                }
+                            }
 
                             // Notify PolicyRegistry about the new worker
                             let model_id = worker_arc.model_id();
@@ -5375,13 +5391,20 @@ mod tests {
         check_pinned_adds(AddOrder::Replace).await;
     }
 
+    #[tokio::test]
+    async fn second_rank_restores_load_only_sibling_after_a_failed_probe() {
+        check_pinned_adds(AddOrder::Retry).await;
+    }
+
     enum AddOrder {
         Sequential,
         Concurrent,
         Replace,
+        Retry,
     }
 
     async fn check_pinned_adds(order: AddOrder) {
+        let retry = matches!(order, AddOrder::Retry);
         let concurrent = matches!(order, AddOrder::Concurrent);
         let replace = matches!(order, AddOrder::Replace);
         use crate::kv_index::source::test_support::{event_payload, full_store};
@@ -5398,6 +5421,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(plain_native_layout("router-dense", 1, 8, topic)["ranks"][0].take());
+        let fail_once = Arc::new(std::sync::atomic::AtomicBool::new(retry));
         let labels = Arc::new(tokio::sync::Notify::new());
         let resume = Arc::new(tokio::sync::Notify::new());
         let gates = (labels.clone(), resume.clone());
@@ -5427,7 +5451,12 @@ mod tests {
             )
             .route(
                 "/kv_event_sources",
-                get(move || async move { Json(sources) }),
+                get(move || async move {
+                    if fail_once.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    Json(sources).into_response()
+                }),
             )
             .route(
                 "/kv_routing_capabilities",
@@ -5474,6 +5503,10 @@ mod tests {
             let (add, ()) = tokio::join!(router.add_worker(&base), remove);
             add.unwrap();
         }
+        if retry {
+            assert!(supervisor.match_provider_for_worker(&base).is_none());
+            router.add_worker(&one).await.unwrap();
+        }
         let provider = supervisor.match_provider_for_worker(&base).unwrap();
         for (rank, publisher) in publishers.iter().enumerate() {
             publisher.bootstrap(topic).await;
@@ -5488,7 +5521,7 @@ mod tests {
             })
             .await;
         }
-        if !concurrent && !replace {
+        if matches!(order, AddOrder::Sequential) {
             router.add_worker(&one).await.unwrap();
         }
         let policy = ctx.policy_registry.get_default_policy();
