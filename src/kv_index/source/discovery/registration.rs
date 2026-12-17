@@ -363,13 +363,13 @@ impl KvIndexSupervisor {
         for ev in event_sources {
             let rank = ev.dp_rank;
             let lease = crate::kv_index::source::binding::SourceLease::new(active.clone());
-            let index = Arc::new(
-                bindings
-                    .remove(&rank)
-                    .expect("admitted rank has a source binding")
-                    .with_shared_index(indexer.clone())
-                    .with_source_binding(lease.clone()),
-            );
+            let index = bindings
+                .remove(&rank)
+                .expect("admitted rank has a source binding")
+                .with_shared_index(indexer.clone())
+                .with_source_binding(lease.clone());
+            let index = self.attach_mooncake(&key, &capability, worker_url, index);
+            let index = Arc::new(index);
             let stream = Arc::new(
                 EventStream::new(index.clone()).with_strict_recovery(self.strict_recovery),
             );
