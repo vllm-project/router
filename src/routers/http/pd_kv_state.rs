@@ -63,6 +63,7 @@ impl PdKvState {
         api_key: Option<String>,
         prefix_preparation_timeout: Duration,
         sources: HashMap<String, crate::config::types::PdKvEventSources>,
+        mooncake_endpoint: Option<String>,
         connector: KvConnector,
         pairs: HashMap<String, Vec<String>>,
         registry: Arc<WorkerRegistry>,
@@ -86,6 +87,7 @@ impl PdKvState {
         state.nixl_decode_replay = connector == KvConnector::Nixl;
         state.supervisor.set_api_key(state.api_key.clone());
         state.supervisor.set_strict_recovery(strict_recovery);
+        state.supervisor.set_mooncake_endpoint(mooncake_endpoint);
         state.supervisor.set_pd_connector(connector);
         state.registry = Some(registry);
         state.prefill_policy = prefill_policy;
@@ -114,6 +116,12 @@ impl PdKvState {
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) async fn lock_bindings_for_test(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.credit_gate.lock().await
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) fn mooncake_endpoint(&self) -> Option<&str> {
+        self.supervisor.mooncake_endpoint()
     }
 
     fn new_with_statics(
@@ -1261,6 +1269,7 @@ mod kv_input_tests {
                 (p_base.clone(), prefill_publisher.static_source("m")),
                 (d_base.clone(), decode_publisher.static_source("m")),
             ]),
+            None,
             KvConnector::Nixl,
             HashMap::new(),
             registry.clone(),
