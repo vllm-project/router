@@ -8,10 +8,10 @@
 //!
 //! Two rules are load-bearing:
 //!
-//! * **Per rank, never the aggregate.** The top-level `device`/`cpu_share`/…
-//!   fields are the maximum over ranks. Crediting them to a specific rank hands
-//!   one rank's residency to another, which under DP>1 means every non-zero
-//!   rank loses its credit while rank 0 inherits someone else's prefix.
+//! * **Per rank, never the aggregate.** The response also carries top-level
+//!   `device`/`cpu_share`/… fields, which are the maximum over ranks. Crediting
+//!   them to a specific rank hands one rank's residency to another, so only
+//!   `rank_matches` is read here.
 //! * **Reject, do not repair.** A response that breaks `d <= l <= s <= k`, or
 //!   claims more tokens than the prompt holds, is dropped whole. Clamping it
 //!   would silently credit a boundary the engine cannot restore from.
@@ -37,13 +37,6 @@ pub enum TranslateError {
         rank: Option<i64>,
         disk: i64,
         prompt_tokens: usize,
-    },
-    /// `dp[rank]` disagrees with `rank_matches[rank].device`.
-    DpDisagrees {
-        instance: String,
-        rank: i64,
-        dp: i64,
-        device: i64,
     },
 }
 
@@ -73,15 +66,6 @@ impl fmt::Display for TranslateError {
                 "{instance}{}: disk {disk} exceeds the {prompt_tokens}-token prompt",
                 rank.map(|rank| format!(" rank {rank}")).unwrap_or_default()
             ),
-            Self::DpDisagrees {
-                instance,
-                rank,
-                dp,
-                device,
-            } => write!(
-                f,
-                "{instance} rank {rank}: dp says {dp} device tokens, rank_matches says {device}"
-            ),
         }
     }
 }
@@ -99,15 +83,6 @@ pub fn translate(
     if block_size == 0 {
         return Ok(Vec::new());
     }
-    // Validate the aggregate ceiling pair too: it is what an operator sees in
-    // the response, and a broken aggregate means the ranks below it are not
-    // trustworthy either.
-    check_ceilings(
-        instance_id,
-        None,
-        &hit.aggregate().ceilings(),
-        prompt_tokens,
-    )?;
 
     let mut out = Vec::new();
     for (rank, rank_hit) in &hit.rank_matches {
@@ -119,16 +94,6 @@ pub fn translate(
         };
         let ceilings = rank_hit.ceilings();
         check_ceilings(instance_id, Some(*rank), &ceilings, prompt_tokens)?;
-        if let Some(dp) = hit.dp.get(rank) {
-            if *dp != rank_hit.device {
-                return Err(TranslateError::DpDisagrees {
-                    instance: instance_id.to_string(),
-                    rank: *rank,
-                    dp: *dp,
-                    device: rank_hit.device,
-                });
-            }
-        }
         let target = RoutableTarget {
             instance_id: std::sync::Arc::from(instance_id),
             dp_rank,
@@ -218,31 +183,16 @@ mod tests {
         }
     }
 
-    fn hit(aggregate: RankHit, ranks: &[(i64, RankHit)]) -> InstanceHit {
-        let mut rank_matches = BTreeMap::new();
-        let mut dp = BTreeMap::new();
-        for (rank_id, value) in ranks {
-            rank_matches.insert(*rank_id, *value);
-            dp.insert(*rank_id, value.device);
-        }
+    fn hit(ranks: &[(i64, RankHit)]) -> InstanceHit {
         InstanceHit {
-            longest_matched: aggregate.disk,
-            dp,
-            rank_matches,
-            device: aggregate.device,
-            cpu_local: aggregate.cpu_local,
-            cpu_share: aggregate.cpu_share,
-            disk: aggregate.disk,
+            rank_matches: ranks.iter().copied().collect::<BTreeMap<_, _>>(),
         }
     }
 
-    /// TC-001: cumulative ceilings become disjoint per-tier block intervals.
+    /// cumulative ceilings become disjoint per-tier block intervals.
     #[test]
     fn cumulative_ceilings_become_disjoint_segments() {
-        let value = hit(
-            rank(512, 1024, 2048, 4096),
-            &[(0, rank(512, 1024, 2048, 4096))],
-        );
+        let value = hit(&[(0, rank(512, 1024, 2048, 4096))]);
         let hits = translate("inst", &value, 128, 4096).unwrap();
         let shape: Vec<(StorageTier, Vec<(u32, u32)>)> = hits
             .iter()
@@ -259,16 +209,13 @@ mod tests {
         );
     }
 
-    /// TC-002: a prompt that is not a whole number of blocks floors every
+    /// a prompt that is not a whole number of blocks floors every
     /// ceiling, so the last block is not credited.
     #[test]
     fn ceilings_floor_to_whole_blocks() {
         // 1000 tokens, block 128 => 7 blocks. Ceilings chosen to sit inside
         // block 7 so the floor is observable.
-        let value = hit(
-            rank(512, 768, 1000, 1000),
-            &[(0, rank(512, 768, 1000, 1000))],
-        );
+        let value = hit(&[(0, rank(512, 768, 1000, 1000))]);
         let hits = translate("inst", &value, 128, 1000).unwrap();
         let shape: Vec<(StorageTier, Vec<(u32, u32)>)> = hits
             .iter()
@@ -285,17 +232,14 @@ mod tests {
         );
     }
 
-    /// TC-003: each rank is credited from its own ceilings. Using the aggregate
+    /// each rank is credited from its own ceilings. Using the aggregate
     /// would give rank 1 rank 0's 512 tokens.
     #[test]
     fn each_rank_is_credited_from_its_own_ceilings() {
-        let value = hit(
-            rank(1024, 1024, 1024, 1024),
-            &[
-                (0, rank(512, 512, 512, 512)),
-                (1, rank(1024, 1024, 1024, 1024)),
-            ],
-        );
+        let value = hit(&[
+            (0, rank(512, 512, 512, 512)),
+            (1, rank(1024, 1024, 1024, 1024)),
+        ]);
         let hits = translate("inst", &value, 128, 1024).unwrap();
         let by_rank: BTreeMap<u32, u32> = hits
             .iter()
@@ -306,36 +250,25 @@ mod tests {
         assert_eq!(by_rank.get(&1), Some(&8));
     }
 
-    /// TC-004: every violated invariant drops the whole instance.
+    /// every violated invariant drops the whole instance.
     #[test]
     fn broken_invariants_are_rejected_rather_than_repaired() {
         // d > l
-        let non_monotonic = hit(
-            rank(2048, 1024, 2048, 4096),
-            &[(0, rank(2048, 1024, 2048, 4096))],
-        );
+        let non_monotonic = hit(&[(0, rank(2048, 1024, 2048, 4096))]);
         assert!(matches!(
             translate("inst", &non_monotonic, 128, 4096),
             Err(TranslateError::NonMonotonic { .. })
         ));
 
         // disk beyond the prompt
-        let beyond = hit(rank(0, 0, 0, 4096), &[(0, rank(0, 0, 0, 4096))]);
+        let beyond = hit(&[(0, rank(0, 0, 0, 4096))]);
         assert!(matches!(
             translate("inst", &beyond, 128, 1000),
             Err(TranslateError::BeyondPrompt { .. })
         ));
 
-        // dp disagrees with the per-rank device ceiling
-        let mut disagree = hit(rank(512, 512, 512, 512), &[(0, rank(512, 512, 512, 512))]);
-        disagree.dp.insert(0, 1024);
-        assert!(matches!(
-            translate("inst", &disagree, 128, 1024),
-            Err(TranslateError::DpDisagrees { .. })
-        ));
-
         // a negative rank is not addressable
-        let negative = hit(rank(0, 0, 0, 0), &[(-1, rank(0, 0, 0, 0))]);
+        let negative = hit(&[(-1, rank(0, 0, 0, 0))]);
         assert!(matches!(
             translate("inst", &negative, 128, 1024),
             Err(TranslateError::OutOfRange { .. })
@@ -346,10 +279,7 @@ mod tests {
     /// one rank's numbers are known to be wrong, the others are unverifiable.
     #[test]
     fn one_broken_rank_drops_the_whole_instance() {
-        let value = hit(
-            rank(0, 0, 0, 1024),
-            &[(0, rank(0, 0, 0, 512)), (1, rank(512, 0, 0, 0))],
-        );
+        let value = hit(&[(0, rank(0, 0, 0, 512)), (1, rank(512, 0, 0, 0))]);
         assert!(matches!(
             translate("inst", &value, 128, 1024),
             Err(TranslateError::NonMonotonic { .. })
@@ -360,13 +290,21 @@ mod tests {
     /// registered instance, including the ones holding nothing.
     #[test]
     fn a_zero_answer_is_an_empty_match() {
-        let value = hit(rank(0, 0, 0, 0), &[(0, rank(0, 0, 0, 0))]);
+        let value = hit(&[(0, rank(0, 0, 0, 0))]);
+        assert!(translate("inst", &value, 128, 1024).unwrap().is_empty());
+    }
+
+    /// An instance without per-rank detail contributes no hits instead of
+    /// failing the answer.
+    #[test]
+    fn an_instance_without_rank_detail_is_a_miss() {
+        let value = InstanceHit::default();
         assert!(translate("inst", &value, 128, 1024).unwrap().is_empty());
     }
 
     #[test]
     fn targets_carry_the_instance_and_rank() {
-        let value = hit(rank(512, 512, 512, 512), &[(3, rank(512, 512, 512, 512))]);
+        let value = hit(&[(3, rank(512, 512, 512, 512))]);
         let hits = translate("inst-x", &value, 128, 512).unwrap();
         assert_eq!(
             hits[0].target,

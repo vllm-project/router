@@ -1094,7 +1094,6 @@ async fn exercise_static_hybrid(pd: bool) {
             replay_endpoints: config.replay_endpoints,
             block_size: config.block_size,
             model: Some(config.model),
-            dp_rank: None,
             hybrid: config.hybrid,
         };
         KvIndexSupervisor::new_pd(
@@ -1637,7 +1636,6 @@ fn static_pd_discovery_builds_one_source_per_rank() {
         replay_endpoints: Some(vec!["tcp://10.0.0.5:5558".into()]),
         block_size: 32,
         model: Some("m".into()),
-        dp_rank: None,
         hybrid: None,
     };
     let discovery = static_pd_discovery("http://10.0.0.5:8000", &config);
@@ -1679,7 +1677,6 @@ fn static_pd_discovery_falls_back_to_worker_url_as_model() {
         replay_endpoints: None,
         block_size: 16,
         model: None,
-        dp_rank: None,
         hybrid: None,
     };
     let discovery = static_pd_discovery("http://127.0.0.1:8000", &config);
@@ -1707,7 +1704,6 @@ async fn static_sources_skip_http_discovery() {
             replay_endpoints: Some(vec![replay]),
             block_size: 16,
             model: Some(model.into()),
-            dp_rank: None,
             hybrid: Some(plain_full_layout(model, "pd-static", 16)),
         },
     ))
@@ -1779,7 +1775,6 @@ async fn prefill_discovers_mooncake_compressed_truncation() {
                 replay_endpoints: Some(vec![replay.clone()]),
                 block_size: 8,
                 model: Some("deepseek-v4".into()),
-                dp_rank: None,
                 hybrid: Some(layout.clone()),
             },
         )]);
@@ -1970,7 +1965,6 @@ async fn hybrid_discovery_uses_reported_fields_in_colocated_and_pd_modes() {
         replay_endpoints: None,
         block_size: 16,
         model: None,
-        dp_rank: None,
         hybrid: None,
     };
     let (pd, _) = KvIndexSupervisor::new_pd(reqwest::Client::new(), HashMap::new());
@@ -1991,7 +1985,6 @@ async fn hybrid_discovery_uses_reported_fields_in_colocated_and_pd_modes() {
         HashMap::from([(
             worker.clone(),
             crate::config::PdKvEventSources {
-                dp_rank: None,
                 hybrid: Some(manual),
                 ..source
             },

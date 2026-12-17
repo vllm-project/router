@@ -15,20 +15,20 @@
 //!   ([`TieredMatchProvider`]) and registers the answer as bounded proof, which
 //!   is what lets a hit carry credit through the reservation.
 //!
-//! The contract deliberately takes request facts (tokens, block size, LoRA,
-//! salt) and not router-internal hashes: each provider derives its own keys, so
-//! the router's index layout and the provider's hash recipe stay independent.
+//! The contract deliberately takes request facts (tokens, block size, LoRA)
+//! and not router-internal hashes: each provider derives its own keys, so the
+//! router's index layout and the provider's hash recipe stay independent. A
+//! cache salt is never part of the query: the policy scores salted requests on
+//! load alone.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::kv_index::routing_provider::RequestHashCache;
-use crate::kv_index::{PlacementEvidence, RoutableTarget, TierMatch, TieredMatchProvider};
+use crate::kv_index::{PlacementEvidence, TierMatch, TieredMatchProvider};
 
 pub mod breaker;
 pub mod conductor;
-
-pub use conductor::Runtime as ConductorRuntime;
 
 /// Request facts a provider needs to answer. Providers derive their own lookup
 /// keys from these; nothing here is router-internal.
@@ -37,7 +37,6 @@ pub struct PlacementQuery<'a> {
     pub tokens: &'a [u32],
     pub block_size: u32,
     pub lora_name: Option<&'a str>,
-    pub cache_salt: Option<&'a str>,
 }
 
 /// A cache-fact source the policy can ask for placement.
@@ -56,11 +55,6 @@ pub trait PlacementProvider: Send + Sync + std::fmt::Debug {
     /// than propagating an error — an unreachable index is a miss, never a
     /// failed request.
     fn query(&self, query: &PlacementQuery<'_>) -> Vec<TierMatch>;
-
-    /// Targets this provider can speak about, in registration order.
-    fn known_targets(&self) -> Vec<RoutableTarget> {
-        Vec::new()
-    }
 }
 
 /// Adapts a [`PlacementProvider`] to the policy's read-only port.
@@ -72,15 +66,13 @@ pub trait PlacementProvider: Send + Sync + std::fmt::Debug {
 #[derive(Debug)]
 pub struct ProviderAdapter<P: PlacementProvider> {
     inner: Arc<P>,
-    name: Arc<str>,
     ttl: Duration,
 }
 
 impl<P: PlacementProvider> ProviderAdapter<P> {
     pub fn new(inner: Arc<P>) -> Self {
-        let name: Arc<str> = Arc::from(inner.name());
         let ttl = inner.evidence_ttl();
-        Self { inner, name, ttl }
+        Self { inner, ttl }
     }
 
     pub fn provider(&self) -> &Arc<P> {
@@ -100,7 +92,6 @@ impl<P: PlacementProvider> TieredMatchProvider for ProviderAdapter<P> {
             tokens,
             block_size,
             lora_name,
-            cache_salt: None,
         })
     }
 
@@ -112,9 +103,13 @@ impl<P: PlacementProvider> TieredMatchProvider for ProviderAdapter<P> {
         dp_rank: u32,
         cache: &mut RequestHashCache<'a>,
     ) -> Vec<TierMatch> {
+        if cache.prompt_has_images(tokens) {
+            // A token-only external index cannot reproduce an image prefix.
+            return Vec::new();
+        }
         let hits = self.matches(tokens, block_size, lora_name, dp_rank);
         if !hits.is_empty() {
-            PlacementEvidence::publish_external(&hits, &self.name, self.ttl, cache);
+            PlacementEvidence::publish_external(&hits, self.ttl, cache);
         }
         hits
     }
@@ -130,26 +125,24 @@ impl<P: PlacementProvider> TieredMatchProvider for ProviderAdapter<P> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::kv_index::StorageTier;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::kv_index::{RoutableTarget, StorageTier};
 
     #[derive(Debug)]
-    struct CountingProvider {
+    struct FixedProvider {
         hits: Vec<TierMatch>,
-        queries: AtomicUsize,
+        ttl: Duration,
     }
 
-    impl PlacementProvider for CountingProvider {
+    impl PlacementProvider for FixedProvider {
         fn name(&self) -> &'static str {
-            "counting"
+            "fixed"
         }
 
         fn evidence_ttl(&self) -> Duration {
-            Duration::from_millis(50)
+            self.ttl
         }
 
         fn query(&self, _query: &PlacementQuery<'_>) -> Vec<TierMatch> {
-            self.queries.fetch_add(1, Ordering::Relaxed);
             self.hits.clone()
         }
     }
@@ -161,56 +154,45 @@ mod tests {
         }
     }
 
-    fn adapter(hits: Vec<TierMatch>) -> ProviderAdapter<CountingProvider> {
-        ProviderAdapter::new(Arc::new(CountingProvider {
-            hits,
-            queries: AtomicUsize::new(0),
-        }))
-    }
-
-    /// A dense provider is queried once per request and answers for every
-    /// target, which is what keeps the network call count independent of the
-    /// candidate count.
+    /// The adapter is dense (shared across candidates), and on a hit it
+    /// registers bounded evidence so the policy can credit the answer.
     #[test]
-    fn the_adapter_is_dense_not_target_scoped() {
-        assert!(!adapter(Vec::new()).target_scoped());
-    }
-
-    #[test]
-    fn the_adapter_forwards_the_query_and_returns_the_hits() {
+    fn the_adapter_publishes_fresh_evidence_for_hits() {
         let hits = vec![TierMatch {
             target: target(),
             tier: StorageTier::Device,
             segments: vec![(0, 4)],
         }];
-        let provider = adapter(hits.clone());
-        assert_eq!(provider.matches(&[1, 2, 3], 16, None, 0), hits);
-        assert_eq!(provider.provider().queries.load(Ordering::Relaxed), 1);
-    }
+        let adapter = ProviderAdapter::new(Arc::new(FixedProvider {
+            hits: hits.clone(),
+            ttl: Duration::from_millis(50),
+        }));
+        assert!(!adapter.target_scoped());
 
-    /// Without a cache the adapter still answers; evidence is only registered
-    /// when the policy asked for it (`cache.placement` is `Some`).
-    #[test]
-    fn hits_are_returned_without_a_cache() {
-        let hits = vec![TierMatch {
-            target: target(),
-            tier: StorageTier::Device,
-            segments: vec![(0, 4)],
-        }];
-        let provider = adapter(hits.clone());
         let mut cache = RequestHashCache::for_single_target();
+        cache.placement = Some(Vec::new());
         assert_eq!(
-            provider.matches_with_cache(&[1, 2, 3], 16, None, 0, &mut cache),
+            adapter.matches_with_cache(&[1, 2, 3], 16, None, 0, &mut cache),
             hits
         );
+        let evidence = cache.placement.as_ref().expect("placement cache");
+        assert_eq!(evidence.len(), hits.len());
+        assert!(evidence.iter().all(|proof| !proof.is_revoked()));
     }
 
+    /// A miss publishes nothing, so a candidate with no hits cannot be
+    /// credited from stale evidence.
     #[test]
-    fn an_empty_answer_registers_no_evidence() {
-        let provider = adapter(Vec::new());
+    fn a_miss_publishes_no_evidence() {
+        let adapter = ProviderAdapter::new(Arc::new(FixedProvider {
+            hits: Vec::new(),
+            ttl: Duration::from_millis(50),
+        }));
         let mut cache = RequestHashCache::for_single_target();
-        assert!(provider
+        cache.placement = Some(Vec::new());
+        assert!(adapter
             .matches_with_cache(&[1, 2, 3], 16, None, 0, &mut cache)
             .is_empty());
+        assert!(cache.placement.as_ref().unwrap().is_empty());
     }
 }

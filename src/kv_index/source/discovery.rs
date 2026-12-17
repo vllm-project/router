@@ -214,7 +214,7 @@ struct WorkerSubs {
     key: CacheKey,
     source_id: SourceId,
     worker_origin: Option<String>,
-    replay_endpoints: Vec<String>,
+    replay_endpoints: Vec<Option<String>>,
     live_sources: Vec<LiveSource>,
     ranks: Vec<u32>,
     indexer: Arc<KvBlockIndexer>,
@@ -388,40 +388,70 @@ impl KvIndexSupervisor {
             .collect()
     }
 
-    /// Event endpoints discovered for a worker URL, as `(live, replay)`.
+    /// Event endpoints for a worker URL: one `(live, replay)` pair per rank.
     ///
-    /// Registering a worker with an external placement index needs the
-    /// connectable publisher addresses. Discovery is where they normally come
-    /// from, so this is the source of truth for registration; a deployment that
-    /// relies on `--kv-event-source` as well would otherwise be the only one
-    /// able to register at all.
-    ///
-    /// Returns `None` when this worker has no discovered publisher, which is the
-    /// case for an HTTP worker without the control endpoint, for an observer-mode
-    /// deployment, and before the first successful discovery.
-    pub fn worker_event_endpoints(
-        &self,
-        worker_url: &str,
-    ) -> Option<(Vec<String>, Option<Vec<String>>)> {
+    /// Discovered publishers win; a static `--kv-event-source` / `--pd-kv-events`
+    /// declaration is the fallback for workers that cannot report their own
+    /// sources. Replay stays `None` for a rank without one, instead of the list
+    /// compacting and shifting another rank's replay endpoint into its slot.
+    pub fn worker_event_sources(&self, worker_url: &str) -> Option<Vec<(String, Option<String>)>> {
         if self.observers.is_some() {
             return None;
         }
-        let workers = self.installed.workers.lock();
-        let worker = workers.get(worker_url)?;
-        let live: Vec<String> = worker
-            .live_sources
-            .iter()
-            .map(|source| source.publisher.clone())
-            .collect();
-        if live.is_empty() {
+        {
+            let workers = self.installed.workers.lock();
+            if let Some(worker) = workers.get(worker_url) {
+                if !worker.live_sources.is_empty() {
+                    let pairs = worker
+                        .live_sources
+                        .iter()
+                        .enumerate()
+                        .map(|(index, source)| {
+                            (
+                                source.publisher.clone(),
+                                worker.replay_endpoints.get(index).cloned().flatten(),
+                            )
+                        })
+                        .collect();
+                    return Some(pairs);
+                }
+            }
+        }
+        let static_source = self
+            .static_sources
+            .get(worker_url)
+            .map(|source| {
+                (
+                    source.endpoints.as_slice(),
+                    source.replay_endpoints.as_deref(),
+                )
+            })
+            .or_else(|| {
+                self.static_pd_sources.get(worker_url).map(|source| {
+                    (
+                        source.endpoints.as_slice(),
+                        source.replay_endpoints.as_deref(),
+                    )
+                })
+            })?;
+        if static_source.0.is_empty() {
             return None;
         }
-        let replay = if worker.replay_endpoints.is_empty() {
-            None
-        } else {
-            Some(worker.replay_endpoints.clone())
-        };
-        Some((live, replay))
+        Some(
+            static_source
+                .0
+                .iter()
+                .enumerate()
+                .map(|(index, endpoint)| {
+                    (
+                        endpoint.clone(),
+                        static_source
+                            .1
+                            .and_then(|replay| replay.get(index).cloned()),
+                    )
+                })
+                .collect(),
+        )
     }
 
     pub(crate) fn set_api_key(&mut self, api_key: Option<String>) {
@@ -593,15 +623,7 @@ impl KvIndexSupervisor {
                 .get(worker_url)
                 .filter(|config| config.hybrid.is_some() || !config.endpoints.is_empty())
                 .map(|config| {
-                    {
-                        // The declared rank travels as a `@rank` suffix so the
-                        // shared discovery path can read it back.
-                        let ranked = match config.dp_rank {
-                            Some(rank) => format!("{worker_url}@{rank}"),
-                            None => worker_url.to_owned(),
-                        };
-                        static_worker_discovery(&ranked, &pd_static_source(worker_url, config))
-                    }
+                    static_worker_discovery(worker_url, &pd_static_source(worker_url, config))
                 })
         } else {
             self.resolved_static_source(worker_url)
@@ -1096,13 +1118,11 @@ pub(crate) fn split_worker_rank(worker_url: &str) -> (&str, Option<u32>) {
 
 fn static_worker_discovery(worker_url: &str, config: &StaticKvEventSources) -> WorkerDiscovery {
     let model = config.model.trim().to_owned();
-    // `URL@RANK` carries the engine DP rank; the identity must stay the bare
-    // base URL or the router's target and the placement index would disagree.
-    let (worker_base, rank_suffix) = split_worker_rank(worker_url);
+    let (_, rank_suffix) = split_worker_rank(worker_url);
     let server_info = ServerInfo {
         // Model/block size are declarations; the registry URL is not a boot ID.
         model_id: Some(model.clone()),
-        instance_id: Some(worker_base.to_owned()),
+        instance_id: Some(worker_url.to_owned()),
         kv_block_size: Some(config.block_size),
         ..Default::default()
     };

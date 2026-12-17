@@ -48,7 +48,6 @@ pub struct QueryRequest<'a> {
     pub token_ids: &'a [u32],
     pub tenant_id: &'a str,
     pub lora_name: Option<&'a str>,
-    pub cache_salt: Option<&'a str>,
 }
 
 /// Encode a `/query` body.
@@ -75,9 +74,6 @@ pub fn encode_query(request: &QueryRequest<'_>) -> Result<Vec<u8>, WireError> {
     if let Some(lora) = request.lora_name {
         fields.push((Value::from("lora_name"), Value::from(lora)));
     }
-    if let Some(salt) = request.cache_salt {
-        fields.push((Value::from("cache_salt"), Value::from(salt)));
-    }
     Ok(encode(&Value::Map(fields)))
 }
 
@@ -86,7 +82,7 @@ pub fn encode_query(request: &QueryRequest<'_>) -> Result<Vec<u8>, WireError> {
 pub struct RegisterRequest<'a> {
     pub endpoint: &'a str,
     pub replay_endpoint: Option<&'a str>,
-    /// `vLLM`, `SGLang` or `Mooncake` — case sensitive on the wire.
+    /// `vLLM` or `Mooncake` — case sensitive on the wire.
     pub publisher: &'a str,
     pub model: &'a str,
     pub instance_id: &'a str,
@@ -196,32 +192,14 @@ impl RankHit {
 }
 
 /// One instance's answer.
+///
+/// Only the per-rank ceilings are kept: the router credits a specific rank and
+/// `rank_matches` is the only field that carries per-rank fact. Aggregate
+/// fields are the maximum over ranks and must never be credited to a rank.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InstanceHit {
-    pub longest_matched: i64,
-    /// `rank -> device tokens`. Present on every response.
-    pub dp: BTreeMap<i64, i64>,
-    /// `rank -> per-tier ceilings`. Present on every response this build
-    /// accepts; the legacy fallback below requires it.
+    /// `rank -> per-tier ceilings`.
     pub rank_matches: BTreeMap<i64, RankHit>,
-    pub device: i64,
-    pub cpu_local: i64,
-    pub cpu_share: i64,
-    pub disk: i64,
-}
-
-impl InstanceHit {
-    /// Cross-rank maxima, as reported by the top-level fields. Never use these
-    /// to credit a specific rank: they are the maximum over ranks, not a sum
-    /// and not a per-rank value.
-    pub fn aggregate(&self) -> RankHit {
-        RankHit {
-            device: self.device,
-            cpu_local: self.cpu_local,
-            cpu_share: self.cpu_share,
-            disk: self.disk,
-        }
-    }
 }
 
 /// Decode a `/query` response body.
@@ -244,42 +222,19 @@ pub fn decode_query_response(body: &[u8]) -> Result<BTreeMap<String, InstanceHit
 }
 
 fn decode_instance(value: &Value) -> Result<InstanceHit, WireError> {
-    let aggregate = decode_rank_hit(value)?;
-    let mut hit = InstanceHit {
-        longest_matched: int_field(value, "longest_matched").unwrap_or(aggregate.disk),
-        device: aggregate.device,
-        cpu_local: aggregate.cpu_local,
-        cpu_share: aggregate.cpu_share,
-        disk: aggregate.disk,
-        ..InstanceHit::default()
+    let mut hit = InstanceHit::default();
+    let Some(matches) = map_field(value, "rank_matches") else {
+        // A response without per-rank detail cannot be credited to a rank.
+        // Treat it as a miss for this instance instead of failing the whole
+        // answer or guessing a rank.
+        return Ok(hit);
     };
-    if let Some(dp) = map_field(value, "dp") {
-        for (rank, tokens) in dp
-            .as_map()
-            .ok_or_else(|| WireError::Field("\"dp\" is not a map".to_string()))?
-        {
-            let rank = rank_key(rank)?;
-            let tokens = tokens
-                .as_i64()
-                .ok_or_else(|| WireError::Field(format!("dp[{rank}] is not an integer")))?;
-            hit.dp.insert(rank, tokens);
-        }
-    }
-    if let Some(matches) = map_field(value, "rank_matches") {
-        for (rank, entry) in matches
-            .as_map()
-            .ok_or_else(|| WireError::Field("\"rank_matches\" is not a map".to_string()))?
-        {
-            let rank = rank_key(rank)?;
-            hit.rank_matches.insert(rank, decode_rank_hit(entry)?);
-        }
-    } else if !hit.dp.is_empty() {
-        // Without per-rank tier detail there is no rank that can be credited
-        // correctly: attributing the aggregate to rank 0 would hand one rank's
-        // residency to another. Reject the instance instead of guessing.
-        return Err(WireError::Field(
-            "response has \"dp\" but no \"rank_matches\"".to_string(),
-        ));
+    for (rank, entry) in matches
+        .as_map()
+        .ok_or_else(|| WireError::Field("\"rank_matches\" is not a map".to_string()))?
+    {
+        let rank = rank_key(rank)?;
+        hit.rank_matches.insert(rank, decode_rank_hit(entry)?);
     }
     Ok(hit)
 }
@@ -395,11 +350,10 @@ mod tests {
             token_ids: &[1, 2, 3],
             tenant_id: "default",
             lora_name: None,
-            cache_salt: None,
         }
     }
 
-    /// TC-007: `token_ids` must be a binary blob of little-endian int32, and
+    /// `token_ids` must be a binary blob of little-endian int32, and
     /// the key names must match Conductor's parser exactly.
     #[test]
     fn query_token_ids_are_a_little_endian_int32_blob() {
@@ -427,19 +381,13 @@ mod tests {
         let body = encode_query(&query()).unwrap();
         let value = decode(&body).unwrap();
         assert!(map_field(&value, "lora_name").is_none());
-        assert!(map_field(&value, "cache_salt").is_none());
 
         let mut with = query();
         with.lora_name = Some("adapter");
-        with.cache_salt = Some("salt");
         let value = decode(&encode_query(&with).unwrap()).unwrap();
         assert_eq!(
             map_field(&value, "lora_name").and_then(Value::as_str),
             Some("adapter")
-        );
-        assert_eq!(
-            map_field(&value, "cache_salt").and_then(Value::as_str),
-            Some("salt")
         );
     }
 
@@ -469,7 +417,6 @@ mod tests {
         let body = response_body(Value::Map(vec![(
             Value::from("inst-a"),
             Value::Map(vec![
-                (Value::from("longest_matched"), Value::from(4096)),
                 (
                     Value::from("dp"),
                     Value::Map(vec![(Value::from("0"), Value::from(512))]),
@@ -486,8 +433,6 @@ mod tests {
         )]));
         let hits = decode_query_response(&body).unwrap();
         let hit = &hits["inst-a"];
-        assert_eq!(hit.longest_matched, 4096);
-        assert_eq!(hit.dp[&0], 512);
         assert_eq!(
             hit.rank_matches[&0],
             RankHit {
@@ -499,11 +444,11 @@ mod tests {
         );
     }
 
-    /// TC-004 (wire half): `dp` without `rank_matches` must not be silently
-    /// attributed to rank 0. Conductor always sends both, so this is a corrupt
-    /// or downgraded response and the instance is dropped.
+    /// (wire half): per-rank detail is the only credit source. An
+    /// answer without `rank_matches` is a miss for that instance, not an error
+    /// and never credited to rank 0.
     #[test]
-    fn dp_without_rank_matches_is_rejected() {
+    fn dp_without_rank_matches_is_a_miss() {
         let body = response_body(Value::Map(vec![(
             Value::from("inst-a"),
             Value::Map(vec![
@@ -515,8 +460,8 @@ mod tests {
                 (Value::from("disk"), Value::from(512)),
             ]),
         )]));
-        let error = decode_query_response(&body).unwrap_err();
-        assert!(error.to_string().contains("rank_matches"), "{error}");
+        let hits = decode_query_response(&body).unwrap();
+        assert!(hits["inst-a"].rank_matches.is_empty());
     }
 
     #[test]
@@ -542,7 +487,7 @@ mod tests {
         assert!(decode_query_response(&body).is_err());
     }
 
-    /// TC-024 (wire half): `/register` carries exactly the fields Conductor's
+    /// (wire half): `/register` carries exactly the fields Conductor's
     /// parser whitelists, with `hash_profile` nested and `root_digest` absent.
     #[test]
     fn register_carries_the_whitelisted_fields_only() {
@@ -586,7 +531,7 @@ mod tests {
         assert!(map_field(profile, "root_digest").is_none());
     }
 
-    /// TC-024 (wire half): `/services` is PascalCase. Parsing it as snake_case
+    /// (wire half): `/services` is PascalCase. Parsing it as snake_case
     /// would report zero services and make reconciliation re-register
     /// everything on every heartbeat.
     #[test]

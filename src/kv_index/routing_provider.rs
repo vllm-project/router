@@ -554,6 +554,12 @@ impl<'a> RequestHashCache<'a> {
         !self.images.is_empty()
     }
 
+    /// Whether this prompt carries an image prefix that token-only providers
+    /// cannot hash.
+    pub(crate) fn prompt_has_images(&self, tokens: &[u32]) -> bool {
+        self.images.contains_key(&PromptKey(tokens))
+    }
+
     fn prompt_slot(&mut self, tokens: &'a [u32]) -> usize {
         let Some(&(first, _)) = self.prepared.first() else {
             self.prepared.push((tokens, Vec::new()));

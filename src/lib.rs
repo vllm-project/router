@@ -139,125 +139,6 @@ struct Router {
     program_scheduling_config_json: Option<String>,
 }
 
-/// Read and validate the `kv_index_config` document handed in by Python.
-fn load_kv_index_document(
-    path: Option<&std::path::Path>,
-    backend: Option<&str>,
-) -> Result<Option<crate::kv_index::KvIndexConfig>, config::ConfigError> {
-    use crate::kv_index::{KvIndexBackend, KvIndexConfig};
-    let mut document = match path {
-        Some(path) => {
-            let raw = std::fs::read_to_string(path).map_err(|error| {
-                config::ConfigError::ValidationFailed {
-                    reason: format!("kv_index_config {}: {error}", path.display()),
-                }
-            })?;
-            let parsed: KvIndexConfig = serde_json::from_str(&raw).map_err(|error| {
-                config::ConfigError::ValidationFailed {
-                    reason: format!("kv_index_config {}: {error}", path.display()),
-                }
-            })?;
-            Some(parsed)
-        }
-        None => None,
-    };
-    if let Some(backend) = backend {
-        let backend = KvIndexBackend::parse(backend).map_err(|reason| {
-            config::ConfigError::ValidationFailed {
-                reason: format!("kv_index_backend: {reason}"),
-            }
-        })?;
-        document = Some(match document {
-            Some(mut document) => {
-                document.backend = backend;
-                document
-            }
-            None => KvIndexConfig {
-                schema_version: 1,
-                backend,
-                conductor: None,
-            },
-        });
-    }
-    if let Some(document) = &document {
-        document
-            .validate()
-            .map_err(|reason| config::ConfigError::ValidationFailed {
-                reason: format!("kv_index_config: {reason}"),
-            })?;
-    }
-    Ok(document)
-}
-
-/// Attach a placement-index document to the P/D stage policies that are
-/// themselves `kv_aware`; other policy kinds need no index and are untouched.
-fn attach_kv_index_mode(
-    mode: config::RoutingMode,
-    kv_index: crate::kv_index::KvIndexConfig,
-) -> Result<config::RoutingMode, config::ConfigError> {
-    match mode {
-        config::RoutingMode::VllmPrefillDecode {
-            prefill_urls,
-            decode_urls,
-            prefill_policy,
-            decode_policy,
-            discovery_address,
-        } => {
-            let stage = |policy: Option<config::PolicyConfig>| -> Result<_, config::ConfigError> {
-                match policy {
-                    Some(policy @ config::PolicyConfig::KvAware { .. }) => {
-                        Ok(Some(attach_kv_index(policy, kv_index.clone())?))
-                    }
-                    other => Ok(other),
-                }
-            };
-            Ok(config::RoutingMode::VllmPrefillDecode {
-                prefill_urls,
-                decode_urls,
-                discovery_address,
-                prefill_policy: stage(prefill_policy)?,
-                decode_policy: stage(decode_policy)?,
-            })
-        }
-        other => Ok(other),
-    }
-}
-
-/// Attach a placement-index document to the `kv_aware` policy.
-fn attach_kv_index(
-    policy: config::PolicyConfig,
-    kv_index: crate::kv_index::KvIndexConfig,
-) -> Result<config::PolicyConfig, config::ConfigError> {
-    match policy {
-        config::PolicyConfig::KvAware {
-            router_temperature,
-            kv_penalty_host,
-            kv_penalty_external,
-            kv_penalty_disk,
-            static_kv_event_sources,
-            ..
-        } => Ok(config::PolicyConfig::KvAware {
-            router_temperature,
-            kv_penalty_host,
-            kv_penalty_external,
-            kv_penalty_disk,
-            static_kv_event_sources,
-            kv_index: Some(Box::new(kv_index)),
-        }),
-        // A placement index only matters to a policy that reads placement.
-        // Selecting another policy is a legitimate way to A/B plain load
-        // balancing, so say what was ignored instead of refusing to start.
-        other => {
-            tracing::warn!(
-                policy = ?other,
-                "kv-index-config is set but no stage policy is kv_aware; \
-                 running on the in-process index"
-            );
-            Ok(other)
-        }
-    }
-}
-
 impl Router {
     /// Convert PyO3 Router to RouterConfig
     pub fn to_router_config(&self) -> config::ConfigResult<config::RouterConfig> {
@@ -342,15 +223,11 @@ impl Router {
 
         // Placement-index document. Read here rather than in the CLI so the
         // Python entry point and the binary share one code path.
-        if let Some(kv_index) = load_kv_index_document(
+        let kv_index = crate::kv_index::KvIndexConfig::load(
             self.kv_index_config.as_deref(),
             self.kv_index_backend.as_deref(),
-        )? {
-            policy = attach_kv_index(policy, kv_index.clone())?;
-            // P/D stage policies that are themselves `kv_aware` need the same
-            // document; a stage policy of another kind is left alone.
-            mode = attach_kv_index_mode(mode, kv_index)?;
-        }
+        )?;
+        (policy, mode) = crate::kv_index::apply_kv_index_document(kv_index, policy, mode)?;
 
         // Service discovery configuration
         let discovery = if self.service_discovery {

@@ -302,7 +302,12 @@ impl KvIndexSupervisor {
                 // This replay protocol sends only start_seq, not a source key.
                 if !seen_replays.insert(endpoint)
                     || workers.iter().any(|(url, worker)| {
-                        url != worker_url && worker.replay_endpoints.contains(endpoint)
+                        url != worker_url
+                            && worker
+                                .replay_endpoints
+                                .iter()
+                                .flatten()
+                                .any(|candidate| candidate == endpoint)
                     })
                 {
                     return Err("KV replay endpoints must be independent".into());
@@ -326,7 +331,17 @@ impl KvIndexSupervisor {
         }
         // Publish the new registration while holding the source-owner lock.
         let active = Arc::new(AtomicBool::new(!load_only));
-        let lifecycle = Arc::new(WorkerLifecycle::new(active.clone(), !load_only, descriptor));
+        // External placement index: nothing here consumes layout freshness, so the
+        // lifecycle must not mark the worker stale every LAYOUT_FRESHNESS and
+        // force a rebuild that drops session affinity.
+        let lifecycle = Arc::new(WorkerLifecycle::new(
+            active.clone(),
+            !load_only
+                && !self
+                    .external_placement_only
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            descriptor,
+        ));
         if let Some(previous) = workers.remove(worker_url) {
             self.installed.retire_worker(previous);
         }
@@ -372,7 +387,7 @@ impl KvIndexSupervisor {
                     rank: ev.dp_rank,
                     lease: crate::kv_index::source::binding::SourceLease::new(active.clone()),
                 });
-                replay_endpoints.extend(ev.replay_endpoint.clone());
+                replay_endpoints.push(ev.replay_endpoint.clone());
                 ranks.push(ev.dp_rank);
             }
             let published = ranks.len();
@@ -449,7 +464,7 @@ impl KvIndexSupervisor {
                 rank,
                 lease,
             });
-            replay_endpoints.extend(ev.replay_endpoint.clone());
+            replay_endpoints.push(ev.replay_endpoint.clone());
             targets.push((ev, index.clone()));
             indexes.insert(rank, index);
             handles.push(Arc::new(handle));

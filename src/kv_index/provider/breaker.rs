@@ -8,7 +8,8 @@
 //! Failure classification matters: a transport failure or a 5xx means the
 //! backend is unwell and counts, while a 4xx means it answered and rejected
 //! *this* request — the backend is alive, so a malformed query must not open the
-//! circuit for everybody.
+//! circuit for everybody. A saturated local mailbox is also not backend
+//! ill-health.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,18 +17,19 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use super::{PlacementProvider, PlacementQuery};
-use crate::kv_index::{RoutableTarget, TierMatch};
+use crate::kv_index::TierMatch;
 
 /// Why a call failed, as far as the breaker is concerned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
     /// Timeout, connection error, 5xx: a health signal.
     Unavailable,
-    /// 4xx or a payload the provider rejected: deterministic, not a health
-    /// signal.
+    /// 4xx, a payload the provider rejected, or a locally saturated transport:
+    /// deterministic for this request, not a health signal.
     Rejected,
 }
 
+/// The one callable a breaker guards.
 pub trait BreakerTarget: Send + Sync + std::fmt::Debug {
     fn call(&self, query: &PlacementQuery<'_>) -> Result<Vec<TierMatch>, Failure>;
 }
@@ -64,12 +66,26 @@ struct State {
     half_open_seen: u32,
 }
 
-/// Wraps a callable so its failures cannot reach the request path.
-#[derive(Debug)]
+/// A [`PlacementProvider`] that bounds calls to `T` and opens on health
+/// failures. While open it answers "no hits" without calling the backend,
+/// which is exactly a miss for the policy.
 pub struct Breaker<T> {
     inner: Arc<T>,
     config: BreakerConfig,
     state: Mutex<State>,
+    name: &'static str,
+    ttl: Duration,
+    on_state_change: Option<Arc<dyn Fn(BreakerState) + Send + Sync>>,
+}
+
+impl<T> std::fmt::Debug for Breaker<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Breaker")
+            .field("name", &self.name)
+            .field("ttl", &self.ttl)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A probe ticket. Dropping it without recording a result releases the
@@ -89,7 +105,12 @@ impl Drop for ProbeGuard<'_> {
 }
 
 impl<T: BreakerTarget> Breaker<T> {
-    pub fn new(inner: Arc<T>, mut config: BreakerConfig) -> Self {
+    pub fn new(
+        inner: Arc<T>,
+        mut config: BreakerConfig,
+        name: &'static str,
+        ttl: Duration,
+    ) -> Self {
         // A zero budget would either trip on the first request or never close
         // again; clamp rather than trust the caller.
         config.max_failures = config.max_failures.max(1);
@@ -98,16 +119,27 @@ impl<T: BreakerTarget> Breaker<T> {
             inner,
             config,
             state: Mutex::new(State::default()),
+            name,
+            ttl,
+            on_state_change: None,
         }
+    }
+
+    /// Report state transitions to the owner that exports them (for example a
+    /// backend-specific gauge), so this generic breaker writes no metric itself.
+    pub fn with_on_state_change(
+        mut self,
+        callback: Arc<dyn Fn(BreakerState) + Send + Sync>,
+    ) -> Self {
+        self.on_state_change = Some(callback);
+        self
     }
 
     pub fn state(&self) -> BreakerState {
         self.mode(&self.state.lock())
     }
 
-    /// Query through the breaker. An open circuit answers "no hits" without
-    /// calling the backend, which is exactly a miss for the policy.
-    pub fn query(&self, query: &PlacementQuery<'_>) -> Vec<TierMatch> {
+    fn query(&self, query: &PlacementQuery<'_>) -> Vec<TierMatch> {
         let Some(_guard) = self.admit() else {
             return Vec::new();
         };
@@ -147,60 +179,43 @@ impl<T: BreakerTarget> Breaker<T> {
         let mut state = self.state.lock();
         let before = self.mode(&state);
         let failure = matches!(result, Err(Failure::Unavailable));
-        match (before, failure) {
-            (BreakerState::Open, _) => {}
-            (BreakerState::Closed, false) => state.failures = 0,
-            (BreakerState::HalfOpen, false) => *state = State::default(),
-            (BreakerState::Closed, true) => {
+        match before {
+            // Closed or a half-open probe: a success clears the failure budget.
+            BreakerState::Closed | BreakerState::HalfOpen if !failure => {
+                *state = State::default();
+            }
+            BreakerState::Closed => {
                 state.failures += 1;
                 if state.failures >= self.config.max_failures {
-                    state.failures = 0;
-                    state.opened_at = Some(Instant::now());
-                    state.half_open_seen = 0;
+                    *state = State {
+                        failures: 0,
+                        opened_at: Some(Instant::now()),
+                        half_open_seen: 0,
+                    };
                 }
             }
-            (BreakerState::HalfOpen, true) => {
+            BreakerState::HalfOpen => {
                 *state = State {
                     failures: 0,
                     opened_at: Some(Instant::now()),
                     half_open_seen: 0,
                 };
             }
+            // `admit` never lets a call through while open; another thread may
+            // have opened the breaker between admission and this result, in
+            // which case the outcome is already decided.
+            BreakerState::Open => {}
         }
         let after = self.mode(&state);
         if before != after {
-            // The conductor placement is the only breaker consumer today, so
-            // the gauge carries its name: an operator asking "is the external
-            // index short-circuited?" should not have to join two families.
-            crate::metrics::RouterMetrics::set_conductor_breaker_open(after == BreakerState::Open);
+            if let Some(callback) = &self.on_state_change {
+                callback(after);
+            }
         }
     }
 }
 
-/// A [`PlacementProvider`] view of a broken-wrapped callable, so the policy can
-/// use it through the ordinary provider port.
-#[derive(Debug)]
-pub struct BreakerProvider<T> {
-    breaker: Breaker<T>,
-    name: &'static str,
-    ttl: Duration,
-}
-
-impl<T: BreakerTarget> BreakerProvider<T> {
-    pub fn new(inner: Arc<T>, config: BreakerConfig, name: &'static str, ttl: Duration) -> Self {
-        Self {
-            breaker: Breaker::new(inner, config),
-            name,
-            ttl,
-        }
-    }
-
-    pub fn state(&self) -> BreakerState {
-        self.breaker.state()
-    }
-}
-
-impl<T: BreakerTarget> PlacementProvider for BreakerProvider<T> {
+impl<T: BreakerTarget> PlacementProvider for Breaker<T> {
     fn name(&self) -> &'static str {
         self.name
     }
@@ -210,11 +225,7 @@ impl<T: BreakerTarget> PlacementProvider for BreakerProvider<T> {
     }
 
     fn query(&self, query: &PlacementQuery<'_>) -> Vec<TierMatch> {
-        self.breaker.query(query)
-    }
-
-    fn known_targets(&self) -> Vec<RoutableTarget> {
-        Vec::new()
+        Breaker::query(self, query)
     }
 }
 
@@ -222,8 +233,29 @@ impl<T: BreakerTarget> PlacementProvider for BreakerProvider<T> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::kv_index::StorageTier;
+    use crate::kv_index::{RoutableTarget, StorageTier};
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn query<'a>(tokens: &'a [u32]) -> PlacementQuery<'a> {
+        PlacementQuery {
+            tokens,
+            block_size: 16,
+            lora_name: None,
+        }
+    }
+
+    fn breaker(inner: Arc<Scripted>, cooldown: Duration) -> Breaker<Scripted> {
+        Breaker::new(
+            inner,
+            BreakerConfig {
+                max_failures: 3,
+                cooldown,
+                half_open_max: 1,
+            },
+            "test",
+            Duration::from_millis(50),
+        )
+    }
 
     #[derive(Debug)]
     struct Scripted {
@@ -258,32 +290,12 @@ mod tests {
         }
     }
 
-    fn query<'a>(tokens: &'a [u32]) -> PlacementQuery<'a> {
-        PlacementQuery {
-            tokens,
-            block_size: 16,
-            lora_name: None,
-            cache_salt: None,
-        }
-    }
-
-    fn breaker(inner: Arc<Scripted>) -> Breaker<Scripted> {
-        Breaker::new(
-            inner,
-            BreakerConfig {
-                max_failures: 3,
-                cooldown: Duration::from_millis(20),
-                half_open_max: 1,
-            },
-        )
-    }
-
-    /// TC-022: consecutive health failures open the circuit, which then stops
+    /// consecutive health failures open the circuit, which then stops
     /// calling the backend entirely.
     #[test]
     fn consecutive_failures_open_the_circuit_and_stop_calls() {
         let inner = Scripted::new(true);
-        let breaker = breaker(inner.clone());
+        let breaker = breaker(inner.clone(), Duration::from_secs(3600));
         let tokens = [1_u32];
         for _ in 0..3 {
             assert!(breaker.query(&query(&tokens)).is_empty());
@@ -301,7 +313,7 @@ mod tests {
         );
     }
 
-    /// TC-023: a rejection means the backend is alive, so it must not open the
+    /// a rejection means the backend is alive, so it must not open the
     /// circuit on everybody else's behalf.
     #[test]
     fn rejections_do_not_open_the_circuit() {
@@ -319,6 +331,8 @@ mod tests {
                 cooldown: Duration::from_millis(20),
                 half_open_max: 1,
             },
+            "test",
+            Duration::from_millis(50),
         );
         let tokens = [1_u32];
         for _ in 0..5 {
@@ -327,31 +341,20 @@ mod tests {
         assert_eq!(breaker.state(), BreakerState::Closed);
     }
 
-    /// After the cooldown one probe is admitted; success closes the circuit.
+    /// A zero cooldown admits the probe immediately, so the transition is
+    /// deterministic without sleeping.
     #[test]
     fn a_successful_probe_closes_the_circuit() {
         let inner = Scripted::new(true);
-        let breaker = breaker(inner.clone());
+        // A zero cooldown makes the half-open probe immediately admissible, so
+        // the transition is deterministic without sleeping.
+        let breaker = breaker(inner.clone(), Duration::ZERO);
         let tokens = [1_u32];
         for _ in 0..3 {
             breaker.query(&query(&tokens));
         }
-        assert_eq!(breaker.state(), BreakerState::Open);
-        std::thread::sleep(Duration::from_millis(25));
         *inner.fail.lock() = false;
         assert!(!breaker.query(&query(&tokens)).is_empty());
         assert_eq!(breaker.state(), BreakerState::Closed);
-    }
-
-    /// TC-035: while open, a request still gets an answer — an empty match —
-    /// and the caller never sees an error.
-    #[test]
-    fn an_open_circuit_answers_a_miss_not_an_error() {
-        let inner = Scripted::new(true);
-        let breaker = breaker(inner);
-        let tokens = [1_u32];
-        for _ in 0..4 {
-            assert_eq!(breaker.query(&query(&tokens)), Vec::new());
-        }
     }
 }

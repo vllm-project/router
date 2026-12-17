@@ -1786,7 +1786,6 @@ mod tests {
                 replay_endpoints: None,
                 block_size: 16,
                 model: None,
-                dp_rank: None,
                 hybrid: None,
             },
         );
@@ -2009,7 +2008,6 @@ mod tests {
                 replay_endpoints: None,
                 block_size: 16,
                 model: Some("m".to_string()),
-                dp_rank: None,
                 hybrid: None,
             },
         );

@@ -3,21 +3,23 @@
 //! Conductor owns the cache facts; this module only carries them across the
 //! wire and keeps the router's registrations honest. Three responsibilities:
 //!
-//! * **Query** — one `/query` per request (the provider is dense: it answers
-//!   for every registered instance at once), translated into tier matches.
+//! * **Query** — one `/query` per `(model, block_size)` context the router
+//!   registered (the provider is dense: it answers for every registered
+//!   instance at once), translated into tier matches.
 //! * **Register / unregister** — one registration per `(instance, dp_rank)`,
 //!   carrying the engine hash profile. Conductor has no lease, so an
 //!   unregistered source would answer forever with stale residency.
 //! * **Reconcile** — Conductor restarts lose every dynamic registration; a
-//!   `/services` comparison re-registers what went missing.
+//!   `/services` comparison re-registers what went missing, including sources
+//!   whose first registration failed.
 //!
 //! Everything here is failure-tolerant by construction: a transport error, a
 //! malformed body or a rejected registration degrades to "no hits", never to a
-//! failed request (invariant I1).
+//! failed request.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -27,18 +29,56 @@ use self::protocol::{
 };
 use self::translate::translate;
 use self::transport::{Transport, TransportError};
-use super::breaker::{BreakerConfig, BreakerProvider, BreakerTarget, Failure};
+use super::breaker::{Breaker, BreakerConfig, BreakerState, BreakerTarget, Failure};
 use super::{PlacementQuery, ProviderAdapter};
-// Re-exported so the historical `conductor::{PublisherKind, SourceRegistration}`
-// path keeps working; the definitions live in the backend-neutral port.
-pub use crate::kv_index::index_port::{PublisherKind, SourceRegistration};
 use crate::kv_index::{TierMatch, TieredMatchProvider};
 
 pub mod protocol;
+pub mod registration;
 pub mod translate;
 pub mod transport;
 
 pub use protocol::HashProfile;
+pub use registration::{event_source_pairs, registrations_for, ExternalRegistrations};
+
+/// Budget for control-plane calls (`/register`, `/unregister`, `/services`).
+/// Query calls use the evidence TTL instead, so a hit can never be credited
+/// after it expired.
+const CONTROL_TIMEOUT: Duration = Duration::from_millis(1000);
+
+/// Who publishes the KV events this registration covers.
+///
+/// The router only forwards this identity; it does not interpret the events.
+/// The wire spelling is a property of the backend and stays here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PublisherKind {
+    #[default]
+    Vllm,
+    Mooncake,
+}
+
+/// One engine's KV event source, as the router declared it.
+///
+/// This is the router's statement of intent, not an observation: it is derived
+/// from launch parameters (`--pd-kv-events` and friends), so it is available
+/// before the engine has been probed. Conductor registers it and, from then on,
+/// answers placement questions about `instance_id` / `dp_rank`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceRegistration {
+    pub instance_id: String,
+    pub model: String,
+    pub block_size: u32,
+    pub dp_rank: u32,
+    /// Resolved, connectable `tcp://host:port` of the worker's KV publisher.
+    /// A bind address such as `tcp://*:5557` names no reachable peer, so the
+    /// caller must resolve it before registering.
+    pub endpoint: String,
+    /// Where this worker replays KV events it did not produce. Present for
+    /// engines that consume another engine's KV (the decode side of a
+    /// separated pool); absent for producers.
+    pub replay_endpoint: Option<String>,
+    pub publisher: PublisherKind,
+}
 
 /// Everything one Conductor placement needs to run.
 #[derive(Debug, Clone)]
@@ -47,13 +87,11 @@ pub struct ConductorConfig {
     /// Engine hash recipe. The seed must be the value the engines were started
     /// with; Conductor rejects `"vllm-none-hash"`.
     pub hash: HashProfile,
-    /// Freshness window of one answer.
+    /// Freshness window of one answer; also the query budget.
     pub evidence_ttl: Duration,
     pub breaker: BreakerConfig,
 }
 
-// `PublisherKind` / `SourceRegistration` are backend-neutral and live in
-// `kv_index::index_port`; conductor adds only the spelling its wire expects.
 impl PublisherKind {
     fn as_wire(self) -> &'static str {
         match self {
@@ -63,12 +101,16 @@ impl PublisherKind {
     }
 }
 
-/// The cache context learned from registration: Conductor keys its index by
-/// `(tenant, model, block_size, lora)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Context {
-    model: String,
-    block_size: u32,
+/// Registrations this router owns and the removals it still wants to complete.
+#[derive(Debug, Default)]
+struct Registrations {
+    /// Sources we want registered, including ones whose last attempt failed.
+    /// Reconciliation replays every entry Conductor does not list.
+    desired: HashMap<(String, u32), SourceRegistration>,
+    /// Sources whose last register succeeded (what metrics report).
+    confirmed: HashSet<(String, u32)>,
+    /// Sources whose unregister failed and still need to be dropped.
+    pending_removal: HashSet<(String, u32)>,
 }
 
 /// A Conductor instance as seen from one router.
@@ -76,12 +118,11 @@ struct Context {
 pub struct ConductorPlacement {
     transport: Arc<dyn Transport>,
     config: ConductorConfig,
-    /// Learned from the first successful registration. A query without a
-    /// context cannot match anything, so none is issued.
-    context: Mutex<Option<Context>>,
-    /// Registrations this router owns, keyed by `(instance, dp_rank)`. Used to
-    /// drop unknown instances from an answer and to unregister precisely.
-    registered: Mutex<HashMap<(String, u32), SourceRegistration>>,
+    /// `(model, block_size)` contexts learned from successful registrations.
+    /// Conductor keys its index by `(tenant, model, block_size, lora)`; a query
+    /// without a matching context cannot match anything and is not issued.
+    contexts: Mutex<HashSet<(String, u32)>>,
+    registrations: Mutex<Registrations>,
 }
 
 impl ConductorPlacement {
@@ -89,8 +130,8 @@ impl ConductorPlacement {
         Self {
             transport,
             config,
-            context: Mutex::new(None),
-            registered: Mutex::new(HashMap::new()),
+            contexts: Mutex::new(HashSet::new()),
+            registrations: Mutex::new(Registrations::default()),
         }
     }
 
@@ -101,6 +142,13 @@ impl ConductorPlacement {
     /// Register one source. Idempotent: Conductor accepts an identical
     /// re-registration and answers 200.
     pub fn register(&self, source: &SourceRegistration) -> Result<(), String> {
+        let key = (source.instance_id.clone(), source.dp_rank);
+        // Record intent before the call so a failed registration is retried by
+        // reconciliation instead of being forgotten.
+        self.registrations
+            .lock()
+            .desired
+            .insert(key.clone(), source.clone());
         let request = RegisterRequest {
             endpoint: &source.endpoint,
             replay_endpoint: source.replay_endpoint.as_deref(),
@@ -113,7 +161,7 @@ impl ConductorPlacement {
             hash: self.config.hash.clone(),
         };
         self.transport
-            .post("/register", &encode_register(&request))
+            .post_within("/register", &encode_register(&request), CONTROL_TIMEOUT)
             .map_err(|error| {
                 crate::metrics::RouterMetrics::record_conductor_registration("failed");
                 format!(
@@ -121,75 +169,99 @@ impl ConductorPlacement {
                     source.instance_id, source.dp_rank
                 )
             })?;
+        self.contexts
+            .lock()
+            .insert((source.model.clone(), source.block_size));
         {
-            let mut context = self.context.lock();
-            if context.is_none() {
-                *context = Some(Context {
-                    model: source.model.clone(),
-                    block_size: source.block_size,
-                });
-            }
-        }
-        {
-            let mut registered = self.registered.lock();
-            registered.insert((source.instance_id.clone(), source.dp_rank), source.clone());
-            crate::metrics::RouterMetrics::set_conductor_registered_sources(registered.len());
+            let mut registrations = self.registrations.lock();
+            registrations.confirmed.insert(key.clone());
+            registrations.pending_removal.remove(&key);
+            crate::metrics::RouterMetrics::set_conductor_registered_sources(
+                registrations.confirmed.len(),
+            );
         }
         crate::metrics::RouterMetrics::record_conductor_registration("registered");
         Ok(())
     }
 
-    /// Unregister one `(instance, dp_rank)`. Local bookkeeping is dropped only
-    /// on success, so a failed unregister stays visible for reconciliation.
+    /// Unregister one `(instance, dp_rank)`. A source that never landed is
+    /// forgotten locally without a network call; a failed unregister stays
+    /// pending so reconciliation retries it.
     pub fn unregister(&self, instance_id: &str, dp_rank: u32) -> Result<(), String> {
-        let body = encode_unregister(instance_id, &self.config.tenant_id, dp_rank);
-        self.transport.post("/unregister", &body).map_err(|error| {
-            crate::metrics::RouterMetrics::record_conductor_registration("unregister_failed");
-            format!("unregister {instance_id}/{dp_rank}: {error}")
-        })?;
-        {
-            let mut registered = self.registered.lock();
-            registered.remove(&(instance_id.to_string(), dp_rank));
-            crate::metrics::RouterMetrics::set_conductor_registered_sources(registered.len());
+        let key = (instance_id.to_string(), dp_rank);
+        let landed = {
+            let mut registrations = self.registrations.lock();
+            registrations.desired.remove(&key);
+            let landed = registrations.confirmed.contains(&key);
+            if !landed {
+                registrations.pending_removal.remove(&key);
+            }
+            landed
+        };
+        if !landed {
+            return Ok(());
         }
-        crate::metrics::RouterMetrics::record_conductor_registration("unregistered");
-        Ok(())
+        let body = encode_unregister(instance_id, &self.config.tenant_id, dp_rank);
+        match self
+            .transport
+            .post_within("/unregister", &body, CONTROL_TIMEOUT)
+        {
+            Ok(_) => {
+                let mut registrations = self.registrations.lock();
+                registrations.confirmed.remove(&key);
+                registrations.pending_removal.remove(&key);
+                crate::metrics::RouterMetrics::set_conductor_registered_sources(
+                    registrations.confirmed.len(),
+                );
+                crate::metrics::RouterMetrics::record_conductor_registration("unregistered");
+                Ok(())
+            }
+            Err(error) => {
+                let mut registrations = self.registrations.lock();
+                registrations.pending_removal.insert(key);
+                crate::metrics::RouterMetrics::record_conductor_registration("unregister_failed");
+                Err(format!("unregister {instance_id}/{dp_rank}: {error}"))
+            }
+        }
     }
 
     /// Unregister every rank this router holds for an instance.
-    ///
-    /// A worker that vanishes must not leave other ranks behind: Conductor has
-    /// no lease to expire them, and the stale entries would keep crediting a
-    /// dead target.
-    pub fn unregister_instance(&self, instance_id: &str) -> Vec<String> {
-        let ranks: Vec<u32> = self
-            .registered
-            .lock()
-            .keys()
-            .filter(|(instance, _)| instance == instance_id)
-            .map(|(_, rank)| *rank)
-            .collect();
-        ranks
-            .into_iter()
-            .filter_map(|rank| self.unregister(instance_id, rank).err())
+    fn unregister_instance(&self, instance_id: &str) -> Vec<String> {
+        let keys: Vec<(String, u32)> = {
+            let registrations = self.registrations.lock();
+            let wanted = registrations
+                .desired
+                .keys()
+                .chain(registrations.confirmed.iter())
+                .chain(registrations.pending_removal.iter())
+                .filter(|(instance, _)| instance == instance_id)
+                .cloned()
+                .collect::<HashSet<_>>();
+            let mut keys: Vec<_> = wanted.into_iter().collect();
+            keys.sort_unstable();
+            keys
+        };
+        keys.into_iter()
+            .filter_map(|(instance, rank)| self.unregister(&instance, rank).err())
             .collect()
     }
 
     /// Currently registered `(instance, dp_rank)` pairs.
     pub fn registered(&self) -> HashSet<(String, u32)> {
-        self.registered.lock().keys().cloned().collect()
+        self.registrations.lock().confirmed.clone()
     }
 
     /// `GET /services`, parsed.
     pub fn services(&self) -> Result<Vec<ServiceEntry>, String> {
         let body = self
             .transport
-            .get("/services")
+            .get_within("/services", CONTROL_TIMEOUT)
             .map_err(|error| format!("services: {error}"))?;
         decode_services(&body).map_err(|error| format!("services: {error}"))
     }
 
-    /// Re-register every locally held source that Conductor no longer lists.
+    /// Re-register every source Conductor no longer lists and retry failed
+    /// unregisters.
     ///
     /// This is failover replay, not lease renewal: Conductor forgets dynamic
     /// registrations when it restarts, and nothing else would notice.
@@ -203,23 +275,29 @@ impl ConductorPlacement {
                     .map(|rank| (service.instance_id, rank))
             })
             .collect();
-        let missing: Vec<SourceRegistration> = {
-            let registered = self.registered.lock();
-            registered
-                .iter()
-                .filter(|(key, _)| !live.contains(*key))
-                .map(|(_, source)| source.clone())
-                .collect()
+        let (to_register, to_remove): (Vec<SourceRegistration>, Vec<(String, u32)>) = {
+            let registrations = self.registrations.lock();
+            (
+                registrations
+                    .desired
+                    .iter()
+                    .filter(|(key, _)| !live.contains(*key))
+                    .map(|(_, source)| source.clone())
+                    .collect(),
+                registrations.pending_removal.iter().cloned().collect(),
+            )
         };
         let mut restored = 0;
-        for source in missing {
+        for source in to_register {
             if self.register(&source).is_ok() {
                 restored += 1;
             }
         }
-        // Shared masters are not routable targets, so `/services` cannot tell
-        // whether they survived; re-register them unconditionally (Conductor
-        // treats an identical registration as a no-op).
+        for (instance, rank) in to_remove {
+            if let Err(error) = self.unregister(&instance, rank) {
+                tracing::warn!(%error, instance = %instance, rank, "conductor unregister retry failed");
+            }
+        }
         if restored != 0 {
             crate::metrics::RouterMetrics::record_conductor_registration("reconciled");
             tracing::warn!(
@@ -231,97 +309,87 @@ impl ConductorPlacement {
     }
 
     fn is_registered(&self, instance_id: &str) -> bool {
-        self.registered
+        self.registrations
             .lock()
-            .keys()
+            .confirmed
+            .iter()
             .any(|(instance, _)| instance == instance_id)
     }
 }
 
 impl BreakerTarget for ConductorPlacement {
     fn call(&self, query: &PlacementQuery<'_>) -> Result<Vec<TierMatch>, Failure> {
-        let Some(context) = self.context.lock().clone() else {
-            // Nothing registered yet: an answer would be a guess, and the
-            // network round trip would be wasted.
-            crate::metrics::RouterMetrics::record_conductor_query_skipped("no_context");
-            return Err(Failure::Rejected);
-        };
-        if context.block_size != query.block_size || query.tokens.is_empty() {
+        if query.tokens.is_empty() {
             crate::metrics::RouterMetrics::record_conductor_query_skipped("no_tokens");
             return Err(Failure::Rejected);
         }
-        let started = std::time::Instant::now();
-        let body = encode_query(&QueryRequest {
-            model: &context.model,
-            block_size: query.block_size,
-            token_ids: query.tokens,
-            tenant_id: &self.config.tenant_id,
-            lora_name: query.lora_name,
-            cache_salt: query.cache_salt,
-        })
-        .map_err(|_| {
-            crate::metrics::RouterMetrics::record_conductor_query_skipped("unencodable");
-            Failure::Rejected
-        })?;
-        let response = self.transport.post("/query", &body).map_err(|error| {
-            let (reason, failure) = match error {
-                TransportError::Timeout => ("timeout", Failure::Unavailable),
-                TransportError::Unavailable(_) => ("unavailable", Failure::Unavailable),
-                TransportError::Rejected { .. } => ("rejected", Failure::Rejected),
-            };
-            crate::metrics::RouterMetrics::record_conductor_query(started.elapsed(), reason);
-            failure
-        })?;
-        let instances = decode_query_response(&response).map_err(|error| {
-            tracing::warn!(%error, "conductor /query returned an unusable body");
-            crate::metrics::RouterMetrics::record_conductor_query(started.elapsed(), "decode");
-            Failure::Rejected
-        })?;
-
+        let contexts: Vec<String> = {
+            let contexts = self.contexts.lock();
+            contexts
+                .iter()
+                .filter(|(_, block_size)| *block_size == query.block_size)
+                .map(|(model, _)| model.clone())
+                .collect()
+        };
+        if contexts.is_empty() {
+            // No registration with this block size: an answer would be a guess.
+            crate::metrics::RouterMetrics::record_conductor_query_skipped("no_context");
+            return Err(Failure::Rejected);
+        }
+        let started = Instant::now();
         let mut hits = Vec::new();
-        // One line per query instead of one per instance: the per-instance
-        // ceilings are the same shape every time, so they read better folded
-        // together. `stage` separates the prefill and decode lookups that a
-        // single request issues.
-        // instance -> rank -> [device, cpu_local, cpu_share, disk]
-        let mut ceilings: Vec<(String, Vec<(i64, [i64; 4])>)> = Vec::new();
-        for (instance_id, hit) in instances {
-            if !self.is_registered(&instance_id) {
-                continue;
-            }
-            ceilings.push((
-                instance_id.clone(),
-                hit.rank_matches
-                    .iter()
-                    .map(|(rank, rank_hit)| (*rank, rank_hit.ceilings()))
-                    .collect(),
-            ));
-            match translate(&instance_id, &hit, query.block_size, query.tokens.len()) {
-                Ok(found) => hits.extend(found),
-                Err(error) => {
-                    // Reject, never repair: a broken answer is a miss.
-                    tracing::warn!(%error, "conductor placement invariant violated");
+        for model in contexts {
+            let body = encode_query(&QueryRequest {
+                model: &model,
+                block_size: query.block_size,
+                token_ids: query.tokens,
+                tenant_id: &self.config.tenant_id,
+                lora_name: query.lora_name,
+            })
+            .map_err(|_| {
+                crate::metrics::RouterMetrics::record_conductor_query_skipped("unencodable");
+                Failure::Rejected
+            })?;
+            let response = self
+                .transport
+                .post_within("/query", &body, self.config.evidence_ttl)
+                .map_err(|error| {
+                    let (reason, failure) = match error {
+                        TransportError::Timeout => ("timeout", Failure::Unavailable),
+                        TransportError::Overloaded => ("overloaded", Failure::Rejected),
+                        TransportError::Unavailable(_) => ("unavailable", Failure::Unavailable),
+                        TransportError::Rejected { .. } => ("rejected", Failure::Rejected),
+                    };
                     crate::metrics::RouterMetrics::record_conductor_query(
                         started.elapsed(),
-                        "invariant",
+                        reason,
                     );
-                    return Ok(Vec::new());
+                    failure
+                })?;
+            let instances = decode_query_response(&response).map_err(|error| {
+                tracing::warn!(%error, "conductor /query returned an unusable body");
+                crate::metrics::RouterMetrics::record_conductor_query(started.elapsed(), "decode");
+                Failure::Rejected
+            })?;
+            for (instance_id, hit) in instances {
+                if !self.is_registered(&instance_id) {
+                    continue;
+                }
+                match translate(&instance_id, &hit, query.block_size, query.tokens.len()) {
+                    Ok(found) => hits.extend(found),
+                    Err(error) => {
+                        // Reject the offending instance, not the whole answer:
+                        // one bad instance must not hide the usable ones.
+                        tracing::warn!(%error, "conductor placement invariant violated");
+                        crate::metrics::RouterMetrics::record_conductor_query(
+                            started.elapsed(),
+                            "invariant",
+                        );
+                    }
                 }
             }
         }
         if tracing::enabled!(tracing::Level::DEBUG) {
-            tracing::debug!(
-                tokens = query.tokens.len(),
-                block_size = query.block_size,
-                elapsed_us = started.elapsed().as_micros() as u64,
-                ceilings = ?ceilings,
-                "conductor /query"
-            );
-        }
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            // What the policy will actually be offered: one TierMatch per
-            // (target, tier). If a worker is missing here it never had a chance
-            // to be credited, no matter what its ceilings said.
             let visible: Vec<(String, u32, String, u32)> = hits
                 .iter()
                 .map(|hit| {
@@ -334,7 +402,13 @@ impl BreakerTarget for ConductorPlacement {
                     )
                 })
                 .collect();
-            tracing::debug!(hits = ?visible, "conductor placement hits");
+            tracing::debug!(
+                tokens = query.tokens.len(),
+                block_size = query.block_size,
+                elapsed_us = started.elapsed().as_micros() as u64,
+                hits = ?visible,
+                "conductor /query"
+            );
         }
         crate::metrics::RouterMetrics::record_conductor_query(started.elapsed(), "ok");
         Ok(hits)
@@ -353,7 +427,7 @@ pub struct Runtime {
 
 impl std::fmt::Debug for Runtime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConductorRuntime").finish()
+        f.debug_struct("Runtime").finish()
     }
 }
 
@@ -368,12 +442,9 @@ impl Runtime {
         let transport = transport::HttpTransport::new(
             url,
             // The connect budget is something the breaker's first failure
-            // measures; keep it short so an unreachable host costs one
-            // failed probe rather than a stalled request.
-            std::time::Duration::from_millis(100),
-            config
-                .evidence_ttl
-                .max(std::time::Duration::from_millis(10)),
+            // measures; keep it short so an unreachable host costs one failed
+            // probe rather than a stalled request.
+            Duration::from_millis(100),
         )
         .map(Arc::new)?;
         let (placement, provider) = build(transport as Arc<dyn Transport>, config);
@@ -384,51 +455,13 @@ impl Runtime {
         })
     }
 
-    /// Register one worker's data-parallel ranks from a static event-source
-    /// declaration, returning the failures instead of aborting startup.
-    ///
-    /// The endpoint must be the resolved, connectable address: Conductor
-    /// connects to it, and a `tcp://*:port` bind address would be unusable.
-    pub fn register_worker(
-        &self,
-        info: &crate::kv_index::WorkerKvInfo,
-        endpoints: &[String],
-        replay_endpoints: Option<&Vec<String>>,
-    ) -> Vec<String> {
-        let Some(cache_key) = &info.cache_key else {
-            return vec![format!(
-                "{}: no cache identity, cannot register with Conductor",
-                info.instance_id
-            )];
-        };
-        let block_size = cache_key.block_size;
-        let mut errors = Vec::new();
-        // `endpoints[i]` belongs to `ranks[i]`. Using the enumerate index as the
-        // rank silently drops every worker whose rank is not 0 -- externally
-        // load-balanced P/D declares one endpoint at rank N.
-        let ranks: Vec<u32> = if info.ranks.is_empty() {
-            (0..endpoints.len() as u32).collect()
-        } else {
-            info.ranks.clone()
-        };
-        for (slot, endpoint) in endpoints.iter().enumerate() {
-            let Some(&dp_rank) = ranks.get(slot) else {
-                continue;
-            };
-            let source = SourceRegistration {
-                instance_id: info.instance_id.clone(),
-                model: cache_key.model.to_string(),
-                block_size,
-                dp_rank,
-                endpoint: endpoint.clone(),
-                replay_endpoint: replay_endpoints.and_then(|list| list.get(slot)).cloned(),
-                publisher: PublisherKind::Vllm,
-            };
-            if let Err(error) = self.placement.register(&source) {
-                errors.push(error);
-            }
-        }
-        errors
+    /// Register the sources of one worker. Returns per-source failures; the
+    /// call is idempotent, so retrying after a partial failure is safe.
+    pub fn register_sources(&self, sources: &[SourceRegistration]) -> Vec<String> {
+        sources
+            .iter()
+            .filter_map(|source| self.placement.register(source).err())
+            .collect()
     }
 }
 
@@ -439,13 +472,22 @@ pub fn build(
     config: ConductorConfig,
 ) -> (Arc<ConductorPlacement>, Arc<dyn TieredMatchProvider>) {
     let placement = Arc::new(ConductorPlacement::new(transport, config.clone()));
-    let inner = Arc::new(BreakerProvider::new(
+    // Publish the initial (closed) state so the gauge series exists before the
+    // first transition.
+    crate::metrics::RouterMetrics::set_conductor_breaker_open(false);
+    let breaker = Breaker::new(
         placement.clone(),
         config.breaker,
         "conductor",
         config.evidence_ttl,
-    ));
-    let provider: Arc<dyn TieredMatchProvider> = Arc::new(ProviderAdapter::new(inner));
+    )
+    .with_on_state_change(Arc::new(|state| {
+        crate::metrics::RouterMetrics::set_conductor_breaker_open(matches!(
+            state,
+            BreakerState::Open
+        ));
+    }));
+    let provider: Arc<dyn TieredMatchProvider> = Arc::new(ProviderAdapter::new(Arc::new(breaker)));
     (placement, provider)
 }
 
@@ -457,7 +499,6 @@ mod tests {
     use super::*;
     use crate::kv_index::StorageTier;
     use rmpv::Value;
-    use std::collections::BTreeMap;
 
     fn rmp_body(instances: Value) -> Vec<u8> {
         let mut body = Vec::new();
@@ -526,21 +567,10 @@ mod tests {
     fn hit_body() -> Vec<u8> {
         rmp_body(Value::Map(vec![(
             Value::from("inst-a"),
-            Value::Map(vec![
-                (Value::from("longest_matched"), Value::from(64)),
-                (
-                    Value::from("dp"),
-                    Value::Map(vec![(Value::from("0"), Value::from(64))]),
-                ),
-                (
-                    Value::from("rank_matches"),
-                    Value::Map(vec![(Value::from("0"), rank(64, 64, 64, 64))]),
-                ),
-                (Value::from("device"), Value::from(64)),
-                (Value::from("cpu_local"), Value::from(64)),
-                (Value::from("cpu_share"), Value::from(64)),
-                (Value::from("disk"), Value::from(64)),
-            ]),
+            Value::Map(vec![(
+                Value::from("rank_matches"),
+                Value::Map(vec![(Value::from("0"), rank(64, 64, 64, 64))]),
+            )]),
         )]))
     }
 
@@ -565,16 +595,10 @@ mod tests {
     fn unknown_instances_are_filtered_out() {
         let body = rmp_body(Value::Map(vec![(
             Value::from("other"),
-            Value::Map(vec![
-                (
-                    Value::from("rank_matches"),
-                    Value::Map(vec![(Value::from("0"), rank(64, 64, 64, 64))]),
-                ),
-                (
-                    Value::from("dp"),
-                    Value::Map(vec![(Value::from("0"), Value::from(64))]),
-                ),
-            ]),
+            Value::Map(vec![(
+                Value::from("rank_matches"),
+                Value::Map(vec![(Value::from("0"), rank(64, 64, 64, 64))]),
+            )]),
         )]));
         let transport = ScriptedTransport::new(vec![Ok(register_ok()), Ok(body)]);
         let (placement, provider) = build(transport, config());
@@ -584,34 +608,39 @@ mod tests {
     }
 
     /// A body violating the tier invariants is dropped, and the request still
-    /// gets an answer.
+    /// gets an answer. Another instance's hits stay usable.
     #[test]
-    fn a_broken_answer_degrades_to_a_miss() {
-        let body = rmp_body(Value::Map(vec![(
-            Value::from("inst-a"),
-            Value::Map(vec![
-                (
+    fn a_broken_instance_is_dropped_alone() {
+        let body = rmp_body(Value::Map(vec![
+            (
+                Value::from("inst-a"),
+                Value::Map(vec![(
                     Value::from("rank_matches"),
                     Value::Map(vec![(Value::from("0"), rank(128, 64, 64, 64))]),
-                ),
-                (
-                    Value::from("dp"),
-                    Value::Map(vec![(Value::from("0"), Value::from(128))]),
-                ),
-                (Value::from("device"), Value::from(128)),
-                (Value::from("cpu_local"), Value::from(64)),
-                (Value::from("cpu_share"), Value::from(64)),
-                (Value::from("disk"), Value::from(64)),
-            ]),
-        )]));
-        let transport = ScriptedTransport::new(vec![Ok(register_ok()), Ok(body)]);
+                )]),
+            ),
+            (
+                Value::from("inst-b"),
+                Value::Map(vec![(
+                    Value::from("rank_matches"),
+                    Value::Map(vec![(Value::from("0"), rank(64, 64, 64, 64))]),
+                )]),
+            ),
+        ]));
+        let transport =
+            ScriptedTransport::new(vec![Ok(register_ok()), Ok(register_ok()), Ok(body)]);
         let (placement, provider) = build(transport, config());
         placement.register(&registration()).unwrap();
+        let mut second = registration();
+        second.instance_id = "inst-b".to_string();
+        placement.register(&second).unwrap();
         let tokens: Vec<u32> = (0..64).collect();
-        assert!(provider.matches(&tokens, 16, None, 0).is_empty());
+        let hits = provider.matches(&tokens, 16, None, 0);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].target.instance_id.as_ref(), "inst-b");
     }
 
-    /// TC-021: a transport failure is a miss, not an error.
+    /// a transport failure is a miss, not an error.
     #[test]
     fn a_transport_failure_is_a_miss() {
         let transport =
@@ -633,7 +662,45 @@ mod tests {
         assert!(transport.requests().is_empty());
     }
 
-    /// TC-025: unregistering an instance removes every rank it holds.
+    /// A query whose block size has no registered context is not sent either.
+    #[test]
+    fn a_query_for_another_block_size_is_not_sent() {
+        let transport = ScriptedTransport::new(vec![Ok(register_ok())]);
+        let (placement, provider) = build(transport.clone(), config());
+        placement.register(&registration()).unwrap();
+        let tokens: Vec<u32> = (0..64).collect();
+        assert!(provider.matches(&tokens, 128, None, 0).is_empty());
+        assert_eq!(transport.requests().len(), 1, "only the registration");
+    }
+
+    /// Contexts are keyed by `(model, block_size)`: two models with the same
+    /// block size are both queried, instead of the second inheriting the first
+    /// model's name.
+    #[test]
+    fn contexts_are_keyed_by_model_and_block_size() {
+        let empty = rmp_body(Value::Map(vec![]));
+        let transport = ScriptedTransport::new(vec![
+            Ok(register_ok()),
+            Ok(register_ok()),
+            Ok(empty.clone()),
+            Ok(empty),
+        ]);
+        let (placement, provider) = build(transport.clone(), config());
+        placement.register(&registration()).unwrap();
+        let mut second = registration();
+        second.model = "m2".to_string();
+        placement.register(&second).unwrap();
+        let tokens: Vec<u32> = (0..64).collect();
+        assert!(provider.matches(&tokens, 16, None, 0).is_empty());
+        let queries = transport
+            .requests()
+            .into_iter()
+            .filter(|(path, _)| path == "/query")
+            .count();
+        assert_eq!(queries, 2, "one query per registered model");
+    }
+
+    /// unregistering an instance removes every rank it holds.
     #[test]
     fn unregistering_an_instance_removes_all_of_its_ranks() {
         let transport = ScriptedTransport::new(vec![
@@ -660,7 +727,26 @@ mod tests {
         assert_eq!(unregisters, 2, "both ranks must be unregistered");
     }
 
-    /// TC-026: reconciliation re-registers a source Conductor forgot (a
+    /// Removing a source that never landed must not call Conductor: there is
+    /// nothing there to forget, and a 4xx would make the removal fail forever.
+    #[test]
+    fn unregistering_a_source_that_never_registered_sends_nothing() {
+        let transport =
+            ScriptedTransport::new(vec![Err(TransportError::Unavailable("down".to_string()))]);
+        let (placement, _provider) = build(transport.clone(), config());
+        assert!(placement.register(&registration()).is_err());
+        assert!(placement.unregister_instance("inst-a").is_empty());
+        assert_eq!(
+            transport
+                .requests()
+                .into_iter()
+                .filter(|(path, _)| path == "/unregister")
+                .count(),
+            0
+        );
+    }
+
+    /// reconciliation re-registers a source Conductor forgot (a
     /// restart) using the locally cached descriptor.
     #[test]
     fn reconciliation_restores_a_source_conductor_forgot() {
@@ -705,80 +791,75 @@ mod tests {
         assert_eq!(transport.requests().len(), 2);
     }
 
-    /// The breaker opens after repeated transport failures and then stops
-    /// calling the transport, which is the whole point of having one.
+    /// A registration that failed at startup is still retried by reconciliation.
     #[test]
-    fn repeated_failures_open_the_breaker() {
-        let down = || Err(TransportError::Unavailable("down".to_string()));
-        let transport = ScriptedTransport::new(vec![Ok(register_ok()), down(), down(), down()]);
-        let (placement, provider) = build(transport.clone(), config());
-        placement.register(&registration()).unwrap();
-        let tokens: Vec<u32> = (0..64).collect();
-        for _ in 0..3 {
-            assert!(provider.matches(&tokens, 16, None, 0).is_empty());
-        }
-        let after_open = transport.requests().len();
-        assert!(provider.matches(&tokens, 16, None, 0).is_empty());
-        assert_eq!(
-            transport.requests().len(),
-            after_open,
-            "an open breaker must not reach the transport"
-        );
+    fn reconciliation_retries_a_registration_that_failed() {
+        let services_empty = map_body(vec![
+            ("count", Value::from(0)),
+            ("services", Value::Array(Vec::new())),
+        ]);
+        let transport = ScriptedTransport::new(vec![
+            Err(TransportError::Unavailable("down".to_string())),
+            Ok(services_empty),
+            Ok(register_ok()),
+        ]);
+        let (placement, _provider) = build(transport.clone(), config());
+        assert!(placement.register(&registration()).is_err());
+        assert_eq!(placement.reconcile().unwrap(), 1);
+        assert_eq!(placement.registered().len(), 1);
     }
 
+    /// A failed unregister stays pending and is retried by reconciliation.
     #[test]
-    fn rank_hits_map_their_tiers_to_router_tiers() {
-        let body = rmp_body(Value::Map(vec![(
-            Value::from("inst-a"),
-            Value::Map(vec![
-                (
-                    Value::from("rank_matches"),
-                    Value::Map(vec![(Value::from("0"), rank(64, 128, 192, 256))]),
-                ),
-                (
-                    Value::from("dp"),
-                    Value::Map(vec![(Value::from("0"), Value::from(64))]),
-                ),
-                (Value::from("device"), Value::from(64)),
-                (Value::from("cpu_local"), Value::from(128)),
-                (Value::from("cpu_share"), Value::from(192)),
-                (Value::from("disk"), Value::from(256)),
-            ]),
-        )]));
-        let transport = ScriptedTransport::new(vec![Ok(register_ok()), Ok(body)]);
-        let (placement, provider) = build(transport, config());
+    fn reconciliation_retries_a_failed_unregister() {
+        let services = map_body(vec![
+            ("count", Value::from(1)),
+            (
+                "services",
+                Value::Array(vec![Value::Map(vec![
+                    (Value::from("InstanceID"), Value::from("inst-a")),
+                    (Value::from("DPRank"), Value::from(0)),
+                ])]),
+            ),
+        ]);
+        let transport = ScriptedTransport::new(vec![
+            Ok(register_ok()),
+            Err(TransportError::Unavailable("down".to_string())),
+            Ok(services),
+            Ok(Vec::new()),
+        ]);
+        let (placement, _provider) = build(transport.clone(), config());
         placement.register(&registration()).unwrap();
-        let tokens: Vec<u32> = (0..256).collect();
-        let hits = provider.matches(&tokens, 16, None, 0);
-        let tiers: Vec<StorageTier> = hits.iter().map(|hit| hit.tier).collect();
+        assert!(placement.unregister("inst-a", 0).is_err());
+        assert_eq!(placement.reconcile().unwrap(), 0);
+        assert!(placement.registered().is_empty());
+        let paths: Vec<String> = transport
+            .requests()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
         assert_eq!(
-            tiers,
+            paths,
             vec![
-                StorageTier::Device,
-                StorageTier::HostPinned,
-                StorageTier::External,
-                StorageTier::Disk
+                "/register".to_string(),
+                "/unregister".to_string(),
+                "/services".to_string(),
+                "/unregister".to_string()
             ]
         );
-        assert_eq!(hits[2].segments, vec![(8, 12)]);
     }
 
-    /// Contract C12: the four counters/gauges an operator needs to tell
-    /// "conductor is slow" from "conductor is rejecting us" from "the breaker
-    /// short-circuited". They are asserted here because a metric that is
-    /// declared but never incremented is worse than absent.
     #[test]
     fn metrics_record_queries_registration_and_breaker_state() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
-        let _metrics = metrics::set_default_local_recorder(&recorder);
-
-        let transport = ScriptedTransport::new(vec![Ok(register_ok()), Ok(hit_body())]);
-        let (placement, provider) = build(transport, config());
-        placement.register(&registration()).expect("register");
-        let tokens: Vec<u32> = (0..64).collect();
-        assert!(!provider.matches(&tokens, 16, None, 0).is_empty());
-
+        metrics::with_local_recorder(&recorder, || {
+            let transport = ScriptedTransport::new(vec![Ok(register_ok()), Ok(hit_body())]);
+            let (placement, provider) = build(transport, config());
+            placement.register(&registration()).expect("register");
+            let tokens: Vec<u32> = (0..64).collect();
+            assert!(!provider.matches(&tokens, 16, None, 0).is_empty());
+        });
         let rendered = handle.render();
         for needle in [
             r#"vllm_router_conductor_registrations_total{outcome="registered"} 1"#,
@@ -798,67 +879,51 @@ mod tests {
     fn skipped_and_undecodable_queries_are_labelled_apart() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
-        let _metrics = metrics::set_default_local_recorder(&recorder);
-
-        // No registration yet: the query must not reach the transport.
-        let transport = ScriptedTransport::new(Vec::new());
-        let (_placement, provider) = build(transport, config());
         let tokens: Vec<u32> = (0..64).collect();
-        assert!(provider.matches(&tokens, 16, None, 0).is_empty());
+        metrics::with_local_recorder(&recorder, || {
+            // No registration yet: the query must not reach the transport.
+            let transport = ScriptedTransport::new(Vec::new());
+            let (_placement, provider) = build(transport, config());
+            assert!(provider.matches(&tokens, 16, None, 0).is_empty());
+
+            // Registered, but the answer cannot be decoded.
+            let transport = ScriptedTransport::new(vec![Ok(register_ok()), Ok(vec![0xc1])]);
+            let (placement, provider) = build(transport, config());
+            placement.register(&registration()).expect("register");
+            assert!(provider.matches(&tokens, 16, None, 0).is_empty());
+        });
         let rendered = handle.render();
         assert!(
             rendered
                 .contains(r#"vllm_router_conductor_query_skipped_total{reason="no_context"} 1"#),
             "{rendered}"
         );
-
-        // Registered, but the answer cannot be decoded.
-        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-        let handle = recorder.handle();
-        let _metrics = metrics::set_default_local_recorder(&recorder);
-        let transport = ScriptedTransport::new(vec![Ok(register_ok()), Ok(vec![0xc1])]);
-        let (placement, provider) = build(transport, config());
-        placement.register(&registration()).expect("register");
-        assert!(provider.matches(&tokens, 16, None, 0).is_empty());
-        let rendered = handle.render();
         assert!(
             rendered.contains(r#"vllm_router_conductor_query_errors_total{reason="decode"} 1"#),
             "{rendered}"
         );
     }
 
-    /// The aggregate is the maximum over ranks, never a sum, and per-rank
-    /// credit must read `rank_matches` instead.
+    /// Decoding ignores fields the router does not credit (`dp`, aggregates).
     #[test]
-    fn the_aggregate_is_a_maximum_not_a_sum() {
-        let hit = super::protocol::InstanceHit {
-            longest_matched: 64,
-            dp: BTreeMap::from([(0, 32), (1, 64)]),
-            rank_matches: BTreeMap::from([
+    fn only_rank_matches_are_credited() {
+        let body = rmp_body(Value::Map(vec![(
+            Value::from("inst-a"),
+            Value::Map(vec![
+                (Value::from("device"), Value::from(64)),
                 (
-                    0,
-                    RankHit {
-                        device: 32,
-                        cpu_local: 32,
-                        cpu_share: 32,
-                        disk: 32,
-                    },
-                ),
-                (
-                    1,
-                    RankHit {
-                        device: 64,
-                        cpu_local: 64,
-                        cpu_share: 64,
-                        disk: 64,
-                    },
+                    Value::from("rank_matches"),
+                    Value::Map(vec![(Value::from("0"), rank(64, 64, 64, 64))]),
                 ),
             ]),
-            device: 64,
-            cpu_local: 64,
-            cpu_share: 64,
-            disk: 64,
-        };
-        assert_eq!(hit.aggregate().device, 64);
+        )]));
+        let transport = ScriptedTransport::new(vec![Ok(register_ok()), Ok(body)]);
+        let (placement, provider) = build(transport, config());
+        let single = registration();
+        placement.register(&single).unwrap();
+        let tokens: Vec<u32> = (0..64).collect();
+        let hits = provider.matches(&tokens, 16, None, 0);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].segments, vec![(0, 4)]);
     }
 }

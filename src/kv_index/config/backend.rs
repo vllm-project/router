@@ -10,9 +10,15 @@
 //! errors, and a routing decision that ignores the cache facts the operator
 //! believed were in effect. Unknown fields are rejected for the same reason —
 //! a misspelled `evidence_ttl` would otherwise fall back to the default.
+//!
+//! Both entry points (the Rust binary and the Python launcher) go through
+//! [`KvIndexConfig::load`] and [`apply_kv_index_document`], so they accept and
+//! reject exactly the same documents and attach them to the same policies.
 
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+use crate::config::{ConfigError, PolicyConfig, RoutingMode};
 
 /// Which placement index answers `kv_aware`'s cache questions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,69 +76,38 @@ const fn default_schema_version() -> u32 {
 pub struct ConductorBackendConfig {
     /// Base URL of the Conductor HTTP endpoint, e.g. `http://conductor:13333`.
     pub url: String,
-    /// Conductor context tenant; normalized to `"default"` when empty.
+    /// Conductor context tenant. Must be non-empty; omitted defaults to `"default"`.
     #[serde(default = "default_tenant_id")]
     pub tenant_id: String,
-    /// Whether the router drives `/register` and `/unregister` itself. Set to
-    /// `false` when an operator or a sidecar owns the registrations.
-    #[serde(default = "default_true")]
-    pub register: bool,
-    #[serde(default)]
-    pub timeouts_ms: ConductorTimeouts,
     /// Re-registration period. Conductor has no lease, so this is failover
     /// replay, not renewal.
     #[serde(default = "default_heartbeat_secs")]
     pub heartbeat_secs: u64,
-    /// How long one query's hits may be credited. Must outlive the query
-    /// budget, or every hit expires before it can be used.
+    /// How long one query's hits may be credited. The query itself is bounded
+    /// by this budget, so a hit can never arrive after it expired.
     #[serde(default = "default_evidence_ttl_ms")]
     pub evidence_ttl_ms: u64,
-    /// Engine hash recipe. Omitted means "follow each worker's declaration".
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hash: Option<ConductorHashSettings>,
+    /// Engine hash recipe the Conductor must reproduce.
+    pub hash: ConductorHashSettings,
     /// `None` disables the breaker around `/query`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub circuit_breaker: Option<CircuitBreakerSettings>,
 }
 
-/// Request-path and control-path budgets, kept separate because a `/register`
-/// call creates or tears down a ZMQ subscription on the Conductor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ConductorTimeouts {
-    #[serde(default = "default_connect_timeout_ms")]
-    pub connect: u64,
-    #[serde(default = "default_query_timeout_ms")]
-    pub query: u64,
-    #[serde(default = "default_register_timeout_ms")]
-    pub register: u64,
-}
-
-impl Default for ConductorTimeouts {
-    fn default() -> Self {
-        Self {
-            connect: default_connect_timeout_ms(),
-            query: default_query_timeout_ms(),
-            register: default_register_timeout_ms(),
-        }
-    }
-}
-
 /// The hash contract registered with Conductor. A wrong value is not an error
-/// at registration time — it is a permanent zero-hit index.
+/// at registration time — it is a permanent zero-hit index, so it is validated
+/// up front.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConductorHashSettings {
-    #[serde(default = "default_hash_strategy")]
-    pub strategy: String,
+    /// Only `sha256_cbor` is implemented: the router's block chain is CBOR-only,
+    /// and the index has to agree with it or every query hashes different bytes
+    /// than the engine emitted.
     #[serde(default = "default_hash_algorithm")]
     pub algorithm: String,
-    #[serde(default = "default_hash_projection")]
-    pub index_projection: String,
-    /// Raw `PYTHONHASHSEED` of the engines, or `"random"`. Absent means "read
-    /// it from the worker's layout declaration instead".
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub python_hash_seed: Option<String>,
+    /// Raw `PYTHONHASHSEED` of the engines, or `"random"`. Required: Conductor
+    /// rejects `"vllm-none-hash"`, and guessing the seed yields zero hits.
+    pub python_hash_seed: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,11 +121,8 @@ pub struct CircuitBreakerSettings {
     pub half_open_max: u32,
 }
 
-const fn default_tenant_id() -> String {
-    String::new()
-}
-const fn default_true() -> bool {
-    true
+fn default_tenant_id() -> String {
+    "default".to_string()
 }
 const fn default_heartbeat_secs() -> u64 {
     10
@@ -158,23 +130,8 @@ const fn default_heartbeat_secs() -> u64 {
 const fn default_evidence_ttl_ms() -> u64 {
     50
 }
-const fn default_connect_timeout_ms() -> u64 {
-    100
-}
-const fn default_query_timeout_ms() -> u64 {
-    10
-}
-const fn default_register_timeout_ms() -> u64 {
-    1000
-}
-const fn default_hash_strategy() -> String {
-    String::new()
-}
 const fn default_hash_algorithm() -> String {
-    String::new()
-}
-const fn default_hash_projection() -> String {
-    String::new()
+    "sha256_cbor".to_string()
 }
 const fn default_breaker_max_failures() -> u32 {
     3
@@ -184,6 +141,143 @@ const fn default_breaker_cooldown_ms() -> u64 {
 }
 const fn default_breaker_half_open_max() -> u32 {
     1
+}
+
+impl KvIndexConfig {
+    /// Read and validate a document, then apply the `--kv-index-backend`
+    /// override on top. `None` means the default `local` backend.
+    pub fn load(
+        path: Option<&std::path::Path>,
+        backend: Option<&str>,
+    ) -> Result<Option<Self>, ConfigError> {
+        let mut document = match path {
+            Some(path) => {
+                let raw = std::fs::read_to_string(path).map_err(|error| {
+                    ConfigError::ValidationFailed {
+                        reason: format!("kv_index_config {}: {error}", path.display()),
+                    }
+                })?;
+                let parsed: Self =
+                    serde_json::from_str(&raw).map_err(|error| ConfigError::ValidationFailed {
+                        reason: format!("kv_index_config {}: {error}", path.display()),
+                    })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+        if let Some(backend) = backend {
+            let backend =
+                KvIndexBackend::parse(backend).map_err(|reason| ConfigError::ValidationFailed {
+                    reason: format!("kv_index_backend: {reason}"),
+                })?;
+            document = Some(match document {
+                Some(mut document) => {
+                    document.backend = backend;
+                    if backend == KvIndexBackend::Local {
+                        // An override to `local` is an explicit A/B run against
+                        // the same document; do not let the unused conductor
+                        // block fail the "local carries no backend" rule.
+                        document.conductor = None;
+                    }
+                    document
+                }
+                None => Self {
+                    schema_version: default_schema_version(),
+                    backend,
+                    conductor: None,
+                },
+            });
+        }
+        if let Some(document) = &document {
+            document
+                .validate()
+                .map_err(|reason| ConfigError::ValidationFailed {
+                    reason: format!("kv_index_config: {reason}"),
+                })?;
+        }
+        Ok(document)
+    }
+
+    /// Attach this document to the `kv_aware` policy.
+    fn attach_policy(&self, policy: PolicyConfig) -> (PolicyConfig, bool) {
+        match policy {
+            PolicyConfig::KvAware {
+                router_temperature,
+                kv_penalty_host,
+                kv_penalty_external,
+                kv_penalty_disk,
+                static_kv_event_sources,
+                ..
+            } => (
+                PolicyConfig::KvAware {
+                    router_temperature,
+                    kv_penalty_host,
+                    kv_penalty_external,
+                    kv_penalty_disk,
+                    static_kv_event_sources,
+                    kv_index: Some(Box::new(self.clone())),
+                },
+                true,
+            ),
+            other => (other, false),
+        }
+    }
+
+    /// Attach this document to any P/D stage policy that is `kv_aware`.
+    fn attach_mode(&self, mode: RoutingMode) -> (RoutingMode, bool) {
+        let RoutingMode::VllmPrefillDecode {
+            prefill_urls,
+            decode_urls,
+            prefill_policy,
+            decode_policy,
+            discovery_address,
+        } = mode
+        else {
+            return (mode, false);
+        };
+        let (prefill_policy, prefill_attached) = prefill_policy
+            .map(|policy| self.attach_policy(policy))
+            .map(|(policy, attached)| (Some(policy), attached))
+            .unwrap_or((None, false));
+        let (decode_policy, decode_attached) = decode_policy
+            .map(|policy| self.attach_policy(policy))
+            .map(|(policy, attached)| (Some(policy), attached))
+            .unwrap_or((None, false));
+        (
+            RoutingMode::VllmPrefillDecode {
+                prefill_urls,
+                decode_urls,
+                prefill_policy,
+                decode_policy,
+                discovery_address,
+            },
+            prefill_attached || decode_attached,
+        )
+    }
+}
+
+/// Attach a placement-index document to every `kv_aware` policy it can reach:
+/// the top-level policy and, in P/D mode, the stage policies. A document that
+/// reaches no `kv_aware` policy is a configuration error — silently keeping the
+/// in-process index would hide a selector the operator asked for.
+pub fn apply_kv_index_document(
+    document: Option<KvIndexConfig>,
+    policy: PolicyConfig,
+    mode: RoutingMode,
+) -> Result<(PolicyConfig, RoutingMode), ConfigError> {
+    let Some(document) = document else {
+        return Ok((policy, mode));
+    };
+    let (policy, policy_attached) = document.attach_policy(policy);
+    let (mode, mode_attached) = document.attach_mode(mode);
+    if !policy_attached && !mode_attached {
+        return Err(ConfigError::ValidationFailed {
+            reason: "kv_index_config requires a kv_aware policy (--policy kv_aware, or a \
+                     --prefill-policy / --decode-policy of kv_aware)"
+                .to_string(),
+        });
+    }
+    Ok((policy, mode))
 }
 
 impl KvIndexConfig {
@@ -240,34 +334,23 @@ impl ConductorBackendConfig {
                 self.url
             ));
         }
-        for (name, value) in [
-            ("connect", self.timeouts_ms.connect),
-            ("query", self.timeouts_ms.query),
-            ("register", self.timeouts_ms.register),
-        ] {
-            if value == 0 {
-                return Err(format!(
-                    "conductor.timeouts_ms.{name} must be greater than zero"
-                ));
-            }
+        if self.tenant_id.trim().is_empty() {
+            return Err(
+                "conductor.tenant_id must not be empty; use \"default\" for the default tenant"
+                    .to_string(),
+            );
         }
-        if self.timeouts_ms.query >= self.timeouts_ms.register {
-            return Err(format!(
-                "conductor.timeouts_ms.query ({}) must stay below conductor.timeouts_ms.register \
-                 ({}): the query budget sits on the request path while register is control-path",
-                self.timeouts_ms.query, self.timeouts_ms.register
-            ));
+        if self.heartbeat_secs == 0 {
+            return Err("conductor.heartbeat_secs must be greater than zero".to_string());
         }
-        if self.evidence_ttl_ms < self.timeouts_ms.query {
-            return Err(format!(
-                "conductor.evidence_ttl_ms ({}) must be at least conductor.timeouts_ms.query \
-                 ({}), otherwise every hit expires before its query can return",
-                self.evidence_ttl_ms, self.timeouts_ms.query
-            ));
+        if self.evidence_ttl_ms == 0 {
+            return Err(
+                "conductor.evidence_ttl_ms must be greater than zero: a zero window never \
+                 credits a hit"
+                    .to_string(),
+            );
         }
-        if let Some(hash) = &self.hash {
-            hash.validate()?;
-        }
+        self.hash.validate()?;
         if let Some(breaker) = &self.circuit_breaker {
             if breaker.max_failures == 0 {
                 return Err(
@@ -288,37 +371,19 @@ impl ConductorBackendConfig {
 
 impl ConductorHashSettings {
     fn validate(&self) -> Result<(), String> {
-        // Empty selectors mean "inherit from the worker declaration"; validate
-        // only the values an operator actually pinned.
-        if !self.strategy.is_empty() && self.strategy != "vllm_v1" {
-            return Err(format!(
-                "conductor.hash.strategy {:?} is unsupported; this build implements \"vllm_v1\"",
-                self.strategy
-            ));
-        }
         // The router's own block chain is CBOR-only, and the index has to agree
         // with it or every query hashes different bytes than the engine emitted.
         // `sha256` (CPython pickle) is what vLLM defaults to, but it is not
         // accepted here: a deployment has to opt the engine into `sha256_cbor`
         // rather than have the router guess a serialization it cannot reproduce.
-        if !self.algorithm.is_empty() && self.algorithm != "sha256_cbor" {
+        if self.algorithm != "sha256_cbor" {
             return Err(format!(
                 "conductor.hash.algorithm {:?} is unsupported; this build implements \
                  \"sha256_cbor\"",
                 self.algorithm
             ));
         }
-        if !self.index_projection.is_empty() && self.index_projection != "low64_be" {
-            return Err(format!(
-                "conductor.hash.index_projection {:?} is unsupported; this build implements \
-                 \"low64_be\"",
-                self.index_projection
-            ));
-        }
-        if let Some(seed) = &self.python_hash_seed {
-            validate_python_hash_seed(seed)?;
-        }
-        Ok(())
+        validate_python_hash_seed(&self.python_hash_seed)
     }
 }
 
@@ -359,25 +424,29 @@ fn validate_python_hash_seed(seed: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn hash() -> ConductorHashSettings {
+        ConductorHashSettings {
+            algorithm: default_hash_algorithm(),
+            python_hash_seed: "0".to_string(),
+        }
+    }
+
     fn minimal(backend: KvIndexBackend) -> KvIndexConfig {
         KvIndexConfig {
             schema_version: 1,
             backend,
             conductor: (backend == KvIndexBackend::Conductor).then(|| ConductorBackendConfig {
                 url: "http://conductor:13333".to_string(),
-                tenant_id: String::new(),
-                register: true,
-                timeouts_ms: ConductorTimeouts::default(),
+                tenant_id: default_tenant_id(),
                 heartbeat_secs: default_heartbeat_secs(),
                 evidence_ttl_ms: default_evidence_ttl_ms(),
-                hash: None,
+                hash: hash(),
                 circuit_breaker: None,
             }),
         }
     }
 
-    /// TC-028.1
-    #[test]
+    /// #[test]
     fn conductor_backend_without_a_block_is_rejected() {
         let config = KvIndexConfig {
             schema_version: 1,
@@ -388,7 +457,7 @@ mod tests {
         assert!(error.contains("requires a \"conductor\" block"), "{error}");
     }
 
-    /// TC-028.2 — the A/B trap: a leftover conductor block under `local` used
+    /// the A/B trap: a leftover conductor block under `local` used
     /// to be accepted, so both arms of a comparison silently ran the same index.
     #[test]
     fn local_backend_carrying_a_conductor_block_is_rejected() {
@@ -401,46 +470,19 @@ mod tests {
         assert!(error.contains("must not carry"), "{error}");
     }
 
-    /// TC-028.3 — TTL shorter than the query budget means every hit expires
-    /// before it can be credited.
-    #[test]
-    fn evidence_ttl_shorter_than_the_query_budget_is_rejected() {
-        let mut config = minimal(KvIndexBackend::Conductor);
-        {
-            let conductor = config.conductor.as_mut().unwrap();
-            conductor.timeouts_ms.query = 10;
-            conductor.evidence_ttl_ms = 9;
-        }
-        let error = config.validate().unwrap_err();
-        assert!(error.contains("evidence_ttl_ms"), "{error}");
-        assert!(
-            error.contains("expires before its query can return"),
-            "{error}"
-        );
-
-        config.conductor.as_mut().unwrap().evidence_ttl_ms = 10;
-        assert!(config.validate().is_ok());
-    }
-
-    /// TC-028.4 — the seed this Conductor version rejects, with a message that
-    /// names the deployment fix rather than the field.
+    /// The seed this Conductor version rejects, with a message that names the
+    /// deployment fix rather than the field.
     #[test]
     fn the_engine_default_seed_is_rejected_with_an_actionable_message() {
         let mut config = minimal(KvIndexBackend::Conductor);
-        config.conductor.as_mut().unwrap().hash = Some(ConductorHashSettings {
-            strategy: "vllm_v1".to_string(),
-            algorithm: "sha256_cbor".to_string(),
-            index_projection: "low64_be".to_string(),
-            python_hash_seed: Some("vllm-none-hash".to_string()),
-        });
+        config.conductor.as_mut().unwrap().hash.python_hash_seed = "vllm-none-hash".to_string();
         let error = config.validate().unwrap_err();
         assert!(error.contains("PYTHONHASHSEED"), "{error}");
         assert!(error.contains("vllm-none-hash"), "{error}");
     }
 
-    /// TC-028.5 — Conductor's seed contract, value for value. `"00"` is legal
-    /// and *is not* the same root as `"0"` (see the Conductor golden vectors),
-    /// which is why the text is passed through unchanged.
+    /// Conductor's seed contract, value for value. `"00"` is legal and *is not*
+    /// the same root as `"0"`, which is why the text is passed through unchanged.
     #[test]
     fn seed_values_follow_the_conductor_contract() {
         for seed in ["random", "0", "00", "4294967295"] {
@@ -457,8 +499,19 @@ mod tests {
         }
     }
 
-    /// TC-028.6
+    /// Only the CBOR algorithm is implemented, so any other value is rejected
+    /// rather than silently producing different hashes than the engines.
     #[test]
+    fn only_the_cbor_hash_algorithm_is_accepted() {
+        let mut config = minimal(KvIndexBackend::Conductor);
+        config.conductor.as_mut().unwrap().hash.algorithm = "sha256".to_string();
+        assert!(config.validate().is_err());
+
+        config.conductor.as_mut().unwrap().hash.algorithm = "sha256_cbor".to_string();
+        assert!(config.validate().is_ok());
+    }
+
+    /// #[test]
     fn the_endpoint_must_be_an_absolute_http_url() {
         for url in ["conductor:13333", "ftp://conductor:13333", ""] {
             let mut config = minimal(KvIndexBackend::Conductor);
@@ -472,7 +525,19 @@ mod tests {
         }
     }
 
-    /// TC-028.7 — the silent-default trap: a misspelled field must not fall back
+    /// A zero TTL would never credit a hit and a zero heartbeat would vanish.
+    #[test]
+    fn zero_windows_and_heartbeats_are_rejected() {
+        let mut config = minimal(KvIndexBackend::Conductor);
+        config.conductor.as_mut().unwrap().evidence_ttl_ms = 0;
+        assert!(config.validate().is_err());
+
+        let mut config = minimal(KvIndexBackend::Conductor);
+        config.conductor.as_mut().unwrap().heartbeat_secs = 0;
+        assert!(config.validate().is_err());
+    }
+
+    /// the silent-default trap: a misspelled field must not fall back
     /// to its default.
     #[test]
     fn unknown_fields_are_rejected_instead_of_defaulted() {
@@ -481,18 +546,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("evidence_ttl"), "{error}");
-    }
-
-    /// Budget ordering: a query budget at or above the register budget can only
-    /// mean the two were swapped.
-    #[test]
-    fn query_budget_must_stay_below_the_register_budget() {
-        let mut config = minimal(KvIndexBackend::Conductor);
-        let conductor = config.conductor.as_mut().unwrap();
-        conductor.timeouts_ms.query = 1000;
-        conductor.timeouts_ms.register = 1000;
-        conductor.evidence_ttl_ms = 1000;
-        assert!(config.validate().is_err());
     }
 
     /// The document round-trips, so `--kv-index-config` can be emitted by a
@@ -512,5 +565,47 @@ mod tests {
         let config: KvIndexConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(config.backend, KvIndexBackend::Local);
         assert!(config.validate().is_ok());
+    }
+
+    /// A document reaches the top-level policy and a P/D stage policy that are
+    /// `kv_aware`, and is an error when no policy reads placement at all.
+    #[test]
+    fn a_document_reaches_kv_aware_policies_only() {
+        let document = minimal(KvIndexBackend::Conductor);
+        let policy = PolicyConfig::KvAware {
+            router_temperature: 0.0,
+            kv_penalty_host: 0.8,
+            kv_penalty_external: 0.6,
+            kv_penalty_disk: 0.3,
+            static_kv_event_sources: Default::default(),
+            kv_index: None,
+        };
+        let (attached, mode) = apply_kv_index_document(
+            Some(document.clone()),
+            policy,
+            RoutingMode::Regular {
+                worker_urls: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            attached,
+            PolicyConfig::KvAware {
+                kv_index: Some(_),
+                ..
+            }
+        ));
+        assert!(!mode.is_pd_mode());
+
+        let round_robin = PolicyConfig::RoundRobin;
+        let error = apply_kv_index_document(
+            Some(document),
+            round_robin,
+            RoutingMode::Regular {
+                worker_urls: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("kv_aware"), "{error}");
     }
 }

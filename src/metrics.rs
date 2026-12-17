@@ -766,7 +766,9 @@ impl RouterMetrics {
 
     /// One external placement-index query: latency always, error count when it
     /// did not answer usefully. `reason` is a bounded label (`ok`, `timeout`,
-    /// `unavailable`, `rejected`, `decode`), never a free-form string.
+    /// `unavailable`, `overloaded`, `rejected`, `decode`, `invariant`), never a
+    /// free-form string. Only `timeout` and `unavailable` are health signals; the
+    /// breaker is what decides whether they open the circuit.
     pub fn record_conductor_query(elapsed: std::time::Duration, reason: &'static str) {
         histogram!("vllm_router_conductor_query_seconds").record(elapsed.as_secs_f64());
         if reason != "ok" {
@@ -774,8 +776,10 @@ impl RouterMetrics {
         }
     }
 
-    /// A query that never reached the network: no context, no tokens, breaker
-    /// open. Distinct from an error, because nothing was attempted.
+    /// A query that never reached the network: no context for this block size,
+    /// no tokens, or an unencodable query. Distinct from an error, because
+    /// nothing was attempted. An open breaker returns before this point and is
+    /// reported by `conductor_breaker_open` instead.
     pub fn record_conductor_query_skipped(reason: &'static str) {
         counter!("vllm_router_conductor_query_skipped_total", "reason" => reason).increment(1);
     }

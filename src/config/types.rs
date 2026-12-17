@@ -1735,7 +1735,6 @@ mod tests {
                 replay_endpoints: Some(vec!["tcp://prefill:5558".to_string()]),
                 block_size: 32,
                 model: Some("m".to_string()),
-                dp_rank: None,
                 hybrid: None,
             },
         );

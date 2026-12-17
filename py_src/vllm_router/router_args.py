@@ -237,7 +237,7 @@ class RouterArgs:
             type=str,
             default=RouterArgs.kv_index_config,
             help="JSON document selecting the kv_aware placement index: "
-            "{backend: local|conductor, conductor: {url, hash, timeouts_ms, ...}}. "
+            "{backend: local|conductor, conductor: {url, hash, ...}}. "
             "Adding a second external index means a new document, not new flags.",
         )
         parser.add_argument(

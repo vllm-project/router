@@ -535,127 +535,6 @@ impl CliArgs {
         vllm_router_rs::config::parse_pd_kv_events(specs)
     }
 
-    /// Read and validate `--kv-index-config`, then apply
-    /// `--kv-index-backend` on top.
-    fn load_kv_index_config(
-        &self,
-    ) -> ConfigResult<Option<vllm_router_rs::kv_index::KvIndexConfig>> {
-        use vllm_router_rs::kv_index::{KvIndexBackend, KvIndexConfig};
-        let mut config = match &self.kv_index_config {
-            Some(path) => {
-                let raw = std::fs::read_to_string(path).map_err(|error| {
-                    ConfigError::ValidationFailed {
-                        reason: format!("--kv-index-config {}: {error}", path.display()),
-                    }
-                })?;
-                let parsed: KvIndexConfig =
-                    serde_json::from_str(&raw).map_err(|error| ConfigError::ValidationFailed {
-                        reason: format!("--kv-index-config {}: {error}", path.display()),
-                    })?;
-                Some(parsed)
-            }
-            None => None,
-        };
-        if let Some(backend) = &self.kv_index_backend {
-            let backend =
-                KvIndexBackend::parse(backend).map_err(|reason| ConfigError::ValidationFailed {
-                    reason: format!("--kv-index-backend: {reason}"),
-                })?;
-            config = Some(match config {
-                Some(mut config) => {
-                    config.backend = backend;
-                    config
-                }
-                None => KvIndexConfig {
-                    schema_version: 1,
-                    backend,
-                    conductor: None,
-                },
-            });
-        }
-        if let Some(config) = &config {
-            config
-                .validate()
-                .map_err(|reason| ConfigError::ValidationFailed {
-                    reason: format!("--kv-index-config: {reason}"),
-                })?;
-        }
-        Ok(config)
-    }
-
-    /// Attach the placement-index document to the `kv_aware` policy.
-    fn with_kv_index(
-        policy: PolicyConfig,
-        kv_index: Option<vllm_router_rs::kv_index::KvIndexConfig>,
-    ) -> ConfigResult<PolicyConfig> {
-        let Some(kv_index) = kv_index else {
-            return Ok(policy);
-        };
-        match policy {
-            PolicyConfig::KvAware {
-                router_temperature,
-                kv_penalty_host,
-                kv_penalty_external,
-                kv_penalty_disk,
-                static_kv_event_sources,
-                ..
-            } => Ok(PolicyConfig::KvAware {
-                router_temperature,
-                kv_penalty_host,
-                kv_penalty_external,
-                kv_penalty_disk,
-                static_kv_event_sources,
-                kv_index: Some(Box::new(kv_index)),
-            }),
-            _ => Err(ConfigError::ValidationFailed {
-                reason: "--kv-index-config requires --policy kv_aware".to_string(),
-            }),
-        }
-    }
-
-    /// Attach the document only to a `kv_aware` policy, leaving any other
-    /// policy untouched. Used for P/D stage policies, which may legitimately be
-    /// a different policy that needs no placement index.
-    fn with_kv_index_if_aware(
-        policy: PolicyConfig,
-        kv_index: Option<vllm_router_rs::kv_index::KvIndexConfig>,
-    ) -> ConfigResult<PolicyConfig> {
-        match policy {
-            PolicyConfig::KvAware { .. } => Self::with_kv_index(policy, kv_index),
-            other => Ok(other),
-        }
-    }
-
-    /// Attach the document to the P/D stage policies.
-    fn with_kv_index_mode(
-        mode: RoutingMode,
-        kv_index: Option<vllm_router_rs::kv_index::KvIndexConfig>,
-    ) -> ConfigResult<RoutingMode> {
-        let Some(kv_index) = kv_index else {
-            return Ok(mode);
-        };
-        match mode {
-            RoutingMode::VllmPrefillDecode {
-                prefill_urls,
-                decode_urls,
-                prefill_policy,
-                decode_policy,
-                discovery_address,
-            } => Ok(RoutingMode::VllmPrefillDecode {
-                prefill_urls,
-                decode_urls,
-                discovery_address,
-                prefill_policy: prefill_policy
-                    .map(|policy| Self::with_kv_index_if_aware(policy, Some(kv_index.clone())))
-                    .transpose()?,
-                decode_policy: decode_policy
-                    .map(|policy| Self::with_kv_index_if_aware(policy, Some(kv_index)))
-                    .transpose()?,
-            }),
-            other => Ok(other),
-        }
-    }
-
     /// Convert CLI arguments to RouterConfig
     fn to_router_config(
         &self,
@@ -765,11 +644,11 @@ impl CliArgs {
         }
 
         // Placement-index backend (`--kv-index-config` / `--kv-index-backend`).
-        // The document follows the policy: the main one and, in P/D mode, each
-        // stage policy that is itself `kv_aware`.
-        let kv_index = self.load_kv_index_config()?;
-        policy = Self::with_kv_index(policy, kv_index.clone())?;
-        mode = Self::with_kv_index_mode(mode, kv_index)?;
+        let kv_index = vllm_router_rs::kv_index::KvIndexConfig::load(
+            self.kv_index_config.as_deref(),
+            self.kv_index_backend.as_deref(),
+        )?;
+        (policy, mode) = vllm_router_rs::kv_index::apply_kv_index_document(kv_index, policy, mode)?;
 
         // Service discovery configuration
         let discovery = if self.service_discovery {
