@@ -23,6 +23,13 @@ fn default_session_affinity_ttl_secs() -> u64 {
     7200
 }
 
+/// Default maximum wait for downstream SSE queue capacity.
+pub const DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS: u64 = 120;
+
+fn default_sse_forward_stall_timeout_secs() -> u64 {
+    DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS
+}
+
 /// Main router configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouterConfig {
@@ -44,6 +51,9 @@ pub struct RouterConfig {
     /// Opt in to hiding KV placement until a complete authoritative recovery.
     #[serde(default)]
     pub kv_event_strict_recovery: bool,
+    /// Operator-selected publisher for Mooncake Store residency events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mooncake_store_events: Option<String>,
     /// Worker connection mode
     #[serde(default)]
     pub connection_mode: ConnectionMode,
@@ -57,6 +67,9 @@ pub struct RouterConfig {
     pub max_payload_size: usize,
     /// Request timeout in seconds
     pub request_timeout_secs: u64,
+    /// Maximum time a single HTTP SSE frame may wait for downstream queue capacity.
+    #[serde(default = "default_sse_forward_stall_timeout_secs")]
+    pub sse_forward_stall_timeout_secs: u64,
     /// Worker startup timeout in seconds
     pub worker_startup_timeout_secs: u64,
     /// Worker health check interval in seconds
@@ -110,6 +123,12 @@ pub struct RouterConfig {
     /// Idle seconds for [`SessionAffinityMode::Hard`]. Ignored while the mode is off.
     #[serde(default = "default_session_affinity_ttl_secs")]
     pub session_affinity_ttl_secs: u64,
+    /// Deadline, in milliseconds (1-60000), shared by one request's candidate
+    /// HTTP workers to prepare token IDs (`/render` or `/tokenize`) for
+    /// cache-aware and KV-aware selection. A worker that has not answered by
+    /// then has no prepared tokens for that request.
+    #[serde(default = "default_prefix_preparation_timeout_ms")]
+    pub prefix_preparation_timeout_ms: u64,
     /// Health check configuration
     pub health_check: HealthCheckConfig,
     /// Enable Inference Gateway mode (false = proxy mode, true = IGW mode)
@@ -134,6 +153,12 @@ pub struct RouterConfig {
 
 fn default_profile_timeout_secs() -> u64 {
     10
+}
+
+pub const DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS: u64 = 1000;
+
+fn default_prefix_preparation_timeout_ms() -> u64 {
+    DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1424,11 +1449,13 @@ impl Default for RouterConfig {
             pd_kv_event_sources: HashMap::new(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
+            mooncake_store_events: None,
             policy: PolicyConfig::Random,
             host: "127.0.0.1".to_string(),
             port: 3001,
             max_payload_size: 536_870_912, // 512MB
             request_timeout_secs: 1800,    // 30 minutes
+            sse_forward_stall_timeout_secs: DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 600,
             worker_startup_check_interval_secs: 30,
             intra_node_data_parallel_size: 1,
@@ -1451,6 +1478,7 @@ impl Default for RouterConfig {
             kv_aware_session_affinity_ttl_secs: None,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             connection_mode: ConnectionMode::Http,
@@ -1472,6 +1500,11 @@ impl RouterConfig {
             policy,
             ..Default::default()
         }
+    }
+
+    /// Time HTTP workers get to prepare a request's token IDs.
+    pub fn prefix_preparation_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.prefix_preparation_timeout_ms)
     }
 
     /// Validate the configuration
@@ -2323,6 +2356,7 @@ mod tests {
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
+            mooncake_store_events: None,
             policy: PolicyConfig::PowerOfTwo {
                 load_check_interval_secs: 30,
             },
@@ -2330,6 +2364,7 @@ mod tests {
             port: 3000,
             max_payload_size: 1048576,
             request_timeout_secs: 120,
+            sse_forward_stall_timeout_secs: DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 60,
             worker_startup_check_interval_secs: 5,
             intra_node_data_parallel_size: 1,
@@ -2356,6 +2391,7 @@ mod tests {
             kv_aware_session_affinity_ttl_secs: None,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             queue_size: 100,
@@ -2394,6 +2430,7 @@ mod tests {
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
+            mooncake_store_events: None,
             policy: PolicyConfig::CacheAware {
                 cache_threshold: 0.9,
                 balance_abs_threshold: 5,
@@ -2405,6 +2442,7 @@ mod tests {
             port: 3001,
             max_payload_size: 536870912,
             request_timeout_secs: 300,
+            sse_forward_stall_timeout_secs: DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 180,
             worker_startup_check_interval_secs: 15,
             intra_node_data_parallel_size: 1,
@@ -2431,6 +2469,7 @@ mod tests {
             kv_aware_session_affinity_ttl_secs: None,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             queue_size: 100,
@@ -2466,11 +2505,13 @@ mod tests {
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
+            mooncake_store_events: None,
             policy: PolicyConfig::RoundRobin,
             host: "::1".to_string(), // IPv6
             port: 8888,
             max_payload_size: 1024 * 1024 * 512, // 512MB
             request_timeout_secs: 900,
+            sse_forward_stall_timeout_secs: DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 600,
             worker_startup_check_interval_secs: 20,
             intra_node_data_parallel_size: 1,
@@ -2502,6 +2543,7 @@ mod tests {
             kv_aware_session_affinity_ttl_secs: None,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             queue_size: 100,

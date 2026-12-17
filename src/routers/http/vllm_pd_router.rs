@@ -627,18 +627,18 @@ impl VllmPDRouter {
     }
 
     /// Generate a connector-specific transfer ID for correlating prefill and decode legs.
-    /// Returns `None` for connectors that do not use a transfer_id (e.g. NIXL).
     fn generate_transfer_id(&self) -> Option<String> {
         match self.kv_connector {
-            // Mooncake uses the "xfer-<uuid>" format.
-            KvConnector::Mooncake => Some(format!("xfer-{}", Uuid::new_v4())),
+            // NIXL only uses it in push mode, but the mode is unknown until the first
+            // prefill response, so it is always sent.
+            KvConnector::Mooncake | KvConnector::Nixl => Some(format!("xfer-{}", Uuid::new_v4())),
             // MoRI-IO uses the "tx-<uuid-no-dashes>" format to match MoRIIOConstants.TRANSFER_PREFIX.
             KvConnector::MoriIO => Some(format!(
                 "{}-{}",
                 MORIIO_TRANSFER_PREFIX,
                 Uuid::new_v4().simple()
             )),
-            KvConnector::Nixl | KvConnector::MooncakeV2 => None,
+            KvConnector::MooncakeV2 => None,
         }
     }
 
@@ -710,14 +710,20 @@ impl VllmPDRouter {
                     }))
                 }
             }
-            KvConnector::Nixl | KvConnector::MooncakeV2 => Ok(json!({
-                "do_remote_decode": true,
-                "do_remote_prefill": false,
-                "remote_engine_id": serde_json::Value::Null,
-                "remote_block_ids": serde_json::Value::Null,
-                "remote_host": serde_json::Value::Null,
-                "remote_port": serde_json::Value::Null
-            })),
+            KvConnector::Nixl | KvConnector::MooncakeV2 => {
+                let mut params = json!({
+                    "do_remote_decode": true,
+                    "do_remote_prefill": false,
+                    "remote_engine_id": serde_json::Value::Null,
+                    "remote_block_ids": serde_json::Value::Null,
+                    "remote_host": serde_json::Value::Null,
+                    "remote_port": serde_json::Value::Null
+                });
+                if let Some(transfer_id) = transfer_id {
+                    params["transfer_id"] = json!(transfer_id);
+                }
+                Ok(params)
+            }
         }
     }
 
@@ -801,7 +807,11 @@ impl VllmPDRouter {
                     prefill_dp_rank,
                     prefill_response_json,
                 )?;
-                Some(Self::build_nixl_push_decode_params(&identity, request_id?))
+                Some(Self::build_nixl_push_decode_params(
+                    &identity,
+                    request_id?,
+                    transfer_id.unwrap_or(""),
+                ))
             }
         }
     }
@@ -943,7 +953,11 @@ impl VllmPDRouter {
         }))
     }
 
-    fn build_nixl_push_decode_params(identity: &Value, request_id: &str) -> Value {
+    fn build_nixl_push_decode_params(
+        identity: &Value,
+        request_id: &str,
+        transfer_id: &str,
+    ) -> Value {
         json!({
             "do_remote_prefill": true,
             "do_remote_decode": false,
@@ -952,6 +966,7 @@ impl VllmPDRouter {
             "remote_port": identity.get("remote_port").cloned().unwrap_or(Value::Null),
             "tp_size": identity.get("tp_size").cloned().unwrap_or_else(|| json!(1)),
             "remote_request_id": request_id,
+            "transfer_id": transfer_id,
         })
     }
 
@@ -1940,17 +1955,17 @@ impl VllmPDRouter {
         let policy = self.policy_registry.get_prefill_policy();
         // Discovery builds a new worker object every turn, so its local load
         // counter starts at zero. Sample the shared prefill occupancy that
-        // `admit_bound` already charges, and hand `least_load` that view.
-        // Other policies keep the worker the caller passed.
-        let sampled = (policy.name() == "least_load").then(|| {
-            let loads = self.pd_router.pd_load.prefill_loads(workers);
-            workers
-                .iter()
-                .zip(loads)
-                .map(|(worker, load)| super::pd_router::with_sampled_load(worker.clone(), load))
-                .collect::<Vec<_>>()
-        });
-        let workers = sampled.as_deref().unwrap_or(workers);
+        // `admit_bound` already charges, and hand the policy that view. Static
+        // workers already report the same count. It is a read, not a
+        // reservation: two concurrent turns can see the same load before either
+        // is charged. The unit is request count; unlike `select_stage`, Program
+        // does not rank kv_aware prefill by tokens.
+        let loads = self.pd_router.pd_load.prefill_loads(workers);
+        let projected = workers
+            .iter()
+            .zip(loads)
+            .map(|(worker, load)| super::pd_router::with_sampled_load(worker.clone(), load))
+            .collect::<Vec<_>>();
         let request_text = if policy.needs_cache_routing_key() {
             Some(crate::protocols::spec::cache_routing::for_route(
                 request, path,
@@ -1968,8 +1983,12 @@ impl VllmPDRouter {
         // the same "no feasible P" 503 as an empty pool instead of panicking the
         // request task.
         policy
-            .select_worker_with_headers(workers, request_text.as_deref(), policy_headers.as_ref())
-            .filter(|index| *index < workers.len())
+            .select_worker_with_headers(
+                &projected,
+                request_text.as_deref(),
+                policy_headers.as_ref(),
+            )
+            .filter(|index| *index < projected.len())
     }
 
     /// Recheck the bound endpoints after a capacity wait: an expired
@@ -2585,7 +2604,7 @@ impl VllmPDRouter {
             prefill_request["stop_token_ids"] = json!([]);
         }
 
-        // Generate a connector-specific transfer_id (None for NIXL)
+        // Generate a connector-specific transfer_id
         let transfer_id = self.generate_transfer_id();
 
         // Add kv_transfer_params for KV connector support at top level
@@ -2924,7 +2943,11 @@ impl VllmPDRouter {
         if commit.is_none() && matches!(self.kv_connector, KvConnector::Nixl) {
             if let Some(identity) = self.get_nixl_push_identity(&prefill_base_url, prefill_dp_rank)
             {
-                let decode_params = Self::build_nixl_push_decode_params(&identity, &request_id);
+                let decode_params = Self::build_nixl_push_decode_params(
+                    &identity,
+                    &request_id,
+                    transfer_id.as_deref().unwrap_or(""),
+                );
                 return self
                     .process_grpc_concurrent(
                         prepared,
@@ -4958,7 +4981,11 @@ mod tests {
             super::super::pd_kv_state::PdKvState::start(
                 reqwest::Client::new(),
                 None,
+                std::time::Duration::from_millis(
+                    crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
+                ),
                 HashMap::new(),
+                None,
                 router.kv_connector,
                 HashMap::new(),
                 router.pd_router.worker_registry.clone(),
@@ -6984,6 +7011,194 @@ mod tests {
         }
     }
 
+    async fn cache_aware_router() -> VllmPDRouter {
+        use crate::policies::{CacheAwareConfig, CacheAwarePolicy};
+
+        let ctx = Arc::new(
+            crate::server::AppContext::new(
+                crate::config::RouterConfig::default(),
+                reqwest::Client::new(),
+                64,
+                None,
+                vec![],
+            )
+            .unwrap(),
+        );
+        ctx.policy_registry
+            .set_prefill_policy(Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+                balance_abs_threshold: 32,
+                eviction_interval_secs: 0,
+                ..Default::default()
+            })));
+        VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap()
+    }
+
+    async fn discovered_cache_aware_router() -> VllmPDRouter {
+        let mut router = cache_aware_router().await;
+        router.use_discovery = true;
+        for (role, service) in [
+            ("prefill", ServiceType::Prefill),
+            ("decode", ServiceType::Decode),
+        ] {
+            for i in 0..2 {
+                router.service_registry.register_service(
+                    format!("{role}-{i}:8000"),
+                    format!("tcp://{role}-{i}:5557"),
+                    service.clone(),
+                );
+            }
+        }
+        router
+    }
+
+    // Guard for the native admission path fixed by #386.
+    #[tokio::test]
+    async fn test_discovery_admission_keeps_prefix_affinity_and_sees_load() {
+        let router = discovered_cache_aware_router().await;
+        // Token ids skip the worker /tokenize round trip.
+        let request = json!({"model": "m", "prompt": (1..=256).collect::<Vec<u32>>()});
+
+        let mut picked = std::collections::HashSet::new();
+        for _ in 0..20 {
+            let pair = router
+                .admit_discovered_pair(&request, "/v1/completions", None)
+                .await
+                .unwrap();
+            picked.insert(pair.prefill.url().to_owned());
+        }
+        assert_eq!(picked.len(), 1, "one prompt spread over {picked:?}");
+
+        let mut held = Vec::new();
+        for _ in 0..40 {
+            held.push(
+                router
+                    .admit_discovered_pair(&request, "/v1/completions", None)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let used: std::collections::HashSet<_> = held
+            .iter()
+            .map(|pair| pair.prefill.url().to_owned())
+            .collect();
+        assert_eq!(used.len(), 2, "outstanding load never spilled: {used:?}");
+        drop(held);
+        assert!(router.pd_router.pd_load.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_discovery_program_prefill_keeps_cache_affinity() {
+        let router = discovered_cache_aware_router().await;
+        let request =
+            json!({"model": "m", "prompt": "the same long shared system prompt ".repeat(8)});
+
+        let mut picked = std::collections::HashSet::new();
+        for _ in 0..20 {
+            let candidates = router.program_prefill_candidates().unwrap();
+            let (_, worker) = router
+                .select_program_prefill(&candidates, &request, "/v1/completions", None)
+                .unwrap();
+            picked.insert(worker.url().to_owned());
+        }
+        assert_eq!(picked.len(), 1, "one prompt spread over {picked:?}");
+    }
+
+    #[tokio::test]
+    async fn test_discovery_program_prefill_sees_admitted_load() {
+        let router = discovered_cache_aware_router().await;
+        let request =
+            json!({"model": "m", "prompt": "the same long shared system prompt ".repeat(8)});
+        let pick = || {
+            let candidates = router.program_prefill_candidates().unwrap();
+            router
+                .select_program_prefill(&candidates, &request, "/v1/completions", None)
+                .unwrap()
+                .1
+        };
+
+        let busy = pick();
+        let decode = router
+            .live_decode_candidates(DecodePoolSource::Discovery)
+            .remove(0);
+        let held: Vec<_> = (0..40)
+            .map(|_| {
+                router
+                    .pd_router
+                    .pd_load
+                    .admit_bound(busy.clone(), decode.clone())
+            })
+            .collect();
+        for _ in 0..20 {
+            assert_ne!(pick().url(), busy.url());
+        }
+        drop(held);
+    }
+
+    // Static pools charge pd_load and the worker counter together, so the
+    // projected load is the count the policy already saw.
+    #[tokio::test]
+    async fn test_static_program_prefill_load_matches_worker_counter() {
+        let router = cache_aware_router().await;
+        let prefills: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://prefill-{i}:8000"),
+                    WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://decode-0:8000".to_string(),
+            WorkerType::Decode,
+        ));
+        for worker in &prefills {
+            router.pd_router.worker_registry.register(worker.clone());
+        }
+        router.pd_router.worker_registry.register(decode.clone());
+        router
+            .policy_registry
+            .get_prefill_policy()
+            .init_workers(&prefills);
+        let request =
+            json!({"model": "m", "prompt": "the same long shared system prompt ".repeat(8)});
+        let pick = || {
+            let candidates = router.program_prefill_candidates().unwrap();
+            router
+                .select_program_prefill(&candidates, &request, "/v1/completions", None)
+                .unwrap()
+                .1
+        };
+        let counter_and_ledger = || {
+            let workers = router.pd_router.worker_registry.get_prefill_workers();
+            let ledger = router.pd_router.pd_load.prefill_loads(&workers);
+            workers
+                .iter()
+                .map(|worker| worker.load())
+                .zip(ledger)
+                .collect::<Vec<_>>()
+        };
+
+        let busy = pick();
+        let held: Vec<_> = (0..40)
+            .map(|_| {
+                router
+                    .pd_router
+                    .pd_load
+                    .admit_bound(busy.clone(), decode.clone())
+            })
+            .collect();
+        let loads = counter_and_ledger();
+        assert!(loads.iter().all(|(counter, ledger)| counter == ledger));
+        assert!(loads.contains(&(40, 40)));
+        for _ in 0..20 {
+            assert_ne!(pick().url(), busy.url());
+        }
+        drop(held);
+        assert!(counter_and_ledger().iter().all(|&loads| loads == (0, 0)));
+    }
+
     #[test]
     fn test_discovery_health_requires_prefill_and_decode_workers() {
         assert!(!discovery_is_ready(0, 0));
@@ -8015,13 +8230,129 @@ mod tests {
         assert_eq!(MORIIO_TRANSFER_PREFIX, "tx");
     }
 
-    #[test]
-    fn test_kv_transfer_params_nixl_has_no_transfer_id_or_remote_dp_size() {
-        // NIXL prefill params must not carry transfer_id or remote_dp_size.
-        use crate::config::KvConnector;
-        // Verify the KvConnector::Nixl variant exists and is the default.
-        let connector = KvConnector::default();
-        assert_eq!(connector, KvConnector::Nixl);
+    // --- NIXL transfer_id tests ---
+
+    async fn nixl_router() -> VllmPDRouter {
+        let config = crate::config::RouterConfig {
+            kv_connector: KvConnector::Nixl,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
+                .unwrap(),
+        );
+        VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap()
+    }
+
+    fn nixl_prefill_worker() -> Arc<dyn Worker> {
+        Arc::new(BasicWorker::new(
+            "http://prefill:8000".to_string(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ))
+    }
+
+    fn nixl_push_prefill_response() -> Value {
+        json!({
+            "kv_transfer_params": {
+                "do_remote_prefill": true,
+                "do_remote_decode": false,
+                "remote_engine_id": "prefill-engine",
+                "remote_request_id": "cmpl-abc-0-1234abcd",
+                "remote_host": "10.0.0.1",
+                "remote_port": 5600,
+                "tp_size": 2,
+                "transfer_mode": "push",
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn test_nixl_push_kv_params_carry_given_transfer_id() {
+        let router = nixl_router().await;
+        let transfer_id = router.generate_transfer_id();
+
+        let prefill_params = router
+            .build_prefill_kv_transfer_params(transfer_id.as_deref(), None, None, None)
+            .unwrap();
+        let decode_params = router
+            .build_decode_kv_transfer_params(
+                nixl_prefill_worker().as_ref(),
+                Some(&nixl_push_prefill_response()),
+                transfer_id.as_deref(),
+                Some("router-request-id"),
+            )
+            .unwrap();
+
+        assert_eq!(prefill_params["transfer_id"], transfer_id.unwrap());
+        assert_eq!(decode_params["transfer_id"], prefill_params["transfer_id"]);
+        assert_eq!(decode_params["remote_request_id"], "router-request-id");
+        assert_eq!(decode_params["remote_engine_id"], "prefill-engine");
+    }
+
+    #[tokio::test]
+    async fn test_nixl_concurrent_push_sends_same_transfer_id_to_prefill_and_decode() {
+        let router = nixl_router().await;
+        let prefill = nixl_prefill_worker();
+        let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://decode:8000".to_string(),
+            WorkerType::Decode,
+        ));
+        router.maybe_cache_nixl_push_identity(
+            prefill.base_url(),
+            prefill.dp_rank(),
+            &nixl_push_prefill_response(),
+        );
+
+        let (prefill_a, decode_a, _) = router
+            .try_build_concurrent_requests(
+                &json!({"prompt": "hi"}),
+                &prefill,
+                &decode,
+                "/v1/completions",
+            )
+            .await
+            .unwrap();
+        let (prefill_b, _, _) = router
+            .try_build_concurrent_requests(
+                &json!({"prompt": "hi"}),
+                &prefill,
+                &decode,
+                "/v1/completions",
+            )
+            .await
+            .unwrap();
+
+        let transfer_id = &prefill_a["kv_transfer_params"]["transfer_id"];
+        assert!(transfer_id.as_str().is_some_and(|id| !id.is_empty()));
+        assert_eq!(&decode_a["kv_transfer_params"]["transfer_id"], transfer_id);
+        assert_ne!(&prefill_b["kv_transfer_params"]["transfer_id"], transfer_id);
+    }
+
+    #[tokio::test]
+    async fn test_nixl_pull_decode_params_are_forwarded_unchanged() {
+        let router = nixl_router().await;
+        let pull_kvt = json!({
+            "do_remote_prefill": true,
+            "do_remote_decode": false,
+            "remote_engine_id": "prefill-engine",
+            "remote_request_id": "cmpl-abc-0-1234abcd",
+            "remote_block_ids": [[1, 2]],
+            "remote_host": "10.0.0.1",
+            "remote_port": 5600,
+            "tp_size": 2,
+        });
+        let decode_params = router
+            .build_decode_kv_transfer_params(
+                nixl_prefill_worker().as_ref(),
+                Some(&json!({ "kv_transfer_params": pull_kvt.clone() })),
+                Some("xfer-unused"),
+                Some("router-request-id"),
+            )
+            .unwrap();
+
+        assert_eq!(decode_params, pull_kvt);
     }
 
     #[tokio::test]

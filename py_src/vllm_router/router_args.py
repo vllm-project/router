@@ -109,6 +109,14 @@ class RouterArgs:
     cb_timeout_duration_secs: int = 60
     cb_window_duration_secs: int = 120
     disable_circuit_breaker: bool = False
+    # Preserve the upstream positional binding for the prefix preparation timeout.
+    prefix_preparation_timeout_ms: int = 1000
+    # listen(2) backlog of the client-facing socket (kernel caps it at net.core.somaxconn).
+    # Appended for the same positional-binding reason as above.
+    listen_backlog: int = 128
+    mooncake_store_events: Optional[str] = None
+    # Maximum wait for a frame to enter the Rust router's downstream SSE queue.
+    sse_forward_stall_timeout_secs: int = 120
     grpc_worker_metrics_port: Optional[int] = None
 
     @staticmethod
@@ -273,6 +281,15 @@ class RouterArgs:
             help="Idle seconds before a hard session pin is forgotten (1-31536000).",
         )
         parser.add_argument(
+            f"--{prefix}prefix-preparation-timeout-ms",
+            type=int,
+            default=RouterArgs.prefix_preparation_timeout_ms,
+            help="Deadline in milliseconds (1-60000, default 1000) shared by one "
+            "request's candidate HTTP workers to prepare token IDs (/render or "
+            "/tokenize), used by cache_aware and kv_aware. A worker that has not "
+            "answered by then has no prepared tokens for that request.",
+        )
+        parser.add_argument(
             f"--{prefix}kv-event-source",
             action="append",
             default=[],
@@ -302,6 +319,11 @@ class RouterArgs:
             f"--{prefix}kv-hybrid-layout",
             type=str,
             help="KV cache layout JSON keyed by worker URL.",
+        )
+        parser.add_argument(
+            f"--{prefix}mooncake-store-events",
+            type=str,
+            help="Mooncake Store event publisher for KV-aware routing.",
         )
         parser.add_argument(
             f"--{prefix}kv-event-topic",
@@ -541,6 +563,18 @@ class RouterArgs:
             default=RouterArgs.request_timeout_secs,
             help="Request timeout in seconds",
         )
+        parser.add_argument(
+            f"--{prefix}listen-backlog",
+            type=int,
+            default=RouterArgs.listen_backlog,
+            help="listen(2) backlog of the client-facing socket: how many completed connections can wait to be accepted. The kernel caps it at net.core.somaxconn. Raise it for clients that open many connections at once",
+        )
+        parser.add_argument(
+            f"--{prefix}sse-forward-stall-timeout-secs",
+            type=int,
+            default=RouterArgs.sse_forward_stall_timeout_secs,
+            help="Maximum time in seconds for an SSE frame to wait for downstream queue capacity",
+        )
         # Retry configuration
         parser.add_argument(
             f"--{prefix}retry-max-retries",
@@ -706,6 +740,11 @@ class RouterArgs:
         return cls(**args_dict)
 
     def _validate_router_args(self):
+        if not 1 <= self.listen_backlog <= 2**31 - 1:
+            raise ValueError("listen_backlog must be between 1 and 2147483647")
+        if self.sse_forward_stall_timeout_secs <= 0:
+            raise ValueError("sse_forward_stall_timeout_secs must be > 0")
+
         if self.kv_aware_session_affinity_ttl_secs is not None and not (
             1 <= self.kv_aware_session_affinity_ttl_secs <= 31_536_000
         ):
@@ -716,6 +755,11 @@ class RouterArgs:
             1 <= self.session_affinity_ttl_secs <= 31_536_000
         ):
             raise ValueError("session_affinity_ttl_secs must be between 1 and 31536000")
+
+        if not 1 <= self.prefix_preparation_timeout_ms <= 60_000:
+            raise ValueError(
+                "prefix_preparation_timeout_ms must be between 1 and 60000"
+            )
 
         if self.wasm_middleware_sha256 and not self.wasm_middleware:
             raise ValueError("wasm_middleware_sha256 requires wasm_middleware")
