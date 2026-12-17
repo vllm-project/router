@@ -13,6 +13,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex,
 };
+use std::time::Duration;
+use tokio::time::{sleep, timeout};
 use vllm_router_rs::{
     config::{ConfigValidator, PolicyConfig, RouterConfig, RoutingMode},
     core::Worker,
@@ -502,9 +504,13 @@ fn scrape_warm_remote_outcomes_through_http_router() {
             .unwrap()
             .error_for_status()
             .unwrap();
-        while warm_remote_total(&handle.render(), "invalidated") < 1.0 {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        timeout(Duration::from_secs(5), async {
+            while warm_remote_total(&handle.render(), "invalidated") < 1.0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("removing the decode worker did not invalidate the warm candidate");
         assert_eq!(warm_remote_total(&handle.render(), "invalidated"), 1.0);
     });
 }
@@ -512,39 +518,6 @@ fn scrape_warm_remote_outcomes_through_http_router() {
 #[test]
 fn warm_remote_decode_dispatch_ends_at_headers() {
     run_with_metrics_recorder(|handle| async move {
-        let wait_headers_done = |expected_count: f64| {
-            let handle = handle.clone();
-            async move {
-                loop {
-                    let scrape = handle.render();
-                    if metric_sample(
-                        &scrape,
-                        "vllm_router_stage_duration_seconds_count{stage=\"decode_dispatch\"}",
-                    ) >= expected_count
-                    {
-                        assert_eq!(
-                            metric_sample(
-                                &scrape,
-                                "vllm_router_stage_requests{stage=\"decode_dispatch\"}",
-                            ),
-                            0.0,
-                            "decode_dispatch remained active inside gate_response: {scrape}"
-                        );
-                        assert_eq!(
-                            metric_sample(
-                                &scrape,
-                                "vllm_router_active_requests{model=\"unknown\"}",
-                            ),
-                            1.0,
-                            "request must still be active inside gate_response: {scrape}"
-                        );
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-                }
-            }
-        };
-
         let client = reqwest::Client::new();
         let p = engine(true, false, false).await;
         let d = engine(false, false, false).await;
@@ -557,55 +530,76 @@ fn warm_remote_decode_dispatch_ends_at_headers() {
         );
         let (_, api) = serve_http_router(cfg, &client).await;
 
-        // Primary turn: hold Decode body inside gate_response and confirm decode_dispatch ended.
         let (gate_tx, mut gate_rx) = tokio::sync::mpsc::unbounded_channel();
         *d.state.body_gate.lock().unwrap() = Some(gate_tx);
-        let turn1 = tokio::spawn({
-            let (client, api) = (client.clone(), api.clone());
-            async move {
-                post_completion(
-                    &client,
-                    &api,
-                    completion_body("task", &[1, 2, 3], true, false),
-                )
-                .await
-                .bytes()
-                .await
-                .unwrap()
-            }
-        });
-        let release = gate_rx.recv().await.unwrap();
-        *d.state.body_gate.lock().unwrap() = None;
-        wait_headers_done(1.0).await;
-        let _ = release.send(());
-        turn1.await.unwrap();
+        let mut count = 0;
+        for (prompt, reject_local, attempts) in [
+            (vec![1, 2, 3], false, &["primary"][..]),
+            (
+                next_prompt(),
+                true,
+                &["local rejection", "cold fallback"][..],
+            ),
+        ] {
+            d.state.fail_local.store(reject_local, Ordering::SeqCst);
+            let turn = tokio::spawn({
+                let (client, api) = (client.clone(), api.clone());
+                async move {
+                    let body = completion_body("task", &prompt, true, reject_local);
+                    post_completion(&client, &api, body)
+                        .await
+                        .bytes()
+                        .await
+                        .unwrap()
+                }
+            });
 
-        // Cold fallback after local-append rejection: both Decode attempts end at headers.
-        d.state.fail_local.store(true, Ordering::SeqCst);
-        let (gate_tx2, mut gate_rx2) = tokio::sync::mpsc::unbounded_channel();
-        *d.state.body_gate.lock().unwrap() = Some(gate_tx2);
-        let turn2 = tokio::spawn({
-            let (client, api) = (client.clone(), api.clone());
-            async move {
-                post_completion(
-                    &client,
-                    &api,
-                    completion_body("task", &next_prompt(), true, true),
-                )
+            for attempt in attempts {
+                count += 1;
+                // Hold this body until the router has observed the decode headers.
+                let release = timeout(Duration::from_secs(3), gate_rx.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("{attempt}: timed out waiting for decode body gate"))
+                    .expect("decode body gate closed");
+                let scrape = timeout(Duration::from_secs(3), async {
+                    loop {
+                        let scrape = handle.render();
+                        if metric_sample(
+                            &scrape,
+                            r#"vllm_router_stage_duration_seconds_count{stage="decode_dispatch"}"#,
+                        ) >= f64::from(count)
+                        {
+                            break scrape;
+                        }
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
                 .await
-                .bytes()
-                .await
-                .unwrap()
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{attempt}: decode_dispatch did not end at headers (expected {count}): {}",
+                        handle.render()
+                    )
+                });
+                assert_eq!(
+                    metric_sample(
+                        &scrape,
+                        r#"vllm_router_stage_requests{stage="decode_dispatch"}"#
+                    ),
+                    0.0,
+                    "{attempt}: decode_dispatch still active: {scrape}"
+                );
+                assert_eq!(
+                    metric_sample(&scrape, r#"vllm_router_active_requests{model="unknown"}"#),
+                    1.0,
+                    "{attempt}: request ended before body: {scrape}"
+                );
+                release
+                    .send(())
+                    .expect("decode body dropped before release");
             }
-        });
-        let release_local = gate_rx2.recv().await.unwrap();
-        wait_headers_done(2.0).await;
-        let _ = release_local.send(());
-        let release_fallback = gate_rx2.recv().await.unwrap();
-        *d.state.body_gate.lock().unwrap() = None;
-        wait_headers_done(3.0).await;
-        let _ = release_fallback.send(());
-        turn2.await.unwrap();
+            turn.await.unwrap();
+        }
     });
 }
 #[tokio::test]

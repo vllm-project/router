@@ -246,9 +246,7 @@ pub(super) struct SseUsageStripper {
 }
 
 impl SseUsageStripper {
-    /// Classifies a non-blank SSE line with the shared `classify_terminal_usage_frame`
-    /// predicate so stripping and metrics observation agree on every frame shape.
-    /// Returns `true` when the line is a usage-only frame that should be stripped.
+    /// Hide injected usage from the client, even when it can't supply final token counts.
     fn process_line(&mut self, line: &[u8]) -> bool {
         use super::response_metrics::{classify_terminal_usage_frame, TerminalUsageFrame};
 
@@ -268,13 +266,16 @@ impl SseUsageStripper {
                         self.usage_candidate = None;
                         self.stripped_usage = None;
                     }
-                    TerminalUsageFrame::Ignore => {
+                    TerminalUsageFrame::StripOnly | TerminalUsageFrame::Ignore => {
                         self.usage_candidate = None;
                     }
                 }
             }
         }
-        matches!(frame, Some(TerminalUsageFrame::UsageOnly(_)))
+        matches!(
+            frame,
+            Some(TerminalUsageFrame::UsageOnly(_) | TerminalUsageFrame::StripOnly)
+        )
     }
 
     pub(super) fn push(&mut self, chunk: &[u8]) -> Result<Option<Bytes>, &'static str> {
@@ -583,14 +584,23 @@ mod tests {
             .unwrap();
         assert_eq!(stripper.stripped_usage(), Some((Some(4), None)));
 
-        // Absent `choices` is ignored by classify_terminal_usage_frame and must not be stripped.
-        let mut absent_choices = SseUsageStripper::default();
-        let non_standard = b"data: {\"usage\":{\"prompt_tokens\":5}}\n\n";
-        assert_eq!(
-            absent_choices.push(non_standard).unwrap().as_deref(),
-            Some(&non_standard[..])
-        );
-        assert_eq!(absent_choices.stripped_usage(), None);
+        // Suppress injected usage even without choices, but don't count it as final.
+        for frame in [
+            &b"data: {\"usage\":{\"prompt_tokens\":5}}"[..],
+            &b"data: {\"choices\":[],\"usage\":{\"total_tokens\":5}}"[..],
+        ] {
+            for suffix in [b"".as_slice(), b"\n\n"] {
+                let mut hidden = SseUsageStripper::default();
+                assert!(hidden.push(&frame[..8]).unwrap().is_none());
+                let tail = [&frame[8..], suffix].concat();
+                assert_eq!(
+                    hidden.push(&tail).unwrap().unwrap_or_default().trim_ascii(),
+                    b""
+                );
+                assert!(hidden.finish().is_none());
+                assert_eq!(hidden.stripped_usage(), None);
+            }
+        }
 
         // finish() promotes a pending usage-only line at EOF with or without a trailing newline.
         for tail in [

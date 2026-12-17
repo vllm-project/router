@@ -17,6 +17,8 @@ pub(super) type Usage = (Option<u64>, Option<u64>);
 pub(super) enum TerminalUsageFrame {
     /// Non-error frame with `choices: []` and parseable `usage`.
     UsageOnly(Usage),
+    /// Hide injected usage as before, even if it lacks the shape required for metrics.
+    StripOnly,
     /// Non-error frame with non-empty `choices`, invalidating any earlier usage snapshot.
     NonEmptyChoices,
     /// Error, metadata, or non-usage frame.
@@ -27,13 +29,17 @@ pub(super) fn classify_terminal_usage_frame(value: &Value) -> TerminalUsageFrame
     if is_error(value) {
         return TerminalUsageFrame::Ignore;
     }
-    match choices(value) {
-        Some([]) => match value.get("usage").and_then(usage) {
-            Some(usage) => TerminalUsageFrame::UsageOnly(usage),
-            None => TerminalUsageFrame::Ignore,
-        },
-        Some(_) => TerminalUsageFrame::NonEmptyChoices,
-        None => TerminalUsageFrame::Ignore,
+    let choices = choices(value);
+    if choices.is_some_and(|items| !items.is_empty()) {
+        return TerminalUsageFrame::NonEmptyChoices;
+    }
+    let Some(raw) = value.get("usage").filter(|u| !u.is_null()) else {
+        return TerminalUsageFrame::Ignore;
+    };
+    // Only an explicit empty choices array identifies a final usage snapshot.
+    match choices.and_then(|_| usage(raw)) {
+        Some(tokens) => TerminalUsageFrame::UsageOnly(tokens),
+        None => TerminalUsageFrame::StripOnly,
     }
 }
 
@@ -327,7 +333,7 @@ impl Sse {
         match classify_terminal_usage_frame(&value) {
             TerminalUsageFrame::UsageOnly(usage) => self.usage = Some(usage),
             TerminalUsageFrame::NonEmptyChoices => self.usage = None,
-            TerminalUsageFrame::Ignore => {}
+            TerminalUsageFrame::StripOnly | TerminalUsageFrame::Ignore => {}
         }
         let Some(choices) = choices else {
             return false;
@@ -561,7 +567,7 @@ mod tests {
         );
         assert_eq!(
             classify_terminal_usage_frame(&json!({"usage": {"prompt_tokens": 7}})),
-            TerminalUsageFrame::Ignore
+            TerminalUsageFrame::StripOnly
         );
     }
 

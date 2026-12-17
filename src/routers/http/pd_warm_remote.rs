@@ -1864,6 +1864,8 @@ mod tests {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         metrics::with_local_recorder(&recorder, || {
             runtime.record_warm_feedback(None, "p");
+            runtime.record_warm_feedback(Some(&Value::Null), "p");
+            runtime.record_warm_feedback(Some(&json!({"external_cached_tokens": "3"})), "p");
             runtime.record_warm_feedback(Some(&json!({"local_cached_tokens": 4})), "p");
             runtime.record_warm_feedback(Some(&json!({"external_cached_tokens": 0})), "p");
             runtime.record_warm_feedback(Some(&json!({"external_cached_tokens": 3})), "p");
@@ -1872,7 +1874,7 @@ mod tests {
         assert!(
             scrape
                 .lines()
-                .any(|line| line == r#"vllm_router_warm_remote_total{result="miss"} 2"#),
+                .any(|line| line == r#"vllm_router_warm_remote_total{result="miss"} 4"#),
             "{scrape}"
         );
         assert!(
