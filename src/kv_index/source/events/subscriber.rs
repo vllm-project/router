@@ -19,6 +19,43 @@ use crate::metrics::RouterMetrics;
 const END_SEQ: i64 = -1;
 const MAX_REPLAY_FAILURES: u32 = 3;
 const REPLAY_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest the live loop keeps its runtime worker during a sustained burst.
+const MAX_HOLD: Duration = Duration::from_millis(1);
+
+/// Paces the live loop when a sustained publisher never returns EAGAIN.
+/// Tokio's coop budget yields after about 128 frames, which batches cheap
+/// frames, but 128 large batches with their index updates can hold a worker
+/// for tens of milliseconds. The MAX_HOLD cap yields earlier by wall time.
+struct HoldPacer {
+    since: std::time::Instant,
+}
+
+impl HoldPacer {
+    fn new() -> Self {
+        Self {
+            since: std::time::Instant::now(),
+        }
+    }
+
+    /// The task just waited, so a new hold starts.
+    fn reset(&mut self) {
+        self.since = std::time::Instant::now();
+    }
+
+    async fn frame_applied(&mut self) {
+        if self.since.elapsed() >= MAX_HOLD {
+            tokio::task::yield_now().await;
+        } else {
+            // Without budget left, consume_budget yields.
+            let yields = !tokio::task::coop::has_budget_remaining();
+            tokio::task::coop::consume_budget().await;
+            if !yields {
+                return;
+            }
+        }
+        self.reset();
+    }
+}
 
 struct ReplayProgress {
     applied_seq: i64,
@@ -426,6 +463,7 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
             let mut watermarks = ReplayWatermarks::default();
             let mut replay_failures = 0;
             let mut monitor_error = None;
+            let mut pacer = HoldPacer::new();
 
             'live: loop {
                 if is_shutdown(&mut shutdown_rx) || !subscriber.active() {
@@ -812,9 +850,9 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
                             check_live_duplicates = false;
                             live_events.clear_fingerprints(topic.as_bytes());
                             debug!(source = %source_id, rank = dp_rank, seq, "kv_index live sequence advanced");
-                            // A sustained publisher starves EAGAIN; yield so this task
-                            // can't monopolize the runtime worker.
-                            tokio::task::yield_now().await;
+                            // A sustained publisher starves EAGAIN; the pacer yields so
+                            // this task can't monopolize the runtime worker.
+                            pacer.frame_applied().await;
                         }
                         Err(zmq::Error::EAGAIN) => {
                             tokio::select! {
@@ -834,6 +872,7 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
                                 // Preserve timely lease checks even without incoming messages.
                                 _ = tokio::time::sleep(Duration::from_millis(10)) => {}
                             }
+                            pacer.reset();
                         }
                         Err(e) => {
                             warn!("kv_index sub {} recv: {}", source_id, e);

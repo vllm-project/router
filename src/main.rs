@@ -1,5 +1,8 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+#[cfg(debug_assertions)]
+mod debug_pause;
+
 use clap::{ArgAction, Parser, ValueEnum};
 use std::collections::HashMap;
 use vllm_router_rs::config::{
@@ -221,6 +224,12 @@ struct CliArgs {
     /// 1..=31536000 by config validation, only when `--session-affinity hard`.
     #[arg(long, default_value_t = 7200)]
     session_affinity_ttl_secs: u64,
+    /// Deadline in milliseconds (1-60000) shared by one request's candidate
+    /// HTTP workers to prepare token IDs (/render or /tokenize), used by
+    /// cache_aware and kv_aware. A worker that has not answered by then has no
+    /// prepared tokens for that request.
+    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=60_000))]
+    prefix_preparation_timeout_ms: u64,
     /// Static KV event publishers for regular kv_aware workers.
     #[arg(long = "kv-event-source", action = ArgAction::Append, value_name = "WORKER_URL=ENDPOINT[,ENDPOINT...]")]
     kv_event_source: Vec<String>,
@@ -242,6 +251,9 @@ struct CliArgs {
     /// KV cache layouts for colocated or P/D workers, keyed by worker URL.
     #[arg(long)]
     kv_hybrid_layout: Option<std::path::PathBuf>,
+    /// Mooncake Store event publisher for KV-aware routing.
+    #[arg(long)]
+    mooncake_store_events: Option<String>,
     /// Transfer credit for host-resident KV blocks.
     #[arg(long, default_value_t = 0.8)]
     kv_penalty_host: f64,
@@ -351,11 +363,21 @@ struct CliArgs {
     #[arg(long, default_value_t = 1800)]
     request_timeout_secs: u64,
 
+    /// Maximum time in seconds for an SSE frame to wait for downstream queue capacity
+    #[arg(long, default_value_t = vllm_router_rs::config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS)]
+    sse_forward_stall_timeout_secs: u64,
+
     /// Idle timeout in seconds for pooled backend HTTP connections. Should be
     /// lower than the backend's keep-alive timeout (vLLM defaults to 5s); 0
     /// disables connection reuse entirely
     #[arg(long, default_value_t = vllm_router_rs::server::DEFAULT_POOL_IDLE_TIMEOUT_SECS)]
     pool_idle_timeout_secs: u64,
+
+    /// `listen(2)` backlog of the client-facing socket: how many completed
+    /// connections can wait to be accepted. The kernel caps it at
+    /// net.core.somaxconn. Raise it for clients that open many connections at once
+    #[arg(long, default_value_t = vllm_router_rs::server::DEFAULT_LISTEN_BACKLOG, value_parser = clap::value_parser!(u32).range(1..=2_147_483_647))]
+    listen_backlog: u32,
 
     /// Maximum number of concurrent requests allowed
     #[arg(long, default_value_t = 32768)]
@@ -667,12 +689,14 @@ impl CliArgs {
             pd_kv_event_sources: kv_sources.pd,
             pd_worker_pairs: vllm_router_rs::config::parse_pd_worker_pairs(&self.pd_pair)?,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
+            mooncake_store_events: self.mooncake_store_events.clone(),
             policy,
             connection_mode,
             host: self.host.clone(),
             port: self.port,
             max_payload_size: self.max_payload_size,
             request_timeout_secs: self.request_timeout_secs,
+            sse_forward_stall_timeout_secs: self.sse_forward_stall_timeout_secs,
             worker_startup_timeout_secs: self.worker_startup_timeout_secs,
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
@@ -712,6 +736,7 @@ impl CliArgs {
                 _ => vllm_router_rs::config::SessionAffinityMode::Off,
             },
             session_affinity_ttl_secs: self.session_affinity_ttl_secs,
+            prefix_preparation_timeout_ms: self.prefix_preparation_timeout_ms,
             health_check: HealthCheckConfig {
                 failure_threshold: self.health_failure_threshold,
                 success_threshold: self.health_success_threshold,
@@ -772,6 +797,7 @@ impl CliArgs {
             prometheus_config,
             request_timeout_secs: self.request_timeout_secs,
             pool_idle_timeout_secs: self.pool_idle_timeout_secs,
+            listen_backlog: self.listen_backlog,
             request_id_headers: if self.request_id_headers.is_empty() {
                 None
             } else {
@@ -795,6 +821,8 @@ impl CliArgs {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(debug_assertions)]
+    debug_pause::retain_symbols();
     dotenvy::dotenv().ok();
     println!("DEBUG: Main function started");
 
@@ -895,6 +923,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cli_listen_backlog_default_and_range() {
+        let parse = |extra: &[&str]| {
+            let mut cli = vec!["vllm-router"];
+            cli.extend_from_slice(extra);
+            CliArgs::try_parse_from(cli)
+        };
+        assert_eq!(
+            parse(&[]).unwrap().listen_backlog,
+            vllm_router_rs::server::DEFAULT_LISTEN_BACKLOG
+        );
+        assert_eq!(
+            parse(&["--listen-backlog", "4096"]).unwrap().listen_backlog,
+            4096
+        );
+        // Same bounds as the Python launcher; the upper bound is i32::MAX because
+        // tokio casts the backlog to i32 before calling listen(2).
+        assert_eq!(
+            parse(&["--listen-backlog", "2147483647"])
+                .unwrap()
+                .listen_backlog,
+            2_147_483_647
+        );
+        assert!(parse(&["--listen-backlog", "0"]).is_err());
+        assert!(parse(&["--listen-backlog", "2147483648"]).is_err());
+    }
+
+    #[test]
     fn cli_accepts_mooncake_v2() {
         let args =
             CliArgs::try_parse_from(["vllm-router", "--kv-connector", "mooncake-v2"]).unwrap();
@@ -969,6 +1024,7 @@ mod tests {
     #[test]
     fn static_event_options_admit_plain_attention_without_layout() {
         let worker = "http://127.0.0.1:8000";
+        let store_endpoint = "tcp://127.0.0.1:5556";
         for pd in [false, true] {
             let mut cli = vec![
                 "vllm-router",
@@ -980,6 +1036,8 @@ mod tests {
                 "http://127.0.0.1:8000=tcp://127.0.0.1:5558",
                 "--kv-event-model",
                 "qwen3",
+                "--mooncake-store-events",
+                store_endpoint,
             ];
             let prefill = if pd {
                 cli.extend([
@@ -999,6 +1057,10 @@ mod tests {
                 .to_router_config(prefill)
                 .unwrap();
             config.validate().unwrap();
+            assert_eq!(
+                config.mooncake_store_events.as_deref(),
+                Some(store_endpoint)
+            );
             let layout = if pd {
                 config.pd_kv_event_sources[worker].hybrid.as_ref().unwrap()
             } else {
@@ -1014,6 +1076,33 @@ mod tests {
             assert_eq!(layout.ranks[0].publisher_topic.as_deref(), Some("boot-1"));
             assert_eq!(layout.ranks[0].groups[0].block_size, 16);
         }
+    }
+
+    #[test]
+    fn sse_stall_timeout_can_be_tuned_independently() {
+        let args = CliArgs::try_parse_from([
+            "vllm-router",
+            "--worker-urls",
+            "http://127.0.0.1:8000",
+            "--request-timeout-secs",
+            "900",
+            "--sse-forward-stall-timeout-secs",
+            "75",
+        ])
+        .unwrap();
+        let config = args.to_router_config(Vec::new()).unwrap();
+        assert_eq!(config.request_timeout_secs, 900);
+        assert_eq!(config.sse_forward_stall_timeout_secs, 75);
+        assert!(config.validate().is_ok());
+        let zero_budget = RouterConfig {
+            sse_forward_stall_timeout_secs: 0,
+            ..config
+        };
+        assert!(matches!(
+            zero_budget.validate(),
+            Err(ConfigError::InvalidValue { field, .. })
+                if field == "sse_forward_stall_timeout_secs"
+        ));
     }
 
     #[test]
@@ -1054,6 +1143,30 @@ mod tests {
         config("hard", "31536000").validate().unwrap();
         assert!(config("hard", "0").validate().is_err());
         assert!(config("hard", "31536001").validate().is_err());
+    }
+
+    #[test]
+    fn parses_prefix_preparation_timeout() {
+        let args = CliArgs::try_parse_from(["vllm-router"]).unwrap();
+        assert_eq!(args.prefix_preparation_timeout_ms, 1000);
+        let args = CliArgs::try_parse_from([
+            "vllm-router",
+            "--worker-urls",
+            "http://worker:8000",
+            "--prefix-preparation-timeout-ms",
+            "2500",
+        ])
+        .unwrap();
+        let config = args.to_router_config(vec![]).unwrap();
+        assert_eq!(config.prefix_preparation_timeout_ms, 2500);
+        for value in ["0", "60001"] {
+            assert!(CliArgs::try_parse_from([
+                "vllm-router",
+                "--prefix-preparation-timeout-ms",
+                value
+            ])
+            .is_err());
+        }
     }
 
     #[test]
