@@ -27,6 +27,12 @@ def docs_only_change(env: Mapping[str, str]) -> bool:
 
 
 def main() -> None:
+    if os.environ.get("BUILDKITE_GITHUB_EVENT") == "issue_comment":
+        from upload_pipeline import main as upload_pipeline
+
+        raise SystemExit(
+            upload_pipeline(["--upload", str(ROOT / ".buildkite/bootstrap-upload-steps.yml")])
+        )
     if docs_only_change(os.environ):
         print("Docs-only change: skipping Buildkite builds and tests.", flush=True)
         return
