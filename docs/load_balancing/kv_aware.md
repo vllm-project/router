@@ -394,16 +394,19 @@ Reselection creates a new decision. Colocated requests use `prefill_dispatch` fo
 the combined worker call. Program-bound Decode has no KV policy receipt;
 Program Prefill uses one pure selection and reports unavailable token credit.
 A warm-read failure or local-append fallback can produce another
-`prefill_dispatch` under the same decision. Program sends omit the HTTP
-client child. Only policies exposing the concrete KV policy via `as_any()`
-support Program receipts. These observations leave routing counters unchanged.
+`prefill_dispatch` under the same decision. Program requests using the native
+HTTP pair path retain its client spans. Direct warm-remote sends omit the
+HTTP client span. Only policies exposing the concrete KV policy via
+`as_any()` support Program receipts. These observations leave routing counters unchanged.
 HTTP and gRPC dispatches share the same receipt contract. Receipt fields contain
 no prompt, token IDs, request identity, or worker URL.
 
 With OTel on, gRPC connection tasks and owned HTTP send tasks retain the
 subscriber without inheriting a request span. The instrumented sends for routing,
-preparation, EPD encode and warm remote under an active span use one cancellable Tokio send task; sends without a
-current span and OTel-off sends remain direct. Probes and background scrapes are outside this guarantee. Task overhead is unmeasured.
+preparation, EPD encode and warm remote use one cancellable Tokio task per
+send under an active span. Sends without a current span and OTel-off sends
+remain direct. Probes and background scrapes are outside this guarantee.
+Task overhead is unmeasured.
 Turning OTel off creates no decision/dispatch spans and preserves passive trace
 header forwarding. Use `overhead_micros`, not the parent span's duration, for
 local selection time.
