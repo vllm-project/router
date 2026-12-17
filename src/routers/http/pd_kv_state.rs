@@ -33,7 +33,6 @@ struct TargetRegistration {
 pub(super) struct PdKvState {
     client: reqwest::Client,
     api_key: Option<String>,
-    prefix_preparation_timeout: Duration,
     supervisor: KvIndexSupervisor,
     registry: Option<Arc<WorkerRegistry>>,
     prefill_policy: Option<Arc<dyn LoadBalancingPolicy>>,
@@ -44,6 +43,10 @@ pub(super) struct PdKvState {
     allow_hybrid_layouts: bool,
     render_images: bool,
     nixl_decode_replay: bool,
+    // Per-call budget for pre-dispatch token preparation; resolved on the
+    // caller side (explicit `preparation_timeout_secs` or the inherited
+    // prefix budget) so ms granularity is preserved.
+    preparation_timeout: Duration,
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
     credit_gate: Mutex<()>,
 }
@@ -61,7 +64,6 @@ impl PdKvState {
     pub(super) async fn start(
         client: reqwest::Client,
         api_key: Option<String>,
-        prefix_preparation_timeout: Duration,
         sources: HashMap<String, crate::config::types::PdKvEventSources>,
         mooncake_endpoint: Option<String>,
         connector: KvConnector,
@@ -72,6 +74,7 @@ impl PdKvState {
         strict_recovery: bool,
         allow_hybrid_layouts: bool,
         render_images: bool,
+        preparation_timeout: Duration,
     ) -> Arc<Self> {
         let mut state = Self::new_with_statics(client, sources);
         state.worker_pairs = (!pairs.is_empty()).then(|| {
@@ -81,10 +84,10 @@ impl PdKvState {
                 .collect()
         });
         state.api_key = api_key;
-        state.prefix_preparation_timeout = prefix_preparation_timeout;
         state.allow_hybrid_layouts = allow_hybrid_layouts;
         state.render_images = render_images;
         state.nixl_decode_replay = connector == KvConnector::Nixl;
+        state.preparation_timeout = preparation_timeout;
         state.supervisor.set_api_key(state.api_key.clone());
         state.supervisor.set_strict_recovery(strict_recovery);
         state.supervisor.set_mooncake_endpoint(mooncake_endpoint);
@@ -133,9 +136,6 @@ impl PdKvState {
         Self {
             client,
             api_key: None,
-            prefix_preparation_timeout: Duration::from_millis(
-                crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
-            ),
             supervisor,
             registry: None,
             prefill_policy: None,
@@ -145,6 +145,8 @@ impl PdKvState {
             allow_hybrid_layouts: true,
             render_images: true,
             nixl_decode_replay: false,
+            // Upstream default; start() overrides the budget from config.
+            preparation_timeout: Duration::from_secs(1),
             #[cfg(all(test, feature = "cpu", feature = "ready"))]
             credit_gate: Mutex::new(()),
         }
@@ -442,7 +444,7 @@ impl PdKvState {
                     route,
                     headers,
                     self.api_key.as_deref(),
-                    self.prefix_preparation_timeout,
+                    self.preparation_timeout,
                     self.render_images,
                 )
                 .await
@@ -1246,7 +1248,6 @@ mod kv_input_tests {
         let state = PdKvState::start(
             reqwest::Client::new(),
             None,
-            Duration::from_millis(crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS),
             HashMap::from([
                 (p_base.clone(), prefill_publisher.static_source("m")),
                 (d_base.clone(), decode_publisher.static_source("m")),
@@ -1260,6 +1261,7 @@ mod kv_input_tests {
             false,
             true,
             true,
+            Duration::from_secs(1),
         )
         .await;
         tokio::join!(

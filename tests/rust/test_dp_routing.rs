@@ -258,6 +258,7 @@ mod dp_e2e_tests {
             host: "127.0.0.1".to_string(),
             port: 0,
             max_payload_size: 256 * 1024 * 1024,
+            preparation_timeout_secs: Some(1),
             request_timeout_secs: 10,
             sse_forward_stall_timeout_secs:
                 vllm_router_rs::config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
@@ -318,6 +319,7 @@ mod dp_e2e_tests {
             host: "127.0.0.1".to_string(),
             port: 0,
             max_payload_size: 256 * 1024 * 1024,
+            preparation_timeout_secs: Some(1),
             request_timeout_secs: 10,
             sse_forward_stall_timeout_secs:
                 vllm_router_rs::config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,

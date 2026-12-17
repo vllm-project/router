@@ -192,6 +192,75 @@ class TestLaunchRouter(unittest.TestCase):
         )
         self.assertIsNotNone(router)
 
+    def test_preparation_timeout_args_parsing(self):
+        """PD preparation budget: unset inherits, explicit parses and validates."""
+        import argparse
+
+        from vllm_router.launch_router import RouterArgs
+
+        parser = argparse.ArgumentParser()
+        RouterArgs.add_cli_args(parser)
+
+        # Unset stays None so the resolved PD budget inherits the prefix
+        # budget instead of silently reverting to 1s.
+        args = parser.parse_args(["--policy", "random"])
+        router_args = RouterArgs.from_cli_args(args)
+        self.assertIsNone(router_args.preparation_timeout_secs)
+        self.assertEqual(router_args.prefix_preparation_timeout_ms, 1000)
+        router_args._validate_router_args()
+
+        args = parser.parse_args(
+            ["--preparation-timeout-secs", "8", "--policy", "random"]
+        )
+        router_args = RouterArgs.from_cli_args(args)
+        self.assertEqual(router_args.preparation_timeout_secs, 8)
+        router_args._validate_router_args()
+
+        # Out-of-range explicit values are rejected (1-3600 when set).
+        router_args = RouterArgs.from_cli_args(
+            parser.parse_args(["--preparation-timeout-secs", "3601"])
+        )
+        with self.assertRaises(ValueError):
+            router_args._validate_router_args()
+
+        # The stock launcher handoff: send the parsed RouterArgs through
+        # Router.from_args with the native constructor spy-patched, and
+        # assert it receives the budget as parsed — 8 when set, None (which
+        # inherits the prefix budget) when omitted. A hard-coded kwarg here
+        # would keep passing if from_args ever dropped the flag.
+        from unittest import mock
+
+        from vllm_router import Router
+        from vllm_router import router as router_module
+
+        explicit = RouterArgs.from_cli_args(
+            parser.parse_args(["--preparation-timeout-secs", "8", "--policy", "random"])
+        )
+        unset = RouterArgs.from_cli_args(parser.parse_args(["--policy", "random"]))
+
+        with mock.patch.object(router_module, "_Router") as native_router:
+            Router.from_args(explicit)
+            Router.from_args(unset)
+        self.assertEqual(native_router.call_count, 2)
+        forwarded = [
+            call.kwargs.get("preparation_timeout_secs")
+            for call in native_router.call_args_list
+        ]
+        self.assertEqual(forwarded, [8, None])
+
+        # The spied seam does not exercise the real pyo3 signature, so keep
+        # one direct construction as the kwarg-acceptance pin.
+        from vllm_router_rs import PolicyType
+
+        router = Router(
+            worker_urls=[],
+            policy=PolicyType.CacheAware,
+            host="127.0.0.1",
+            port=3001,
+            preparation_timeout_secs=8,
+        )
+        self.assertIsNotNone(router)
+
     def test_policy_validation(self):
         """Test that policy validation works correctly for PD and regular modes."""
         from vllm_router.launch_router import launch_router

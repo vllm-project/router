@@ -72,6 +72,7 @@ struct Router {
     balance_rel_threshold: f32,
     eviction_interval_secs: u64,
     max_tree_size: usize,
+    preparation_timeout_secs: Option<u64>,
     max_payload_size: usize,
     wasm_middleware: Option<String>,
     wasm_middleware_sha256: Option<String>,
@@ -260,6 +261,7 @@ impl Router {
             worker_startup_timeout_secs: self.worker_startup_timeout_secs,
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
+            preparation_timeout_secs: self.preparation_timeout_secs,
             api_key: self.api_key.clone(),
             api_key_validation_urls: self.api_key_validation_urls.clone(),
             discovery,
@@ -424,6 +426,7 @@ impl Router {
         prefix_preparation_timeout_ms = 1000,
         listen_backlog = server::DEFAULT_LISTEN_BACKLOG,
         mooncake_store_events = None,
+        preparation_timeout_secs = None,
         sse_forward_stall_timeout_secs = config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -511,6 +514,7 @@ impl Router {
         prefix_preparation_timeout_ms: u64,
         listen_backlog: u32,
         mooncake_store_events: Option<String>,
+        preparation_timeout_secs: Option<u64>,
         sse_forward_stall_timeout_secs: u64,
     ) -> PyResult<Self> {
         let session_affinity = match session_affinity.as_str() {
@@ -567,6 +571,7 @@ impl Router {
             balance_rel_threshold,
             eviction_interval_secs,
             max_tree_size,
+            preparation_timeout_secs,
             max_payload_size,
             wasm_middleware,
             wasm_middleware_sha256,

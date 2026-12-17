@@ -115,6 +115,10 @@ class RouterArgs:
     # Appended for the same positional-binding reason as above.
     listen_backlog: int = 128
     mooncake_store_events: Optional[str] = None
+    # After the other late fields for the same binding reason. None
+    # inherits the prefix budget; setting it opens a separate PD window (1-3600).
+    preparation_timeout_secs: Optional[int] = None
+
     # Maximum wait for a frame to enter the Rust router's downstream SSE queue.
     sse_forward_stall_timeout_secs: int = 120
 
@@ -281,6 +285,14 @@ class RouterArgs:
             "request's candidate HTTP workers to prepare token IDs (/render or "
             "/tokenize), used by cache_aware and kv_aware. A worker that has not "
             "answered by then has no prepared tokens for that request.",
+        )
+        parser.add_argument(
+            f"--{prefix}preparation-timeout-secs",
+            type=int,
+            default=RouterArgs.preparation_timeout_secs,
+            help="PD-only pre-dispatch preparation budget in seconds (1-3600). "
+            "Unset (None) inherits --prefix-preparation-timeout-ms; setting it "
+            "opens a separate /render+/tokenize budget window for PD.",
         )
         parser.add_argument(
             f"--{prefix}kv-event-source",
@@ -752,6 +764,13 @@ class RouterArgs:
         if not 1 <= self.prefix_preparation_timeout_ms <= 60_000:
             raise ValueError(
                 "prefix_preparation_timeout_ms must be between 1 and 60000"
+            )
+
+        if self.preparation_timeout_secs is not None and not (
+            1 <= self.preparation_timeout_secs <= 3600
+        ):
+            raise ValueError(
+                "preparation_timeout_secs must be between 1 and 3600 when set"
             )
 
         if self.wasm_middleware_sha256 and not self.wasm_middleware:
