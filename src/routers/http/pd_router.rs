@@ -5370,7 +5370,8 @@ mod admission_tests {
             },
         );
 
-        let mut bind = pinned_context("body|s|", Some(&prefill_affinity), Some(&decode_affinity));
+        let bind_keys = keys("body|s|");
+        let mut bind = pinned_context(&bind_keys, Some(&prefill_affinity), Some(&decode_affinity));
         bind.model_id = Some("m");
         bind.prefill_inputs = Some(&prefill_inputs);
         let first = select_pd_pair(
@@ -5439,7 +5440,8 @@ mod admission_tests {
             [(decode[0].base_url().to_string(), Arc::clone(&decode_prompt))]
                 .into_iter()
                 .collect();
-        let mut decode_bind = pinned_context("body|d|", None, Some(&decode_affinity));
+        let decode_bind_keys = keys("body|d|");
+        let mut decode_bind = pinned_context(&decode_bind_keys, None, Some(&decode_affinity));
         decode_bind.model_id = Some("m");
         decode_bind.prefill_inputs = Some(&prefill_inputs);
         let decode_first = select_pd_pair(
