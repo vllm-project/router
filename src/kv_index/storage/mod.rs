@@ -59,6 +59,7 @@ struct SourceData {
 }
 
 /// Identity and trust generation of one source at snapshot time.
+#[derive(Clone)]
 pub(crate) struct SourceVersion {
     source: Arc<SourceLock>,
     generation: u64,

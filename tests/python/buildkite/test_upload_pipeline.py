@@ -1,20 +1,26 @@
-"""CPU checks for hardware retry expansion in the test pipeline uploader."""
+"""CPU checks for test pipeline filtering and hardware preset expansion."""
 
 import copy
 import importlib.util
+import shlex
 from pathlib import Path
 
 import pytest
 import yaml
 
 ROOT = Path(__file__).parents[3]
+HTTP_PD_JOB = "pd-disagg-smoke"
+GRPC_PD_JOB = "grpc-pd-disagg-smoke"
+L4_JOBS = {HTTP_PD_JOB, GRPC_PD_JOB}
+H100_JOB = "kv-aware-hybrid-smoke"
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
 
 @pytest.fixture
-def upload_pipeline():
+def upload_pipeline(monkeypatch):
     path = ROOT / ".buildkite/scripts/upload_pipeline.py"
+    monkeypatch.syspath_prepend(str(path.parent))
     spec = importlib.util.spec_from_file_location(
         "router_pipeline_uploader_under_test", path
     )
@@ -31,6 +37,208 @@ def _leaf_steps(steps):
             yield from _leaf_steps(step["steps"])
         else:
             yield step
+
+
+@pytest.fixture
+def upload_test_steps(monkeypatch, upload_pipeline):
+    bootstrap = yaml.safe_load(
+        (ROOT / ".buildkite/bootstrap-upload-steps.yml").read_text(encoding="utf-8")
+    )
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "639")
+
+    def upload(pipeline_key, changed_files):
+        step = next(
+            step for step in bootstrap["steps"] if step.get("key") == pipeline_key
+        )
+        args = shlex.split(step["command"])[2:]
+        path = ROOT / args[-1]
+        args[-1] = str(path)
+        uploads = []
+        monkeypatch.setattr(
+            upload_pipeline, "resolve_changed_files", lambda env: changed_files
+        )
+        monkeypatch.setattr(
+            upload_pipeline.subprocess,
+            "run",
+            lambda command, *, input, **kwargs: uploads.append(input),
+        )
+
+        assert upload_pipeline.main(args) == 0
+        (uploaded,) = uploads
+        steps = list(_leaf_steps(yaml.safe_load(uploaded)["steps"]))
+        assert all("source_file_dependencies" not in step for step in steps)
+        return path, steps
+
+    return upload
+
+
+@pytest.mark.parametrize(
+    ("changed_files", "expect_h100"),
+    [
+        (["tests/python/e2e/perf/grpc/test_grpc_perf.py"], False),
+        (["tests/python/e2e/function/kv_aware_backup/test_example.py"], False),
+        (["tests/python/unit/test_kv_aware_metrics.py"], False),
+        (["tests/rust/grpc_pd_routing.rs"], False),
+        (["src/otel_trace.rs"], False),
+        pytest.param([".buildkite/test-nightly.yml"], False, id="nightly_pipeline"),
+        pytest.param([".buildkite/test-merge.yml"], False, id="merge_pipeline"),
+        pytest.param([".buildkite/release-pipeline.yml"], False, id="release_pipeline"),
+        pytest.param([".buildkite/pipeline.yml"], False, id="docs_bootstrap_pipeline"),
+        pytest.param([".buildkite/scripts/skip_docs.py"], False, id="docs_skip_script"),
+        pytest.param(
+            [".buildkite/scripts/changed_files.py"], False, id="changed_files_script"
+        ),
+        ([".buildkite/ci_mirror_hardwares.yml"], False),
+        ([".buildkite/test-ready.yml"], False),
+        ([".buildkite/bootstrap-upload-steps.yml"], False),
+        ([".buildkite/scripts/upload_pipeline.py"], False),
+        ([".buildkite/scripts/build-ci-image.sh"], False),
+        ([".buildkite/scripts/install_packages.sh"], False),
+        ([".buildkite/ci_apt_packages.conf"], False),
+        ([".cargo/config.toml"], False),
+        (["Cargo.toml"], False),
+        (["Cargo.lock"], False),
+        (["pytest.ini"], False),
+        pytest.param(["wit/router-middleware.wit"], False, id="wasm_interface"),
+        (["src/kv_index/mod.rs"], True),
+        (["src/policies/kv_aware.rs"], True),
+        (["src/routers/router_manager.rs"], True),
+        (["src/config/types.rs"], True),
+        (["src/core/worker.rs"], True),
+        (["src/backend/grpc.rs"], True),
+        (["src/main.rs"], True),
+        (["src/lib.rs"], True),
+        (["src/server.rs"], True),
+        pytest.param(["src/logging.rs"], True, id="router_logging"),
+        pytest.param(["src/request_identity.rs"], True, id="request_identity"),
+        pytest.param(["src/protocols/spec.rs"], True, id="completion_protocol"),
+        pytest.param(["src/middleware.rs"], True, id="request_id_middleware"),
+        (["tests/python/e2e/function/kv_aware/cases/example.json"], True),
+        (["tests/python/helpers/mark.py"], True),
+        (["docker/Dockerfile.ci"], True),
+        (None, True),
+    ],
+)
+def test_ready_upload_filters_h100(changed_files, expect_h100, upload_test_steps):
+    _, steps = upload_test_steps("upload-ready-pipeline", changed_files)
+    assert any(step.get("key") == H100_JOB for step in steps) is expect_h100
+
+
+@pytest.mark.parametrize(
+    ("changed_files", "expected_l4_jobs"),
+    [
+        pytest.param(None, L4_JOBS, id="unavailable-diff"),
+        pytest.param(["src/tokenizer/cache.rs"], L4_JOBS, id="router-source"),
+        pytest.param(["wit/router-middleware.wit"], L4_JOBS, id="wasm-interface"),
+        pytest.param(["docker/Dockerfile.ci"], L4_JOBS, id="ci-image"),
+        pytest.param(
+            [".buildkite/ci_apt_packages.conf"], L4_JOBS, id="ci-apt-packages"
+        ),
+        pytest.param(
+            [".buildkite/scripts/install_packages.sh"], L4_JOBS, id="ci-image-install"
+        ),
+        pytest.param([".cargo/config.toml"], set(), id="cargo-config"),
+        pytest.param(["Cargo.toml"], {GRPC_PD_JOB}, id="cargo-manifest"),
+        pytest.param(["Cargo.lock"], {GRPC_PD_JOB}, id="cargo-lock"),
+        pytest.param([".buildkite/ci_mirror_hardwares.yml"], set(), id="ci-hardware"),
+        pytest.param([".buildkite/test-ready.yml"], set(), id="ci-pipeline"),
+        pytest.param(["pytest.ini"], {GRPC_PD_JOB}, id="pytest-config"),
+        pytest.param(["conftest.py"], {GRPC_PD_JOB}, id="pytest-bootstrap"),
+        pytest.param(
+            ["tests/python/helpers/mark.py"], {GRPC_PD_JOB}, id="hardware-marks"
+        ),
+        pytest.param(
+            ["tests/python/e2e/pd_disagg_vllm/run_accuracy_test.sh"],
+            {HTTP_PD_JOB},
+            id="http-pd",
+        ),
+        pytest.param(
+            ["tests/python/e2e/pd_disagg_vllm/test_grpc_pd_chat.py"],
+            {GRPC_PD_JOB},
+            id="grpc-pd",
+        ),
+        pytest.param(
+            ["tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py"],
+            set(),
+            id="nightly-lm-eval",
+        ),
+        pytest.param(
+            ["tests/python/e2e/perf/router_policy/cases/pd_disagg_kv_aware.json"],
+            set(),
+            id="router-policy-case",
+        ),
+        pytest.param(["tests/python/e2e/perf/baseline.py"], set(), id="perf-helper"),
+        pytest.param(
+            ["tests/python/e2e/perf/l1_encode/cases/qwen3_16k.json"],
+            set(),
+            id="unrelated-perf-case",
+        ),
+    ],
+)
+def test_ready_upload_filters_l4_jobs(
+    changed_files, expected_l4_jobs, upload_test_steps, upload_pipeline
+):
+    path, steps = upload_test_steps("upload-ready-pipeline", changed_files)
+    selected_l4_jobs = {step["key"] for step in steps if step.get("key") in L4_JOBS}
+    full_steps = _leaf_steps(yaml.safe_load(upload_pipeline.render(path))["steps"])
+    filtered_keys = (L4_JOBS - expected_l4_jobs) | {H100_JOB}
+    assert [step for step in steps if step.get("key") != H100_JOB] == [
+        step for step in full_steps if step.get("key") not in filtered_keys
+    ]
+    assert selected_l4_jobs == expected_l4_jobs
+
+
+@pytest.mark.parametrize(
+    "name", ["test-ready.yml", "test-merge.yml", "test-nightly.yml"]
+)
+def test_source_file_dependency_paths_exist(name):
+    pipeline = ROOT / ".buildkite" / name
+    source = yaml.safe_load(pipeline.read_text(encoding="utf-8"))
+    for step in _leaf_steps(source["steps"]):
+        for dependency in step.get("source_file_dependencies", []):
+            path = ROOT / dependency
+            exists = path.is_dir() if dependency.endswith("/") else path.is_file()
+            assert exists, f"{name}: {step.get('key')} lists missing {dependency}"
+
+
+@pytest.mark.parametrize("dependencies", [None, [], [""], ["  "], "src/", [123]])
+def test_render_rejects_invalid_source_file_dependencies(
+    dependencies, tmp_path, upload_pipeline
+):
+    pipeline = tmp_path / "pipeline.yml"
+    pipeline.write_text(
+        yaml.safe_dump(
+            {
+                "steps": [
+                    {
+                        "key": "bad-dependencies",
+                        "command": "true",
+                        "source_file_dependencies": dependencies,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        SystemExit, match="source_file_dependencies must be a non-empty list of paths"
+    ):
+        upload_pipeline.render(pipeline)
+
+
+def test_filter_flag_logs_when_build_is_not_a_pr(monkeypatch, capsys, upload_pipeline):
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "false")
+    monkeypatch.setattr(
+        upload_pipeline,
+        "resolve_changed_files",
+        lambda env: pytest.fail("non-PR builds should not resolve a PR diff"),
+    )
+    path = ROOT / ".buildkite/test-ready.yml"
+
+    assert upload_pipeline.main(["--filter-pr-changes", str(path)]) == 0
+    captured = capsys.readouterr()
+    assert "Skipping PR path filtering for a non-PR build." in captured.err
+    assert yaml.safe_load(captured.out) == yaml.safe_load(upload_pipeline.render(path))
 
 
 @pytest.mark.parametrize(
@@ -129,3 +337,36 @@ def test_command_list_keeps_step_env_and_runtime_hf_token_export(upload_pipeline
     assert expanded["command"] == [upload_pipeline.CUDA_HF_TOKEN_EXPORT, *commands]
     assert expanded["env"] == env
     assert source["command"] == commands
+
+
+@pytest.mark.parametrize(
+    ("name", "cards"),
+    [("l4_1", 1), ("l4_2", 2), ("l4_4", 4), ("h100_1", 1), ("h100_2", 2)],
+)
+def test_isolated_cuda_jobs_use_scoped_hf_token(name, cards, upload_pipeline):
+    chip = name.split("_", 1)[0]
+    step = upload_pipeline.expand_steps(
+        [{"mirror_hardwares": name, "commands": ["pytest tests/example"]}],
+        upload_pipeline.load_presets(),
+    )[0]
+    assert step["commands"][0] == upload_pipeline.CUDA_HF_TOKEN_EXPORT
+    pod = step["plugins"][0]["kubernetes"]["podSpec"]
+    assert pod["serviceAccountName"] == f"{chip}-job"
+    assert pod["automountServiceAccountToken"] is False
+    assert pod["hostNetwork"] is False
+    assert pod["nodeSelector"] == {"vllm.ai/ci-pool": f"{chip}-isolated"}
+    assert all("emptyDir" in volume for volume in pod["volumes"])
+    command = pod["containers"][0]
+    assert command["resources"]["limits"]["nvidia.com/gpu"] == cards
+    assert command["securityContext"]["allowPrivilegeEscalation"] is False
+    assert command["securityContext"]["capabilities"]["drop"] == ["ALL"]
+    assert [
+        item for item in command["env"] if "secretKeyRef" in item.get("valueFrom", {})
+    ] == [
+        {
+            "name": "VLLM_CI_HF_TOKEN",
+            "valueFrom": {
+                "secretKeyRef": {"name": "hf-readonly-token", "key": "token"}
+            },
+        }
+    ]
