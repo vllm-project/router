@@ -1,0 +1,208 @@
+use super::*;
+use crate::core::WorkerType;
+use crate::routers::http::vllm_pd_router::VllmPDRouter;
+
+// Use independent labels so a Pod can match both selectors during a rollout.
+fn pd_config(port: u16) -> ServiceDiscoveryConfig {
+    ServiceDiscoveryConfig {
+        port,
+        decode_selector: HashMap::from([("decode".into(), "yes".into())]),
+        ..create_pd_config()
+    }
+}
+
+fn with_decode_label(mut pod: Pod) -> Pod {
+    pod.metadata
+        .labels
+        .as_mut()
+        .unwrap()
+        .insert("decode".into(), "yes".into());
+    pod
+}
+
+#[tokio::test]
+async fn role_changes_and_ambiguity_reconcile_the_actual_pd_pools() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let app = axum::Router::new()
+            .route(
+                "/metrics",
+                axum::routing::get(|| async {
+                    "vllm:requests{engine=\"0\"} 0\nvllm:requests{engine=\"1\"} 0"
+                }),
+            )
+            .fallback(|| async { axum::Json(serde_json::json!({})) });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let ctx = test_context();
+    let router: Arc<dyn RouterTrait> =
+        Arc::new(VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap());
+    let config = pd_config(port);
+    let prefill = create_pd_k8s_pod("worker", "127.0.0.1", "prefill", Some(9001));
+    let both = with_decode_label(prefill.clone());
+    let mut decode = both.clone();
+    decode.metadata.labels.as_mut().unwrap().remove("component");
+    let mut unready = decode.clone();
+    unready.status.as_mut().unwrap().conditions = None;
+    let p = Some(WorkerType::Prefill {
+        bootstrap_port: Some(9001),
+    });
+    let d = Some(WorkerType::Decode);
+    let mut state = PodMembership::default();
+    let tracked = PodTracker::default();
+    for (event, expected) in [
+        (Event::Apply(both.clone()), None),
+        (Event::Apply(prefill.clone()), p.clone()),
+        (Event::Apply(both.clone()), None),
+        (Event::Apply(decode.clone()), d.clone()),
+        (Event::Apply(unready), None),
+        (Event::Apply(decode.clone()), d.clone()),
+        (Event::Apply(prefill), p),
+        (Event::Apply(decode), d.clone()),
+        (Event::Init, d.clone()),
+        (Event::InitApply(both), d),
+        (Event::InitDone, None),
+    ] {
+        process_watch_event(event, &mut state, &config, &tracked, &router).await;
+        let mut workers = ctx.worker_registry.get_prefill_workers();
+        workers.extend(ctx.worker_registry.get_decode_workers());
+        // One discovery registration owns both DP ranks.
+        assert_eq!(
+            tracked.lock().unwrap().len(),
+            usize::from(expected.is_some())
+        );
+        if let Some(role) = expected {
+            assert_eq!(workers.len(), 2);
+            assert!(workers.iter().all(|worker| worker.worker_type() == role));
+            let ranks: BTreeSet<_> = workers.iter().map(|worker| worker.dp_rank()).collect();
+            assert_eq!(ranks, BTreeSet::from([Some(0), Some(1)]));
+        } else {
+            assert!(workers.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn disabled_discovery_leaves_static_and_manual_workers_available() {
+    use crate::routers::http::router::Router;
+
+    let mut urls = Vec::new();
+    for _ in 0..2 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        urls.push(format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move {
+            let app = axum::Router::new().fallback(|| async { axum::Json(serde_json::json!({})) });
+            axum::serve(listener, app).await.unwrap();
+        });
+    }
+    let router: Arc<dyn RouterTrait> = Arc::new(
+        Router::new(vec![urls[0].clone()], &test_context())
+            .await
+            .unwrap(),
+    );
+    assert!(
+        start_service_discovery(ServiceDiscoveryConfig::default(), router.clone())
+            .await
+            .is_err()
+    );
+    router.add_worker(&urls[1]).await.unwrap();
+    let mut registered = router.get_worker_urls();
+    registered.sort();
+    urls.sort();
+    assert_eq!(registered, urls);
+}
+
+// Check the actual HTTP destinations, including a role swap without an IP change.
+#[tokio::test]
+async fn completion_follows_the_new_roles_after_relabeling() {
+    use axum::{http::StatusCode, routing::post, Json};
+    use serde_json::{json, Value};
+
+    let Some((port, listeners)) = watcher::bind_worker_listeners(
+        "completion_follows_the_new_roles_after_relabeling",
+        &["127.0.0.2"],
+    )
+    .await
+    else {
+        return;
+    };
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    for (name, listener) in ["a", "b"].into_iter().zip(listeners) {
+        let seen = calls.clone();
+        let app = axum::Router::new()
+            .route(
+                "/v1/completions",
+                post(move |Json(body): Json<Value>| {
+                    let seen = seen.clone();
+                    async move {
+                        let params = &body["kv_transfer_params"];
+                        let prefill = params["do_remote_decode"] == true;
+                        let decode = params["do_remote_prefill"] == true;
+                        seen.lock().unwrap().push((name, prefill, decode));
+                        Json(json!({
+                            "choices": [{"text":"ok","index":0,"finish_reason":"stop"}],
+                            "kv_transfer_params": {"do_remote_prefill": true}
+                        }))
+                    }
+                }),
+            )
+            .fallback(|| async { Json(json!({})) });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    }
+    let ctx = test_context();
+    let router: Arc<dyn RouterTrait> =
+        Arc::new(VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap());
+    let config = pd_config(port);
+    let mut state = PodMembership::default();
+    let tracked = PodTracker::default();
+    let request =
+        serde_json::from_value(json!({"model":"test","prompt":"hi","max_tokens":4})).unwrap();
+    let mut apply = async |pod| {
+        process_watch_event(Event::Apply(pod), &mut state, &config, &tracked, &router).await;
+    };
+    let a = ("a", "127.0.0.1");
+    let b = ("b", "127.0.0.2");
+    for ((p, p_ip), (d, d_ip)) in [(a, b), (b, a)] {
+        let mut prefill = create_pd_k8s_pod(p, p_ip, "prefill", None);
+        prefill.metadata.uid = Some(p.into());
+        let mut decode = create_pd_k8s_pod(d, d_ip, "decode", None);
+        decode.metadata.uid = Some(d.into());
+        apply(prefill.clone()).await;
+        apply(with_decode_label(decode)).await;
+
+        // An annotation-only update must leave the NIXL worker in service.
+        let before = ctx.worker_registry.get_prefill_workers();
+        let mut annotated = create_pd_k8s_pod(p, p_ip, "prefill", Some(9002));
+        annotated.metadata.uid.clone_from(&prefill.metadata.uid);
+        apply(annotated).await;
+        let after = ctx.worker_registry.get_prefill_workers();
+        assert!(Arc::ptr_eq(&before[0], &after[0]));
+
+        let response = router.route_completion(None, &request, None).await;
+        assert!(response.status().is_success(), "{}", response.status());
+        assert_eq!(
+            calls.lock().unwrap().drain(..).collect::<Vec<_>>(),
+            [(p, true, false), (d, false, true)]
+        );
+
+        // With no eligible prefill, even the remaining decode must see no traffic.
+        let mut unready = prefill.clone();
+        unready
+            .status
+            .as_mut()
+            .unwrap()
+            .conditions
+            .as_mut()
+            .unwrap()[0]
+            .status = "False".into();
+        for excluded in [with_decode_label(prefill.clone()), unready] {
+            apply(excluded).await;
+            let response = router.route_completion(None, &request, None).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(calls.lock().unwrap().is_empty());
+            apply(prefill.clone()).await;
+            assert_eq!(ctx.worker_registry.get_prefill_workers().len(), 1);
+        }
+    }
+}

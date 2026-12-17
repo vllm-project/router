@@ -107,9 +107,17 @@ impl PodInfo {
                 warn!("PD mode enabled but both prefill_selector and decode_selector are empty");
                 return false;
             }
-            // In PD mode, pod must match either prefill or decode selector
-            Self::matches_selector(pod, &config.prefill_selector)
-                || Self::matches_selector(pod, &config.decode_selector)
+            let prefill = Self::matches_selector(pod, &config.prefill_selector);
+            let decode = Self::matches_selector(pod, &config.decode_selector);
+            if prefill && decode {
+                warn!(
+                    namespace = pod.metadata.namespace.as_deref().unwrap_or_default(),
+                    pod = pod.metadata.name.as_deref().unwrap_or_default(),
+                    "Pod matches both prefill and decode selectors. Excluding it from both pools"
+                );
+                return false;
+            }
+            prefill || decode
         } else {
             // In regular mode, pod must match the general selector
             if config.selector.is_empty() {
@@ -136,10 +144,10 @@ impl PodInfo {
             pod.metadata.namespace.as_deref(),
             pod.metadata.name.as_deref(),
         );
-        Self::should_include(pod, config) || tracked_pods.contains_key(&pod_key)
+        tracked_pods.contains_key(&pod_key) || Self::should_include(pod, config)
     }
 
-    /// Unified PodInfo creation with optional PD configuration
+    /// Parse Pod metadata. Use [`Self::should_include`] to check discovery eligibility.
     pub fn from_pod(pod: &Pod, config: Option<&ServiceDiscoveryConfig>) -> Option<Self> {
         let name = pod.metadata.name.clone()?;
         let status = pod.status.clone()?;
@@ -794,6 +802,7 @@ async fn remove_worker_from_router(
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    mod lifecycle;
     mod watcher;
 
     use super::*;
@@ -2587,7 +2596,7 @@ mod tests {
         assert_eq!(info_custom.pod_type, Some(PodType::Prefill));
         assert_eq!(info_custom.bootstrap_port, Some(7777));
 
-        // 3. Pod matching BOTH prefill and decode selectors: Prefill takes precedence
+        // 3. Preserve the parser's prefill precedence, but reject ambiguous membership.
         let mut ambig_config = ServiceDiscoveryConfig {
             enabled: true,
             pd_mode: true,
@@ -2611,6 +2620,7 @@ mod tests {
         ambig_labels.insert("tier".to_string(), "llm".to_string());
         ambig_pod.metadata.labels = Some(ambig_labels);
 
+        assert!(!PodInfo::should_include(&ambig_pod, &ambig_config));
         let info_ambig = PodInfo::from_pod(&ambig_pod, Some(&ambig_config)).unwrap();
         assert_eq!(
             info_ambig.pod_type,
