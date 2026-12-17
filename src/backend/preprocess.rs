@@ -972,12 +972,12 @@ impl FrontendHandle {
 
     pub(crate) fn chat_output_processor(
         &self,
-        request: &vllm_chat::ChatRequest,
+        mut request: vllm_chat::ChatRequest,
         prompt_token_ids: &[u32],
     ) -> Result<vllm_chat::DynChatOutputProcessor> {
         match &self.0 {
             Frontend::Vllm(frontend) => {
-                let mut processor = frontend.chat_output_processor(&mut request.clone())?;
+                let mut processor = frontend.chat_output_processor(&mut request)?;
                 processor.initialize(prompt_token_ids)?;
                 Ok(processor)
             }
@@ -994,10 +994,47 @@ impl FrontendHandle {
         chat: &vllm_chat::ChatRequest,
         prompt_token_ids: &[u32],
     ) -> Result<Option<bool>> {
+        use super::pb::decoding_parameters::StructuredOutput;
+        use vllm_engine_core_client::protocol::structured_outputs::{
+            StructuredOutputBackend, StructuredOutputsParams as Answer,
+        };
+
+        // vllm-chat reads the answer branch from sampling_params, not ChatOptions.
+        let mut grammar_chat = chat.clone();
+        let compose =
+            !chat.tools().is_empty() && !matches!(chat.tool_choice(), ChatToolChoice::None);
+        if compose {
+            if let Some(constraint) =
+                super::convert::structured_output(request).map_err(|e| anyhow!(e))?
+            {
+                if !matches!(chat.tool_choice(), ChatToolChoice::Auto) {
+                    return Err(anyhow!("an answer constraint requires auto tool choice"));
+                }
+                let answer = match constraint {
+                    StructuredOutput::JsonObject(_) => Answer::json_object(),
+                    StructuredOutput::Json(schema) => Answer::json(serde_json::from_str(&schema)?),
+                    StructuredOutput::Choice(values) => Answer::choice(values.choices),
+                    StructuredOutput::Regex(regex) => Answer::regex(regex),
+                    StructuredOutput::Grammar(grammar) => Answer::grammar(grammar),
+                    StructuredOutput::StructuralTag(_) => {
+                        return Err(anyhow!("cannot combine a custom structural tag with tools"))
+                    }
+                };
+                answer.validate()?;
+                StructuredOutputBackend::Xgrammar.check_supported(&answer.constraint)?;
+                grammar_chat.sampling_params.structured_outputs = Some(answer);
+            }
+        }
+        let composed = grammar_chat.sampling_params.structured_outputs.is_some();
         let grammar = self
-            .chat_output_processor(chat, prompt_token_ids)?
+            .chat_output_processor(grammar_chat, prompt_token_ids)?
             .build_output_grammar()?;
         let Some(grammar) = grammar else {
+            if composed {
+                return Err(anyhow!(
+                    "this parser cannot combine tools and an answer constraint"
+                ));
+            }
             let required = !chat.tools().is_empty()
                 && !matches!(chat.tool_choice(), ChatToolChoice::None)
                 && (matches!(
@@ -1011,12 +1048,17 @@ impl FrontendHandle {
             }
             return Ok(None);
         };
-        if super::convert::structured_output(request)
+        if composed {
+            // Send only the composed structural tag on the wire.
+            request.response_format = None;
+            request.regex = None;
+            request.ebnf = None;
+        } else if super::convert::structured_output(request)
             .map_err(|e| anyhow!(e))?
             .is_some()
         {
             return Err(anyhow!(
-                "tool output constraints cannot be combined with explicit structured outputs"
+                "cannot replace an explicit answer constraint with a parser grammar"
             ));
         }
         let reasoning_ended = matches!(

@@ -455,21 +455,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_body_queue_does_not_delay_decode_failure() {
-        // EOF without Done fails while concurrent P/D still holds the body.
-        let events = futures_util::stream::iter((0..FRAME_CAPACITY).map(|_| {
-            Ok(ChatEvent::BlockDelta {
-                index: 0,
-                kind: AssistantBlockKind::Text,
-                delta: "x".into(),
-                token_count: Some(1),
-            })
-        }));
-        let response = stream_events(events.boxed(), test_reply(None)).await;
-        let task = response.extensions().get::<GrpcStreamTask>().unwrap();
-        tokio::time::timeout(Duration::from_secs(2), task.failure())
-            .await
-            .unwrap();
+    async fn decode_failure_is_signalled_as_soon_as_backpressure_allows_reading_it() {
+        for extra in [0, 1] {
+            let events = futures_util::stream::iter((0..FRAME_CAPACITY + extra).map(|_| {
+                Ok(ChatEvent::BlockDelta {
+                    index: 0,
+                    kind: AssistantBlockKind::Text,
+                    delta: "x".into(),
+                    token_count: Some(1),
+                })
+            }));
+            let mut response = stream_events(events.boxed(), test_reply(None)).await;
+            let failure = response
+                .extensions()
+                .get::<GrpcStreamTask>()
+                .unwrap()
+                .failure();
+            if extra == 1 {
+                // The last data frame needs a slot before the producer can read EOF.
+                use http_body_util::BodyExt;
+                response.body_mut().frame().await.unwrap().unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(2), failure)
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]

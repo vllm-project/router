@@ -254,8 +254,10 @@ no parser override in this adapter. Native Harmony reasoning is not yet enabled.
 Parser decoding options are applied before rendering/tokenization to preserve
 special tokens. Output constraints are built from the final prompt token IDs,
 after truncation. Required,
-named, and strict tools need a parser with constraint support; an explicit client
-output constraint cannot be combined with a parser-generated constraint. `auto`
+named, and strict tools need a parser with constraint support; auto tool choice
+can combine a supported answer constraint with the tool grammar. Required or
+named tools with an answer constraint, custom structural tags with tools, and
+parsers unable to compose both branches return 400. `auto`
 tools may still produce ordinary text, and `tool_choice: "none"` without
 `reasoning_effort` retains the plain-text response path.
 

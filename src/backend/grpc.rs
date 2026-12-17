@@ -470,7 +470,7 @@ impl GrpcEngineBackend {
 
         let output_processor = match output_chat
             .as_ref()
-            .map(|chat| handle.chat_output_processor(chat, &tokenized.token_ids))
+            .map(|chat| handle.chat_output_processor(chat.as_ref().clone(), &tokenized.token_ids))
             .transpose()
         {
             Ok(processor) => processor,

@@ -112,6 +112,7 @@ prost-types = "0.14"
 # finds the package by name under rust/src/. Override with a path patch
 # to a local checkout if you already have the rust workspace.
 vllm-chat = { git = "https://github.com/vllm-project/vllm", rev = "5a57e6854063c46e88103fe26f5d89fe596da1fd" }
+vllm-engine-core-client = { git = "https://github.com/vllm-project/vllm", rev = "5a57e6854063c46e88103fe26f5d89fe596da1fd" }
 vllm-parser = { git = "https://github.com/vllm-project/vllm", rev = "5a57e6854063c46e88103fe26f5d89fe596da1fd" }
 xgrammar-structural-tag = "0.5.1"
 semver = "1"

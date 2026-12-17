@@ -819,6 +819,60 @@ async fn constrained_chat_rejects_unversioned_worker_before_generation() {
 }
 
 #[tokio::test]
+async fn auto_tools_compose_the_answer_in_one_wire_constraint() {
+    let model = model();
+    let frontend = EngineFrontend::new();
+    use vllm_router_rs::backend::pb::decoding_parameters::StructuredOutput;
+    let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        frames: Some(frames(&model, OUTPUT)),
+        ..Default::default()
+    })
+    .await;
+    for (field, answer, marker) in [
+        (
+            "response_format",
+            json!({"type":"json_object"}),
+            "json_schema",
+        ),
+        (
+            "structured_outputs",
+            json!({"regex":"answer[0-9]+"}),
+            "answer[0-9]+",
+        ),
+    ] {
+        let mut value = serde_json::to_value(request(&model, false)).unwrap();
+        value[field] = answer;
+        for strict in [false, true] {
+            value["tools"][0]["function"]["strict"] = json!(strict);
+            let prepared = frontend
+                .prepare(serde_json::from_value(value.clone()).unwrap())
+                .await
+                .unwrap();
+            let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+            assert_eq!(response.status(), 200);
+            let captured = worker.captured();
+            let Some(StructuredOutput::StructuralTag(tag)) = captured
+                .last()
+                .unwrap()
+                .decoding
+                .as_ref()
+                .unwrap()
+                .structured_output
+                .as_ref()
+            else {
+                panic!("expected one composed structural tag on the worker request");
+            };
+            assert!(tag.contains(marker) && tag.contains("tool_call"), "{tag}");
+        }
+    }
+    for invalid in [json!({"grammar":""}), json!({"structural_tag":"{}"})] {
+        let mut req = request(&model, false);
+        req.structured_outputs = Some(serde_json::from_value(invalid).unwrap());
+        assert!(frontend.prepare(req).await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn after_reasoning_constraints_require_a_matching_worker_parser() {
     let model = model();
     let frontend = EngineFrontend::new();

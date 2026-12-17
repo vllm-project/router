@@ -7374,6 +7374,7 @@ dependencies = [
  "url",
  "uuid",
  "vllm-chat",
+ "vllm-engine-core-client",
  "vllm-parser",
  "vllm-proto",
  "vllm-text",
