@@ -516,6 +516,53 @@ fn scrape_warm_remote_outcomes_through_http_router() {
 }
 
 #[test]
+fn cold_retry_counts_prefill_epoch_mismatch_once() {
+    run_with_metrics_recorder(|handle| async move {
+        let client = reqwest::Client::new();
+        let p = engine(true, false, false).await;
+        let d = engine(false, false, false).await;
+        let (cfg, _) = warm_router_config(
+            &[&p],
+            &d,
+            &PolicyConfig::RoundRobin,
+            true,
+            json!({"capability_cache_seconds": 10.0, "kv_events": false}),
+        );
+        let (_, api) = serve_http_router(cfg, &client).await;
+        post_completion(
+            &client,
+            &api,
+            completion_body("task", &[1, 2, 3], true, false),
+        )
+        .await
+        .bytes()
+        .await
+        .unwrap();
+
+        // D rejects the local append. P has restarted since its capabilities were cached.
+        d.state.fail_local.store(true, Ordering::SeqCst);
+        p.state.epoch.store(2, Ordering::SeqCst);
+        let response = client
+            .post(api)
+            .json(&completion_body("task", &next_prompt(), true, false))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.text().await.unwrap(),
+            "P retry response instance epoch mismatch"
+        );
+        let scrape = handle.render();
+        assert_eq!(
+            metric_sample(&scrape, r#"vllm_router_pd_handoff_total{result="failed"}"#),
+            1.0
+        );
+        assert!(!scrape.contains("vllm_router_requests_cancelled_total"));
+    });
+}
+
+#[test]
 fn warm_remote_decode_dispatch_ends_at_headers() {
     run_with_metrics_recorder(|handle| async move {
         let client = reqwest::Client::new();

@@ -270,8 +270,14 @@ impl Sse {
         if data.is_empty() {
             return false;
         }
-        if data == b"[DONE]" && self.route != "/v1/responses" {
-            self.terminal = true;
+        if data == b"[DONE]" {
+            // Responses may append the sentinel after a terminal event, but
+            // only the event itself can establish a successful response.
+            if self.route == "/v1/responses" {
+                self.failed |= !self.terminal || incomplete_header;
+            } else {
+                self.terminal = true;
+            }
             return false;
         }
         let Ok(value) = serde_json::from_slice::<Value>(&data) else {
@@ -428,6 +434,13 @@ mod tests {
 
     #[test]
     fn responses_sse_terminal_shape_and_status() {
+        assert_observation(
+            RESPONSES,
+            true,
+            &["data: [DONE]\n\n".into()],
+            Some(false),
+            false,
+        );
         let kind = "response.completed";
         let progress = sse(
             "response.in_progress",
@@ -451,7 +464,11 @@ mod tests {
             assert_observation(
                 RESPONSES,
                 true,
-                &[progress.clone(), sse(kind, &event)],
+                &[
+                    progress.clone(),
+                    sse(kind, &event),
+                    "data: [DONE]\n\n".into(),
+                ],
                 Some(outcome),
                 usage,
             );

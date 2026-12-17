@@ -437,6 +437,7 @@ async fn chat_and_responses(metrics: &Metrics) {
         concat!(
             "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
             "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":8,\"output_tokens\":1}}}\n\n",
+            "data: [DONE]\n\n",
         ),
     )
     .await;

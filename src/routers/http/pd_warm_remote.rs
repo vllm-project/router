@@ -916,6 +916,18 @@ pub(super) async fn execute(
     // admit_bound charges PdLoadManager and attaches the workers itself, so
     // do not attach again: finish/Drop decrement exactly once.
     let attempt = pd_load.admit_bound(prefill_worker.clone(), decode_worker);
+    let validate_prefill_epoch = |value: &Value, mismatch: &str| -> Result<(), String> {
+        if value
+            .pointer("/kv_transfer_params/pd_instance_epoch")
+            .and_then(Value::as_str)
+            != Some(pe.instance_epoch.as_str())
+        {
+            warm_remote.invalidate_target(&p.base_url, p.dp_rank);
+            Handoff::Failed.observed();
+            return Err(mismatch.into());
+        }
+        Ok(())
+    };
     let result = async {
         let d_params = if route == PdPath::LocalAppend {
             attempt.finish_prefill();
@@ -1003,15 +1015,7 @@ pub(super) async fn execute(
                     return Err(error);
                 }
             };
-            if value
-                .pointer("/kv_transfer_params/pd_instance_epoch")
-                .and_then(Value::as_str)
-                != Some(pe.instance_epoch.as_str())
-            {
-                warm_remote.invalidate_target(&p.base_url, p.dp_rank);
-                Handoff::Failed.observed();
-                return Err("P response instance epoch mismatch".into());
-            }
+            validate_prefill_epoch(&value, "P response instance epoch mismatch")?;
             if route == PdPath::WarmRemote {
                 warm_remote.record_warm_feedback(
                     value.pointer("/kv_transfer_params/pd_feedback"),
@@ -1155,14 +1159,7 @@ pub(super) async fn execute(
                         return Err(error);
                     }
                 };
-                if value
-                    .pointer("/kv_transfer_params/pd_instance_epoch")
-                    .and_then(Value::as_str)
-                    != Some(pe.instance_epoch.as_str())
-                {
-                    warm_remote.invalidate_target(&p.base_url, p.dp_rank);
-                    return Err("P retry response instance epoch mismatch".into());
-                }
+                validate_prefill_epoch(&value, "P retry response instance epoch mismatch")?;
                 if runtime.worker_registry.revision() != topology_revision
                     || warm_remote
                         .identify(client, d, headers, topology_revision)
