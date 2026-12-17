@@ -33,6 +33,7 @@ struct TargetRegistration {
 pub(super) struct PdKvState {
     client: reqwest::Client,
     api_key: Option<String>,
+    prefix_preparation_timeout: Duration,
     supervisor: KvIndexSupervisor,
     registry: Option<Arc<WorkerRegistry>>,
     prefill_policy: Option<Arc<dyn LoadBalancingPolicy>>,
@@ -60,7 +61,9 @@ impl PdKvState {
     pub(super) async fn start(
         client: reqwest::Client,
         api_key: Option<String>,
+        prefix_preparation_timeout: Duration,
         sources: HashMap<String, crate::config::types::PdKvEventSources>,
+        mooncake_endpoint: Option<String>,
         connector: KvConnector,
         pairs: HashMap<String, Vec<String>>,
         registry: Arc<WorkerRegistry>,
@@ -78,11 +81,13 @@ impl PdKvState {
                 .collect()
         });
         state.api_key = api_key;
+        state.prefix_preparation_timeout = prefix_preparation_timeout;
         state.allow_hybrid_layouts = allow_hybrid_layouts;
         state.render_images = render_images;
         state.nixl_decode_replay = connector == KvConnector::Nixl;
         state.supervisor.set_api_key(state.api_key.clone());
         state.supervisor.set_strict_recovery(strict_recovery);
+        state.supervisor.set_mooncake_endpoint(mooncake_endpoint);
         state.supervisor.set_pd_connector(connector);
         state.registry = Some(registry);
         state.prefill_policy = prefill_policy;
@@ -113,6 +118,12 @@ impl PdKvState {
         self.credit_gate.lock().await
     }
 
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) fn mooncake_endpoint(&self) -> Option<&str> {
+        self.supervisor.mooncake_endpoint()
+    }
+
     fn new_with_statics(
         client: reqwest::Client,
         static_sources: HashMap<String, crate::config::types::PdKvEventSources>,
@@ -122,6 +133,9 @@ impl PdKvState {
         Self {
             client,
             api_key: None,
+            prefix_preparation_timeout: Duration::from_millis(
+                crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
+            ),
             supervisor,
             registry: None,
             prefill_policy: None,
@@ -428,7 +442,7 @@ impl PdKvState {
                     route,
                     headers,
                     self.api_key.as_deref(),
-                    Duration::from_secs(1),
+                    self.prefix_preparation_timeout,
                     self.render_images,
                 )
                 .await
@@ -1232,10 +1246,12 @@ mod kv_input_tests {
         let state = PdKvState::start(
             reqwest::Client::new(),
             None,
+            Duration::from_millis(crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS),
             HashMap::from([
                 (p_base.clone(), prefill_publisher.static_source("m")),
                 (d_base.clone(), decode_publisher.static_source("m")),
             ]),
+            None,
             KvConnector::Nixl,
             HashMap::new(),
             registry.clone(),

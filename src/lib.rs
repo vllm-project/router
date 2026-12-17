@@ -54,6 +54,7 @@ struct Router {
     kv_aware_session_affinity_ttl_secs: Option<u64>,
     session_affinity: config::SessionAffinityMode,
     session_affinity_ttl_secs: u64,
+    prefix_preparation_timeout_ms: u64,
     pd_kv_events: Vec<String>,
     kv_event_source: Vec<String>,
     kv_event_replay_source: Vec<String>,
@@ -61,6 +62,7 @@ struct Router {
     kv_event_model: Option<String>,
     kv_event_strict_recovery: bool,
     kv_hybrid_layout: Option<std::path::PathBuf>,
+    mooncake_store_events: Option<String>,
     kv_event_topic: Vec<String>,
     pd_pair: Vec<String>,
     worker_startup_timeout_secs: u64,
@@ -90,6 +92,8 @@ struct Router {
     prometheus_port: Option<u16>,
     prometheus_host: Option<String>,
     request_timeout_secs: u64,
+    listen_backlog: u32,
+    sse_forward_stall_timeout_secs: u64,
     request_id_headers: Option<Vec<String>>,
     vllm_pd_disaggregation: bool,
     vllm_discovery_address: Option<String>,
@@ -245,12 +249,14 @@ impl Router {
             pd_kv_event_sources: sources.pd,
             pd_worker_pairs: config::parse_pd_worker_pairs(&self.pd_pair)?,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
+            mooncake_store_events: self.mooncake_store_events.clone(),
             policy,
             host: self.host.clone(),
             port: self.port,
             connection_mode: config::ConnectionMode::Http,
             max_payload_size: self.max_payload_size,
             request_timeout_secs: self.request_timeout_secs,
+            sse_forward_stall_timeout_secs: self.sse_forward_stall_timeout_secs,
             worker_startup_timeout_secs: self.worker_startup_timeout_secs,
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
@@ -284,6 +290,7 @@ impl Router {
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
             session_affinity: self.session_affinity,
             session_affinity_ttl_secs: self.session_affinity_ttl_secs,
+            prefix_preparation_timeout_ms: self.prefix_preparation_timeout_ms,
             health_check: config::HealthCheckConfig {
                 failure_threshold: self.health_failure_threshold,
                 success_threshold: self.health_success_threshold,
@@ -411,10 +418,13 @@ impl Router {
         kv_hybrid_layout = None,
         kv_event_topic = vec![],
         pd_pair = vec![],
-        // After every existing parameter. Positional callers pass
-        // `pd_kv_events` in the slot it had before these two existed.
+        // Keep the upstream session-affinity options in their positional slots.
         session_affinity = String::from("off"),
-        session_affinity_ttl_secs = 7200
+        session_affinity_ttl_secs = 7200,
+        prefix_preparation_timeout_ms = 1000,
+        listen_backlog = server::DEFAULT_LISTEN_BACKLOG,
+        mooncake_store_events = None,
+        sse_forward_stall_timeout_secs = config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -498,6 +508,10 @@ impl Router {
         pd_pair: Vec<String>,
         session_affinity: String,
         session_affinity_ttl_secs: u64,
+        prefix_preparation_timeout_ms: u64,
+        listen_backlog: u32,
+        mooncake_store_events: Option<String>,
+        sse_forward_stall_timeout_secs: u64,
     ) -> PyResult<Self> {
         let session_affinity = match session_affinity.as_str() {
             "off" => config::SessionAffinityMode::Off,
@@ -535,6 +549,7 @@ impl Router {
             kv_aware_session_affinity_ttl_secs,
             session_affinity,
             session_affinity_ttl_secs,
+            prefix_preparation_timeout_ms,
             pd_kv_events,
             kv_event_source,
             kv_event_replay_source,
@@ -542,6 +557,7 @@ impl Router {
             kv_event_model,
             kv_event_strict_recovery,
             kv_hybrid_layout,
+            mooncake_store_events,
             kv_event_topic,
             pd_pair,
             worker_startup_timeout_secs,
@@ -571,6 +587,8 @@ impl Router {
             prometheus_port,
             prometheus_host,
             request_timeout_secs,
+            listen_backlog,
+            sse_forward_stall_timeout_secs,
             request_id_headers,
             vllm_pd_disaggregation,
             vllm_discovery_address,
@@ -668,6 +686,7 @@ impl Router {
                 prometheus_config,
                 request_timeout_secs: self.request_timeout_secs,
                 pool_idle_timeout_secs: server::DEFAULT_POOL_IDLE_TIMEOUT_SECS,
+                listen_backlog: self.listen_backlog,
                 request_id_headers: self.request_id_headers.clone(),
                 trace_config: if self.enable_trace {
                     Some(config::TraceConfig {
