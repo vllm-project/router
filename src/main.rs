@@ -267,6 +267,9 @@ struct CliArgs {
     /// KV cache layouts for colocated or P/D workers, keyed by worker URL.
     #[arg(long)]
     kv_hybrid_layout: Option<std::path::PathBuf>,
+    /// Mooncake Store event publisher for KV-aware routing.
+    #[arg(long)]
+    mooncake_store_events: Option<String>,
     /// Transfer credit for host-resident KV blocks.
     #[arg(long, default_value_t = 0.8)]
     kv_penalty_host: f64,
@@ -375,6 +378,10 @@ struct CliArgs {
     /// Request timeout in seconds
     #[arg(long, default_value_t = 1800)]
     request_timeout_secs: u64,
+
+    /// Maximum time in seconds for an SSE frame to wait for downstream queue capacity
+    #[arg(long, default_value_t = vllm_router_rs::config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS)]
+    sse_forward_stall_timeout_secs: u64,
 
     /// Idle timeout in seconds for pooled backend HTTP connections. Should be
     /// lower than the backend's keep-alive timeout (vLLM defaults to 5s); 0
@@ -698,12 +705,14 @@ impl CliArgs {
             pd_kv_event_sources: kv_sources.pd,
             pd_worker_pairs: vllm_router_rs::config::parse_pd_worker_pairs(&self.pd_pair)?,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
+            mooncake_store_events: self.mooncake_store_events.clone(),
             policy,
             connection_mode,
             host: self.host.clone(),
             port: self.port,
             max_payload_size: self.max_payload_size,
             request_timeout_secs: self.request_timeout_secs,
+            sse_forward_stall_timeout_secs: self.sse_forward_stall_timeout_secs,
             worker_startup_timeout_secs: self.worker_startup_timeout_secs,
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
@@ -1045,6 +1054,7 @@ mod tests {
     #[test]
     fn static_event_options_admit_plain_attention_without_layout() {
         let worker = "http://127.0.0.1:8000";
+        let store_endpoint = "tcp://127.0.0.1:5556";
         for pd in [false, true] {
             let mut cli = vec![
                 "vllm-router",
@@ -1056,6 +1066,8 @@ mod tests {
                 "http://127.0.0.1:8000=tcp://127.0.0.1:5558",
                 "--kv-event-model",
                 "qwen3",
+                "--mooncake-store-events",
+                store_endpoint,
             ];
             let prefill = if pd {
                 cli.extend([
@@ -1075,6 +1087,10 @@ mod tests {
                 .to_router_config(prefill)
                 .unwrap();
             config.validate().unwrap();
+            assert_eq!(
+                config.mooncake_store_events.as_deref(),
+                Some(store_endpoint)
+            );
             let layout = if pd {
                 config.pd_kv_event_sources[worker].hybrid.as_ref().unwrap()
             } else {
@@ -1090,6 +1106,33 @@ mod tests {
             assert_eq!(layout.ranks[0].publisher_topic.as_deref(), Some("boot-1"));
             assert_eq!(layout.ranks[0].groups[0].block_size, 16);
         }
+    }
+
+    #[test]
+    fn sse_stall_timeout_can_be_tuned_independently() {
+        let args = CliArgs::try_parse_from([
+            "vllm-router",
+            "--worker-urls",
+            "http://127.0.0.1:8000",
+            "--request-timeout-secs",
+            "900",
+            "--sse-forward-stall-timeout-secs",
+            "75",
+        ])
+        .unwrap();
+        let config = args.to_router_config(Vec::new()).unwrap();
+        assert_eq!(config.request_timeout_secs, 900);
+        assert_eq!(config.sse_forward_stall_timeout_secs, 75);
+        assert!(config.validate().is_ok());
+        let zero_budget = RouterConfig {
+            sse_forward_stall_timeout_secs: 0,
+            ..config
+        };
+        assert!(matches!(
+            zero_budget.validate(),
+            Err(ConfigError::InvalidValue { field, .. })
+                if field == "sse_forward_stall_timeout_secs"
+        ));
     }
 
     #[test]
