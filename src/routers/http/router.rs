@@ -548,6 +548,8 @@ pub struct Router {
     _load_monitor_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     kv_index_supervisor: Option<Arc<crate::kv_index::KvIndexSupervisor>>,
     kv_reconcile_handle: Option<tokio::task::JoinHandle<()>>,
+    // Serialize rank publication with last-sibling retirement, never network probes.
+    kv_membership: Mutex<()>,
     program_scheduler: Option<Arc<ProgramScheduler>>,
     _program_observation_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     program_targets_cache: Mutex<HashMap<String, ProgramTargetCacheEntry>>,
@@ -1068,6 +1070,7 @@ impl Router {
             _load_monitor_handle: load_monitor_handle,
             kv_index_supervisor,
             kv_reconcile_handle,
+            kv_membership: Mutex::new(()),
             program_scheduler,
             _program_observation_handle: program_observation_handle,
             program_targets_cache: Mutex::new(HashMap::new()),
@@ -1135,6 +1138,7 @@ impl Router {
 
     pub(crate) fn remove_kv_workers(&self, removed: &[Arc<dyn Worker>]) {
         let Some(first) = removed.first() else { return };
+        let _membership = self.kv_membership.lock();
         let base = first.base_url();
         // A manager may remove one target while another rank still uses the
         // same publisher. Retire the source only after its last regular target.
@@ -1149,7 +1153,9 @@ impl Router {
             }
         }
         for worker in removed {
-            Self::unregister_kv_target(&self.policy_registry, worker.as_ref());
+            if self.worker_registry.get_by_url(worker.url()).is_none() {
+                Self::unregister_kv_target(&self.policy_registry, worker.as_ref());
+            }
         }
     }
 
@@ -3346,6 +3352,10 @@ impl Router {
                             .with_health_config(self.health_config.clone())
                             .with_worker_api_key(worker_api_key.clone());
 
+                            let _membership = self.kv_membership.lock();
+                            if self.worker_registry.get_by_url(dp_url).is_some() {
+                                continue;
+                            }
                             // A sibling may have installed the registration during discovery.
                             // Read metadata and provider together after the last await.
                             let registration = self
@@ -3354,7 +3364,7 @@ impl Router {
                                 .and_then(|s| s.worker_registrations().remove(&base));
                             // Removing the last rank also retires an in-flight probe.
                             // Do not advertise a worker with no lifecycle to refresh it.
-                            if discover && registration.is_none() {
+                            if self.kv_index_supervisor.is_some() && registration.is_none() {
                                 return Err(format!("KV registration for {base} was removed during discovery; retry the add"));
                             }
                             let worker_arc: Arc<dyn Worker> = Arc::new(new_worker);
@@ -5584,8 +5594,14 @@ mod tests {
         }
         assert!(ctx.worker_registry.get_by_url(&zero).is_none());
         check(&one, 2);
+        let old = ctx.worker_registry.get_by_url(&one).unwrap();
         router.add_worker(&zero).await.unwrap();
         check(&zero, 1);
+        // Delayed removal cleanup must leave a replacement at the same URL bound.
+        router.remove_worker(&one);
+        router.add_worker(&one).await.unwrap();
+        router.remove_kv_workers(&[old]);
+        check(&one, 2);
         router.remove_worker(&base);
         assert!(router.get_worker_urls().is_empty());
         assert!(supervisor.match_provider_for_worker(&base).is_none());
