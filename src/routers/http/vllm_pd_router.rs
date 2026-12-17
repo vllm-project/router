@@ -94,6 +94,10 @@ fn program_unavailable(
     (StatusCode::SERVICE_UNAVAILABLE, message.to_string()).into_response()
 }
 
+// Serialize profiling operations per worker without holding the registry
+// lock across HTTP I/O. The timer keeps its slot alive until stop or expiry.
+type ProfileSlot = Mutex<Option<tokio::task::AbortHandle>>;
+
 /// vLLM PD Router that extends PdRouterBase with vLLM-specific request handling
 #[derive(Debug)]
 pub struct VllmPDRouter {
@@ -115,7 +119,7 @@ pub struct VllmPDRouter {
     /// Profiling timeout in seconds
     profile_timeout_secs: u64,
     /// Active profiling timeout tasks keyed by worker URL
-    profiling_tasks: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    profiling_tasks: Arc<Mutex<HashMap<String, std::sync::Weak<ProfileSlot>>>>,
     /// Intra-node data parallel size for DP-aware routing (automatically enabled when > 1)
     intra_node_data_parallel_size: usize,
     /// KV connector type
@@ -1065,71 +1069,82 @@ impl VllmPDRouter {
             .unwrap_or_else(|| base.to_owned())
     }
 
-    /// Helper: Start profiling on a backend server with timeout
-    async fn start_profiling(&self, worker_url: &str) {
-        // Only profile if enabled
+    // Both completion and timeout must still own the active profile. A peer
+    // drain may finish after another request has started on the same worker.
+    async fn start_profiling(&self, worker_url: &str) -> Option<tokio::task::Id> {
         if !self.enable_profiling {
-            return;
+            return None;
         }
-
-        // Start profiling on the worker
-        self.pd_router.start_profiling(worker_url).await;
-
-        // Spawn a timeout task that will call stop_profiling if timeout is reached
-        let timeout_secs = self.profile_timeout_secs;
-        let worker_url_owned = worker_url.to_string();
-        let pd_router_clone = self.pd_router.clone();
-        let profiling_tasks_clone = self.profiling_tasks.clone();
-
-        let task_handle = tokio::spawn(async move {
-            tokio::time::sleep(tokio::time::Duration::from_secs(timeout_secs)).await;
-
-            info!(
-                "Profiling timeout reached for {}, stopping profiling",
-                worker_url_owned
-            );
-            pd_router_clone.stop_profiling(&worker_url_owned).await;
-
-            // Remove ourselves from the tasks map
-            let mut tasks = profiling_tasks_clone.lock().await;
-            tasks.remove(&worker_url_owned);
+        let slot = {
+            let mut tasks = self.profiling_tasks.lock().await;
+            tasks.retain(|_, entry| entry.strong_count() > 0);
+            tasks
+                .get(worker_url)
+                .and_then(std::sync::Weak::upgrade)
+                .unwrap_or_else(|| {
+                    let slot = Arc::new(ProfileSlot::default());
+                    tasks.insert(worker_url.to_owned(), Arc::downgrade(&slot));
+                    slot
+                })
+        };
+        let mut active = slot.lock().await;
+        if let Some(previous) = active.take() {
+            previous.abort();
+        } else {
+            self.pd_router.start_profiling(worker_url).await;
+        }
+        let timeout = tokio::time::Duration::from_secs(self.profile_timeout_secs);
+        let url = worker_url.to_owned();
+        let router = self.pd_router.clone();
+        let timer_slot = slot.clone();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(timeout).await;
+            let mut active = timer_slot.lock().await;
+            if active
+                .as_ref()
+                .is_some_and(|task| task.id() == tokio::task::id())
+            {
+                info!("Profiling timeout reached for {}", url);
+                router.stop_profiling(&url).await;
+                *active = None;
+            }
         });
-
-        // Store the abort handle
-        let mut tasks = self.profiling_tasks.lock().await;
-        if let Some(old_handle) = tasks.insert(worker_url.to_string(), task_handle.abort_handle()) {
-            // Cancel any existing timeout task for this worker
-            old_handle.abort();
-        }
+        *active = Some(timer.abort_handle());
+        Some(timer.id())
     }
 
-    /// Helper: Stop profiling on a backend server and cancel timeout task
     fn stop_profiling(
         &self,
         worker_url: &str,
+        owner: Option<tokio::task::Id>,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let profile = self.enable_profiling.then(|| {
+        let profile = owner.map(|id| {
             (
+                id,
                 self.profiling_tasks.clone(),
                 self.pd_router.clone(),
                 worker_url.to_owned(),
             )
         });
         async move {
-            // Only stop profiling if it was enabled
-            let Some((tasks, router, worker_url)) = profile else {
+            let Some((id, profiles, router, url)) = profile else {
                 return;
             };
-
-            // Cancel the timeout task if it exists
-            let mut tasks = tasks.lock().await;
-            if let Some(handle) = tasks.remove(&worker_url) {
-                handle.abort();
-                info!("Cancelled profiling timeout task for {}", worker_url);
+            let Some(slot) = profiles
+                .lock()
+                .await
+                .get(&url)
+                .and_then(std::sync::Weak::upgrade)
+            else {
+                return;
+            };
+            let mut active = slot.lock().await;
+            if let Some(task) = active.as_ref().filter(|task| task.id() == id) {
+                // Keep the timer armed if this future is cancelled during the POST.
+                router.stop_profiling(&url).await;
+                task.abort();
+                *active = None;
             }
-
-            // Stop profiling on the worker
-            router.stop_profiling(&worker_url).await;
         }
     }
 
@@ -2142,10 +2157,11 @@ impl VllmPDRouter {
         &self,
         response: Result<reqwest::Response, reqwest::Error>,
         base: &str,
+        prefill_profile: Option<tokio::task::Id>,
         attempt: &PdAttempt,
     ) -> Result<(StatusCode, Option<http::HeaderValue>, Bytes), PDRouterError> {
         let result = Self::consume_prefill_response(response, base, attempt).await;
-        self.stop_profiling(base).await;
+        self.stop_profiling(base, prefill_profile).await;
         result
     }
 
@@ -2187,7 +2203,7 @@ impl VllmPDRouter {
     }
 
     /// Handle the decode response shared by both sequential and concurrent dispatch paths.
-    /// Stops decode profiling, records metrics, then routes to streaming, logprobs-merge,
+    /// Records metrics, then routes to streaming, logprobs-merge,
     /// or plain full-body response depending on the original request.
     async fn handle_decode_response(
         &self,
@@ -2204,7 +2220,6 @@ impl VllmPDRouter {
             start_time,
             request,
         } = context;
-        self.stop_profiling(decode_base_url).await;
         RouterMetrics::record_pd_request(path);
         RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
         RouterMetrics::record_pd_prefill_request(prefill_http);
@@ -2668,7 +2683,7 @@ impl VllmPDRouter {
         );
 
         // Start profiling on prefill server
-        self.start_profiling(&prefill_base_url).await;
+        let prefill_profile = self.start_profiling(&prefill_base_url).await;
 
         let mut prefill_request_builder = self
             .pd_router
@@ -2700,7 +2715,12 @@ impl VllmPDRouter {
         )
         .await;
         let finished_prefill = self
-            .finish_prefill_response(prefill_response, &prefill_base_url, &attempt)
+            .finish_prefill_response(
+                prefill_response,
+                &prefill_base_url,
+                prefill_profile,
+                &attempt,
+            )
             .await
             .inspect_err(|_| {
                 RouterMetrics::record_pd_prefill_error(&prefill_base_url);
@@ -2856,7 +2876,7 @@ impl VllmPDRouter {
         );
 
         // Start profiling on decode server
-        self.start_profiling(&decode_base_url).await;
+        let decode_profile = self.start_profiling(&decode_base_url).await;
 
         let mut decode_request_builder = self
             .pd_router
@@ -2892,6 +2912,7 @@ impl VllmPDRouter {
             Ok(resp) => resp,
             Err(e) => {
                 attempt.finish_decode();
+                self.stop_profiling(&decode_base_url, decode_profile).await;
                 let full_error = error_chain(&e);
                 let duration = start_time.elapsed();
                 RouterMetrics::record_pd_decode_error(&decode_base_url);
@@ -2904,6 +2925,7 @@ impl VllmPDRouter {
             }
         };
 
+        self.stop_profiling(&decode_base_url, decode_profile).await;
         self.handle_decode_response(
             decode_response,
             Some(&prefill_response_json),
@@ -3312,8 +3334,8 @@ impl VllmPDRouter {
             )
         };
 
-        self.start_profiling(&prefill_base_url).await;
-        self.start_profiling(&decode_base_url).await;
+        let prefill_profile = self.start_profiling(&prefill_base_url).await;
+        let decode_profile = self.start_profiling(&decode_base_url).await;
 
         let prefill = otel_http::prepare_client_request(
             stage_builder(&prefill_url, prefill_dp_rank).json(&prefill_request),
@@ -3343,7 +3365,7 @@ impl VllmPDRouter {
         let (prefill_result, early_decode) = if self.kv_connector == KvConnector::Mooncake {
             let base = prefill_base_url.clone();
             let prefill_attempt = attempt.clone();
-            let stop = self.stop_profiling(&base);
+            let stop = self.stop_profiling(&base, prefill_profile);
             let mut prefill_fut = Box::pin(async move {
                 let _permit = prefill_permit;
                 let result =
@@ -3368,8 +3390,13 @@ impl VllmPDRouter {
         } else {
             let prefill_fut = async {
                 let _permit = prefill_permit;
-                self.finish_prefill_response(prefill.send().await, &prefill_base_url, &attempt)
-                    .await
+                self.finish_prefill_response(
+                    prefill.send().await,
+                    &prefill_base_url,
+                    prefill_profile,
+                    &attempt,
+                )
+                .await
             };
             let (prefill, decode) = tokio::join!(prefill_fut, &mut decode_fut);
             (Some(prefill), Some(decode))
@@ -3385,7 +3412,7 @@ impl VllmPDRouter {
             if self.kv_connector == KvConnector::Mooncake {
                 // Headers do not end a streaming Decode. Drain without buffering
                 // under the HTTP client's existing whole-request timeout.
-                let stop = self.stop_profiling(&decode_base_url);
+                let stop = self.stop_profiling(&decode_base_url, decode_profile);
                 let draining = attempt.clone();
                 attempt.drain_peer(Stage::Decode, async move {
                     let result: reqwest::Result<reqwest::Response> = decode.await;
@@ -3398,7 +3425,7 @@ impl VllmPDRouter {
             } else {
                 // join! already completed both sends for the other connectors.
                 attempt.finish_decode();
-                self.stop_profiling(&decode_base_url).await;
+                self.stop_profiling(&decode_base_url, decode_profile).await;
             }
             RouterMetrics::record_pd_prefill_error(&prefill_base_url);
             RouterMetrics::record_pd_request(path);
@@ -3461,7 +3488,7 @@ impl VllmPDRouter {
             Ok(resp) => resp,
             Err(e) => {
                 attempt.finish_decode();
-                self.stop_profiling(&decode_base_url).await;
+                self.stop_profiling(&decode_base_url, decode_profile).await;
                 RouterMetrics::record_pd_decode_error(&decode_base_url);
                 RouterMetrics::record_pd_request(path);
                 RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
@@ -3490,6 +3517,7 @@ impl VllmPDRouter {
             )
         };
 
+        self.stop_profiling(&decode_base_url, decode_profile).await;
         self.handle_decode_response(
             decode_response,
             prefill_response_json.as_ref(),
@@ -9009,6 +9037,23 @@ mod tests {
         assert_eq!(prefill.load(), 0);
     }
 
+    #[tokio::test]
+    async fn late_drain_cannot_stop_a_newer_profile() {
+        let mut router = test_vllm_pd_router().await;
+        router.enable_profiling = true;
+        router.profile_timeout_secs = 60;
+        let url = "http://127.0.0.1:1";
+        let first = router.start_profiling(url).await;
+        let late = router.stop_profiling(url, first);
+        let second = router.start_profiling(url).await;
+        assert_ne!(first, second);
+        late.await;
+        let slot = router.profiling_tasks.lock().await[url].upgrade().unwrap();
+        assert_eq!(slot.lock().await.as_ref().map(|task| task.id()), second);
+        router.stop_profiling(url, second).await;
+        assert!(slot.lock().await.is_none());
+    }
+
     /// Poll the shared sequential/concurrent prefill body consumer after HTTP
     /// headers have arrived, so cancellation is exercised inside body reading.
     #[tokio::test]
@@ -9053,7 +9098,7 @@ mod tests {
             .await
             .unwrap();
         let mut stage =
-            Box::pin(router.finish_prefill_response(Ok(response), &prefill_url, &attempt));
+            Box::pin(router.finish_prefill_response(Ok(response), &prefill_url, None, &attempt));
         assert!(matches!(
             futures_util::poll!(&mut stage),
             std::task::Poll::Pending
