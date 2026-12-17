@@ -15,7 +15,7 @@ use crate::policies::{
 use axum::http::HeaderMap;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -23,7 +23,8 @@ use tokio::sync::Mutex;
 const REFRESH_TICK: Duration = Duration::from_secs(1);
 
 type StagePool<'a> = (&'a [Arc<dyn Worker>], Option<&'a dyn KvAwareOps>);
-type DiscoveredDecodes = dyn Fn() -> Vec<Arc<dyn Worker>> + Send + Sync;
+type DiscoveredDecode = (Arc<dyn Worker>, Weak<[u8]>);
+type DiscoveredDecodes = dyn Fn() -> Vec<DiscoveredDecode> + Send + Sync;
 
 #[derive(PartialEq, Eq)]
 struct TargetRegistration {
@@ -38,6 +39,7 @@ pub(super) struct PdKvState {
     supervisor: KvIndexSupervisor,
     registry: Option<Arc<WorkerRegistry>>,
     discovered_decodes: OnceLock<Box<DiscoveredDecodes>>,
+    decode_registrations: parking_lot::RwLock<HashMap<String, Weak<[u8]>>>,
     prefill_policy: Option<Arc<dyn LoadBalancingPolicy>>,
     decode_policy: Option<Arc<dyn LoadBalancingPolicy>>,
     // Serializes updates to the target bindings in both policies.
@@ -141,6 +143,7 @@ impl PdKvState {
             supervisor,
             registry: None,
             discovered_decodes: OnceLock::new(),
+            decode_registrations: Default::default(),
             prefill_policy: None,
             decode_policy: None,
             targets: Mutex::new(HashMap::new()),
@@ -193,7 +196,7 @@ impl PdKvState {
 
     pub(super) fn track_discovered_decodes(
         &self,
-        snapshot: impl Fn() -> Vec<Arc<dyn Worker>> + Send + Sync + 'static,
+        snapshot: impl Fn() -> Vec<DiscoveredDecode> + Send + Sync + 'static,
     ) {
         self.discovered_decodes.get_or_init(|| Box::new(snapshot));
     }
@@ -206,7 +209,24 @@ impl PdKvState {
         let decode_policy = self.decode_policy.as_deref().and_then(kv_aware_ops);
         let prefill = registry.get_prefill_workers();
         let decode = match self.discovered_decodes.get() {
-            Some(snapshot) => snapshot(),
+            Some(snapshot) => {
+                let workers = snapshot();
+                let mut registrations = self.decode_registrations.write();
+                // A new process at the same URL must prove its own layout and KV.
+                for (url, handle) in registrations.drain() {
+                    if handle.strong_count() == 0 {
+                        self.supervisor
+                            .on_worker_removed(&super::dp_utils::parse_worker_url(&url).0);
+                    }
+                }
+                workers
+                    .into_iter()
+                    .map(|(worker, handle)| {
+                        registrations.insert(worker.url().to_owned(), handle);
+                        worker
+                    })
+                    .collect()
+            }
             None => registry.get_decode_workers(),
         };
         self.bind_pools([
@@ -247,16 +267,15 @@ impl PdKvState {
 
         let mut targets = self.targets.lock().await;
         // A source probe may outlive the worker it started for.
-        let discovered = self.discovered_decodes.get().map(|snapshot| {
-            snapshot()
-                .into_iter()
-                .map(|worker| worker.url().to_owned())
-                .collect::<HashSet<_>>()
-        });
+        let discovered = self
+            .discovered_decodes
+            .get()
+            .map(|_| self.decode_registrations.read());
+        let live = |registration: &Weak<[u8]>| registration.strong_count() > 0;
         let is_current = |worker: &Arc<dyn Worker>| {
             if let Some(discovered) = &discovered {
                 if worker.worker_type() == crate::core::WorkerType::Decode {
-                    return discovered.contains(worker.url());
+                    return discovered.get(worker.url()).is_some_and(live);
                 }
             }
             self.registry.as_ref().is_none_or(|registry| {
@@ -269,7 +288,7 @@ impl PdKvState {
             let (workers, policy) = pools[usize::from(target.decode)];
             if let Some(policy) = policy {
                 let still_registered = match (target.decode, &discovered, &self.registry) {
-                    (true, Some(discovered), _) => discovered.contains(url),
+                    (true, Some(discovered), _) => discovered.get(url).is_some_and(live),
                     (_, _, Some(registry)) => registry.get_by_url(url).is_some_and(|worker| {
                         if target.decode {
                             worker.worker_type() == crate::core::WorkerType::Decode
@@ -575,6 +594,12 @@ impl PdKvState {
     }
 
     pub(super) fn local_prefill_revision(&self, worker: &dyn Worker) -> Option<u64> {
+        if self.discovered_decodes.get().is_some() {
+            let registrations = self.decode_registrations.read();
+            if registrations.get(worker.url())?.strong_count() == 0 {
+                return None;
+            }
+        }
         self.supervisor.local_prefill_revision(
             worker.base_url(),
             u32::try_from(worker.dp_rank().unwrap_or(0)).ok()?,

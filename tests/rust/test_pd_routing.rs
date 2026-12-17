@@ -191,7 +191,7 @@ mod test_pd_routing {
         workers: Arc<BypassWorkers>,
         server: tokio::task::JoinHandle<()>,
         _publisher: crate::kv_fixture::KvPublisher,
-        _registration: Option<zmq::Socket>,
+        registration: Option<(zmq::Socket, String)>,
     }
 
     impl Drop for HttpBypassFixture {
@@ -379,7 +379,7 @@ mod test_pd_routing {
                     .send(rmp_serde::to_vec_named(&registration).unwrap(), 0)
                     .unwrap();
             }
-            dealer
+            (dealer, format!("{base}/d"))
         });
         publisher.restore(&(0..32).collect::<Vec<_>>(), 16).await;
         HttpBypassFixture {
@@ -388,7 +388,7 @@ mod test_pd_routing {
             workers,
             server,
             _publisher: publisher,
-            _registration: registration,
+            registration,
         }
     }
 
@@ -454,6 +454,25 @@ mod test_pd_routing {
         assert_eq!(f.take_calls(), ["render", "local"]);
         f.route(completion("tagged")).await;
         assert_eq!(f.take_calls(), ["local", "P", "D"]);
+
+        // Same HTTP address, new ZMQ endpoint. The replacement has not replayed any KV.
+        let (dealer, address) = f.registration.as_ref().unwrap();
+        let replacement = json!({"type":"D","http_address":address,"zmq_address":"tcp://D:2"});
+        dealer
+            .send(rmp_serde::to_vec_named(&replacement).unwrap(), 0)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                f.route(completion("warm")).await;
+                match f.take_calls().as_slice() {
+                    ["P", "D"] => break,
+                    ["local"] => tokio::time::sleep(Duration::from_millis(10)).await,
+                    calls => panic!("unexpected routing {calls:?}"),
+                }
+            }
+        })
+        .await
+        .expect("replacement inherited the previous Decode's KV");
     }
 
     #[tokio::test]

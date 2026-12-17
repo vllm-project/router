@@ -291,23 +291,25 @@ impl ServiceRegistry {
             _ => {}
         }
 
+        let register = |instances: &Mutex<HashMap<String, ServiceInstance>>| {
+            let mut instances = instances.lock().unwrap();
+            if let Some(old) = instances.get_mut(&data.http_address).filter(|old| {
+                old.expires_at > current_time
+                    && old.sender == instance.sender
+                    && old.zmq_address == instance.zmq_address
+                    && old.tp_size == instance.tp_size
+                    && old.dp_size == instance.dp_size
+            }) {
+                old.expires_at = instance.expires_at;
+                return false;
+            }
+            instances
+                .insert(data.http_address.clone(), instance)
+                .is_none()
+        };
         match data.service_type.as_str() {
             "P" => {
-                let mut prefill = prefill_instances.lock().unwrap();
-                let is_new = !prefill.contains_key(&data.http_address);
-                if let Some(old) = prefill.get_mut(&data.http_address).filter(|old| {
-                    old.expires_at > current_time
-                        && old.sender == instance.sender
-                        && old.zmq_address == instance.zmq_address
-                        && old.tp_size == instance.tp_size
-                        && old.dp_size == instance.dp_size
-                }) {
-                    old.expires_at = instance.expires_at;
-                } else {
-                    prefill.insert(data.http_address.clone(), instance);
-                }
-
-                if is_new {
+                if register(prefill_instances) {
                     info!(
                         "🔵Add Prefill [HTTP:{}, ZMQ:{}]",
                         data.http_address, data.zmq_address
@@ -320,11 +322,7 @@ impl ServiceRegistry {
                 }
             }
             "D" => {
-                let mut decode = decode_instances.lock().unwrap();
-                let is_new = !decode.contains_key(&data.http_address);
-                decode.insert(data.http_address.clone(), instance);
-
-                if is_new {
+                if register(decode_instances) {
                     info!(
                         "🔵Add Decode [HTTP:{}, ZMQ:{}]",
                         data.http_address, data.zmq_address
@@ -453,24 +451,30 @@ impl ServiceRegistry {
         &self,
         service_type: ServiceType,
     ) -> Vec<(String, String, Option<usize>)> {
-        let instances = match service_type {
-            ServiceType::Prefill => &self.prefill_instances,
-            ServiceType::Decode => &self.decode_instances,
-        };
-        let guard = instances.lock().unwrap();
-        guard
-            .iter()
-            .map(|(http, instance)| (http.clone(), instance.zmq_address.clone(), instance.dp_size))
-            .collect()
+        self.snapshots(service_type, |instance| instance.zmq_address.clone())
     }
 
-    pub(super) fn prefill_registrations(&self) -> Vec<(String, Weak<[u8]>)> {
-        self.prefill_instances
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(address, instance)| (address.clone(), Arc::downgrade(&instance.sender)))
-            .collect()
+    pub(super) fn registrations(
+        &self,
+        role: ServiceType,
+    ) -> Vec<(String, Weak<[u8]>, Option<usize>)> {
+        self.snapshots(role, |instance| Arc::downgrade(&instance.sender))
+    }
+
+    fn snapshots<T>(
+        &self,
+        role: ServiceType,
+        select: impl Fn(&ServiceInstance) -> T,
+    ) -> Vec<(String, T, Option<usize>)> {
+        match role {
+            ServiceType::Prefill => &self.prefill_instances,
+            ServiceType::Decode => &self.decode_instances,
+        }
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(address, instance)| (address.clone(), select(instance), instance.dp_size))
+        .collect()
     }
 
     /// All registered endpoints of one service type as `(http_address, zmq_address)`.
@@ -581,30 +585,32 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn prefill_heartbeat_keeps_the_registration_handle() {
+    async fn heartbeat_keeps_the_registration_handle() {
         let registry = ServiceRegistry::new();
-        let payload = rmp_serde::to_vec_named(&ServiceRegistration {
-            service_type: "P".into(),
-            http_address: "prefill:8000".into(),
-            zmq_address: "tcp://prefill:9000".into(),
-        })
-        .unwrap();
-        let mut registrations = Vec::new();
-        for sender in [b"old", b"old", b"new"] {
-            ServiceRegistry::handle_registration_message(
-                &payload,
-                sender,
-                &registry.prefill_instances,
-                &registry.decode_instances,
-                KvConnector::Nixl,
-                &registry.moriio_transfer_mode,
-            )
-            .await;
-            registrations.push(registry.prefill_registrations().pop().unwrap().1);
+        for role in [ServiceType::Prefill, ServiceType::Decode] {
+            let payload = rmp_serde::to_vec_named(&ServiceRegistration {
+                service_type: role.to_string(),
+                http_address: "worker:8000".into(),
+                zmq_address: "tcp://worker:9000".into(),
+            })
+            .unwrap();
+            let mut registrations = Vec::new();
+            for sender in [b"old", b"old", b"new"] {
+                ServiceRegistry::handle_registration_message(
+                    &payload,
+                    sender,
+                    &registry.prefill_instances,
+                    &registry.decode_instances,
+                    KvConnector::Nixl,
+                    &registry.moriio_transfer_mode,
+                )
+                .await;
+                registrations.push(registry.registrations(role.clone()).pop().unwrap().1);
+            }
+            assert!(registrations[0].ptr_eq(&registrations[1]));
+            assert_eq!(registrations[0].strong_count(), 0);
+            assert_eq!(registrations[2].strong_count(), 1);
         }
-        assert!(registrations[0].ptr_eq(&registrations[1]));
-        assert_eq!(registrations[0].strong_count(), 0);
-        assert_eq!(registrations[2].strong_count(), 1);
     }
 
     fn make_moriio_msgpack(service_type: &str, transfer_mode: &str) -> Vec<u8> {

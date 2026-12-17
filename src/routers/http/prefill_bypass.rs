@@ -102,7 +102,7 @@ fn capacity_targets(
 ) -> HashMap<String, Vec<PrefillRegistration>> {
     let mut bases = HashMap::<_, Vec<_>>::new();
     if let Some(discovery) = discovery {
-        for (address, registration) in discovery.prefill_registrations() {
+        for (address, registration, _) in discovery.registrations(ServiceType::Prefill) {
             bases
                 .entry(VllmPDRouter::discovered_base_url(&address))
                 .or_default()
@@ -445,13 +445,22 @@ impl VllmPDRouter {
             let connector = self.kv_connector;
             let dp_size = self.intra_node_data_parallel_size;
             state.track_discovered_decodes(move || {
-                Self::expand_discovery_candidates(
-                    registry.get_instance_snapshots(ServiceType::Decode),
-                    ServiceType::Decode,
-                    connector,
-                    dp_size,
-                )
-                .unwrap_or_default()
+                let mut decodes = Vec::new();
+                for (address, registration, size) in registry.registrations(ServiceType::Decode) {
+                    let workers = Self::expand_discovery_candidates(
+                        vec![(address, String::new(), size)],
+                        ServiceType::Decode,
+                        connector,
+                        dp_size,
+                    )
+                    .unwrap_or_default();
+                    decodes.extend(
+                        workers
+                            .into_iter()
+                            .map(|worker| (worker, registration.clone())),
+                    );
+                }
+                decodes
             });
         }
         if let Some(feature) = self
