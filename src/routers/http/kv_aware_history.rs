@@ -10,7 +10,10 @@ use super::completion_output::{
     inspect_completion_load, observe_body_with, CompletionOutputObserver,
 };
 use crate::{
-    backend::{preprocess::completion_cache_read_fallback, WorkerPoolKind},
+    backend::{
+        preprocess::{completion_cache_read_fallback, completion_ids_need_render},
+        WorkerPoolKind,
+    },
     core::{Worker, WorkerRegistry},
     policies::{kv_aware_ops, CompletionHistoryRequest, HistoryObservation, LoadBalancingPolicy},
     protocols::spec::{CompletionRequest, GenerationRequest, GrpcRequestRef, PromptInput},
@@ -44,18 +47,22 @@ impl KvAwareHistoryHook {
         if !enabled {
             return None;
         }
-        let echo = match (pool, request.grpc_request()) {
+        let (echo, direct_ids) = match (pool, request.grpc_request()) {
             (Some(pool), Some(GrpcRequestRef::Completion(request)))
                 if completion_history_input(request)
                     && (pool == WorkerPoolKind::Http
                         || matches!(request.prompt, PromptInput::IntArray(_))) =>
             {
-                request.echo
+                (
+                    request.echo,
+                    matches!(request.prompt, PromptInput::IntArray(_))
+                        && !completion_ids_need_render(request),
+                )
             }
             // Chat uses the existing identity/render qualification below
             // rather than a second field allowlist.
             (Some(WorkerPoolKind::Http), Some(GrpcRequestRef::Chat(request))) => {
-                request.echo == Some(true)
+                (request.echo == Some(true), false)
             }
             _ => return None,
         };
@@ -67,8 +74,9 @@ impl KvAwareHistoryHook {
             .get_model()
             .filter(|m| !m.is_empty() && model_id.is_none_or(|id| id == *m))?;
         let policy = policy();
-        let request =
+        let mut request =
             kv_aware_ops(policy.as_ref())?.capture_completion_history(&workers(), model)?;
+        request.direct_ids = direct_ids;
         Some(HistoryCapture { request, echo })
     }
 }
@@ -282,14 +290,21 @@ mod tests {
         use crate::policies::KvAwarePolicy;
         use serde_json::json;
 
-        for (case, pool, prompt, expected) in [
-            ("HTTP text", WorkerPoolKind::Http, json!("prompt"), true),
-            ("HTTP IDs", WorkerPoolKind::Http, json!([1, 2]), true),
-            ("gRPC IDs", WorkerPoolKind::Grpc, json!([1, 2]), true),
-            ("gRPC text", WorkerPoolKind::Grpc, json!("prompt"), false),
+        use WorkerPoolKind::{Grpc, Http};
+        for (case, pool, prompt, truncate, direct) in [
+            ("HTTP text", Http, json!("prompt"), None, Some(false)),
+            ("HTTP IDs", Http, json!([1, 2]), None, Some(true)),
+            ("truncated IDs", Http, json!([1, 2]), Some(1), Some(false)),
+            ("gRPC IDs", Grpc, json!([1, 2]), None, Some(true)),
+            ("gRPC text", Grpc, json!("prompt"), None, None),
         ] {
-            let request: CompletionRequest =
+            let mut request: CompletionRequest =
                 serde_json::from_value(json!({"model": "model", "prompt": prompt})).unwrap();
+            if let Some(limit) = truncate {
+                request
+                    .other
+                    .insert("truncate_prompt_tokens".into(), json!(limit));
+            }
             let capture = KvAwareHistoryHook::capture(
                 true,
                 Some(pool),
@@ -298,7 +313,7 @@ mod tests {
                 || Arc::new(KvAwarePolicy::default()),
                 Vec::new,
             );
-            assert_eq!(capture.is_some(), expected, "{case}");
+            assert_eq!(capture.map(|c| c.request.direct_ids), direct, "{case}");
         }
     }
 

@@ -46,14 +46,29 @@ pub trait RegistrationCurrent: Send + Sync {
 /// Registrations captured before input preparation. A retry must not attach
 /// their tokens to another Worker object or a replacement at the same address.
 pub struct CompletionHistoryRequest {
-    registrations: HashSet<u64>,
+    // The weak reference keeps the allocation address unique across retries,
+    // without keeping the Worker alive. The ID also fences re-registration.
+    registrations: HashMap<usize, (u64, Weak<dyn Worker>)>,
+    pub(crate) direct_ids: bool,
 }
 
 impl CompletionHistoryRequest {
     fn registration_id(&self, worker: &dyn Worker, binding: &TargetBinding) -> Option<u64> {
         let history = binding.history.as_ref()?;
-        (self.registrations.contains(&history.id) && binding.is_history_worker(worker))
-            .then_some(history.id)
+        let (id, _) = self.registrations.get(&history.worker.as_ptr().addr())?;
+        (*id == history.id && binding.is_history_worker(worker)).then_some(history.id)
+    }
+
+    // A retry can reuse a URL-keyed render after both the Worker and its
+    // registration changed. That render cannot prove zero for another hint.
+    // Re-registering the same Worker does not change who prepared the input.
+    fn owns_input(&self, binding: &TargetBinding, tokens: KvRequestTokens<'_>) -> bool {
+        self.direct_ids
+            || matches!(tokens, KvRequestTokens::Shared(_))
+            || binding.history.as_ref().is_some_and(|current| {
+                self.registrations
+                    .contains_key(&current.worker.as_ptr().addr())
+            })
     }
 }
 
@@ -1894,11 +1909,19 @@ impl KvAwarePolicy {
                     && requested_model != worker.base_url()
                     && requested_model != worker.url()
                     && b.cache_key.as_ref()?.model.as_ref() == requested_model)
-                    .then_some(history.id)
+                    .then(|| {
+                        (
+                            history.worker.as_ptr().addr(),
+                            (history.id, history.worker.clone()),
+                        )
+                    })
             })
             .collect();
         self.completion_history.get_or_init(Default::default);
-        CompletionHistoryRequest { registrations }
+        CompletionHistoryRequest {
+            registrations,
+            direct_ids: false,
+        }
     }
 
     fn commit_history_observation(&self, worker: &dyn Worker, observation: HistoryObservation) {
@@ -2473,7 +2496,9 @@ impl KvAwarePolicy {
                         &components,
                         eligible.as_deref(),
                     )?;
-                    if history.is_some() && history_inputs.iter().any(Option::is_some) {
+                    if let Some(request) =
+                        history.filter(|_| history_inputs.iter().any(Option::is_some))
+                    {
                         let feasible: Vec<usize> =
                             eligible.unwrap_or_else(|| (0..plan.healthy.len()).collect());
                         let base = position;
@@ -2493,6 +2518,7 @@ impl KvAwarePolicy {
                                     .and_then(Option::as_ref)
                                     .filter(|_| {
                                         binding.is_history_worker(workers[plan.healthy[i]].as_ref())
+                                            && request.owns_input(binding, input.tokens)
                                     })
                                     .filter(|_| {
                                         !plan
@@ -6581,6 +6607,36 @@ mod tests {
             .unwrap();
         assert_eq!(receipt.worker_index, 1);
         release_receipt(&workers, &receipt);
+
+        // A fresh registration for the replacement still cannot validate
+        // per-worker prompts prepared by the previous object at that URL.
+        register_empty_history_worker(&policy, &replaced_a, &old_binding.target, 2);
+        replaced_a.increment_load();
+        let updated = [replaced_a.clone(), workers[1].clone()];
+        for (case, tokens, expected) in [
+            ("stale render", input.tokens, 0),
+            (
+                "shared IDs",
+                KvRequestTokens::Shared(Some(&[1, 2, 3, 4])),
+                1,
+            ),
+        ] {
+            let (receipt, observation) = policy
+                .select_with_context(
+                    &updated,
+                    QualifiedKvInput { tokens, ..input },
+                    SelectionIdentity::default(),
+                    &[],
+                    Some(&captured),
+                )
+                .unwrap();
+            release_receipt(&updated, &receipt);
+            assert_eq!(receipt.worker_index, expected, "{case}");
+            assert_eq!(observation.is_some(), expected == 1, "{case}");
+            assert_eq!(receipt.new_prefill_tokens, 4, "{case}");
+            assert_eq!((replaced_a.load(), workers[1].load()), (1, 1), "{case}");
+        }
+        replaced_a.decrement_load();
 
         // Ordinary registration still clears the old history without an
         // explicit unregister, even when it keeps the target and provider.
