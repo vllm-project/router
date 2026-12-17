@@ -237,7 +237,7 @@ enum StagePin {
 /// the policy is not run a second time.
 fn stage_session_pin(
     stage: Stage,
-    persistent: &[Arc<dyn Worker>],
+    workers: &[Arc<dyn Worker>],
     projected: &[Arc<dyn Worker>],
     selected_indices: &[usize],
     endpoints: &[PdEndpoint],
@@ -254,14 +254,20 @@ fn stage_session_pin(
     if !affinity.is_enabled() || !crate::session_affinity::SessionAffinity::applies(policy.name()) {
         return StagePin::Skip;
     }
+    // Clone the registered workers only after the pin applies. A pin-off
+    // request and a policy that owns its placement never pay for this list.
     // `projected` is a fresh PolicyWorker per selection. The pin module matches
     // by allocation address, so the pin has to hold the registered worker.
+    let persistent: Vec<Arc<dyn Worker>> = selected_indices
+        .iter()
+        .map(|&index| workers[index].clone())
+        .collect();
     let Some((picked, outcome)) = affinity.route(
         context.session_key,
-        persistent,
+        &persistent,
         &[],
         policy.ranks_by_load(),
-        |counts| stage_first_pick(policy, persistent, projected, counts, context, stage),
+        |counts| stage_first_pick(policy, &persistent, projected, counts, context, stage),
     ) else {
         return StagePin::None;
     };
@@ -389,10 +395,6 @@ fn select_stage(
                 .get(&(stage, endpoints[index].clone()))
                 .is_none_or(|load| load.decode_tokens().is_some())
         });
-    let persistent: Vec<Arc<dyn Worker>> = selected_indices
-        .iter()
-        .map(|&index| workers[index].clone())
-        .collect();
     let projected: Vec<Arc<dyn Worker>> = selected_indices
         .iter()
         .map(|&index| {
@@ -415,7 +417,7 @@ fn select_stage(
         });
     match stage_session_pin(
         stage,
-        &persistent,
+        workers,
         &projected,
         &selected_indices,
         endpoints,
