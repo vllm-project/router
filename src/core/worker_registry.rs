@@ -101,6 +101,15 @@ pub struct WorkerRegistry {
     mutation_lock: parking_lot::Mutex<WorkerLoadSlots>,
 }
 
+impl Drop for WorkerRegistry {
+    fn drop(&mut self) {
+        let slots = self.mutation_lock.get_mut();
+        for gauge in slots.by_url.values() {
+            gauge.retire(slots.label);
+        }
+    }
+}
+
 impl WorkerRegistry {
     /// Creates a registry with numeric worker slots local to this registry.
     ///
@@ -152,7 +161,7 @@ impl WorkerRegistry {
         // Initial publication can wait for earlier writes; leave all routing
         // entries visible until that completes.
         if let Some(load) = worker.load_state() {
-            load.register(slots.register(worker.url()));
+            load.register(slots.register(worker.url()), worker.circuit_breaker());
         } else {
             slots.remove(worker.url());
         }
@@ -296,9 +305,11 @@ impl WorkerRegistry {
         }
     }
 
-    /// Read URLs and slots under the registration lock so a removal or reuse
-    /// cannot split the snapshot. This only reads registry-owned data.
-    pub(crate) fn list_with_load_slots(&self) -> (Vec<String>, HashMap<String, usize>) {
+    /// Snapshot of registered URLs and their metric slots, as in GET /list_workers.
+    /// URL mode returns an empty map. Workers without load state have no slot.
+    /// Slots may be reused as soon as a worker is removed. Do not cache this
+    /// mapping for future writes. Prefer the Worker methods for decisions and outcomes.
+    pub fn list_with_load_slots(&self) -> (Vec<String>, HashMap<String, usize>) {
         let slots = self.mutation_lock.lock();
         let urls = self.get_all_urls();
         if slots.label == WorkerMetricLabel::Url {
@@ -941,6 +952,77 @@ mod tests {
         assert!(handle
             .render()
             .contains(r#"vllm_router_running_requests{worker="0"} 1"#));
+    }
+
+    #[test]
+    fn replacement_with_independent_breaker_keeps_shared_load_only() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let registry = WorkerRegistry::new();
+        let old = Arc::new(
+            BasicWorker::new("http://same".into(), WorkerType::Regular)
+                .with_circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    ..Default::default()
+                }),
+        );
+        registry.register(old.clone());
+        old.increment_load();
+        let current = Arc::new(
+            old.as_ref()
+                .clone()
+                .with_circuit_breaker_config(Default::default()),
+        );
+        registry.register(current.clone());
+        old.record_outcome(false);
+        let scrape = handle.render();
+        assert!(
+            scrape.contains(r#"vllm_router_cb_state{worker="0"} 0"#),
+            "{scrape}"
+        );
+        assert!(scrape.contains(
+            r#"vllm_router_cb_outcomes_total{worker="unregistered",outcome="failure"} 1"#
+        ));
+        assert_eq!(current.load(), 1);
+        assert_load_sample(&handle, 1);
+        old.decrement_load();
+        assert_load_sample(&handle, 0);
+    }
+
+    #[test]
+    fn dropping_registry_retires_vacant_and_reused_slots() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let registry = WorkerRegistry::new();
+        let worker = |url: &str| Arc::new(BasicWorker::new(url.into(), WorkerType::Regular));
+        let old = worker("http://old");
+        registry.register(old.clone());
+        let spare = worker("http://spare");
+        registry.register(spare.clone());
+        spare.increment_load();
+        spare.load_state().unwrap().track_running_requests();
+        drop(registry);
+
+        let next = WorkerRegistry::new();
+        next.register(worker("http://new"));
+        old.increment_load();
+        old.set_healthy(false);
+        let scrape = handle.render();
+        for sample in [
+            r#"vllm_router_worker_load{worker="0"} 0"#,
+            r#"vllm_router_worker_health{worker="0"} 1"#,
+            r#"vllm_router_worker_load{worker="1"} 0"#,
+            r#"vllm_router_running_requests{worker="1"} 0"#,
+            r#"vllm_router_worker_health{worker="1"} NaN"#,
+            r#"vllm_router_cb_state{worker="1"} NaN"#,
+        ] {
+            assert!(
+                scrape.lines().any(|line| line == sample),
+                "missing {sample} in {scrape}"
+            );
+        }
     }
 
     #[test]

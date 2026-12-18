@@ -99,6 +99,10 @@ impl CircuitBreaker {
         }
     }
 
+    pub(super) fn shares_state_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
     /// Check if a request can be executed
     pub fn can_execute(&self) -> bool {
         // First check if we need to transition from Open to HalfOpen

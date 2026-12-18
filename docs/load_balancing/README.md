@@ -36,7 +36,10 @@ For example, a response containing
 `vllm_router_worker_load{worker="0"}`. The response also includes the
 existing `urls` list. A slot can point to a different URL after removal, so
 retain the mapping alongside historical scrapes if you need URL attribution.
-Counters accumulate across slot reuse.
+Counters accumulate across slot reuse. Rust callers can get the same snapshot
+with `WorkerRegistry::list_with_load_slots()`. A snapshot does not reserve a slot.
+Use `Worker::record_policy_decision` and `Worker::record_outcome` for updates
+that must stay tied to the current registration.
 
 Replacing a worker at the same URL keeps the old instance's in-flight load
 in both load gauges until those requests drain. Only the current instance
@@ -63,7 +66,8 @@ when only one option is supplied. Omitted `prometheus_host` and
 `prometheus_port` default independently to `127.0.0.1` and `29000`.
 For example, `prometheus_port=0` fails validation even if the host is omitted.
 
-Removing a worker sets load and tracked running requests to zero in both modes.
+Removing a worker or dropping its registry sets load and tracked running
+requests to zero in both modes.
 
 - **Slot mode** sets health and breaker state to `NaN` so a vacant slot does
   not match `== 0` alerts. Exclude vacant slots before aggregating to avoid

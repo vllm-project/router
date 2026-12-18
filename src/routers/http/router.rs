@@ -8042,6 +8042,40 @@ mod tests {
         assert_eq!(worker.load(), 0);
     }
 
+    #[test]
+    fn first_tracked_request_survives_same_url_handoff() {
+        use crate::config::WorkerMetricLabel;
+        use crate::core::{BasicWorker, WorkerRegistry, WorkerType};
+
+        let url = "http://same";
+        for (mode, label) in [
+            (WorkerMetricLabel::Slot, "0"),
+            (WorkerMetricLabel::Url, url),
+        ] {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let registry = WorkerRegistry::with_metric_label(mode);
+            let worker = || Arc::new(BasicWorker::new(url.into(), WorkerType::Regular));
+            let old = worker();
+            registry.register(old.clone());
+            // Replace between reservation and guard construction in from_selection.
+            old.increment_load();
+            registry.register(worker());
+            let request = RequestLoadGuard::new(Some(old), None);
+            let check = |n: usize| {
+                let text = handle.render();
+                for metric in ["worker_load", "running_requests"] {
+                    let sample = format!(r#"vllm_router_{metric}{{worker="{label}"}} {n}"#);
+                    assert!(text.lines().any(|line| line == sample), "{text}");
+                }
+            };
+            check(1);
+            drop(request);
+            check(0);
+        }
+    }
+
     fn admitted_kv_load(
         worker: Arc<dyn Worker>,
         manager: Arc<crate::policies::InMemorySlotManager>,

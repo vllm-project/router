@@ -343,13 +343,23 @@ impl<'a> MetricTarget<'a> {
 }
 
 fn with_metric_label(worker: &(impl Worker + ?Sized), record: impl FnOnce(MetricTarget<'_>)) {
+    with_load_label(worker, Some(worker.circuit_breaker()), record);
+}
+
+fn with_load_label(
+    worker: &(impl Worker + ?Sized),
+    breaker: Option<&CircuitBreaker>,
+    record: impl FnOnce(MetricTarget<'_>),
+) {
     if let Some(load) = worker.load_state() {
         // Pin this generation for the duration of the write. Independent
         // counters can run concurrently without blocking load transitions.
         let attached = load.gauge.lock().clone();
         if let Some(binding) = attached {
             let generation = binding.gauge.generation.read();
-            if *generation == binding.generation {
+            if *generation == binding.generation
+                && breaker.is_none_or(|cb| cb.shares_state_with(&binding.breaker))
+            {
                 return record(MetricTarget::Active(&binding.gauge.label));
             }
             drop(generation);
@@ -386,6 +396,7 @@ struct SlotState {
 struct WorkerMetricBinding {
     gauge: Arc<WorkerLoadGauge>,
     generation: u64,
+    breaker: CircuitBreaker,
 }
 
 /// One registration's metric slot. Replacing a worker at the same URL keeps
@@ -439,7 +450,7 @@ impl WorkerLoadGauge {
 #[derive(Default)]
 pub struct WorkerLoad {
     counter: AtomicUsize,
-    gauge: parking_lot::Mutex<Option<WorkerMetricBinding>>,
+    gauge: parking_lot::Mutex<Option<Arc<WorkerMetricBinding>>>,
     // Keep concurrent status publishers ordered without serializing counters.
     status: parking_lot::Mutex<()>,
     discovery_load_key: Option<metrics::Key>,
@@ -467,7 +478,7 @@ impl WorkerLoad {
         }
     }
 
-    pub(super) fn register(&self, gauge: &Arc<WorkerLoadGauge>) {
+    pub(super) fn register(&self, gauge: &Arc<WorkerLoadGauge>, breaker: &CircuitBreaker) {
         let mut attached = self.gauge.lock();
         let mut generation = gauge.generation.write();
         let mut state = gauge.state.lock();
@@ -480,16 +491,20 @@ impl WorkerLoad {
             gauge.publish_load(active);
         }
         *generation += 1;
-        *attached = Some(WorkerMetricBinding {
+        // A clone can share load and health but have a separately configured breaker.
+        *attached = Some(Arc::new(WorkerMetricBinding {
             gauge: gauge.clone(),
             generation: *generation,
-        });
+            breaker: breaker.clone(),
+        }));
     }
 
     pub(crate) fn track_running_requests(&self) {
         if let Some(binding) = self.gauge.lock().as_ref() {
             let generation = binding.gauge.generation.read();
-            if *generation != binding.generation {
+            // A same-URL handoff can happen after reservation but before the
+            // HTTP guard starts tracking. The old load still contributes.
+            if *generation != binding.generation && self.current() == 0 {
                 return;
             }
             if let Some(active) = binding.gauge.state.lock().as_mut() {
@@ -637,7 +652,8 @@ impl Worker for BasicWorker {
 
     fn set_healthy(&self, healthy: bool) {
         self.healthy.store(healthy, Ordering::Release);
-        with_metric_label(self, |label| {
+        // Health is shared even when a clone installs a different breaker.
+        with_load_label(self, None, |label| {
             if let MetricTarget::Active(label) = label {
                 let _status = self.load.status.lock();
                 RouterMetrics::set_worker_health(label, self.is_healthy());

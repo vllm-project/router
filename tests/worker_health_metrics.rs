@@ -40,8 +40,9 @@ fn registration_exports_current_health() {
         registry.register(healthy.clone());
         registry.register(unhealthy.clone());
 
-        assert_health_metric(&handle, 0, 1);
-        assert_health_metric(&handle, 1, 0);
+        let (_, slots) = registry.list_with_load_slots();
+        assert_health_metric(&handle, slots[healthy.url()], 1);
+        assert_health_metric(&handle, slots[unhealthy.url()], 0);
         assert!(healthy.is_healthy());
         assert!(!unhealthy.is_healthy());
     });
