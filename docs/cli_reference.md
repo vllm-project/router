@@ -151,6 +151,92 @@ Restrict the Kubernetes namespace and pod selectors to trusted workers.
 With native vLLM ZMQ discovery, `/health` checks the counts of registered
 prefill and decode workers.
 
+Pressure routing needs a mapping for every candidate engine or DP rank. An
+enabled stage with no mappings logs a startup warning and continues with
+ordinary placement. The identity selector must match a live
+`router_kv_identity` series in the same `/metrics` response as the KV and queue
+gauges; stock vLLM metrics do not provide this router identity series by
+themselves. Deploy an identity exporter and replace the example IDs and labels
+with values verified from each engine:
+
+```json
+{
+  "decode": {
+    "mode": "on",
+    "queue_routing": true,
+    "decode_fit": {
+      "block_size": 16,
+      "usable_blocks": 32768,
+      "max_sequences": 256
+    },
+    "mappings": [
+      {
+        "inference_endpoint": "http://decode:8001",
+        "dp_rank": 0,
+        "metrics_url": "http://decode:8001/metrics",
+        "usage": {
+          "name": "vllm:kv_cache_usage_perc",
+          "labels": {"engine": "0", "model_name": "your-model", "dp_rank": "0"}
+        },
+        "identity": {
+          "name": "router_kv_identity",
+          "labels": {
+            "stage": "decode", "endpoint": "http://decode:8001", "dp_rank": "0",
+            "engine_id": "decode-rank-0", "instance_epoch": "boot-2026-01",
+            "layout_fingerprint": "layout-16-32768", "engine": "0",
+            "model_name": "your-model"
+          }
+        },
+        "expected_engine_id": "decode-rank-0",
+        "expected_instance_epoch": "boot-2026-01",
+        "expected_layout_fingerprint": "layout-16-32768"
+      },
+      {
+        "inference_endpoint": "http://decode:8001",
+        "dp_rank": 1,
+        "metrics_url": "http://decode:8001/metrics",
+        "usage": {
+          "name": "vllm:kv_cache_usage_perc",
+          "labels": {"engine": "1", "model_name": "your-model", "dp_rank": "1"}
+        },
+        "identity": {
+          "name": "router_kv_identity",
+          "labels": {
+            "stage": "decode", "endpoint": "http://decode:8001", "dp_rank": "1",
+            "engine_id": "decode-rank-1", "instance_epoch": "boot-2026-01",
+            "layout_fingerprint": "layout-16-32768", "engine": "1",
+            "model_name": "your-model"
+          }
+        },
+        "expected_engine_id": "decode-rank-1",
+        "expected_instance_epoch": "boot-2026-01",
+        "expected_layout_fingerprint": "layout-16-32768"
+      }
+    ]
+  }
+}
+```
+
+The two entries above map separate DP ranks behind one inference endpoint;
+use distinct inference endpoints and `dp_rank: null` for separate engines
+without DP; the identity series for an unranked engine must use
+`dp_rank="aggregate"`. `usable_blocks` and `max_sequences` must match the
+effective vLLM scheduler layout, not the device's advertised capacity. A
+mapping is usable only while its configured identity labels match the live identity series.
+Inspect `vllm_router_pd_pressure_decisions_total` by `stage`, `mode`, and
+`reason` to see overrides and fallback causes; `vllm_router_pd_pressure_overrides_total`
+counts actual on-mode reroutes.
+
+Save the JSON as `pressure.json` and pass it to the Rust CLI as a single string:
+
+```bash
+vllm-router --vllm-pd-disaggregation \
+  --prefill http://prefill:8000 \
+  --decode http://decode:8001 \
+  --decode-policy cache_aware \
+  --pd-pressure-config "$(cat pressure.json)"
+```
+
 For static configuration, provide both prefill and decode workers:
 
 ```bash

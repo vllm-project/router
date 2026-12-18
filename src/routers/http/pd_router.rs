@@ -312,13 +312,19 @@ impl PendingStageSelection<'_> {
 
 // snapshot() returns one sample per projected worker, in the original supplied
 // order. 'eligible' contains indices in that projection, including for DP ranks.
+#[derive(Clone, Copy)]
+struct DecodeFitRequest {
+    prompt_tokens: Option<usize>,
+    single_sequence: bool,
+}
+
 fn pressure_candidates(
     config: &crate::kv_pressure::StagePressureConfig,
     snapshot: &crate::kv_pressure::StageSnapshot,
     picked: usize,
     eligible: &[usize],
-    prompt_tokens: Option<usize>,
-    local_load: impl Fn(usize) -> Option<usize>,
+    request: DecodeFitRequest,
+    local_state: impl Fn(usize) -> Option<(usize, Option<Instant>)>,
 ) -> Result<Vec<usize>, &'static str> {
     let baseline = snapshot.samples.get(picked).ok_or("missing_sample")?;
     if !config.queue_routing {
@@ -342,12 +348,22 @@ fn pressure_candidates(
         };
     }
     if let Some(layout) = &config.decode_fit {
+        if !request.single_sequence {
+            return Err("unsupported_sequence_count");
+        }
         // Use the full prompt plus one Decode token, without guessing prefix hits.
         let need = layout
-            .required_blocks(prompt_tokens)
+            .required_blocks(request.prompt_tokens)
             .ok_or("unknown_prompt_size")?;
         let original = baseline.queue.map_err(|e| e.as_str())?;
-        if original.capacity_waiting == 0 && layout.can_fit(need, baseline.usage, original.running)
+        let (local_original, original_dispatch) =
+            local_state(picked).ok_or("missing_local_load")?;
+        let local_original = u64::try_from(local_original).map_err(|_| "invalid_local_load")?;
+        let original_sample_is_fresh =
+            original_dispatch.is_none_or(|dispatched| baseline.scrape_started_at > dispatched);
+        if original_sample_is_fresh
+            && original.capacity_waiting == 0
+            && layout.can_fit(need, baseline.usage, original.running.max(local_original))
         {
             return Err("original_fits");
         }
@@ -355,9 +371,14 @@ fn pressure_candidates(
         for &i in eligible {
             let sample = snapshot.samples.get(i).ok_or("missing_sample")?;
             let q = sample.queue.map_err(|e| e.as_str())?;
-            // Require a clear queue and no unobserved local dispatches to the peer.
+            let Some((local, dispatch)) = local_state(i) else {
+                continue;
+            };
+            // Require a clear queue, a current local count, and an observation
+            // that started after the endpoint's latest local Decode dispatch.
             if i != picked
-                && layout.peer_can_admit(need, sample.usage, q.running, q.waiting, local_load(i))
+                && dispatch.is_none_or(|dispatched| sample.scrape_started_at > dispatched)
+                && layout.peer_can_admit(need, sample.usage, q.running, q.waiting, Some(local))
             {
                 peers.push(i);
             }
@@ -379,7 +400,11 @@ fn pressure_candidates(
             .ok_or("missing_sample")?
             .queue
             .map_err(|e| e.as_str())?;
-        if i != picked && peer.running == 0 && peer.waiting == 0 && local_load(i) == Some(0) {
+        if i != picked
+            && peer.running == 0
+            && peer.waiting == 0
+            && local_state(i).is_some_and(|(load, _)| load == 0)
+        {
             idle.push(i);
         }
     }
@@ -615,8 +640,19 @@ fn select_stage<'a>(
                             &snapshot,
                             picked,
                             view.indices(),
-                            prepared.and_then(|p| p.prompt_tokens),
-                            |i| view.load(i),
+                            DecodeFitRequest {
+                                prompt_tokens: prepared.and_then(|p| p.prompt_tokens),
+                                single_sequence: context.decode_fit_single_sequence,
+                            },
+                            |i| {
+                                let worker_index = selected_indices[i];
+                                Some((
+                                    view.load(i)?,
+                                    loads
+                                        .get(&(stage, endpoints[worker_index].clone()))
+                                        .and_then(|load| load.last_decode_dispatch_at),
+                                ))
+                            },
                         ) {
                             Err(reason) => observation.reason = reason,
                             Ok(candidates) => {
@@ -1925,6 +1961,7 @@ impl PdRouterBase {
             decode_pricing: None,
             route: "/health_generate",
             probe: true,
+            decode_fit_single_sequence: true,
         };
         let (selection, _attempt) =
             match self.select_and_admit(prefill_workers, decode_workers, &context) {
@@ -2464,6 +2501,7 @@ mod tests {
             decode_pricing: None,
             route: "/health_generate",
             probe: true,
+            decode_fit_single_sequence: true,
         };
         let (selection, attempt) = router
             .select_and_admit(&prefill_workers, &decode_workers, &context)
@@ -2498,6 +2536,7 @@ mod tests {
             decode_pricing: None,
             route: "/health_generate",
             probe: true,
+            decode_fit_single_sequence: true,
         };
         assert!(router.select_and_admit(&empty, &empty, &context).is_none());
         assert!(router.pd_load.snapshot().is_empty());
@@ -4138,6 +4177,7 @@ mod admission_tests {
             decode_pricing: None,
             route: "/v1/completions",
             probe: false,
+            decode_fit_single_sequence: true,
         }
     }
 
@@ -4229,6 +4269,7 @@ mod admission_tests {
             decode_pricing: None,
             route: "/v1/completions",
             probe: false,
+            decode_fit_single_sequence: true,
         }
     }
 
@@ -4261,6 +4302,51 @@ mod admission_tests {
             .get(&(stage, endpoint.clone()))
             .copied()
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn replacement_decode_dispatch_updates_timestamp_after_count_returns_to_one() {
+        let manager = Arc::new(PdLoadManager::default());
+        let p = pool("replace-p", 1);
+        let d = pool("replace-d", 1);
+        let policy = KvAwarePolicy::default();
+
+        let (_, first) = admit_with(&manager, &p, &d, &policy, &context());
+        let endpoint = first.decode_endpoint().unwrap().clone();
+        first.begin_decode();
+        let first_dispatch = sample(&manager, Stage::Decode, &endpoint)
+            .last_decode_dispatch_at
+            .expect("first dispatch is recorded");
+        assert_eq!(
+            sample(&manager, Stage::Decode, &endpoint).active_decode_requests,
+            1
+        );
+        drop(first);
+        let idle = sample(&manager, Stage::Decode, &endpoint);
+        assert_eq!(idle.active_decode_requests, 0);
+        assert_eq!(idle.pending_decode_requests, 0);
+        assert_eq!(
+            manager.last_decode_dispatch_at(&endpoint),
+            Some(first_dispatch)
+        );
+
+        // A scrape begun now can still report one running request after the
+        // replacement is dispatched, but that count no longer describes the
+        // pre-replacement KV footprint.
+        let scrape_before_replacement = Instant::now();
+        let (_, replacement) = admit_with(&manager, &p, &d, &policy, &context());
+        replacement.begin_decode();
+        let current = sample(&manager, Stage::Decode, &endpoint);
+        assert_eq!(current.active_decode_requests, 1);
+        assert!(current.last_decode_dispatch_at.unwrap() > scrape_before_replacement);
+        assert!(current.last_decode_dispatch_at.unwrap() > first_dispatch);
+        drop(replacement);
+        let finished = sample(&manager, Stage::Decode, &endpoint);
+        assert_eq!(finished.active_decode_requests, 0);
+        assert_eq!(
+            manager.last_decode_dispatch_at(&endpoint),
+            current.last_decode_dispatch_at
+        );
     }
 
     #[test]
@@ -4921,13 +5007,22 @@ mod admission_tests {
             usage: f64,
         ) -> PressureSample {
             let now = Instant::now();
+            sample_at(worker_index, queue, usage, now)
+        }
+
+        fn sample_at(
+            worker_index: usize,
+            queue: Result<SchedulerQueue, InvalidReason>,
+            usage: f64,
+            started_at: Instant,
+        ) -> PressureSample {
             PressureSample {
                 worker_index,
                 observation: EngineSample {
                     queue,
                     usage,
-                    scrape_started_at: now,
-                    scrape_completed_at: now,
+                    scrape_started_at: started_at,
+                    scrape_completed_at: started_at,
                     source_sample_time: None,
                     binding_generation: 1,
                     layout_fingerprint: "layout".into(),
@@ -4971,9 +5066,17 @@ mod admission_tests {
                     samples: vec![sample(4, original, 0.25), sample(8, peer, 0.96)],
                 };
                 assert_eq!(
-                    pressure_candidates(&config, &snapshot, 0, &[0, 1], None, |i| Some(
-                        if i == 0 { 1 } else { booked }
-                    )),
+                    pressure_candidates(
+                        &config,
+                        &snapshot,
+                        0,
+                        &[0, 1],
+                        DecodeFitRequest {
+                            prompt_tokens: None,
+                            single_sequence: true,
+                        },
+                        |i| Some((if i == 0 { 1 } else { booked }, None))
+                    ),
                     expected
                 );
             }
@@ -4999,10 +5102,56 @@ mod admission_tests {
                     ],
                 };
                 assert_eq!(
-                    pressure_candidates(&config, &snapshot, 0, &[0, 1], Some(1280), |_| Some(0)),
+                    pressure_candidates(
+                        &config,
+                        &snapshot,
+                        0,
+                        &[0, 1],
+                        DecodeFitRequest {
+                            prompt_tokens: Some(1280),
+                            single_sequence: true,
+                        },
+                        |_| Some((0, None))
+                    ),
                     expected
                 );
             }
+            let snapshot = StageSnapshot {
+                samples: vec![
+                    sample(4, queue(31, 0, 0), 0.2),
+                    sample(8, queue(0, 0, 0), 0.2),
+                ],
+            };
+            assert_eq!(
+                pressure_candidates(
+                    &config,
+                    &snapshot,
+                    0,
+                    &[0, 1],
+                    DecodeFitRequest {
+                        prompt_tokens: Some(1280),
+                        single_sequence: true,
+                    },
+                    |i| Some((if i == 0 { 32 } else { 0 }, None)),
+                ),
+                Ok(vec![1]),
+                "31 sampled plus one local reservation already consumes 32 sequence slots"
+            );
+            assert_eq!(
+                pressure_candidates(
+                    &config,
+                    &snapshot,
+                    0,
+                    &[0, 1],
+                    DecodeFitRequest {
+                        prompt_tokens: Some(1280),
+                        single_sequence: false,
+                    },
+                    |i| Some((if i == 0 { 31 } else { 0 }, None)),
+                ),
+                Err("unsupported_sequence_count"),
+                "the one-sequence estimate must not admit n>1 or best_of>1 requests"
+            );
             for (length, original, peer, running, waiting, booked, expected) in [
                 (Some(1280), 35, 7, 3, 0, 3, Ok(vec![1])),
                 (Some(1280), 24, 7, 3, 0, 3, Err("original_fits")),
@@ -5020,10 +5169,71 @@ mod admission_tests {
                     ],
                 };
                 assert_eq!(
-                    pressure_candidates(&config, &snapshot, 0, &[0, 1], length, |_| Some(booked)),
+                    pressure_candidates(
+                        &config,
+                        &snapshot,
+                        0,
+                        &[0, 1],
+                        DecodeFitRequest {
+                            prompt_tokens: length,
+                            single_sequence: true,
+                        },
+                        |_| Some((booked, None))
+                    ),
                     expected
                 );
             }
+
+            let dispatch_at = Instant::now() - Duration::from_millis(1);
+            let stale_peer = StageSnapshot {
+                samples: vec![
+                    sample(4, queue(32, 0, 0), 0.95),
+                    sample_at(
+                        8,
+                        queue(1, 0, 0),
+                        0.2,
+                        dispatch_at - Duration::from_millis(1),
+                    ),
+                ],
+            };
+            let local_state =
+                |i| Some((if i == 0 { 32 } else { 1 }, (i == 1).then_some(dispatch_at)));
+            assert_eq!(
+                pressure_candidates(
+                    &config,
+                    &stale_peer,
+                    0,
+                    &[0, 1],
+                    DecodeFitRequest {
+                        prompt_tokens: Some(1280),
+                        single_sequence: true,
+                    },
+                    local_state,
+                ),
+                Err("no_fitting_peer"),
+                "a 1->0->1 replacement keeps the count but invalidates the old capacity sample"
+            );
+            let fresh_peer = StageSnapshot {
+                samples: vec![
+                    sample(4, queue(32, 0, 0), 0.95),
+                    sample_at(8, queue(1, 0, 0), 0.2, Instant::now()),
+                ],
+            };
+            assert_eq!(
+                pressure_candidates(
+                    &config,
+                    &fresh_peer,
+                    0,
+                    &[0, 1],
+                    DecodeFitRequest {
+                        prompt_tokens: Some(1280),
+                        single_sequence: true,
+                    },
+                    local_state,
+                ),
+                Ok(vec![1]),
+                "a scrape started after the replacement dispatch restores the peer candidate"
+            );
         }
 
         #[tokio::test]
@@ -5776,6 +5986,7 @@ mod admission_tests {
                 decode_pricing: None,
                 route: "/v1/completions",
                 probe: false,
+                decode_fit_single_sequence: true,
             }
         }
 

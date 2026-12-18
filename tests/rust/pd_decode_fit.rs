@@ -30,6 +30,7 @@ struct Seen {
     dispatched: Mutex<HashMap<String, (String, Option<String>)>>,
     fail_stage: AtomicUsize,
     sequence: AtomicUsize,
+    decode_running: AtomicUsize,
 }
 #[derive(Clone)]
 struct Engine {
@@ -52,8 +53,13 @@ async fn capacity(State(engine): State<Engine>) -> Response {
     let epoch = "boot-1";
     let name = &engine.name;
     let labels = format!(r#"engine="{name}",model_name="pressure-model""#);
+    let running = if engine.name.starts_with('d') {
+        engine.seen.decode_running.load(Ordering::SeqCst)
+    } else {
+        0
+    };
     let queue = format!(
-        "vllm:num_requests_running{{{labels}}} 0\nvllm:num_requests_waiting{{{labels}}} 0\nvllm:num_requests_waiting_by_reason{{{labels},reason=\"capacity\"}} 0\n"
+        "vllm:num_requests_running{{{labels}}} {running}\nvllm:num_requests_waiting{{{labels}}} 0\nvllm:num_requests_waiting_by_reason{{{labels},reason=\"capacity\"}} 0\n"
     );
     format!(
         "vllm:kv_cache_usage_perc{{engine=\"{name}\",model_name=\"pressure-model\"}} {usage}\n\
@@ -276,15 +282,19 @@ impl Fixture {
 
     async fn request(&self, streaming: bool, expected: StatusCode) {
         let sequence = self.seen.sequence.fetch_add(1, Ordering::SeqCst);
+        self.request_json(
+            json!({"model":"pressure-model","prompt":"shared pressure prefix",
+                "user":format!("request-{sequence}"),"stream":streaming,"max_tokens":8}),
+            expected,
+        )
+        .await;
+    }
+
+    async fn request_json(&self, body: Value, expected: StatusCode) {
+        let streaming = body["stream"].as_bool() == Some(true);
         let response = self
             .router
-            .route_transparent(
-                None,
-                "/v1/completions",
-                &Method::POST,
-                json!({"model":"pressure-model","prompt":"shared pressure prefix",
-                "user":format!("request-{sequence}"),"stream":streaming,"max_tokens":8}),
-            )
+            .route_transparent(None, "/v1/completions", &Method::POST, body)
             .await;
         assert_eq!(response.status(), expected);
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
@@ -372,6 +382,44 @@ async fn http_pd_request_sized_decode_fit_preserves_or_changes_actual_dispatch()
         .expect("timed out waiting for an identity-checked decode fit decision");
         assert_no_pd_occupancy(&handle);
     }
+}
+
+#[tokio::test]
+async fn http_pd_decode_fit_falls_back_for_multiple_sequences_with_one_slot_left() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _scope = metrics::set_default_local_recorder(&recorder);
+    let fixture = Fixture::with_decode_fit("off", "on", Some(4)).await;
+    fixture.seen.decode_running.store(31, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            fixture.seen.dispatched.lock().unwrap().clear();
+            let before = counter(&handle, "decode", Some("unsupported_sequence_count"));
+            fixture
+                .request_json(
+                    json!({
+                        "model":"pressure-model",
+                        "prompt":"shared pressure prefix",
+                        "n":2,
+                        "stream":false,
+                        "max_tokens":8
+                    }),
+                    StatusCode::OK,
+                )
+                .await;
+            if counter(&handle, "decode", Some("unsupported_sequence_count")) > before {
+                let dispatched = fixture.seen.dispatched.lock().unwrap();
+                let (prefill, decode) = dispatched.values().next().unwrap();
+                assert_eq!(prefill, "p0");
+                assert_eq!(decode.as_deref(), Some("d0"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for the conservative multi-sequence fallback");
+    assert_no_pd_occupancy(&handle);
 }
 
 #[tokio::test]

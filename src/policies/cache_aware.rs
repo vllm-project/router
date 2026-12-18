@@ -111,6 +111,9 @@ pub(crate) struct PreparedCacheSelectionView<'a> {
     loads: Option<Vec<Option<usize>>>,
     // Sample once per view. Re-evaluating the same view has no RNG side effects.
     tie_seed: OnceCell<u64>,
+    // One stable random priority per worker avoids correlating choices when the
+    // same view is evaluated over different ordered candidate subsets.
+    tie_priorities: OnceCell<Vec<u64>>,
 }
 
 impl PreparedCacheSelectionView<'_> {
@@ -496,6 +499,7 @@ impl CacheAwarePolicy {
             indices: get_healthy_worker_indices(workers),
             loads: None,
             tie_seed: OnceCell::new(),
+            tie_priorities: OnceCell::new(),
         }
     }
 
@@ -542,9 +546,14 @@ impl CacheAwarePolicy {
                 [] => None,
                 [only] => Some(*only),
                 _ => {
-                    let seed = *view.tie_seed.get_or_init(|| rand::rng().random());
-                    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-                    Some(tied[rng.random_range(0..tied.len())])
+                    let priorities = view.tie_priorities.get_or_init(|| {
+                        let seed = *view.tie_seed.get_or_init(|| rand::rng().random());
+                        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+                        (0..view.workers.len()).map(|_| rng.random()).collect()
+                    });
+                    tied.iter()
+                        .copied()
+                        .min_by_key(|&position| priorities[candidates[position]])
                 }
             },
         )
@@ -1214,6 +1223,49 @@ mod tests {
         assert!(workers
             .iter()
             .all(|worker| worker.processed_requests() == 0));
+    }
+
+    #[test]
+    fn prepared_subset_ties_use_independent_worker_priorities() {
+        let (policy, workers) = cache_fixture(4, CacheAwareConfig::default());
+        let ids = [1, 2, 3, 4];
+        let mut prepared = policy
+            .prepare_selection(
+                &workers,
+                KvRequestTokens::Shared(Some(&ids)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        // A and B tie for best prefix affinity. C and D have no match and
+        // become the pressure-filtered fallback subset.
+        for (index, worker) in workers.iter().enumerate() {
+            prepared
+                .candidates
+                .get_mut(worker.url())
+                .expect("prepared candidate")
+                .1 = if index < 2 { 0.9 } else { 0.0 };
+        }
+        let mut fallback_picks = std::collections::HashSet::new();
+        for seed in 0..256 {
+            let view = policy.selection_view(&workers, Some(&prepared));
+            view.tie_seed.set(seed).unwrap();
+            if policy
+                .evaluate_prepared(&view, view.indices())
+                .worker_index()
+                == Some(0)
+            {
+                let full = policy
+                    .evaluate_prepared(&view, view.indices())
+                    .worker_index();
+                let fallback = policy.evaluate_prepared(&view, &[2, 3]).worker_index();
+                assert_eq!(full, Some(0), "re-evaluating a view must be deterministic");
+                assert!(matches!(fallback, Some(2 | 3)));
+                fallback_picks.insert(fallback.unwrap());
+            }
+        }
+        assert_eq!(fallback_picks, std::collections::HashSet::from([2, 3]));
     }
 
     #[test]

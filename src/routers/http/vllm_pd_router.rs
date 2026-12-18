@@ -49,6 +49,14 @@ type MooncakePrefillTable = HashMap<u16, HashMap<String, MooncakePrefillInfo>>;
 
 const MOONCAKE_DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
 
+fn decode_fit_single_sequence(request: &Value) -> bool {
+    ["n", "best_of"].into_iter().all(|field| {
+        request
+            .get(field)
+            .is_none_or(|value| value.as_u64() == Some(1))
+    })
+}
+
 /// Mooncake prefill bootstrap info (engine_id per dp_rank)
 #[derive(Debug, Clone)]
 struct MooncakePrefillInfo {
@@ -1415,6 +1423,7 @@ impl VllmPDRouter {
             decode_pricing: decode_prices.as_ref().map(StagePricing::Prepared),
             route: path,
             probe: false,
+            decode_fit_single_sequence: decode_fit_single_sequence(request),
         };
         // Existing deployments configure a common connector. Discovery parses
         // registrations with that connector; no new pair compatibility is
@@ -1607,6 +1616,7 @@ impl VllmPDRouter {
             decode_pricing: decode_prices.as_ref().map(StagePricing::Prepared),
             route: &input.route,
             probe: false,
+            decode_fit_single_sequence: decode_fit_single_sequence(request),
         };
         let committed = {
             // Keep the source guards until the deferred Decode commit finishes.

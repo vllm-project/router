@@ -47,6 +47,7 @@ impl SeriesIndex {
                     (RUNNING, None),
                     (WAITING, None),
                     (WAITING_BY_REASON, Some("capacity")),
+                    (WAITING_BY_REASON, Some("deferred")),
                 ] {
                     index.register(&queue_selector(mapping, name, reason));
                 }
@@ -158,22 +159,46 @@ impl SeriesIndex {
         let count = |name: &str, reason: Option<&str>| {
             let point = self.select(&queue_selector(mapping, name, reason))?;
             check_identity_labels(&point.labels, stage, mapping, false)?;
-            let n = point.value;
-            if !(0.0..=9_007_199_254_740_991.0).contains(&n) || n.fract() != 0.0 {
-                return Err(InvalidReason::InvalidQueue);
+            queue_count(point.value)
+        };
+        let deferred = match self.select_optional(&queue_selector(
+            mapping,
+            WAITING_BY_REASON,
+            Some("deferred"),
+        ))? {
+            Some(point) => {
+                check_identity_labels(&point.labels, stage, mapping, false)?;
+                Some(queue_count(point.value)?)
             }
-            Ok(n as u64)
+            None => None,
         };
         let queue = SchedulerQueue {
             running: count(RUNNING, None)?,
             waiting: count(WAITING, None)?,
             capacity_waiting: count(WAITING_BY_REASON, Some("capacity"))?,
         };
-        if queue.capacity_waiting > queue.waiting {
+        if queue.capacity_waiting > queue.waiting
+            || deferred.is_some_and(|n| queue.capacity_waiting.saturating_add(n) != queue.waiting)
+        {
             return Err(InvalidReason::InvalidQueue);
         }
         Ok(queue)
     }
+
+    fn select_optional(&self, selector: &MetricSelector) -> Result<Option<&Point>, InvalidReason> {
+        match self.select(selector) {
+            Ok(point) => Ok(Some(point)),
+            Err(InvalidReason::MissingSeries) => Ok(None),
+            Err(reason) => Err(reason),
+        }
+    }
+}
+
+fn queue_count(n: f64) -> Result<u64, InvalidReason> {
+    if !(0.0..=9_007_199_254_740_991.0).contains(&n) || n.fract() != 0.0 {
+        return Err(InvalidReason::InvalidQueue);
+    }
+    Ok(n as u64)
 }
 
 // The identity series supplies every field. Native gauges may omit them,

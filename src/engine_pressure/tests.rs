@@ -256,6 +256,23 @@ fn queue_pressure_requires_engine_scoped_integer_scheduler_counts() {
             capacity_waiting: 2
         })
     );
+    let without_deferred = good
+        .lines()
+        .filter(|line| !line.contains("reason=\"deferred\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        parse_queue(&without_deferred, stage, &bind),
+        Ok(SchedulerQueue {
+            running: 1,
+            waiting: 3,
+            capacity_waiting: 2,
+        })
+    );
+    assert_eq!(
+        parse_queue(&series("0", "0", "0"), stage, &bind,),
+        Err(InvalidReason::InvalidQueue)
+    );
     for (running, waiting, capacity) in [
         ("NaN", "1", "1"),
         ("-1", "1", "1"),

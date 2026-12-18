@@ -76,7 +76,14 @@ impl EnginePressureRuntime {
         }
         for stage in [PressureStage::Prefill, PressureStage::Decode] {
             let config = self.config(stage);
-            if !config.enabled() || config.mappings.is_empty() {
+            if !config.enabled() {
+                continue;
+            }
+            if config.mappings.is_empty() {
+                tracing::warn!(
+                    stage = stage.as_str(),
+                    "engine-pressure routing is enabled but has no engine mappings; this stage will use ordinary placement"
+                );
                 continue;
             }
             let period = Duration::from_millis(config.poll_interval_ms);

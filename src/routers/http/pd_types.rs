@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 // Custom error type for PD router operations
 #[derive(Debug, thiserror::Error)]
@@ -86,6 +87,10 @@ pub struct PdLoadSample {
     /// Admitted Decode requests whose prompt length the Router does not know.
     /// Any candidate holding one is compared by request counts.
     pub unknown_decode_requests: usize,
+    /// Latest local Decode dispatch represented by this endpoint/rank's ledger.
+    /// Kept briefly after completion so equal request counts cannot validate an
+    /// engine sample that predates a replacement request.
+    pub last_decode_dispatch_at: Option<Instant>,
 }
 
 impl PdLoadSample {
@@ -212,6 +217,9 @@ pub struct PdRequestContext<'a> {
     /// True when this admission is a health probe: it takes a pair but starts
     /// no sequence, so it must not reserve Decode occupancy.
     pub probe: bool,
+    /// `DecodeFit` only estimates one sequence. Requests with `n` or `best_of`
+    /// greater than one use the ordinary policy until aggregate admission is modeled.
+    pub decode_fit_single_sequence: bool,
 }
 
 impl<'a> StagePricing<'a> {
@@ -314,7 +322,21 @@ impl PdLoadManager {
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn snapshot(&self) -> Loads {
-        self.loads.lock().clone()
+        self.loads
+            .lock()
+            .iter()
+            .filter(|(_, sample)| !sample.idle())
+            .map(|(key, sample)| (key.clone(), *sample))
+            .collect()
+    }
+
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) fn last_decode_dispatch_at(&self, endpoint: &PdEndpoint) -> Option<Instant> {
+        self.loads
+            .lock()
+            .get(&(Stage::Decode, endpoint.clone()))
+            .and_then(|sample| sample.last_decode_dispatch_at)
     }
 
     /// The router supplies selection; this manager owns only admission and
@@ -344,6 +366,7 @@ impl PdLoadManager {
         reserve_decode: bool,
     ) -> Option<(PdSelection, PdAttempt)> {
         let mut loads = self.loads.lock();
+        prune_idle_decode_dispatches(&mut loads);
         let (selection, prediction) = select(&loads)?;
         let prefill = &selection.prefill;
         let decode = &selection.decode;
@@ -429,6 +452,7 @@ impl PdLoadManager {
             return None;
         }
         let mut loads = self.loads.lock();
+        prune_idle_decode_dispatches(&mut loads);
         let decision = select(&loads)?;
         let d = loads
             .entry((Stage::Decode, decision.endpoint.clone()))
@@ -466,6 +490,7 @@ impl PdLoadManager {
         let decode = PdEndpoint::for_worker(decode_worker.as_ref());
         {
             let mut loads = self.loads.lock();
+            prune_idle_decode_dispatches(&mut loads);
             let p = loads.entry((Stage::Prefill, prefill.clone())).or_default();
             p.prefill_requests += 1;
             p.unknown_prefill_requests += 1;
@@ -498,6 +523,21 @@ impl PdLoadManager {
         attempt.attach_workers(prefill_worker, decode_worker);
         attempt
     }
+}
+
+fn prune_idle_decode_dispatches(loads: &mut Loads) {
+    const DISPATCH_RETENTION: Duration = Duration::from_millis(2_000);
+    loads.retain(|(stage, _), load| {
+        if *stage == Stage::Decode
+            && load.idle()
+            && load
+                .last_decode_dispatch_at
+                .is_some_and(|at| at.elapsed() > DISPATCH_RETENTION)
+        {
+            load.last_decode_dispatch_at = None;
+        }
+        !load.idle() || load.last_decode_dispatch_at.is_some()
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -597,6 +637,7 @@ impl AttemptInner {
         let tokens = self.decode_charge();
         load.pending_decode_tokens = load.pending_decode_tokens.saturating_sub(tokens);
         load.active_decode_tokens += tokens;
+        load.last_decode_dispatch_at = Some(Instant::now());
         load.publish(Stage::Decode, &endpoint);
         if let Some(since) = state.pending_since {
             metrics::histogram!("vllm_router_pd_decode_pending_seconds")
@@ -643,7 +684,7 @@ impl AttemptInner {
                 load.unknown_decode_requests = load.unknown_decode_requests.saturating_sub(1);
             }
             load.publish(Stage::Decode, &endpoint);
-            if load.idle() {
+            if load.idle() && load.last_decode_dispatch_at.is_none() {
                 loads.remove(&key);
             }
         }
