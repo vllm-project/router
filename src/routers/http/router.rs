@@ -2026,7 +2026,7 @@ impl Router {
         lora_name: Option<&str>,
         cache_salt: Option<&str>,
     ) -> Option<Arc<dyn Worker>> {
-        let (idx, outcome) = affinity.route(
+        let (idx, outcome) = affinity.route_first_pick(
             session_key,
             available,
             excluded,

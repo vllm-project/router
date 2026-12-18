@@ -261,12 +261,34 @@ impl SessionAffinity {
         released
     }
 
+    /// Route one request with the hard-pin callback.
+    ///
+    /// The argument is live pin counts, the same `Option<&SessionCounts>` the
+    /// hard pin published. Soft mode can also reject the current pin. That
+    /// index is [`FirstPick::avoid`], and only [`Self::route_first_pick`]
+    /// passes it. `pick.counts` on that entry is this callback's argument.
+    pub fn route<F>(
+        &self,
+        key: Option<&str>,
+        workers: &[Arc<dyn Worker>],
+        excluded: &[String],
+        wants_session_counts: bool,
+        first_pick: F,
+    ) -> Option<(usize, AffinityOutcome)>
+    where
+        F: FnOnce(Option<&SessionCounts>) -> Option<usize>,
+    {
+        self.route_first_pick(key, workers, excluded, wants_session_counts, |pick| {
+            first_pick(pick.counts)
+        })
+    }
+
     /// Route one request. `first_pick` is the policy; it runs only when there
     /// is no usable pin, outside the store lock. It gets live pin counts only
     /// on a keyed request and only when `wants_session_counts`; otherwise it
     /// ranks by its own signal. Soft mode sets [`FirstPick::avoid`] when the
     /// pin is over its fair share and another worker is still available.
-    pub fn route<F>(
+    pub fn route_first_pick<F>(
         &self,
         key: Option<&str>,
         workers: &[Arc<dyn Worker>],
@@ -555,7 +577,7 @@ mod tests {
         let affinity = SessionAffinity::hard(7200);
         let workers = pool(&["http://w0:8000", "http://w1:8000"]);
         let calls = AtomicUsize::new(0);
-        let pick = |_: FirstPick<'_>| {
+        let pick = |_: Option<&SessionCounts>| {
             calls.fetch_add(1, Ordering::SeqCst);
             Some(1)
         };
@@ -664,7 +686,7 @@ mod tests {
             .route(Some("chat"), &workers, &[], false, |_| Some(0))
             .unwrap();
         let (again, outcome) = affinity
-            .route(Some("chat"), &workers, &[], false, |pick| {
+            .route_first_pick(Some("chat"), &workers, &[], false, |pick| {
                 assert_eq!(pick.avoid, Some(0));
                 Some(1)
             })
@@ -682,7 +704,7 @@ mod tests {
             .route(Some("chat"), &workers, &[], false, |_| Some(0))
             .unwrap();
         let (again, outcome) = affinity
-            .route(
+            .route_first_pick(
                 Some("chat"),
                 &workers,
                 &["http://w1:8000".to_string()],
@@ -706,7 +728,7 @@ mod tests {
             .route(Some("chat"), &workers, &[], false, |_| Some(0))
             .unwrap();
         let (again, outcome) = affinity
-            .route(Some("chat"), &workers, &[], false, |pick| {
+            .route_first_pick(Some("chat"), &workers, &[], false, |pick| {
                 assert_eq!(pick.avoid, None);
                 Some(0)
             })
@@ -733,8 +755,8 @@ mod tests {
             .route(Some("a"), &workers, &[], false, |_| Some(0))
             .unwrap();
         let (idx, _) = affinity
-            .route(Some("b"), &workers, &[], true, |pick| {
-                let counts = pick.counts.expect("a keyed miss sees pin counts");
+            .route(Some("b"), &workers, &[], true, |counts| {
+                let counts = counts.expect("a keyed miss sees pin counts");
                 let loads = vec![
                     (0, counts.get(workers[0].as_ref())),
                     (1, counts.get(workers[1].as_ref())),
@@ -819,8 +841,8 @@ mod tests {
             .route(Some("a"), &workers, &[], false, |_| Some(0))
             .unwrap();
         let (idx, _) = affinity
-            .route(Some("b"), &workers, &[], true, |pick| {
-                assert_eq!(pick.counts.unwrap().get(workers[0].as_ref()), 0);
+            .route(Some("b"), &workers, &[], true, |counts| {
+                assert_eq!(counts.unwrap().get(workers[0].as_ref()), 0);
                 Some(1)
             })
             .unwrap();
@@ -857,8 +879,8 @@ mod tests {
             .route(Some("chat"), &workers, &[], false, |_| Some(0))
             .unwrap();
         let (idx, outcome) = affinity
-            .route(None, &workers, &[], true, |pick| {
-                assert!(pick.counts.is_none());
+            .route(None, &workers, &[], true, |counts| {
+                assert!(counts.is_none());
                 Some(1)
             })
             .unwrap();
@@ -1022,14 +1044,14 @@ mod tests {
             .route(Some("a"), &workers, &[], false, |_| Some(0))
             .unwrap();
         affinity
-            .route(Some("b"), &workers, &[], false, |pick| {
-                assert!(pick.counts.is_none());
+            .route(Some("b"), &workers, &[], false, |counts| {
+                assert!(counts.is_none());
                 Some(1)
             })
             .unwrap();
         let (idx, outcome) = affinity
-            .route(None, &workers, &[], false, |pick| {
-                assert!(pick.counts.is_none());
+            .route(None, &workers, &[], false, |counts| {
+                assert!(counts.is_none());
                 Some(0)
             })
             .unwrap();
@@ -1147,8 +1169,8 @@ mod tests {
         let replaced = vec![pool(&["http://w0:8000"]).remove(0), Arc::clone(&old[1])];
         assert_eq!(affinity.active_sessions(replaced[0].as_ref()), 0);
         let (idx, outcome) = affinity
-            .route(Some("c"), &replaced, &[], true, |pick| {
-                assert_eq!(pick.counts.unwrap().get(replaced[0].as_ref()), 0);
+            .route(Some("c"), &replaced, &[], true, |counts| {
+                assert_eq!(counts.unwrap().get(replaced[0].as_ref()), 0);
                 Some(1)
             })
             .unwrap();
