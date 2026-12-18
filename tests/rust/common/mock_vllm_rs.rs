@@ -71,6 +71,10 @@ pub struct MockVllmRs {
     /// Send `PromptInfo` after the first output frame instead of before it,
     /// as a non-conforming engine might.
     pub prompt_info_after_first_frame: bool,
+    /// Attach PromptInfo to the final output instead of sending it first.
+    pub prompt_info_on_finish: bool,
+    /// Finish without ever sending PromptInfo.
+    pub omit_prompt_info: bool,
     /// A request for zero new tokens gets a single empty finish frame, as a
     /// real engine answers `max_tokens: 0`. Off by default: `max_new_tokens`
     /// is 0 for most requests (the client set no limit), so this must never
@@ -154,6 +158,8 @@ impl Default for MockVllmRs {
             frame_logprobs: None,
             emit_prompt_logprobs: false,
             prompt_info_after_first_frame: false,
+            prompt_info_on_finish: false,
+            omit_prompt_info: false,
             zero_max_tokens_returns_empty: false,
             capture_limit: usize::MAX,
             failures_remaining: Arc::new(AtomicUsize::new(0)),
@@ -388,6 +394,8 @@ impl Inference for MockVllmRs {
         let frame_logprobs = self.frame_logprobs.clone();
         let emit_prompt_logprobs = self.emit_prompt_logprobs;
         let prompt_info_after_first_frame = self.prompt_info_after_first_frame;
+        let prompt_info_on_finish = self.prompt_info_on_finish;
+        let omit_prompt_info = self.omit_prompt_info;
         let hold_frames = self.hold_frames.clone();
         let fail_stream = self
             .stream_failures_remaining
@@ -427,7 +435,7 @@ impl Inference for MockVllmRs {
                 }),
                 outputs: None,
             };
-            if !prompt_info_after_first_frame {
+            if !prompt_info_after_first_frame && !prompt_info_on_finish && !omit_prompt_info {
                 let _ = tx.send(Ok(prompt_info())).await;
             }
             if let Some(hold_frames) = &hold_frames {
@@ -449,7 +457,11 @@ impl Inference for MockVllmRs {
                 });
                 let sent = tx
                     .send(Ok(GenerateResponse {
-                        prompt_info: None,
+                        prompt_info: if prompt_info_on_finish && index == last {
+                            prompt_info().prompt_info
+                        } else {
+                            None
+                        },
                         outputs: Some(SequenceOutput {
                             index: 0,
                             text,

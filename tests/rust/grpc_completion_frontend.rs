@@ -935,6 +935,106 @@ async fn grpc_completion_echo_only_stream_clears_later_frames() {
     assert_eq!(second["finish_reason"], "stop");
 }
 
+async fn echo_only_stream_choice(
+    with_prompt_info: bool,
+    return_token_ids: bool,
+) -> serde_json::Value {
+    use axum::body::to_bytes;
+    use common::mock_vllm_rs::MockVllmRs;
+    use vllm_router_rs::config::{PolicyConfig, RouterConfig};
+    use vllm_router_rs::routers::http::router::Router;
+
+    let state = MockVllmRs {
+        frames: Some(vec![("X".to_string(), vec![88]), (String::new(), vec![])]),
+        emit_prompt_logprobs: true,
+        prompt_info_on_finish: with_prompt_info,
+        omit_prompt_info: !with_prompt_info,
+        ..Default::default()
+    };
+    let model = fixture::model_fixture();
+    let worker = common::mock_vllm_rs::MockVllmRsServer::spawn_with_state(state).await;
+    let config = RouterConfig {
+        policy: PolicyConfig::KvAware {
+            router_temperature: 0.0,
+            kv_penalty_host: 0.8,
+            kv_penalty_external: 0.6,
+            kv_penalty_disk: 0.3,
+            static_kv_event_sources: Default::default(),
+        },
+        disable_circuit_breaker: true,
+        ..Default::default()
+    };
+    let context = common::create_test_context(config);
+    let router = Router::new(vec![worker.grpc_url.clone()], &context)
+        .await
+        .unwrap();
+
+    let mut body = json!({
+        "model": model.path().to_str().unwrap(),
+        "prompt": "AB",
+        "add_special_tokens": false,
+        "logprobs": 1,
+        "stream_options": {"include_usage": true},
+        "echo": true,
+        "max_tokens": 0,
+        "stream": true,
+    });
+    if return_token_ids {
+        body["return_token_ids"] = json!(true);
+    }
+    let request: CompletionRequest = serde_json::from_value(body).unwrap();
+    let response = router
+        .route_typed_request(None, &request, "/v1/completions", None)
+        .await;
+    assert!(response.status().is_success());
+    let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert!(text.trim_end().ends_with("data: [DONE]"), "{text}");
+    let chunks: Vec<serde_json::Value> = text
+        .split("\n\n")
+        .filter_map(|frame| frame.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    assert_eq!(chunks.len(), 2, "{text}");
+    assert_eq!(chunks[0]["choices"].as_array().unwrap().len(), 1);
+    assert_eq!(chunks[1]["choices"], json!([]));
+    assert_eq!(chunks[1]["usage"]["completion_tokens"], 0);
+    let choice = &chunks[0]["choices"][0];
+    assert_eq!(choice["finish_reason"], "stop");
+    choice.clone()
+}
+
+fn assert_aligned_prompt_logprobs(scores: &serde_json::Value) {
+    assert_eq!(scores["tokens"], json!(["A", "B"]));
+    assert_eq!(scores["token_logprobs"], json!([null, -0.1]));
+    assert_eq!(scores["text_offset"], json!([0, 1]));
+    assert_eq!(scores["top_logprobs"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn grpc_completion_echo_only_stream_waits_for_prompt_info_on_finish() {
+    let choice = echo_only_stream_choice(true, false).await;
+    assert_eq!(choice["text"], "AB");
+    assert_aligned_prompt_logprobs(&choice["logprobs"]);
+}
+
+#[tokio::test]
+async fn grpc_completion_echo_only_stream_finishes_without_prompt_info() {
+    let choice = echo_only_stream_choice(false, false).await;
+    assert_eq!(choice["text"], "AB");
+    assert!(choice["logprobs"].is_null());
+}
+
+#[tokio::test]
+async fn grpc_completion_echo_only_stream_late_prompt_info_with_token_ids() {
+    let choice = echo_only_stream_choice(true, true).await;
+    assert_eq!(choice["text"], "");
+    assert_eq!(choice["prompt_token_ids"], json!([65, 66]));
+    assert_eq!(choice["token_ids"], json!([]));
+    assert_aligned_prompt_logprobs(&choice["logprobs"]);
+}
+
 #[tokio::test]
 async fn grpc_completion_text_echo_with_token_ids() {
     use axum::body::to_bytes;

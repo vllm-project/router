@@ -1297,7 +1297,14 @@ async fn stream_openai(
                         let mut chunk_text = delta;
                         let mut chunk_logprobs: Option<LogProbs> = None;
                         let mut chunk_has_output_logprobs = false;
-                        let echo_now = echo && !sequence.echoed;
+                        // Echo-only drops generated frames, so wait for the
+                        // requested prompt scores or echo without them at finish.
+                        let echo_now = echo
+                            && !sequence.echoed
+                            && (!echo_only
+                                || !want_prompt_logprobs
+                                || prompt_logprobs.is_some()
+                                || finish.is_some());
                         if echo_now {
                             sequence.echoed = true;
                             if echo_only {
