@@ -542,6 +542,13 @@ impl KvIndexSupervisor {
                 )
             })
             .collect();
+        let local_prefill = provider
+            .lifecycle
+            .state
+            .lock()
+            .descriptor
+            .as_ref()
+            .and_then(WorkerDescriptor::local_prefill);
         let provider = Arc::downgrade(provider);
         let probe_ctx = self.ctx.clone();
         let client = self.client.clone();
@@ -599,6 +606,7 @@ impl KvIndexSupervisor {
                         &worker,
                         api_key.as_deref(),
                         (!assumed_plain_full).then_some(&local_layout),
+                        local_prefill,
                         &bound,
                     )
                     .await

@@ -1179,7 +1179,6 @@ mod tests {
         rank.tail_drop_groups = Some(vec![0]);
         let report = CacheCapabilities {
             schema_version: 1,
-            nixl_pull_local_prefill: None,
             ranks: vec![rank],
             adapters: Vec::new(),
             mooncake_pools: Vec::new(),

@@ -865,8 +865,8 @@ async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() 
     })
     .await;
     let publisher = KvPublisher::bind();
-    let mut capabilities = publisher.layout("mock-model", 16);
-    capabilities.nixl_pull_local_prefill = Some(true);
+    let mut capabilities = json!(publisher.layout("mock-model", 16));
+    capabilities["nixl_pull_local_prefill"] = json!(true);
     let decode = MockVllmRsServer::spawn_with_kv_event_sources(
         16,
         "mock-model",

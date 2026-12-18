@@ -112,6 +112,7 @@ mod test_pd_routing {
     #[derive(Default)]
     struct BypassWorkers {
         calls: Mutex<Vec<&'static str>>,
+        layout: Mutex<Value>,
         entered: tokio::sync::Notify,
         release: tokio::sync::Notify,
         limit: usize,
@@ -263,14 +264,17 @@ mod test_pd_routing {
 
         let busy = pool == Pool::BusyPrefill;
         let affinity = pool == Pool::Affinity;
+        let publisher = KvPublisher::bind();
+        let mut layout = json!(publisher.layout("mock-model", 16));
+        if pool != Pool::NoCapability {
+            layout["nixl_pull_local_prefill"] = json!(true);
+        }
+        let manual = (pool == Pool::StaticLayout).then(|| layout.clone());
         let workers = Arc::new(BypassWorkers {
             limit: if busy { 32 } else { 23 },
+            layout: Mutex::new(layout),
             ..Default::default()
         });
-        let publisher = KvPublisher::bind();
-        let mut layout = publisher.layout("mock-model", 16);
-        layout.nixl_pull_local_prefill = (pool != Pool::NoCapability).then_some(true);
-        let manual = (pool == Pool::StaticLayout).then(|| layout.clone());
         let sources = json!({"0": {
             "publisher": "zmq", "endpoint": publisher.endpoint, "replay_endpoint": publisher.replay_endpoint,
             "topic": TOPIC, "enable_kv_cache_events": true,
@@ -306,7 +310,9 @@ mod test_pd_routing {
             )
             .route(
                 "/d/kv_routing_capabilities",
-                get(move || async move { Json(layout) }),
+                get(|State(workers): State<Arc<BypassWorkers>>| async move {
+                    Json(workers.layout.lock().unwrap().clone())
+                }),
             )
             .route(
                 "/d/v1/models",
@@ -403,6 +409,14 @@ mod test_pd_routing {
                 r#"vllm_router_pd_prefill_bypass_skipped_total{reason="unverified_kv"} 1"#
             ));
         }
+
+        let f = mock_http_bypass(Pool::Static).await;
+        f.route(completion("warm")).await;
+        assert_eq!(f.take_calls(), ["local"]);
+        f.workers.layout.lock().unwrap()["nixl_pull_local_prefill"] = json!(false);
+        tokio::time::timeout(Duration::from_secs(4), f.wait_for_warm_route(&["P", "D"]))
+            .await
+            .expect("a worker that withdrew local prefill still received bypass requests");
     }
 
     #[tokio::test]
