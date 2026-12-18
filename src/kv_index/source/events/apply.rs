@@ -78,10 +78,11 @@ impl Rejection {
 
 impl From<SourceError> for Rejection {
     fn from(cause: SourceError) -> Self {
-        Self {
-            cause,
-            status: "invalid_block",
-        }
+        let status = match cause {
+            SourceError::RootHashMismatch => "root_hash_mismatch",
+            _ => "invalid_block",
+        };
+        Self { cause, status }
     }
 }
 
