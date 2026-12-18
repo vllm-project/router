@@ -804,7 +804,7 @@ impl VllmPDRouter {
                     // Discovery owns the topology. A static READ producer may
                     // advertise its actual width instead of the configured default.
                     if !self.static_moriio_read()
-                        || !params["remote_dp_size"].as_u64().is_some_and(|n| n > 0)
+                        || params["remote_dp_size"].as_u64().unwrap_or_default() == 0
                     {
                         params
                             .as_object_mut()?
