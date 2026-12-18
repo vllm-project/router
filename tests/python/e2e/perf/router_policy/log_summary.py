@@ -80,7 +80,10 @@ def _write_results_summary_from_calibration(out: Path) -> list[tuple[str, Path]]
         stats["concurrency"],
         stats["task_num"],
         cell_run_suffix(),
-        retry=stats.get("baseline_comparison", {}).get("attempt", 1) - 1,
+        retry=stats.get(
+            "attempt", stats.get("baseline_comparison", {}).get("attempt", 1)
+        )
+        - 1,
     )
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(cal.read_text(encoding="utf-8"), encoding="utf-8")
@@ -612,6 +615,7 @@ def write_calibration(
             "topology": "pd_disaggregated" if case.prefill_count else "pd_merged",
             "concurrency": case.concurrency,
             "task_num": case.task_num,
+            "attempt": baseline.number if baseline is not None else 1,
         },
     )
     calibration = run.out / "calibration.json"

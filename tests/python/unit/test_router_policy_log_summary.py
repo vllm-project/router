@@ -382,6 +382,70 @@ def test_baseline_retry_retains_each_calibration_without_overwriting(
         assert stats["baseline_comparison"]["attempt"] == number
 
 
+@pytest.mark.parametrize("fault", ["snapshot", "replay", "coverage"])
+def test_non_threshold_retry_failure_retains_the_initial_report(calibration_run, fault):
+    run = calibration_run
+    config = BaselineConfig.from_case(
+        {
+            "retry": 1,
+            "baseline_metrics": {
+                "ttft_s.p50": {
+                    "baseline": 1,
+                    "direction": "lower",
+                    "improvement_pct": 10,
+                }
+            },
+        },
+        where="case.json",
+    )
+    initial = case_loader.router_policy_result_path(
+        run.case.scenario, run.case.concurrency, run.case.task_num, "unit_test"
+    )
+    original = []
+
+    def measure(attempt):
+        out = run.out / f"attempt-{attempt.number}"
+        result = out / "result"
+        shutil.copytree(run.out / "result", result)
+        shutil.copytree(run.out / "after", out / "after")
+        row = dict(
+            status="success",
+            ttft_seconds=0.9 if attempt.number == 1 else 0.1,
+            latency_seconds=2,
+            output_tokens=3,
+        )
+        if attempt.number == 2 and fault == "coverage":
+            row.pop("ttft_seconds")
+        (result / "requests.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+        try:
+            log_summary.write_calibration(
+                SimpleNamespace(case=run.case, out=out),
+                replay_validator=accepted_replay,
+                result_dir=result,
+                replay_rc=1 if attempt.number == 2 and fault == "replay" else 0,
+                wall_seconds=1,
+                stalled=False,
+                baseline=attempt,
+                snapshot_errors=["snapshot failed"]
+                if attempt.number == 2 and fault == "snapshot"
+                else [],
+            )
+        except BaselineRegression:
+            original.append(initial.read_bytes())
+            raise
+
+    with pytest.raises(SystemExit, match="1"):
+        run_with_baseline(config, measure)
+    retry = initial.with_stem(initial.stem + "-retry-1")
+    assert initial.read_bytes() == original[0]
+    assert len(list(initial.parent.glob("*.json"))) == 2
+    first = json.loads(initial.read_text(encoding="utf-8"))
+    second = json.loads(retry.read_text(encoding="utf-8"))
+    assert first["attempt"] == 1 and first["ok"] is False
+    assert second["attempt"] == 2 and second["ok"] is False
+    assert "baseline_comparison" not in second
+
+
 @pytest.mark.parametrize("prefill_count", [0, 2], ids=["pd_merge", "pd_disagg"])
 @pytest.mark.parametrize(
     "missing,expected",
