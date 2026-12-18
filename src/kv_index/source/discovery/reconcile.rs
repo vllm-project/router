@@ -386,7 +386,7 @@ pub(super) async fn native_sources_match(
     api_key: Option<&str>,
     expected: Option<&CacheCapabilities>,
     bound: &BoundSources,
-) -> StaticHybridMatch {
+) -> (StaticHybridMatch, Option<CacheCapabilities>) {
     let timeout = Duration::from_secs(2);
     let observed = tokio::time::timeout(
         timeout,
@@ -394,15 +394,21 @@ pub(super) async fn native_sources_match(
     )
     .await;
     let Ok((Ok(sources), Ok(layout))) = observed else {
-        return StaticHybridMatch::Unavailable(SourcesProbe::Failed);
+        return (StaticHybridMatch::Unavailable(SourcesProbe::Failed), None);
     };
     let Some(host) = worker_host(worker) else {
-        return StaticHybridMatch::Differs;
+        return (StaticHybridMatch::Differs, None);
     };
-    if layout.as_ref() == expected && bound_sources_match(&host, bound, &sources) {
-        StaticHybridMatch::Matches
+    if layout
+        .as_ref()
+        .map(CacheCapabilities::local_layout)
+        .as_ref()
+        == expected
+        && bound_sources_match(&host, bound, &sources)
+    {
+        (StaticHybridMatch::Matches, layout)
     } else {
-        StaticHybridMatch::Differs
+        (StaticHybridMatch::Differs, None)
     }
 }
 
