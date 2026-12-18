@@ -7,7 +7,6 @@ pytest tests/python/e2e/perf/grpc --perf-case=rust_grpc
 from __future__ import annotations
 
 import os
-import sys
 from dataclasses import replace
 
 import pytest
@@ -87,21 +86,6 @@ def test_prefix_kvhit_waves(
             concurrency=concurrency,
             requests=requests,
         )
-        if not comparable:
-            return
-        result_path = bench_mod.maybe_write_result(
-            settings,
-            hit_rate=hit_rate,
-            concurrency=concurrency,
-            requests=requests,
-            payload=payload,
-        )
-        if result_path is not None:
-            print(
-                f"[perf] wrote result: {result_path.resolve()}",
-                file=sys.stderr,
-                flush=True,
-            )
 
     config = perf_case.baseline
     if wave.baseline is not None and comparable:

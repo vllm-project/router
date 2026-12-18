@@ -22,7 +22,8 @@ one shared stack.
 
 `PERF_STACK_STOP_SLEEP` (default `3`) seconds after teardown before the next launch.
 With `PERF_EXTERNAL=1`, bring up the stack before running pytest. Each wave runs
-once against that stack and saves its measurement under `run/perf/grpc/`.
+once against that stack and saves its summary under `results/perf/grpc/` with
+`diagnostic_only=true`.
 Set `PERF_EXTERNAL_BASELINE=1` after confirming the external backend and worker
 configuration match the case. This enables baseline comparison and dashboard
 publication for matching workloads. The wave still runs once.
@@ -113,7 +114,8 @@ Let **G** = rust gRPC, **R** = rust HTTP, **P** = python HTTP. Compare `wave.sum
 Pytest applies fixed per-wave baseline targets when the model, tokenizer, input
 token count, maximum output tokens, and warmup match the case. The targets for
 Rust gRPC use historical Python HTTP reference means. The short smoke above runs the functional
-checks and saves its measurements under `tests/python/e2e/run/perf/grpc/`.
+checks and saves its summary under `tests/python/e2e/results/perf/grpc/` with
+`diagnostic_only=true`.
 See [baseline comparison](../README.md#baseline-comparison).
 
 ## Case JSON
@@ -128,10 +130,11 @@ See [baseline comparison](../README.md#baseline-comparison).
 Override bench via env: `PERF_TOKENS`, `PERF_MAX_TOKENS`, `PERF_TIMEOUT`.
 
 Each wave prints a **`perf summary`** block to stderr after the test (use `-sv`).
-Set `PERF_QUIET=1` to disable terminal summary. Passing, comparable waves write
-dashboard JSON under `tests/python/e2e/results/perf/grpc/`. Baseline attempts,
-functional failures with measurements, and workload overrides are archived under
-`tests/python/e2e/run/perf/grpc/`.
+Set `PERF_QUIET=1` to disable terminal summary. Every measured wave writes a
+summary JSON under `tests/python/e2e/results/perf/grpc/`, including functional
+failures and workload overrides. The first attempt keeps the wave filename;
+later attempts append `-retry-N` before `.json`. Reports record `ok` and
+`diagnostic_only`. Component diagnostics remain separate from these summaries.
 
 `RUNS` repeats every hit-rate/concurrency/request-count combination (default: 1).
 For example, `RUNS=3 pytest tests/python/e2e/perf/grpc --perf-case=rust_grpc -sv`
@@ -140,7 +143,7 @@ unless using an external router. Results are saved under
 `<backend>_<YYYYMMDD_HHMMSS>/run1/`, `run2/`, and `run3/` only when `RUNS>1`.
 When `RUNS` is unset or `RUNS=1`, files are written directly under
 `<backend>_<YYYYMMDD_HHMMSS>/`, preserving the default nightly layout.
-Filenames are unchanged, and summaries include the run index. For multiple runs,
+Each run uses the same wave names and retry suffixes; summaries include the run index. For multiple runs,
 the dashboard must read the per-run subdirectories; nightly's `**/*.json` glob
 already includes them.
 

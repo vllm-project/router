@@ -41,7 +41,7 @@ pytest tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py -sv -
 
 Performance JSON and the run directory are separate. The nightly dashboard copies `tests/python/e2e/results` only.
 
-- `tests/python/e2e/results/perf/router_policy/<scenario>_<run_suffix>/c<concurrency>_t<task_num>.json` — copy of `calibration.json` when the cell is ok. One directory per scenario and session; one file per concurrency. The `concurrency` / `task_num` fields match the file name.
+- `tests/python/e2e/results/perf/router_policy/<scenario>_<run_suffix>/c<concurrency>_t<task_num>.json` — performance summary for each measurement, including failed cells (`ok=false`). Later attempts append `-retry-N` before `.json`. One directory per scenario and session; this tree contains summary JSON only. The `concurrency` / `task_num` fields match the file name.
 - `tests/python/e2e/run/perf/router_policy/<case_id>-<run_suffix>/` — cell files. Nightly uploads the complete cell directories matched by `run/perf/router_policy/c*-*/**/*`, including replay results, logs, Prometheus snapshots, and command files. The generated replay wrapper (`replay_entry.py`, including compatibility and scheduling patches) is retained beside its command and logs after cleanup and uploaded for diagnosis and reproduction. The same stdout is also printed (`[engineN]`, `[vllm-router]`, `[replay]`).
 
 Before starting workers, the pytest process checks the configured local model
@@ -92,7 +92,7 @@ also applies to both Prefill and Decode in PD cells. The newer `instance_topic`
 option is not used because vLLM 0.30.0 does not support it. The effective flags
 and topic are retained in `engine*.log.command.json`.
 
-When replay exits, [`log_summary.py`](log_summary.py) writes **`calibration.json`** (TTFT, TPOT, JCT, concurrency, task count, and the other cell stats); when the cell is ok, the same JSON is copied to `tests/python/e2e/results/perf/router_policy/<scenario>_<run_suffix>/c<concurrency>_t<task_num>.json` and prints **`--- cell summary ---`**, **`STATS`**, and **`ARTIFACTS`** on stdout. Quantile blocks (`ttft_s`, `tpot_ms`, `jct_s`) include `n`, the actual number of samples used for that metric, which can differ from `success`. TTFT excludes missing timings; TPOT also excludes missing latency and outputs with at most one token. JCT counts the duration samples used; precomputed JCT preserves `n` or `count`, or reports `n: null` when unknown. Empty sample sets report `n: 0`. Cell-level request counts remain in `requests` and `success`. **`ARTIFACTS`** lists the run directory and the results JSON path (`results_json`). Workers and the router are stopped after that.
+When replay exits, [`log_summary.py`](log_summary.py) writes **`calibration.json`** (TTFT, TPOT, JCT, concurrency, task count, and the other cell stats); for passed and failed measurements, the same JSON is copied to `tests/python/e2e/results/perf/router_policy/<scenario>_<run_suffix>/c<concurrency>_t<task_num>.json` and prints **`--- cell summary ---`**, **`STATS`**, and **`ARTIFACTS`** on stdout. Quantile blocks (`ttft_s`, `tpot_ms`, `jct_s`) include `n`, the actual number of samples used for that metric, which can differ from `success`. TTFT excludes missing timings; TPOT also excludes missing latency and outputs with at most one token. JCT counts the duration samples used; precomputed JCT preserves `n` or `count`, or reports `n: null` when unknown. Empty sample sets report `n: 0`. Cell-level request counts remain in `requests` and `success`. **`ARTIFACTS`** lists the run directory and the results JSON path (`results_json`). Workers and the router are stopped after that.
 
 Layout matches **`perf/grpc`**: case JSON + [`case_loader.py`](case_loader.py) + [`stack_launcher.py`](stack_launcher.py). [`log_summary.py`](log_summary.py) writes the stats and prints the cell summary.
 
@@ -132,14 +132,14 @@ The dashboard compares mean JCT, mean request latency, and mean TTFT for
 metric.
 
 A cell must have successful requests and valid TTFT, TPOT, and JCT measurements
-before it publishes a result. Every metric needs finite, nonnegative mean,
+to be marked `ok=true`. Every metric needs finite, nonnegative mean,
 p50, p95, and p99 values. A known sample count must be positive. Precomputed
 JCT aggregates with an unknown count (`n: null`) remain supported. Failed
 measurement checks are recorded in `missing_latency_metrics` and fail the cell.
 Both layouts prefer AgentInfer's session/task aggregate at
 `summary.json` -> `tasks.duration_seconds` over request or setup durations.
 PD cells require that aggregate: missing, malformed, or invalid session JCT
-fails the cell and prevents publication even if every request has a duration.
+fails the cell and marks the retained result `ok=false` even if every request has a duration.
 The available measurements remain in `calibration.json`. Only merged legacy
 results may use older summary formats or per-request durations when the session
 aggregate is absent.
@@ -149,8 +149,7 @@ count includes requests with missing or invalid timing fields. Individual timing
 values must be numeric, finite, nonnegative, and TPOT also requires latency to be
 at least TTFT. Zero timings are valid. `latency_coverage` records `expected` and
 `actual` sample counts for both metrics. Incomplete coverage sets `ok=false`,
-records the affected metrics in `incomplete_latency_metrics`, and prevents
-dashboard publication. The console diagnostic includes each actual/expected
+records the affected metrics in `incomplete_latency_metrics`, and marks the retained result `ok=false`. The console diagnostic includes each actual/expected
 count; `calibration.json` retains the available samples for diagnosis. These
 are measurement-completeness checks. See [baseline comparison](../README.md#baseline-comparison)
 for the optional performance checks and retry settings.
@@ -162,8 +161,7 @@ all outputs have at most one token) or JCT durations are unavailable. Its
 `calibration.json` is retained for diagnosis.
 The initial `before` metrics snapshot fails fast. The final `after` snapshot
 collects endpoint failures in `snapshot_errors` and continues scraping the
-remaining endpoints. Any final-snapshot error sets `ok=false` and prevents
-publication, while replay statistics and validation are retained in calibration.
+remaining endpoints. Any final-snapshot error sets `ok=false` in the retained result, while replay statistics and validation are retained in calibration.
 Worker counters and cache ratios are `null` when required snapshot files are
 unavailable.
 
@@ -178,7 +176,7 @@ request rows.
 Actual rows must have nonempty, globally unique `request_id` values and exactly
 match the planned `(session_id, request_id)` pairs. Missing or extra rows, wrong
 IDs, duplicates, and missing or malformed plan/source artifacts fail the cell
-and prevent dashboard publication. Pinned workload counts are fixed independently
+and mark the retained result `ok=false`. Pinned workload counts are fixed independently
 of the importer, source analysis, plan, and measured rows. Merged TraceLab
 uses eight sessions and 28 requests. Disaggregated AgentX uses 16 source
 sessions and 34 source requests, each replayed once.
@@ -206,7 +204,7 @@ snapshot HTTP status codes before saving metrics.
 - `cache_aware` cells skip both checks.
 
 Counts and diagnostic errors are recorded in `router_policy_checks`. Missing,
-zero, or invalid required counters fail the cell before dashboard publication,
+zero, or invalid required counters fail the cell and mark the retained result `ok=false`,
 even if every request succeeded. Index failures point to KV event subscriptions
 and the engine's `sha256_cbor` discovery contract (see #493). The activity checks
 use the existing replay and metrics snapshots.

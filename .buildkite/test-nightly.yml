@@ -170,7 +170,6 @@ steps:
         # Dashboard copies tests/python/e2e/results only.
         artifact_paths:
           - "tests/python/e2e/results/perf/grpc/**/*.json"
-          - "tests/python/e2e/run/perf/grpc/**/attempt-*.json"
 
       # ============================================================================
       # L3 router_policy replay — merged TraceLab c8 and disaggregated AgentX c8.
@@ -191,7 +190,7 @@ steps:
         command: python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py -k 'pd_merge and c8'
         # Performance JSON for the dashboard, plus the cell files used to diagnose a run.
         artifact_paths:
-          - "tests/python/e2e/results/perf/router_policy/**/*"
+          - "tests/python/e2e/results/perf/router_policy/**/*.json"
           - "tests/python/e2e/run/perf/router_policy/c*-*/**/*"
 
       - label: ":bar_chart: Perf · PD Disaggregated Router Policy (c8) Test"
@@ -208,7 +207,7 @@ steps:
         command: python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py -k 'pd_disagg and c8'
         # Performance JSON for the dashboard, plus the cell files used to diagnose a run.
         artifact_paths:
-          - "tests/python/e2e/results/perf/router_policy/**/*"
+          - "tests/python/e2e/results/perf/router_policy/**/*.json"
           - "tests/python/e2e/run/perf/router_policy/c*-*/**/*"
 
       # ============================================================================
@@ -232,7 +231,6 @@ steps:
         # Dashboard copies tests/python/e2e/results only.
         artifact_paths:
           - "tests/python/e2e/results/perf/l1_encode/**/*.json"
-          - "tests/python/e2e/run/perf/l1_encode/**/attempt-*.json"
 
   - group: "AMD Test"
     key: "pd-disagg-moriio-tests"
