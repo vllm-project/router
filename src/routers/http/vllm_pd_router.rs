@@ -801,10 +801,15 @@ impl VllmPDRouter {
                             .entry("transfer_id")
                             .or_insert_with(|| json!(transfer_id));
                     }
-                    params
-                        .as_object_mut()?
-                        .entry("remote_dp_size")
-                        .or_insert(json!(remote_dp_size));
+                    // Discovery owns the topology. A static READ producer may
+                    // advertise its actual width instead of the configured default.
+                    if !self.static_moriio_read()
+                        || !params["remote_dp_size"].as_u64().is_some_and(|n| n > 0)
+                    {
+                        params
+                            .as_object_mut()?
+                            .insert("remote_dp_size".into(), json!(remote_dp_size));
+                    }
                     Some(params)
                 }
             }
@@ -8972,6 +8977,52 @@ mod tests {
                 )
                 .await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn moriio_read_uses_positive_static_width_or_registered_width() {
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::MoriIO;
+        router
+            .service_registry
+            .moriio_transfer_mode
+            .set(MoriIOTransferMode::Read)
+            .unwrap();
+        let worker = nixl_prefill_worker();
+        for discovery in [false, true] {
+            router.use_discovery = discovery;
+            for echo in [
+                None,
+                Some(Value::Null),
+                Some(json!(0)),
+                Some(json!(-1)),
+                Some(json!(1.5)),
+                Some(json!("2")),
+                Some(json!(2)),
+            ] {
+                let mut kv = json!({});
+                if let Some(value) = echo {
+                    kv["remote_dp_size"] = value;
+                }
+                let expected = if !discovery && kv["remote_dp_size"] == 2 {
+                    2
+                } else {
+                    1
+                };
+                let params = router
+                    .build_decode_kv_transfer_params(
+                        worker.as_ref(),
+                        Some(&json!({"kv_transfer_params":kv})),
+                        Some("tx"),
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    params["remote_dp_size"], expected,
+                    "discovery={discovery} kv={kv}"
+                );
+            }
         }
     }
 
