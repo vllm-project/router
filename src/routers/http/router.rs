@@ -5441,7 +5441,13 @@ mod tests {
         check_pinned_adds(AddOrder::RemoveDuringRetry).await;
     }
 
+    #[tokio::test]
+    async fn single_worker_recovers_from_first_source_503_without_another_add() {
+        check_pinned_adds(AddOrder::BackgroundRetry).await;
+    }
+
     enum AddOrder {
+        BackgroundRetry,
         Sequential,
         Concurrent,
         Replace,
@@ -5451,6 +5457,7 @@ mod tests {
 
     async fn check_pinned_adds(order: AddOrder) {
         let interrupted = matches!(order, AddOrder::RemoveDuringRetry);
+        let background = matches!(order, AddOrder::BackgroundRetry);
         let retry = interrupted || matches!(order, AddOrder::Retry);
         let concurrent = matches!(order, AddOrder::Concurrent);
         let replace = matches!(order, AddOrder::Replace);
@@ -5476,7 +5483,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(plain_native_layout("router-dense", 1, 8, topic)["ranks"][0].take());
-        let fail_once = Arc::new(std::sync::atomic::AtomicBool::new(retry));
+        let fail_once = Arc::new(std::sync::atomic::AtomicBool::new(retry || background));
         let labels = Arc::new(tokio::sync::Notify::new());
         let resume = Arc::new(tokio::sync::Notify::new());
         let gates = (labels.clone(), resume.clone());
@@ -5573,6 +5580,11 @@ mod tests {
                 add.unwrap();
             }
         }
+        if background {
+            assert!(supervisor.match_provider_for_worker(&base).is_none());
+            // Only the router's periodic refresh can make progress.
+            wait_for_kv(|| supervisor.match_provider_for_worker(&base).is_some()).await;
+        }
         if retry {
             assert!(supervisor.match_provider_for_worker(&base).is_none());
             let stale = supervisor.worker_registrations();
@@ -5623,6 +5635,13 @@ mod tests {
             receipt.slot.unwrap().release();
             worker.decrement_load();
         };
+        if background {
+            check(&zero, 1);
+            router.remove_worker(&zero);
+            assert!(supervisor.match_provider_for_worker(&base).is_none());
+            server.abort();
+            return;
+        }
         if !replace && !interrupted {
             check(&zero, 1);
             check(&one, 2);

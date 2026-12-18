@@ -8,9 +8,12 @@ Use plain HTTP URLs at the default DP size. With
 `--intra-node-data-parallel-size 2`, pin an endpoint serving only local
 rank 0 to `@0` so the router does not also route requests to rank 1.
 The IGW management API adds basic workers without rank expansion. Use a
-plain HTTP URL there. If initial discovery fails before installing a
-descriptor, retry registration after the source is available. Periodic
-refresh alone cannot recover a missing descriptor.
+plain HTTP URL there.
+
+With automatic HTTP discovery, a transient failure of the initial event-source
+probe leaves the worker on load-only scoring. The router retries on the next
+refresh, then at intervals of at least 30 seconds. HTTP 404 and 405 indicate
+an unsupported endpoint and stop retries.
 
 With automatic layout and publisher discovery, a single nonzero publisher
 can supply KV credit to local slot 0 when the sole engine in `/metrics`

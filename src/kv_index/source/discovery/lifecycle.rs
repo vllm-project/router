@@ -91,6 +91,7 @@ pub(super) struct LifecycleState {
     // None schedules immediate descriptor discovery after a layout change.
     pub(super) checked: Option<Instant>,
     pub(super) probe_failures: u8,
+    pub(super) retry_sources: bool,
     first_probe: bool,
     pub(super) trusted: bool,
     pub(super) verified_at: Instant,
@@ -167,6 +168,7 @@ impl WorkerLifecycle {
                 hash_fence: HashFence::None,
                 checked: Some(Instant::now()),
                 probe_failures: 0,
+                retry_sources: false,
                 first_probe: true,
                 trusted: true,
                 verified_at: Instant::now(),
@@ -271,7 +273,8 @@ impl WorkerLifecycle {
                 && (!self.external_rank_verified || !self.layout)
             {
                 CONTROL_TIMEOUT
-            } else if state.hash_fence.is_active()
+            } else if state.retry_sources
+                || state.hash_fence.is_active()
                 || (state.info.is_some() && (!self.layout || self.trusted(&state)))
             {
                 REFRESH_INTERVAL

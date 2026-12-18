@@ -3234,6 +3234,50 @@ async fn external_dp_rebinds_local_zero_after_rank_change() {
 }
 
 #[tokio::test]
+async fn initial_source_retry_backs_off_and_stops_on_unsupported_endpoints() {
+    use super::lifecycle::REFRESH_INTERVAL;
+    use axum::{http::StatusCode, routing::get};
+    use std::sync::atomic::AtomicUsize;
+    for (failures, terminal) in [
+        (0, StatusCode::NOT_FOUND),
+        (0, StatusCode::METHOD_NOT_ALLOWED),
+        (2, StatusCode::NOT_FOUND),
+        (2, StatusCode::METHOD_NOT_ALLOWED),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let (url, task) = spawn_metrics_only_worker(axum::Router::new().route(
+            "/kv_event_sources",
+            get(move || async move {
+                if count.fetch_add(1, Ordering::Relaxed) < failures {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    terminal
+                }
+            }),
+        ))
+        .await;
+        let _server = AbortTestServer(task);
+        let (supervisor, _) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
+        supervisor.on_worker_added(&url).await.unwrap();
+        let lifecycle = supervisor.lifecycle_for_worker(&url);
+        supervisor.refresh_discovered_workers().await;
+        supervisor.refresh_discovered_workers().await;
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            if failures == 0 { 1 } else { 2 }
+        );
+        for _ in 0..2 {
+            lifecycle.state.lock().checked = Some(Instant::now() - REFRESH_INTERVAL);
+            supervisor.refresh_discovered_workers().await;
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), failures + 1);
+        assert!(supervisor.match_provider_for_worker(&url).is_none());
+        supervisor.on_worker_removed(&url);
+    }
+}
+
+#[tokio::test]
 async fn external_dp_refresh_rechecks_ownership_even_with_unchanged_sources() {
     let matching = METRICS_ONLY.replace("engine=\"0\"", "engine=\"3\"");
     let worker = HashAdmissionWorker::start(1, "").await;

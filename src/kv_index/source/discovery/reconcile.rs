@@ -196,9 +196,11 @@ impl KvIndexSupervisor {
                 .lock()
                 .iter()
                 .filter(|(base, lifecycle)| {
-                    if lifecycle.external_rank.is_some()
-                        || lifecycle.state.lock().hash_fence.is_active()
-                    {
+                    let needs_probe = {
+                        let state = lifecycle.state.lock();
+                        state.retry_sources || state.hash_fence.is_active()
+                    };
+                    if lifecycle.external_rank.is_some() || needs_probe {
                         return lifecycle.refresh_due();
                     }
                     lifecycle.layout_rebind_due()
