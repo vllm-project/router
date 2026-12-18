@@ -1,6 +1,6 @@
 # Checkpoint: agent-serving first pass
 
-Status: resumed after disk space returned. The probe passed. Measured lines and how to read them are in [agent-serving-first-pass.md](agent-serving-first-pass.md). The notes below are the pre-run checkpoint and are kept so the failed Rust 1.93 attempt stays visible.
+Status: local recovery note only. Reproduce the probe from [agent-serving-first-pass.md](agent-serving-first-pass.md). The notes below record the interrupted first attempt and are not the upstream reproduction steps.
 
 | Field | Value |
 | --- | --- |

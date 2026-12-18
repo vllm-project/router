@@ -4,10 +4,10 @@ Local investigation of why a multi-turn agent program waits across later LLM cal
 
 | Field | Value |
 | --- | --- |
-| Commit | `305549cf2f20e78eb21eb61ee8d7f7520e256e67` (`main`, 2026-12-11) |
+| Scheduler baseline | `305549cf2f20e78eb21eb61ee8d7f7520e256e67`. That commit does not contain this probe. The Cargo filter below matches zero tests there and exits 0. |
+| Probe | Introduced in `02fd1ab` on `test/393-agent-snapshot-probe`. Run the command on a revision that contains `multi_turn_tool_wait_drops_queue_cause_from_snapshot`. |
 | Issues | [vllm-project/router#393](https://github.com/vllm-project/router/issues/393), roadmap item 3 in [#244](https://github.com/vllm-project/router/issues/244) |
-| Probe | `program_scheduling::diagnostics::tests::multi_turn_tool_wait_drops_queue_cause_from_snapshot` |
-| Result | `cargo test` exit 0. 1 passed, 0 failed, 1677 filtered out, finished in 0.34s. Compile of the test profile took 1m 06s on the rerun. |
+| Test | `program_scheduling::diagnostics::tests::multi_turn_tool_wait_drops_queue_cause_from_snapshot` |
 
 Issue 393 is open and assigned to LiangTengwen. Roadmap item 3 names `@warriorsniu`. Open PRs that touch the same area and are not in this commit include KV decision receipts #655, opt-in DP admission #608, and next-turn KV prefetch #524. Merged since the RFC's `develop@57e8617` baseline: PD program scheduling #388, exact input-token facts #460, and workflow return-time TTL #546.
 
@@ -53,10 +53,10 @@ On this commit the native scheduler already has program identity, rank binding, 
 These are gaps relative to RFC 393 issues 3 and 4, not a claim that the scheduler is missing.
 
 1. The diagnostics document is a live snapshot. After `commit_admission`, `queued_seconds` becomes null. The program row no longer says how long that request waited or why the previous rank was held.
-2. The snapshot has no candidate list, rejection reasons, route receipt, or critical path splitting router queue, tool wait, and worker time. The probe asserts those JSON fields are absent.
+2. The snapshot has no candidate list, rejection reasons, route receipt, or critical path splitting router queue, tool wait, and worker time. The probe prints `absent_receipt_fields` for the fields missing from this snapshot. It does not fail if a later change adds them.
 3. A rank rolling average, `avg_router_queue_seconds`, can still show a blend of completed requests. It is not attributed to a program, and it does not separate tool wait from queue wait.
-4. Without a fresh `/metrics` scrape, capacity accounting is `router_ledger_missing_observation` and `vllm_kv_cache_usage` is null. `shared_prefix_tokens` can still be filled from usage the caller supplies. That number is not evidence the worker still holds KV.
-5. This probe uses one rank, so it cannot show cross-rank migration. `home_target` and `placement` stayed equal. There is no migration log.
+4. This probe never receives a `/metrics` sample. Capacity accounting is `router_ledger_missing_observation` and `vllm_kv_cache_usage` is null. That is not the same as a scrape that succeeded and then stopped. After more than three polling intervals without a new sample, the source becomes `router_ledger_stale_observation`, `observation_fresh` is false, and the snapshot can still show the last `vllm_kv_cache_usage`. `shared_prefix_tokens` can still be filled from usage the caller supplies. That number is not evidence the worker still holds KV.
+5. This probe uses one rank. `non_home_placement_samples` counts snapshot rows whose `placement` differs from `home_target`. It is not a migration event count: one move visible in three snapshots counts three times, and a move that returns home between snapshots counts zero. In this run the sample count was 0.
 
 KV decision receipts in PR #655 are an open, unmerged change to the KV-aware path. They are not program-scheduling receipts, and `src/kv_decision.rs` is not in this tree.
 
@@ -76,40 +76,43 @@ No GPU worker is started. No HTTP mock worker is started. Prometheus is not scra
 
 ## Measured output
 
-Rust 1.95.0, debug `test` profile, one run. These are scheduler delays plus the sleeps the probe inserts. They are not GPU results.
+Rust 1.95.0, debug `test` profile, one run after the review fixes. `*_queue_s` is `dispatched_at - request_arrived_at`, the same interval recorded in `avg_router_queue_seconds`. `*_acquire_s` is the wall time of the `acquire` call, including identity parsing and work after dispatch. These are scheduler delays plus the sleeps the probe inserts. They are not GPU results, and the test does not fail on these durations.
+
+The test exited 0: 1 passed, 0 failed, 1677 filtered out, finished in 0.35s.
 
 ```text
-agent-serving-probe mode=binding_only agent_span_s=0.0125 competitor_queue_s=0.0003 turn2_queue_s=0.0003 decision_s=0.0108 injected_tool_ttl_s=0.12 injected_past_ttl_s=0.150 injected_worker_hold_s=0.080 shared_prefix_tokens=40 kv_cache_usage=none observation_fresh=false accounting=router_ledger_missing_observation migrations=0 queued_seconds_during_tool_wait=None queued_seconds_after_admit=Some(None) avg_router_queue_s=0.0016
-agent-serving-probe mode=program_admission agent_span_s=0.2379 competitor_queue_s=0.1534 turn2_queue_s=0.0831 decision_s=0.0018 injected_tool_ttl_s=0.12 injected_past_ttl_s=0.150 injected_worker_hold_s=0.080 shared_prefix_tokens=40 kv_cache_usage=none observation_fresh=false accounting=router_ledger_missing_observation migrations=0 queued_seconds_during_tool_wait=Some(Some(0.000520875)) queued_seconds_after_admit=Some(None) avg_router_queue_s=0.0790
+agent-serving-probe mode=binding_only agent_span_s=0.0154 competitor_queue_s=0.0001 competitor_acquire_s=0.0003 turn2_queue_s=0.0004 turn2_acquire_s=0.0004 decision_s=0.0127 injected_tool_ttl_s=0.12 injected_past_ttl_s=0.150 injected_worker_hold_s=0.080 shared_prefix_tokens=40 kv_cache_usage=none observation_fresh=false accounting=router_ledger_missing_observation non_home_placement_samples=0 absent_receipt_fields=candidates,rejection_reasons,route_receipt,critical_path,tool_wait_seconds,migration_count queued_seconds_during_tool_wait=None queued_seconds_after_admit=Some(None) avg_router_queue_s=0.0015
+agent-serving-probe mode=program_admission agent_span_s=0.2401 competitor_queue_s=0.1538 competitor_acquire_s=0.1541 turn2_queue_s=0.0831 turn2_acquire_s=0.0835 decision_s=0.0030 injected_tool_ttl_s=0.12 injected_past_ttl_s=0.150 injected_worker_hold_s=0.080 shared_prefix_tokens=40 kv_cache_usage=none observation_fresh=false accounting=router_ledger_missing_observation non_home_placement_samples=0 absent_receipt_fields=candidates,rejection_reasons,route_receipt,critical_path,tool_wait_seconds,migration_count queued_seconds_during_tool_wait=Some(Some(0.000761041)) queued_seconds_after_admit=Some(None) avg_router_queue_s=0.0796
 ```
 
 | Quantity | Binding-only | Full admission | How to read it |
 | --- | --- | --- | --- |
-| Competitor acquire | 0.0003 s | 0.1534 s | Simulated router queue. Full admission holds the only slot for the 0.12 s acting TTL, then the 150 ms sleep and `tick()` release it. |
-| Agent turn 2 acquire | 0.0003 s | 0.0831 s | Simulated router queue. Full admission waits through the injected 80 ms hold of the other program. |
-| Agent span until turn 2 dispatch | 0.0125 s | 0.2379 s | Not comparable as job completion time. The binding-only path never sleeps for the TTL. |
-| Non-blocked acquire and complete | 0.0108 s | 0.0018 s | One debug sample. Binding-only ran first. This is not a router-overhead result. |
-| `queued_seconds` while the second program is waiting, sampled immediately after turn 1 completes | absent | 0.00052 s | The live sample is the age at that instant, not the 0.1534 s the acquire later spent. |
+| Competitor queue (`dispatched_at - request_arrived_at`) | 0.0001 s | 0.1538 s | Printed only. Full admission holds the only slot for the 0.12 s acting TTL, then the 150 ms sleep and `tick()` release it. |
+| Competitor acquire wall time | 0.0003 s | 0.1541 s | The whole `acquire` call. Close to the queue interval on this run. |
+| Agent turn 2 queue | 0.0004 s | 0.0831 s | Printed only. Full admission waits through the injected 80 ms hold of the other program. |
+| Agent turn 2 acquire wall time | 0.0004 s | 0.0835 s | The whole `acquire` call. |
+| Agent span until turn 2 dispatch | 0.0154 s | 0.2401 s | Not comparable as job completion time. The binding-only path never sleeps for the TTL. |
+| Non-blocked acquire and complete | 0.0127 s | 0.0030 s | One debug sample. Binding-only ran first. This is not a router-overhead result. |
+| `queued_seconds` while the second program is waiting, sampled immediately after turn 1 completes | absent | 0.00076 s | The live sample is the age at that instant, not the 0.1538 s the acquire later spent. |
 | `queued_seconds` after that program is admitted | null | null | The wait is gone from the program row. |
-| Rank `avg_router_queue_seconds` after both programs complete | 0.0016 s | 0.0790 s | Unlabeled average of completed requests. The admission figure matches a blend of the near-zero first turn, the 0.1534 s competitor wait, and the 0.0831 s second turn. |
-| Migrations | 0 | 0 | One rank. Placement stayed on `rank-0`. |
+| Rank `avg_router_queue_seconds` after both programs complete | 0.0015 s | 0.0796 s | Unlabeled average of completed requests. The admission figure matches a blend of the near-zero first turn, the 0.1538 s competitor wait, and the 0.0831 s second turn. |
+| `non_home_placement_samples` | 0 | 0 | Sampled rows, not migration events. One rank. Placement stayed on `rank-0`. |
 | `shared_prefix_tokens` | 40 | 40 | Usage passed into `complete`. |
-| `vllm_kv_cache_usage` | null | null | No engine observation. |
-| `observation_fresh` | false | false | Missing scrape, not a stale scrape. |
-| Capacity source | `router_ledger_missing_observation` | same | Router ledger fallback. |
+| `vllm_kv_cache_usage` | null | null | No engine observation has ever arrived. |
+| `observation_fresh` | false | false | Missing scrape. A later scrape outage would be `router_ledger_stale_observation` and could still show the last KV usage. |
+| Capacity source | `router_ledger_missing_observation` | same | Router ledger fallback because this probe never scraped `/metrics`. |
 
-The acting-TTL assumption held: after turn 1 completed, the agent stayed `active` / `acting` with TTL remaining above 50 ms, and the second program stayed queued until the TTL elapsed.
+The acting-TTL assumption held: after turn 1 completed, the agent stayed `active` / `acting` with TTL remaining set, and the second program stayed queued until the TTL elapsed. After turn 2 was dispatched and before it completed, its row was `reasoning` and `queued_seconds` was null.
 
 ## Test command
 
+Run this from the repository root on a revision that contains the probe. `agent-serving-checkpoint.md` is a local recovery note, not these reproduction steps.
+
 ```bash
-cd /Users/alex/git/vllm-project/router
-export RUSTUP_TOOLCHAIN=1.95.0
-export CARGO_TARGET_DIR=/Users/alex/git/vllm-project/router/target
 cargo test --features cpu,ready --lib multi_turn_tool_wait_drops_queue_cause_from_snapshot -- --nocapture --test-threads=1
 ```
 
-CI builds this tree with Rust 1.95.0 (`.buildkite/test-ready.yml`, `.github/workflows/pre-commit.yml`). Rust 1.93.0 fails in unrelated code: `AtomicUsize::try_update` is still unstable there, and `src/policies/kv_aware.rs` also fails to compile. The default toolchain on this machine is 1.86.0. The command above does not change that default.
+CI builds this tree with Rust 1.95.0 (`.buildkite/test-ready.yml`, `.github/workflows/pre-commit.yml`).
 
 ## Hardware
 
@@ -120,8 +123,9 @@ CPU only. This run was an Apple Silicon debug build (`rustc 1.95.0`, aarch64). N
 Met for this pass:
 
 - The test exits 0.
-- Full admission waits longer than binding-only for both the competing program (0.1534 s versus 0.0003 s) and agent turn 2 (0.0831 s versus 0.0003 s).
-- The note separates simulated scheduler time from GPU results, and separates injected usage from observed KV.
+- Pass/fail checks are scheduler state. Binding-only does not queue the second program during the in-flight turn. Full admission queues it, clears `queued_seconds` when that program is admitted, and shows agent turn 2 as `reasoning` with `queued_seconds` null after dispatch and before completion.
+- Printed `competitor_queue_s` and `turn2_queue_s` are `dispatched_at - request_arrived_at`. They are probe output, not CI time limits. `competitor_acquire_s` and `turn2_acquire_s` are the surrounding call duration.
+- The note separates simulated scheduler time from GPU results, and separates injected usage from observed KV. The missing-scrape result is not described as a stale scrape.
 
 Not met, and not attempted:
 
