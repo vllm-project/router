@@ -161,24 +161,54 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     let source = Arc::new(StoreMatches {
         local: full_binding(target_a.clone(), 16),
         pool: full_binding(target("", 0), 16),
-        target: target_a.clone(),
+        target: target_a,
     });
-    policy.register_target_with_cache_identity(
-        workers[0].url(),
-        target_a.clone(),
-        CacheKey {
-            model: Arc::from("model"),
-            block_size: 16,
-        },
-        source.clone(),
-    );
-    let prompt = vec![7; 33];
-    source.local.begin_empty(0);
-    warm_full(&source.local, 0, &prompt[..16]);
+    let register = |policy: &KvAwarePolicy| {
+        policy.register_history_worker(
+            &workers[0],
+            Some(&history_worker_info("a", 16)),
+            Some(source.clone()),
+            Some(current_registration()),
+        );
+    };
+    register(&policy);
+    let batch = [vec![7; 33], vec![7; 33]];
+    let prompt = &batch[0];
+    let identity = SelectionIdentity::default();
+    let single = QualifiedKvInput {
+        tokens: KvRequestTokens::Shared(Some(prompt)),
+        eligibility: None,
+    };
     source.pool.begin_empty(0);
     warm_full(&source.pool, 0, &prompt[..32]);
 
-    let batch = [prompt.clone(), prompt];
+    // Store access is possible before the local event stream is ready.
+    // A zero-weight Store hit still predicts reuse, but cannot prove a local miss.
+    let zero_weight = KvAwarePolicy::new(CostParams {
+        transfer_credits: TransferCredits {
+            external: 0.0,
+            disk: 0.0,
+            ..TransferCredits::default()
+        },
+        ..CostParams::default()
+    });
+    register(&zero_weight);
+    let zero_plan = || {
+        zero_weight
+            .prepare_selection(&workers[..1], single, &identity, true, true, true)
+            .unwrap()
+    };
+    let cold = zero_plan();
+    assert_eq!(
+        cold.prediction_at(0, None).unwrap().cached_tokens(),
+        Some(32)
+    );
+    assert_eq!(cold.mixed_prefix(0).unwrap().remaining_work(33), 33);
+    assert!(cold.history_credit[0].is_none());
+
+    source.local.begin_empty(0);
+    assert!(!zero_plan().history_credit[0].as_ref().unwrap().credited);
+    warm_full(&source.local, 0, &prompt[..16]);
     let worker = &workers[0];
     let token_inputs = [(worker.base_url().to_owned(), Arc::from(batch.clone()))]
         .into_iter()
@@ -188,21 +218,13 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
         eligibility: None,
     };
     let mut plan = policy
-        .prepare_selection(&workers, input, None, None, true, false)
+        .prepare_selection(&workers, input, &identity, true, false, false)
         .unwrap();
+    register_empty_history_worker(&policy, &workers[1], &target("b", 0), 16);
     let mut single_plan = policy
-        .prepare_selection(
-            &workers,
-            QualifiedKvInput {
-                tokens: KvRequestTokens::Shared(Some(&batch[0])),
-                eligibility: None,
-            },
-            None,
-            None,
-            true,
-            true,
-        )
+        .prepare_selection(&workers, single, &identity, true, true, true)
         .unwrap();
+    assert!(single_plan.history_credit[0].as_ref().unwrap().credited);
     let all_workers = &workers;
     let workers = std::slice::from_ref(worker);
     let stage_inputs = [(worker.as_ref(), batch.as_slice(), true)];
@@ -272,6 +294,10 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     source.pool.begin_empty(1);
     plan.discard_revoked_credit();
     single_plan.discard_revoked_credit();
+    // Losing A's Store proof must not shift B's tracked miss to another lookup.
+    assert!(single_plan.history_credit[0].is_none());
+    assert!(!single_plan.history_credit[1].as_ref().unwrap().credited);
+    assert!(PlacementEvidence::try_pin_all(single_plan.history_placement(1)).is_ok());
     assert_eq!(plan.prefill_tokens[0], Some(34));
     let view = policy.candidate_views(all_workers, &single_plan);
     assert_eq!(view[0].prefill_tokens, None);
@@ -284,12 +310,7 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
             .cached_tokens(),
         Some(16)
     );
-    assert!(pin_credit(
-        plan.placement
-            .iter()
-            .filter(|proof| proof.target() == &target_a)
-    )
-    .is_some());
+    assert!(pin_credit(plan.placement_for(0, 0..plan.placement.len())).is_some());
     assert_eq!(prefill.validate(workers).tokens()[worker.url()], 34);
     {
         let priced = observed.validate(workers);
@@ -318,7 +339,7 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
 
     warm_full(&source.local, 1, &batch[0][..16]);
     let mut plan = policy
-        .prepare_selection(all_workers, input, None, None, true, false)
+        .prepare_selection(all_workers, input, &identity, true, false, false)
         .unwrap();
     assert_eq!(plan.prefill_tokens[0], Some(26));
     source.local.begin_empty(2);
@@ -326,7 +347,6 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     assert!(plan.grouped[0].is_empty());
     assert_eq!(plan.prefill_tokens[0], None);
     assert!(!plan
-        .placement
-        .iter()
-        .any(|proof| proof.target() == &target_a && proof.is_pool()));
+        .placement_for(0, 0..plan.placement.len())
+        .any(PlacementEvidence::is_pool));
 }

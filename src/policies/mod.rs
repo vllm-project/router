@@ -33,15 +33,17 @@ pub(crate) use kv_aware::kv_aware_policy;
 #[doc(hidden)]
 pub use kv_aware::PdWorkPrices;
 pub use kv_aware::{
-    cost_components, kv_aware_ops, AffinityKey, AffinityRecord, CandidateView, CostComponents,
-    CostDecision, CostParams, DecodeWorkEstimate, InMemorySlotManager, KvAffinityTable, KvAwareOps,
-    KvAwarePolicy, KvRequestSlot, KvRequestTokens, KvSelectionReceipt, LoadProvider, LoadSample,
-    MultiplicativeScorer, Picker, PrefillWorkEstimate, PromptHashes, Scorer, SelectionError,
-    SlotManager, StagePick, TemperaturePicker, TieredMatchProvider, TransferCredits,
-    WorkerTokenInputs,
+    cost_components, kv_aware_ops, AffinityKey, AffinityRecord, CandidateView,
+    CompletionHistoryRequest, CostComponents, CostDecision, CostParams, DecodeWorkEstimate,
+    HistoryObservation, InMemorySlotManager, KvAffinityTable, KvAwareOps, KvAwarePolicy,
+    KvRequestSlot, KvRequestTokens, KvSelectionReceipt, LoadProvider, LoadSample,
+    MultiplicativeScorer, Picker, PrefillWorkEstimate, PromptHashes, RegistrationCurrent, Scorer,
+    SelectionError, SelectionIdentity, SlotManager, StagePick, TemperaturePicker,
+    TieredMatchProvider, TransferCredits, WorkerTokenInputs,
 };
 pub(crate) use kv_aware::{
-    select_with_kv_observation, ObservedKvSelection, QualifiedKvInput, ValidatedWorkPrices,
+    select_with_kv_observation, select_with_kv_observation_and_history, ObservedKvSelection,
+    QualifiedKvInput, ValidatedWorkPrices,
 };
 pub use least_load::{least_by_load, LeastLoadPolicy};
 pub use power_of_two::PowerOfTwoPolicy;
