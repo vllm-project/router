@@ -270,6 +270,17 @@ Both pipelines include forks.
 
 ### Shared hardware retry
 
+Temporary verification on PR #732: the `perf-job-retry-probe` ready step runs
+only on branch `ci/failed-scenario-retry`. It uses a CPU Python container and
+the real retry plugin/artifact transport, with one passing scenario and one
+synthetic latency measurement that always misses its baseline. The first
+attempt should report one pass and one regression, exit 42, and retry once.
+The retry should log `Retained 1; running 1 scenarios.`, fail with exit 42
+again, and stop. The ready build is intentionally red. This probe produces no
+dashboard measurements and is excluded from ordinary Python test discovery.
+Remove this temporary step and `.buildkite/probes/test_perf_job_retry.py`
+after verification and before merge.
+
 The four NVIDIA performance jobs in `test-nightly.yml` additionally retry pure
 performance-threshold failures once (exit 42). Their explicitly loaded
 `tests.python.helpers.perf_job_retry` plugin makes one measurement per pytest

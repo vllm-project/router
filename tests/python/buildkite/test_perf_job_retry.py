@@ -20,7 +20,14 @@ def jobs(tmp_path):
     store = tmp_path / "artifacts"
     log = tmp_path / "executed.txt"
 
-    def run(attempt, mode="pass", *, source_change=False, collection_change=False):
+    def run(
+        attempt,
+        mode="pass",
+        *,
+        source_change=False,
+        collection_change=False,
+        ready_probe=False,
+    ):
         work = tmp_path / f"job-{attempt}"
         work.mkdir()
         (work / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
@@ -113,6 +120,11 @@ def jobs(tmp_path):
             + ("\ndef test_added(): pass\n" if collection_change else ""),
             encoding="utf-8",
         )
+        if ready_probe:
+            shutil.copyfile(
+                ROOT / ".buildkite/probes/test_perf_job_retry.py",
+                work / "test_probe.py",
+            )
         env = os.environ.copy()
         env.update(
             PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
@@ -186,6 +198,41 @@ def test_only_failed_scenario_runs_on_new_allocation(jobs):
     assert json.loads((work / before["results"][0]).read_text(encoding="utf-8")) == {
         "first_attempt": True
     }
+
+
+def test_ready_probe_remains_a_threshold_failure_after_resume(jobs):
+    run, _, _ = jobs
+    first, initial, _ = run(0, ready_probe=True)
+    assert first.returncode == 42, first.stdout + first.stderr
+    assert sorted(initial["outcomes"].values()) == ["passed", "regression"]
+    second, resumed, _ = run(1, ready_probe=True)
+    assert second.returncode == 42, second.stdout + second.stderr
+    assert resumed["retained"] == 1
+    assert sorted(resumed["outcomes"].values()) == ["passed", "regression"]
+    assert "Retained 1; running 1 scenarios." in second.stdout
+
+
+def test_ready_probe_is_branch_scoped_and_uses_real_artifacts():
+    pipeline = yaml.safe_load(
+        (ROOT / ".buildkite/test-ready.yml").read_text(encoding="utf-8")
+    )
+    step = next(
+        step
+        for step in _steps(pipeline["steps"])
+        if step.get("key") == "perf-job-retry-probe"
+    )
+    assert step["if"] == 'build.branch == "ci/failed-scenario-retry"'
+    assert step["retry"]["automatic"] == [{"exit_status": 42, "limit": 1}]
+    assert step["agents"]["queue"] == "medium_cpu_queue_premerge"
+    plugin = step["plugins"][0]["docker#v5.11.0"]
+    assert plugin["mount-buildkite-agent"] is True
+    assert {
+        "BUILDKITE",
+        "BUILDKITE_STEP_KEY",
+        "BUILDKITE_COMMIT",
+        "BUILDKITE_RETRY_COUNT",
+    } <= set(plugin["environment"])
+    assert ".buildkite/probes/test_perf_job_retry.py" in plugin["command"][-1]
 
 
 def test_all_passed_session_does_not_start_fixtures_again(jobs):
