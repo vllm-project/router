@@ -134,8 +134,6 @@ consistent-hash virtual-node count, which is `160`. In the regular router,
 Without service discovery, `power_of_two` requires at least two workers. A
 PD stage using an explicit power-of-two policy needs two workers for that stage.
 
-See [optional prefix history](load_balancing/kv_aware.md#optional-prefix-history) for supported inputs and worker requirements.
-
 ## Prefill/decode disaggregation
 
 | Option | Rust value | Rust default | Python value | Python default | Description |
