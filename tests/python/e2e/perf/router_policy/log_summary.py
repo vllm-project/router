@@ -607,7 +607,6 @@ def write_calibration(
         stats,
         {
             "router_policy": case.policy,
-            "worker_protocol": case.router["protocol"],
             "scenario": case.scenario,
             "topology": "pd_disaggregated" if case.prefill_count else "pd_merged",
             "concurrency": case.concurrency,

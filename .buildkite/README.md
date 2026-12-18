@@ -33,14 +33,14 @@ remain enabled. Unlike Omni, pytest skip-mark changes do not qualify.
 
 Otherwise the bootstrap uploads `bootstrap-upload-steps.yml`, which builds the release
 binary and wheel, pushes the NVIDIA CI image, then uploads L1, L2, and L3.
-Those uploads depend on the build step, not on each other. Jobs in each uploaded file depend on that upload step. The L1 and L3 NVIDIA P/D jobs, the L1 hybrid KV-aware job, and the L3 performance jobs also wait for `image-build`. `NIGHTLY=1` on this test pipeline selects tests. `NIGHTLY=1`
+Those uploads depend on the build step, not on each other. Jobs in each uploaded file depend on that upload step. The L1 and L3 NVIDIA P/D jobs, the L1 hybrid KV-aware job, and the L3 gRPC perf job also wait for `image-build`. `NIGHTLY=1` on this test pipeline selects tests. `NIGHTLY=1`
 on `release-pipeline.yml` (the `router-release` pipeline) publishes images.
 
 | File | Level | When it is uploaded | What runs |
 | --- | --- | --- | --- |
 | `test-ready.yml` | L1 ready | non-default branch labeled `ready` | Rust and Python unit/integration tests, CPU mock KV reliability, HTTP and gRPC P/D smokes on 2× L4 each, and one hybrid KV-aware job running Qwen3.5-4B and DeepSeek V4 tiny sequentially on 1× H100 (`ROCM_ONLY != 1` on the GPU jobs) |
 | `test-merge.yml` | L2 merge | default branch (except `NIGHTLY=1`), its merge queue, or any other branch labeled `merge-test` | one-mode xGMI smoke and RDMA `SMOKE_ONLY` |
-| `test-nightly.yml` | L3 nightly | default branch with `NIGHTLY=1`, or any other branch labeled `nightly-test` | Rust and Python unit/integration tests and CPU mock KV reliability (skipped when the PR also has `ready`), full NVIDIA GSM8K (`ROCM_ONLY != 1`), router_policy TraceLab merged c8 (gRPC + Python HTTP workers) / AgentX PD c8 on 4× L4 (`ROCM_ONLY != 1`), L1 prefix-encoding perf on 1× L4 with Qwen3-0.6B (`ROCM_ONLY != 1`, 8 selected waves), full xGMI matrix, full RDMA |
+| `test-nightly.yml` | L3 nightly | default branch with `NIGHTLY=1`, or any other branch labeled `nightly-test` | Rust and Python unit/integration tests and CPU mock KV reliability (skipped when the PR also has `ready`), full NVIDIA GSM8K (`ROCM_ONLY != 1`), gRPC prefix-KV perf on 2× H100 (`ROCM_ONLY != 1`), router_policy TraceLab merged c8 / AgentX PD c8 on 4× L4 (`ROCM_ONLY != 1`), L1 prefix-encoding perf on 1× L4 with Qwen3-0.6B (`ROCM_ONLY != 1`, 24 waves), full xGMI matrix, full RDMA |
 | `release-pipeline.yml` | release | tag / release pipeline | wheels and images only |
 
 A pull request labeled `ready` uploads `test-ready.yml`, including forks,
@@ -281,11 +281,12 @@ dashboard measurements and is excluded from ordinary Python test discovery.
 Remove this temporary step and `.buildkite/probes/test_perf_job_retry.py`
 after verification and before merge.
 
-The three NVIDIA performance jobs in `test-nightly.yml` additionally retry pure
+The four NVIDIA performance jobs in `test-nightly.yml` additionally retry pure
 performance-threshold failures once (exit 42). Their explicitly loaded
 `tests.python.helpers.perf_job_retry` plugin makes one measurement per pytest
 scenario per job, replacing the case JSON's in-process retries in these jobs.
-Each pytest invocation has a separate `--perf-job-retry-suite` ID. Any ordinary assertion, invalid metric,
+Each pytest invocation has a separate `--perf-job-retry-suite` ID; the two gRPC
+backends retain independent outcomes. Any ordinary assertion, invalid metric,
 setup/teardown error, or mixed failure keeps the ordinary failure status.
 
 Before finishing, each invocation uploads its scenario manifest under
@@ -349,7 +350,7 @@ build with `RUN_ROCM_RDMA=1`.
 
 ROCm-only scheduled builds should set both `NIGHTLY=1` and `ROCM_ONLY=1`.
 `ROCM_ONLY=1` skips the NVIDIA four-GPU step, the H100 hybrid KV-aware ready
-job and the router_policy perf jobs while retaining
+job, the H100 gRPC perf job, and the router_policy perf jobs while retaining
 the CPU build that supplies the router
 artifact to the ROCm jobs.
 
@@ -444,7 +445,7 @@ Builds Docker image for the router.
 
 - `medium_cpu_queue_premerge`: CPU-only tasks (builds, lints, unit tests)
 - `l4-k8s`: NVIDIA L4 GPU tests on EKS (2-GPU P/D smokes; 4-GPU P/D accuracy and router_policy merged c8 / PD c8)
-- `mithril-h100-pool`: NVIDIA H100 SXM tests (1-GPU hybrid KV-aware ready)
+- `mithril-h100-pool`: NVIDIA H100 SXM tests (1-GPU hybrid KV-aware ready; 2-GPU gRPC prefix-KV perf)
 - `router_rocm_mi300_2`: MI300X MoRI tests (`spawn=1`)
 - `default`: General purpose queue
 

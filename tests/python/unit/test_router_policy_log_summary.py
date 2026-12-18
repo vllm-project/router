@@ -182,7 +182,6 @@ def test_calibration_counts_filtered_samples(tmp_path, monkeypatch):
     )
     case = SimpleNamespace(
         policy="kv_aware",
-        router={"protocol": "grpc"},
         scenario="pd_disagg_kv_aware",
         prefill_count=2,
         concurrency=8,
@@ -285,7 +284,6 @@ def calibration_run(tmp_path, monkeypatch):
     )
     case = SimpleNamespace(
         policy="kv_aware",
-        router={"protocol": "grpc"},
         scenario="pd_disagg_kv_aware",
         prefill_count=2,
         concurrency=16,
@@ -1103,25 +1101,6 @@ def test_cache_aware_skips_index_and_affinity_checks(prefill_run, prefill_count)
     stats = _calibrate_prefill(run)
     assert stats["ok"] is True
     assert stats["router_policy_checks"] == {"errors": []}
-
-
-def test_http_merged_result_keeps_protocol_and_distinct_scenario(prefill_run):
-    run = prefill_run
-    run.case.policy = "cache_aware"
-    run.case.prefill_count = 0
-    run.case.scenario = "pd_merge_cache_aware_http"
-    run.case.router = {"protocol": "http"}
-    stats = _calibrate_prefill(run)
-    assert stats["ok"] is True
-    assert stats["scenario"] == "pd_merge_cache_aware_http"
-    assert stats["worker_protocol"] == "http"
-    assert stats["topology"] == "pd_merged"
-    published = list((run.out / "published").rglob("*.json"))
-    assert len(published) == 1
-    assert (
-        json.loads(published[0].read_text(encoding="utf-8"))["worker_protocol"]
-        == "http"
-    )
 
 
 def test_prefill_deltas_exclude_decode_and_copy_to_results(prefill_run):

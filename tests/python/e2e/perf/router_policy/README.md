@@ -21,21 +21,6 @@ Workers, the router, and benchmark replay use [`helpers/process.py`](../../../he
 The suite supplies per-case environment overrides; the shared launcher inherits
 the parent environment, as it does for `perf/grpc` and `perf/l1_encode`.
 
-The merged nightly job also runs `pd_merge_cache_aware_http/c8`: four native
-`vllm serve` Python HTTP workers (`VLLM_USE_RUST_FRONTEND=0`), with the same
-Qwen3-4B model, eight TraceLab sessions/28 requests, KV budget and cache-aware
-settings as `pd_merge_cache_aware`. Its worker and router protocols are both
-`http`. Prefix caching remains enabled; Router L1 encoding cache is not enabled
-by this case. It collects TTFT, TPOT, JCT and latency without inventing fixed
-performance baselines. Its unique scenario name and `worker_protocol` separate
-it from the gRPC reference in published JSON.
-
-Native HTTP replay is supported here only for merged `cache_aware`. It uses
-text-prefix routing and does not require the gRPC KV-event control probe.
-Worker health, replay identity/completeness, latency coverage, metric snapshots
-and publication checks still apply. Existing gRPC cases keep their KV-event
-checks. P/D separation and KV-aware/affinity scenarios remain gRPC.
-
 ## Run
 
 ```bash
@@ -96,7 +81,7 @@ report startup time. In `calibration.json`, `wall_seconds` includes startup
 and cleanup, while `makespan_seconds` is the measured request window.
 The 180-minute PD budget is provisional until measured on the four-L4 lane.
 
-The five gRPC scenarios use the same vLLM 0.30.0 KV-event contract described in the
+All six scenarios use the same vLLM 0.30.0 KV-event contract described in the
 [KV-aware worker requirements](https://github.com/vllm-project/router/blob/main/docs/load_balancing/kv_aware.md#worker-requirements).
 Each case sets `workers.per_worker.prefix_caching_hash_algo` to `sha256_cbor`;
 the launcher passes `--prefix-caching-hash-algo sha256_cbor` after the `vllm-rs`
@@ -130,14 +115,12 @@ cells have separate output files.
 | Scenario | Routing policy | Topology |
 | --- | --- | --- |
 | `pd_merge_cache_aware` | `cache_aware` | `pd_merged` |
-| `pd_merge_cache_aware_http` | `cache_aware` (Python HTTP workers) | `pd_merged` |
 | `pd_merge_kv_aware` | `kv_aware` | `pd_merged` |
 | `pd_merge_kv_aware_affinity` | `kv_aware_aff` | `pd_merged` |
 | `pd_disagg_cache_aware` | `cache_aware` | `pd_disaggregated` |
 | `pd_disagg_kv_aware` | `kv_aware` | `pd_disaggregated` |
 
-Result JSON includes `scenario`, `topology`, `router_policy`, and
-`worker_protocol` (`grpc` or `http`). The existing
+Result JSON includes `scenario`, `topology`, and `router_policy`. The existing
 `arm` field also identifies the routing policy for historical consumers.
 Publication requires a nonempty string `scenario`. Calibration files with a
 missing or invalid scenario stay in the cell directory and are not copied to

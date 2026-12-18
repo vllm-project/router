@@ -137,7 +137,7 @@ steps:
               PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest \
                 -c pytest.ini --noconftest -p no:cacheprovider \
                 -p tests.python.helpers.perf_job_retry \
-                --perf-job-retry-suite=router-policy-merge -sv \
+                --perf-job-retry-suite=grpc-python-http -sv \
                 .buildkite/probes/test_perf_job_retry.py
 
   # ============================================================================
