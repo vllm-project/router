@@ -693,8 +693,7 @@ impl Router {
 
         // Block on the async startup function
         runtime.block_on(async move {
-            server::startup(server::ServerConfig {
-                pd_prefill_bypass: self.pd_prefill_bypass,
+            let config = server::ServerConfig {
                 host: self.host.clone(),
                 port: self.port,
                 router_config,
@@ -718,9 +717,10 @@ impl Router {
                 } else {
                     None
                 },
-            })
-            .await
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+            };
+            server::startup_with_prefill_bypass(config, self.pd_prefill_bypass)
+                .await
+                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
         })
     }
 }

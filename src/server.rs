@@ -14,6 +14,9 @@ use crate::{
         worker_spec::{WorkerApiResponse, WorkerConfigRequest, WorkerErrorResponse},
     },
     routers::{
+        http::vllm_pd_router::{
+            install_prefill_bypass, prepare_prefill_bypass, PdPrefillBypassConfig,
+        },
         router_manager::{RouterId, RouterManager},
         RouterFactory, RouterTrait,
     },
@@ -825,7 +828,6 @@ pub const DEFAULT_LISTEN_BACKLOG: u32 = 128;
 
 pub struct ServerConfig {
     pub host: String,
-    pub pd_prefill_bypass: crate::routers::http::vllm_pd_router::PdPrefillBypassConfig,
     pub port: u16,
     pub router_config: RouterConfig,
     pub max_payload_size: usize,
@@ -1000,8 +1002,14 @@ pub fn build_app_with_wasm_middleware(
 }
 
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
-    use crate::routers::http::vllm_pd_router::{install_prefill_bypass, prepare_prefill_bypass};
+    startup_with_prefill_bypass(config, Default::default()).await
+}
 
+/// Start the server with an explicit P/D prefill bypass configuration.
+pub async fn startup_with_prefill_bypass(
+    config: ServerConfig,
+    bypass: PdPrefillBypassConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
     println!("DEBUG: Server startup function called");
 
     // Only initialize logging if not already done (for Python bindings support)
@@ -1040,7 +1048,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         None
     };
     println!("DEBUG: Logging initialized");
-    let prefill_bypass = prepare_prefill_bypass(config.pd_prefill_bypass, &config.router_config)?;
+    let prefill_bypass = prepare_prefill_bypass(bypass, &config.router_config)?;
 
     // Initialize prometheus metrics exporter
     println!("DEBUG: Initializing Prometheus metrics");

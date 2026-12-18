@@ -772,6 +772,15 @@ impl CliArgs {
         })
     }
 
+    fn prefill_bypass_config(&self) -> PdPrefillBypassConfig {
+        PdPrefillBypassConfig {
+            max_tokens: self.pd_bypass_d_max_tokens,
+            max_ratio: self.pd_bypass_d_max_ratio,
+            policy: self.pd_bypass_policy,
+            p_busy_token_ratio: self.pd_bypass_p_busy_ratio,
+        }
+    }
+
     /// Create ServerConfig from CLI args and RouterConfig
     fn to_server_config(&self, router_config: RouterConfig) -> ServerConfig {
         // Create service discovery config if enabled
@@ -799,12 +808,6 @@ impl CliArgs {
         });
 
         ServerConfig {
-            pd_prefill_bypass: PdPrefillBypassConfig {
-                max_tokens: self.pd_bypass_d_max_tokens,
-                max_ratio: self.pd_bypass_d_max_ratio,
-                policy: self.pd_bypass_policy,
-                p_busy_token_ratio: self.pd_bypass_p_busy_ratio,
-            },
             host: self.host.clone(),
             port: self.port,
             router_config,
@@ -913,6 +916,7 @@ Provide --worker-urls or PD flags as usual.",
         cli_args.host, cli_args.port
     );
     let server_config = cli_args.to_server_config(router_config);
+    let bypass = cli_args.prefill_bypass_config();
     println!(
         "DEBUG: ServerConfig created successfully - host: {}, port: {}",
         server_config.host, server_config.port
@@ -926,7 +930,7 @@ Provide --worker-urls or PD flags as usual.",
     // Block on the async startup function
     println!("DEBUG: Starting server startup function");
     runtime.block_on(async move {
-        let result = server::startup(server_config).await;
+        let result = server::startup_with_prefill_bypass(server_config, bypass).await;
         // Shut down OTel while the Tokio runtime is still alive so the
         // BatchSpanProcessor can flush its final batch.
         if vllm_router_rs::otel_trace::is_otel_enabled() {
@@ -1146,9 +1150,7 @@ mod tests {
             "0.8",
         ])
         .unwrap();
-        let bypass = args
-            .to_server_config(RouterConfig::default())
-            .pd_prefill_bypass;
+        let bypass = args.prefill_bypass_config();
         assert_eq!(
             bypass.policy,
             Some(PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill)
