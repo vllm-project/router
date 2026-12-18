@@ -712,6 +712,46 @@ async fn api_key_reaches_grpc_health_control_and_generate() {
         .expect("re-registering a configured worker must authenticate its startup probe");
 }
 
+#[tokio::test]
+async fn regular_grpc_registration_omits_shared_api_key_for_unconfigured_worker() {
+    let servers = [
+        MockVllmRsServer::spawn_with_state(MockVllmRs {
+            authorization: AuthorizationCheck::Bearer("worker-secret".to_string()),
+            ..MockVllmRs::default()
+        })
+        .await,
+        MockVllmRsServer::spawn_with_state(MockVllmRs {
+            authorization: AuthorizationCheck::Absent,
+            ..MockVllmRs::default()
+        })
+        .await,
+    ];
+    let urls = vec![servers[0].grpc_url.clone()];
+    let mut cfg = config(urls.clone(), PolicyConfig::RoundRobin);
+    cfg.api_key = Some("worker-secret".to_string());
+    let router = Router::new(urls, &create_test_context(cfg)).await.unwrap();
+    router.pin_test_token_ids(vec![1]);
+
+    router
+        .add_worker(&servers[1].grpc_url)
+        .await
+        .expect("an unconfigured worker must pass its startup probe without the shared key");
+
+    // One round-robin cycle exercises both transports while both are registered.
+    for _ in &servers {
+        complete(&router, &servers, prompt(&[1], json!({}))).await;
+    }
+    let configured = servers[0].captured();
+    assert_eq!(configured.len(), 1);
+    assert_eq!(
+        configured[0].authorization.as_deref(),
+        Some("Bearer worker-secret")
+    );
+    let unconfigured = servers[1].captured();
+    assert_eq!(unconfigured.len(), 1);
+    assert_eq!(unconfigured[0].authorization, None);
+}
+
 /// Without `--api-key` no `authorization` metadata is sent at all.
 #[tokio::test]
 async fn without_api_key_no_authorization_metadata_is_sent() {
