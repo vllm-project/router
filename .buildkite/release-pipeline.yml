@@ -155,6 +155,9 @@ steps:
       - "test-python-wheel-aarch64"
       - "smoke-test-binary-x86_64"
     if: build.tag =~ /^v.*/
+    # Scoped to this step only, via a Buildkite cluster secret (not the S3 env file).
+    secrets:
+      PYPI_TOKEN: ROUTER_PYPI_TOKEN
     agents:
       queue: "small_cpu_queue_release"
 
