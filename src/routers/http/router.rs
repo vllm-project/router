@@ -549,7 +549,7 @@ pub struct Router {
     kv_index_supervisor: Option<Arc<crate::kv_index::KvIndexSupervisor>>,
     kv_reconcile_handle: Option<tokio::task::JoinHandle<()>>,
     // Serialize rank publication with last-sibling retirement, never network probes.
-    kv_membership: Mutex<()>,
+    kv_membership: Arc<Mutex<()>>,
     program_scheduler: Option<Arc<ProgramScheduler>>,
     _program_observation_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     program_targets_cache: Mutex<HashMap<String, ProgramTargetCacheEntry>>,
@@ -629,7 +629,7 @@ impl Drop for Router {
     }
 }
 
-fn validate_http_rank(url: &str, dp_size: usize) -> Result<(), String> {
+pub(crate) fn validate_http_rank(url: &str, dp_size: usize) -> Result<(), String> {
     if dp_size <= 1 && !crate::backend::is_grpc_url(url) && dp_utils::extract_dp_rank(url).is_ok() {
         return Err(
             "Use a plain HTTP worker URL without @rank when intra-node DP size is 1".into(),
@@ -1011,7 +1011,9 @@ impl Router {
             }))
         });
 
+        let kv_membership = Arc::new(Mutex::new(()));
         let kv_reconcile_handle = kv_index_supervisor.as_ref().map(|supervisor| {
+            let membership = kv_membership.clone();
             let supervisor = Arc::downgrade(supervisor);
             let workers = ctx.worker_registry.clone();
             let policies = ctx.policy_registry.clone();
@@ -1025,17 +1027,10 @@ impl Router {
                     if registrations.is_empty() {
                         continue;
                     }
-                    for worker in workers.get_by_type(&WorkerType::Regular) {
-                        let Some(registration) = registrations.get(worker.base_url()) else {
-                            continue;
-                        };
-                        Self::attach_kv_provider(
-                            &policies,
-                            worker.as_ref(),
-                            registration.info.as_ref(),
-                            registration.provider.clone(),
-                        );
-                    }
+                    let _guard = membership.lock();
+                    Self::publish_kv_changes(&supervisor, &workers, &policies, |url| {
+                        registrations.contains_key(url)
+                    });
                 }
             })
         });
@@ -1070,7 +1065,7 @@ impl Router {
             _load_monitor_handle: load_monitor_handle,
             kv_index_supervisor,
             kv_reconcile_handle,
-            kv_membership: Mutex::new(()),
+            kv_membership,
             program_scheduler,
             _program_observation_handle: program_observation_handle,
             program_targets_cache: Mutex::new(HashMap::new()),
@@ -1106,16 +1101,49 @@ impl Router {
         }
     }
 
-    pub(crate) fn register_kv_target(
-        &self,
-        worker: &dyn Worker,
-        info: Option<&crate::kv_index::WorkerKvInfo>,
+    // A completed probe only tells us which bases changed. Membership and the
+    // provider may both have changed before we acquired the publication lock.
+    fn publish_kv_changes(
+        supervisor: &crate::kv_index::KvIndexSupervisor,
+        workers: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        changed: impl Fn(&str) -> bool,
     ) {
-        let provider = self
+        let current = supervisor.worker_registrations();
+        for worker in workers.get_by_type(&WorkerType::Regular) {
+            if !changed(worker.base_url()) {
+                continue;
+            }
+            if let Some(registration) = current.get(worker.base_url()) {
+                Self::attach_kv_provider(
+                    policies,
+                    worker.as_ref(),
+                    registration.info.as_ref(),
+                    registration.provider.clone(),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn register_kv_target(&self, worker: &Arc<dyn Worker>) {
+        let _membership = self.kv_membership.lock();
+        if !self
+            .worker_registry
+            .get_by_url(worker.url())
+            .is_some_and(|current| Arc::ptr_eq(&current, worker))
+        {
+            return;
+        }
+        let registration = self
             .kv_index_supervisor
             .as_ref()
-            .and_then(|supervisor| supervisor.match_provider_for_worker(worker.base_url()));
-        Self::attach_kv_provider(&self.policy_registry, worker, info, provider);
+            .and_then(|s| s.worker_registrations().remove(worker.base_url()));
+        Self::attach_kv_provider(
+            &self.policy_registry,
+            worker.as_ref(),
+            registration.as_ref().and_then(|r| r.info.as_ref()),
+            registration.as_ref().and_then(|r| r.provider.clone()),
+        );
     }
 
     fn attach_kv_provider(
@@ -3449,12 +3477,9 @@ impl Router {
                                 .with_health_config(self.health_config.clone())
                                 .with_worker_api_key(worker_api_key.clone());
 
-                        let worker_arc = Arc::new(new_worker);
+                        let worker_arc: Arc<dyn Worker> = Arc::new(new_worker);
                         self.worker_registry.register(worker_arc.clone());
-                        self.register_kv_target(
-                            worker_arc.as_ref(),
-                            kv_info.as_ref().map(|(info, _)| info),
-                        );
+                        self.register_kv_target(&worker_arc);
 
                         // Notify PolicyRegistry about the new worker
                         let model_id = worker_arc.model_id();
@@ -5550,7 +5575,18 @@ mod tests {
         }
         if retry {
             assert!(supervisor.match_provider_for_worker(&base).is_none());
+            let stale = supervisor.worker_registrations();
             router.add_worker(&one).await.unwrap();
+            if !interrupted {
+                assert!(stale[&base].provider.is_none());
+                let _guard = router.kv_membership.lock();
+                Router::publish_kv_changes(
+                    supervisor,
+                    &ctx.worker_registry,
+                    &ctx.policy_registry,
+                    |url| stale.contains_key(url),
+                );
+            }
         }
         let provider = supervisor.match_provider_for_worker(&base).unwrap();
         for (rank, publisher) in publishers.iter().enumerate() {
@@ -7689,7 +7725,7 @@ mod tests {
             _load_monitor_handle: None,
             kv_index_supervisor: None,
             kv_reconcile_handle: None,
-            kv_membership: Mutex::new(()),
+            kv_membership: Default::default(),
             kv_aware_session_affinity_ttl_secs: None,
             prefix_preparation_timeout: Duration::from_secs(1),
             program_scheduler: None,
@@ -7729,7 +7765,7 @@ mod tests {
             _load_monitor_handle: None,
             kv_index_supervisor: None,
             kv_reconcile_handle: None,
-            kv_membership: Mutex::new(()),
+            kv_membership: Default::default(),
             kv_aware_session_affinity_ttl_secs: None,
             prefix_preparation_timeout: Duration::from_secs(1),
             program_scheduler: None,
@@ -9507,7 +9543,7 @@ mod tests {
             _load_monitor_handle: None,
             kv_index_supervisor: None,
             kv_reconcile_handle: None,
-            kv_membership: Mutex::new(()),
+            kv_membership: Default::default(),
             kv_aware_session_affinity_ttl_secs: None,
             prefix_preparation_timeout: Duration::from_secs(1),
             program_scheduler: None,

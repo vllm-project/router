@@ -7,6 +7,10 @@ The `kv_aware` policy routes requests using estimated KV prefix reuse and worker
 Use plain HTTP URLs at the default DP size. With
 `--intra-node-data-parallel-size 2`, pin an endpoint serving only local
 rank 0 to `@0` so the router does not also route requests to rank 1.
+The IGW management API adds basic workers without rank expansion. Use a
+plain HTTP URL there. If initial discovery fails before installing a
+descriptor, retry registration after the source is available. Periodic
+refresh alone cannot recover a missing descriptor.
 
 With automatic layout and publisher discovery, a single nonzero publisher
 can supply KV credit to local slot 0 when the sole engine in `/metrics`
