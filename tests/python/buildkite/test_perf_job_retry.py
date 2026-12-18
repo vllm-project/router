@@ -1,0 +1,312 @@
+"""Exercise performance retries across isolated pytest/job workspaces."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[3]
+pytestmark = [pytest.mark.ready, pytest.mark.cpu]
+
+
+@pytest.fixture
+def jobs(tmp_path):
+    store = tmp_path / "artifacts"
+    log = tmp_path / "executed.txt"
+
+    def run(attempt, mode="pass", *, source_change=False, collection_change=False):
+        work = tmp_path / f"job-{attempt}"
+        work.mkdir()
+        (work / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+        # Only the artifact transport is replaced; pytest collects, runs fixtures,
+        # classifies real exceptions, persists state and resumes in a fresh cwd.
+        (work / "conftest.py").write_text(
+            textwrap.dedent(
+                """
+                import os
+                import shutil
+                from pathlib import Path
+                from tests.python.helpers import perf_job_retry
+
+                def artifact(self, operation, pattern, *args):
+                    store = Path(os.environ["ARTIFACT_STORE"])
+                    if operation == "upload":
+                        if os.environ["MODE"] == "upload":
+                            raise OSError("upload unavailable")
+                        destination = store / pattern
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(self.root / pattern, destination)
+                        for path in (self.root / self.results_prefix).rglob("*.json"):
+                            target = store / path.relative_to(self.root)
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copyfile(path, target)
+                    else:
+                        assert "--include-retried-jobs" in args
+                        assert args[args.index("--build") + 1] == "build-test"
+                        assert args[args.index("--step") + 1] in ("grpc-perf-e2e", "job-test")
+                        destination = Path(args[0]) / pattern
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(store / pattern, destination)
+
+                perf_job_retry._RetrySession._agent = artifact
+                """
+            ),
+            encoding="utf-8",
+        )
+        (work / "test_probe.py").write_text(
+            textwrap.dedent(
+                """
+                import os
+                from pathlib import Path
+                import pytest
+                from tests.python.e2e.perf.baseline import BaselineConfig, run_with_baseline
+
+                def record(name):
+                    with open(os.environ["EXECUTION_LOG"], "a") as log:
+                        log.write(name + "\\n")
+
+                def test_already_passed():
+                    record("passed")
+                    path = Path("tests/python/e2e/results/perf/grpc/result.json")
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text('{"first_attempt": true}')
+
+                @pytest.fixture
+                def scenario():
+                    if os.environ["MODE"] == "setup":
+                        raise AssertionError("setup failure")
+                    yield
+                    if os.environ["MODE"] == "teardown":
+                        raise AssertionError("teardown failure")
+
+                def test_candidate(scenario):
+                    record("candidate")
+                    mode = os.environ["MODE"]
+                    if mode == "skip":
+                        pytest.skip("worker unavailable")
+                    if mode == "ordinary":
+                        raise AssertionError("functional failure")
+                    metric = {"baseline": 100, "direction": "lower", "improvement_pct": 0}
+                    config = BaselineConfig.from_case(
+                        {"retry": 2, "baseline_metrics": {"latency": metric}}, where="probe"
+                    )
+                    def measure(attempt):
+                        record("measurement")
+                        if mode == "invalid":
+                            attempt.check({})
+                        else:
+                            attempt.check({"latency": 101 if mode in ("threshold", "mixed", "teardown", "upload") else 90})
+                    run_with_baseline(config, measure)
+
+                def test_last():
+                    record("last")
+                    if os.environ["MODE"] == "mixed":
+                        raise AssertionError("another test failed")
+                """
+            )
+            + ("\ndef test_added(): pass\n" if collection_change else ""),
+            encoding="utf-8",
+        )
+        env = os.environ.copy()
+        env.update(
+            PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+            PYTHONPATH=str(ROOT),
+            BUILDKITE="true",
+            BUILDKITE_BUILD_ID="build-test",
+            BUILDKITE_STEP_KEY="grpc-perf-e2e",
+            BUILDKITE_JOB_ID="job-test",
+            BUILDKITE_COMMIT="different" if source_change else "commit-test",
+            BUILDKITE_RETRY_COUNT=str(attempt),
+            ARTIFACT_STORE=str(store),
+            EXECUTION_LOG=str(log),
+            MODE=mode,
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-c",
+                "pytest.ini",
+                "-p",
+                "tests.python.helpers.perf_job_retry",
+                "--perf-job-retry-suite=grpc-python-http",
+                "test_probe.py",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            cwd=work,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        manifest = (
+            work
+            / "target/perf-job-retry/grpc-perf-e2e"
+            / str(attempt)
+            / "grpc-python-http.json"
+        )
+        return result, json.loads(manifest.read_text(encoding="utf-8")), work
+
+    return run, store, log
+
+
+def test_only_failed_scenario_runs_on_new_allocation(jobs):
+    run, _, log = jobs
+    first, before, _ = run(0, "threshold")
+    assert first.returncode == 42, first.stdout + first.stderr
+    # CI makes one measurement per job, despite retry=2 in the case config.
+    assert log.read_text().splitlines() == [
+        "passed",
+        "candidate",
+        "measurement",
+        "last",
+    ]
+    second, after, work = run(1)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert log.read_text().splitlines() == [
+        "passed",
+        "candidate",
+        "measurement",
+        "last",
+        "candidate",
+        "measurement",
+    ]
+    assert after["retained"] == 2
+    assert set(after["outcomes"].values()) == {"passed"}
+    assert after["collected"] == before["collected"]
+    assert json.loads((work / before["results"][0]).read_text(encoding="utf-8")) == {
+        "first_attempt": True
+    }
+
+
+def test_all_passed_session_does_not_start_fixtures_again(jobs):
+    run, _, log = jobs
+    first, _, _ = run(0)
+    assert first.returncode == 0
+    before = log.read_text()
+    second, manifest, _ = run(1)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert manifest["retained"] == 3
+    assert log.read_text() == before
+
+
+@pytest.mark.parametrize(
+    "mode", ["ordinary", "mixed", "invalid", "setup", "teardown", "upload"]
+)
+def test_non_threshold_failures_do_not_request_job_retry(jobs, mode):
+    run, _, _ = jobs
+    result, manifest, _ = run(0, mode)
+    assert result.returncode == 1, result.stdout + result.stderr
+    if mode != "upload":
+        assert "failed" in manifest["outcomes"].values()
+
+
+@pytest.mark.parametrize(
+    "mode,expected", [("threshold", 42), ("skip", 1), ("ordinary", 1)]
+)
+def test_retry_must_really_pass_the_failed_scenario(jobs, mode, expected):
+    run, _, _ = jobs
+    run(0, "threshold")
+    result, manifest, _ = run(1, mode)
+    assert result.returncode == expected, result.stdout + result.stderr
+    assert manifest["retained"] == 2
+
+
+@pytest.mark.parametrize(
+    "problem", ["missing", "corrupt", "commit", "collection", "results"]
+)
+def test_unusable_manifest_cannot_skip_tests(jobs, problem):
+    run, store, log = jobs
+    run(0, "threshold")
+    path = store / "target/perf-job-retry/grpc-perf-e2e/0/grpc-python-http.json"
+    if problem == "missing":
+        path.unlink()
+    elif problem == "corrupt":
+        path.write_text("null")
+    elif problem == "results":
+        (store / "tests/python/e2e/results/perf/grpc/result.json").unlink()
+    result, manifest, _ = run(
+        1, source_change=problem == "commit", collection_change=problem == "collection"
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert manifest["retained"] == 0
+    assert log.read_text().splitlines().count("passed") == 2
+
+
+def _steps(items):
+    for item in items:
+        if isinstance(item, dict):
+            if "steps" in item:
+                yield from _steps(item["steps"])
+            else:
+                yield item
+
+
+def test_nightly_opt_in_keeps_infra_retry_and_only_retries_thresholds():
+    pipeline = yaml.safe_load(
+        (ROOT / ".buildkite/test-nightly.yml").read_text(encoding="utf-8")
+    )
+    opted = [
+        step
+        for step in _steps(pipeline["steps"])
+        if "--perf-job-retry-suite" in str(step.get("command", ""))
+    ]
+    assert {step["key"] for step in opted} == {
+        "grpc-perf-e2e",
+        "router-policy-perf-e2e",
+        "router-policy-pd-disagg-perf-e2e",
+        "l1-encode-perf-e2e",
+    }
+    registry = yaml.safe_load(
+        (ROOT / ".buildkite/ci_mirror_hardwares.yml").read_text(encoding="utf-8")
+    )
+    original = registry["x-hardware-retry"]
+    for step in opted:
+        retry = step["retry"]
+        assert retry["manual"] == original["manual"]
+        assert retry["automatic"] == [
+            {"exit_status": 42, "limit": 1},
+            *original["automatic"],
+        ]
+
+
+@pytest.mark.parametrize(
+    "http,grpc,expected",
+    [(0, 0, 0), (42, 0, 42), (0, 42, 42), (42, 42, 42), (42, 1, 1), (1, 42, 1)],
+)
+def test_grpc_job_preserves_ordinary_failures_across_sessions(http, grpc, expected):
+    shell = shutil.which("bash")
+    if sys.platform == "win32":
+        shell = "C:/Program Files/Git/bin/bash.exe"
+    if not shell or not Path(shell).exists():
+        pytest.skip("bash is not installed")
+    pipeline = yaml.safe_load(
+        (ROOT / ".buildkite/test-nightly.yml").read_text(encoding="utf-8")
+    )
+    step = next(
+        step for step in _steps(pipeline["steps"]) if step.get("key") == "grpc-perf-e2e"
+    )
+    stub = f"""python() {{
+      case "$*" in
+        *--perf-case=python_http*) return {http} ;;
+        *--perf-case=rust_grpc*) return {grpc} ;;
+        *) return 99 ;;
+      esac
+    }}
+    """
+    completed = subprocess.run(
+        [shell, "-e", "-c", stub + step["command"].replace("$$", "$")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == expected, completed.stdout + completed.stderr
