@@ -269,12 +269,19 @@ does not override that request-level selection; upgrade the worker.
 
 Constraints that cover generation from the first token, and explicit answer
 constraints combined with reasoning, require the worker to advertise protocol
-schema 0.6.0 or newer through `GetServerInfo`. For explicit answer constraints,
-the worker must have the matching reasoning parser configured. The router
+schema 0.6.0 or newer through `GetServerInfo`. A matching worker reasoning parser is
+required when the engine must defer an answer constraint until reasoning ends.
+A combined tool and answer grammar that covers reasoning from the first token
+does not need that parser. The router
 forwards the effective template kwargs from rendering so that parser observes
 the same thinking mode as the prompt. Schema support is checked before dispatch; requests without this requirement remain usable
 with unversioned workers. Structured replies require the requested output token
 IDs for parser attribution; worker text alone is not sufficient.
+
+In concurrent P/D, the router holds the decode body until prefill succeeds.
+An observed decode error signals failure even when the output queue is full.
+If a data frame is already blocked on that queue, the producer cannot read
+a later error until prefill completes or the request times out.
 
 L0/L1 encoding caches remain in use. Output parser state is fresh per generation
 attempt; P/D parses only D's output. CPU integration tests exercise Qwen and Kimi

@@ -457,7 +457,11 @@ mod tests {
     #[tokio::test]
     async fn decode_failure_is_signalled_as_soon_as_backpressure_allows_reading_it() {
         for extra in [0, 1] {
-            let events = futures_util::stream::iter((0..FRAME_CAPACITY + extra).map(|_| {
+            let (tx, mut rx) = mpsc::channel(1);
+            let events = futures_util::stream::iter((0..FRAME_CAPACITY + extra).map(move |i| {
+                if i == FRAME_CAPACITY {
+                    tx.try_send(()).unwrap();
+                }
                 Ok(ChatEvent::BlockDelta {
                     index: 0,
                     kind: AssistantBlockKind::Text,
@@ -471,7 +475,14 @@ mod tests {
                 .get::<GrpcStreamTask>()
                 .unwrap()
                 .failure();
+            tokio::pin!(failure);
             if extra == 1 {
+                // Pending prefill holds the body unread. EOF is still behind the blocked send.
+                tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(futures_util::poll!(&mut failure).is_pending());
                 // The last data frame needs a slot before the producer can read EOF.
                 use http_body_util::BodyExt;
                 response.body_mut().frame().await.unwrap().unwrap();
