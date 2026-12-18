@@ -282,36 +282,16 @@ fn stage_session_pin(
         // unpinned sessions then see that prefix. The pin already chose the
         // worker, so this does not rerank.
         //
-        // Each stage has its own prepared tokens. Those candidates are keyed
-        // by the rank URL. The raw prefill map is keyed by the base URL, so a
-        // rank-qualified lookup misses and would record the prefill prompt on
-        // a deferred decode turn.
-        if let Some(cache) = policy
-            .as_any()
-            .downcast_ref::<crate::policies::CacheAwarePolicy>()
-        {
+        // Each stage has its own prepared tokens, keyed by the rank URL. They
+        // are the keys an unpinned pick would insert. Without them the
+        // unpinned pick inserts nothing, and neither does this.
+        if policy.as_any().is::<crate::policies::CacheAwarePolicy>() {
             let prepared = match stage {
                 Stage::Prefill => context.prefill_cache,
                 Stage::Decode => context.decode_cache,
             };
             if let Some(prepared) = prepared {
                 prepared.record_selected(worker.url());
-            } else if stage == Stage::Prefill {
-                if let Some(prompts) = context
-                    .prefill_inputs
-                    .and_then(|inputs| inputs.get(worker.base_url()))
-                    .and_then(|input| input.prompts.as_ref())
-                {
-                    for prompt in prompts.iter() {
-                        cache.record_prompt(
-                            worker,
-                            crate::policies::KvRequestTokens::Shared(Some(prompt.as_slice())),
-                            context.model_id,
-                            context.lora_name,
-                            context.cache_salt,
-                        );
-                    }
-                }
             }
         }
     }
@@ -998,9 +978,8 @@ impl PdRouterBase {
             // still return the admitted attempt: bailing out here would
             // silently 503 a request whose occupancy was already reserved.
             // The per-worker counters are best-effort (pd_load is the
-            // accounting of record); discovery pools rebuild their workers
-            // per request, so for them the counters are write-only until
-            // those workers are persisted.
+            // accounting of record). Discovered native workers are cached
+            // per registration, so their counters persist like a static pool's.
             if let Some(prefill_worker) = prefill_workers.get(selection.prefill.worker_index) {
                 if deferred {
                     attempt.attach_prefill_worker(prefill_worker.clone());
@@ -5254,10 +5233,10 @@ mod admission_tests {
         assert_eq!(open.prefill.credited_prefix_tokens, Some(0));
     }
 
-    /// A DP rank's URL is `base@rank`. Prefill tokens are stored under the base
-    /// URL, and a deferred decode has its own prepared tokens. The sticky turn
-    /// has to record that stage's prompt on the rank, so a later unpinned
-    /// request still finds the prefix there.
+    /// A DP rank's URL is `base@rank`, and each stage prepares its own tokens
+    /// keyed by the rank URL. The sticky turn has to record that stage's
+    /// prompt on the rank, so a later unpinned request still finds the prefix
+    /// there.
     #[test]
     fn pinned_dp_turn_records_the_stage_prefix() {
         use crate::policies::{CacheAwareConfig, CacheAwarePolicy, KvRequestTokens};
@@ -5292,19 +5271,7 @@ mod admission_tests {
         let prefill_affinity = crate::session_affinity::SessionAffinity::hard(7200);
         let decode_affinity = crate::session_affinity::SessionAffinity::hard(7200);
         let long: Arc<[Vec<u32>]> = Arc::from([vec![1, 2, 3, 4, 5, 6, 7, 8]]);
-        let short: Arc<[Vec<u32>]> = Arc::from([vec![9]]);
         let mut prefill_inputs = HashMap::new();
-        // Rank-qualified keys are the miss: the map is keyed by the base URL.
-        // The short prompt is what a rank-URL lookup would record instead.
-        prefill_inputs.insert(
-            prefill[0].url().to_owned(),
-            PdPrefillInput {
-                prompts: Some(Arc::clone(&short)),
-                image: None,
-                allow_credit: true,
-                fallback_reason: None,
-            },
-        );
         prefill_inputs.insert(
             prefill[0].base_url().to_owned(),
             PdPrefillInput {
@@ -5314,6 +5281,10 @@ mod admission_tests {
                 fallback_reason: None,
             },
         );
+        let prefill_tokens: WorkerTokenInputs =
+            [(prefill[0].base_url().to_string(), Arc::clone(&long))]
+                .into_iter()
+                .collect();
 
         let mut bind = pinned_context("body|s|", Some(&prefill_affinity), Some(&decode_affinity));
         bind.model_id = Some("m");
@@ -5330,23 +5301,6 @@ mod admission_tests {
         .unwrap();
         let pinned_prefill = first.prefill.worker_index;
 
-        let second = select_pd_pair(
-            &Loads::new(),
-            &prefill,
-            &decode,
-            &cache,
-            &round_robin,
-            &bind,
-            true,
-        )
-        .unwrap();
-        assert_eq!(second.prefill.worker_index, pinned_prefill);
-        assert_eq!(second.prefill.affinity_outcome, Some("sticky_hit"));
-
-        let prefill_tokens: WorkerTokenInputs =
-            [(prefill[0].base_url().to_string(), Arc::clone(&long))]
-                .into_iter()
-                .collect();
         let prepared = cache
             .prepare_selection(
                 &prefill,
@@ -5356,11 +5310,35 @@ mod admission_tests {
                 None,
             )
             .expect("prefill tokens");
+        let mut sticky = bind.clone();
+        sticky.prefill_cache = Some(&prepared);
+        let second = select_pd_pair(
+            &Loads::new(),
+            &prefill,
+            &decode,
+            &cache,
+            &round_robin,
+            &sticky,
+            true,
+        )
+        .unwrap();
+        assert_eq!(second.prefill.worker_index, pinned_prefill);
+        assert_eq!(second.prefill.affinity_outcome, Some("sticky_hit"));
+
+        let seen = cache
+            .prepare_selection(
+                &prefill,
+                KvRequestTokens::PerWorker(&prefill_tokens),
+                Some("m"),
+                None,
+                None,
+            )
+            .expect("prefill prefix");
         let mut open = context();
         open.model_id = Some("m");
         open.prefill_session_affinity = Some(&prefill_affinity);
         open.prefill_inputs = Some(&prefill_inputs);
-        open.prefill_cache = Some(&prepared);
+        open.prefill_cache = Some(&seen);
         let mut loads = Loads::new();
         loads.insert(
             (
@@ -5376,9 +5354,8 @@ mod admission_tests {
             select_pd_pair(&loads, &prefill, &decode, &cache, &round_robin, &open, true).unwrap();
         assert_eq!(unpinned.prefill.worker_index, pinned_prefill);
 
-        // Decode's prepared prompt is not the prefill map. The sticky turn
-        // records that prompt on the rank; the busier rank still wins the
-        // next unpinned request.
+        // Decode prepares its own prompt. The sticky turn records that prompt
+        // on the rank; the busier rank still wins the next unpinned request.
         let decode_prompt: Arc<[Vec<u32>]> = Arc::from([(1..=16).collect::<Vec<_>>()]);
         let decode_tokens: WorkerTokenInputs =
             [(decode[0].base_url().to_string(), Arc::clone(&decode_prompt))]
@@ -5437,7 +5414,6 @@ mod admission_tests {
         decode_open.model_id = Some("m");
         decode_open.decode_session_affinity = Some(&decode_affinity);
         decode_open.prefill_inputs = Some(&prefill_inputs);
-        decode_open.decode_cache = Some(&decode_prepared);
         let seen = cache
             .prepare_selection(
                 &decode,

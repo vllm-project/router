@@ -216,7 +216,8 @@ struct CliArgs {
     /// Pin a session to the worker that served it. `off` leaves every current
     /// launch line unchanged. `hard` never moves a pin because of load.
     /// `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and
-    /// `rendezvous_hash` keep their own placement.
+    /// `rendezvous_hash` keep their own placement. In P/D it sets both the
+    /// prefill and the decode pin; a stage flag overrides one stage.
     #[arg(long, default_value = "off", value_parser = ["off", "hard"])]
     session_affinity: String,
 
@@ -225,19 +226,23 @@ struct CliArgs {
     #[arg(long, default_value_t = 7200)]
     session_affinity_ttl_secs: u64,
 
-    /// Prefill session pin. Unset is off and never inherits `--session-affinity`.
+    /// P/D prefill session pin. Unset inherits `--session-affinity`.
+    /// Ignored with a warning without `--vllm-pd-disaggregation`.
     #[arg(long, value_parser = ["off", "hard"])]
     prefill_session_affinity: Option<String>,
 
-    /// Decode session pin. Unset inherits `--session-affinity`.
+    /// P/D decode session pin. Unset inherits `--session-affinity`.
+    /// Ignored with a warning without `--vllm-pd-disaggregation`.
     #[arg(long, value_parser = ["off", "hard"])]
     decode_session_affinity: Option<String>,
 
-    /// Idle seconds for the prefill pin. Unset inherits `--session-affinity-ttl-secs`.
+    /// Idle seconds for the P/D prefill pin. Unset inherits
+    /// `--session-affinity-ttl-secs`.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=31_536_000))]
     prefill_session_affinity_ttl_secs: Option<u64>,
 
-    /// Idle seconds for the decode pin. Unset inherits `--session-affinity-ttl-secs`.
+    /// Idle seconds for the P/D decode pin. Unset inherits
+    /// `--session-affinity-ttl-secs`.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=31_536_000))]
     decode_session_affinity_ttl_secs: Option<u64>,
     /// Deadline in milliseconds (1-60000) shared by one request's candidate

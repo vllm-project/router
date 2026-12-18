@@ -57,6 +57,27 @@ struct DiscoveryWorkerKey {
     dp_size: usize,
 }
 
+impl DiscoveryWorkerKey {
+    fn build(&self) -> Arc<dyn Worker> {
+        let role = if self.prefill {
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            }
+        } else {
+            WorkerType::Decode
+        };
+        match self.rank {
+            Some(rank) => Arc::new(DPAwareWorker::new(
+                self.url.clone(),
+                rank,
+                self.dp_size,
+                role,
+            )),
+            None => Arc::new(BasicWorker::new(self.url.clone(), role).with_dp_size(self.dp_size)),
+        }
+    }
+}
+
 struct DiscoveryWorkerCache {
     workers: std::sync::Mutex<HashMap<DiscoveryWorkerKey, Arc<dyn Worker>>>,
 }
@@ -1218,15 +1239,47 @@ impl VllmPDRouter {
         }
     }
 
+    /// Native P/D candidates. The cache drops a registration that is absent
+    /// from `instances`, so every caller passes the whole snapshot.
     fn discovery_candidates(
         &self,
         instances: Vec<(String, String, Option<usize>)>,
         service_type: ServiceType,
     ) -> Result<Vec<Arc<dyn Worker>>, String> {
         let prefill = matches!(service_type, ServiceType::Prefill);
+        let keys = self.discovery_worker_keys(instances, service_type)?;
         let mut cache = self.discovery_workers.workers.lock().unwrap();
-        let mut seen = Vec::new();
-        let mut workers: Vec<Arc<dyn Worker>> = Vec::new();
+        let workers = keys
+            .iter()
+            .map(|key| Arc::clone(cache.entry(key.clone()).or_insert_with(|| key.build())))
+            .collect();
+        cache.retain(|key, _| key.prefill != prefill || keys.contains(key));
+        Ok(Self::sorted_by_endpoint(workers))
+    }
+
+    /// Program candidates are built fresh on every turn and never touch the
+    /// native cache. Program turns do not use the stage pin, and this lookup
+    /// runs once per registration, which would evict the rest of the cache.
+    fn fresh_discovery_candidates(
+        &self,
+        instances: Vec<(String, String, Option<usize>)>,
+        service_type: ServiceType,
+    ) -> Result<Vec<Arc<dyn Worker>>, String> {
+        let workers = self
+            .discovery_worker_keys(instances, service_type)?
+            .iter()
+            .map(DiscoveryWorkerKey::build)
+            .collect();
+        Ok(Self::sorted_by_endpoint(workers))
+    }
+
+    fn discovery_worker_keys(
+        &self,
+        instances: Vec<(String, String, Option<usize>)>,
+        service_type: ServiceType,
+    ) -> Result<Vec<DiscoveryWorkerKey>, String> {
+        let prefill = matches!(service_type, ServiceType::Prefill);
+        let mut keys = Vec::new();
         for (address, _, registered_dp_size) in instances {
             let (base, _) = dp_utils::parse_worker_url(&address);
             let dp_size = match self.kv_connector {
@@ -1244,45 +1297,24 @@ impl VllmPDRouter {
             } else {
                 format!("http://{base}")
             };
-            let role = match service_type {
-                ServiceType::Prefill => WorkerType::Prefill {
-                    bootstrap_port: None,
-                },
-                ServiceType::Decode => WorkerType::Decode,
-            };
-            for rank in ranks {
-                let key = DiscoveryWorkerKey {
-                    prefill,
-                    url: url.clone(),
-                    rank,
-                    dp_size,
-                };
-                seen.push(key.clone());
-                let worker = if let Some(existing) = cache.get(&key) {
-                    Arc::clone(existing)
-                } else {
-                    let created: Arc<dyn Worker> = match rank {
-                        Some(rank) => {
-                            Arc::new(DPAwareWorker::new(url.clone(), rank, dp_size, role.clone()))
-                        }
-                        None => Arc::new(
-                            BasicWorker::new(url.clone(), role.clone()).with_dp_size(dp_size),
-                        ),
-                    };
-                    cache.insert(key, Arc::clone(&created));
-                    created
-                };
-                workers.push(worker);
-            }
+            keys.extend(ranks.into_iter().map(|rank| DiscoveryWorkerKey {
+                prefill,
+                url: url.clone(),
+                rank,
+                dp_size,
+            }));
         }
-        cache.retain(|key, _| key.prefill != prefill || seen.iter().any(|item| item == key));
+        Ok(keys)
+    }
+
+    fn sorted_by_endpoint(mut workers: Vec<Arc<dyn Worker>>) -> Vec<Arc<dyn Worker>> {
         // Instances live in a HashMap. Endpoint order keeps a round-robin
         // cursor stable when the map rehashes. Static pools do not come
         // through here; admission leaves their registration order alone.
         workers.sort_by(|left, right| {
             PdEndpoint::for_worker(left.as_ref()).cmp(&PdEndpoint::for_worker(right.as_ref()))
         });
-        Ok(workers)
+        workers
     }
 
     /// Stable session identity for the optional kv_aware decode binding.
@@ -1993,7 +2025,9 @@ impl VllmPDRouter {
                 .get_instance_snapshots(ServiceType::Prefill)
             {
                 let id = pd_program_adapter::discovered_target(&snapshot.0).id;
-                for worker in self.discovery_candidates(vec![snapshot], ServiceType::Prefill)? {
+                for worker in
+                    self.fresh_discovery_candidates(vec![snapshot], ServiceType::Prefill)?
+                {
                     candidates.push((id.clone(), worker));
                 }
             }
@@ -2047,10 +2081,7 @@ impl VllmPDRouter {
             return None;
         }
         let policy = self.policy_registry.get_prefill_policy();
-        // Program turns do not use the stage pin. Discovery builds a new worker
-        // object every turn, and a pin belongs to one registration: a worker
-        // removed and added again at the same URL is a new instance. Native
-        // P/D keeps the registered worker, which is what the pin holds.
+        // Program turns do not use the stage pin; the scheduler owns them.
         // Discovery builds a new worker object every turn, so its local load
         // counter starts at zero. Sample the shared prefill occupancy that
         // `admit_bound` already charges, and hand the policy that view. Static
@@ -4256,12 +4287,123 @@ mod tests {
         VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap()
     }
 
+    fn pd_mode() -> crate::config::RoutingMode {
+        crate::config::RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: None,
+        }
+    }
+
+    /// `--session-affinity hard` alone pins both stages. The key comes from
+    /// the request headers, so this covers the admission entry end to end.
+    #[tokio::test]
+    async fn session_affinity_pins_both_stages_through_admission() {
+        use crate::config::{PolicyConfig, RouterConfig, SessionAffinityMode};
+
+        let config = RouterConfig {
+            mode: pd_mode(),
+            policy: PolicyConfig::RoundRobin,
+            session_affinity: SessionAffinityMode::Hard,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
+                .unwrap(),
+        );
+        let router = VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap();
+        let workers = |prefix: &str, role: WorkerType| {
+            (0..2)
+                .map(|index| {
+                    Arc::new(BasicWorker::new(
+                        format!("http://{prefix}-{index}"),
+                        role.clone(),
+                    )) as Arc<dyn Worker>
+                })
+                .collect::<Vec<_>>()
+        };
+        let prefill = workers(
+            "prefill",
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        );
+        let decode = workers("decode", WorkerType::Decode);
+        let request = json!({"model": "m", "prompt": "hello"});
+        let mut session = HeaderMap::new();
+        session.insert("x-session-id", "s1".parse().unwrap());
+        let mut turns = Vec::new();
+        for headers in [Some(&session), None, Some(&session)] {
+            let Admission { selection, .. } = router
+                .admit_pair(
+                    &prefill,
+                    &decode,
+                    &request,
+                    "/v1/completions",
+                    headers,
+                    false,
+                    false,
+                )
+                .await
+                .unwrap();
+            turns.push(selection);
+        }
+        let (first, last) = (&turns[0], &turns[2]);
+        assert_eq!(first.prefill.affinity_outcome, None);
+        assert_eq!(turns[1].prefill.affinity_outcome, None);
+        assert_eq!(last.prefill.affinity_outcome, Some("sticky_hit"));
+        assert_eq!(last.decode.affinity_outcome, Some("sticky_hit"));
+        assert_eq!(last.prefill.worker_index, first.prefill.worker_index);
+        assert_eq!(last.decode.worker_index, first.decode.worker_index);
+    }
+
+    /// Program turns look up each prefill registration on its own. That lookup
+    /// builds its own workers, so native turns keep their cached workers and
+    /// the stage pin still matches them.
+    #[tokio::test]
+    async fn program_prefill_lookup_keeps_cached_discovery_workers() {
+        let mut router = test_vllm_pd_router().await;
+        router.use_discovery = true;
+        for address in ["10.0.0.1:8001", "10.0.0.2:8001", "10.0.0.3:8001"] {
+            router.service_registry.register_service(
+                address.to_string(),
+                String::new(),
+                ServiceType::Prefill,
+            );
+        }
+        let native = |router: &VllmPDRouter| {
+            router
+                .discovery_candidates(
+                    router
+                        .service_registry
+                        .get_instance_snapshots(ServiceType::Prefill),
+                    ServiceType::Prefill,
+                )
+                .unwrap()
+        };
+        let before = native(&router);
+        assert_eq!(before.len(), 3);
+        let program = router.program_prefill_candidates().unwrap();
+        assert_eq!(program.len(), 3);
+        assert!(program
+            .iter()
+            .all(|(_, worker)| !before.iter().any(|cached| Arc::ptr_eq(cached, worker))));
+        let after = native(&router);
+        assert!(before
+            .iter()
+            .zip(&after)
+            .all(|(left, right)| Arc::ptr_eq(left, right)));
+    }
+
     #[tokio::test]
     async fn two_discovery_turns_keep_the_stage_pin() {
         use crate::config::{PolicyConfig, RouterConfig, SessionAffinityMode};
         use crate::policies::RoundRobinPolicy;
 
         let config = RouterConfig {
+            mode: pd_mode(),
             policy: PolicyConfig::RoundRobin,
             prefill_session_affinity: Some(SessionAffinityMode::Hard),
             decode_session_affinity: Some(SessionAffinityMode::Hard),
