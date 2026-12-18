@@ -131,7 +131,7 @@ Use static workers for hard pins or `sticky_least_loaded` for policy-level affin
 | `--kv-penalty-disk` | `f64` | `0.3` | `float` | `0.3` | Disk-tier KV transfer credit for kv_aware. |
 | `--kv-aware-session-affinity-ttl-secs` | `u64` | `unset` | `integer` | `unset` | Idle affinity TTL in seconds (1–31536000); unset disables affinity. In PD mode, applies only to decode. |
 | `--session-affinity` | `off, hard` | `off` | `off, hard` | `off` | Hard pin in front of a stateless policy. `off` leaves current launch lines unchanged. OpenAI mode logs a warning and leaves the regular pin off. On P/D, decode inherits this unless `--decode-session-affinity` is set. |
-| `--session-affinity-ttl-secs` | `u64` | `7200` | `integer` | `7200` | Idle seconds before a hard session pin is forgotten. Must be 1–31536000 with `--session-affinity hard`; ignored while `off`. |
+| `--session-affinity-ttl-secs` | `u64` | `7200` | `integer` | `7200` | Idle seconds before a hard session pin is forgotten. Must be 1–31536000 for global hard pins or any hard stage inheriting this TTL. |
 | `--prefill-session-affinity` | `off, hard` | `unset` | — | — | Prefill session pin. Unset is off and never inherits `--session-affinity`. |
 | `--decode-session-affinity` | `off, hard` | `unset` | — | — | Decode session pin. Unset inherits `--session-affinity`. |
 | `--prefill-session-affinity-ttl-secs` | `u64` | `unset` | — | — | Idle seconds for the prefill pin (1–31536000). Unset inherits `--session-affinity-ttl-secs`. |

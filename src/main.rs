@@ -221,7 +221,7 @@ struct CliArgs {
     session_affinity: String,
 
     /// Idle seconds before a hard session pin is forgotten. Bounded to
-    /// 1..=31536000 by config validation, only when `--session-affinity hard`.
+    /// 1..=31536000 for global hard pins and hard stages that inherit this TTL.
     #[arg(long, default_value_t = 7200)]
     session_affinity_ttl_secs: u64,
 
