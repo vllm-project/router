@@ -800,7 +800,6 @@ impl CliArgs {
             service_discovery_config,
             prometheus_config,
             request_timeout_secs: self.request_timeout_secs,
-            worker_canary_interval_secs: self.worker_canary_interval_secs,
             pool_idle_timeout_secs: self.pool_idle_timeout_secs,
             listen_backlog: self.listen_backlog,
             request_id_headers: if self.request_id_headers.is_empty() {
@@ -910,7 +909,8 @@ Provide --worker-urls or PD flags as usual.",
     // Block on the async startup function
     println!("DEBUG: Starting server startup function");
     runtime.block_on(async move {
-        let result = server::startup(server_config).await;
+        let interval = std::time::Duration::from_secs(cli_args.worker_canary_interval_secs);
+        let result = server::startup_with_worker_canary(server_config, interval).await;
         // Shut down OTel while the Tokio runtime is still alive so the
         // BatchSpanProcessor can flush its final batch.
         if vllm_router_rs::otel_trace::is_otel_enabled() {

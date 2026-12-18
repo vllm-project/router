@@ -836,7 +836,6 @@ pub struct ServerConfig {
     pub service_discovery_config: Option<ServiceDiscoveryConfig>,
     pub prometheus_config: Option<PrometheusConfig>,
     pub request_timeout_secs: u64,
-    pub worker_canary_interval_secs: u64,
     /// Idle timeout in seconds for pooled backend connections. A value of 0
     /// disables connection reuse entirely.
     pub pool_idle_timeout_secs: u64,
@@ -999,8 +998,16 @@ pub fn build_app_with_wasm_middleware(
         .with_state(app_state)
 }
 
+/// Start the server with worker generation canaries disabled.
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
-    let canary_interval = Duration::from_secs(config.worker_canary_interval_secs);
+    startup_with_worker_canary(config, Duration::ZERO).await
+}
+
+/// Start the server with idle worker probes at the given interval. Zero disables probes.
+pub async fn startup_with_worker_canary(
+    config: ServerConfig,
+    canary_interval: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
     // Fail before starting services. WorkerCanary::start also checks direct callers.
     crate::core::worker_canary::WorkerCanary::validate_interval(canary_interval)?;
 

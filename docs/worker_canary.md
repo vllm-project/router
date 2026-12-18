@@ -12,6 +12,9 @@ vllm-router \
   --worker-canary-interval-secs 60
 ```
 
+In Rust, `server::startup(config)` keeps canaries disabled. To opt in, call
+`server::startup_with_worker_canary(config, Duration::from_secs(60)).await`.
+
 | Flag | Default | Role |
 | --- | --- | --- |
 | `--worker-canary-interval-secs` | `0` | Idle interval (seconds) between canary sweeps (`0` disables canaries). |
