@@ -56,7 +56,7 @@ def jobs(tmp_path):
                     else:
                         assert "--include-retried-jobs" in args
                         assert args[args.index("--build") + 1] == "build-test"
-                        assert args[args.index("--step") + 1] in ("grpc-perf-e2e", "job-test")
+                        assert args[args.index("--step") + 1] in ("router-policy-perf-e2e", "job-test")
                         destination = Path(args[0]) / pattern
                         destination.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copyfile(store / pattern, destination)
@@ -80,7 +80,7 @@ def jobs(tmp_path):
 
                 def test_already_passed():
                     record("passed")
-                    path = Path("tests/python/e2e/results/perf/grpc/result.json")
+                    path = Path("tests/python/e2e/results/perf/router_policy/result.json")
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text('{"first_attempt": true}')
 
@@ -131,7 +131,7 @@ def jobs(tmp_path):
             PYTHONPATH=str(ROOT),
             BUILDKITE="true",
             BUILDKITE_BUILD_ID="build-test",
-            BUILDKITE_STEP_KEY="grpc-perf-e2e",
+            BUILDKITE_STEP_KEY="router-policy-perf-e2e",
             BUILDKITE_JOB_ID="job-test",
             BUILDKITE_COMMIT="different" if source_change else "commit-test",
             BUILDKITE_RETRY_COUNT=str(attempt),
@@ -148,7 +148,7 @@ def jobs(tmp_path):
                 "pytest.ini",
                 "-p",
                 "tests.python.helpers.perf_job_retry",
-                "--perf-job-retry-suite=grpc-python-http",
+                "--perf-job-retry-suite=router-policy-merge",
                 "test_probe.py",
                 "-q",
                 "-p",
@@ -162,9 +162,9 @@ def jobs(tmp_path):
         )
         manifest = (
             work
-            / "target/perf-job-retry/grpc-perf-e2e"
+            / "target/perf-job-retry/router-policy-perf-e2e"
             / str(attempt)
-            / "grpc-python-http.json"
+            / "router-policy-merge.json"
         )
         return result, json.loads(manifest.read_text(encoding="utf-8")), work
 
@@ -274,13 +274,16 @@ def test_retry_must_really_pass_the_failed_scenario(jobs, mode, expected):
 def test_unusable_manifest_cannot_skip_tests(jobs, problem):
     run, store, log = jobs
     run(0, "threshold")
-    path = store / "target/perf-job-retry/grpc-perf-e2e/0/grpc-python-http.json"
+    path = (
+        store
+        / "target/perf-job-retry/router-policy-perf-e2e/0/router-policy-merge.json"
+    )
     if problem == "missing":
         path.unlink()
     elif problem == "corrupt":
         path.write_text("null")
     elif problem == "results":
-        (store / "tests/python/e2e/results/perf/grpc/result.json").unlink()
+        (store / "tests/python/e2e/results/perf/router_policy/result.json").unlink()
     result, manifest, _ = run(
         1, source_change=problem == "commit", collection_change=problem == "collection"
     )
@@ -308,7 +311,6 @@ def test_nightly_opt_in_keeps_infra_retry_and_only_retries_thresholds():
         if "--perf-job-retry-suite" in str(step.get("command", ""))
     ]
     assert {step["key"] for step in opted} == {
-        "grpc-perf-e2e",
         "router-policy-perf-e2e",
         "router-policy-pd-disagg-perf-e2e",
         "l1-encode-perf-e2e",
@@ -326,34 +328,24 @@ def test_nightly_opt_in_keeps_infra_retry_and_only_retries_thresholds():
         ]
 
 
-@pytest.mark.parametrize(
-    "http,grpc,expected",
-    [(0, 0, 0), (42, 0, 42), (0, 42, 42), (42, 42, 42), (42, 1, 1), (1, 42, 1)],
-)
-def test_grpc_job_preserves_ordinary_failures_across_sessions(http, grpc, expected):
-    shell = shutil.which("bash")
-    if sys.platform == "win32":
-        shell = "C:/Program Files/Git/bin/bash.exe"
-    if not shell or not Path(shell).exists():
-        pytest.skip("bash is not installed")
+def test_nightly_collects_http_merged_case_and_omits_standalone_grpc_job():
     pipeline = yaml.safe_load(
         (ROOT / ".buildkite/test-nightly.yml").read_text(encoding="utf-8")
     )
-    step = next(
-        step for step in _steps(pipeline["steps"]) if step.get("key") == "grpc-perf-e2e"
-    )
-    stub = f"""python() {{
-      case "$*" in
-        *--perf-case=python_http*) return {http} ;;
-        *--perf-case=rust_grpc*) return {grpc} ;;
-        *) return 99 ;;
-      esac
-    }}
-    """
-    completed = subprocess.run(
-        [shell, "-e", "-c", stub + step["command"].replace("$$", "$")],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert completed.returncode == expected, completed.stdout + completed.stderr
+    steps = {step.get("key"): step for step in _steps(pipeline["steps"])}
+    assert "grpc-perf-e2e" not in steps
+    command = steps["router-policy-perf-e2e"]["command"]
+    assert "pd_merge and c8" in command
+    from tests.python.e2e.perf.router_policy.conftest import _scenario_cells
+
+    merged = {
+        (path.stem, level)
+        for path, level in _scenario_cells()
+        if path.stem.startswith("pd_merge") and level == 8
+    }
+    assert merged == {
+        ("pd_merge_cache_aware", 8),
+        ("pd_merge_kv_aware", 8),
+        ("pd_merge_kv_aware_affinity", 8),
+        ("pd_merge_cache_aware_http", 8),
+    }

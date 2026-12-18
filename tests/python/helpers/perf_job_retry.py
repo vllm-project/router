@@ -20,8 +20,6 @@ from tests.python.e2e.perf.baseline import BaselineRegression
 RETRY_EXIT_STATUS = 42
 _OUTCOMES = {"pending", "passed", "skipped", "regression", "failed"}
 _RESULT_SUITES = {
-    "grpc-python-http": "grpc",
-    "grpc-rust-grpc": "grpc",
     "router-policy-merge": "router_policy",
     "router-policy-pd": "router_policy",
     "l1-encode": "l1_encode",

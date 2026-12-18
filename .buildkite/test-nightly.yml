@@ -143,14 +143,12 @@ steps:
           - "/tmp/vllm-router-grpc-pd/*.log"
 
       # ============================================================================
-      # L3 gRPC prefix-KV perf — rust_grpc + python_http, H100×2.
-      # c16-r32 (hit 0 and 0.99) plus hit 0.99 at c4-r8 and c64-r128.
-      # Pulls the router CI image from image-build (vLLM + vllm-router on PATH).
+      # L3 router_policy replay — merged TraceLab c8 (gRPC + HTTP), AgentX PD c8.
+      # Both jobs: 12GiB GPU KV per worker on four co-located L4 GPUs.
+      # TRACELAB_JSONL_URL overrides merged traces; PD uses a SHA256-pinned slice.
       # ============================================================================
-      - label: ":bar_chart: Perf · gRPC Prefix KV Test"
-        key: "grpc-perf-e2e"
-        # Exit 42 resumes only failed scenarios on a new job allocation. Keep
-        # the preset's manual/infra retries when overriding its retry block.
+      - label: ":bar_chart: Perf · PD Merge Router Policy (c8) Test"
+        key: "router-policy-perf-e2e"
         retry: &perf_job_retry
           manual:
             allowed: true
@@ -166,43 +164,6 @@ steps:
               limit: 1
             - signal_reason: agent_refused
               limit: 1
-        # image-build is skipped when ROCM_ONLY=1. A skipped dependency is treated
-        # as satisfied, so this job must use the same condition.
-        if: build.env("ROCM_ONLY") != "1"
-        timeout_in_minutes: 90
-        mirror_hardwares: h100_2
-        depends_on:
-          - "upload-nightly-pipeline"
-          - "image-build"
-        command: |
-          python_http_status=0
-          rust_grpc_status=0
-          python -m pytest -p tests.python.helpers.perf_job_retry --perf-job-retry-suite=grpc-python-http -sv tests/python/e2e/perf/grpc -k "c16-r32 or hit99-c4 or hit99-c64" --perf-case=python_http || python_http_status=$$?
-          python -m pytest -p tests.python.helpers.perf_job_retry --perf-job-retry-suite=grpc-rust-grpc -sv tests/python/e2e/perf/grpc -k "c16-r32 or hit99-c4 or hit99-c64" --perf-case=rust_grpc || rust_grpc_status=$$?
-          echo "Performance suite exit statuses: python_http=$$python_http_status rust_grpc=$$rust_grpc_status"
-          # Ordinary/mixed failures take precedence over a threshold retry.
-          for status in "$$python_http_status" "$$rust_grpc_status"; do
-            if [ "$$status" -ne 0 ] && [ "$$status" -ne 42 ]; then
-              exit "$$status"
-            fi
-          done
-          if [ "$$python_http_status" -ne 0 ]; then
-            exit "$$python_http_status"
-          fi
-          exit "$$rust_grpc_status"
-        # Dashboard copies tests/python/e2e/results only.
-        artifact_paths:
-          - "tests/python/e2e/results/perf/grpc/**/*.json"
-          - "tests/python/e2e/run/perf/grpc/**/attempt-*.json"
-
-      # ============================================================================
-      # L3 router_policy replay — merged TraceLab c8 and disaggregated AgentX c8.
-      # Both jobs: 12GiB GPU KV per worker on four co-located L4 GPUs.
-      # TRACELAB_JSONL_URL overrides merged traces; PD uses a SHA256-pinned slice.
-      # ============================================================================
-      - label: ":bar_chart: Perf · PD Merge Router Policy (c8) Test"
-        key: "router-policy-perf-e2e"
-        retry: *perf_job_retry
         if: build.env("ROCM_ONLY") != "1"
         timeout_in_minutes: 90
         mirror_hardwares: l4_4
