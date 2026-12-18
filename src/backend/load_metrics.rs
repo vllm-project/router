@@ -125,6 +125,9 @@ fn parse_loads(text: &str) -> Option<EngineLoads> {
             ranked.push(pair);
         }
     }
+    if ranked.is_empty() && aggregate.is_none() {
+        return None;
+    }
     ranked.sort_unstable_by_key(|&(rank, _)| rank);
     Some(EngineLoads { ranked, aggregate })
 }
@@ -261,6 +264,14 @@ vllm:num_requests_waiting{engine="1",model_name="m"} 10e-1
         let app = Router::new()
             .route("/ok", get(|| async { COMPLETE }))
             .route(
+                "/unrelated",
+                get(|| async { "process_uptime_seconds 42\n" }),
+            )
+            .route(
+                "/incomplete",
+                get(|| async { "vllm:num_requests_running 0\n" }),
+            )
+            .route(
                 "/failed",
                 get(|| async { (StatusCode::SERVICE_UNAVAILABLE, COMPLETE) }),
             )
@@ -279,6 +290,12 @@ vllm:num_requests_waiting{engine="1",model_name="m"} 10e-1
             scrape(&client, &endpoint.join("failed").unwrap(), timeout).await,
             Err(ScrapeError::Status(StatusCode::SERVICE_UNAVAILABLE))
         ));
+        for path in ["unrelated", "incomplete"] {
+            assert!(matches!(
+                scrape(&client, &endpoint.join(path).unwrap(), timeout).await,
+                Err(ScrapeError::InvalidMetrics)
+            ));
+        }
         let stalled = endpoint.join("stalled").unwrap();
         assert!(matches!(
             tokio::time::timeout(

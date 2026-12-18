@@ -607,7 +607,7 @@ mod tests {
                         match (probe < 2, other_host) {
                             (true, _) => (StatusCode::OK, METRICS),
                             (false, true) => (StatusCode::OK, UPDATED_METRICS),
-                            (false, false) => (StatusCode::SERVICE_UNAVAILABLE, ""),
+                            (false, false) => (StatusCode::OK, "process_uptime_seconds 42\n"),
                         }
                     },
                 ),
@@ -674,6 +674,12 @@ mod tests {
                         .reported_load(original_expiry_upper_bound),
                     None,
                 );
+            }
+
+            // Keep returning the unrelated metrics page through another scrape.
+            wait_until(|| probes.load(Ordering::Relaxed) >= 6).await;
+            for worker in &workers[..3] {
+                assert_eq!(reported(worker.as_ref()), None);
             }
         })
         .await;
