@@ -6997,10 +6997,11 @@ mod tests {
     #[tokio::test]
     async fn discovery_rejects_hard_session_pins_before_binding() {
         use crate::config::SessionAffinityMode::{Hard, Off};
-        for (prefill, decode, global) in [
-            (Some(Hard), None, Off),
-            (None, Some(Hard), Off),
-            (None, None, Hard),
+        for (prefill, decode, global, rejected) in [
+            (Some(Hard), None, Off, true),
+            (None, Some(Hard), Off, true),
+            (None, None, Hard, true),
+            (None, Some(Off), Hard, false),
         ] {
             let config = crate::config::RouterConfig {
                 prefill_session_affinity: prefill,
@@ -7014,7 +7015,10 @@ mod tests {
                     .unwrap(),
             );
             let result = VllmPDRouter::new(vec![], vec![], Some("invalid".into()), &ctx).await;
-            assert!(result.is_err_and(|e| e.contains("hard session affinity")));
+            assert_eq!(
+                result.is_err_and(|e| e.contains("hard session affinity")),
+                rejected
+            );
         }
     }
 

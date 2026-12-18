@@ -108,12 +108,16 @@ one more active session than the least loaded available worker. Otherwise,
 normal placement applies. The child has its own pin and never refreshes the
 parent's idle timer.
 
-On vLLM HTTP P/D, each stage checks the hint independently. Use
+On the native vLLM HTTP P/D path, each stage checks the hint independently.
+Program-scheduled chat and completion requests bypass native admission and
+neither read nor create these stage pins. Use
 `--prefill-session-affinity hard --prefill-policy least_load` for prefill and
 `--decode-session-affinity hard --decode-policy least_load` for decode.
 Enabling one stage does not require enabling the other.
 
-vLLM ZMQ discovery does not support hard session pins on either stage.
+vLLM ZMQ discovery rejects hard session pins on either stage at startup.
+If you previously used `--session-affinity hard` with discovery, remove it
+or set `--decode-session-affinity off` to override the inherited decode pin.
 Use static workers for hard pins or `sticky_least_loaded` for policy-level affinity with discovery.
 
 | Option | Rust value | Rust default | Python value | Python default | Description |
