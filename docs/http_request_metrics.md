@@ -24,7 +24,8 @@ gRPC, EPD, OpenAI-provider proxy, and arbitrary transparent routes are excluded.
 - All five routes report lifecycle, cancellation and stage metrics. P/D routes also report handoffs. Only the three OpenAI routes report TTFT and token counts.
 - **TTFT** starts before admission and includes queueing and routing. The first generated SSE output ends the timer. Requests with `echo=true` are excluded.
 - Upstream failures, timeouts and completed responses do not count as **client cancellations**. If the client disconnects with both P/D legs in flight, the Router records `prefill`.
-- Only successful responses with reported **usage** contribute token counts. For streaming Chat and Completions, the final usage frame must have `choices: []`. When Router injects `include_usage` for a Program request, it also hides usage-only frames that omit `choices`, without counting them.
+- Only successful responses with reported **usage** contribute token counts. Non-streaming Chat and Completions responses must include a `choices` array to count as successful, even with HTTP 200.
+- For streaming Chat and Completions, the final usage frame must have `choices: []`. When Router injects `include_usage` for a Program request, it also hides usage-only frames that omit `choices`, without counting them.
 
 ## P/D timing and warm reads
 

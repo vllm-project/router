@@ -685,6 +685,35 @@ async fn pd(metrics: &Metrics) {
         assert_eq!(sample(&scrape, "requests_cancelled_total", &[]), 5.);
         assert_eq!(sample(&scrape, "active_requests", &[]), 0.);
     }
+
+    // A 200 decode response can carry usage without a valid completion.
+    let chat =
+        json!({"model":"test-model","messages":[{"role":"user","content":"hi"}],"stream":false});
+    let usage = json!({"prompt_tokens":6,"completion_tokens":2});
+    for (path, body) in [(COMPLETIONS, request_body()), (CHAT, chat)] {
+        for reply in [json!({"usage":usage}), json!({"choices":{},"usage":usage})] {
+            let before = metrics.scrape();
+            let request = post(&router, path, body.clone());
+            let (p, d) = tokio::join!(prefill.call(), decode.call());
+            p.respond.send(prefill_reply()).unwrap();
+            d.respond.send(Json(reply.clone()).into_response()).unwrap();
+            let response = request.await.unwrap().error_for_status().unwrap();
+            assert_eq!(response.json::<Value>().await.unwrap(), reply);
+
+            let after = metrics.scrape();
+            for (result, delta) in [("ok", 0.), ("failed", 1.)] {
+                let labels = [("result", result)];
+                assert_eq!(
+                    sample(&after, "pd_handoff_total", &labels),
+                    sample(&before, "pd_handoff_total", &labels) + delta,
+                    "{path} {reply} {result}"
+                );
+            }
+            for key in ["input_tokens_count", "output_tokens_count"] {
+                assert_eq!(sample(&after, key, &[]), sample(&before, key, &[]));
+            }
+        }
+    }
 }
 
 async fn program_queue_pauses_route_stage(metrics: &Metrics) {

@@ -99,10 +99,12 @@ impl Observer {
                 let Some(value) = serde_json::from_slice::<Value>(&bytes)
                     .ok()
                     .filter(|value| {
+                        let choices = choices(value);
                         value.is_object()
+                            && (route == "/v1/responses" || choices.is_some())
                             && !is_error(value)
                             && !bad_response_status(route, value)
-                            && !has_aborted_choice(route, choices(value))
+                            && !has_aborted_choice(route, choices)
                     })
                 else {
                     return Some(false);
