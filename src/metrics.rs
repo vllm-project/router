@@ -1619,6 +1619,23 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
+    fn metric_route_matches_only_exact_builtin_paths() {
+        for path in [
+            "/generate",
+            "/inference/v1/generate",
+            "/v1/chat/completions",
+            "/v1/completions",
+            "/v1/embeddings",
+            "/v1/responses",
+            "/rerank",
+            "/v1/rerank",
+        ] {
+            assert_eq!(metric_route(path), path);
+        }
+        assert_eq!(metric_route("/v1/completions/123"), "unmatched");
+    }
+
+    #[test]
     fn transparent_route_labels_do_not_grow_with_custom_paths() {
         let recorder = PrometheusBuilder::new().build_recorder();
         metrics::with_local_recorder(&recorder, || {
