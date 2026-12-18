@@ -4,6 +4,12 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
 
 /// Effective scheduler dimensions for one Decode engine, in KV blocks and sequences.
+///
+/// The utilization gauge gives an estimate, not an exact free-block count.
+/// Matching request counts do not prove the sample is current: a request may
+/// finish and a larger one may be dispatched between scrapes, leaving the same
+/// count with a different KV footprint. Treat this as a point-in-time estimate,
+/// not a guarantee that the next request will fit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecodeFit {
@@ -20,8 +26,8 @@ impl DecodeFit {
         (tokens / self.block_size.get()).checked_add(1)
     }
 
-    /// The utilization gauge is a fraction of total blocks. Rounding recovers
-    /// the integral free-block count from the engine's fractional measurement.
+    /// Estimate the free-block count by rounding the fractional utilization gauge.
+    /// Floating-point rounding can differ from the engine's exact count by a block.
     pub fn has_space(&self, required_blocks: usize, usage: f64) -> bool {
         // Beyond this limit a fractional f64 gauge cannot resolve individual blocks.
         let total = self.usable_blocks.get();
