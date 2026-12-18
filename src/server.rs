@@ -14,9 +14,7 @@ use crate::{
         worker_spec::{WorkerApiResponse, WorkerConfigRequest, WorkerErrorResponse},
     },
     routers::{
-        http::vllm_pd_router::{
-            install_prefill_bypass, prepare_prefill_bypass, PdPrefillBypassConfig,
-        },
+        http::vllm_pd_router::{self, PdPrefillBypassConfig},
         router_manager::{RouterId, RouterManager},
         RouterFactory, RouterTrait,
     },
@@ -1048,7 +1046,7 @@ pub async fn startup_with_prefill_bypass(
         None
     };
     println!("DEBUG: Logging initialized");
-    let prefill_bypass = prepare_prefill_bypass(bypass, &config.router_config)?;
+    let prefill_bypass = vllm_pd_router::prepare_prefill_bypass(bypass, &config.router_config)?;
 
     // Initialize prometheus metrics exporter
     println!("DEBUG: Initializing Prometheus metrics");
@@ -1163,10 +1161,18 @@ pub async fn startup_with_prefill_bypass(
         } else {
             info!("Single router mode (enable_igw=false)");
             // Create single router with the context
-            let router = RouterFactory::create_router(&app_context).await?;
-            install_prefill_bypass(router.as_ref(), prefill_bypass)?;
-            (Arc::from(router), None)
+            (
+                Arc::from(RouterFactory::create_router(&app_context).await?),
+                None,
+            )
         };
+    if let Some(feature) = prefill_bypass {
+        let pd = router
+            .as_any()
+            .downcast_ref::<vllm_pd_router::VllmPDRouter>()
+            .ok_or("prefill bypass requires vLLM P/D")?;
+        pd.set_prefill_bypass(feature)?;
+    }
 
     // Start health checker for all workers in the registry
     let _health_checker = app_context

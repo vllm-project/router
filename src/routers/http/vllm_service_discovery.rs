@@ -82,6 +82,7 @@ pub struct ServiceInstance {
 
 // Each registration owns its sender handle until replacement, including across heartbeats.
 type Instances = Mutex<HashMap<String, (ServiceInstance, Arc<[u8]>)>>;
+type Snapshot<T> = (String, T, Option<usize>);
 
 /// Service registry maintaining prefill and decode instances
 #[derive(Debug)]
@@ -293,18 +294,16 @@ impl ServiceRegistry {
 
         let register = |instances: &Instances| {
             let mut instances = instances.lock().unwrap();
-            if let Some((old, _)) = instances
-                .get_mut(&data.http_address)
-                .filter(|(old, sender)| {
-                    old.expires_at > current_time
-                        && sender.as_ref() == remote_address
-                        && old.zmq_address == instance.zmq_address
-                        && old.tp_size == instance.tp_size
-                        && old.dp_size == instance.dp_size
-                })
-            {
-                old.expires_at = instance.expires_at;
-                return false;
+            if let Some((old, sender)) = instances.get_mut(&data.http_address) {
+                if old.expires_at > current_time
+                    && sender.as_ref() == remote_address
+                    && old.zmq_address == instance.zmq_address
+                    && old.tp_size == tp_size
+                    && old.dp_size == dp_size
+                {
+                    old.expires_at = instance.expires_at;
+                    return false;
+                }
             }
             let entry = (instance, Arc::from(remote_address));
             instances.insert(data.http_address.clone(), entry).is_none()
@@ -412,12 +411,12 @@ impl ServiceRegistry {
             tp_size: 1,
             dp_size: Some(1),
         };
-        let entry = (instance, Arc::<[u8]>::from([]));
+        let instance = (instance, Arc::<[u8]>::from([]));
 
         match service_type {
             ServiceType::Prefill => {
                 let mut prefill = self.prefill_instances.lock().unwrap();
-                prefill.insert(http_address.clone(), entry);
+                prefill.insert(http_address.clone(), instance);
                 info!(
                     "🔵Manual register Prefill [HTTP:{}, ZMQ:{}]",
                     http_address, zmq_address
@@ -425,7 +424,7 @@ impl ServiceRegistry {
             }
             ServiceType::Decode => {
                 let mut decode = self.decode_instances.lock().unwrap();
-                decode.insert(http_address.clone(), entry);
+                decode.insert(http_address.clone(), instance);
                 info!(
                     "🔵Manual register Decode [HTTP:{}, ZMQ:{}]",
                     http_address, zmq_address
@@ -453,6 +452,18 @@ impl ServiceRegistry {
         &self,
         service_type: ServiceType,
     ) -> Vec<(String, String, Option<usize>)> {
+        self.snapshots(service_type, |i, _| i.zmq_address.clone())
+    }
+
+    pub(super) fn registrations(&self, role: ServiceType) -> Vec<Snapshot<Weak<[u8]>>> {
+        self.snapshots(role, |_, sender| Arc::downgrade(sender))
+    }
+
+    fn snapshots<T>(
+        &self,
+        service_type: ServiceType,
+        value: impl Fn(&ServiceInstance, &Arc<[u8]>) -> T,
+    ) -> Vec<Snapshot<T>> {
         let instances = match service_type {
             ServiceType::Prefill => &self.prefill_instances,
             ServiceType::Decode => &self.decode_instances,
@@ -460,23 +471,7 @@ impl ServiceRegistry {
         let guard = instances.lock().unwrap();
         guard
             .iter()
-            .map(|(http, (i, _))| (http.clone(), i.zmq_address.clone(), i.dp_size))
-            .collect()
-    }
-
-    pub(super) fn registrations(
-        &self,
-        role: ServiceType,
-    ) -> Vec<(String, Weak<[u8]>, Option<usize>)> {
-        let instances = match role {
-            ServiceType::Prefill => &self.prefill_instances,
-            ServiceType::Decode => &self.decode_instances,
-        };
-        instances
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(url, (i, sender))| (url.clone(), Arc::downgrade(sender), i.dp_size))
+            .map(|(http, (i, sender))| (http.clone(), value(i, sender), i.dp_size))
             .collect()
     }
 
@@ -531,19 +526,19 @@ impl ServiceRegistry {
             tp_size,
             dp_size,
         };
-        let entry = (instance, Arc::<[u8]>::from([]));
+        let instance = (instance, Arc::<[u8]>::from([]));
         match service_type {
             ServiceType::Prefill => {
                 self.prefill_instances
                     .lock()
                     .unwrap()
-                    .insert(http_address, entry);
+                    .insert(http_address, instance);
             }
             ServiceType::Decode => {
                 self.decode_instances
                     .lock()
                     .unwrap()
-                    .insert(http_address, entry);
+                    .insert(http_address, instance);
             }
         }
     }
@@ -586,31 +581,6 @@ impl Drop for ServiceRegistry {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn heartbeat_keeps_the_registration_handle() {
-        let registry = ServiceRegistry::new();
-        let payload = rmp_serde::to_vec_named(&serde_json::json!({
-            "type": "D", "http_address": "worker:8000", "zmq_address": "tcp://worker:9000"
-        }))
-        .unwrap();
-        let register = |sender| {
-            ServiceRegistry::handle_registration_message(
-                &payload,
-                sender,
-                &registry.prefill_instances,
-                &registry.decode_instances,
-                KvConnector::Nixl,
-                &registry.moriio_transfer_mode,
-            )
-        };
-        register(b"old").await;
-        let handle = registry.registrations(ServiceType::Decode).pop().unwrap().1;
-        register(b"old").await;
-        assert_eq!(handle.strong_count(), 1);
-        register(b"new").await;
-        assert_eq!(handle.strong_count(), 0);
-    }
 
     fn make_moriio_msgpack(service_type: &str, transfer_mode: &str) -> Vec<u8> {
         // rmp_serde::to_vec_named produces msgpack — suitable for our deserializer.

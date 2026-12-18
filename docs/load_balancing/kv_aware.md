@@ -206,6 +206,11 @@ Only NIXL pull workers that enforce the following contract should advertise the 
   gRPC this includes a refusal in place of the first message. Router never
   retries after a worker message or after opening the client stream.
 
+**Worker restarts.** Give each new process a fresh ZMQ identity for discovery
+or a distinct `instance_id` for static URLs. Reusing the same identity and
+endpoints within the 5-second registration TTL can look like a heartbeat.
+After expiry, a new registration must establish KV state again.
+
 **Prefill.** Stock HTTP `vllm serve` 0.33.0 does not serve `/get_server_info`.
 Its [development routes](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/entrypoints/launchers/api_server/routers.py#L42-L45)
 include `/server_info?config_format=json` only with `VLLM_SERVER_DEV_MODE=1`.

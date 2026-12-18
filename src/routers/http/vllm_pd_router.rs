@@ -7,7 +7,7 @@ use super::pd_program_adapter::{self, PdProgramRuntime};
 use super::pd_router::PdRouterBase;
 use super::pd_types::{
     error_chain, PDRouterError, PdAttempt, PdEndpoint, PdPrefillInput, PdRequestContext,
-    StageDecision, StagePricing,
+    StagePricing,
 };
 use super::response_usage::{
     is_failed_response, observe_unavailable, pd_prefill_cache, SseUsageObservation,
@@ -47,8 +47,8 @@ use uuid::Uuid;
 #[path = "prefill_bypass.rs"]
 mod prefill_bypass;
 
+pub(crate) use prefill_bypass::prepare_prefill_bypass;
 use prefill_bypass::PrefillBypass;
-pub(crate) use prefill_bypass::{install_prefill_bypass, prepare_prefill_bypass};
 pub use prefill_bypass::{PdPrefillBypassConfig, PdPrefillBypassPolicy};
 
 type ProgramPrefillCandidate = (String, Arc<dyn Worker>);
@@ -127,7 +127,7 @@ pub struct VllmPDRouter {
     intra_node_data_parallel_size: usize,
     /// KV connector type
     kv_connector: KvConnector,
-    prefill_bypass: std::sync::OnceLock<PrefillBypass>,
+    prefill_bypass: std::sync::OnceLock<Arc<PrefillBypass>>,
     /// Startup-only bootstrap table keyed by port and transport base URL.
     /// Ranks sharing both keys use the engine IDs reported by that bootstrap.
     /// Runtime registration and per-request snapshots are tracked in #209.
@@ -187,25 +187,6 @@ impl DecodeCommitInput {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             route: route.to_string(),
-        }
-    }
-
-    fn policy_context<'a>(&'a self, request: &'a Value) -> PdRequestContext<'a> {
-        PdRequestContext {
-            worker_pairs: None,
-            prefill_inputs: None,
-            model_id: self.model_id.as_deref(),
-            legacy_policy_input: None,
-            prefill_cache: None,
-            decode_cache: None,
-            headers: None,
-            affinity_key: self.affinity_key.clone(),
-            lora_name: request.get(NAMED_LORA_FIELD).and_then(Value::as_str),
-            cache_salt: self.cache_salt.as_deref(),
-            prefill_pricing: None,
-            decode_pricing: None,
-            route: &self.route,
-            probe: false,
         }
     }
 }
@@ -1220,31 +1201,23 @@ impl VllmPDRouter {
         instances: Vec<(String, String, Option<usize>)>,
         service_type: ServiceType,
     ) -> Result<Vec<Arc<dyn Worker>>, String> {
-        Self::expand_discovery_candidates(
-            instances,
-            service_type,
-            self.kv_connector,
-            self.intra_node_data_parallel_size,
-        )
+        // Keep the single-rank MoRI-IO default when no DP size is advertised.
+        let min_dp = match self.kv_connector {
+            KvConnector::MoriIO => 1,
+            _ => self.intra_node_data_parallel_size,
+        };
+        Self::expand_discovery_candidates(instances, service_type, min_dp, |_, _| {})
     }
 
-    fn expand_discovery_candidates(
-        instances: Vec<(String, String, Option<usize>)>,
+    fn expand_discovery_candidates<T>(
+        instances: Vec<(String, T, Option<usize>)>,
         service_type: ServiceType,
-        kv_connector: KvConnector,
-        intra_node_data_parallel_size: usize,
+        min_dp: usize,
+        mut register: impl FnMut(&str, &T),
     ) -> Result<Vec<Arc<dyn Worker>>, String> {
         let mut workers: Vec<Arc<dyn Worker>> = Vec::new();
-        for (address, _, registered_dp_size) in instances {
-            let dp_size = match kv_connector {
-                // Respect an explicit registration, including an explicit
-                // single-rank size. Preserve the legacy single-rank MoRI-IO default.
-                KvConnector::MoriIO => registered_dp_size.unwrap_or(1).max(1),
-                _ => registered_dp_size
-                    .unwrap_or(1)
-                    .max(intra_node_data_parallel_size)
-                    .max(1),
-            };
+        for (address, owner, registered_dp_size) in instances {
+            let dp_size = registered_dp_size.unwrap_or(1).max(min_dp).max(1);
             let ranks = dp_utils::expand_dp_ranks(&address, dp_size)?;
             let url = Self::discovered_base_url(&address);
             let role = match service_type {
@@ -1262,6 +1235,7 @@ impl VllmPDRouter {
                         Arc::new(BasicWorker::new(url.clone(), role.clone()).with_dp_size(dp_size))
                     }
                 };
+                register(worker.url(), &owner);
                 workers.push(worker);
             }
         }
@@ -1648,52 +1622,68 @@ impl VllmPDRouter {
         // worker cannot be committed and a new one has no stale price.
         candidates = self.live_decode_candidates(input.pool);
         Self::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
+        let pricing = (&decode_policy, decode_cache, decode_prices);
+        self.commit_decode(attempt, input, request, &candidates, pricing, |_, _| true)
+            .inspect_err(|_| RouterMetrics::record_pd_decode_commit("empty"))
+    }
+
+    fn commit_decode(
+        &self,
+        attempt: &PdAttempt,
+        input: &DecodeCommitInput,
+        request: &Value,
+        candidates: &[Arc<dyn Worker>],
+        pricing: (
+            &Arc<dyn LoadBalancingPolicy>,
+            Option<crate::policies::PreparedCacheSelection>,
+            Option<crate::policies::PdWorkPrices>,
+        ),
+        allow: impl FnOnce(&super::pd_types::Loads, &PdRequestContext<'_>) -> bool,
+    ) -> Result<Arc<dyn Worker>, (StatusCode, String)> {
+        let (decode_policy, decode_cache, decode_prices) = pricing;
         let context = PdRequestContext {
+            worker_pairs: None,
+            prefill_inputs: None,
+            model_id: input.model_id.as_deref(),
+            legacy_policy_input: None,
+            prefill_cache: None,
             decode_cache: decode_cache.as_ref(),
+            headers: None,
+            affinity_key: input.affinity_key.clone(),
+            lora_name: request.get(NAMED_LORA_FIELD).and_then(Value::as_str),
+            cache_salt: input.cache_salt.as_deref(),
+            prefill_pricing: None,
             decode_pricing: decode_prices.as_ref().map(StagePricing::Prepared),
-            ..input.policy_context(request)
+            route: &input.route,
+            probe: false,
         };
         let committed = {
             // Keep the source guards until the deferred Decode commit finishes.
             let mut validated = None;
             self.pd_router.pd_load.commit_decode(attempt, |loads| {
+                if !allow(loads, &context) {
+                    return None;
+                }
                 let context = PdRequestContext {
                     decode_pricing: context
                         .decode_pricing
-                        .map(|prices| prices.validate(&candidates, &mut validated)),
+                        .map(|prices| prices.validate(candidates, &mut validated)),
                     ..context
                 };
                 super::pd_router::select_decode_stage(
                     loads,
-                    &candidates,
+                    candidates,
                     decode_policy.as_ref(),
                     &context,
                 )
             })
         };
         let Some(decision) = committed else {
-            RouterMetrics::record_pd_decode_commit("empty");
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 "No eligible decode worker at dispatch".to_owned(),
             ));
         };
-        let Some(worker) = candidates.get(decision.worker_index).cloned() else {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Committed decode worker left the pool".to_owned(),
-            ));
-        };
-        Self::attach_committed_worker(input, attempt, &decision, &worker);
-        Ok(worker)
-    }
-
-    fn attach_committed_worker(
-        input: &DecodeCommitInput,
-        attempt: &PdAttempt,
-        decision: &StageDecision,
-        worker: &Arc<dyn Worker>,
-    ) {
         let outcome = if decision.endpoint == input.provisional_endpoint {
             "same"
         } else {
@@ -1703,6 +1693,12 @@ impl VllmPDRouter {
         if let Some(affinity) = decision.affinity_outcome {
             RouterMetrics::record_pd_affinity_decision("decode", affinity);
         }
+        let Some(worker) = candidates.get(decision.worker_index).cloned() else {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Committed decode worker left the pool".to_owned(),
+            ));
+        };
         attempt.attach_decode_worker(worker.clone());
         debug!(
             version = 1,
@@ -1712,6 +1708,7 @@ impl VllmPDRouter {
             committed = ?decision.endpoint,
             "P/D decode committed at dispatch"
         );
+        Ok(worker)
     }
 
     /// Cheap opt-in gate: only Program-capable requests are serialized twice.
@@ -2151,13 +2148,14 @@ impl VllmPDRouter {
             )
         });
         match self
-            .process_native_http_pair(
+            .process_vllm_two_stage_request(
                 request,
                 prefill_worker,
                 decode_worker,
                 path,
                 headers,
                 attempt.clone(),
+                None,
                 commit.as_ref(),
             )
             .await
@@ -2456,8 +2454,15 @@ impl VllmPDRouter {
                 Some(router_prompts.clone()),
             )
         });
+        let request = (&request_json, path, headers);
+        let workers = (&prefill_worker, &decode_worker);
+        let grpc = Some((&prepared, &router_prompts));
+        let bypass = self.try_prefill_bypass(request, workers, &attempt, commit.as_ref(), grpc);
+        if let Some(response) = bypass.await {
+            return attempt.track_response(response);
+        }
         let response = self
-            .process_native_grpc_pair(
+            .process_grpc_two_stage(
                 prepared,
                 prefill_worker,
                 decode_worker,
@@ -2466,7 +2471,6 @@ impl VllmPDRouter {
                 commit.as_ref(),
                 &request_json,
                 headers,
-                &router_prompts,
             )
             .await;
         attempt.track_response(response)
@@ -2489,6 +2493,14 @@ impl VllmPDRouter {
         prefill_permit: Option<OwnedSemaphorePermit>,
         commit: Option<&DecodeCommitInput>,
     ) -> Result<Response, PDRouterError> {
+        if prefill_permit.is_none() {
+            let request = (&original_request, path, headers);
+            let workers = (&prefill_worker, &decode_worker);
+            let bypass = self.try_prefill_bypass(request, workers, &attempt, commit, None);
+            if let Some(response) = bypass.await {
+                return Ok(response);
+            }
+        }
         let observation = attempt.kv_observation().cloned();
         let result = self
             .dispatch_http_pair(
@@ -2881,17 +2893,15 @@ impl VllmPDRouter {
         self.start_profiling(&decode_base_url).await;
 
         attempt.begin_decode();
-        let decode_response = match self
-            .send_http_decode(
-                &decode_url,
-                decode_dp_rank,
-                &request_id,
-                path,
-                headers,
-                &decode_request,
-            )
-            .await
-        {
+        let sent = self.send_http_decode(
+            &decode_url,
+            decode_dp_rank,
+            &request_id,
+            path,
+            headers,
+            &decode_request,
+        );
+        let decode_response = match sent.await {
             Ok(resp) => resp,
             Err(e) => {
                 attempt.finish_decode();
@@ -4091,13 +4101,14 @@ impl RouterTrait for VllmPDRouter {
 
             // Execute two-stage processing
             match self
-                .process_native_http_pair(
+                .process_vllm_two_stage_request(
                     request_json,
                     prefill_worker.clone(),
                     decode_worker.clone(),
                     path,
                     headers,
                     attempt.clone(),
+                    None,
                     commit.as_ref(),
                 )
                 .await

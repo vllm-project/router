@@ -1,74 +1,36 @@
-//! Prefill bypass policy and dispatch for native vLLM P/D.
+//! Native HTTP and gRPC prefill bypass. Both paths use the same P/D admission.
 
-use std::collections::HashMap;
-use std::sync::{Arc, OnceLock, Weak};
-use std::time::{Duration, Instant};
-
-use axum::{
-    body::Body,
-    http::{HeaderMap, Method, StatusCode},
-    response::{IntoResponse, Response},
-};
-use futures_util::{stream, FutureExt, StreamExt};
-use parking_lot::RwLock;
-use serde::Deserialize;
-use serde_json::Value;
-use uuid::Uuid;
-
-use super::super::{
-    dp_utils,
-    pd_kv_state::PdKvState,
-    pd_router::select_decode_stage,
-    pd_types::{error_chain, Loads, PdAttempt, PdEndpoint, PdLoadSample, Stage},
-    vllm_service_discovery::ServiceRegistry,
-};
-use super::{
-    grpc_decode_outcome, own_grpc_decode, read_response_body, record_grpc_decode_stream_failure,
-    response_with_body, DecodeCommitInput, DecodePoolSource, PDRouterError, ResponseBody,
-    ServiceType, VllmPDRouter, PD_BUFFERED_BODY_LIMIT_BYTES,
-};
+use super::super::pd_types::{Loads, Stage};
+use super::*;
 use crate::backend::{
     control::get_grpc_server_info, is_grpc_url, preprocess::http_cache_read_fallback,
     PreparedRequest,
 };
-use crate::config::{KvConnector, PolicyConfig, RouterConfig, RoutingMode};
-use crate::core::{Worker, WorkerRegistry};
+use crate::config::{PolicyConfig, RouterConfig, RoutingMode};
 use crate::kv_index::discovery::split_worker_rank;
-use crate::metrics::RouterMetrics;
-use crate::otel_http::{self, ClientRequestOptions};
-use crate::policies::{kv_aware_ops, KvAwarePolicy, LoadBalancingPolicy, PromptHashes};
-use crate::routers::{header_utils, RouterTrait};
+use crate::policies::{KvAwarePolicy, PromptHashes};
+use futures_util::{stream, FutureExt};
+use std::sync::Weak;
+use std::time::Duration;
 
-const PREFILL_CAPACITY_REFRESH: Duration = Duration::from_secs(5);
-const PREFILL_CAPACITY_TIMEOUT: Duration = Duration::from_secs(3);
-const PREFILL_CAPACITY_MAX_AGE: Duration = PREFILL_CAPACITY_REFRESH.saturating_mul(2);
-const PREFILL_CAPACITY_BODY_LIMIT_BYTES: usize = 1024 * 1024;
+const REFRESH: Duration = Duration::from_secs(5);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const ERROR_CODE: &str = "local_prefill_limit_exceeded";
+const ERROR_HEADER: &str = "x-vllm-error-code";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "snake_case")]
 pub enum PdPrefillBypassPolicy {
-    #[value(name = "short_suffix")]
     ShortSuffix,
-    #[value(name = "busy_prefill")]
     BusyPrefill,
-    #[value(name = "short_suffix_or_busy_prefill")]
     ShortSuffixOrBusyPrefill,
-}
-
-impl PdPrefillBypassPolicy {
-    fn uses_prefill_load(self) -> bool {
-        self != Self::ShortSuffix
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PdPrefillBypassConfig {
-    /// Exclusive upper limit on Decode-local prefill tokens. Defaults to 2048.
     pub max_tokens: usize,
-    /// Maximum fraction of the input left to prefill in the suffix check.
     pub max_ratio: f64,
-    /// Enable bypass with this policy. Unset keeps bypass off.
     pub policy: Option<PdPrefillBypassPolicy>,
-    /// Prefill is busy when active tokens exceed this fraction of its batch budget.
     pub p_busy_token_ratio: Option<f64>,
 }
 
@@ -83,331 +45,171 @@ impl Default for PdPrefillBypassConfig {
     }
 }
 
-/// Estimated prompt and remaining work, based on verified Decode-local KV.
-#[derive(Clone, Copy)]
-struct PrefillEstimate {
-    prompt_tokens: usize,
-    remaining_tokens: usize,
-}
-
 #[derive(Debug)]
-enum PrefillRegistration {
-    Worker(Weak<dyn Worker>),
-    Discovered(Weak<[u8]>),
+struct Capacity {
+    tokens: Option<u64>,
+    observed: Instant,
+    revision: u64,
+    owners: Vec<Weak<[u8]>>,
 }
 
-fn capacity_targets(
-    registry: &WorkerRegistry,
-    discovery: Option<&ServiceRegistry>,
-) -> HashMap<String, Vec<PrefillRegistration>> {
-    let mut bases = HashMap::<_, Vec<_>>::new();
-    if let Some(discovery) = discovery {
-        for (address, registration, _) in discovery.registrations(ServiceType::Prefill) {
-            bases
-                .entry(VllmPDRouter::discovered_base_url(&address))
-                .or_default()
-                .push(PrefillRegistration::Discovered(registration));
-        }
-    } else {
-        for worker in registry.get_prefill_workers() {
-            bases
-                .entry(worker.base_url().to_owned())
-                .or_default()
-                .push(PrefillRegistration::Worker(Arc::downgrade(&worker)));
-        }
-    }
-    bases
-}
-
-#[derive(Debug)]
-struct PrefillCapacitySample {
-    capacity: Option<(u64, Instant)>,
-    registrations: Vec<PrefillRegistration>,
-}
-
-impl PrefillCapacitySample {
-    fn is_current(&self, worker: &dyn Worker, registry: &WorkerRegistry) -> bool {
-        let mut selected = false;
-        let current = self
-            .registrations
-            .iter()
-            .all(|registration| match registration {
-                PrefillRegistration::Discovered(entry) => {
-                    // The discovery registry is the sole owner of this handle.
-                    selected = true;
-                    entry.strong_count() > 0
-                }
-                PrefillRegistration::Worker(old) => old.upgrade().is_some_and(|old| {
-                    selected |= std::ptr::addr_eq(old.as_ref(), worker);
-                    registry
-                        .get_by_url(old.url())
-                        .is_some_and(|current| Arc::ptr_eq(&old, &current))
-                }),
-            });
-        current && selected
-    }
-}
-
-/// Validated, enabled Prefill bypass policy.
 #[derive(Debug)]
 pub(crate) struct PrefillBypass {
     config: PdPrefillBypassConfig,
-    prefill_capacities: Arc<RwLock<HashMap<String, PrefillCapacitySample>>>,
-    capacity_refresh: OnceLock<tokio::task::AbortHandle>,
-}
-
-impl Drop for PrefillBypass {
-    fn drop(&mut self) {
-        if let Some(task) = self.capacity_refresh.get() {
-            task.abort();
-        }
-    }
-}
-
-impl PrefillBypass {
-    fn from_config(config: PdPrefillBypassConfig) -> Result<Option<Self>, String> {
-        let Some(policy) = config.policy else {
-            return Ok(None);
-        };
-        if config.max_tokens < 2 {
-            return Err(
-                "--pd-bypass-d-max-tokens must be at least 2 when bypass is enabled".into(),
-            );
-        }
-        if !(0.0 < config.max_ratio && config.max_ratio <= 1.0) {
-            return Err("--pd-bypass-d-max-ratio must be in (0, 1]".into());
-        }
-        if config
-            .p_busy_token_ratio
-            .is_some_and(|ratio| !ratio.is_finite() || ratio < 0.0)
-        {
-            return Err("--pd-bypass-p-busy-ratio must be finite and non-negative".into());
-        }
-        if policy.uses_prefill_load() && config.p_busy_token_ratio.is_none() {
-            return Err(
-                "busy_prefill and short_suffix_or_busy_prefill require --pd-bypass-p-busy-ratio"
-                    .into(),
-            );
-        }
-        Ok(Some(Self {
-            config,
-            prefill_capacities: Arc::default(),
-            capacity_refresh: OnceLock::new(),
-        }))
-    }
-
-    fn needs_prefill_load(&self) -> bool {
-        self.config
-            .policy
-            .is_some_and(PdPrefillBypassPolicy::uses_prefill_load)
-    }
-
-    fn prefill_capacity(&self, worker: &dyn Worker, registry: &WorkerRegistry) -> Option<u64> {
-        if !self.needs_prefill_load() {
-            return None;
-        }
-        let capacities = self.prefill_capacities.read();
-        let sample = capacities.get(worker.base_url())?;
-        let (capacity, observed_at) = sample.capacity?;
-        (observed_at.elapsed() <= PREFILL_CAPACITY_MAX_AGE && sample.is_current(worker, registry))
-            .then_some(capacity)
-    }
-
-    fn token_ceiling(&self, prompt_tokens: usize) -> usize {
-        self.config.max_tokens.min(prompt_tokens)
-    }
-
-    /// Return the inclusive token limit for the worker using the dispatch-time load.
-    fn dispatch_limit(
-        &self,
-        estimate: PrefillEstimate,
-        prefill_token_ratio: Option<f64>,
-    ) -> Option<usize> {
-        use PdPrefillBypassPolicy::{BusyPrefill, ShortSuffix, ShortSuffixOrBusyPrefill};
-
-        let busy = self
-            .config
-            .p_busy_token_ratio
-            .zip(prefill_token_ratio)
-            .is_some_and(|(threshold, ratio)| ratio > threshold);
-        let ceiling = self.token_ceiling(estimate.prompt_tokens);
-        let limit = match self.config.policy {
-            Some(BusyPrefill | ShortSuffixOrBusyPrefill) if busy => ceiling,
-            Some(ShortSuffix | ShortSuffixOrBusyPrefill) => {
-                // Compare the fraction itself at the boundary: 0.017 * 3000 rounds above 51.
-                let prompt = estimate.prompt_tokens as f64;
-                let whole = (self.config.max_ratio * prompt).floor();
-                ceiling.min(whole as usize + usize::from(whole / prompt < self.config.max_ratio))
-            }
-            _ => return None,
-        };
-        let limit = limit.checked_sub(1)?;
-        (estimate.remaining_tokens <= limit).then_some(limit)
-    }
-}
-
-fn unsupported_options(request: &Value) -> bool {
-    let option = |key: &str| request.get(key).filter(|value| !value.is_null());
-    [
-        "kv_transfer_params",
-        "ec_transfer_params",
-        "prompt_embeds",
-        "truncate_prompt_tokens",
-        "suffix",
-    ]
-    .into_iter()
-    .any(|key| option(key).is_some())
-        || ["n", "best_of"]
-            .into_iter()
-            .filter_map(option)
-            .any(|v| v.as_u64() != Some(1))
-        || ["use_beam_search", "echo", "logprobs", "top_logprobs"]
-            .into_iter()
-            .filter_map(option)
-            .any(|v| v.as_bool() != Some(false))
-        || ["extra_body", "sampling_params", "sampling_parameters"]
-            .into_iter()
-            .filter_map(option)
-            .any(unsupported_options)
-}
-
-fn eligible_request(path: &str, request: &Value) -> bool {
-    if http_cache_read_fallback(request).is_some() || unsupported_options(request) {
-        return false;
-    }
-    match path {
-        "/v1/chat/completions" => request
-            .get("messages")
-            .and_then(Value::as_array)
-            .is_some_and(|messages| {
-                !messages.is_empty()
-                    && messages.iter().all(|message| {
-                        ["tool_calls", "function_call"]
-                            .iter()
-                            .all(|key| message.get(key).is_none_or(Value::is_null))
-                            && message.get("content").is_some_and(|content| {
-                                content.is_string()
-                                    || content.as_array().is_some_and(|parts| {
-                                        !parts.is_empty()
-                                            && parts.iter().all(|part| {
-                                                part.get("type").and_then(Value::as_str)
-                                                    == Some("text")
-                                            })
-                                    })
-                            })
-                    })
-            }),
-        "/v1/completions" => request.get("prompt").is_some_and(|prompt| {
-            prompt.is_string()
-                || prompt.as_array().is_some_and(|tokens| {
-                    !tokens.is_empty() && tokens.iter().all(|token| token.as_u64().is_some())
-                })
-        }),
-        _ => false,
-    }
-}
-
-const LIMIT_FIELD: &str = "max_local_prefill_tokens";
-const ERROR_CODE: &str = "local_prefill_limit_exceeded";
-const ERROR_HEADER: &str = "x-vllm-error-code";
-
-fn http_rejected(status: http::StatusCode, headers: &http::HeaderMap) -> bool {
-    status == http::StatusCode::UNPROCESSABLE_ENTITY
-        && headers
-            .get(ERROR_HEADER)
-            .and_then(|value| value.to_str().ok())
-            == Some(ERROR_CODE)
-}
-
-fn local_params(limit: usize) -> Value {
-    serde_json::json!({
-        "do_remote_prefill": false,
-        "do_remote_decode": false,
-        (LIMIT_FIELD): limit,
-    })
-}
-
-fn grpc_rejected(status: &tonic::Status) -> bool {
-    status.code() == tonic::Code::FailedPrecondition
-        && status
-            .metadata()
-            .get(ERROR_HEADER)
-            .and_then(|value| value.to_str().ok())
-            == Some(ERROR_CODE)
+    budgets: parking_lot::RwLock<HashMap<String, Capacity>>,
 }
 
 pub(crate) fn prepare_prefill_bypass(
     config: PdPrefillBypassConfig,
     router: &RouterConfig,
 ) -> Result<Option<PrefillBypass>, String> {
-    let Some(feature) = PrefillBypass::from_config(config)? else {
+    let Some(policy) = config.policy else {
         return Ok(None);
     };
+    if config.max_tokens < 2 {
+        return Err("--pd-bypass-d-max-tokens must be at least 2 when bypass is enabled".into());
+    }
+    if !(0.0 < config.max_ratio && config.max_ratio <= 1.0) {
+        return Err("--pd-bypass-d-max-ratio must be in (0, 1]".into());
+    }
+    if let Some(ratio) = config.p_busy_token_ratio {
+        if !ratio.is_finite() || ratio < 0.0 {
+            return Err("--pd-bypass-p-busy-ratio must be finite and non-negative".into());
+        }
+    } else if policy != PdPrefillBypassPolicy::ShortSuffix {
+        return Err("Load-based bypass requires --pd-bypass-p-busy-ratio".into());
+    }
     if router.enable_igw {
         return Err("prefill bypass is incompatible with IGW (--enable-igw)".into());
     }
     let RoutingMode::VllmPrefillDecode { decode_urls, .. } = &router.mode else {
         return Err("prefill bypass requires vLLM P/D".into());
     };
+    let decode = router.mode.get_decode_policy(&router.policy);
     if router.epd.is_some()
         || router.kv_connector != KvConnector::Nixl
-        || !matches!(
-            router.mode.get_decode_policy(&router.policy),
-            PolicyConfig::KvAware { .. }
-        )
+        || !matches!(decode, PolicyConfig::KvAware { .. })
     {
-        return Err(
-            "prefill bypass requires single-router NIXL P/D with kv_aware Decode and no EPD".into(),
-        );
+        return Err("prefill bypass requires NIXL P/D with kv_aware Decode and no EPD".into());
     }
+    let sources = &router.pd_kv_event_sources;
     for url in decode_urls {
-        if router
-            .pd_kv_event_sources
-            .contains_key(split_worker_rank(url).0)
-        {
-            tracing::warn!(worker = %url, "Decode with --pd-kv-events or --kv-hybrid-layout stays on P/D. Bypass requires worker-reported KV sources and capabilities.");
+        if sources.contains_key(split_worker_rank(url).0) {
+            warn!(worker = %url, "Static KV sources disable prefill bypass for this Decode");
         }
     }
-    Ok(Some(feature))
+    Ok(Some(PrefillBypass {
+        config,
+        budgets: Default::default(),
+    }))
 }
 
-pub(crate) fn install_prefill_bypass(
-    router: &dyn RouterTrait,
-    feature: Option<PrefillBypass>,
-) -> Result<(), String> {
-    let Some(feature) = feature else {
-        return Ok(());
+impl PdPrefillBypassConfig {
+    // The worker enforces an inclusive limit. Keep the ratio strict even for 0.017 * 3000.
+    fn limit(&self, prompt: usize, remaining: usize, load: Option<f64>) -> Option<usize> {
+        use PdPrefillBypassPolicy::*;
+        let busy = self
+            .p_busy_token_ratio
+            .zip(load)
+            .is_some_and(|(threshold, ratio)| ratio > threshold);
+        let mut limit = self.max_tokens.min(prompt).checked_sub(1)?;
+        match self.policy? {
+            BusyPrefill | ShortSuffixOrBusyPrefill if busy => {}
+            BusyPrefill => return None,
+            _ => {
+                let whole = (self.max_ratio * prompt as f64).floor();
+                let exclusive =
+                    whole as usize + usize::from(whole / (prompt as f64) < self.max_ratio);
+                limit = limit.min(exclusive.checked_sub(1)?);
+            }
+        }
+        (remaining <= limit).then_some(limit)
+    }
+}
+
+fn eligible_request(path: &str, request: &Value) -> bool {
+    fn supported(body: &Value) -> bool {
+        let Some(fields) = body.as_object() else {
+            return false;
+        };
+        fields
+            .iter()
+            .filter(|(_, v)| !v.is_null())
+            .all(|(k, v)| match k.as_str() {
+                "n" | "best_of" => v.as_u64() == Some(1),
+                "use_beam_search" | "echo" | "logprobs" | "top_logprobs" => v == false,
+                "kv_transfer_params" | "ec_transfer_params" | "prompt_embeds" => false,
+                "truncate_prompt_tokens" | "suffix" => false,
+                "extra_body" | "sampling_params" | "sampling_parameters" => supported(v),
+                _ => true,
+            })
+    }
+    if http_cache_read_fallback(request).is_some() || !supported(request) {
+        return false;
+    }
+    match path {
+        "/v1/chat/completions" => request["messages"].as_array().is_some_and(|messages| {
+            !messages.is_empty()
+                && messages.iter().all(|m| {
+                    let content = &m["content"];
+                    m["tool_calls"].is_null()
+                        && m["function_call"].is_null()
+                        && (content.is_string()
+                            || content.as_array().is_some_and(|parts| {
+                                !parts.is_empty() && parts.iter().all(|p| p["type"] == "text")
+                            }))
+                })
+        }),
+        "/v1/completions" => {
+            request["prompt"].is_string()
+                || request["prompt"]
+                    .as_array()
+                    .is_some_and(|ids| !ids.is_empty() && ids.iter().all(Value::is_u64))
+        }
+        _ => false,
+    }
+}
+
+// Both HTTP control endpoints share one deadline and the normal P/D body limit reader.
+async fn query_prefill_capacity(
+    state: &super::super::pd_kv_state::PdKvState,
+    base: &str,
+) -> Option<u64> {
+    if is_grpc_url(base) {
+        let info = get_grpc_server_info(base, PROBE_TIMEOUT).await.ok()?;
+        return (info.max_batched_tokens > 0).then_some(info.max_batched_tokens);
+    }
+    let base = base.trim_end_matches('/');
+    let fetch = async |path: &str| {
+        let req = state.worker_probe(&format!("{base}/{path}"));
+        let resp = req.send().await.ok()?;
+        let resp = resp.status().is_success().then_some(resp)?;
+        let body = read_response_body(resp, 1024 * 1024).await.ok()?;
+        let ResponseBody::Buffered(bytes) = body else {
+            return None;
+        };
+        let info: Value = serde_json::from_slice(&bytes).ok()?;
+        let budget = if path == "get_server_info" {
+            info["max_num_batched_tokens"]
+                .as_u64()
+                .or(info["max_batched_tokens"].as_u64())
+        } else {
+            info.pointer("/vllm_config/scheduler_config/max_num_batched_tokens")?
+                .as_u64()
+        };
+        budget.filter(|&n| n > 0)
     };
-    router
-        .as_any()
-        .downcast_ref::<VllmPDRouter>()
-        .ok_or_else(|| "prefill bypass requires a vLLM P/D router".to_string())?
-        .set_prefill_bypass(feature)
-}
-
-#[derive(Clone, Copy)]
-enum Transport<'a> {
-    Http,
-    Grpc {
-        prepared: &'a PreparedRequest,
-        prompts: &'a Arc<[Vec<u32>]>,
-    },
-}
-
-#[derive(Clone, Copy)]
-struct BeforePrefill<'a> {
-    request: &'a Value,
-    path: &'a str,
-    headers: Option<&'a HeaderMap>,
-    transport: Transport<'a>,
-    prefill: &'a dyn Worker,
-    decode: &'a Arc<dyn Worker>,
-    attempt: &'a PdAttempt,
-    commit: Option<&'a DecodeCommitInput>,
+    let probe = async {
+        match fetch("get_server_info").await {
+            Some(n) => Some(n),
+            None => fetch("server_info?config_format=json").await,
+        }
+    };
+    tokio::time::timeout(PROBE_TIMEOUT, probe).await.ok()?
 }
 
 tokio::task_local! {
-    // The split retry reuses native admission with bypass disabled only for that future.
+    // Disable bypass only in the one retry after a typed refusal.
     static SPLIT_RETRY: ();
 }
 
@@ -419,151 +221,78 @@ impl VllmPDRouter {
         router: &RouterConfig,
         config: PdPrefillBypassConfig,
     ) -> Result<(), String> {
-        install_prefill_bypass(self, prepare_prefill_bypass(config, router)?)
-    }
-
-    fn set_prefill_bypass(&self, feature: PrefillBypass) -> Result<(), String> {
-        if feature.needs_prefill_load() && tokio::runtime::Handle::try_current().is_err() {
-            return Err("Prefill capacity probing requires a Tokio runtime".into());
+        if let Some(feature) = prepare_prefill_bypass(config, router)? {
+            self.set_prefill_bypass(feature)?;
         }
-        let config = feature.config;
-        self.prefill_bypass
-            .set(feature)
-            .map_err(|_| "prefill bypass is already configured".to_string())?;
-        RouterMetrics::init_prefill_bypass();
-        tracing::info!(
-            policy = ?config.policy,
-            p_busy_ratio = ?config.p_busy_token_ratio,
-            "Prefill bypass enabled max_tokens={} max_ratio={}",
-            config.max_tokens, config.max_ratio
-        );
-        let Some(state) = &self.pd_router.kv_state else {
-            return Ok(());
-        };
-        if self.use_discovery {
-            let registry = self.service_registry.clone();
-            let connector = self.kv_connector;
-            let dp_size = self.intra_node_data_parallel_size;
-            state.track_discovered_decodes(move |registrations| {
-                let mut decodes = Vec::new();
-                for (address, registration, size) in registry.registrations(ServiceType::Decode) {
-                    let workers = Self::expand_discovery_candidates(
-                        vec![(address, String::new(), size)],
-                        ServiceType::Decode,
-                        connector,
-                        dp_size,
-                    )
-                    .unwrap_or_default();
-                    for worker in workers {
-                        registrations.insert(worker.url().to_owned(), registration.clone());
-                        decodes.push(worker);
-                    }
-                }
-                decodes
-            });
-        }
-        let Some(feature) = self.prefill_bypass.get().filter(|f| f.needs_prefill_load()) else {
-            return Ok(());
-        };
-        let capacities = feature.prefill_capacities.clone();
-        let state = state.clone();
-        let registry = self.pd_router.worker_registry.clone();
-        let services = self.use_discovery.then(|| self.service_registry.clone());
-        let refresh = async move {
-            let mut interval = tokio::time::interval(PREFILL_CAPACITY_REFRESH);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                interval.tick().await;
-                let targets = capacity_targets(&registry, services.as_deref());
-                capacities
-                    .write()
-                    .retain(|base, _| targets.contains_key(base));
-                let (state, capacities) = (&state, &capacities);
-                stream::iter(targets).for_each_concurrent(8, |(base, registrations)| async move {
-                    let budget = query_prefill_capacity(&base, |url| state.worker_probe(url)).await;
-                    let sample = PrefillCapacitySample {
-                        capacity: budget.map(|tokens| (tokens, Instant::now())),
-                        registrations,
-                    };
-                    let previous = capacities.write().insert(base.clone(), sample);
-                    if previous.is_none_or(|s| s.capacity.is_some() != budget.is_some()) {
-                        match budget {
-                            Some(capacity) => tracing::debug!(worker = %base, capacity, "Prefill bypass batch token capacity available"),
-                            None => tracing::warn!(worker = %base, "Prefill bypass batch token capacity unavailable"),
-                        }
-                    }
-                }).await;
-            }
-        };
-        feature
-            .capacity_refresh
-            .get_or_init(|| tokio::spawn(refresh).abort_handle());
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn process_native_http_pair(
-        &self,
-        request: Value,
-        prefill: Arc<dyn Worker>,
-        decode: Arc<dyn Worker>,
-        path: &str,
-        headers: Option<&HeaderMap>,
-        attempt: PdAttempt,
-        commit: Option<&DecodeCommitInput>,
-    ) -> Result<Response, PDRouterError> {
-        let input = BeforePrefill {
-            request: &request,
-            path,
-            headers,
-            transport: Transport::Http,
-            prefill: prefill.as_ref(),
-            decode: &decode,
-            attempt: &attempt,
-            commit,
-        };
-        if let Some(response) = self.try_prefill_bypass(input).await {
-            return Ok(response);
+    pub(crate) fn set_prefill_bypass(&self, feature: PrefillBypass) -> Result<(), String> {
+        let config = feature.config;
+        let load_aware = config.policy != Some(PdPrefillBypassPolicy::ShortSuffix);
+        if load_aware && tokio::runtime::Handle::try_current().is_err() {
+            return Err("Prefill capacity probing requires a Tokio runtime".into());
         }
-        self.process_vllm_two_stage_request(
-            request, prefill, decode, path, headers, attempt, None, commit,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn process_native_grpc_pair(
-        &self,
-        prepared: PreparedRequest,
-        prefill: Arc<dyn Worker>,
-        decode: Arc<dyn Worker>,
-        path: &str,
-        attempt: &PdAttempt,
-        commit: Option<&DecodeCommitInput>,
-        request: &Value,
-        headers: Option<&HeaderMap>,
-        prompts: &Arc<[Vec<u32>]>,
-    ) -> Response {
-        let input = BeforePrefill {
-            request,
-            path,
-            headers,
-            transport: Transport::Grpc {
-                prepared: &prepared,
-                prompts,
-            },
-            prefill: prefill.as_ref(),
-            decode: &decode,
-            attempt,
-            commit,
-        };
-        if let Some(response) = self.try_prefill_bypass(input).await {
-            return response;
+        if self.kv_connector != KvConnector::Nixl || self.epd.is_some() {
+            return Err("prefill bypass requires NIXL P/D without EPD".into());
         }
-        self.process_grpc_two_stage(
-            prepared, prefill, decode, path, attempt, commit, request, headers,
-        )
-        .await
+        let state = self.pd_router.kv_state.as_ref().ok_or("missing KV state")?;
+        let feature = Arc::new(feature);
+        self.prefill_bypass
+            .set(feature.clone())
+            .map_err(|_| "prefill bypass is already configured")?;
+        RouterMetrics::init_prefill_bypass();
+        info!(policy = ?config.policy, p_busy_ratio = ?config.p_busy_token_ratio,
+            "Prefill bypass enabled max_tokens={} max_ratio={}", config.max_tokens, config.max_ratio);
+        if self.use_discovery {
+            let registry = self.service_registry.clone();
+            let dp_size = self.intra_node_data_parallel_size;
+            state.track_discovered_decodes(Box::new(move |registrations| {
+                let instances = registry.registrations(ServiceType::Decode);
+                let bind = |url: &str, owner: &Weak<[u8]>| {
+                    registrations.insert(url.to_owned(), owner.clone());
+                };
+                Self::expand_discovery_candidates(instances, ServiceType::Decode, dp_size, bind)
+                    .unwrap_or_default()
+            }));
+        }
+        if load_aware {
+            let weak = Arc::downgrade(&feature);
+            let registry = self.pd_router.worker_registry.clone();
+            let services = self.use_discovery.then(|| self.service_registry.clone());
+            let state = state.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(REFRESH);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    interval.tick().await;
+                    let Some(feature) = weak.upgrade() else { break };
+                    let mut targets = HashMap::<_, Vec<_>>::new();
+                    let revision = registry.revision();
+                    if let Some(services) = &services {
+                        for (url, owner, _) in services.registrations(ServiceType::Prefill) {
+                            let base = Self::discovered_base_url(&url);
+                            targets.entry(base).or_default().push(owner);
+                        }
+                    } else {
+                        for worker in registry.get_prefill_workers() {
+                            targets.entry(worker.base_url().to_owned()).or_default();
+                        }
+                    }
+                    let (state, budgets) = (&state, &feature.budgets);
+                    budgets.write().retain(|url, _| targets.contains_key(url));
+                    stream::iter(targets).for_each_concurrent(8, |(base, owners)| async move {
+                        let tokens = query_prefill_capacity(state, &base).await;
+                        let sample = Capacity { tokens, revision, owners, observed: Instant::now() };
+                        let previous = budgets.write().insert(base.clone(), sample);
+                        if tokens.is_none() && previous.is_none_or(|s| s.tokens.is_some()) {
+                            warn!(worker = %base, "Prefill bypass batch token capacity unavailable");
+                        }
+                    }).await;
+                }
+            });
+        }
+        Ok(())
     }
 
     /// Use the same HTTP Decode request setup for bypass and split dispatch.
@@ -596,306 +325,262 @@ impl VllmPDRouter {
         .await
     }
 
-    async fn try_prefill_bypass(&self, input: BeforePrefill<'_>) -> Option<Response> {
+    pub(super) async fn try_prefill_bypass(
+        &self,
+        (request, path, headers): (&Value, &str, Option<&HeaderMap>),
+        (prefill, decode): (&Arc<dyn Worker>, &Arc<dyn Worker>),
+        attempt: &PdAttempt,
+        commit: Option<&DecodeCommitInput>,
+        grpc: Option<(&PreparedRequest, &Arc<[Vec<u32>]>)>,
+    ) -> Option<Response> {
         let feature = self.prefill_bypass.get()?;
         let state = self.pd_router.kv_state.as_deref()?;
-        let BeforePrefill {
-            request,
-            path,
-            headers,
-            transport,
-            prefill,
-            decode,
-            attempt,
-            commit,
-        } = input;
         if SPLIT_RETRY.try_with(|_| ()).is_ok() {
             return None;
         }
-        if self.kv_connector != KvConnector::Nixl
-            || self.epd.is_some()
-            || !eligible_request(path, request)
-            || self
-                .get_nixl_push_identity(prefill.base_url(), prefill.dp_rank())
-                .is_some()
-        {
+        let push = self.get_nixl_push_identity(prefill.base_url(), prefill.dp_rank());
+        if push.is_some() || !eligible_request(path, request) {
             return skip_bypass("ineligible");
         }
-
-        let prefill_capacity =
-            || feature.prefill_capacity(prefill, &self.pd_router.worker_registry);
-        if feature.needs_prefill_load() {
-            let available = prefill_capacity().is_some();
-            RouterMetrics::pd_prefill_capacity(available).increment(1);
-            if !available && feature.config.policy == Some(PdPrefillBypassPolicy::BusyPrefill) {
+        let config = feature.config;
+        let registry = &self.pd_router.worker_registry;
+        let current = |worker: &Arc<dyn Worker>| {
+            registry
+                .get_by_url(worker.url())
+                .is_some_and(|w| Arc::ptr_eq(&w, worker))
+        };
+        let capacity = || {
+            config.p_busy_token_ratio?;
+            let budgets = feature.budgets.read();
+            let sample = budgets.get(prefill.base_url())?;
+            let live = if self.use_discovery {
+                sample.owners.iter().all(|w| w.strong_count() > 0)
+            } else {
+                sample.revision == registry.revision() && current(prefill)
+            };
+            (live && sample.observed.elapsed() <= REFRESH * 2).then_some(sample.tokens)?
+        };
+        if config.policy != Some(PdPrefillBypassPolicy::ShortSuffix) {
+            let available = capacity().is_some();
+            metrics::counter!(CAPACITY, "available" => if available { "true" } else { "false" })
+                .increment(1);
+            if !available && config.policy == Some(PdPrefillBypassPolicy::BusyPrefill) {
                 return skip_bypass("capacity_unavailable");
             }
         }
+
         let endpoint = PdEndpoint::for_worker(decode.as_ref());
-        let reservation = if commit.is_some() {
-            DecodeReservation::Deferred
-        } else {
-            DecodeReservation::Held
+        let reserved = commit.is_none().then_some(&endpoint);
+        // A pending slot held by this request does not count as competing Decode work.
+        let d_key = (Stage::Decode, endpoint.clone());
+        let idle = |loads: &Loads| {
+            loads.get(&d_key).map_or(0, |s| s.occupancy(Stage::Decode))
+                == usize::from(reserved.is_some())
         };
-        let reserved = reservation.endpoint(&endpoint);
-        // Skip worker preparation when Decode is busy. The commit rechecks under the load lock.
-        if !attempt
-            .check_decode_reservation(reserved, |loads| reservation.is_idle(loads, &endpoint))
-        {
+        if !attempt.check_decode_reservation(reserved, idle) {
             return skip_bypass("decode_busy");
         }
-
         let policy = self.policy_registry.get_decode_policy();
-        let Some((estimate, revision)) = prepare_estimate(state, policy.as_ref(), input).await
-        else {
+        let base = decode.base_url();
+        let revision = state.local_prefill_revision(decode.as_ref());
+        let bases = vec![base.to_owned()];
+        if revision.is_none()
+            || state.credit_by_base(&bases, request).await.get(base) != Some(&true)
+        {
             return skip_bypass("unverified_kv");
+        }
+        let inputs = state
+            .tokenize(bases, request, path, headers, grpc.map(|(_, p)| p))
+            .await;
+        let prompts = &inputs.get(base)?.as_ref().ok()?.prompts;
+        let [prompt] = prompts.as_ref() else {
+            return skip_bypass("ineligible");
         };
-        if estimate.remaining_tokens >= feature.token_ceiling(estimate.prompt_tokens) {
+        let estimates = kv_aware_ops(policy.as_ref())?.estimate_decode_work(
+            &[(decode.as_ref(), prompts, true)],
+            &mut PromptHashes::new(),
+        );
+        let remaining = usize::try_from(estimates.first()?.additional_tokens?).ok()?;
+        if remaining >= config.max_tokens.min(prompt.len()) {
             return skip_bypass("token_limit");
         }
-
-        let pool = if self.use_discovery {
-            DecodePoolSource::Discovery
-        } else {
-            DecodePoolSource::Registry
-        };
-        let model = request.get("model").and_then(Value::as_str);
-        let mut candidates = self.live_decode_candidates(pool);
-        Self::retain_commit_candidates(&mut candidates, model, Some(&endpoint));
-        let Some(worker) = candidates
-            .into_iter()
-            .find(|worker| self.use_discovery || Arc::ptr_eq(worker, decode))
-        else {
+        if !decode.is_available() || (!self.use_discovery && !current(decode)) {
             return skip_bypass("worker_changed");
-        };
-        let prefill_key = (Stage::Prefill, PdEndpoint::for_worker(prefill));
-        let mut dispatch_limit = None;
+        }
+
+        let p_key = (Stage::Prefill, PdEndpoint::for_worker(prefill.as_ref()));
+        let mut limit = None;
         let mut allows = |loads: &Loads| {
-            if !reservation.is_idle(loads, &endpoint)
-                || state.local_prefill_revision(worker.as_ref()) != Some(revision)
-            {
+            if !idle(loads) || state.local_prefill_revision(decode.as_ref()) != revision {
                 return false;
             }
-            let ratio = prefill_capacity().and_then(|capacity| {
-                let load = loads.get(&prefill_key)?;
-                prefill_load_ratio(load, attempt.prefill_token_charge(), capacity)
-            });
-            dispatch_limit = feature.dispatch_limit(estimate, ratio);
-            dispatch_limit.is_some()
-        };
-        if let Some(commit) = commit {
-            // Only the rank whose local KV was checked can take this commitment.
-            let candidates = std::slice::from_ref(&worker);
-            let context = commit.policy_context(request);
-            let Some(decision) = self.pd_router.pd_load.commit_decode(attempt, |loads| {
-                if !allows(loads) {
+            let ratio = capacity().and_then(|budget| {
+                let load = loads.get(&p_key)?;
+                let own = attempt.prefill_token_charge();
+                if load.unknown_prefill_requests != usize::from(own.is_none()) {
                     return None;
                 }
-                if let Some(key) = &context.affinity_key {
-                    let digest = key.staged_digest("decode", context.lora_name, context.cache_salt);
-                    if !KvAwarePolicy::allows_decode_pin(policy.as_ref(), candidates, &digest) {
-                        return None;
-                    }
-                }
-                select_decode_stage(loads, candidates, policy.as_ref(), &context)
-            }) else {
-                return skip_bypass("admission");
+                let other = load.active_prefill_tokens.checked_sub(own.unwrap_or(0))?;
+                Some(other as f64 / budget as f64)
+            });
+            limit = config.limit(prompt.len(), remaining, ratio);
+            limit.is_some()
+        };
+        let admitted = if let Some(input) = commit {
+            let workers = std::slice::from_ref(decode);
+            let guard = |loads: &Loads, ctx: &PdRequestContext<'_>| {
+                allows(loads)
+                    && ctx.affinity_key.as_ref().is_none_or(|key| {
+                        let digest = key.staged_digest("decode", ctx.lora_name, ctx.cache_salt);
+                        KvAwarePolicy::allows_decode_pin(policy.as_ref(), workers, &digest)
+                    })
             };
-            Self::attach_committed_worker(commit, attempt, &decision, &worker);
-        } else if !attempt.check_decode_reservation(reserved, allows) {
+            let pricing = (&policy, None, None);
+            self.commit_decode(attempt, input, request, workers, pricing, guard)
+                .is_ok()
+        } else {
+            attempt.check_decode_reservation(reserved, allows)
+        };
+        if !admitted {
             return skip_bypass("admission");
         }
 
         let start = Instant::now();
-        let params = local_params(dispatch_limit?);
-        if let Some(observation) = attempt.kv_observation() {
-            observation.record_once(Err(super::UnavailableReason::PdUsageNotComparable));
+        let params = json!({
+            "do_remote_prefill": false, "do_remote_decode": false, "max_local_prefill_tokens": limit?,
+        });
+        if let Some(obs) = attempt.kv_observation() {
+            obs.record_once(Err(UnavailableReason::PdUsageNotComparable));
         }
         attempt.finish_prefill();
         attempt.begin_decode();
-        let worker_url = worker.base_url();
-        let dispatch_duration;
+        let id = Uuid::new_v4().to_string();
         let mut grpc_outcome = None;
-        let response = match transport {
-            Transport::Http => {
-                let url = worker.endpoint_url(path);
-                let mut body = request.clone();
-                body["kv_transfer_params"] = params;
-                self.start_profiling(worker_url).await;
-                let response = self
-                    .send_http_decode(
-                        &url,
-                        worker.dp_rank(),
-                        &Uuid::new_v4().to_string(),
-                        path,
-                        headers,
-                        &body,
-                    )
-                    .await;
-                self.stop_profiling(worker_url).await;
-                if response.is_ok() {
-                    RouterMetrics::record_pd_decode_request(worker_url);
-                }
-                dispatch_duration = start.elapsed();
-                let streaming = request
-                    .get("stream")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                local_http_response(response, &url, streaming, attempt).await
+        let duration;
+        let response = if let Some((prepared, _)) = grpc {
+            let response = self
+                .grpc_frontend
+                .dispatch_decode(decode.url(), prepared.clone(), id, Some(params))
+                .await;
+            duration = start.elapsed();
+            RouterMetrics::record_pd_decode_request(base);
+            let status = response.extensions().get::<tonic::Status>();
+            let refusal = status.is_some_and(|s| {
+                let code = s.metadata().get(ERROR_HEADER);
+                s.code() == tonic::Code::FailedPrecondition && code.is_some_and(|v| v == ERROR_CODE)
+            });
+            if refusal {
+                None
+            } else {
+                grpc_outcome = grpc_decode_outcome(&response);
+                Some(own_grpc_decode(response, attempt))
             }
-            Transport::Grpc { prepared, .. } => {
-                let response = self
-                    .grpc_frontend
-                    .dispatch_decode(
-                        worker.url(),
-                        prepared.clone(),
-                        Uuid::new_v4().to_string(),
-                        Some(params),
-                    )
-                    .await;
-                RouterMetrics::record_pd_decode_request(worker_url);
-                dispatch_duration = start.elapsed();
-                if response
-                    .extensions()
-                    .get::<tonic::Status>()
-                    .is_some_and(grpc_rejected)
-                {
-                    None
-                } else {
-                    grpc_outcome = grpc_decode_outcome(&response);
-                    Some(own_grpc_decode(response, attempt))
+        } else {
+            let mut body = request.clone();
+            body["kv_transfer_params"] = params;
+            self.start_profiling(base).await;
+            let url = decode.endpoint_url(path);
+            let response = self
+                .send_http_decode(&url, decode.dp_rank(), &id, path, headers, &body)
+                .await;
+            self.stop_profiling(base).await;
+            duration = start.elapsed();
+            if response.is_ok() {
+                RouterMetrics::record_pd_decode_request(base);
+            }
+            match local_http_response(response, request["stream"] == true, attempt).await {
+                Ok(response) => response,
+                Err(error) => {
+                    attempt.finish_decode();
+                    let status = if error.is_timeout() {
+                        StatusCode::GATEWAY_TIMEOUT
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    };
+                    let msg = format!("Decode request failed to {base}: {}", error_chain(&error));
+                    Some((status, msg).into_response())
                 }
             }
         };
-        let response = if let Some(response) = response {
-            RouterMetrics::record_pd_request(path);
-            RouterMetrics::record_pd_request_duration(path, dispatch_duration);
-            if !response.status().is_success() {
-                RouterMetrics::record_pd_decode_error(worker_url);
-                RouterMetrics::pd_bypass("failed").increment(1);
-            } else if let Some(outcome) = grpc_outcome {
-                // A gRPC stream opens with HTTP 200 even when its first frame is an error.
-                let outcome = outcome.inspect(|failed| {
-                    RouterMetrics::pd_bypass(if *failed { "stream_failed" } else { "accepted" })
-                        .increment(1);
-                });
-                record_grpc_decode_stream_failure(Some(outcome), worker_url);
-            } else {
-                RouterMetrics::pd_bypass("accepted").increment(1);
-            }
-            response
-        } else {
+        let Some(response) = response else {
             attempt.release();
             RouterMetrics::pd_bypass("refused").increment(1);
-            match transport {
-                Transport::Http => {
-                    SPLIT_RETRY
-                        .scope(
-                            (),
-                            self.route_transparent(headers, path, &Method::POST, request.clone()),
-                        )
+            let retry = async {
+                if let Some((prepared, _)) = grpc {
+                    let workers = match self.available_grpc_workers() {
+                        Ok(w) => w,
+                        Err(resp) => return *resp,
+                    };
+                    let prepared = prepared.clone();
+                    let retry =
+                        self.route_grpc_prepared(headers, request.clone(), path, prepared, workers);
+                    Box::pin(retry).await
+                } else {
+                    self.route_transparent(headers, path, &Method::POST, request.clone())
                         .await
                 }
-                Transport::Grpc { prepared, .. } => {
-                    let workers = match self.available_grpc_workers() {
-                        Ok(workers) => workers,
-                        Err(response) => return Some(*response),
-                    };
-                    let retry = Box::pin(self.route_grpc_prepared(
-                        headers,
-                        request.clone(),
-                        path,
-                        prepared.clone(),
-                        workers,
-                    ));
-                    SPLIT_RETRY.scope((), retry).await
-                }
-            }
+            };
+            return Some(SPLIT_RETRY.scope((), retry).await);
         };
+        RouterMetrics::record_pd_request(path);
+        RouterMetrics::record_pd_request_duration(path, duration);
+        if !response.status().is_success() {
+            RouterMetrics::record_pd_decode_error(base);
+            RouterMetrics::pd_bypass("failed").increment(1);
+        } else if let Some(outcome) = grpc_outcome {
+            let outcome = outcome.inspect(|failed| {
+                RouterMetrics::pd_bypass(if *failed { "stream_failed" } else { "accepted" })
+                    .increment(1)
+            });
+            record_grpc_decode_stream_failure(Some(outcome), base);
+        } else {
+            RouterMetrics::pd_bypass("accepted").increment(1);
+        }
         Some(response)
     }
 }
 
-async fn query_prefill_capacity(
-    base: &str,
-    get: impl Fn(&str) -> reqwest::RequestBuilder,
-) -> Option<u64> {
-    #[derive(Deserialize)]
-    struct PrefillCapacity {
-        #[serde(alias = "max_batched_tokens")]
-        max_num_batched_tokens: Option<u64>,
+// Keep Decode's own usage intact. Only a tagged refusal permits a split retry.
+async fn local_http_response(
+    result: reqwest::Result<reqwest::Response>,
+    streaming: bool,
+    attempt: &PdAttempt,
+) -> reqwest::Result<Option<Response>> {
+    let response = result?;
+    let status = response.status();
+    let code = response.headers().get(ERROR_HEADER);
+    if status == StatusCode::UNPROCESSABLE_ENTITY && code.is_some_and(|v| v == ERROR_CODE) {
+        return Ok(None);
     }
-
-    if is_grpc_url(base) {
-        let info = get_grpc_server_info(base, PREFILL_CAPACITY_TIMEOUT)
-            .await
-            .ok()?;
-        return (info.max_batched_tokens > 0).then_some(info.max_batched_tokens);
-    }
-
-    let base = base.trim_end_matches('/');
-    let probe = |path| {
-        let request = get(&format!("{base}/{path}"));
-        async move {
-            let response = request.send().await.ok()?;
-            let response = response.status().is_success().then_some(response)?;
-            match read_response_body(response, PREFILL_CAPACITY_BODY_LIMIT_BYTES)
-                .await
-                .ok()?
-            {
-                ResponseBody::Buffered(body) => Some(body),
-                ResponseBody::Passthrough(_) => None,
+    let mut headers = header_utils::preserve_response_headers(response.headers());
+    headers.remove(ERROR_HEADER);
+    headers.remove(http::header::CONTENT_LENGTH);
+    let body = if streaming {
+        Body::from_stream(response.bytes_stream())
+    } else {
+        match read_response_body(response, PD_BUFFERED_BODY_LIMIT_BYTES).await? {
+            ResponseBody::Buffered(bytes) => {
+                attempt.finish_decode();
+                Body::from(bytes)
             }
+            ResponseBody::Passthrough(body) => body,
         }
     };
-    tokio::time::timeout(PREFILL_CAPACITY_TIMEOUT, async {
-        if let Some(capacity) = probe("get_server_info")
-            .await
-            .and_then(|body| serde_json::from_slice::<PrefillCapacity>(&body).ok())
-            .and_then(|info| info.max_num_batched_tokens)
-            .filter(|&tokens| tokens > 0)
-        {
-            return Some(capacity);
-        }
-        let body = probe("server_info?config_format=json").await?;
-        serde_json::from_slice::<Value>(&body)
-            .ok()?
-            .pointer("/vllm_config/scheduler_config/max_num_batched_tokens")
-            .and_then(Value::as_u64)
-            .filter(|&tokens| tokens > 0)
-    })
-    .await
-    .ok()?
+    Ok(Some((status, headers, body).into_response()))
 }
+
+const BYPASS: &str = "vllm_router_pd_prefill_bypass_total";
+const SKIPPED: &str = "vllm_router_pd_prefill_bypass_skipped_total";
+const CAPACITY: &str = "vllm_router_pd_prefill_capacity_checks_total";
 
 impl RouterMetrics {
     fn pd_bypass(result: &'static str) -> metrics::Counter {
-        metrics::counter!("vllm_router_pd_prefill_bypass_total", "result" => result)
+        metrics::counter!(BYPASS, "result" => result)
     }
-
-    fn pd_bypass_skipped(reason: &'static str) -> metrics::Counter {
-        metrics::counter!("vllm_router_pd_prefill_bypass_skipped_total", "reason" => reason)
-    }
-
-    fn pd_prefill_capacity(available: bool) -> metrics::Counter {
-        metrics::counter!("vllm_router_pd_prefill_capacity_checks_total",
-            "available" => if available { "true" } else { "false" })
-    }
-
-    // Publish zeroes only for routers with bypass enabled.
     fn init_prefill_bypass() {
-        metrics::describe_counter!(
-            "vllm_router_pd_prefill_bypass_total",
-            "Direct Decode dispatches by result"
-        );
-        metrics::describe_counter!(
-            "vllm_router_pd_prefill_bypass_skipped_total",
-            "Prefill bypass skips by reason"
-        );
-        metrics::describe_counter!(
-            "vllm_router_pd_prefill_capacity_checks_total",
-            "Prefill capacity checks by budget availability"
-        );
+        metrics::describe_counter!(BYPASS, "Direct Decode dispatches by result");
+        metrics::describe_counter!(SKIPPED, "Prefill bypass skips by reason");
+        metrics::describe_counter!(CAPACITY, "Prefill capacity checks by budget availability");
         for result in ["accepted", "refused", "failed", "stream_failed"] {
             Self::pd_bypass(result).increment(0);
         }
@@ -908,415 +593,15 @@ impl RouterMetrics {
             "worker_changed",
             "admission",
         ] {
-            Self::pd_bypass_skipped(reason).increment(0);
+            metrics::counter!(SKIPPED, "reason" => reason).increment(0);
         }
-        for available in [false, true] {
-            Self::pd_prefill_capacity(available).increment(0);
+        for available in ["true", "false"] {
+            metrics::counter!(CAPACITY, "available" => available).increment(0);
         }
     }
 }
 
 fn skip_bypass(reason: &'static str) -> Option<Response> {
-    RouterMetrics::pd_bypass_skipped(reason).increment(1);
+    metrics::counter!(SKIPPED, "reason" => reason).increment(1);
     None
-}
-
-#[derive(Clone, Copy)]
-enum DecodeReservation {
-    Deferred,
-    Held,
-}
-
-impl DecodeReservation {
-    fn endpoint(self, endpoint: &PdEndpoint) -> Option<&PdEndpoint> {
-        matches!(self, Self::Held).then_some(endpoint)
-    }
-
-    fn is_idle(self, loads: &Loads, endpoint: &PdEndpoint) -> bool {
-        let load = loads
-            .get(&(Stage::Decode, endpoint.clone()))
-            .copied()
-            .unwrap_or_default();
-        // A held reservation is this request's own pending slot.
-        let own_pending = usize::from(matches!(self, Self::Held));
-        load.active_decode_requests == 0 && load.pending_decode_requests == own_pending
-    }
-}
-
-fn prefill_load_ratio(load: &PdLoadSample, own_tokens: Option<u64>, capacity: u64) -> Option<f64> {
-    // Only unknown work from other requests makes the load estimate unusable.
-    if load.unknown_prefill_requests != usize::from(own_tokens.is_none()) {
-        return None;
-    }
-    let tokens = load
-        .active_prefill_tokens
-        .checked_sub(own_tokens.unwrap_or(0))?;
-    Some(tokens as f64 / capacity as f64)
-}
-
-async fn prepare_estimate(
-    state: &PdKvState,
-    policy: &dyn LoadBalancingPolicy,
-    input: BeforePrefill<'_>,
-) -> Option<(PrefillEstimate, u64)> {
-    let BeforePrefill {
-        request,
-        path,
-        headers,
-        transport,
-        decode,
-        ..
-    } = input;
-    let worker = decode.as_ref();
-    let prompts = match transport {
-        Transport::Http => None,
-        Transport::Grpc { prompts, .. } => Some(prompts),
-    };
-    let worker_revision = state.local_prefill_revision(worker)?;
-    let policy = kv_aware_ops(policy)?;
-    let bases = vec![worker.base_url().to_owned()];
-    let verified = state.credit_by_base(&bases, request).await;
-    if verified.get(worker.base_url()) != Some(&true) {
-        return None;
-    }
-    let inputs = state.tokenize(bases, request, path, headers, prompts).await;
-    let prompts = &inputs.get(worker.base_url())?.as_ref().ok()?.prompts;
-    let [prompt] = prompts.as_ref() else {
-        return None;
-    };
-    let estimates =
-        policy.estimate_decode_work(&[(worker, prompts, true)], &mut PromptHashes::new());
-    let remaining_tokens = usize::try_from(estimates.first()?.additional_tokens?).ok()?;
-    Some((
-        PrefillEstimate {
-            prompt_tokens: prompt.len(),
-            remaining_tokens,
-        },
-        worker_revision,
-    ))
-}
-
-/// None is reserved for a typed refusal before generation.
-async fn local_http_response(
-    result: reqwest::Result<reqwest::Response>,
-    url: &str,
-    streaming: bool,
-    attempt: &PdAttempt,
-) -> Option<Response> {
-    let result = async {
-        let response = result?;
-        let status = response.status();
-        if http_rejected(status, response.headers()) {
-            return Ok(None);
-        }
-        let mut headers = header_utils::preserve_response_headers(response.headers());
-        headers.remove(ERROR_HEADER);
-        headers.remove(http::header::CONTENT_LENGTH);
-        let body = if streaming {
-            Body::from_stream(response.bytes_stream())
-        } else {
-            match read_response_body(response, PD_BUFFERED_BODY_LIMIT_BYTES).await? {
-                ResponseBody::Buffered(bytes) => {
-                    attempt.finish_decode();
-                    Body::from(bytes)
-                }
-                ResponseBody::Passthrough(body) => body,
-            }
-        };
-        Ok::<_, reqwest::Error>(Some(
-            response_with_body(status, &headers, body)
-                .unwrap_or_else(|error| (StatusCode::BAD_GATEWAY, error).into_response()),
-        ))
-    }
-    .await;
-    match result {
-        Ok(response) => response,
-        Err(error) => {
-            attempt.finish_decode();
-            let status = if error.is_timeout() {
-                StatusCode::GATEWAY_TIMEOUT
-            } else {
-                StatusCode::BAD_GATEWAY
-            };
-            Some(
-                (
-                    status,
-                    format!("Decode request failed to {url}: {}", error_chain(&error)),
-                )
-                    .into_response(),
-            )
-        }
-    }
-}
-
-#[cfg(all(test, feature = "cpu", feature = "ready"))]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
-    use super::*;
-    use crate::core::{BasicWorker, WorkerType};
-    use PdPrefillBypassPolicy::{BusyPrefill, ShortSuffix, ShortSuffixOrBusyPrefill};
-
-    #[test]
-    fn capacity_sample_cannot_follow_a_replacement_at_the_same_address() {
-        let registry = WorkerRegistry::new();
-        let services = ServiceRegistry::new();
-        let base = "http://prefill:8000";
-        for discovery in [None, Some(&services)] {
-            let register = || {
-                let worker = BasicWorker::new(
-                    base.into(),
-                    WorkerType::Prefill {
-                        bootstrap_port: None,
-                    },
-                );
-                let worker: Arc<dyn Worker> = Arc::new(worker);
-                if let Some(services) = discovery {
-                    services.register_service(base.into(), String::new(), ServiceType::Prefill);
-                } else {
-                    registry.register(worker.clone());
-                }
-                worker
-            };
-            let sample = || PrefillCapacitySample {
-                capacity: Some((32, Instant::now())),
-                registrations: capacity_targets(&registry, discovery).remove(base).unwrap(),
-            };
-            let first = register();
-            let old = sample();
-            assert!(old.is_current(first.as_ref(), &registry));
-            let replacement = register();
-            assert!(!old.is_current(first.as_ref(), &registry));
-            assert!(!old.is_current(replacement.as_ref(), &registry));
-            assert!(sample().is_current(replacement.as_ref(), &registry));
-        }
-    }
-
-    #[tokio::test]
-    async fn server_info_reads_prefill_batch_budget() {
-        use axum::{body::Bytes, routing::get, Json, Router};
-        use std::convert::Infallible;
-
-        const NATIVE_INFO: &[u8] =
-            br#"{"vllm_config":{"scheduler_config":{"max_num_batched_tokens":8192}}}"#;
-        let app = Router::new()
-            .route(
-                "/primary/get_server_info",
-                get(|| async { Json(serde_json::json!({ "max_batched_tokens": 4096 })) }),
-            )
-            .route(
-                "/fallback/server_info",
-                get(|| async { Bytes::from_static(NATIVE_INFO) }),
-            )
-            .route(
-                "/oversized/get_server_info",
-                get(|| async {
-                    let mut body = br#"{"max_batched_tokens":4096}"#.to_vec();
-                    body.resize(PREFILL_CAPACITY_BODY_LIMIT_BYTES + 1, b' ');
-                    body
-                }),
-            )
-            .route(
-                "/chunked/server_info",
-                get(|| async {
-                    Body::from_stream(stream::iter([
-                        Ok::<_, Infallible>(Bytes::from_static(NATIVE_INFO)),
-                        Ok(Bytes::from(vec![b' '; PREFILL_CAPACITY_BODY_LIMIT_BYTES])),
-                    ]))
-                }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = reqwest::Client::new();
-        for (worker, budget) in [
-            ("primary", Some(4096)),
-            ("fallback", Some(8192)),
-            ("oversized", None),
-            ("chunked", None),
-        ] {
-            let capacity =
-                query_prefill_capacity(&format!("{base}/{worker}"), |url| client.get(url)).await;
-            assert_eq!(capacity, budget, "{worker}");
-        }
-        server.abort();
-    }
-
-    #[test]
-    fn bypass_requires_opt_in_and_valid_thresholds() {
-        let mut config = PdPrefillBypassConfig {
-            max_tokens: 512,
-            ..Default::default()
-        };
-        assert!(PrefillBypass::from_config(config).unwrap().is_none());
-        for policy in [BusyPrefill, ShortSuffixOrBusyPrefill] {
-            config.policy = Some(policy);
-            assert!(PrefillBypass::from_config(config)
-                .unwrap_err()
-                .contains("--pd-bypass-p-busy-ratio"));
-        }
-        for (tokens, ratio, busy, valid) in [
-            (2, 0.7, 0.8, true),
-            (1, 0.7, 0.8, false),
-            (2, 0.0, 0.8, false),
-            (2, 0.7, -0.1, false),
-            (2, 0.7, f64::INFINITY, false),
-        ] {
-            config.max_tokens = tokens;
-            config.max_ratio = ratio;
-            config.p_busy_token_ratio = Some(busy);
-            assert_eq!(PrefillBypass::from_config(config).is_ok(), valid);
-        }
-    }
-
-    #[test]
-    fn bypass_requires_native_nixl_pd_and_kv_aware_decode() {
-        let config = PdPrefillBypassConfig {
-            policy: Some(ShortSuffix),
-            ..Default::default()
-        };
-        let check = |router: &RouterConfig| prepare_prefill_bypass(config, router);
-        assert!(check(&RouterConfig::default()).is_err());
-        let router = RouterConfig {
-            mode: RoutingMode::VllmPrefillDecode {
-                prefill_urls: vec![],
-                decode_urls: vec![],
-                prefill_policy: None,
-                decode_policy: None,
-                discovery_address: Some("127.0.0.1:*".into()),
-            },
-            policy: serde_json::from_value(serde_json::json!({"type":"kv_aware"})).unwrap(),
-            ..Default::default()
-        };
-        assert!(check(&router).unwrap().is_some());
-        let rejects = |change: fn(&mut RouterConfig)| {
-            let mut invalid = router.clone();
-            change(&mut invalid);
-            assert!(check(&invalid).is_err());
-        };
-        rejects(|r| r.enable_igw = true);
-        rejects(|r| r.kv_connector = KvConnector::Mooncake);
-        rejects(|r| r.policy = PolicyConfig::RoundRobin);
-        rejects(|r| {
-            r.epd = Some(crate::config::EpdConfig {
-                encoder_urls: vec!["http://encoder".into()],
-                consumer_zmq_addrs: HashMap::new(),
-            })
-        });
-    }
-
-    #[test]
-    fn policy_respects_ratio_load_and_hard_limit() {
-        for (policy, prompt_tokens, remaining_tokens, load, limit) in [
-            // 0.017 * 3000 rounds above 51, but the threshold is exclusive.
-            (ShortSuffix, 3000, 50, None, Some(50)),
-            (ShortSuffix, 3000, 51, Some(0.9), None),
-            (BusyPrefill, 33, 32, None, None),
-            (BusyPrefill, 33, 32, Some(0.8), None),
-            (BusyPrefill, 33, 32, Some(0.9), Some(32)),
-            (BusyPrefill, 33, 33, Some(0.9), None),
-            (ShortSuffixOrBusyPrefill, 400, 6, None, Some(6)),
-            (ShortSuffixOrBusyPrefill, 400, 255, Some(0.9), Some(255)),
-            (ShortSuffixOrBusyPrefill, 400, 256, Some(0.9), None),
-        ] {
-            let bypass = PrefillBypass::from_config(PdPrefillBypassConfig {
-                policy: Some(policy),
-                max_tokens: 256,
-                max_ratio: 0.017,
-                p_busy_token_ratio: Some(0.8),
-            })
-            .unwrap()
-            .unwrap();
-            let estimate = PrefillEstimate {
-                prompt_tokens,
-                remaining_tokens,
-            };
-            assert_eq!(
-                bypass.dispatch_limit(estimate, load),
-                limit,
-                "{policy:?} {remaining_tokens}/{prompt_tokens} {load:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn bypass_only_accepts_single_text_requests_without_handoff() {
-        use serde_json::json;
-        assert!(eligible_request(
-            "/v1/completions",
-            &json!({"prompt":[1,2,3]})
-        ));
-        for request in [
-            json!({"prompt":"text","n":2}),
-            json!({"prompt":"text","n":1.0}),
-            json!({"prompt":"text","best_of":0}),
-            json!({"prompt":"text","use_beam_search":1}),
-            json!({"prompt":"text","extra_body":{"sampling_params":{"n":2}}}),
-            json!({"prompt":"text","suffix":"tail"}),
-            json!({"prompt":"text","truncate_prompt_tokens":1}),
-            json!({"prompt":"text","echo":true}),
-            json!({"prompt":"text","logprobs":0}),
-            json!({"prompt":["a","b"]}),
-            json!({"prompt":"text","kv_transfer_params":{}}),
-            json!({"prompt":"text","prompt_embeds":[]}),
-        ] {
-            assert!(!eligible_request("/v1/completions", &request));
-        }
-        assert!(eligible_request(
-            "/v1/completions",
-            &json!({"prompt":"text","echo":false,"logprobs":null})
-        ));
-        for request in [
-            json!({"messages":[{"content":[]}]}),
-            json!({"messages":[{"content":[{"type":"image_url"}]}]}),
-            json!({"messages":[{"content":"text"}],"logprobs":true}),
-            json!({"messages":[{"content":"text"}],"top_logprobs":1}),
-            json!({"messages":[{"role":"assistant","content":"text","tool_calls":[{"id":"call"}]}]}),
-        ] {
-            assert!(!eligible_request("/v1/chat/completions", &request));
-        }
-    }
-
-    #[test]
-    fn only_our_own_decode_reservation_is_idle() {
-        let endpoint = PdEndpoint {
-            http_url: "D".into(),
-            dp_rank: None,
-        };
-        for (pending, active, deferred, held) in [
-            (0, 0, true, false),
-            (1, 0, false, true),
-            (2, 0, false, false),
-            (0, 1, false, false),
-            (1, 1, false, false),
-        ] {
-            let sample = PdLoadSample {
-                pending_decode_requests: pending,
-                active_decode_requests: active,
-                ..Default::default()
-            };
-            let loads = Loads::from([((Stage::Decode, endpoint.clone()), sample)]);
-            assert_eq!(
-                DecodeReservation::Deferred.is_idle(&loads, &endpoint),
-                deferred
-            );
-            assert_eq!(DecodeReservation::Held.is_idle(&loads, &endpoint), held);
-        }
-    }
-
-    #[test]
-    fn token_ratio_uses_only_known_work_from_other_prefills() {
-        for (charged, unknown, own, ratio) in [
-            (11, 0, Some(9), Some(0.2)),
-            (18, 0, Some(9), Some(0.9)),
-            (18, 1, Some(9), None),
-            (9, 1, None, Some(0.9)),
-        ] {
-            let sample = PdLoadSample {
-                active_prefill_tokens: charged,
-                unknown_prefill_requests: unknown,
-                ..Default::default()
-            };
-            assert_eq!(prefill_load_ratio(&sample, own, 10), ratio);
-        }
-    }
 }

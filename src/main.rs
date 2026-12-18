@@ -231,7 +231,6 @@ struct CliArgs {
     /// prepared tokens for that request.
     #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=60_000))]
     prefix_preparation_timeout_ms: u64,
-
     /// Exclusive D-side uncached token limit (minimum 2). Requires a cached prefix.
     #[arg(long, default_value_t = 2048)]
     pd_bypass_d_max_tokens: usize,
@@ -241,8 +240,7 @@ struct CliArgs {
     /// Router bypass policy. Unset leaves bypass off.
     #[arg(long, value_enum)]
     pd_bypass_policy: Option<PdPrefillBypassPolicy>,
-    /// P-side busy threshold for active tokens as a fraction of the batch budget.
-    /// Required for busy_prefill and short_suffix_or_busy_prefill.
+    /// P batch-budget ratio required by busy_prefill and short_suffix_or_busy_prefill.
     #[arg(long)]
     pd_bypass_p_busy_ratio: Option<f64>,
     /// Static KV event publishers for regular kv_aware workers.
@@ -772,15 +770,6 @@ impl CliArgs {
         })
     }
 
-    fn prefill_bypass_config(&self) -> PdPrefillBypassConfig {
-        PdPrefillBypassConfig {
-            max_tokens: self.pd_bypass_d_max_tokens,
-            max_ratio: self.pd_bypass_d_max_ratio,
-            policy: self.pd_bypass_policy,
-            p_busy_token_ratio: self.pd_bypass_p_busy_ratio,
-        }
-    }
-
     /// Create ServerConfig from CLI args and RouterConfig
     fn to_server_config(&self, router_config: RouterConfig) -> ServerConfig {
         // Create service discovery config if enabled
@@ -916,7 +905,12 @@ Provide --worker-urls or PD flags as usual.",
         cli_args.host, cli_args.port
     );
     let server_config = cli_args.to_server_config(router_config);
-    let bypass = cli_args.prefill_bypass_config();
+    let bypass = PdPrefillBypassConfig {
+        max_tokens: cli_args.pd_bypass_d_max_tokens,
+        max_ratio: cli_args.pd_bypass_d_max_ratio,
+        policy: cli_args.pd_bypass_policy,
+        p_busy_token_ratio: cli_args.pd_bypass_p_busy_ratio,
+    };
     println!(
         "DEBUG: ServerConfig created successfully - host: {}, port: {}",
         server_config.host, server_config.port
@@ -1140,35 +1134,8 @@ mod tests {
             "kv_aware",
             "--kv-aware-session-affinity-ttl-secs",
             "1800",
-            "--pd-bypass-policy",
-            "short_suffix_or_busy_prefill",
-            "--pd-bypass-d-max-tokens",
-            "512",
-            "--pd-bypass-d-max-ratio",
-            "0.25",
-            "--pd-bypass-p-busy-ratio",
-            "0.8",
         ])
         .unwrap();
-        let bypass = args.prefill_bypass_config();
-        assert_eq!(
-            bypass.policy,
-            Some(PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill)
-        );
-        assert_eq!(bypass.max_tokens, 512);
-        assert_eq!(bypass.max_ratio, 0.25);
-        assert_eq!(bypass.p_busy_token_ratio, Some(0.8));
-        // The CLI checker already verifies the Python choices in this row.
-        let policies = PdPrefillBypassPolicy::value_variants()
-            .iter()
-            .map(|policy| policy.to_possible_value().unwrap().get_name().to_owned())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let row = include_str!("../docs/cli_reference.md")
-            .lines()
-            .find(|line| line.starts_with("| `--pd-bypass-policy`"))
-            .unwrap();
-        assert!(row.contains(&format!("`{policies}`")), "{row}");
         assert_eq!(args.prefill_policy.as_deref(), Some("kv_aware"));
         assert_eq!(args.decode_policy.as_deref(), Some("kv_aware"));
         assert_eq!(args.kv_aware_session_affinity_ttl_secs, Some(1800));

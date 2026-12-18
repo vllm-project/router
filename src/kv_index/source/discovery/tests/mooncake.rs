@@ -151,7 +151,7 @@ async fn mooncake_pool_access_comes_only_from_the_matching_operator_layout() {
             },
         )])),
         Ok(Some("model".into())),
-        Ok(Some(report.clone())),
+        Ok(Some((report.clone(), false))),
     );
     assert_eq!(
         supervisor.install_worker(worker, discovery).unwrap().ranks,
@@ -233,7 +233,7 @@ async fn assert_reported_mooncake_pool(worker_url: &str, layout_model: &str) {
         }),
         Ok(sources),
         Ok(Some("model".into())),
-        Ok(Some(report)),
+        Ok(Some((report, false))),
     );
     let installed = supervisor.install_worker(worker_url, discovery).unwrap();
     assert_eq!(&*installed.cache_key.unwrap().model, "model");

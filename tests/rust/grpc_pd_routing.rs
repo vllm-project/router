@@ -960,10 +960,32 @@ async fn check_grpc_bypass_refusals(
         "x-vllm-error-code",
         "local_prefill_limit_exceeded".parse().unwrap(),
     );
-    for reply in [Err(refusal.clone()), Ok(vec![Err(refusal.clone())])] {
+    let mut request = chat(true);
+    request.model = Some("mock-model".into());
+    let worker = &router.worker_registry().get_decode_workers()[0];
+    let p = prefill.captured().len();
+    let response = router.route_chat(None, &request, None).await;
+    assert!(response.status().is_success());
+    assert_eq!(prefill.captured().len(), p);
+    assert_eq!(worker.load(), 1);
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(worker.load(), 0);
+
+    for (stream, reply) in [
+        (false, Err(refusal.clone())),
+        (true, Err(refusal.clone())),
+        (false, Ok(vec![Err(refusal.clone())])),
+    ] {
         let (p, d) = (prefill.captured().len(), decode.captured().len());
         *decode.state.next_generate.lock().unwrap() = Some(reply);
-        send_chat_ok(router).await;
+        request.stream = stream;
+        let response = router.route_chat(None, &request, None).await;
+        assert!(response.status().is_success());
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert_eq!(prefill.captured().len(), p + 1);
         let calls = decode.captured();
         assert_eq!(calls.len(), d + 2);
@@ -972,8 +994,6 @@ async fn check_grpc_bypass_refusals(
     }
 
     let (p, d) = (prefill.captured().len(), decode.captured().len());
-    let mut request = chat(false);
-    request.model = Some("mock-model".into());
     let prompt_info = GenerateResponse {
         prompt_info: Some(Default::default()),
         ..Default::default()

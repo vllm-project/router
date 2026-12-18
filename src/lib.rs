@@ -26,6 +26,7 @@ pub mod tokenizer;
 pub mod tree;
 pub mod wasm_middleware;
 use crate::metrics::PrometheusConfig;
+use crate::routers::http::vllm_pd_router::PdPrefillBypassConfig;
 
 #[pyclass(eq)]
 #[derive(Clone, PartialEq, Debug)]
@@ -55,7 +56,7 @@ struct Router {
     session_affinity: config::SessionAffinityMode,
     session_affinity_ttl_secs: u64,
     prefix_preparation_timeout_ms: u64,
-    pd_prefill_bypass: routers::http::vllm_pd_router::PdPrefillBypassConfig,
+    pd_prefill_bypass: PdPrefillBypassConfig,
     pd_kv_events: Vec<String>,
     kv_event_source: Vec<String>,
     kv_event_replay_source: Vec<String>,
@@ -519,7 +520,7 @@ impl Router {
         sse_forward_stall_timeout_secs: u64,
         pd_bypass_d_max_tokens: Option<usize>,
         pd_bypass_d_max_ratio: f64,
-        pd_bypass_policy: Option<String>,
+        pd_bypass_policy: Option<&str>,
         pd_bypass_p_busy_ratio: Option<f64>,
     ) -> PyResult<Self> {
         let session_affinity = match session_affinity.as_str() {
@@ -559,13 +560,11 @@ impl Router {
             session_affinity,
             session_affinity_ttl_secs,
             prefix_preparation_timeout_ms,
-            pd_prefill_bypass: routers::http::vllm_pd_router::PdPrefillBypassConfig {
-                max_tokens: pd_bypass_d_max_tokens.unwrap_or_else(|| {
-                    routers::http::vllm_pd_router::PdPrefillBypassConfig::default().max_tokens
-                }),
+            pd_prefill_bypass: PdPrefillBypassConfig {
+                max_tokens: pd_bypass_d_max_tokens
+                    .unwrap_or(PdPrefillBypassConfig::default().max_tokens),
                 max_ratio: pd_bypass_d_max_ratio,
                 policy: pd_bypass_policy
-                    .as_deref()
                     .map(|policy| clap::ValueEnum::from_str(policy, false))
                     .transpose()
                     .map_err(pyo3::exceptions::PyValueError::new_err)?,

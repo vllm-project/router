@@ -1,7 +1,6 @@
 import argparse
 import dataclasses
 import logging
-import math
 from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -118,8 +117,6 @@ class RouterArgs:
     mooncake_store_events: Optional[str] = None
     # Maximum wait for a frame to enter the Rust router's downstream SSE queue.
     sse_forward_stall_timeout_secs: int = 120
-
-    # Prefill bypass configuration
     pd_bypass_d_max_tokens: Optional[int] = 2048
     pd_bypass_d_max_ratio: float = 0.7
     pd_bypass_policy: Optional[str] = None
@@ -270,15 +267,12 @@ class RouterArgs:
         parser.add_argument(
             f"--{prefix}pd-bypass-policy",
             choices=("short_suffix", "busy_prefill", "short_suffix_or_busy_prefill"),
-            default=RouterArgs.pd_bypass_policy,
             help="Router bypass policy. Unset leaves bypass off.",
         )
         parser.add_argument(
             f"--{prefix}pd-bypass-p-busy-ratio",
             type=float,
-            default=RouterArgs.pd_bypass_p_busy_ratio,
-            help="P-side active token threshold as a fraction of the batch budget. "
-            "Required for busy_prefill and short_suffix_or_busy_prefill.",
+            help="P batch-budget ratio required by busy_prefill and short_suffix_or_busy_prefill.",
         )
         parser.add_argument(
             f"--{prefix}kv-aware-session-affinity-ttl-secs",
@@ -773,13 +767,9 @@ class RouterArgs:
                 raise ValueError("--pd-bypass-d-max-ratio must be in (0, 1]")
             ratio = self.pd_bypass_p_busy_ratio
             if ratio is None and self.pd_bypass_policy != "short_suffix":
-                raise ValueError(
-                    f"{self.pd_bypass_policy} requires --pd-bypass-p-busy-ratio"
-                )
-            if ratio is not None and (not math.isfinite(ratio) or ratio < 0):
-                raise ValueError(
-                    "--pd-bypass-p-busy-ratio must be finite and non-negative"
-                )
+                raise ValueError("Load-based bypass requires --pd-bypass-p-busy-ratio")
+            if ratio is not None and not 0 <= ratio < float("inf"):
+                raise ValueError("--pd-bypass-p-busy-ratio must be finite and >= 0")
 
         if not 1 <= self.listen_backlog <= 2**31 - 1:
             raise ValueError("listen_backlog must be between 1 and 2147483647")

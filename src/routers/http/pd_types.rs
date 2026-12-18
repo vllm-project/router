@@ -743,13 +743,8 @@ impl PdAttempt {
         check: impl FnOnce(&Loads) -> bool,
     ) -> bool {
         let state = self.0.state.lock();
-        let expected = if reserved.is_some() {
-            DecodeState::Pending
-        } else {
-            DecodeState::Unbound
-        };
         state.prefill
-            && state.decode == expected
+            && matches!(state.decode, DecodeState::Pending | DecodeState::Unbound)
             && state.decode_endpoint.as_ref() == reserved
             && check(&self.0.loads.lock())
     }

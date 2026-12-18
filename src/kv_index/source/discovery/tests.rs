@@ -568,7 +568,7 @@ async fn initially_hash_rejected_grpc_worker_readmits_with_a_new_instance() {
             Ok(info),
             Ok(sources.clone()),
             Ok(Some("model".into())),
-            Ok(Some(layout)),
+            Ok(Some((layout, false))),
         );
         worker.native_startup = Some(StartupHashReport {
             instance_id: id.into(),
@@ -2822,6 +2822,8 @@ fn descriptor_refresh_covers_identity_changes_and_failure_threshold() {
         lifecycle.observe_descriptor(Some(&mut probe("initial"))),
         SourceAction::Rebuild
     );
+    let late_probe = lifecycle.observe_layout(&StaticHybridMatch::Matches);
+    assert_eq!(late_probe, SourceAction::Stop);
 }
 
 #[tokio::test]

@@ -192,11 +192,8 @@ impl PdKvState {
         });
     }
 
-    pub(super) fn track_discovered_decodes(
-        &self,
-        snapshot: impl Fn(&mut DiscoveryHandles) -> Vec<Arc<dyn Worker>> + Send + Sync + 'static,
-    ) {
-        self.discovered_decodes.get_or_init(|| Box::new(snapshot));
+    pub(super) fn track_discovered_decodes(&self, snapshot: Box<DiscoveredDecodes>) {
+        self.discovered_decodes.get_or_init(|| snapshot);
     }
 
     async fn bind_refresh(&self) {
@@ -206,26 +203,26 @@ impl PdKvState {
         let prefill_policy = self.prefill_policy.as_deref().and_then(kv_aware_ops);
         let decode_policy = self.decode_policy.as_deref().and_then(kv_aware_ops);
         let prefill = registry.get_prefill_workers();
-        let mut discovered = HashMap::new();
-        let decode = match self.discovered_decodes.get() {
-            Some(snapshot) => snapshot(&mut discovered),
-            None => registry.get_decode_workers(),
-        };
-        let pools = [
+        let decode = registry.get_decode_workers();
+        self.bind_pools([
             (prefill.as_slice(), prefill_policy),
             (decode.as_slice(), decode_policy),
-        ];
-        self.bind_pools(pools, discovered).await;
+        ])
+        .await;
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
     #[cfg_attr(coverage_nightly, coverage(off))]
     async fn bind(&self, workers: &[Arc<dyn Worker>], policy: &dyn KvAwareOps) {
-        self.bind_pools([(workers, Some(policy)), (&[], None)], HashMap::new())
+        self.bind_pools([(workers, Some(policy)), (&[], None)])
             .await;
     }
 
-    async fn bind_pools(&self, pools: [StagePool<'_>; 2], discovered: DiscoveryHandles) {
+    async fn bind_pools(&self, pools: [StagePool<'_>; 2]) {
+        let mut discovered = HashMap::new();
+        let decode = self.discovered_decodes.get().map(|f| f(&mut discovered));
+        let workers = decode.as_deref().unwrap_or(pools[1].0);
+        let pools = [pools[0], (workers, pools[1].1)];
         let bases: HashSet<String> = pools
             .iter()
             .filter(|(_, policy)| policy.is_some())
@@ -242,11 +239,13 @@ impl PdKvState {
         } else {
             bases.clone()
         };
-        // An expired registration invalidates the base even if its URL is reused.
-        let expired = |handle: &Weak<[u8]>| handle.strong_count() == 0;
-        if !discovered.is_empty() {
+        let same_registration = |url: &str, old: &TargetRegistration| {
+            let pair = old.discovery.as_ref().zip(discovered.get(url));
+            pair.is_some_and(|(a, b)| a.ptr_eq(b) && a.strong_count() > 0)
+        };
+        if decode.is_some() {
             for (url, old) in self.targets.lock().await.iter() {
-                if old.discovery.as_ref().is_some_and(expired) {
+                if old.decode && !same_registration(url, old) {
                     self.supervisor.on_worker_removed(split_worker_rank(url).0);
                 }
             }
@@ -260,7 +259,7 @@ impl PdKvState {
         // A source probe may outlive the worker it started for.
         let is_current = |worker: &Arc<dyn Worker>| {
             if let Some(handle) = discovered.get(worker.url()) {
-                let live = !expired(handle);
+                let live = handle.strong_count() > 0;
                 if !live {
                     self.supervisor.on_worker_removed(worker.base_url());
                 }
@@ -275,9 +274,9 @@ impl PdKvState {
         targets.retain(|url, target| {
             let (workers, policy) = pools[usize::from(target.decode)];
             if let Some(policy) = policy {
-                let still_registered = match (&target.discovery, &self.registry) {
-                    (Some(handle), _) => !expired(handle),
-                    (None, Some(registry)) => registry.get_by_url(url).is_some_and(|worker| {
+                let still_registered = match &self.registry {
+                    _ if target.decode && decode.is_some() => same_registration(url, target),
+                    Some(registry) => registry.get_by_url(url).is_some_and(|worker| {
                         if target.decode {
                             worker.worker_type() == crate::core::WorkerType::Decode
                         } else {
@@ -287,7 +286,7 @@ impl PdKvState {
                             )
                         }
                     }),
-                    (None, None) => workers.iter().any(|worker| worker.url() == url),
+                    None => workers.iter().any(|worker| worker.url() == url),
                 };
                 if still_registered {
                     return true;
@@ -364,11 +363,7 @@ impl PdKvState {
         }
     }
 
-    pub(super) async fn credit_by_base(
-        &self,
-        bases: &[String],
-        request: &Value,
-    ) -> HashMap<String, bool> {
+    pub async fn credit_by_base(&self, bases: &[String], request: &Value) -> HashMap<String, bool> {
         #[cfg(all(test, feature = "cpu", feature = "ready"))]
         let _wait = self.credit_gate.lock().await;
         self.supervisor
@@ -586,9 +581,8 @@ impl PdKvState {
 
     pub(super) fn local_prefill_revision(&self, worker: &dyn Worker) -> Option<u64> {
         let rank = u32::try_from(worker.dp_rank().unwrap_or(0)).ok()?;
-        let revision = self
-            .supervisor
-            .local_prefill_revision(worker.base_url(), rank)?;
+        let base = worker.base_url();
+        let revision = self.supervisor.local_prefill_revision(base, rank)?;
         if self.discovered_decodes.get().is_some() {
             let targets = self.targets.try_lock().ok()?;
             let target = targets.get(worker.url())?;
