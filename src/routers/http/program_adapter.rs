@@ -275,10 +275,8 @@ impl SseUsageStripper {
 /// The joined `data:` payload of one SSE event is an Anthropic `message_stop`.
 /// The caller also requires the event to be named `message_stop`.
 fn is_message_stop(data: &[u8]) -> bool {
-    let data = data.trim_ascii();
-    data.windows(12).any(|window| window == b"message_stop")
-        && serde_json::from_slice::<Value>(data)
-            .is_ok_and(|value| value.get("type").and_then(Value::as_str) == Some("message_stop"))
+    serde_json::from_slice::<Value>(data.trim_ascii())
+        .is_ok_and(|value| value.get("type").and_then(Value::as_str) == Some("message_stop"))
 }
 
 fn sse_data(line: &[u8]) -> Option<&[u8]> {
@@ -836,6 +834,18 @@ mod tests {
         completion.observe_sse_chunk(
             b"event: message_stop\ndata: {\ndata: \"type\": \"message_stop\"\ndata: }\n\n",
         );
+        completion.finish_http_stream(true, StreamEnd::AnthropicMessageStop);
+        assert!(completion.finished_success());
+    }
+
+    #[tokio::test]
+    async fn anthropic_escaped_message_stop_type_completes_the_round() {
+        let (_, completion) = settlement_fixture("escaped anthropic stop").await;
+        completion.observe_sse_chunk(
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n",
+        );
+        completion
+            .observe_sse_chunk(b"event: message_stop\ndata: {\"type\":\"\\u006dessage_stop\"}\n\n");
         completion.finish_http_stream(true, StreamEnd::AnthropicMessageStop);
         assert!(completion.finished_success());
     }

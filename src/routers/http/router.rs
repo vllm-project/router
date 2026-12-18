@@ -10373,6 +10373,7 @@ mod tests {
                     load: RequestLoadGuard::new(Some(worker.worker.clone()), None),
                     prepared: None,
                     request_body: None,
+                    worker_key_overrides_auth: false,
                 },
                 None,
             )
@@ -10525,6 +10526,7 @@ mod tests {
                         load: RequestLoadGuard::new(Some(worker.clone()), None),
                         prepared: None,
                         request_body: None,
+                        worker_key_overrides_auth: false,
                     },
                     None,
                 )
