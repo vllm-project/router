@@ -4,7 +4,7 @@
 
 ## Deploy a pool
 
-Create the `inference` namespace, apply [rbac.yaml](https://www.google.com/search?q=rbac.yaml), and set `spec.template.spec.serviceAccountName: router` on your Router Deployment. The sample `Role` only grants `list` and `watch` on Pods in that namespace. Keep `--service-discovery-namespace` set—omitting it watches all namespaces and requires cluster-wide RBAC. Because the router trusts Pod labels and connects directly to Pod IPs, restrict who can create or relabel Pods in that namespace.
+Create the `inference` namespace, apply [rbac.yaml](rbac.yaml), and set `spec.template.spec.serviceAccountName: router` on your Router Deployment. The sample `Role` only grants `list` and `watch` on Pods in that namespace. Keep `--service-discovery-namespace` set—omitting it watches all namespaces and requires cluster-wide RBAC. Because the router trusts Pod labels and connects directly to Pod IPs, restrict who can create or relabel Pods in that namespace.
 
 On each **worker** Deployment's Pod template, assign a distinct `role` label, make sure the readiness probe reflects whether the engine can actually serve that role, and allow traffic from the router to the container port:
 
@@ -43,7 +43,7 @@ vllm-router --vllm-pd-disaggregation --service-discovery \
 
 A non-empty selector requires all of its `key=value` pairs to match, while an empty selector matches nothing. Regular mode only evaluates `--selector`, and P/D mode only evaluates `--prefill-selector` and `--decode-selector`. The label names above are examples—here `pool=chat` groups compatible engines and `role` identifies their serving role.
 
-Pod discovery does not have an encode selector. Give encoder Pods a distinct label such as `role=encode` so they stay outside all three selectors (a broad selector like `app=vllm` alone would accidentally pick up encoders). For separate E/P/D serving, use the native router's [static E/P/D setup](https://www.google.com/search?q=..%2Fepd.md%23separate-prefill-and-decode) with static `--prefill` / `--decode` URLs and `encoder_urls` in `--epd-config` instead of the discovery flags above.
+Pod discovery does not have an encode selector. Give encoder Pods a distinct label such as `role=encode` so they stay outside all three selectors (a broad selector like `app=vllm` alone would accidentally pick up encoders). For separate E/P/D serving, use the native router's [static E/P/D setup](../epd.md#separate-prefill-and-decode) with static `--prefill` / `--decode` URLs and `encoder_urls` in `--epd-config` instead of the discovery flags above.
 
 ## Identity and registration
 
