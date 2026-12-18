@@ -387,7 +387,8 @@ impl PdLoadManager {
             prefill_tokens: selection.prefill.new_prefill_tokens,
             decode_prompt_tokens: prompt,
             state: Mutex::new(AttemptState {
-                draining: None,
+                draining_prefill: false,
+                draining_decode: false,
                 prefill: true,
                 decode: decode_state,
                 decode_endpoint,
@@ -487,7 +488,8 @@ impl PdLoadManager {
             // attempt.
             decode_prompt_tokens: None,
             state: Mutex::new(AttemptState {
-                draining: None,
+                draining_prefill: false,
+                draining_decode: false,
                 prefill: true,
                 decode: DecodeState::Pending,
                 decode_endpoint: Some(decode),
@@ -511,7 +513,8 @@ enum DecodeState {
 
 #[derive(Debug)]
 struct AttemptState {
-    draining: Option<Stage>,
+    draining_prefill: bool,
+    draining_decode: bool,
     prefill: bool,
     decode: DecodeState,
     /// Committed decode endpoint; `None` while the commitment is deferred.
@@ -741,13 +744,16 @@ impl PdAttempt {
     pub fn finish_decode(&self) {
         self.0.finish_decode();
     }
-    /// A failed response no longer owns the peer still running on the client.
-    pub(super) fn drain_peer(
+    /// Keep each leg charged until its own cleanup finishes.
+    pub(super) fn drain_leg(
         &self,
         stage: Stage,
         pending: impl std::future::Future + Send + 'static,
     ) {
-        self.0.state.lock().draining = Some(stage);
+        match stage {
+            Stage::Prefill => self.0.state.lock().draining_prefill = true,
+            Stage::Decode => self.0.state.lock().draining_decode = true,
+        }
         let attempt = self.clone();
         tokio::spawn(async move {
             drop(pending.await);
@@ -759,11 +765,14 @@ impl PdAttempt {
     }
 
     pub fn release(&self) {
-        let draining = self.0.state.lock().draining;
-        if draining != Some(Stage::Prefill) {
+        let (prefill, decode) = {
+            let state = self.0.state.lock();
+            (state.draining_prefill, state.draining_decode)
+        };
+        if !prefill {
             self.finish_prefill();
         }
-        if draining != Some(Stage::Decode) {
+        if !decode {
             self.finish_decode();
         }
     }
@@ -771,7 +780,7 @@ impl PdAttempt {
     pub fn track_response(self, response: axum::response::Response) -> axum::response::Response {
         let track_decode = {
             let state = self.0.state.lock();
-            state.decode == DecodeState::Active && state.draining != Some(Stage::Decode)
+            state.decode == DecodeState::Active && !state.draining_decode
         };
         if !track_decode {
             self.release();
