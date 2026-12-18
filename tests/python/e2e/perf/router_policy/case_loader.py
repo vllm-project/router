@@ -292,7 +292,8 @@ def resolve_runtime(case: dict[str, Any]) -> dict[str, Any]:
     )
 
     rt["router_binary"] = _ROUTER_BIN
-    rt["vllm_rs"] = _vllm_rs_bin()
+    protocol = (case.get("workers") or {}).get("protocol", "grpc")
+    rt["vllm_rs"] = _vllm_rs_bin() if protocol == "grpc" else ""
 
     for key in _PATH_KEYS:
         val = str(rt.get(key, "") or "").strip()
@@ -393,17 +394,24 @@ def load_router_policy_case(
     elif int(concurrency) not in levels:
         raise RuntimeError(f"{case_file}: concurrency {concurrency} not in {levels}")
     raw = case_at_concurrency(raw, int(concurrency))
-    runtime = resolve_runtime(raw)
     bench = raw.get("benchmark_params") or {}
     workers = raw.get("workers") or {}
     router = dict(raw.get("router_params") or {})
     case_id = str(raw["id"])
     policy = str(router.get("policy") or raw.get("router_policy") or raw["scenario"])
-    replay_path = str(runtime.get("replay_config_path") or "").strip()
-    trace_type = str(runtime.get("trace_type") or "tracelab")
-    agent_infer = str(runtime.get("agent_infer") or "").strip()
     worker_count = int(workers.get("count", 4))
     prefill_count = int(workers.get("prefill_count", 0))
+    worker_protocol = workers.get("protocol", "grpc")
+    router_protocol = router.get("protocol", worker_protocol)
+    if worker_protocol not in ("http", "grpc") or router_protocol != worker_protocol:
+        raise ValueError(
+            f"{case_id}: router and worker protocols must match: http or grpc"
+        )
+    router["protocol"] = router_protocol
+    if worker_protocol == "http" and (prefill_count or policy != "cache_aware"):
+        raise ValueError(
+            f"{case_id}: HTTP replay currently supports merged cache_aware only"
+        )
     if not 0 <= prefill_count < worker_count:
         raise ValueError(
             f"{case_id}: invalid prefill_count {prefill_count} for {worker_count} workers"
@@ -417,6 +425,10 @@ def load_router_policy_case(
     task_waves = bool(bench.get("task_waves", False))
     if task_waves and task_stagger > 0:
         raise ValueError(f"{case_id}: task_waves and task_stagger cannot be combined")
+    runtime = resolve_runtime(raw)
+    replay_path = str(runtime.get("replay_config_path") or "").strip()
+    trace_type = str(runtime.get("trace_type") or "tracelab")
+    agent_infer = str(runtime.get("agent_infer") or "").strip()
     return RouterPolicyCase(
         path=case_file,
         id=case_id,
