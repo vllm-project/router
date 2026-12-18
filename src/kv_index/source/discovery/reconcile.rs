@@ -327,9 +327,8 @@ pub(super) async fn native_sources_match(
     worker: &str,
     api_key: Option<&str>,
     expected: Option<&CacheCapabilities>,
-    local_prefill: Option<bool>,
     bound: &BoundSources,
-) -> (StaticHybridMatch, Option<CacheCapabilities>) {
+) -> (StaticHybridMatch, Option<super::probe::NativeLayout>) {
     let timeout = Duration::from_secs(2);
     let observed = tokio::time::timeout(
         timeout,
@@ -342,11 +341,14 @@ pub(super) async fn native_sources_match(
     let Some(host) = worker_host(worker) else {
         return (StaticHybridMatch::Differs, None);
     };
-    if layout.as_ref().and_then(|r| r.nixl_pull_local_prefill) == local_prefill
-        && layout.as_ref().map(|r| r.cache.local_layout()).as_ref() == expected
+    if layout
+        .as_ref()
+        .map(|(cache, _)| cache.local_layout())
+        .as_ref()
+        == expected
         && bound_sources_match(&host, bound, &sources)
     {
-        (StaticHybridMatch::Matches, layout.map(|r| r.cache))
+        (StaticHybridMatch::Matches, layout)
     } else {
         (StaticHybridMatch::Differs, None)
     }

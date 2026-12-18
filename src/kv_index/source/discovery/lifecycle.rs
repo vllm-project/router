@@ -542,13 +542,6 @@ impl KvIndexSupervisor {
                 )
             })
             .collect();
-        let local_prefill = provider
-            .lifecycle
-            .state
-            .lock()
-            .descriptor
-            .as_ref()
-            .and_then(WorkerDescriptor::local_prefill);
         let provider = Arc::downgrade(provider);
         let probe_ctx = self.ctx.clone();
         let client = self.client.clone();
@@ -606,7 +599,6 @@ impl KvIndexSupervisor {
                         &worker,
                         api_key.as_deref(),
                         (!assumed_plain_full).then_some(&local_layout),
-                        local_prefill,
                         &bound,
                     )
                     .await
@@ -620,6 +612,12 @@ impl KvIndexSupervisor {
                 // A probe may cross the deadline while it is in flight.
                 if provider.lifecycle.expire_if_needed() {
                     invalidate(&handles);
+                }
+                let (observed_layout, local_prefill) = observed_layout.unzip();
+                if let Some(enabled) = local_prefill {
+                    if let Some(descriptor) = provider.lifecycle.state.lock().descriptor.as_mut() {
+                        descriptor.server_info.nixl_pull_local_prefill = enabled;
+                    }
                 }
                 if let (Some(mooncake), Some(observed)) = (&mooncake, observed_layout) {
                     if let Some(installed) = installed.upgrade() {

@@ -413,10 +413,12 @@ mod test_pd_routing {
         let f = mock_http_bypass(Pool::Static).await;
         f.route(completion("warm")).await;
         assert_eq!(f.take_calls(), ["local"]);
-        f.workers.layout.lock().unwrap()["nixl_pull_local_prefill"] = json!(false);
-        tokio::time::timeout(Duration::from_secs(4), f.wait_for_warm_route(&["P", "D"]))
-            .await
-            .expect("a worker that withdrew local prefill still received bypass requests");
+        for (enabled, expected) in [(false, &["P", "D"][..]), (true, &["local"][..])] {
+            f.workers.layout.lock().unwrap()["nixl_pull_local_prefill"] = json!(enabled);
+            tokio::time::timeout(Duration::from_secs(4), f.wait_for_warm_route(expected))
+                .await
+                .expect("a capability change should preserve the warm KV subscription");
+        }
     }
 
     #[tokio::test]

@@ -81,7 +81,7 @@ pub struct ServerInfo {
     pub(crate) vllm_version: Option<(u32, u32)>,
     /// Only a native KV capability report can opt a worker into local prefill.
     #[serde(skip)]
-    nixl_pull_local_prefill: Option<bool>,
+    nixl_pull_local_prefill: bool,
     /// `--served-model-name` aliases, so the router can tell a base-model alias
     /// from a LoRA adapter selected through the request's `model`.
     #[serde(default)]
@@ -407,14 +407,11 @@ impl KvIndexSupervisor {
         let lifecycles = self.lifecycles.lock();
         let lifecycle = lifecycles.get(base)?;
         let state = lifecycle.state.lock();
-        let info = state.info.as_ref()?;
+        let descriptor = state.descriptor.as_ref()?;
         (lifecycle.trusted_at(&state, std::time::Instant::now)
-            && state
-                .descriptor
-                .as_ref()
-                .and_then(probe::WorkerDescriptor::local_prefill)
-                == Some(true)
-            && info.ranks.contains(&rank))
+            && descriptor.layout().is_some()
+            && descriptor.server_info.nixl_pull_local_prefill
+            && state.info.as_ref()?.ranks.contains(&rank))
         .then_some(state.revision)
     }
 
@@ -962,8 +959,8 @@ async fn discover_worker(
             .as_ref()
             .ok()
             .zip(layout.as_ref().ok().and_then(Option::as_ref))
-            .and_then(|(server, layout)| {
-                let [rank] = layout.cache.ranks.as_slice() else {
+            .and_then(|(server, (layout, _))| {
+                let [rank] = layout.ranks.as_slice() else {
                     return None;
                 };
                 let sources = sources.as_ref().ok()?;
@@ -1012,7 +1009,7 @@ async fn discover_worker(
             served_model_aliases,
             ..Default::default()
         });
-        let layout = layout.map(|report| report.map(|r| r.into_cache(&mut server_info)));
+        let layout = split_native_layout(&mut server_info, layout);
         let mut discovery =
             native_worker_discovery(worker_url, server_info, sources, model_id, layout);
         discovery.base_models = Some(base_models);
@@ -1185,7 +1182,7 @@ async fn discover_full_attention_http_worker(
         fetch_native_sources(client, worker_url, api_key, CONTROL_TIMEOUT),
     );
     let mut server_info = server.server_info;
-    let layout = layout.map(|report| report.map(|r| r.into_cache(&mut server_info)));
+    let layout = split_native_layout(&mut server_info, layout);
     let model_id = server_info
         .as_ref()
         .map(|info| Some(server_model_id(info).unwrap_or_else(|| worker_url.to_string())))
@@ -1195,6 +1192,17 @@ async fn discover_full_attention_http_worker(
     discovery.engine_cache_configs = server.engine_cache_configs;
     discovery.native_startup = server.native_startup;
     discovery
+}
+
+fn split_native_layout(
+    server: &mut Result<ServerInfo, String>,
+    report: Result<Option<probe::NativeLayout>, String>,
+) -> Result<Option<CacheCapabilities>, String> {
+    let (layout, local_prefill) = report?.unzip();
+    if let Ok(info) = server {
+        info.nixl_pull_local_prefill = local_prefill.unwrap_or(false);
+    }
+    Ok(layout)
 }
 
 fn native_worker_discovery(

@@ -28,7 +28,7 @@ pub(super) struct RegistrationProbe {
 
 #[derive(PartialEq)]
 pub(super) struct WorkerDescriptor {
-    server_info: ServerInfo,
+    pub(super) server_info: ServerInfo,
     sources: Option<KvEventSourcesResponse>,
     model_id: Result<Option<String>, String>,
     hybrid: Option<CacheCapabilities>,
@@ -37,11 +37,6 @@ pub(super) struct WorkerDescriptor {
 }
 
 impl WorkerDescriptor {
-    pub(super) fn local_prefill(&self) -> Option<bool> {
-        self.hybrid.as_ref()?;
-        self.server_info.nixl_pull_local_prefill
-    }
-
     pub(super) fn layout(&self) -> Option<&CacheCapabilities> {
         self.hybrid.as_ref()
     }
@@ -169,8 +164,8 @@ impl KvIndexSupervisor {
                 .await;
                 sources.is_ok_and(|sources| {
                     sources.len() == 1 && sources.get("0").is_some_and(events_enabled)
-                }) && layout.ok().flatten().is_some_and(|layout| {
-                    matches!(layout.cache.ranks.as_slice(), [rank] if rank.rank == 0 && rank.hash_algorithm == hash)
+                }) && layout.ok().flatten().is_some_and(|(layout, _)| {
+                    matches!(layout.ranks.as_slice(), [rank] if rank.rank == 0 && rank.hash_algorithm == hash)
                 }) && get_grpc_server_info(url, CONTROL_TIMEOUT)
                     .await
                     .is_ok_and(|server| server.instance_id == report.instance_id)
@@ -409,22 +404,8 @@ pub(super) async fn fetch_kv_event_sources(
     })
 }
 
-/// Worker-only execution capabilities are separate from the public cache layout.
-#[derive(serde::Deserialize)]
-pub(super) struct NativeLayout {
-    #[serde(flatten)]
-    pub(super) cache: CacheCapabilities,
-    pub(super) nixl_pull_local_prefill: Option<bool>,
-}
-
-impl NativeLayout {
-    pub(super) fn into_cache(self, server: &mut Result<ServerInfo, String>) -> CacheCapabilities {
-        if let Ok(info) = server {
-            info.nixl_pull_local_prefill = self.nixl_pull_local_prefill;
-        }
-        self.cache
-    }
-}
+/// The native report pairs the public cache layout with the worker's local prefill opt-in.
+pub(super) type NativeLayout = (CacheCapabilities, bool);
 
 /// Read the source list and its automatically published cache contract.
 pub(super) async fn fetch_native_sources(
@@ -522,9 +503,9 @@ fn parse_native_layout(body: serde_json::Value) -> Result<NativeLayout, String> 
     let reports_partial_hits = ranks
         .iter()
         .all(|rank| rank.get("partial_hash_hits").is_some());
-    let mut report: NativeLayout =
+    let local_prefill = body["nixl_pull_local_prefill"].as_bool().unwrap_or(false);
+    let mut capability: CacheCapabilities =
         serde_json::from_value(body).map_err(|e| format!("kv_routing_capabilities parse: {e}"))?;
-    let capability = &mut report.cache;
     if !capability.is_plain_full_attention() && !reports_partial_hits {
         return Err("worker did not report partial hash hit support".into());
     }
@@ -536,7 +517,7 @@ fn parse_native_layout(body: serde_json::Value) -> Result<NativeLayout, String> 
         return Err("worker did not declare the number of KV groups".into());
     }
     capability.ranks.sort_unstable_by_key(|rank| rank.rank);
-    Ok(report)
+    Ok((capability, local_prefill))
 }
 
 fn grpc_sources_unavailable(worker_url: &str, status: tonic::Status) -> SourcesUnavailable {
