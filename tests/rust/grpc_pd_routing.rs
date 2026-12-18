@@ -327,11 +327,13 @@ async fn mooncake_router(
 }
 
 #[tokio::test]
-async fn grpc_pd_mooncake_failure_keeps_peer_charged_until_abort_finishes() {
+async fn grpc_pd_mooncake_failure_keeps_each_leg_charged_until_abort_finishes() {
     for fail_prefill in [true, false] {
         let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let failed_gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
         let failing = MockVllmRsServer::spawn_with_state(MockVllmRs {
             reply_delay: PREFILL_DELAY,
+            abort_gate: Some(failed_gate.clone()),
             ..Default::default()
         })
         .await;
@@ -364,6 +366,19 @@ async fn grpc_pd_mooncake_failure_keeps_peer_charged_until_abort_finishes() {
             let id = peer.captured()[0].request_id.clone();
             wait_for_abort(&peer, &id).await;
             assert_eq!(worker.load(), 1);
+            if !fail_prefill {
+                wait_for_abort(&failing, &id).await;
+                let failed = router
+                    .worker_registry()
+                    .get_by_url(&failing.grpc_url)
+                    .unwrap();
+                assert_eq!(failed.load(), 1);
+                failed_gate.add_permits(2);
+                while failed.load() != 0 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(worker.load(), 1);
+            }
             gate.add_permits(2);
             while worker.load() != 0 {
                 tokio::task::yield_now().await;

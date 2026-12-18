@@ -1087,11 +1087,12 @@ impl VllmPDRouter {
                     slot
                 })
         };
-        let mut active = slot.lock().await;
+        // Profiling is optional. Do not queue inference behind a slow start/stop.
+        let mut active = slot.try_lock().ok()?;
         if let Some(previous) = active.take() {
             previous.abort();
-        } else {
-            self.pd_router.start_profiling(worker_url).await;
+        } else if !self.pd_router.start_profiling(worker_url).await {
+            return None;
         }
         let timeout = tokio::time::Duration::from_secs(self.profile_timeout_secs);
         let url = worker_url.to_owned();
@@ -3159,7 +3160,11 @@ impl VllmPDRouter {
                 .map(crate::backend::grpc::GrpcStreamTask::failure);
             let decode_outcome = grpc_decode_outcome(&response);
             (
-                own_grpc_decode(response, attempt),
+                if response.status().is_success() {
+                    own_grpc_decode(response, attempt)
+                } else {
+                    response
+                },
                 decode_failed,
                 decode_outcome,
             )
@@ -3168,11 +3173,8 @@ impl VllmPDRouter {
         let (decode, decode_done) = crate::backend::grpc::track_leg(decode);
         let fail = |response: Response, prefill_failed: bool| {
             if self.kv_connector == KvConnector::Mooncake {
-                if prefill_failed {
-                    attempt.drain_peer(Stage::Decode, decode_done);
-                } else {
-                    attempt.drain_peer(Stage::Prefill, prefill_done);
-                }
+                attempt.drain_leg(Stage::Prefill, prefill_done);
+                attempt.drain_leg(Stage::Decode, decode_done);
             }
             attempt.release();
             if prefill_failed {
@@ -3189,10 +3191,13 @@ impl VllmPDRouter {
 
         let (prefill_kv, response, decode_outcome) = tokio::select! {
             prefill_result = &mut prefill => {
-                attempt.finish_prefill();
                 match prefill_result {
                     Ok(kv) => {
+                        attempt.finish_prefill();
                         let (response, _, decode_outcome) = decode.await;
+                        if !response.status().is_success() {
+                            return fail(response, false);
+                        }
                         (kv, response, decode_outcome)
                     }
                     Err(response) => return fail(response, true),
@@ -3214,9 +3219,8 @@ impl VllmPDRouter {
                     prefill_result = &mut prefill => prefill_result,
                     () = decode_failed => return fail(response, false),
                 };
-                attempt.finish_prefill();
                 match prefill_result {
-                    Ok(kv) => (kv, response, decode_outcome),
+                    Ok(kv) => { attempt.finish_prefill(); (kv, response, decode_outcome) },
                     Err(prefill_response) => return fail(prefill_response, true),
                 }
             }
@@ -3232,11 +3236,7 @@ impl VllmPDRouter {
         RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
         RouterMetrics::record_pd_prefill_request(&prefill_base_url);
         RouterMetrics::record_pd_decode_request(&decode_base_url);
-        if response.status().is_success() {
-            record_grpc_decode_stream_failure(decode_outcome, &decode_base_url);
-        } else {
-            RouterMetrics::record_pd_decode_error(&decode_base_url);
-        }
+        record_grpc_decode_stream_failure(decode_outcome, &decode_base_url);
         response
     }
 
@@ -3381,7 +3381,7 @@ impl VllmPDRouter {
                     let prefill = if result.as_ref().is_ok_and(|r| r.status().is_success()) {
                         Some(prefill_fut.await)
                     } else {
-                        attempt.drain_peer(Stage::Prefill, prefill_fut);
+                        attempt.drain_leg(Stage::Prefill, prefill_fut);
                         None
                     };
                     (prefill, Some(result))
@@ -3414,7 +3414,7 @@ impl VllmPDRouter {
                 // under the HTTP client's existing whole-request timeout.
                 let stop = self.stop_profiling(&decode_base_url, decode_profile);
                 let draining = attempt.clone();
-                attempt.drain_peer(Stage::Decode, async move {
+                attempt.drain_leg(Stage::Decode, async move {
                     let result: reqwest::Result<reqwest::Response> = decode.await;
                     if let Ok(mut response) = result {
                         while let Ok(Some(_)) = response.chunk().await {}
@@ -9042,14 +9042,47 @@ mod tests {
         let mut router = test_vllm_pd_router().await;
         router.enable_profiling = true;
         router.profile_timeout_secs = 60;
-        let url = "http://127.0.0.1:1";
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let url = spawn_test_server(
+            axum::Router::new()
+                .route(
+                    "/start_profile",
+                    axum::routing::post(move || {
+                        let first = starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                        async move {
+                            if first {
+                                StatusCode::SERVICE_UNAVAILABLE
+                            } else {
+                                StatusCode::OK
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/stop_profile",
+                    axum::routing::post(|| async { StatusCode::OK }),
+                ),
+        )
+        .await;
+        let url = url.as_str();
+        assert!(router.start_profiling(url).await.is_none());
         let first = router.start_profiling(url).await;
+        assert!(first.is_some());
         let late = router.stop_profiling(url, first);
         let second = router.start_profiling(url).await;
         assert_ne!(first, second);
         late.await;
         let slot = router.profiling_tasks.lock().await[url].upgrade().unwrap();
-        assert_eq!(slot.lock().await.as_ref().map(|task| task.id()), second);
+        let active = slot.lock().await;
+        assert_eq!(active.as_ref().map(|task| task.id()), second);
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            router.start_profiling(url)
+        )
+        .await
+        .unwrap()
+        .is_none());
+        drop(active);
         router.stop_profiling(url, second).await;
         assert!(slot.lock().await.is_none());
     }
