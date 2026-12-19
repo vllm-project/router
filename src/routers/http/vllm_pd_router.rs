@@ -554,27 +554,28 @@ impl VllmPDRouter {
                         backoff_secs = (backoff_secs * 2).min(10);
                         continue;
                     }
-                    let data: Value = response
-                        .json()
-                        .await
-                        .map_err(|e| format!("Failed to parse bootstrap response: {}", e))?;
-
-                    let mut dp_engine_ids = HashMap::new();
-                    if let Some(obj) = data.as_object() {
-                        for (dp_rank_str, dp_entry) in obj {
-                            let dp_rank: usize = dp_rank_str
-                                .parse()
-                                .map_err(|e| format!("Invalid dp_rank '{}': {}", dp_rank_str, e))?;
-                            let engine_id = dp_entry
-                                .get("engine_id")
-                                .and_then(|v| v.as_str())
-                                .ok_or_else(|| {
-                                    format!("Missing engine_id for dp_rank {}", dp_rank)
-                                })?
-                                .to_string();
-                            dp_engine_ids.insert(dp_rank, engine_id);
+                    let parsed = match response.json::<Value>().await {
+                        Ok(data) => Self::parse_mooncake_bootstrap_response(&data),
+                        Err(e) => Err(format!("Failed to parse bootstrap response: {}", e)),
+                    };
+                    let dp_engine_ids = match parsed {
+                        Ok(dp_engine_ids) => dp_engine_ids,
+                        Err(e) => {
+                            if attempt == max_retries {
+                                return Err(format!(
+                                    "Mooncake bootstrap query to {} failed after {} attempts: {}",
+                                    url, max_retries, e
+                                ));
+                            }
+                            warn!(
+                                "Mooncake bootstrap query attempt {}/{} to {} returned an invalid response ({}), retrying in {}s",
+                                attempt, max_retries, url, e, backoff_secs
+                            );
+                            tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                            backoff_secs = (backoff_secs * 2).min(10);
+                            continue;
                         }
-                    }
+                    };
                     let missing: Vec<String> = expected_dp_ranks
                         .iter()
                         .filter(|rank| !dp_engine_ids.contains_key(*rank))
@@ -624,6 +625,27 @@ impl VllmPDRouter {
             "Mooncake bootstrap query to {} failed after {} attempts",
             url, max_retries
         ))
+    }
+
+    /// Parse a Mooncake bootstrap `/query` response into dp_rank → engine_id
+    /// pairs. Schema errors are returned as strings so the caller can treat
+    /// them as retryable failures.
+    fn parse_mooncake_bootstrap_response(data: &Value) -> Result<HashMap<usize, String>, String> {
+        let mut dp_engine_ids = HashMap::new();
+        if let Some(obj) = data.as_object() {
+            for (dp_rank_str, dp_entry) in obj {
+                let dp_rank: usize = dp_rank_str
+                    .parse()
+                    .map_err(|e| format!("Invalid dp_rank '{}': {}", dp_rank_str, e))?;
+                let engine_id = dp_entry
+                    .get("engine_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("Missing engine_id for dp_rank {}", dp_rank))?
+                    .to_string();
+                dp_engine_ids.insert(dp_rank, engine_id);
+            }
+        }
+        Ok(dp_engine_ids)
     }
 
     /// Returns the MoRI-IO transfer mode if it has been set by a registration, or `None`.
@@ -835,7 +857,10 @@ impl VllmPDRouter {
         dp_rank: Option<usize>,
     ) -> Option<(String, String)> {
         let bootstrap_port = bootstrap_port.unwrap_or(MOONCAKE_DEFAULT_BOOTSTRAP_PORT);
-        let table = self.mooncake_prefill_info.read().unwrap();
+        let table = self
+            .mooncake_prefill_info
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let prefill_info = table.get(&bootstrap_port)?.get(prefill_url)?;
         let rank = dp_rank.unwrap_or(0);
         if let Some(engine_id) = prefill_info.dp_engine_ids.get(&rank) {
@@ -1053,28 +1078,20 @@ impl VllmPDRouter {
     /// state and cannot race a concurrent replacement's install + publish.
     fn evict_mooncake_info(&self, worker_url: &str) {
         let (base_url, _) = dp_utils::parse_worker_url(worker_url);
-        let mut table = self.mooncake_prefill_info.write().unwrap();
+        let mut table = self
+            .mooncake_prefill_info
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.retain_live_mooncake_registrations(&mut table, &base_url);
     }
 
-    /// Remove a worker's ranks from every bucket of `base_url`: a
-    /// rank-pinned worker owns only its own rank, a bare URL owns all of
-    /// them. Empty entries and buckets are dropped. Callers must hold the
-    /// table's write lock (the publication lifecycle guard).
-    fn remove_mooncake_ranks(
-        table: &mut MooncakePrefillTable,
-        base_url: &str,
-        dp_rank: Option<usize>,
-    ) {
+    /// Remove one rank from `base_url`'s entry in every bucket. Empty
+    /// entries and buckets are dropped. Callers must hold the table's write
+    /// lock (the publication lifecycle guard).
+    fn remove_mooncake_ranks(table: &mut MooncakePrefillTable, base_url: &str, dp_rank: usize) {
         for per_url in table.values_mut() {
-            let Some(info) = per_url.get_mut(base_url) else {
-                continue;
-            };
-            match dp_rank {
-                Some(rank) => {
-                    info.dp_engine_ids.remove(&rank);
-                }
-                None => info.dp_engine_ids.clear(),
+            if let Some(info) = per_url.get_mut(base_url) {
+                info.dp_engine_ids.remove(&dp_rank);
             }
         }
         table.retain(|_, per_url| {
@@ -1270,6 +1287,21 @@ impl VllmPDRouter {
         }
     }
 
+    /// Bootstrap port registered for the prefill worker at `base_url`: the
+    /// dynamic add path records the pod's annotated port on its worker, so
+    /// discovered candidates must look up the same Mooncake metadata bucket.
+    fn registered_prefill_bootstrap_port(&self, base_url: &str) -> Option<u16> {
+        self.pd_router
+            .worker_registry
+            .get_prefill_workers()
+            .into_iter()
+            .find(|worker| worker.base_url() == base_url)
+            .and_then(|worker| match worker.worker_type() {
+                WorkerType::Prefill { bootstrap_port } => bootstrap_port,
+                _ => None,
+            })
+    }
+
     fn discovery_candidates(
         &self,
         instances: Vec<(String, String, Option<usize>)>,
@@ -1295,7 +1327,7 @@ impl VllmPDRouter {
             };
             let role = match service_type {
                 ServiceType::Prefill => WorkerType::Prefill {
-                    bootstrap_port: None,
+                    bootstrap_port: self.registered_prefill_bootstrap_port(&url),
                 },
                 ServiceType::Decode => WorkerType::Decode,
             };
@@ -3424,7 +3456,7 @@ impl VllmPDRouter {
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                 kv_connector,
                 // No static prefills in discovery mode; runtime adds populate
-                // this table (see register_mooncake_prefill).
+                // this table via query_mooncake_registration + install_mooncake_prefill.
                 mooncake_prefill_info: Arc::new(RwLock::new(HashMap::new())),
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend: crate::backend::EngineFrontend::new(),
@@ -3481,7 +3513,7 @@ impl VllmPDRouter {
 
             // Populate static Mooncake metadata before publishing the router.
             // No request-time writers for static URLs; runtime adds go through
-            // register_mooncake_prefill.
+            // query_mooncake_registration + install_mooncake_prefill.
             let mut mooncake_prefill_info = MooncakePrefillTable::new();
             if matches!(kv_connector, KvConnector::Mooncake) {
                 info!("Mooncake connector enabled, querying prefill bootstrap servers...");
@@ -3600,7 +3632,10 @@ impl VllmPDRouter {
         // duplicate recheck runs under it because `prepare_server`'s check
         // races a concurrent add of the same URL — without the recheck, the
         // slower add would replace the live worker and its metadata.
-        let mut table = self.mooncake_prefill_info.write().unwrap();
+        let mut table = self
+            .mooncake_prefill_info
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.pd_router.already_published(&prepared) {
             return Err(PDRouterError::WorkerAlreadyExists { url });
         }
@@ -3618,7 +3653,7 @@ impl VllmPDRouter {
                 // joins fail-open.
                 for (base, rank) in PdRouterBase::prepared_worker_targets(&prepared) {
                     if let Some(rank) = rank {
-                        Self::remove_mooncake_ranks(&mut table, &base, Some(rank));
+                        Self::remove_mooncake_ranks(&mut table, &base, rank);
                     }
                     self.retain_live_mooncake_registrations(&mut table, &base);
                 }
@@ -4832,19 +4867,19 @@ mod tests {
         let rank1 = format!("{worker_url}@1");
 
         router.remove_prefill_server(&rank0).await.unwrap();
-        let survivor = BasicWorker::new(
-            worker_url.clone(),
-            WorkerType::Prefill {
-                bootstrap_port: Some(bootstrap_port),
-            },
-        );
         assert!(router
-            .build_decode_kv_transfer_params(&survivor, None, Some("xfer-1"), None)
-            .is_some());
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
+            .is_none());
+        assert_eq!(
+            router
+                .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
+                .map(|(_, engine)| engine),
+            Some("engine-1".to_string())
+        );
 
         router.remove_prefill_server(&rank1).await.unwrap();
         assert!(router
-            .build_decode_kv_transfer_params(&survivor, None, Some("xfer-2"), None)
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
             .is_none());
     }
 
@@ -5314,6 +5349,107 @@ mod tests {
             .build_decode_kv_transfer_params(&live_rank0, None, Some("xfer-1"), None)
             .expect("live rank 0 must keep its transfer metadata");
         assert_eq!(params["remote_engine_id"], "engine-0");
+    }
+
+    #[tokio::test]
+    async fn mooncake_discovered_candidate_uses_registered_bootstrap_port() {
+        // Review follow-up: discovery-mode prefill candidates were built with
+        // `bootstrap_port: None`, so an annotated pod with a non-default port
+        // looked up the 8998 bucket and missed the metadata registered under
+        // its annotated port.
+        let worker_url = spawn_mock_prefill_worker().await;
+        let mut bootstrap = spawn_mock_mooncake_bootstrap().await;
+        while bootstrap.1 == MOONCAKE_DEFAULT_BOOTSTRAP_PORT {
+            bootstrap = spawn_mock_mooncake_bootstrap().await;
+        }
+        let (bootstrap_url, bootstrap_port) = bootstrap;
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+        router.use_discovery = true;
+        router
+            .add_prefill_server(worker_url.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        router.service_registry.register_service(
+            worker_url.clone(),
+            "tcp://prefill:5557".to_string(),
+            ServiceType::Prefill,
+        );
+
+        let candidates = router
+            .discovery_candidates(
+                router
+                    .service_registry
+                    .get_instance_snapshots(ServiceType::Prefill),
+                ServiceType::Prefill,
+            )
+            .unwrap();
+        let candidate = candidates
+            .iter()
+            .find(|worker| worker.base_url() == worker_url)
+            .expect("discovered prefill candidate");
+        assert_eq!(
+            router.build_decode_kv_transfer_params(candidate.as_ref(), None, Some("xfer-1"), None),
+            Some(json!({
+                "do_remote_decode": false,
+                "do_remote_prefill": true,
+                "transfer_id": "xfer-1",
+                "remote_bootstrap_addr": bootstrap_url,
+                "remote_engine_id": "engine-0",
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn mooncake_malformed_bootstrap_response_retried_until_parseable() {
+        // Review follow-up: a truncated JSON body or a schema error returned
+        // early with `?` instead of consuming an attempt, so one malformed
+        // 200 ended the add with no metadata. Both are retryable failures now.
+        for malformed in [r#"{"0": "#, r#"{"0": {"engine_id": 7}}"#] {
+            let worker_url = spawn_mock_prefill_worker().await;
+            let (bootstrap_port, served) = spawn_sequenced_mooncake_bootstrap(
+                malformed,
+                1,
+                r#"{"0": {"engine_id": "engine-0"}}"#,
+            )
+            .await;
+
+            let mut router = test_vllm_pd_router().await;
+            router.kv_connector = KvConnector::Mooncake;
+            router
+                .add_prefill_server(worker_url.clone(), Some(bootstrap_port))
+                .await
+                .unwrap();
+
+            assert!(
+                served.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+                "a malformed response must be retried, not end the query: {malformed}"
+            );
+            assert_eq!(
+                router
+                    .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
+                    .map(|(_, engine)| engine),
+                Some("engine-0".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn mooncake_poisoned_table_lock_does_not_break_decode_lookup() {
+        // A panic while the metadata table's write lock is held must not turn
+        // every Mooncake decode lookup into a lock-poison panic.
+        let router = mooncake_test_router();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = router.mooncake_prefill_info.write().unwrap();
+            panic!("poison the Mooncake metadata lock");
+        }));
+        assert_eq!(
+            router
+                .get_mooncake_info("http://prefill:8000", None, Some(1))
+                .map(|(_, engine)| engine),
+            Some("engine-1".to_string())
+        );
     }
 
     #[tokio::test]
