@@ -998,7 +998,19 @@ pub fn build_app_with_wasm_middleware(
         .with_state(app_state)
 }
 
+/// Start the server with worker generation canaries disabled.
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    startup_with_worker_canary(config, Duration::ZERO).await
+}
+
+/// Start the server with idle worker probes at the given interval. Zero disables probes.
+pub async fn startup_with_worker_canary(
+    config: ServerConfig,
+    canary_interval: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Fail before starting services. WorkerCanary::start also checks direct callers.
+    crate::core::worker_canary::WorkerCanary::validate_interval(canary_interval)?;
+
     println!("DEBUG: Server startup function called");
 
     // Only initialize logging if not already done (for Python bindings support)
@@ -1166,6 +1178,20 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         config.router_config.health_check.check_interval_secs
     );
 
+    let worker_canary = if matches!(
+        config.router_config.mode,
+        crate::config::RoutingMode::Regular { .. }
+    ) && config.router_config.epd.is_none()
+    {
+        crate::core::worker_canary::WorkerCanary::start(
+            app_context.worker_registry.clone(),
+            canary_interval,
+            &config.router_config.health_check,
+        )?
+    } else {
+        None
+    };
+
     // Set up concurrency limiter with queue if configured
     let (limiter, processor) = middleware::ConcurrencyLimiter::new(
         app_context.rate_limiter.clone(),
@@ -1291,33 +1317,39 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     let addr = format!("{}:{}", config.host, config.port);
     let listener = bind_listener(&addr, config.listen_backlog).await?;
     info!("Starting server on {}", addr);
-    let serving = async {
-        serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
-            .await
-    };
-    if let Some(port) = app_context.router_config.grpc_worker_metrics_port {
-        let interval = Duration::from_secs(
-            app_context
-                .router_config
-                .worker_startup_check_interval_secs
-                .max(1),
-        );
-        let sampling = crate::routers::load_monitor::run_grpc_load_monitor(
-            port,
-            interval,
-            &app_context.worker_registry,
-            &app_context.policy_registry,
-        )?;
-        tokio::select! {
-            result = serving => result?,
-            never = sampling => match never {},
+    let result = async {
+        let serving = async {
+            serve(listener, app)
+                .with_graceful_shutdown(shutdown_signal())
+                .await
+        };
+        if let Some(port) = app_context.router_config.grpc_worker_metrics_port {
+            let interval = Duration::from_secs(
+                app_context
+                    .router_config
+                    .worker_startup_check_interval_secs
+                    .max(1),
+            );
+            let sampling = crate::routers::load_monitor::run_grpc_load_monitor(
+                port,
+                interval,
+                &app_context.worker_registry,
+                &app_context.policy_registry,
+            )?;
+            tokio::select! {
+                result = serving => result?,
+                never = sampling => match never {},
+            }
+        } else {
+            serving.await?;
         }
-    } else {
-        serving.await?;
+        Ok(())
     }
-
-    Ok(())
+    .await;
+    if let Some(canary) = worker_canary {
+        canary.shutdown().await;
+    }
+    result
 }
 
 /// Bind the client-facing listener with `TCP_NODELAY` on every accepted connection.
