@@ -60,7 +60,7 @@ pub struct PreparedRequest {
     pub emit_token_ids: bool,
 }
 
-/// Load-once tokenizer + tonic client. One replica per router process.
+/// Load-once tokenizer + tonic client. Regular and P/D routers own separate caches.
 #[derive(Clone, Debug)]
 pub struct EngineFrontend {
     tokenizer: Arc<TokenizerCache>,
@@ -330,12 +330,13 @@ impl EngineFrontend {
         self.grpc.remove_client(worker_url);
     }
 
-    /// A channel is shared by every rank and role at its connect URI. Evict
-    /// it only if no live registration uses it, atomically with topology changes.
+    /// Only ranks served by this frontend share its channel at a connect URI.
+    /// Check and evict atomically with topology changes.
     pub(crate) fn remove_worker_if_unused(
         &self,
         registry: &crate::core::WorkerRegistry,
         worker_url: &str,
+        serves: impl Fn(crate::core::WorkerType) -> bool,
     ) {
         let Ok(uri) = super::detect::grpc_connect_uri(worker_url) else {
             return;
@@ -344,7 +345,10 @@ impl EngineFrontend {
             if !registry
                 .get_by_connection(&crate::core::ConnectionMode::Grpc)
                 .iter()
-                .any(|worker| super::detect::grpc_connect_uri(worker.url()).as_ref() == Ok(&uri))
+                .any(|worker| {
+                    serves(worker.worker_type())
+                        && super::detect::grpc_connect_uri(worker.url()).as_ref() == Ok(&uri)
+                })
             {
                 self.remove_worker(worker_url);
             }

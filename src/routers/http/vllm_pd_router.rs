@@ -3788,17 +3788,22 @@ impl VllmPDRouter {
         if result.is_ok() || !self.has_worker_for_removal_target(url) {
             self.evict_nixl_info_stale(url);
         }
-        self.grpc_frontend
-            .remove_worker_if_unused(self.worker_registry(), url);
+        self.retire_unused_pd_channel(url);
         result
+    }
+
+    fn retire_unused_pd_channel(&self, url: &str) {
+        self.grpc_frontend
+            .remove_worker_if_unused(self.worker_registry(), url, |role| {
+                matches!(role, WorkerType::Prefill { .. } | WorkerType::Decode)
+            });
     }
 
     /// Remove a decode server from the router
     /// Delegates to the underlying PdRouterBase
     pub async fn remove_decode_server(&self, url: &str) -> Result<String, PDRouterError> {
         let result = self.pd_router.remove_decode_server(url).await;
-        self.grpc_frontend
-            .remove_worker_if_unused(self.worker_registry(), url);
+        self.retire_unused_pd_channel(url);
         result
     }
 
@@ -4339,7 +4344,7 @@ impl WorkerManagement for VllmPDRouter {
                 }
             });
             self.after_nixl_eviction();
-            self.grpc_frontend.remove_worker_if_unused(registry, &base);
+            self.retire_unused_pd_channel(&base);
         }
     }
 
@@ -4354,8 +4359,7 @@ impl WorkerManagement for VllmPDRouter {
             worker.worker_type(),
             WorkerType::Prefill { .. } | WorkerType::Decode
         ) {
-            self.grpc_frontend
-                .remove_worker_if_unused(self.worker_registry(), worker.url());
+            self.retire_unused_pd_channel(worker.url());
         }
     }
 
@@ -4523,6 +4527,44 @@ mod tests {
         assert!(removal.await);
         assert_eq!(router.get_nixl_info(base, Some(0)), Some(identity));
         assert!(router.grpc_frontend.has_test_channel(base));
+    }
+
+    #[tokio::test]
+    async fn pd_channel_is_shared_by_prefill_and_decode_but_not_regular() {
+        let router = test_vllm_pd_router().await;
+        let base = "grpc://127.0.0.1:50051";
+        let roles = [
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+            WorkerType::Decode,
+            WorkerType::Regular,
+        ];
+        for (rank, role) in roles.into_iter().enumerate() {
+            router
+                .worker_registry()
+                .register(Arc::new(crate::core::DPAwareWorker::new(
+                    base.into(),
+                    rank,
+                    3,
+                    role,
+                )));
+        }
+        router.grpc_frontend.seed_test_channel(base);
+        router
+            .remove_prefill_server(&format!("{base}@0"))
+            .await
+            .unwrap();
+        assert!(router.grpc_frontend.has_test_channel(base));
+        router
+            .remove_decode_server(&format!("{base}@1"))
+            .await
+            .unwrap();
+        assert!(router
+            .worker_registry()
+            .get_by_url(&format!("{base}@2"))
+            .is_some());
+        assert!(!router.grpc_frontend.has_test_channel(base));
     }
 
     #[tokio::test]

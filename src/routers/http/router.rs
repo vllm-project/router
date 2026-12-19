@@ -3485,7 +3485,9 @@ impl Router {
 
         if let Some(removed) = removed_workers.first() {
             self.frontend
-                .remove_worker_if_unused(&self.worker_registry, removed.url());
+                .remove_worker_if_unused(&self.worker_registry, removed.url(), |role| {
+                    role == WorkerType::Regular
+                });
         }
         RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
         self.retire_kv_source(&removed_workers);
@@ -3659,7 +3661,9 @@ impl WorkerManagement for Router {
     fn invalidate_worker_state(&self, worker: &dyn Worker) {
         if worker.worker_type() == WorkerType::Regular {
             self.frontend
-                .remove_worker_if_unused(&self.worker_registry, worker.url());
+                .remove_worker_if_unused(&self.worker_registry, worker.url(), |role| {
+                    role == WorkerType::Regular
+                });
         }
     }
 
@@ -5111,11 +5115,23 @@ mod tests {
             .await
             .unwrap();
         assert!(router.frontend.has_test_channel(base));
+        // A P/D registration uses a separate channel even at the same URI.
+        ctx.worker_registry
+            .register(Arc::new(crate::core::DPAwareWorker::new(
+                base.into(),
+                0,
+                2,
+                crate::core::WorkerType::Decode,
+            )));
         manager
             .remove_worker_from_registry(&format!("{base}@1"))
             .await
             .unwrap();
         assert!(!router.frontend.has_test_channel(base));
+        assert!(ctx
+            .worker_registry
+            .remove_by_url(&format!("{base}@0"))
+            .is_some());
 
         for (rank, role) in [(0, "prefill"), (1, "decode")] {
             let url = format!("{base}@{rank}");
