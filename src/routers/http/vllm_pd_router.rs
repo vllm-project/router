@@ -332,6 +332,22 @@ async fn read_response_body(
     Ok(ResponseBody::Buffered(Bytes::from(buffered)))
 }
 
+/// While both legs are owned here, cancellation skips the normal error
+/// branches. Keep each charge through its own bounded Abort in either case.
+struct PendingGrpcLegs<'a> {
+    attempt: &'a PdAttempt,
+    pending: Option<[tokio::sync::oneshot::Receiver<()>; 2]>,
+}
+
+impl Drop for PendingGrpcLegs<'_> {
+    fn drop(&mut self) {
+        if let Some([prefill, decode]) = self.pending.take() {
+            self.attempt.drain_leg(Stage::Prefill, prefill);
+            self.attempt.drain_leg(Stage::Decode, decode);
+        }
+    }
+}
+
 /// D stays admitted while a gRPC decode stream is open, and dropping that
 /// body aborts the producer so the RPC is cancelled. `attempt` owns the
 /// occupancy. A collected reply or an error is complete, so D is released
@@ -3136,15 +3152,19 @@ impl VllmPDRouter {
         let prefill_base_url = prefill_worker.base_url().to_string();
         let decode_base_url = decode_worker.base_url().to_string();
         attempt.begin_decode();
-        let prefill = self.grpc_frontend.prefill(
-            prefill_worker.url(),
-            &prepared,
-            request_id.clone(),
-            &prefill_params,
-        );
+        // Count each dispatched leg on first poll, including non-success
+        // responses and cancellation, independently of completion order.
+        let prefill_id = request_id.clone();
+        let prefill = async {
+            RouterMetrics::record_pd_prefill_request(&prefill_base_url);
+            self.grpc_frontend
+                .prefill(prefill_worker.url(), &prepared, prefill_id, &prefill_params)
+                .await
+        };
         // Dropping a held response, e.g. when P fails after D's stream opened,
         // aborts D's stream.
         let decode = async {
+            RouterMetrics::record_pd_decode_request(&decode_base_url);
             let response = self
                 .grpc_frontend
                 .dispatch_decode(
@@ -3171,12 +3191,15 @@ impl VllmPDRouter {
         };
         let (prefill, prefill_done) = crate::backend::grpc::track_leg(prefill);
         let (decode, decode_done) = crate::backend::grpc::track_leg(decode);
+        let mut cleanup = PendingGrpcLegs {
+            attempt,
+            pending: (self.kv_connector == KvConnector::Mooncake)
+                .then_some([prefill_done, decode_done]),
+        };
         let fail = |response: Response, prefill_failed: bool| {
-            if self.kv_connector == KvConnector::Mooncake {
-                attempt.drain_leg(Stage::Prefill, prefill_done);
-                attempt.drain_leg(Stage::Decode, decode_done);
+            if cleanup.pending.is_none() {
+                attempt.release();
             }
-            attempt.release();
             if prefill_failed {
                 RouterMetrics::record_pd_prefill_error(&prefill_base_url);
             } else {
@@ -3225,6 +3248,8 @@ impl VllmPDRouter {
                 }
             }
         };
+        // Prefill is finished. Normal response ownership now covers Decode.
+        cleanup.pending = None;
         if let Some(kv) = prefill_kv {
             self.maybe_cache_nixl_push_identity(
                 &prefill_base_url,
@@ -3234,8 +3259,6 @@ impl VllmPDRouter {
         }
         RouterMetrics::record_pd_request(path);
         RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
-        RouterMetrics::record_pd_prefill_request(&prefill_base_url);
-        RouterMetrics::record_pd_decode_request(&decode_base_url);
         record_grpc_decode_stream_failure(decode_outcome, &decode_base_url);
         response
     }
