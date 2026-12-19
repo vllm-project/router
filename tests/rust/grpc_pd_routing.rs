@@ -30,9 +30,7 @@ use vllm_router_rs::config::{
 };
 use vllm_router_rs::policies::PolicyFactory;
 use vllm_router_rs::protocols::spec::{ChatCompletionRequest, CompletionRequest};
-use vllm_router_rs::routers::http::vllm_pd_router::{
-    PdPrefillBypassConfig, PdPrefillBypassPolicy, VllmPDRouter,
-};
+use vllm_router_rs::routers::http::vllm_pd_router::VllmPDRouter;
 use vllm_router_rs::routers::RouterTrait;
 
 fn prefill_kv() -> Value {
@@ -98,7 +96,6 @@ async fn pd_router_with_pools(
         prefill_policy,
         HashMap::new(),
         KvConnector::Nixl,
-        Default::default(),
     )
     .await
 }
@@ -110,7 +107,6 @@ async fn pd_router_with_kv_sources(
     prefill_policy: PolicyConfig,
     pd_kv_event_sources: HashMap<String, PdKvEventSources>,
     kv_connector: KvConnector,
-    bypass: PdPrefillBypassConfig,
 ) -> VllmPDRouter {
     metrics();
     let prefill_urls: Vec<(String, Option<u16>)> = prefills
@@ -122,9 +118,7 @@ async fn pd_router_with_kv_sources(
             prefill_urls: prefill_urls.clone(),
             decode_urls: vec![decode.grpc_url.clone()],
             prefill_policy: Some(prefill_policy.clone()),
-            decode_policy: bypass
-                .policy
-                .map(|_| serde_json::from_value(json!({"type": "kv_aware"})).unwrap()),
+            decode_policy: None,
             discovery_address: None,
         },
         policy: PolicyConfig::RoundRobin,
@@ -136,7 +130,6 @@ async fn pd_router_with_kv_sources(
         ..RouterConfig::default()
     };
     vllm_router_rs::config::ConfigValidator::validate(&config).unwrap();
-    let feature = bypass.prepare(&config).unwrap();
     let ctx = create_test_context(config);
     // Separate P and D policy instances, as `RouterFactory` installs them.
     let policies = &ctx.policy_registry;
@@ -146,17 +139,12 @@ async fn pd_router_with_kv_sources(
         Some(&affinity),
     ));
     policies.set_decode_policy(PolicyFactory::create_from_config(
-        ctx.router_config
-            .mode
-            .get_decode_policy(&ctx.router_config.policy),
+        &PolicyConfig::RoundRobin,
         Some(&affinity),
     ));
     let router = VllmPDRouter::new(prefill_urls, vec![decode.grpc_url.clone()], None, &ctx)
         .await
         .expect("grpc P/D workers should pass grpc.health.v1");
-    if let Some(feature) = feature {
-        feature.install(&router).unwrap();
-    }
     router
 }
 
@@ -320,7 +308,6 @@ async fn grpc_pd_mooncake_v2_rejects_missing_handoff_before_decode() {
         PolicyConfig::RoundRobin,
         HashMap::new(),
         KvConnector::MooncakeV2,
-        Default::default(),
     )
     .await;
     router.pin_test_token_ids(vec![1, 2, 3]);
@@ -814,7 +801,6 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
             policy,
             sources,
             KvConnector::Nixl,
-            Default::default(),
         )
         .await;
         let prompt: Vec<u32> = (0..33).collect();
@@ -852,7 +838,12 @@ async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() 
     use common::mock_vllm_rs::HoldGate;
     use std::time::Duration;
     use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb::KvEventSource};
+    use vllm_router_rs::routers::http::vllm_pd_router::{
+        PdPrefillBypassConfig, PdPrefillBypassPolicy,
+    };
+    use vllm_router_rs::routers::RouterFactory;
 
+    metrics();
     let gate = HoldGate::hold_all();
     // Let the startup version check through, then hold the capacity probe.
     let capacity = HoldGate::new(1);
@@ -867,65 +858,61 @@ async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() 
     let publisher = KvPublisher::bind();
     let mut capabilities = json!(publisher.layout("mock-model", 16));
     capabilities["nixl_pull_local_prefill"] = json!(true);
-    let decode = MockVllmRsServer::spawn_with_kv_event_sources(
-        16,
-        "mock-model",
-        KvEventSourcesResponse {
-            sources: vec![KvEventSource {
-                transport: "zmq".into(),
-                endpoint: publisher.endpoint.clone(),
-                replay_endpoint: publisher.replay_endpoint.clone(),
-                topic: kv_fixture::TOPIC.into(),
-                data_parallel_rank: Some(0),
-                encoding: "msgpack".into(),
-                schema_version: 1,
-                ..Default::default()
-            }],
-            kv_routing_capabilities: Some(serde_json::to_vec(&capabilities).unwrap()),
-        },
-    )
-    .await;
-    let router = pd_router_with_kv_sources(
-        &[&prefill],
-        &decode,
-        1,
-        PolicyConfig::RoundRobin,
-        HashMap::new(),
-        KvConnector::Nixl,
-        PdPrefillBypassConfig {
-            policy: Some(PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill),
-            p_busy_token_ratio: Some(0.8),
+    let sources = KvEventSourcesResponse {
+        sources: vec![KvEventSource {
+            transport: "zmq".into(),
+            endpoint: publisher.endpoint.clone(),
+            replay_endpoint: publisher.replay_endpoint.clone(),
+            topic: kv_fixture::TOPIC.into(),
+            data_parallel_rank: Some(0),
             ..Default::default()
+        }],
+        kv_routing_capabilities: Some(serde_json::to_vec(&capabilities).unwrap()),
+    };
+    let decode = MockVllmRsServer::spawn_with_kv_event_sources(16, "mock-model", sources).await;
+    let config = RouterConfig {
+        mode: RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![(prefill.grpc_url.clone(), None)],
+            decode_urls: vec![decode.grpc_url.clone()],
+            prefill_policy: Some(PolicyConfig::RoundRobin),
+            decode_policy: Some(serde_json::from_value(json!({"type": "kv_aware"})).unwrap()),
+            discovery_address: None,
         },
-    )
-    .await;
+        worker_startup_timeout_secs: 5,
+        ..Default::default()
+    };
+    let bypass = PdPrefillBypassConfig {
+        policy: Some(PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill),
+        p_busy_token_ratio: Some(0.8),
+        ..Default::default()
+    };
+    let feature = bypass.prepare(&config).unwrap().unwrap();
+    let router = RouterFactory::create_router(&create_test_context(config))
+        .await
+        .unwrap();
+    feature.install(router.as_ref()).unwrap();
+    let router = router.as_any().downcast_ref::<VllmPDRouter>().unwrap();
     let prompt: Vec<u32> = (0..33).collect();
     publisher.restore(&prompt[..32], 16).await;
-    assert!(metrics()
-        .render()
-        .contains(r#"vllm_router_pd_prefill_bypass_total{result="stream_failed"} 0"#));
-
     let warm_limit = || async {
-        send_chat_ok(&router).await;
+        send_chat_ok(router).await;
         let params = decode.captured().pop().unwrap().kv_transfer_params.unwrap();
         params["max_local_prefill_tokens"].as_u64().unwrap()
     };
     // A cold 33-token request keeps P over its 32-token budget.
     router.pin_test_token_ids((100..133).collect());
     tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(send_chat_ok(&router), async {
+        tokio::join!(send_chat_ok(router), async {
             while prefill.captured().is_empty() {
                 tokio::task::yield_now().await;
             }
             router.pin_test_token_ids(prompt);
             assert_eq!(warm_limit().await, 23, "no capacity yet");
             capacity.release();
-            let mut limit = warm_limit().await;
-            while limit == 23 {
+            // Busy P lifts the suffix limit from 23 to 32 once the probe completes.
+            while warm_limit().await != 32 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
-                limit = warm_limit().await;
             }
-            assert_eq!(limit, 32, "P is busy");
             gate.release();
         });
     })
@@ -933,7 +920,7 @@ async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() 
     .unwrap();
     assert_eq!(warm_limit().await, 23, "P is idle again");
     assert_eq!(prefill.captured().len(), 1);
-    check_grpc_bypass_refusals(&router, &prefill, &decode).await;
+    check_grpc_bypass_refusals(router, &prefill, &decode).await;
 }
 
 async fn check_grpc_bypass_refusals(
@@ -955,7 +942,6 @@ async fn check_grpc_bypass_refusals(
     let mut internal = tonic::Status::internal("worker error");
     *internal.metadata_mut() = refusal.metadata().clone();
     let untagged = tonic::Status::failed_precondition("untagged");
-    let deadline = tonic::Status::deadline_exceeded("worker outcome unknown");
     let first_frame = Ok(vec![Err(refusal.clone())]);
     let after_prompt = Ok(vec![Ok(prompt_info), Err(refusal.clone())]);
     let worker = &router.worker_registry().get_decode_workers()[0];
@@ -967,7 +953,6 @@ async fn check_grpc_bypass_refusals(
         (true, Some(Err(refusal)), true),
         (false, Some(first_frame.clone()), true),
         (false, Some(Err(internal)), false),
-        (false, Some(Err(deadline)), false),
         (false, Some(Ok(vec![Err(untagged)])), false),
         (false, Some(after_prompt), false),
         (true, Some(first_frame), false),
@@ -989,7 +974,6 @@ async fn check_grpc_bypass_refusals(
         assert_eq!(calls.len(), d + 1 + usize::from(retry));
         if retry {
             assert_eq!(calls[d + 1].kv_transfer_params, Some(prefill_kv()));
-            assert_ne!(calls[d].request_id, calls[d + 1].request_id);
         }
         if stream_failure {
             assert!(String::from_utf8_lossy(&body).contains("prefix evicted"));

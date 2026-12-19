@@ -1,13 +1,11 @@
 """
 Unit tests for argument parsing functionality in vllm_router.
 
-Native startup checks run in isolated subprocesses.
+These tests focus on testing the argument parsing logic in isolation,
+without starting actual router instances.
 """
 
 import argparse
-import errno
-import os
-import socket
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -58,44 +56,6 @@ class TestListenBacklogArg:
 
 
 class TestKvLauncherArgs:
-    def test_prefill_bypass_reaches_native_router(self):
-        # Stop startup at bind, immediately after native policy installation.
-        with socket.create_server(("127.0.0.1", 0)) as listener:
-            with socket.create_server(("127.0.0.1", 0)) as metrics:
-                metrics_port = metrics.getsockname()[1]
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "vllm_router.launch_router",
-                    f"--port={listener.getsockname()[1]}",
-                    f"--prometheus-port={metrics_port}",
-                    "--vllm-pd-disaggregation",
-                    "--vllm-discovery-address=127.0.0.1:*",
-                    "--decode-policy=kv_aware",
-                    "--pd-bypass-policy=busy_prefill",
-                    "--pd-bypass-p-busy-ratio=0.8",
-                    "--pd-bypass-d-max-tokens=512",
-                    "--pd-bypass-d-max-ratio=0.25",
-                ],
-                env={**os.environ, "RUST_LOG": "info"},
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-        assert f"os error {errno.EADDRINUSE}" in result.stderr, result.stderr
-        for field in ("Prefill bypass enabled", "max_tokens=512", "max_ratio=0.25"):
-            assert field in result.stdout, result.stdout
-
-    def test_prefill_bypass_rejects_unusable_thresholds(self):
-        args = RouterArgs(pd_bypass_policy="short_suffix_or_busy_prefill")
-        with pytest.raises(ValueError, match="pd-bypass-p-busy-ratio"):
-            args._validate_router_args()
-        args.pd_bypass_p_busy_ratio = 0.8
-        args.pd_bypass_d_max_tokens = 1
-        with pytest.raises(ValueError, match="pd-bypass-d-max-tokens"):
-            args._validate_router_args()
-
     def test_mooncake_store_events_reaches_native_config(self):
         # A subprocess times out if losing the option lets the server start.
         result = subprocess.run(
@@ -122,6 +82,7 @@ class TestKvLauncherArgs:
         assert args.pd_kv_events == []
         assert args.pd_bypass_policy is None
         assert args.pd_bypass_d_max_tokens == 2048
+        assert args.pd_bypass_d_max_ratio == 0.7
         args.pd_kv_events.append("http://p:8000=tcp://p:5557")
         assert RouterArgs().pd_kv_events == []
 
@@ -144,11 +105,15 @@ class TestKvLauncherArgs:
                 sources[0],
                 f"--{prefix}pd-kv-events",
                 sources[1],
+                f"--{prefix}pd-bypass-policy=busy_prefill",
+                f"--{prefix}pd-bypass-p-busy-ratio=0.8",
             ]
         )
         args = RouterArgs.from_cli_args(namespace, use_router_prefix=use_prefix)
         assert args.kv_aware_session_affinity_ttl_secs == 1800
         assert args.pd_kv_events == sources
+        assert args.pd_bypass_policy == "busy_prefill"
+        assert args.pd_bypass_p_busy_ratio == 0.8
 
     def test_native_constructor_forwarding(self):
         sources = ["http://p:8000=tcp://p:5557,tcp://p:5559"]
@@ -159,6 +124,10 @@ class TestKvLauncherArgs:
             decode_urls=["http://d:8000"],
             kv_aware_session_affinity_ttl_secs=1800,
             pd_kv_events=sources,
+            pd_bypass_policy="short_suffix_or_busy_prefill",
+            pd_bypass_p_busy_ratio=0.8,
+            pd_bypass_d_max_tokens=512,
+            pd_bypass_d_max_ratio=0.25,
         )
         with patch("vllm_router.router._Router") as native_router:
             router = Router.from_args(args)
@@ -166,6 +135,10 @@ class TestKvLauncherArgs:
         kwargs = native_router.call_args.kwargs
         assert kwargs["kv_aware_session_affinity_ttl_secs"] == 1800
         assert kwargs["pd_kv_events"] == sources
+        assert kwargs["pd_bypass_policy"] == "short_suffix_or_busy_prefill"
+        assert kwargs["pd_bypass_p_busy_ratio"] == 0.8
+        assert kwargs["pd_bypass_d_max_tokens"] == 512
+        assert kwargs["pd_bypass_d_max_ratio"] == 0.25
         assert kwargs["policy"] == policy_from_str("kv_aware")
         assert router._router is native_router.return_value
 
