@@ -28,6 +28,33 @@ pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 SUITE = Path(__file__).parents[1] / "e2e/perf/router_policy"
 
 
+def test_nightly_selects_http_merged_case_without_standalone_grpc_job():
+    pipeline = yaml.safe_load(
+        (SUITE.parents[4] / ".buildkite/test-nightly.yml").read_text(encoding="utf-8")
+    )
+    steps = {
+        step["key"]: step
+        for group in pipeline["steps"]
+        for step in group.get("steps", [])
+        if "key" in step
+    }
+    assert "grpc-perf-e2e" not in steps
+    assert "pd_merge and c8" in steps["router-policy-perf-e2e"]["command"]
+    from tests.python.e2e.perf.router_policy.conftest import _scenario_cells
+
+    selected = {
+        (path.stem, level)
+        for path, level in _scenario_cells()
+        if path.stem.startswith("pd_merge") and level == 8
+    }
+    assert selected == {
+        ("pd_merge_cache_aware", 8),
+        ("pd_merge_cache_aware_http", 8),
+        ("pd_merge_kv_aware", 8),
+        ("pd_merge_kv_aware_affinity", 8),
+    }
+
+
 @pytest.fixture(
     params=(
         "pd_merge_cache_aware",
@@ -52,6 +79,123 @@ def worker_case(request, monkeypatch, tmp_path):
     return case_loader.load_router_policy_case(
         SUITE / "cases" / f"{request.param}.json"
     )
+
+
+@pytest.fixture
+def http_case(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        case_loader, "_vllm_rs_bin", lambda: pytest.fail("HTTP worker required vllm-rs")
+    )
+    monkeypatch.setattr(
+        case_loader, "packaged_replay_agentx_yaml", lambda _: tmp_path / "replay.yaml"
+    )
+    return case_loader.load_router_policy_case(
+        SUITE / "cases/pd_merge_cache_aware_http.json"
+    )
+
+
+def test_http_case_preserves_the_merged_trace_workload(http_case):
+    source = json.loads(
+        (SUITE / "cases/pd_merge_cache_aware.json").read_text(encoding="utf-8")
+    )
+    target = json.loads(http_case.path.read_text(encoding="utf-8"))
+    assert target.pop("id") == "pd_merge_cache_aware_http"
+    source.pop("id")
+    assert target["workers"].pop("protocol") == "http"
+    assert source["workers"].pop("protocol") == "grpc"
+    assert target["router_params"].pop("protocol") == "http"
+    source["router_params"].pop("protocol")
+    assert target == source
+    assert http_case.vllm_rs == ""
+
+
+def test_http_worker_commands_and_router_use_http(http_case):
+    ports = {
+        name: [base + i for i in range(4)]
+        for name, base in (("http", 31000), ("kv_pub", 33000), ("kv_replay", 34000))
+    }
+    ports.update(router=30000, metrics=30001)
+    run = SimpleNamespace(case=http_case, ports=ports)
+    for worker in range(4):
+        argv = engine_command(run, worker)
+        assert argv[:3] == ["vllm", "serve", http_case.model]
+        assert argv[argv.index("--port") + 1] == str(ports["http"][worker])
+        assert (
+            argv[argv.index("--served-model-name") + 1] == http_case.served_model_name
+        )
+        assert "--enable-prefix-caching" in argv
+        assert argv[argv.index("--kv-cache-memory-bytes") + 1] == str(12 * 1024**3)
+        assert "--grpc-port" not in argv
+        assert "--handshake-port" not in argv
+        assert "--" not in argv
+    command = stack_launcher.router_command(run)
+    index = command.index("--worker-urls")
+    assert command[index + 1 : index + 5] == [
+        f"http://127.0.0.1:{port}" for port in ports["http"]
+    ]
+    assert command[command.index("--policy") + 1] == "cache_aware"
+    assert "--vllm-pd-disaggregation" not in command
+
+
+def test_http_startup_pins_python_frontend_and_skips_control_rpc(
+    http_case, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    started = []
+
+    def worker(command, **options):
+        started.append((command, options))
+        return SimpleNamespace(proc=Mock(), label=options["label"], stop=Mock())
+
+    monkeypatch.setattr(stack_launcher, "launch_worker", worker)
+    health = Mock()
+    monkeypatch.setattr(stack_launcher, "wait_workers_ready", health)
+    control = Mock(side_effect=AssertionError("HTTP cache_aware queried gRPC control"))
+    monkeypatch.setattr(stack_launcher, "_grpc_kv_endpoints", control)
+    run = open_cell(http_case, out_dir=tmp_path)
+    try:
+        allocate_ports(run)
+        start_workers(run)
+        stack_launcher._require_resolved_kv_events(run)
+        assert len(started) == 4
+        assert [options["env"]["CUDA_VISIBLE_DEVICES"] for _, options in started] == [
+            "0",
+            "1",
+            "2",
+            "3",
+        ]
+        assert all(
+            options["env"]["VLLM_USE_RUST_FRONTEND"] == "0" for _, options in started
+        )
+        health.assert_called_once()
+        control.assert_not_called()
+    finally:
+        cleanup(run)
+        run.clients.close()
+
+
+@pytest.mark.parametrize(
+    "worker_protocol,router_protocol,policy,prefill_count",
+    [
+        ("http", "grpc", "cache_aware", 0),
+        ("ftp", "ftp", "cache_aware", 0),
+        ("http", "http", "kv_aware", 0),
+        ("http", "http", "cache_aware", 2),
+    ],
+)
+def test_http_replay_rejects_unsupported_combinations(
+    tmp_path, worker_protocol, router_protocol, policy, prefill_count
+):
+    raw = json.loads(
+        (SUITE / "cases/pd_merge_cache_aware_http.json").read_text(encoding="utf-8")
+    )
+    raw["workers"].update(protocol=worker_protocol, prefill_count=prefill_count)
+    raw["router_params"].update(protocol=router_protocol, policy=policy)
+    path = tmp_path / "case.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="protocols must match|HTTP replay currently"):
+        case_loader.load_router_policy_case(path)
 
 
 def test_router_policy_workers_use_portable_kv_hashes(worker_case):
@@ -485,6 +629,7 @@ def test_final_snapshot_failure_retains_failed_calibration(
         worker_count=2,
         prefill_count=prefill_count,
         policy="cache_aware",
+        router={"protocol": "grpc"},
         scenario=f"{prefix}_cache_aware",
         concurrency=1,
         task_num=1,

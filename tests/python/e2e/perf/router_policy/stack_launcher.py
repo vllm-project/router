@@ -60,6 +60,7 @@ from tests.python.helpers.process import (
     reserve_port,
     router_cmd,
     vllm_rs_serve_cmd,
+    vllm_serve_cmd,
 )
 
 
@@ -320,6 +321,15 @@ def engine_command(run: RouterPolicyStack, i: int):
         # vLLM 0.30 has no instance_topic option; use a fresh topic per start.
         "topic": uuid4().hex,
     }
+    if run.case.router["protocol"] == "http":
+        return vllm_serve_cmd(
+            "vllm",
+            run.case.model,
+            host="127.0.0.1",
+            port=ports["http"][i],
+            served_model_name=run.case.served_model_name,
+            **engine,
+        )
     return vllm_rs_serve_cmd(
         run.case.vllm_rs,
         run.case.model,
@@ -346,6 +356,9 @@ def start_workers(run: RouterPolicyStack, *, timeout: float = 1800) -> None:
             release_worker_port_holders(run.port_holders, i, case.worker_count)
             _release_kv_port_holders(run, i)
             worker_env = run.env | {"CUDA_VISIBLE_DEVICES": run.gpus[i]}
+            if case.router["protocol"] == "http":
+                # Match the Python HTTP frontend formerly measured by grpc-perf-e2e.
+                worker_env["VLLM_USE_RUST_FRONTEND"] = "0"
             if case.prefill_count:
                 run.nixl_port_holders[i].close()
                 run.nixl_port_holders[i] = None
@@ -562,35 +575,6 @@ def _grpc_kv_endpoints(port: int) -> list[str]:
         channel.close()
 
 
-def _http_kv_endpoints(port: int) -> list[str]:
-    url = f"http://127.0.0.1:{port}/kv_event_sources"
-    try:
-        response = httpx.get(url, timeout=5.0)
-        response.raise_for_status()
-        body = response.json()
-    except (httpx.HTTPError, json.JSONDecodeError) as exc:
-        raise RuntimeError(f"{url} unavailable: {exc}") from exc
-    found: list[str] = []
-
-    def walk(node: Any) -> None:
-        if isinstance(node, dict):
-            for key, child in node.items():
-                if (
-                    key in {"endpoint", "replay_endpoint"}
-                    and isinstance(child, str)
-                    and child
-                ):
-                    found.append(child)
-                else:
-                    walk(child)
-        elif isinstance(node, list):
-            for child in node:
-                walk(child)
-
-    walk(body)
-    return found
-
-
 def _require_resolved_kv_events(run: RouterPolicyStack) -> None:
     """Fail if a worker still advertises a KV event port of 0.
 
@@ -599,15 +583,16 @@ def _require_resolved_kv_events(run: RouterPolicyStack) -> None:
     ``/kv_event_sources``.
     """
 
+    # Native HTTP cache_aware replay uses text-prefix routing, not the verified
+    # KV index. Its Python frontend need not expose a KV-event control endpoint.
+    # The case loader restricts HTTP to merged cache_aware; keep the existing
+    # control-plane checks for every gRPC policy, including cache_aware.
+    if run.case.router["protocol"] == "http":
+        return
     ports = run.ports
-    scheme = str(run.case.router.get("protocol", "grpc"))
     for i in range(run.case.worker_count):
-        if scheme == "grpc":
-            label = f"engine{i} grpc://127.0.0.1:{ports['grpc'][i]} GetKvEventSources"
-            endpoints = _grpc_kv_endpoints(ports["grpc"][i])
-        else:
-            label = f"engine{i} http://127.0.0.1:{ports['http'][i]}/kv_event_sources"
-            endpoints = _http_kv_endpoints(ports["http"][i])
+        label = f"engine{i} grpc://127.0.0.1:{ports['grpc'][i]} GetKvEventSources"
+        endpoints = _grpc_kv_endpoints(ports["grpc"][i])
         if not endpoints:
             raise RuntimeError(f"{label} returned no KV event endpoints")
         unresolved = [item for item in endpoints if _endpoint_uses_port_zero(item)]

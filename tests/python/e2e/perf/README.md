@@ -76,6 +76,13 @@ attempts keep `calibration.json`, replay files, and logs under
 `execution-<id>/attempt-<number>/`. The first passing attempt writes the dashboard
 JSON under `tests/python/e2e/results/perf/`.
 
+Nightly selects 14 scenarios in three jobs: four merged router-policy scenarios
+(three gRPC policies plus Python HTTP cache-aware), two disaggregated policy
+scenarios, and eight L1 on/off waves. The standalone `grpc-perf-e2e` job has
+been removed; `grpc/` remains available for manual prefix-KV measurements. The
+new HTTP replay uses the same model and TraceLab workload as merged gRPC, rather
+than the former 27B/128K prefix-KV workload.
+
 ## grpc
 
 Run the gRPC suite (**must** target `perf/grpc`: `--perf-case` is registered only in
@@ -90,7 +97,7 @@ python -m pytest -sv tests/python/e2e/perf/grpc --perf-case=rust_grpc
 
 Configure paths in each scenario JSON under `router_policy/cases/` (see
 [`router_policy/README.md`](router_policy/README.md)). Run only that file (manual
-GPU benchmark; nightly runs the three c16 cells):
+GPU benchmark; nightly selects merged c8 HTTP/gRPC and disaggregated c8 cells):
 
 ```bash
 export MODEL=/path/to/model
