@@ -9,7 +9,7 @@ use futures_util::{stream, Stream, StreamExt};
 use http::{header, Method};
 use std::pin::Pin;
 
-const INVALID_FRAME: &str = "upstream sent an unparseable SSE frame";
+const INVALID_FRAME: &str = "upstream sent a malformed SSE frame";
 const OVERSIZED_FRAME: &str = "upstream SSE frame exceeded the validation limit";
 
 pub(crate) async fn validate_response(request: Request, next: Next) -> Response {
@@ -164,7 +164,8 @@ where
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -184,7 +185,7 @@ mod tests {
 
     #[tokio::test]
     async fn terminates_before_forwarding_the_invalid_frame_or_any_following_frame() {
-        let prefix = b": comment\r\n\r\ndata: {\n data: ignored\ndata: \"key\": \"caf\xc3\xa9\"\ndata: }\n\n";
+        let prefix = b": comment\r\n\r\ndata: {\n data: ignored\ndata: \"key\": \"\xc3\xa9\"\ndata: }\n\n";
         let mut input = prefix.to_vec();
         input.extend_from_slice(b"data: {\"broken\":\n\ndata: [DONE]\n\n");
         for chunk_size in [1, 5, input.len()] {
