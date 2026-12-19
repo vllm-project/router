@@ -1021,14 +1021,19 @@ impl VllmPDRouter {
             bootstrap_addr,
             dp_engine_ids,
         } = reg;
-        table.entry(bootstrap_port).or_default().insert(
-            base_url.clone(),
-            MooncakePrefillInfo {
+        let info = table
+            .entry(bootstrap_port)
+            .or_default()
+            .entry(base_url.clone())
+            .or_insert_with(|| MooncakePrefillInfo {
                 bootstrap_addr,
-                dp_engine_ids,
+                dp_engine_ids: HashMap::new(),
                 fallback_warning: Arc::new(Once::new()),
-            },
-        );
+            });
+        // A rank-pinned add's reply may cover only its prepared rank(s), so
+        // merge instead of replacing the bucket: already-published sibling
+        // ranks keep their transfer metadata.
+        info.dp_engine_ids.extend(dp_engine_ids);
         info!(
             prefill = %base_url,
             bootstrap_port,
@@ -5254,6 +5259,61 @@ mod tests {
                 .map(|(_, engine)| engine),
             Some("engine-1".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn mooncake_rank_only_bootstrap_reply_keeps_live_sibling_metadata() {
+        // Review follow-up: adding base@1 accepts a bootstrap reply that
+        // contains only rank 1, and replacing the shared bucket stripped the
+        // live base@0's transfer metadata. Queried IDs now merge into the
+        // bucket instead of replacing it.
+        let worker_url = spawn_mock_prefill_worker_dp2().await;
+        let rank0 = format!("{worker_url}@0");
+        let rank1 = format!("{worker_url}@1");
+        let (bootstrap_port, _served) = spawn_sequenced_mooncake_bootstrap(
+            r#"{"0": {"engine_id": "engine-0"}}"#,
+            1,
+            r#"{"1": {"engine_id": "engine-1"}}"#,
+        )
+        .await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::Mooncake;
+        router
+            .add_prefill_server(rank0.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        router
+            .add_prefill_server(rank1.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            router
+                .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
+                .map(|(_, engine)| engine),
+            Some("engine-0".to_string()),
+            "a rank-1-only reply must preserve the live rank 0 metadata"
+        );
+        assert_eq!(
+            router
+                .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
+                .map(|(_, engine)| engine),
+            Some("engine-1".to_string())
+        );
+
+        let live_rank0 = DPAwareWorker::new(
+            worker_url.clone(),
+            0,
+            2,
+            WorkerType::Prefill {
+                bootstrap_port: Some(bootstrap_port),
+            },
+        );
+        let params = router
+            .build_decode_kv_transfer_params(&live_rank0, None, Some("xfer-1"), None)
+            .expect("live rank 0 must keep its transfer metadata");
+        assert_eq!(params["remote_engine_id"], "engine-0");
     }
 
     #[tokio::test]
