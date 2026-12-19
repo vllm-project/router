@@ -15,6 +15,7 @@ mod program_adapter;
 mod response_usage;
 pub mod router;
 mod sse;
+pub(crate) mod strict_sse;
 mod usage_merge;
 mod usage_stream;
 pub mod vllm_pd_router;
