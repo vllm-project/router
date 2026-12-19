@@ -254,13 +254,17 @@ class SharedGpuPipelineTest(unittest.TestCase):
             doc = yaml.safe_load(
                 (ROOT / ".buildkite" / name).read_text(encoding="utf-8")
             )
-            step = next(s for s in leaves(doc["steps"]) if "resources" in s)
-            # #508 expands the exclusive timeout to include its host lease wait.
-            step["timeout_in_minutes"] = 450
-            actual = uploader.expand_steps([step], uploader.load_presets())[0]
-            self.assertEqual(actual["timeout_in_minutes"], 450)
-            self.assertIn("3600 bash", actual["command"])
-            self.assertNotIn("shared_gpu_timeout_in_minutes", actual)
+            step = next(
+                s for s in leaves(doc["steps"])
+                if s.get("env", {}).get("MORIIO_BACKEND") == "xgmi"
+            )
+            # Rolling back to exclusive changes only the command budget.
+            for exclusive, seconds in [(False, 3600), (True, 5340)]:
+                step["resources"]["exclusive"] = exclusive
+                actual = uploader.expand_steps([step], uploader.load_presets())[0]
+                self.assertEqual(actual["timeout_in_minutes"], 450)
+                self.assertIn(f"{seconds} bash", actual["command"])
+                self.assertNotIn("shared_gpu_timeout_in_minutes", actual)
 
     @unittest.skipUnless(
         shutil.which("timeout") and shutil.which("bash"),

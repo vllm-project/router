@@ -143,9 +143,9 @@ example's 5400-second lease budget. Review these limits together before enabling
 sharing or changing the budget; shared leases also include setup before the
 command starts, so this arithmetic alone does not guarantee teardown headroom.
 
-For rollback, set `exclusive: true` on affected jobs and drain shared runners.
-To restore legacy two-host exclusion, remove both `resources` and
-`shared_gpu_timeout_in_minutes` in the same change. Keep host claim guards
+For rollback, set `exclusive: true` under `resources` on affected jobs and
+drain shared runners. Keep the MoRI resource declarations and timeouts in
+place. The exclusive path uses the command timeout. Keep host claim guards
 installed until all shared claims have been resolved.
 
 ### Mock KV reliability acceptance
