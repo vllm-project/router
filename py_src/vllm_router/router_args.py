@@ -119,6 +119,7 @@ class RouterArgs:
     sse_forward_stall_timeout_secs: int = 120
     # Idle worker generation probe interval; appended last to preserve positional slots.
     worker_canary_interval_secs: int = 0
+    strict_sse: bool = False
 
     @staticmethod
     def add_cli_args(
@@ -569,6 +570,12 @@ class RouterArgs:
             type=int,
             default=RouterArgs.sse_forward_stall_timeout_secs,
             help="Maximum time in seconds for an SSE frame to wait for downstream queue capacity",
+        )
+        parser.add_argument(
+            f"--{prefix}strict-sse",
+            action="store_true",
+            default=RouterArgs.strict_sse,
+            help="End OpenAI-compatible SSE responses when an upstream data frame is malformed",
         )
         # Retry configuration
         parser.add_argument(
