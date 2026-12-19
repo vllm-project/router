@@ -702,7 +702,7 @@ fn track_response_inner(
                 .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
         })
         .flatten();
-    if success_status && !remaining_bytes.is_some_and(|len| len > 0) {
+    if success_status && remaining_bytes.is_none_or(|len| len == 0) {
         parts.extensions.insert(request_metrics::RequiresBodyEof);
     }
     Response::from_parts(
