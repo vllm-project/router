@@ -80,7 +80,8 @@ gauges at zero even while a worker is serving requests.
 For regular, prefill, and decode workers, reported load is the number of
 running plus waiting requests. A candidate pinned to a DP rank uses that
 rank's count; an unpinned candidate uses the total across the engines reported
-by its endpoint.
+by its endpoint. If a later scrape omits a rank included in the previous
+total, the router keeps the previous total until its original expiry.
 
 A worker can report zero while requests the router has already assigned
 are still in flight. `power_of_two` uses the router's own in-flight count

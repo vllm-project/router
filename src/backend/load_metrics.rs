@@ -77,6 +77,22 @@ impl EngineLoads {
             None => self.aggregate,
         }
     }
+
+    pub(crate) fn aggregate_covering(&self, previous_ranks: &mut Vec<usize>) -> Option<usize> {
+        let total = self.aggregate?;
+        if self.ranked.len() < previous_ranks.len()
+            || previous_ranks
+                .iter()
+                .any(|&rank| self.load_for(Some(rank)).is_none())
+        {
+            return None;
+        }
+        if self.ranked.len() > previous_ranks.len() {
+            previous_ranks.clear();
+            previous_ranks.extend(self.ranked.iter().map(|&(rank, _)| rank));
+        }
+        Some(total)
+    }
 }
 
 fn parse_loads(text: &str) -> Option<EngineLoads> {

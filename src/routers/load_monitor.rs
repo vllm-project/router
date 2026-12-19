@@ -99,6 +99,7 @@ impl GrpcLoadMonitor {
                             (Some(old), Some(new)) if old.topology.ptr_eq(&new.topology)
                         ) {
                             state.expires_at = None;
+                            state.aggregate_ranks.clear();
                             state.next_due = now;
                             state.failures = ScrapeFailures::default();
                         }
@@ -111,6 +112,7 @@ impl GrpcLoadMonitor {
                                 expires_at: None,
                                 in_flight: false,
                                 failures: ScrapeFailures::default(),
+                                aggregate_ranks: Vec::new(),
                             });
                         }
                     }
@@ -124,8 +126,9 @@ impl GrpcLoadMonitor {
                             match loads {
                                 Ok(loads) => {
                                     state.failures.previous_failed = false;
-                                    state.expires_at =
-                                        group.publish(&loads, expires_at).or(state.expires_at);
+                                    state.expires_at = group
+                                        .publish(&loads, expires_at, &mut state.aggregate_ranks)
+                                        .or(state.expires_at);
                                 }
                                 Err(error) => {
                                     // Leave the last report and its deadline untouched.
@@ -210,6 +213,8 @@ struct ScrapeSchedule {
     expires_at: Option<Instant>,
     in_flight: bool,
     failures: ScrapeFailures,
+    // The rank set covered by the last endpoint total for this topology.
+    aggregate_ranks: Vec<usize>,
 }
 
 impl ScrapeSchedule {
@@ -240,18 +245,26 @@ impl EndpointWorkers {
         &self,
         loads: &load_metrics::EngineLoads,
         expires_at: Option<Instant>,
+        aggregate_ranks: &mut Vec<usize>,
     ) -> Option<Instant> {
         let expires_at = expires_at?;
         if self.topology.strong_count() == 0 {
             return None;
         }
         let mut published = None;
+        let mut aggregate = None;
         for worker in &self.workers {
             if let Some(load) = worker.load_state() {
                 let rank = parse_dp_rank(worker.url())
                     .map(|rank| rank as usize)
                     .or_else(|| worker.dp_rank());
-                if let Some(count) = loads.load_for(rank) {
+                let count = match rank {
+                    Some(_) => loads.load_for(rank),
+                    None => {
+                        *aggregate.get_or_insert_with(|| loads.aggregate_covering(aggregate_ranks))
+                    }
+                };
+                if let Some(count) = count {
                     load.set_reported_load(Some((count, expires_at)), &self.topology);
                     published = Some(expires_at);
                 }
@@ -355,6 +368,7 @@ mod tests {
                     expires_at: None,
                     in_flight: false,
                     failures: ScrapeFailures::default(),
+                    aggregate_ranks: Vec::new(),
                 },
             ),
             (
@@ -364,6 +378,7 @@ mod tests {
                     expires_at: Some(now + interval),
                     in_flight: false,
                     failures: ScrapeFailures::default(),
+                    aggregate_ranks: Vec::new(),
                 },
             ),
         ]);
@@ -402,6 +417,7 @@ mod tests {
                 expires_at: Some(start + interval / 2 + slot_period * i),
                 in_flight: false,
                 failures: ScrapeFailures::default(),
+                aggregate_ranks: Vec::new(),
             })
             .collect();
         let mut cold = [
@@ -410,18 +426,21 @@ mod tests {
                 expires_at: Some(start + slot_period),
                 in_flight: false,
                 failures: ScrapeFailures::default(),
+                aggregate_ranks: Vec::new(),
             },
             ScrapeSchedule {
                 next_due: start,
                 expires_at: None,
                 in_flight: false,
                 failures: ScrapeFailures::default(),
+                aggregate_ranks: Vec::new(),
             },
             ScrapeSchedule {
                 next_due: start + slot_period * 4,
                 expires_at: None,
                 in_flight: false,
                 failures: ScrapeFailures::default(),
+                aggregate_ranks: Vec::new(),
             },
         ];
         let cold_count = cold.len();
@@ -602,8 +621,10 @@ mod tests {
             vllm:num_requests_waiting{engine=\"0\"} 2\n\
             vllm:num_requests_running{engine=\"1\"} 5\n\
             vllm:num_requests_waiting{engine=\"1\"} 0\n";
-        const UPDATED_METRICS: &str = "vllm:num_requests_running 9\n\
-            vllm:num_requests_waiting 0\n";
+        const UPDATED_METRICS: &str = "vllm:num_requests_running{engine=\"0\"} 4\n\
+            vllm:num_requests_waiting{engine=\"0\"} 0\n\
+            vllm:num_requests_running{engine=\"1\"} 5\n\
+            vllm:num_requests_waiting{engine=\"1\"} 0\n";
         let probes = Arc::new(AtomicUsize::new(0));
         let app = Router::new()
             .route(
@@ -698,22 +719,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn partial_scrape_keeps_missing_ranks_until_their_original_expiry() {
+    async fn partial_scrape_preserves_missing_rank_and_aggregate_expiry() {
         const FULL: &str = "vllm:num_requests_running{engine=\"0\"} 3\n\
             vllm:num_requests_waiting{engine=\"0\"} 0\n\
             vllm:num_requests_running{engine=\"1\"} 5\n\
             vllm:num_requests_waiting{engine=\"1\"} 0\n";
         const PARTIAL: &str = "vllm:num_requests_running{engine=\"0\"} 7\n\
             vllm:num_requests_waiting{engine=\"0\"} 0\n";
+        const DIFFERENT_RANKS: &str = "vllm:num_requests_running{engine=\"0\"} 7\n\
+            vllm:num_requests_waiting{engine=\"0\"} 0\n\
+            vllm:num_requests_running{engine=\"2\"} 0\n\
+            vllm:num_requests_waiting{engine=\"2\"} 0\n";
+        const RECOVERED: &str = "vllm:num_requests_running{engine=\"0\"} 7\n\
+            vllm:num_requests_waiting{engine=\"0\"} 0\n\
+            vllm:num_requests_running{engine=\"1\"} 6\n\
+            vllm:num_requests_waiting{engine=\"1\"} 0\n";
         let app = Router::new().route(
             "/metrics",
             get({
                 let probes = Arc::new(AtomicUsize::new(0));
                 move || {
-                    let body = if probes.fetch_add(1, Ordering::Relaxed) == 0 {
-                        FULL
-                    } else {
-                        PARTIAL
+                    let body = match probes.fetch_add(1, Ordering::Relaxed) {
+                        0 => FULL,
+                        1 => PARTIAL,
+                        2 => DIFFERENT_RANKS,
+                        _ => RECOVERED,
                     };
                     async move { body }
                 }
@@ -726,12 +756,9 @@ mod tests {
         let monitor = GrpcLoadMonitor::new(port, interval).unwrap();
         let registry = WorkerRegistry::new();
         let grpc_port = if port.get() == 50051 { 50052 } else { 50051 };
-        let workers = [0, 1].map(|rank| {
-            Arc::new(BasicWorker::new(
-                format!("grpc://127.0.0.1:{grpc_port}@{rank}"),
-                WorkerType::Regular,
-            ))
-        });
+        let base = format!("grpc://127.0.0.1:{grpc_port}");
+        let workers = [format!("{base}@0"), format!("{base}@1"), base]
+            .map(|url| Arc::new(BasicWorker::new(url, WorkerType::Regular)));
         for worker in &workers {
             registry.register(worker.clone());
         }
@@ -742,25 +769,53 @@ mod tests {
         let full = load_metrics::scrape(&monitor.client, url, interval)
             .await
             .unwrap();
-        group.publish(&full, Some(expiry));
+        let mut aggregate_ranks = Vec::new();
+        group.publish(&full, Some(expiry), &mut aggregate_ranks);
 
         let rank0 = workers[0].load_state().unwrap();
         let rank1 = workers[1].load_state().unwrap();
+        let aggregate = workers[2].load_state().unwrap();
         let refresh_at = start + interval;
         assert_eq!(rank0.reported_load(refresh_at), Some(3));
         assert_eq!(rank1.reported_load(refresh_at), Some(5));
+        assert_eq!(aggregate.reported_load(refresh_at), Some(8));
 
         let partial = load_metrics::scrape(&monitor.client, url, interval)
             .await
             .unwrap();
-        group.publish(&partial, Some(expiry + interval));
+        group.publish(&partial, Some(expiry + interval), &mut aggregate_ranks);
         assert_eq!(rank0.reported_load(refresh_at), Some(7));
         assert_eq!(
             rank1.reported_load(expiry - Duration::from_nanos(1)),
             Some(5)
         );
+        assert_eq!(
+            aggregate.reported_load(expiry - Duration::from_nanos(1)),
+            Some(8)
+        );
         assert_eq!(rank0.reported_load(expiry), Some(7));
         assert_eq!(rank1.reported_load(expiry), None);
+        assert_eq!(aggregate.reported_load(expiry), None);
+
+        let different_ranks = load_metrics::scrape(&monitor.client, url, interval)
+            .await
+            .unwrap();
+        group.publish(
+            &different_ranks,
+            Some(expiry + interval * 2),
+            &mut aggregate_ranks,
+        );
+        assert_eq!(aggregate.reported_load(expiry), None);
+
+        let recovered = load_metrics::scrape(&monitor.client, url, interval)
+            .await
+            .unwrap();
+        group.publish(
+            &recovered,
+            Some(expiry + interval * 2),
+            &mut aggregate_ranks,
+        );
+        assert_eq!(aggregate.reported_load(expiry + interval), Some(13));
         server.abort();
     }
 
