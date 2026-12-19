@@ -1268,6 +1268,8 @@ impl TieredMatchProvider for EmptyMatchProvider {}
 
 struct TargetBinding {
     target: RoutableTarget,
+    // Cache evidence follows the publisher. Load and affinity follow the local slot.
+    index_target: RoutableTarget,
     generation: u64,
     cache_key: Option<CacheKey>,
     matches: Arc<dyn TieredMatchProvider>,
@@ -1398,7 +1400,7 @@ impl SelectionPlan {
         position: usize,
         prefix: Option<&PrefixEstimate>,
     ) -> Option<KvRoutePrediction> {
-        let target = &self.bindings[position].target;
+        let target = &self.bindings[position].index_target;
         match self.prediction_shapes[position] {
             PredictionShape::Unavailable => None,
             PredictionShape::Single
@@ -1428,7 +1430,7 @@ impl SelectionPlan {
             return;
         }
         for (position, binding) in self.bindings.iter().enumerate() {
-            let Some(only_pool_revoked) = revoked.get(&binding.target).copied() else {
+            let Some(only_pool_revoked) = revoked.get(&binding.index_target).copied() else {
                 continue;
             };
             if self.grouped[position].is_empty()
@@ -1546,7 +1548,7 @@ impl KvAwarePolicy {
                 );
                 let local_hits = matches.local_hits();
                 let candidate = CandidateView {
-                    target: &binding.target,
+                    target: &binding.index_target,
                     matches: match stage {
                         WorkStage::Prefill => &matches.hits,
                         WorkStage::Decode { .. } => local_hits.unwrap_or(&matches.hits),
@@ -1572,7 +1574,7 @@ impl KvAwarePolicy {
                         let reused = prefix_estimate(&candidate, &params).credited_tokens as u64;
                         let reused = if nixl_pull {
                             binding.matches.nixl_decode_credit(
-                                binding.target.dp_rank,
+                                binding.index_target.dp_rank,
                                 tokens.len(),
                                 reused,
                             )
@@ -1622,7 +1624,7 @@ impl KvAwarePolicy {
                     && hashes.hashes.placement.as_deref().is_some_and(|placement| {
                         placement[evidence_start.unwrap_or_default()..]
                             .iter()
-                            .any(|proof| proof.target() == &binding.target)
+                            .any(|proof| proof.target() == &binding.index_target)
                     })
                 {
                     predicted_cached_tokens = Some(0);
@@ -1638,7 +1640,7 @@ impl KvAwarePolicy {
                 local_additional_tokens: uses_pool.then_some(local_additional_tokens),
                 decode_pool_credit,
                 input_tokens,
-                target: binding.target.clone(),
+                target: binding.index_target.clone(),
                 identity_verified,
                 predicted_cached_tokens,
             }
@@ -1720,6 +1722,7 @@ impl KvAwarePolicy {
         self.targets.insert(
             worker_url.into(),
             Arc::new(TargetBinding {
+                index_target: target.clone(),
                 target,
                 generation: self.next_generation.fetch_add(1, Ordering::AcqRel),
                 cache_key: None,
@@ -1737,12 +1740,32 @@ impl KvAwarePolicy {
         cache_key: CacheKey,
         matches: Arc<dyn TieredMatchProvider>,
     ) {
-        let shared_prefix = matches.shared_prefix_lookup(target.dp_rank);
+        let publisher = target.instance_id.clone();
+        self.register_cached_slot(worker_url.into(), target, publisher, cache_key, matches);
+    }
+
+    fn register_cached_slot(
+        &self,
+        worker_url: String,
+        target: RoutableTarget,
+        publisher: Arc<str>,
+        cache_key: CacheKey,
+        matches: Arc<dyn TieredMatchProvider>,
+    ) {
+        let Some(dp_rank) = matches.index_rank(target.dp_rank) else {
+            return self.register_target(worker_url, target);
+        };
+        let index_target = RoutableTarget {
+            instance_id: publisher,
+            dp_rank,
+        };
+        let shared_prefix = matches.shared_prefix_lookup(dp_rank);
         let _guard = self.selection_lock.lock();
         let block_size = cache_key.block_size;
         self.targets.insert(
-            worker_url.into(),
+            worker_url,
             Arc::new(TargetBinding {
+                index_target,
                 target,
                 generation: self.next_generation.fetch_add(1, Ordering::AcqRel),
                 cache_key: Some(cache_key),
@@ -1810,11 +1833,13 @@ impl KvAwarePolicy {
             .get(worker.url())
             .map(|entry| WorkerBinding::Registered(entry.value().clone()))
             .unwrap_or_else(|| {
+                let target = RoutableTarget {
+                    instance_id: Arc::from(worker.base_url()),
+                    dp_rank: worker.dp_rank().unwrap_or(0) as u32,
+                };
                 WorkerBinding::Unregistered(TargetBinding {
-                    target: RoutableTarget {
-                        instance_id: Arc::from(worker.base_url()),
-                        dp_rank: worker.dp_rank().unwrap_or(0) as u32,
-                    },
+                    index_target: target.clone(),
+                    target,
                     generation: 0,
                     cache_key: None,
                     matches: self.matches.clone(),
@@ -1851,7 +1876,7 @@ impl KvAwarePolicy {
                 tokens,
                 binding.block_size,
                 lora_name,
-                binding.target.dp_rank,
+                binding.index_target.dp_rank,
                 hashes,
             );
             let hit_count = matches.hits.len();
@@ -1871,7 +1896,7 @@ impl KvAwarePolicy {
                 if !matches.store_disk_continuations.is_empty()
                     && !evidence
                         .iter()
-                        .any(|proof| proof.is_pool() && proof.target() == &binding.target)
+                        .any(|proof| proof.is_pool() && proof.target() == &binding.index_target)
                 {
                     matches.store_disk_continuations.clear();
                 }
@@ -1892,7 +1917,7 @@ impl KvAwarePolicy {
                 "hit"
             });
             if scoped {
-                matches.retain_hits(|hit, _| hit.target == binding.target);
+                matches.retain_hits(|hit, _| hit.target == binding.index_target);
             } else {
                 // Mooncake continuations are produced by the target-scoped provider.
                 matches.store_disk_continuations.clear();
@@ -1910,7 +1935,7 @@ impl KvAwarePolicy {
         } else if binding.generation != 0 {
             MatchScope::Registered(binding.generation)
         } else {
-            MatchScope::Unregistered(binding.target.clone())
+            MatchScope::Unregistered(binding.index_target.clone())
         };
         let hits = cache
             .matches
@@ -1919,7 +1944,7 @@ impl KvAwarePolicy {
         if scoped || hits.hits.is_empty() {
             Cow::Borrowed(hits)
         } else {
-            let for_target = |hit: &&TierMatch| hit.target == binding.target;
+            let for_target = |hit: &&TierMatch| hit.target == binding.index_target;
             Cow::Owned(MatchLookup {
                 hits: hits.hits.iter().filter(for_target).cloned().collect(),
                 local_hit_count: hits
@@ -2168,7 +2193,7 @@ impl KvAwarePolicy {
                 let evidence = plan
                     .placement
                     .iter()
-                    .filter(|proof| proof.target() == &target);
+                    .filter(|proof| proof.target() == &binding.index_target);
                 let Some(pins) = pin_credit(evidence) else {
                     pin_failed = true;
                     if let Some(record) = record {
@@ -2192,7 +2217,7 @@ impl KvAwarePolicy {
                 match PlacementEvidence::try_pin_all(
                     plan.placement
                         .iter()
-                        .filter(|proof| proof.target() == &target),
+                        .filter(|proof| proof.target() == &binding.index_target),
                 ) {
                     Ok(pins) => Some(pins),
                     Err(_) => {
@@ -2499,7 +2524,7 @@ impl KvAwarePolicy {
                         ..self.params
                     };
                     let candidate = CandidateView {
-                        target: &binding.target,
+                        target: &binding.index_target,
                         matches: &matches.hits,
                         load: LoadSample::default(),
                         input_tokens: ids.len(),
@@ -2603,7 +2628,7 @@ impl KvAwarePolicy {
                 // additionally carries KV-credited prefill tokens.
                 load.active_requests = load.active_requests.max(workers[worker_index].load());
                 CandidateView {
-                    target: &binding.target,
+                    target: &binding.index_target,
                     matches,
                     load,
                     input_tokens: plan.input_tokens[position],
@@ -3054,17 +3079,31 @@ impl KvAwareOps for KvAwarePolicy {
         info: Option<&WorkerKvInfo>,
         matches: Option<Arc<dyn TieredMatchProvider>>,
     ) {
+        let local = worker.dp_rank().unwrap_or(0) as u32;
+        let publisher: Arc<str> = Arc::from(
+            info.map(|info| info.instance_id.as_str())
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| worker.base_url()),
+        );
+        // HTTP origins can share an engine instance ID but serve separate local ranks.
+        // Keep the load key stable even while discovery is unavailable.
         let target = RoutableTarget {
-            instance_id: Arc::from(
-                info.map(|info| info.instance_id.as_str())
-                    .filter(|id| !id.is_empty())
-                    .unwrap_or_else(|| worker.base_url()),
-            ),
-            dp_rank: worker.dp_rank().unwrap_or(0) as u32,
+            instance_id: if crate::backend::is_grpc_url(worker.base_url()) {
+                publisher.clone()
+            } else {
+                Arc::from(worker.base_url())
+            },
+            dp_rank: local,
         };
         match (info.and_then(|info| info.cache_key.clone()), matches) {
             (Some(cache_key), Some(matches)) => {
-                self.register_target_with_cache_identity(worker.url(), target, cache_key, matches);
+                self.register_cached_slot(
+                    worker.url().into(),
+                    target,
+                    publisher,
+                    cache_key,
+                    matches,
+                );
             }
             _ => self.register_target(worker.url(), target),
         }
@@ -6056,6 +6095,144 @@ mod tests {
         let receipt = select().unwrap();
         assert_eq!(matches.2.load(Ordering::Relaxed) - queries_before, 3);
         assert_eq!(receipt.new_prefill_tokens, 5);
+        release_receipt(&workers, &receipt);
+    }
+
+    #[test]
+    fn shared_publisher_id_does_not_merge_http_origin_load() {
+        struct Publisher(u32);
+        impl TieredMatchProvider for Publisher {
+            fn index_rank(&self, local: u32) -> Option<u32> {
+                (local == 0).then_some(self.0)
+            }
+        }
+        let policy = KvAwarePolicy::default();
+        let workers: Vec<Arc<dyn Worker>> = [1u32, 2]
+            .into_iter()
+            .map(|rank| {
+                let worker = Arc::new(DPAwareWorker::new(
+                    format!("http://worker{rank}:8000"),
+                    0,
+                    2,
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>;
+                let info = WorkerKvInfo {
+                    instance_id: "replica".into(),
+                    block_size: Some(16),
+                    ranks: vec![rank],
+                    cache_key: Some(CacheKey {
+                        model: "m".into(),
+                        block_size: 16,
+                    }),
+                };
+                KvAwareOps::register_worker(
+                    &policy,
+                    worker.as_ref(),
+                    Some(&info),
+                    Some(Arc::new(Publisher(rank))),
+                );
+                worker
+            })
+            .collect();
+        let receipt = policy
+            .select_worker_with_receipt(&workers[..1], Some(&vec![1; 32768]), None, None, None, &[])
+            .unwrap();
+
+        let plan = policy
+            .prepare_selection(
+                &workers,
+                QualifiedKvInput {
+                    tokens: KvRequestTokens::Shared(None),
+                    eligibility: None,
+                },
+                None,
+                None,
+                true,
+                false,
+            )
+            .unwrap();
+        assert_eq!(plan.bindings[0].index_target.dp_rank, 1);
+        assert_eq!(plan.bindings[1].index_target.dp_rank, 2);
+        assert!(plan.bindings[0].cache_key.is_some());
+        assert!(plan.bindings[1].cache_key.is_some());
+        let loads = || {
+            policy
+                .candidate_views(&workers, &plan)
+                .iter()
+                .map(|c| c.load.active_prefill_tokens)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(loads(), [32768, 0]);
+        receipt.slot.as_ref().unwrap().begin_decode();
+    }
+    #[test]
+    fn publisher_remap_keeps_inflight_load_on_the_local_slot() {
+        struct Publisher(bool);
+        impl TieredMatchProvider for Publisher {
+            fn index_rank(&self, local: u32) -> Option<u32> {
+                if self.0 {
+                    (local == 0).then_some(3)
+                } else {
+                    Some(local)
+                }
+            }
+        }
+        let policy = KvAwarePolicy::default();
+        let workers: Vec<Arc<dyn Worker>> = [0, 3]
+            .into_iter()
+            .map(|rank| {
+                Arc::new(DPAwareWorker::new(
+                    "http://worker:8000".into(),
+                    rank,
+                    4,
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let register = |verified| {
+            for worker in &workers {
+                policy.register_target_with_cache_identity(
+                    worker.url(),
+                    target("engine", worker.dp_rank().unwrap() as u32),
+                    CacheKey {
+                        model: "m".into(),
+                        block_size: 16,
+                    },
+                    Arc::new(Publisher(verified)),
+                );
+            }
+        };
+        register(false);
+        let receipt = policy
+            .select_worker_with_receipt(&workers[..1], Some(&vec![1; 32768]), None, None, None, &[])
+            .unwrap();
+        register(true);
+        let plan = policy
+            .prepare_selection(
+                &workers,
+                QualifiedKvInput {
+                    tokens: KvRequestTokens::Shared(None),
+                    eligibility: None,
+                },
+                None,
+                None,
+                true,
+                false,
+            )
+            .unwrap();
+        assert_eq!(plan.bindings[0].index_target.dp_rank, 3);
+        assert!(plan.bindings[0].cache_key.is_some());
+        assert!(plan.bindings[1].cache_key.is_none());
+        let loads = || {
+            policy
+                .candidate_views(&workers, &plan)
+                .iter()
+                .map(|c| c.load.active_prefill_tokens)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(loads(), [32768, 0]);
+        receipt.slot.as_ref().unwrap().begin_decode();
+        assert_eq!(loads(), [0, 0]);
         release_receipt(&workers, &receipt);
     }
 
