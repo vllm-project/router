@@ -27,8 +27,8 @@ hybrid mocks cover selection of the worker holding the cached prefix.
 The former Qwen3-0.6B dual-worker acceptance case and its CUDA ready/ROCm
 nightly jobs are retired. CPU integration mocks cover cache-holder routing,
 gRPC, streaming and overlapping requests; the hybrid cases validate real
-worker cache accounting. A replacement ROCm smoke for the retired case is
-not configured.
+worker cache accounting. The scheduled ROCm smoke covers a single worker.
+Multi-worker placement remains untested by that lane.
 
 The ready GPU lane uses one `h100_1` job to run `qwen3_5_4b-http` and
 `deepseek_v4_tiny-http` sequentially, both in Merge mode. Each case uses one
@@ -178,3 +178,15 @@ each test's temporary directory.
 The earlier 16-GPU results in PR #639 used a standalone cross-node fixture.
 Those results do not validate this newly checked-in deployment path or the
 new expected-token assertions; rerun the commands above to validate them.
+
+
+### ROCm smoke
+
+The scheduled ROCm lane runs `qwen3_0_6b_rocm-grpc` through the same acceptance
+fixture with one Qwen3-0.6B worker. It checks warm, partial and cold reuse against
+worker metrics; it does not test multi-worker placement or P/D transfers.
+The case declares seed 0 and a 16-token full-attention block. Older engines
+without cache-group size diagnostics use the explicit worker block size only
+for a single full-attention group. Hybrid layouts still require diagnostics.
+The existing `mi300_2` preset is retained; this is one-worker execution, not a
+change to host lease or GPU reservation policy.
