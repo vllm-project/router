@@ -59,7 +59,7 @@ pub(super) fn worker_descriptor(worker: &WorkerDiscovery) -> Result<WorkerDescri
         server_info,
         sources,
         model_id: worker.model_id.clone(),
-        hybrid: worker.hybrid.clone(),
+        hybrid: worker.hybrid.as_ref().map(CacheCapabilities::local_layout),
         assumed_plain_full: worker.assumed_plain_full,
         connector: None,
     })
@@ -75,7 +75,13 @@ impl KvIndexSupervisor {
         deadline: Instant,
     ) -> Result<RegistrationProbe, String> {
         let mut worker = self.discover_for_role(base, connector).await;
-        let fenced = lifecycle.state.lock().hash_fence.is_active();
+        let fenced = {
+            let mut state = lifecycle.state.lock();
+            if worker.sources.as_ref().is_err_and(|e| !e.probe.retryable()) {
+                state.retry_sources = false;
+            }
+            state.hash_fence.is_active()
+        };
         if fenced {
             let report = self.probe_startup_hash(base, &mut worker, true).await;
             let state = lifecycle.state.lock();
@@ -122,7 +128,10 @@ impl KvIndexSupervisor {
                     .unwrap_or_default(),
             });
         }
-        if fenced || !lifecycle.keeps_descriptor(&lifecycle.state.lock(), &descriptor) {
+        if fenced
+            || lifecycle.external_rank.is_some()
+            || !lifecycle.keeps_descriptor(&lifecycle.state.lock(), &descriptor)
+        {
             self.probe_admission_hashes(base, &mut worker, Some(deadline))
                 .await;
             if !fenced {
@@ -246,6 +255,7 @@ pub(super) fn grpc_kv_event_source_entries(
 ) -> KvEventSourcesResponse {
     sources
         .into_iter()
+        .filter(has_kv_event_endpoint)
         .filter_map(|source| {
             let Some(rank) = source.data_parallel_rank else {
                 warn!(
@@ -272,6 +282,12 @@ pub(super) fn grpc_kv_event_source_entries(
             ))
         })
         .collect()
+}
+
+fn has_kv_event_endpoint(source: &KvEventSource) -> bool {
+    // The native frontend also advertises its live-only stream for each rank.
+    // Router subscribes to the ZMQ publisher, which has a replay endpoint.
+    source.transport != "grpc" || !source.endpoint.is_empty()
 }
 
 pub(super) fn server_model_id(server_info: &ServerInfo) -> Option<String> {
@@ -303,7 +319,9 @@ pub(super) fn layout_model<'a>(
 ) -> &'a str {
     info.model_path
         .as_deref()
-        .filter(|path| layout.ranks.iter().all(|rank| rank.model == *path))
+        .into_iter()
+        .chain(info.served_model_aliases.iter().map(String::as_str))
+        .find(|name| layout.ranks.iter().all(|rank| rank.model == *name))
         .unwrap_or(served_model)
 }
 
@@ -410,7 +428,11 @@ pub(super) async fn fetch_native_sources(
             Ok(response) => response,
             Err(status) => return (Err(grpc_sources_unavailable(worker_url, status)), Ok(None)),
         };
-        let rank_count = response.sources.len();
+        let rank_count = response
+            .sources
+            .iter()
+            .filter(|source| has_kv_event_endpoint(source))
+            .count();
         let sources = grpc_kv_event_source_entries(worker_url, response.sources);
         if sources.len() != rank_count {
             return (Ok(sources), Err("invalid KV event source ranks".into()));
@@ -1020,5 +1042,29 @@ mod tests {
         assert_eq!(entries["0"].encoding, None);
         assert_eq!(entries["0"].schema_version, None);
         assert!(super::super::events_enabled(&entries["0"]));
+    }
+
+    #[test]
+    fn grpc_live_stream_does_not_shadow_the_zmq_publisher() {
+        let publisher = KvEventSource {
+            transport: "zmq".to_owned(),
+            endpoint: "tcp://*:5557".to_owned(),
+            replay_endpoint: "tcp://*:5657".to_owned(),
+            topic: "boot-42".to_owned(),
+            data_parallel_rank: Some(5),
+            ..Default::default()
+        };
+        let live_stream = KvEventSource {
+            transport: "grpc".to_owned(),
+            data_parallel_rank: Some(5),
+            ..Default::default()
+        };
+        let entries =
+            grpc_kv_event_source_entries("grpc://worker:50051", vec![publisher, live_stream]);
+        assert_eq!(entries["5"].topic, "boot-42");
+        assert_eq!(
+            entries["5"].replay_endpoint.as_deref(),
+            Some("tcp://*:5657")
+        );
     }
 }

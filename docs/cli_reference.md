@@ -54,6 +54,8 @@ width. `f32` and `f64` are floating-point values. Python's `integer` and
 | `--version` | `flag` | `n/a` | — | — | Print the Rust binary version and exit; `-V` is also accepted. |
 | `--max-payload-size` | `usize` | `536870912` | `integer` | `536870912` | Maximum request body size in bytes; the default is 512 MiB. |
 | `--request-timeout-secs` | `u64` | `1800` | `integer` | `1800` | Request timeout in seconds. |
+| `--listen-backlog` | `u32` | `128` | `integer` | `128` | `listen(2)` backlog of the client-facing socket: how many completed connections can wait to be accepted. The kernel caps it at `net.core.somaxconn`. Raise it for clients that open many connections at once. Accepted range: 1 to 2147483647 in both CLIs. |
+| `--sse-forward-stall-timeout-secs` | `u64` | `120` | `integer` | `120` | Maximum wait for downstream queue capacity on each bounded HTTP SSE hand-off. Defaults to 120 seconds. Must be greater than 0. Independent of the upstream request timeout. |
 | `--pool-idle-timeout-secs` | `u64` | `2` | — | — | Idle lifetime for pooled backend HTTP connections in seconds; 0 disables reuse. |
 | `--max-concurrent-requests` | `usize` | `32768` | `integer` | `32768` | Token bucket capacity for request admission; does not enforce a hard limit on in-flight requests. |
 | `--queue-size` | — | — | `integer` | `100` | Pending request queue capacity; `0` disables queuing and returns 429 when full. |
@@ -87,7 +89,8 @@ while an earlier request is still running, even with `--max-concurrent-requests 
 | `--kv-event-block-size` | `u32` | `16` | `integer` | `16` | KV cache block size in tokens for static event publishers. |
 | `--kv-event-model` | `string` | `unset` | `string` | `unset` | Model id advertised to static KV-event sources; `unset` keeps the served model id. |
 | `--kv-event-strict-recovery` | `flag` | `false` | `flag` | `false` | Require complete worker recovery or a worker KV clear before granting cache credit. Requests remain routable by load while the source is recovering. |
-| `--kv-hybrid-layout` | `std::path::PathBuf` | `unset` | `string` | `unset` | Cache group, hash and reuse rules keyed by worker URL. [Setup](load_balancing/kv_aware.md#choose-a-layout-configuration). |
+| `--kv-hybrid-layout` | `std::path::PathBuf` | `unset` | `string` | `unset` | Cache group, hash and reuse rules keyed by worker URL. [Manual setup](load_balancing/kv_aware.md#manual-configuration). |
+| `--mooncake-store-events` | `string` | `unset` | `string` | `unset` | Mooncake Store ZMQ event endpoint for KV-aware routing. [Setup](load_balancing/kv_aware.md#mooncake-store-events). |
 | `--kv-event-topic` | `string (repeatable)` | `[]` | `string (repeatable)` | `[]` | Static event topics as `WORKER_URL=TOPIC[,TOPIC...]`, in DP-rank order. |
 
 The Rust CLI requires worker URLs in regular mode unless service discovery is
@@ -108,6 +111,9 @@ and the Rust OpenAI backend use different configuration paths. See
 | `--kv-penalty-external` | `f64` | `0.6` | `float` | `0.6` | Transfer credit for an authorized external KV source. Worker events alone cannot establish shared-pool residency. |
 | `--kv-penalty-disk` | `f64` | `0.3` | `float` | `0.3` | Disk-tier KV transfer credit for kv_aware. |
 | `--kv-aware-session-affinity-ttl-secs` | `u64` | `unset` | `integer` | `unset` | Idle affinity TTL in seconds (1–31536000); unset disables affinity. In PD mode, applies only to decode. |
+| `--session-affinity` | `off, hard` | `off` | `off, hard` | `off` | Hard pin in front of a stateless policy. `off` leaves current launch lines unchanged. Regular HTTP router only; P/D and OpenAI modes log a warning and leave it off. |
+| `--session-affinity-ttl-secs` | `u64` | `7200` | `integer` | `7200` | Idle seconds before a hard session pin is forgotten. Must be 1–31536000 with `--session-affinity hard`; ignored while `off`. |
+| `--prefix-preparation-timeout-ms` | `u64` | `1000` | `integer` | `1000` | Deadline in milliseconds (1–60000) shared by one request's candidate HTTP workers to prepare token IDs through `/render` or `/tokenize`, used by `cache_aware` and `kv_aware`. A worker that has not answered by then has no prepared tokens for that request. |
 | `--cache-threshold` | `f32` | `0.3` | `float` | `0.3` | Cache-match threshold from 0.0 to 1.0 for cache-aware routing. |
 | `--balance-abs-threshold` | `usize` | `64` | `integer` | `64` | Cache-aware load balancing absolute threshold; used together with the relative threshold. |
 | `--balance-rel-threshold` | `f32` | `1.5` | `float` | `1.5` | Cache-aware load balancing relative threshold; used together with the absolute threshold. |
@@ -236,6 +242,7 @@ The bootstrap port annotation is fixed to `vllm.ai/bootstrap-port`.
 | `--health-check-timeout-secs` | `u64` | `5` | `integer` | `5` | Health check request timeout in seconds. |
 | `--health-check-interval-secs` | `u64` | `60` | `integer` | `60` | Seconds between runtime health checks. |
 | `--health-check-endpoint` | `string` | `/health` | `string` | `/health` | Worker health endpoint path. |
+| `--worker-canary-interval-secs` | `u64` | `0` | `integer` | `0` | Idle worker generation check interval, or 0 to disable. See [worker canary](worker_canary.md). |
 
 ## Logging and metrics
 

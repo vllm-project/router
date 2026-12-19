@@ -20,6 +20,7 @@ pub mod request_identity;
 pub mod routers;
 pub mod server;
 pub mod service_discovery;
+pub mod session_affinity;
 mod token_estimator;
 pub mod tokenizer;
 pub mod tree;
@@ -51,6 +52,9 @@ struct Router {
     kv_penalty_external: f64,
     kv_penalty_disk: f64,
     kv_aware_session_affinity_ttl_secs: Option<u64>,
+    session_affinity: config::SessionAffinityMode,
+    session_affinity_ttl_secs: u64,
+    prefix_preparation_timeout_ms: u64,
     pd_kv_events: Vec<String>,
     kv_event_source: Vec<String>,
     kv_event_replay_source: Vec<String>,
@@ -58,6 +62,7 @@ struct Router {
     kv_event_model: Option<String>,
     kv_event_strict_recovery: bool,
     kv_hybrid_layout: Option<std::path::PathBuf>,
+    mooncake_store_events: Option<String>,
     kv_event_topic: Vec<String>,
     pd_pair: Vec<String>,
     worker_startup_timeout_secs: u64,
@@ -87,6 +92,8 @@ struct Router {
     prometheus_port: Option<u16>,
     prometheus_host: Option<String>,
     request_timeout_secs: u64,
+    listen_backlog: u32,
+    sse_forward_stall_timeout_secs: u64,
     request_id_headers: Option<Vec<String>>,
     vllm_pd_disaggregation: bool,
     vllm_discovery_address: Option<String>,
@@ -115,6 +122,7 @@ struct Router {
     health_check_timeout_secs: u64,
     health_check_interval_secs: u64,
     health_check_endpoint: String,
+    worker_canary_interval_secs: u64,
     // IGW (Inference Gateway) configuration
     enable_igw: bool,
     queue_size: usize,
@@ -242,12 +250,14 @@ impl Router {
             pd_kv_event_sources: sources.pd,
             pd_worker_pairs: config::parse_pd_worker_pairs(&self.pd_pair)?,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
+            mooncake_store_events: self.mooncake_store_events.clone(),
             policy,
             host: self.host.clone(),
             port: self.port,
             connection_mode: config::ConnectionMode::Http,
             max_payload_size: self.max_payload_size,
             request_timeout_secs: self.request_timeout_secs,
+            sse_forward_stall_timeout_secs: self.sse_forward_stall_timeout_secs,
             worker_startup_timeout_secs: self.worker_startup_timeout_secs,
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
@@ -279,6 +289,9 @@ impl Router {
             disable_retries: self.disable_retries,
             disable_circuit_breaker: self.disable_circuit_breaker,
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
+            session_affinity: self.session_affinity,
+            session_affinity_ttl_secs: self.session_affinity_ttl_secs,
+            prefix_preparation_timeout_ms: self.prefix_preparation_timeout_ms,
             health_check: config::HealthCheckConfig {
                 failure_threshold: self.health_failure_threshold,
                 success_threshold: self.health_success_threshold,
@@ -405,7 +418,15 @@ impl Router {
         kv_event_strict_recovery = false,
         kv_hybrid_layout = None,
         kv_event_topic = vec![],
-        pd_pair = vec![]
+        pd_pair = vec![],
+        // Keep the upstream session-affinity options in their positional slots.
+        session_affinity = String::from("off"),
+        session_affinity_ttl_secs = 7200,
+        prefix_preparation_timeout_ms = 1000,
+        listen_backlog = server::DEFAULT_LISTEN_BACKLOG,
+        mooncake_store_events = None,
+        sse_forward_stall_timeout_secs = config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
+        worker_canary_interval_secs = 0
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -487,7 +508,23 @@ impl Router {
         kv_hybrid_layout: Option<std::path::PathBuf>,
         kv_event_topic: Vec<String>,
         pd_pair: Vec<String>,
+        session_affinity: String,
+        session_affinity_ttl_secs: u64,
+        prefix_preparation_timeout_ms: u64,
+        listen_backlog: u32,
+        mooncake_store_events: Option<String>,
+        sse_forward_stall_timeout_secs: u64,
+        worker_canary_interval_secs: u64,
     ) -> PyResult<Self> {
+        let session_affinity = match session_affinity.as_str() {
+            "off" => config::SessionAffinityMode::Off,
+            "hard" => config::SessionAffinityMode::Hard,
+            other => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "session_affinity must be 'off' or 'hard', got {other:?}"
+                )))
+            }
+        };
         if wasm_middleware_sha256
             .as_deref()
             .map(str::trim)
@@ -513,6 +550,9 @@ impl Router {
             kv_penalty_external,
             kv_penalty_disk,
             kv_aware_session_affinity_ttl_secs,
+            session_affinity,
+            session_affinity_ttl_secs,
+            prefix_preparation_timeout_ms,
             pd_kv_events,
             kv_event_source,
             kv_event_replay_source,
@@ -520,6 +560,7 @@ impl Router {
             kv_event_model,
             kv_event_strict_recovery,
             kv_hybrid_layout,
+            mooncake_store_events,
             kv_event_topic,
             pd_pair,
             worker_startup_timeout_secs,
@@ -549,6 +590,8 @@ impl Router {
             prometheus_port,
             prometheus_host,
             request_timeout_secs,
+            listen_backlog,
+            sse_forward_stall_timeout_secs,
             request_id_headers,
             vllm_pd_disaggregation,
             vllm_discovery_address,
@@ -574,6 +617,7 @@ impl Router {
             health_check_timeout_secs,
             health_check_interval_secs,
             health_check_endpoint,
+            worker_canary_interval_secs,
             enable_igw,
             queue_size,
             queue_timeout_secs,
@@ -632,7 +676,7 @@ impl Router {
 
         // Block on the async startup function
         runtime.block_on(async move {
-            server::startup(server::ServerConfig {
+            let config = server::ServerConfig {
                 host: self.host.clone(),
                 port: self.port,
                 router_config,
@@ -646,6 +690,7 @@ impl Router {
                 prometheus_config,
                 request_timeout_secs: self.request_timeout_secs,
                 pool_idle_timeout_secs: server::DEFAULT_POOL_IDLE_TIMEOUT_SECS,
+                listen_backlog: self.listen_backlog,
                 request_id_headers: self.request_id_headers.clone(),
                 trace_config: if self.enable_trace {
                     Some(config::TraceConfig {
@@ -655,9 +700,11 @@ impl Router {
                 } else {
                     None
                 },
-            })
-            .await
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+            };
+            let interval = std::time::Duration::from_secs(self.worker_canary_interval_secs);
+            server::startup_with_worker_canary(config, interval)
+                .await
+                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
         })
     }
 }
