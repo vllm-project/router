@@ -9,6 +9,7 @@ use super::consts::{CHAT_ROUTE, WAIT_DURATION};
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::header::CONTENT_TYPE;
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Json;
@@ -30,6 +31,8 @@ pub enum Mode {
     Reply,
     /// Hold, then the normal reply.
     HoldThenReply,
+    /// Hold, then this status and a JSON error.
+    HoldThenFailWithStatus(StatusCode),
     /// The headers and the first byte of the body at once; hold the rest.
     StallBody,
     /// `StallBody`, but the body is not JSON.
@@ -395,6 +398,11 @@ async fn handle(State(mock): State<Mock>, Json(request): Json<Value>) -> Respons
             }
             life.finish();
             ([(CONTENT_TYPE, content_type)], format!("{head}{rest}")).into_response()
+        }
+        Mode::HoldThenFailWithStatus(status) => {
+            mock.hold().await;
+            life.finish();
+            (status, Json(json!({"error": "injected failure"}))).into_response()
         }
         Mode::StallBody
         | Mode::StallBodyInvalidJson
