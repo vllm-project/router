@@ -603,7 +603,7 @@ async fn run_one(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::core::{BasicWorker, DPAwareWorker, HealthConfig};
+    use crate::core::{BasicWorker, DPAwareWorker};
     use axum::{
         extract::State,
         http::{HeaderMap, StatusCode},
@@ -1206,7 +1206,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn igw_registrations_keep_passive_defaults_and_exclude_unpinned_dp() {
+    async fn igw_registrations_use_configured_health_and_exclude_unpinned_dp() {
         use crate::config::{PolicyConfig, RouterConfig, RoutingMode};
         let health_check = HealthCheckConfig {
             timeout_secs: 17,
@@ -1239,12 +1239,11 @@ mod tests {
                 .unwrap();
             let worker = registry.get_by_url(url).unwrap();
             let health = &worker.metadata().health_config;
-            let defaults = HealthConfig::default();
-            assert_eq!(health.timeout_secs, defaults.timeout_secs);
-            assert_eq!(health.check_interval_secs, defaults.check_interval_secs);
-            assert_eq!(health.endpoint, defaults.endpoint);
-            assert_eq!(health.failure_threshold, defaults.failure_threshold);
-            assert_eq!(health.success_threshold, defaults.success_threshold);
+            assert_eq!(health.timeout_secs, health_check.timeout_secs);
+            assert_eq!(health.check_interval_secs, health_check.check_interval_secs);
+            assert_eq!(health.endpoint, health_check.endpoint);
+            assert_eq!(health.failure_threshold, health_check.failure_threshold);
+            assert_eq!(health.success_threshold, health_check.success_threshold);
             assert_eq!(worker.dp_rank(), None);
             assert_eq!(worker.dp_size(), (dp_size > 1).then_some(dp_size));
             let state = worker.canary_state().unwrap();
@@ -1253,8 +1252,7 @@ mod tests {
                 assert!(reserve().is_none());
                 continue;
             }
-            // Canary decisions still obey the Router's thresholds, not the
-            // passive defaults used by this registration.
+            // Canary decisions use the same configured thresholds as passive health.
             let config = ProbeConfig::from(&health_check);
             let apply = |result| reserve().unwrap().apply(worker.as_ref(), config, result);
             assert_eq!(apply(ResultKind::Ok), ResultKind::Ok);
