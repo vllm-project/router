@@ -1,5 +1,19 @@
 use super::*;
 use crate::program_scheduling::ProgramBindingStrategy;
+use std::collections::HashMap;
+
+pub(crate) fn validate_pd_selectors(
+    prefill: &HashMap<String, String>,
+    decode: &HashMap<String, String>,
+) -> Result<(), &'static str> {
+    if prefill.is_empty() && decode.is_empty() {
+        return Err("vLLM PD mode with service discovery requires at least one non-empty selector (prefill or decode)");
+    }
+    if prefill == decode {
+        return Err("--prefill-selector and --decode-selector must differ: identical selectors would exclude every matching Pod from both pools");
+    }
+    Ok(())
+}
 
 /// Configuration validator
 pub struct ConfigValidator;
@@ -634,11 +648,10 @@ impl ConfigValidator {
                 }
             }
             RoutingMode::VllmPrefillDecode { .. } => {
-                if discovery.prefill_selector.is_empty() && discovery.decode_selector.is_empty() {
-                    return Err(ConfigError::ValidationFailed {
-                        reason: "vLLM PD mode with service discovery requires at least one non-empty selector (prefill or decode)".to_string(),
-                    });
-                }
+                validate_pd_selectors(&discovery.prefill_selector, &discovery.decode_selector)
+                    .map_err(|reason| ConfigError::ValidationFailed {
+                        reason: reason.into(),
+                    })?;
             }
             RoutingMode::OpenAI { .. } => {
                 // OpenAI mode doesn't use service discovery
@@ -1693,6 +1706,58 @@ mod tests {
 
         let result = ConfigValidator::validate(&config);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn pd_discovery_rejects_identical_selectors_only_when_enabled() {
+        let mut discovery = DiscoveryConfig {
+            enabled: true,
+            prefill_selector: [
+                ("app".into(), "vllm".into()),
+                ("pool".into(), "chat".into()),
+            ]
+            .into(),
+            decode_selector: [
+                ("pool".into(), "chat".into()),
+                ("app".into(), "vllm".into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let mode = RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: None,
+        };
+        let validate = |d: &DiscoveryConfig| ConfigValidator::validate_discovery(d, &mode);
+        let err = validate(&discovery).unwrap_err().to_string();
+        assert!(
+            err.contains("--prefill-selector") && err.contains("--decode-selector"),
+            "{err}"
+        );
+        discovery.enabled = false;
+        validate(&discovery).unwrap();
+        discovery.enabled = true;
+        discovery.selector = discovery.prefill_selector.clone();
+        ConfigValidator::validate_discovery(
+            &discovery,
+            &RoutingMode::Regular {
+                worker_urls: vec![],
+            },
+        )
+        .unwrap();
+
+        discovery.decode_selector.remove("pool");
+        validate(&discovery).unwrap();
+        discovery.decode_selector.clear();
+        validate(&discovery).unwrap();
+        discovery.prefill_selector.clear();
+        assert!(validate(&discovery)
+            .unwrap_err()
+            .to_string()
+            .contains("at least one"));
     }
 
     #[test]

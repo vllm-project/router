@@ -21,7 +21,20 @@ fn with_decode_label(mut pod: Pod) -> Pod {
 }
 
 #[tokio::test]
-async fn role_changes_and_ambiguity_reconcile_the_actual_pd_pools() {
+async fn identical_selectors_fail_before_kubernetes_client_setup() {
+    let mut config = create_pd_config();
+    config.decode_selector.clone_from(&config.prefill_selector);
+    let error = start_service_discovery(config, create_test_router().await)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("identical selectors"), "{error}");
+}
+
+async fn pd_pool() -> (
+    Arc<crate::server::AppContext>,
+    Arc<dyn RouterTrait>,
+    ServiceDiscoveryConfig,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -38,7 +51,12 @@ async fn role_changes_and_ambiguity_reconcile_the_actual_pd_pools() {
     let ctx = test_context();
     let router: Arc<dyn RouterTrait> =
         Arc::new(VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap());
-    let config = pd_config(port);
+    (ctx, router, pd_config(port))
+}
+
+#[tokio::test]
+async fn role_changes_and_ambiguity_reconcile_the_actual_pd_pools() {
+    let (ctx, router, config) = pd_pool().await;
     let prefill = create_pd_k8s_pod("worker", "127.0.0.1", "prefill", Some(9001));
     let both = with_decode_label(prefill.clone());
     let mut decode = both.clone();
@@ -81,6 +99,99 @@ async fn role_changes_and_ambiguity_reconcile_the_actual_pd_pools() {
             assert!(workers.is_empty());
         }
     }
+}
+
+#[tokio::test]
+async fn same_name_ambiguous_replacement_follows_delete_or_completed_relist() {
+    let (ctx, router, config) = pd_pool().await;
+    let mut state = PodMembership::default();
+    let tracked = PodTracker::default();
+    let old = create_pd_k8s_pod("worker", "127.0.0.1", "prefill", None);
+    let mut new = old.clone();
+    new.metadata.uid = Some("replacement".into());
+    let both = with_decode_label(new.clone());
+    let a = old.metadata.uid.as_deref();
+    let b = new.metadata.uid.as_deref();
+
+    for (event, expected_uid) in [
+        // An ordered watch deletes the old incarnation before applying the new one.
+        (Event::Apply(old.clone()), a),
+        (Event::Delete(old.clone()), None),
+        (Event::Apply(both.clone()), None),
+        // If Delete was missed, a different UID alone cannot establish recency.
+        (Event::Apply(old.clone()), a),
+        (Event::Apply(both.clone()), a),
+        (Event::Init, a),
+        (Event::InitApply(both.clone()), a),
+        (Event::Init, a), // interrupted list
+        (Event::InitApply(both), a),
+        (Event::InitDone, None),
+        // Delayed old events cannot evict the replacement once it is eligible.
+        (Event::Apply(new.clone()), b),
+        (Event::Delete(old.clone()), b),
+        (Event::Apply(with_decode_label(old.clone())), b),
+    ] {
+        process_watch_event(event, &mut state, &config, &tracked, &router).await;
+        assert_eq!(
+            tracked
+                .lock()
+                .unwrap()
+                .get("/worker")
+                .and_then(|p| p.uid.as_deref()),
+            expected_uid
+        );
+        assert_eq!(
+            ctx.worker_registry.get_prefill_workers().len(),
+            if expected_uid.is_some() { 2 } else { 0 }
+        );
+        assert!(ctx.worker_registry.get_decode_workers().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn unready_dual_match_warns_once_and_withdraws_all_ranks() {
+    let (ctx, router, config) = pd_pool().await;
+    let mut state = PodMembership::default();
+    let tracked = PodTracker::default();
+    let mut pod = create_pd_k8s_pod("worker", "127.0.0.1", "prefill", None);
+    pod.metadata.namespace = Some("inference".into());
+    process_watch_event(
+        Event::Apply(pod.clone()),
+        &mut state,
+        &config,
+        &tracked,
+        &router,
+    )
+    .await;
+    assert_eq!(ctx.worker_registry.get_prefill_workers().len(), 2);
+
+    pod.status.as_mut().unwrap().conditions = None;
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    process_watch_event(
+        Event::Apply(with_decode_label(pod)),
+        &mut state,
+        &config,
+        &tracked,
+        &router,
+    )
+    .await;
+    assert!(tracked.lock().unwrap().is_empty());
+    assert!(ctx.worker_registry.get_prefill_workers().is_empty());
+    assert!(ctx.worker_registry.get_decode_workers().is_empty());
+    let output = std::fs::read_to_string(log.path()).unwrap();
+    let warnings: Vec<_> = output
+        .lines()
+        .filter(|line| line.contains("matches both"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{output}");
+    assert!(warnings[0].contains("namespace=\"inference\""));
+    assert!(warnings[0].contains("pod=\"worker\""));
 }
 
 #[tokio::test]

@@ -211,7 +211,9 @@ Selectors are converted to maps. An omitted selector is empty in both CLIs;
 when the same key appears more than once, the last value wins. In PD mode,
 use `--prefill-selector` and `--decode-selector` for the two worker roles.
 The bootstrap port annotation is fixed to `vllm.ai/bootstrap-port`.
-A Pod matching both P/D selectors is excluded from both pools. See the
+With Kubernetes P/D discovery enabled, identical non-empty selectors prevent
+startup. Other selectors that can overlap trigger a startup warning. A Pod
+matching both selectors is excluded from both pools. See the
 [Pod discovery contract and upgrade guide](kubernetes/worker-discovery.md).
 
 ## Retries

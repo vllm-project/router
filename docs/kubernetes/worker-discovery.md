@@ -1,6 +1,8 @@
 # Kubernetes Pod discovery
 
-> **Upgrade note:** Previously, a Pod matching both P/D selectors fell through into the prefill pool. It is now excluded from both pools with a warning log. Before upgrading, audit both selectors together—for example, `app=vllm` for prefill alongside `app=vllm role=decode` for decode will exclude every decode Pod and can leave the decode pool empty.
+> **Upgrade note:** Check both P/D selectors before upgrading. Router now rejects identical non-empty selectors at startup, even when the labels are listed in a different order. If distinct selectors can overlap, Router warns once at startup. Each Pod that matches both is logged and excluded from both pools, even when unready. Previously, a Ready Pod matching both entered the prefill pool.
+>
+> For example, `app=vllm` for prefill alongside `app=vllm role=decode` for decode excludes every decode Pod and can leave the decode pool empty. Use a shared key with different values such as `role=prefill` and `role=decode`.
 
 ## Deploy a pool
 
@@ -66,8 +68,10 @@ The router tracks Pods by `namespace/name` and uses the UID to identify the curr
 | Registration fails | Not recorded as registered. Retried on the next relevant watch update or full relist (there is no separate retry timer). |
 | Backend becomes unhealthy | Health checks can take a registered worker out of rotation, but passing HTTP health checks cannot override lost Pod eligibility. |
 | Unready, terminating, deleted, unmatched, or matches both roles | Removed from the pool if it owns the endpoint, allowing another eligible Pod on that IP to take over. |
-| UID, endpoint, or role changes | Old registration is removed before adding the replacement. If the new add fails, the stale role is not restored. |
+| Eligible replacement with a new UID, endpoint, or role | Old registration is removed before adding the replacement. If the new add fails, the stale role is not restored. |
 | Watch reset | Stages a fresh list until `InitDone`, so an interrupted relist will not drop existing workers (membership stays at the last committed state during an API outage). |
+
+For a same-name replacement, the live watch assumes `Delete` for the old UID precedes `Apply` for the new UID. UIDs identify Pods but do not tell the router which event is newer. An ineligible `Apply` with a different UID cannot evict the registered Pod. If the old `Delete` is missed and the replacement matches both roles, the old endpoint can still receive traffic until the delete arrives or a full relist completes.
 
 To drain a worker, mark the Pod unready and wait for all of its ranks to disappear from `GET /workers` on every router. Once removed, the router stops sending new requests to that worker, though in-flight requests continue until they finish—the router does not wait for streams to drain or migrate them, so keep the engine alive long enough for active requests to complete.
 

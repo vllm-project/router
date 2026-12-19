@@ -137,16 +137,12 @@ impl PodInfo {
 
     /// Check if a pod event should be allowed through the watcher stream firewall.
     /// Returns true if the pod matches the selector or is currently in the tracked set.
-    fn should_allow_event<T>(
-        pod: &Pod,
-        config: &ServiceDiscoveryConfig,
-        tracked_pods: &HashMap<String, T>,
-    ) -> bool {
-        let pod_key = Self::pod_key_from_meta(
-            pod.metadata.namespace.as_deref(),
-            pod.metadata.name.as_deref(),
-        );
-        tracked_pods.contains_key(&pod_key) || Self::should_include(pod, config)
+    fn should_allow_event<T>(pod: &Pod, included: bool, tracked_pods: &HashMap<String, T>) -> bool {
+        included
+            || tracked_pods.contains_key(&Self::pod_key_from_meta(
+                pod.metadata.namespace.as_deref(),
+                pod.metadata.name.as_deref(),
+            ))
     }
 
     /// Parse Pod metadata. Use [`Self::should_include`] to check discovery eligibility.
@@ -232,19 +228,42 @@ impl PodInfo {
     }
 }
 
+// Non-empty equality selectors can both match unless a shared key requires different values.
+fn selectors_may_overlap(
+    prefill: &HashMap<String, String>,
+    decode: &HashMap<String, String>,
+) -> bool {
+    !prefill.is_empty()
+        && !decode.is_empty()
+        && prefill
+            .iter()
+            .all(|(key, value)| decode.get(key).is_none_or(|other| other == value))
+}
+
 pub async fn start_service_discovery(
     config: ServiceDiscoveryConfig,
     router: Arc<dyn RouterTrait>,
 ) -> Result<task::JoinHandle<()>, kube::Error> {
-    // Don't initialize anything if service discovery is disabled
-    if !config.enabled {
-        // Return a generic error when service discovery is disabled
-        return Err(kube::Error::Api(kube::error::ErrorResponse {
-            status: "Disabled".to_string(),
-            message: "Service discovery is disabled".to_string(),
+    let config_error = |status: &str, message: &str| {
+        kube::Error::Api(kube::error::ErrorResponse {
+            status: status.into(),
+            message: message.into(),
             reason: "ConfigurationError".to_string(),
             code: 400,
-        }));
+        })
+    };
+    if !config.enabled {
+        return Err(config_error("Disabled", "Service discovery is disabled"));
+    }
+
+    if config.pd_mode {
+        let prefill = &config.prefill_selector;
+        let decode = &config.decode_selector;
+        crate::config::validate_pd_selectors(prefill, decode)
+            .map_err(|message| config_error("Failure", message))?;
+        if selectors_may_overlap(prefill, decode) {
+            warn!("Prefill and decode selectors may overlap. Pods matching both will be excluded from both pools. Use distinct values for a shared label such as role");
+        }
     }
 
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -511,7 +530,7 @@ async fn process_watch_event(
         Event::Init => membership.snapshot = PodSnapshot::default(),
         Event::InitApply(pod) => {
             let terminating = pod.metadata.deletion_timestamp.is_some();
-            if !terminating && PodInfo::should_include(&pod, config) {
+            if PodInfo::should_include(&pod, config) && !terminating {
                 if let Some(info) =
                     PodInfo::from_pod(&pod, Some(config)).filter(PodInfo::is_healthy)
                 {
@@ -549,7 +568,9 @@ async fn process_watch_event(
             membership.snapshot.exclusions.clear();
         }
         Event::Apply(pod) => {
-            if !PodInfo::should_allow_event(&pod, config, &membership.claims.pods) {
+            // Diagnose ambiguous labels even if the Pod is unready or has no usable IP.
+            let included = PodInfo::should_include(&pod, config);
+            if !PodInfo::should_allow_event(&pod, included, &membership.claims.pods) {
                 return;
             }
             if pod.metadata.deletion_timestamp.is_some() {
@@ -558,8 +579,8 @@ async fn process_watch_event(
                         .reconcile([ip], "terminating", config, tracked, router)
                         .await;
                 }
-            } else if let Some(info) = PodInfo::from_pod(&pod, Some(config))
-                .filter(|info| info.is_healthy() && PodInfo::should_include(&pod, config))
+            } else if let Some(info) =
+                PodInfo::from_pod(&pod, Some(config)).filter(|info| included && info.is_healthy())
             {
                 let ip = info.ip;
                 let old = membership.claims.insert(info).filter(|old| *old != ip);
@@ -1944,6 +1965,20 @@ mod tests {
     }
 
     #[test]
+    fn selector_overlap_requires_compatible_nonempty_constraints() {
+        let config = create_pd_config();
+        let prefill = &config.prefill_selector;
+        let broad = HashMap::from([("app".into(), "vllm".into())]);
+        let independent = HashMap::from([("decode".into(), "yes".into())]);
+        assert!(selectors_may_overlap(prefill, &broad));
+        assert!(selectors_may_overlap(&broad, prefill));
+        assert!(selectors_may_overlap(prefill, &independent));
+        assert!(!selectors_may_overlap(prefill, &config.decode_selector));
+        assert!(!selectors_may_overlap(prefill, &HashMap::new()));
+        assert!(!selectors_may_overlap(&HashMap::new(), prefill));
+    }
+
+    #[test]
     fn test_filter_firewall_logic() {
         let mut tracked_pods = HashMap::new();
         tracked_pods.insert(
@@ -1970,7 +2005,7 @@ mod tests {
         );
         assert!(!PodInfo::should_allow_event(
             &unrelated_pod,
-            &config,
+            PodInfo::should_include(&unrelated_pod, &config),
             &tracked_pods
         ));
 
@@ -1987,7 +2022,7 @@ mod tests {
         new_worker_pod.metadata.labels = Some(labels);
         assert!(PodInfo::should_allow_event(
             &new_worker_pod,
-            &config,
+            PodInfo::should_include(&new_worker_pod, &config),
             &tracked_pods
         ));
 
@@ -2002,7 +2037,7 @@ mod tests {
         // Labels empty or canary -> mismatched selector, but pod is tracked
         assert!(PodInfo::should_allow_event(
             &tracked_pod_mutated,
-            &config,
+            PodInfo::should_include(&tracked_pod_mutated, &config),
             &tracked_pods
         ));
     }
