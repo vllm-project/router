@@ -270,6 +270,47 @@ Both pipelines include forks.
 
 ### Shared hardware retry
 
+Temporary verification on PR #732: the `perf-job-retry-probe` ready step runs
+only on branch `ci/failed-scenario-retry`. It uses a CPU Python container and
+the real retry plugin/artifact transport, with one passing scenario and one
+synthetic latency measurement that always misses its baseline. The first
+attempt should report one pass and one regression, exit 42, and retry once.
+The retry should log `Retained 1; running 1 scenarios.`, fail with exit 42
+again, and stop. The ready build is intentionally red. This probe produces no
+dashboard measurements and is excluded from ordinary Python test discovery.
+Remove this temporary step and `.buildkite/probes/test_perf_job_retry.py`
+after verification and before merge.
+
+The four NVIDIA performance jobs in `test-nightly.yml` additionally retry pure
+performance-threshold failures once (exit 42). Their explicitly loaded
+`tests.python.helpers.perf_job_retry` plugin makes one measurement per pytest
+scenario per job, replacing the case JSON's in-process retries in these jobs.
+Each pytest invocation has a separate `--perf-job-retry-suite` ID; the two gRPC
+backends retain independent outcomes. Any ordinary assertion, invalid metric,
+setup/teardown error, or mixed failure keeps the ordinary failure status.
+
+Before finishing, each invocation uploads its scenario manifest under
+`target/perf-job-retry/<step-key>/<retry-count>/<suite>.json`. On retry, the
+plugin downloads the immediately preceding attempt's manifest from the same
+build and step, including retried jobs. It validates the commit, invocation
+arguments and complete collected node ID list, restores earlier dashboard JSON
+artifacts, and deselects passed/skipped scenarios before fixtures start. Failed
+or unfinished scenarios run on the new allocation; a previously failing scenario
+that now skips still fails the job. A fully retained invocation exits successfully
+without starting its workers. The new manifest contains cumulative outcomes, so
+Buildkite's normal retry status represents all original scenarios.
+
+If a manifest or required result artifact is unavailable or incompatible, the
+invocation runs its complete selection instead of trusting partial state. A
+manifest upload error fails the job without requesting an automatic threshold
+retry. Original attempt logs and diagnostics remain on the retried job; artifact
+downloads across attempts need `--include-retried-jobs`. Earlier dashboard JSON
+is also uploaded with the latest attempt so consumers of that attempt retain
+passed measurements. Manual retries use the same resume policy, including when
+all scenarios have already passed. A retry allocates a new job/pod; it does not
+guarantee a different physical node. Local runs without the plugin keep their
+existing case-level retries. The plugin supports serial pytest only.
+
 The `x-hardware-retry` block in
 [`ci_mirror_hardwares.yml`](ci_mirror_hardwares.yml) controls all six CUDA and
 ROCm hardware presets. The uploader expands `retry: *hardware_retry` into each

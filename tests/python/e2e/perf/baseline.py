@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -109,8 +110,16 @@ def _metric_value(result: dict[str, Any], path: str) -> float | None:
 
 
 class BaselineRegression(AssertionError):
-    def __init__(self, attempt: int, max_attempts: int, failures: list[str]) -> None:
+    def __init__(
+        self,
+        attempt: int,
+        max_attempts: int,
+        failures: list[str],
+        *,
+        is_threshold_regression: bool = True,
+    ) -> None:
         self.failures = failures
+        self.is_threshold_regression = is_threshold_regression
         details = "\n".join(failures)
         super().__init__(
             f"Attempt {attempt}/{max_attempts} missed performance targets\n{details}"
@@ -127,12 +136,14 @@ class BaselineAttempt:
         if not self.metrics:
             return
         failures = []
+        valid_metrics = True
         comparisons = {}
         for metric in self.metrics:
             actual = _metric_value(result, metric.path)
             improvement = None
             passed = False
             if actual is None:
+                valid_metrics = False
                 failures.append(f"invalid or missing metric {metric.path}")
             else:
                 # Decimal preserves exact percentage boundaries from JSON numbers.
@@ -170,7 +181,12 @@ class BaselineAttempt:
             "metrics": comparisons,
         }
         if failures:
-            raise BaselineRegression(self.number, self.max_attempts, failures)
+            raise BaselineRegression(
+                self.number,
+                self.max_attempts,
+                failures,
+                is_threshold_regression=valid_metrics,
+            )
 
     @contextmanager
     def archive_wave(
@@ -201,6 +217,10 @@ class BaselineAttempt:
 
 def run_with_baseline(config: BaselineConfig, run: Callable[[BaselineAttempt], T]) -> T:
     """Retry a completed measurement that missed its performance targets."""
+    if os.environ.get("ROUTER_PERF_JOB_RETRY") == "1":
+        # The opted-in CI plugin persists failed node IDs and asks Buildkite for
+        # a new job allocation. Do not spend its retry budget on this machine.
+        return run(BaselineAttempt(1, 1, config.metrics))
     attempts = 1 + config.retry if config.metrics else 1
     for number in range(1, attempts):
         try:
