@@ -108,12 +108,18 @@ one more active session than the least loaded available worker. Otherwise,
 normal placement applies. The child has its own pin and never refreshes the
 parent's idle timer.
 
-On the native vLLM HTTP P/D path, each stage checks the hint independently.
+Native vLLM P/D admission checks the hint independently for each stage
+with static HTTP or gRPC worker pools.
 Program-scheduled chat and completion requests bypass native admission and
 neither read nor create these stage pins. Use
 `--prefill-session-affinity hard --prefill-policy least_load` for prefill and
 `--decode-session-affinity hard --decode-policy least_load` for decode.
 Enabling one stage does not require enabling the other.
+
+With hard Decode affinity and a session key, `cache_aware` commits the
+Decode worker at admission. This keeps an in-flight request from recreating
+a pin after `/finish_session`. Without a session key, the policy can still
+defer its decision until Prefill completes.
 
 vLLM ZMQ discovery rejects hard session pins on either stage at startup.
 If you previously used `--session-affinity hard` with discovery, remove it

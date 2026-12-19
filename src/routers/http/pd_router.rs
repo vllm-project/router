@@ -33,16 +33,19 @@ use tracing::{debug, error, info, warn};
 /// Whether a decode policy can be re-run at dispatch and still produce a
 /// meaningful answer.
 ///
-/// The policy owns the answer — kv_aware reads live occupancy, KV events and
-/// affinity; cache_aware re-runs from the prepared prefix selection the caller
-/// carries into the commitment — so this router-side helper only forwards the
-/// one input the policy cannot see.
+/// A hard session pin must be decided at admission. Acquiring it again at
+/// dispatch could recreate a session finished while Prefill was running.
+/// Policies with their own affinity (including kv_aware) decide as usual.
 fn decode_policy_can_defer(
     policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
 ) -> bool {
     context.worker_pairs.is_none()
         && policy.can_redecide_at_dispatch(context.decode_cache.is_some())
+        && !(context.session_keys.is_some()
+            && context.decode_session_affinity.is_some_and(|pin| {
+                pin.is_enabled() && crate::session_affinity::SessionAffinity::applies(policy.name())
+            }))
 }
 
 /// Stage eligibility shared by admission and the deferred commitment.
@@ -237,7 +240,7 @@ enum StagePin {
 /// the policy is not run a second time.
 fn stage_session_pin(
     stage: Stage,
-    persistent: &[Arc<dyn Worker>],
+    workers: &[Arc<dyn Worker>],
     projected: &[Arc<dyn Worker>],
     selected_indices: &[usize],
     endpoints: &[PdEndpoint],
@@ -256,17 +259,21 @@ fn stage_session_pin(
     }
     // `projected` is a fresh PolicyWorker per selection. The pin module matches
     // by allocation address, so the pin has to hold the registered worker.
+    let persistent: Vec<_> = selected_indices
+        .iter()
+        .map(|&index| workers[index].clone())
+        .collect();
     let (picked, outcome) = if let Some(idx) = context
         .session_keys
-        .and_then(|keys| keys.inherit(affinity, policy, persistent))
+        .and_then(|keys| keys.inherit(affinity, policy, &persistent))
     {
         (idx, crate::session_affinity::AffinityOutcome::Bind)
     } else if let Some(selection) = affinity.route(
         context.session_keys.map(|keys| keys.key.as_str()),
-        persistent,
+        &persistent,
         &[],
         policy.ranks_by_load(),
-        |counts| stage_first_pick(policy, persistent, projected, counts, context, stage),
+        |counts| stage_first_pick(policy, &persistent, projected, counts, context, stage),
     ) {
         selection
     } else {
@@ -396,10 +403,6 @@ fn select_stage(
                 .get(&(stage, endpoints[index].clone()))
                 .is_none_or(|load| load.decode_tokens().is_some())
         });
-    let persistent: Vec<Arc<dyn Worker>> = selected_indices
-        .iter()
-        .map(|&index| workers[index].clone())
-        .collect();
     let projected: Vec<Arc<dyn Worker>> = selected_indices
         .iter()
         .map(|&index| {
@@ -422,7 +425,7 @@ fn select_stage(
         });
     match stage_session_pin(
         stage,
-        &persistent,
+        workers,
         &projected,
         &selected_indices,
         endpoints,
@@ -993,7 +996,7 @@ impl PdRouterBase {
             }
             // A deferred decode decision is provisional, so its affinity
             // outcome is recorded by the commit, not here.
-            if !deferred {
+            if !deferred && kv_aware_ops(decode_policy.as_ref()).is_some() {
                 if let Some(outcome) = selection.decode.affinity_outcome {
                     crate::metrics::RouterMetrics::record_pd_affinity_decision("decode", outcome);
                 }
@@ -4204,6 +4207,21 @@ mod admission_tests {
             ..context()
         };
         assert!(decode_policy_can_defer(&cache, &prepared_context));
+
+        // finish_session may run while Prefill is in flight. A pending
+        // request must not acquire a new session pin at Decode dispatch.
+        let hard = crate::session_affinity::SessionAffinity::hard(60);
+        let session = keys("session");
+        let mut pinned = PdRequestContext {
+            decode_session_affinity: Some(&hard),
+            ..prepared_context
+        };
+        assert!(decode_policy_can_defer(&cache, &pinned));
+        pinned.session_keys = Some(&session);
+        assert!(!decode_policy_can_defer(&cache, &pinned));
+        assert!(decode_policy_can_defer(&kv, &pinned));
+        pinned.decode_session_affinity = None;
+        assert!(decode_policy_can_defer(&cache, &pinned));
 
         let round_robin = RoundRobinPolicy::default();
         assert!(!decode_policy_can_defer(&round_robin, &context()));

@@ -1632,16 +1632,15 @@ impl VllmPDRouter {
         // worker cannot be committed and a new one has no stale price.
         candidates = self.live_decode_candidates(input.pool);
         Self::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
-        let decode_affinity = self.policy_registry.decode_session_affinity();
-        let session_keys = self.stage_session_keys(headers, request, input.model_id.as_deref());
         let context = PdRequestContext {
             worker_pairs: None,
             prefill_inputs: None,
             model_id: input.model_id.as_deref(),
             legacy_policy_input: None,
-            session_keys: session_keys.as_ref(),
+            // Hard pins are resolved at admission. Never re-read session headers here.
+            session_keys: None,
             prefill_session_affinity: None,
-            decode_session_affinity: Some(decode_affinity.as_ref()),
+            decode_session_affinity: None,
             prefill_cache: None,
             decode_cache: decode_cache.as_ref(),
             headers: None,
@@ -6992,6 +6991,77 @@ mod tests {
             assert!(router.pd_router.pd_load.snapshot().is_empty());
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn finish_session_during_prefill_does_not_recreate_the_decode_pin() {
+        use crate::config::{RouterConfig, SessionAffinityMode};
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let app = Router::new().route("/health", get(|| async { "ok" }));
+        let p = spawn_test_server(app.clone().route(
+            "/v1/completions",
+            post({
+                let entered = entered.clone();
+                let release = release.clone();
+                move || async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    Json(json!({"kv_transfer_params": {"do_remote_prefill": true}}))
+                }
+            }),
+        ))
+        .await;
+        let d = spawn_test_server(app.route(
+            "/v1/completions",
+            post(|| async { Json(json!({"choices": [{"text": "ok"}]})) }),
+        ))
+        .await;
+        let config = RouterConfig {
+            kv_connector: KvConnector::Nixl,
+            decode_session_affinity: Some(SessionAffinityMode::Hard),
+            worker_startup_timeout_secs: 5,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
+                .unwrap(),
+        );
+        ctx.policy_registry
+            .set_prefill_policy(Arc::new(crate::policies::RoundRobinPolicy::new()));
+        ctx.policy_registry
+            .set_decode_policy(Arc::new(crate::policies::CacheAwarePolicy::new()));
+        let router = VllmPDRouter::new(vec![(p, None)], vec![d.clone()], None, &ctx)
+            .await
+            .unwrap();
+        let worker = router.worker_registry().get_by_url(&d).unwrap();
+        let affinity = ctx.policy_registry.decode_session_affinity();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", "child".parse().unwrap());
+        let request = router.route_transparent(
+            Some(&headers),
+            "/v1/completions",
+            &Method::POST,
+            json!({"model":"m","prompt":[1,2,3]}),
+        );
+        let finish = async {
+            entered.notified().await;
+            assert_eq!(affinity.active_sessions(worker.as_ref()), 1);
+            ctx.policy_registry.finish_session("child");
+            assert_eq!(affinity.active_sessions(worker.as_ref()), 0);
+            release.notify_one();
+        };
+        let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(request, finish)
+        })
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(affinity.active_sessions(worker.as_ref()), 0);
     }
 
     #[tokio::test]
