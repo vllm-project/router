@@ -363,6 +363,10 @@ struct CliArgs {
     #[arg(long, default_value_t = 1800)]
     request_timeout_secs: u64,
 
+    /// Maximum time in seconds for an SSE frame to wait for downstream queue capacity
+    #[arg(long, default_value_t = vllm_router_rs::config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS)]
+    sse_forward_stall_timeout_secs: u64,
+
     /// Idle timeout in seconds for pooled backend HTTP connections. Should be
     /// lower than the backend's keep-alive timeout (vLLM defaults to 5s); 0
     /// disables connection reuse entirely
@@ -449,6 +453,10 @@ struct CliArgs {
     /// Health check endpoint path
     #[arg(long, default_value = "/health")]
     health_check_endpoint: String,
+
+    /// Probe idle standalone HTTP workers every N seconds (0 disables generation canaries)
+    #[arg(long, default_value_t = 0)]
+    worker_canary_interval_secs: u64,
 
     // IGW (Inference Gateway) configuration
     /// Enable Inference Gateway mode
@@ -692,6 +700,7 @@ impl CliArgs {
             port: self.port,
             max_payload_size: self.max_payload_size,
             request_timeout_secs: self.request_timeout_secs,
+            sse_forward_stall_timeout_secs: self.sse_forward_stall_timeout_secs,
             worker_startup_timeout_secs: self.worker_startup_timeout_secs,
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
@@ -900,7 +909,8 @@ Provide --worker-urls or PD flags as usual.",
     // Block on the async startup function
     println!("DEBUG: Starting server startup function");
     runtime.block_on(async move {
-        let result = server::startup(server_config).await;
+        let interval = std::time::Duration::from_secs(cli_args.worker_canary_interval_secs);
+        let result = server::startup_with_worker_canary(server_config, interval).await;
         // Shut down OTel while the Tokio runtime is still alive so the
         // BatchSpanProcessor can flush its final batch.
         if vllm_router_rs::otel_trace::is_otel_enabled() {
@@ -916,6 +926,14 @@ Provide --worker-urls or PD flags as usual.",
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_canary_cli_defaults_off() {
+        assert_eq!(
+            CliArgs::parse_from(["vllm-router"]).worker_canary_interval_secs,
+            0
+        );
+    }
 
     #[test]
     fn cli_listen_backlog_default_and_range() {
@@ -1071,6 +1089,33 @@ mod tests {
             assert_eq!(layout.ranks[0].publisher_topic.as_deref(), Some("boot-1"));
             assert_eq!(layout.ranks[0].groups[0].block_size, 16);
         }
+    }
+
+    #[test]
+    fn sse_stall_timeout_can_be_tuned_independently() {
+        let args = CliArgs::try_parse_from([
+            "vllm-router",
+            "--worker-urls",
+            "http://127.0.0.1:8000",
+            "--request-timeout-secs",
+            "900",
+            "--sse-forward-stall-timeout-secs",
+            "75",
+        ])
+        .unwrap();
+        let config = args.to_router_config(Vec::new()).unwrap();
+        assert_eq!(config.request_timeout_secs, 900);
+        assert_eq!(config.sse_forward_stall_timeout_secs, 75);
+        assert!(config.validate().is_ok());
+        let zero_budget = RouterConfig {
+            sse_forward_stall_timeout_secs: 0,
+            ..config
+        };
+        assert!(matches!(
+            zero_budget.validate(),
+            Err(ConfigError::InvalidValue { field, .. })
+                if field == "sse_forward_stall_timeout_secs"
+        ));
     }
 
     #[test]
