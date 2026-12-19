@@ -12,11 +12,12 @@ use crate::protocols::spec::{
 
 /// Passthrough keys the gRPC pipeline forwards to the worker. Anything else is
 /// rejected: a field the adapter cannot express must not be dropped silently.
-const SUPPORTED_OTHER: [&str; 7] = [
+const SUPPORTED_OTHER: [&str; 8] = [
     "add_special_tokens",
     "cache_salt",
     "documents",
     "lora_name",
+    "media_io_kwargs",
     "priority",
     "truncate_prompt_tokens",
     "watermarking",
@@ -56,7 +57,7 @@ pub fn requires_worker_output_text(request: &ChatCompletionRequest) -> bool {
             .is_some_and(|ids| !ids.is_empty()))
 }
 
-/// Wire adapter: OpenAI chat fields → crates.io `vllm-proto` 0.2.
+/// Wire adapter: OpenAI chat fields → `vllm-proto`.
 pub fn chat_to_generate_request(
     request: &ChatCompletionRequest,
     token_ids: Vec<u32>,
@@ -116,24 +117,17 @@ pub fn chat_to_generate_request(
         .unwrap_or_default();
 
     let mut decoding = pb::DecodingParameters {
-        presence_penalty: request.presence_penalty.unwrap_or(0.0),
-        frequency_penalty: request.frequency_penalty.unwrap_or(0.0),
-        repetition_penalty: request.repetition_penalty.unwrap_or(0.0),
+        // Omitted keeps the model default. Zero is an explicit "no penalty".
+        presence_penalty: request.presence_penalty,
+        frequency_penalty: request.frequency_penalty,
+        repetition_penalty: request.repetition_penalty,
         logit_bias,
         ..Default::default()
     };
     decoding.structured_output = structured_output(request)?;
 
-    if let Some(top_k) = request.top_k {
-        if top_k == -1 {
-            return Err(
-                "top_k=-1 is not supported by the vLLM gRPC protocol; omit top_k or use a positive value"
-                    .to_string(),
-            );
-        }
-        if top_k < 0 {
-            return Err("top_k must be positive for the vLLM gRPC protocol".to_string());
-        }
+    if request.top_k.is_some_and(|top_k| top_k < -1) {
+        return Err("top_k must be -1 (disabled) or non-negative".to_string());
     }
 
     Ok(pb::GenerateRequest {
@@ -149,9 +143,11 @@ pub fn chat_to_generate_request(
         temperature: Some(request.temperature.unwrap_or(1.0)),
         sampling: Some(pb::RandomSampling {
             num_sequences: request.n.unwrap_or(0),
-            top_k: request.top_k.unwrap_or(0) as u32,
-            top_p: request.top_p.unwrap_or(0.0),
-            min_p: request.min_p.unwrap_or(0.0),
+            // Omitted fields take the model default on the worker; the
+            // OpenAI `-1` (disable) form is the proto's explicit `0`.
+            top_k: request.top_k.map(|top_k| top_k.max(0) as u32),
+            top_p: request.top_p,
+            min_p: request.min_p,
             seed: request.seed,
         }),
         decoding: Some(decoding),
@@ -162,6 +158,7 @@ pub fn chat_to_generate_request(
             stop_strings,
             include_stop_strings: request.no_stop_trim,
             ignore_eos: request.ignore_eos,
+            thinking_token_budget: None,
         }),
         response: Some(pb::ResponseOptions {
             // Worker text carries the exact character-level trim boundary for
@@ -186,60 +183,73 @@ pub fn chat_to_generate_request(
             .map(str::to_string),
         lora_name: lora_name.unwrap_or_default().to_string(),
         watermarking: other_bool(request, "watermarking")?,
+        media_io_kwargs: other_struct(request, "media_io_kwargs")?,
         ..Default::default()
     })
 }
 
+/// A JSON-object field carried as a protobuf `Struct`.
+pub(crate) fn other_struct(
+    request: &ChatCompletionRequest,
+    key: &str,
+) -> Result<Option<prost_types::Struct>, String> {
+    match request.other.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value @ serde_json::Value::Object(_)) => json_to_proto_struct(value).map(Some),
+        Some(_) => Err(format!("{key} must be an object")),
+    }
+}
+
 fn structured_output(
     request: &ChatCompletionRequest,
-) -> Result<Option<pb::decoding_parameters::StructuredOutput>, String> {
-    use pb::decoding_parameters::StructuredOutput;
+) -> Result<Option<pb::StructuredOutput>, String> {
+    use pb::structured_output::{Kind, StringChoices};
 
     let mut selected = Vec::new();
     if let Some(regex) = &request.regex {
-        selected.push(StructuredOutput::Regex(regex.clone()));
+        selected.push(Kind::Regex(regex.clone()));
     }
     if let Some(ebnf) = &request.ebnf {
-        selected.push(StructuredOutput::Grammar(ebnf.clone()));
+        selected.push(Kind::Grammar(ebnf.clone()));
     }
     if let Some(format) = &request.response_format {
         match format {
             crate::protocols::spec::ResponseFormat::Text => {}
             crate::protocols::spec::ResponseFormat::JsonObject => {
-                selected.push(StructuredOutput::JsonObject(true));
+                selected.push(Kind::JsonObject(true));
             }
             crate::protocols::spec::ResponseFormat::JsonSchema { json_schema } => {
-                selected.push(StructuredOutput::Json(json_schema.schema.to_string()));
+                selected.push(Kind::Json(json_schema.schema.to_string()));
             }
         }
     }
     if let Some(params) = &request.structured_outputs {
         if let Some(json) = &params.json {
-            selected.push(StructuredOutput::Json(json.to_string()));
+            selected.push(Kind::Json(json.to_string()));
         }
         if let Some(regex) = &params.regex {
-            selected.push(StructuredOutput::Regex(regex.clone()));
+            selected.push(Kind::Regex(regex.clone()));
         }
         if let Some(choices) = &params.choice {
-            selected.push(StructuredOutput::Choice(
-                pb::decoding_parameters::StringChoices {
-                    choices: choices.clone(),
-                },
-            ));
+            selected.push(Kind::Choice(StringChoices {
+                choices: choices.clone(),
+            }));
         }
         if let Some(grammar) = &params.grammar {
-            selected.push(StructuredOutput::Grammar(grammar.clone()));
+            selected.push(Kind::Grammar(grammar.clone()));
         }
         if params.json_object == Some(true) {
-            selected.push(StructuredOutput::JsonObject(true));
+            selected.push(Kind::JsonObject(true));
         }
         if let Some(tag) = &params.structural_tag {
-            selected.push(StructuredOutput::StructuralTag(tag.clone()));
+            selected.push(Kind::StructuralTag(tag.clone()));
         }
     }
     match selected.len() {
         0 => Ok(None),
-        1 => Ok(selected.pop()),
+        1 => Ok(Some(pb::StructuredOutput {
+            kind: selected.pop(),
+        })),
         _ => Err("only one structured output constraint may be specified".to_string()),
     }
 }
@@ -325,11 +335,55 @@ pub fn set_kv_transfer_params(
     proto: &mut pb::GenerateRequest,
     params: &serde_json::Value,
 ) -> Result<(), String> {
+    // JSON keeps integers past 2^53. A protobuf `Struct` stores numbers as
+    // doubles and would drop bits from block hashes.
+    let object = params
+        .as_object()
+        .ok_or("kv_transfer_params must be a JSON object")?;
     proto
         .kv
         .get_or_insert_with(Default::default)
-        .kv_transfer_params = Some(json_to_proto_struct(params)?);
+        .kv_transfer_params_encoding = Some(
+        pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParamsJson(
+            serde_json::Value::Object(object.clone()).to_string(),
+        ),
+    );
     Ok(())
+}
+
+pub fn set_ec_transfer_params(
+    proto: &mut pb::GenerateRequest,
+    params: &serde_json::Value,
+) -> Result<(), String> {
+    let object = params
+        .as_object()
+        .ok_or("ec_transfer_params must be a JSON object")?;
+    proto
+        .kv
+        .get_or_insert_with(Default::default)
+        .ec_transfer_params_encoding = Some(
+        pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParamsJson(
+            serde_json::Value::Object(object.clone()).to_string(),
+        ),
+    );
+    Ok(())
+}
+
+/// Transfer params from a finish message. The JSON form wins when both are
+/// set, because the `Struct` form cannot carry integers past 2^53.
+pub(crate) fn finish_transfer_object(
+    json: Option<&str>,
+    strukt: Option<&prost_types::Struct>,
+) -> serde_json::Map<String, serde_json::Value> {
+    if let Some(text) = json.filter(|text| !text.is_empty()) {
+        if let Ok(serde_json::Value::Object(object)) = serde_json::from_str(text) {
+            return object;
+        }
+    }
+    match strukt.map(proto_struct_to_json) {
+        Some(serde_json::Value::Object(object)) => object,
+        _ => serde_json::Map::new(),
+    }
 }
 
 /// protobuf `Struct` numbers are `f64`; integers above 2^53 lose precision.
@@ -789,20 +843,35 @@ mod tests {
     }
 
     #[test]
-    fn rejects_top_k_minus_one_for_grpc() {
+    fn maps_sampling_defaults_and_disabled_top_k_for_grpc() {
+        let req = chat(serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        let sampling = chat_to_generate_request(&req, vec![1], "r".into())
+            .unwrap()
+            .sampling
+            .unwrap();
+        assert_eq!(
+            (sampling.top_k, sampling.top_p, sampling.min_p),
+            (None, None, None)
+        );
+
         let req = chat(serde_json::json!({
             "messages": [{"role": "user", "content": "hi"}],
             "top_k": -1
         }));
-        let err = chat_to_generate_request(&req, vec![1], "r".into()).unwrap_err();
-        assert!(err.contains("top_k=-1"));
+        let sampling = chat_to_generate_request(&req, vec![1], "r".into())
+            .unwrap()
+            .sampling
+            .unwrap();
+        assert_eq!(sampling.top_k, Some(0));
 
         let req = chat(serde_json::json!({
             "messages": [{"role": "user", "content": "hi"}],
             "top_k": -2
         }));
         let err = chat_to_generate_request(&req, vec![1], "r".into()).unwrap_err();
-        assert!(err.contains("top_k must be positive"));
+        assert!(err.contains("top_k must be -1"));
     }
 
     #[test]
@@ -841,8 +910,11 @@ mod tests {
         let decoding = proto.decoding.unwrap();
         assert_eq!(decoding.logit_bias.get(&42), Some(&-10.0));
         assert!(matches!(
-            decoding.structured_output,
-            Some(pb::decoding_parameters::StructuredOutput::Json(_))
+            decoding
+                .structured_output
+                .as_ref()
+                .and_then(|output| output.kind.as_ref()),
+            Some(pb::structured_output::Kind::Json(_))
         ));
     }
 
@@ -894,8 +966,13 @@ mod tests {
         assert_eq!((stopping.max_new_tokens, stopping.min_new_tokens), (1, 1));
         let kv = proto.kv.unwrap();
         assert_eq!(kv.cache_salt, "salt");
+        let pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParamsJson(json) =
+            kv.kv_transfer_params_encoding.unwrap()
+        else {
+            panic!("kv transfer params are JSON");
+        };
         assert_eq!(
-            proto_struct_to_json(kv.kv_transfer_params.as_ref().unwrap()),
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
             serde_json::json!({"do_remote_decode": true})
         );
     }

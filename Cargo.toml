@@ -103,16 +103,18 @@ async-channel = "2"
 tonic = { version = "0.14", features = ["transport"] }
 tonic-health = "0.14"
 tonic-prost = "0.14"
-vllm-proto = "0.2"
 prost = "0.14"
+# v0.36.0rc0. Cargo finds these by name under rust/. The tag keeps the proto
+# on the same commit as the chat crates. crates.io vllm-proto 0.7.0 is a
+# later commit, and 0.6 is older than this tag. The handoff is PromptInfo.media.
+vllm-proto = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0rc0" }
 # `kv_transfer_params` is a protobuf `Struct`.
 prost-types = "0.14"
-# Rust crates in the vLLM tree (not pip). Unpublished on crates.io; Cargo
-# finds the package by name under rust/src/. Override with a path patch
-# to a local checkout if you already have the rust workspace.
-vllm-chat = { git = "https://github.com/vllm-project/vllm", tag = "v0.30.0" }
-vllm-tokenizer = { git = "https://github.com/vllm-project/vllm", tag = "v0.30.0" }
-vllm-text = { git = "https://github.com/vllm-project/vllm", tag = "v0.30.0" }
+vllm-chat = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0rc0" }
+vllm-tokenizer = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0rc0" }
+vllm-text = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0rc0" }
+# Same revision the v0.36.0rc0 worker workspace pins; only `Modality` is used.
+llm-multimodal = { git = "https://github.com/smg-project/smg", rev = "f23bf087be275375580718c57067d5ad5e66fc49", default-features = false }
 
 [features]
 # Every Rust test file is gated on these. `cargo test` compiles a group
@@ -347,3 +349,9 @@ codegen-units = 1
 [profile.dev-opt]
 inherits = "dev"
 opt-level = 1
+
+# Partial matching for vllm-parser's hf parser. The crates.io 0.2.11 release
+# does not have it yet (BurntSushi/rust-pcre2#12). Same revision the v0.36.0rc0
+# worker workspace patches.
+[patch.crates-io]
+pcre2 = { git = "https://github.com/vllm-project/rust-pcre2", rev = "bb2f377c9f919c881860c210fad8375945c90d43" }
