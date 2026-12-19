@@ -48,6 +48,24 @@ impl std::fmt::Display for CircuitState {
     }
 }
 
+impl CircuitState {
+    pub(super) fn metric_label(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::Open => "open",
+            Self::HalfOpen => "half_open",
+        }
+    }
+
+    pub(super) fn metric_code(self) -> u8 {
+        match self {
+            Self::Closed => 0,
+            Self::Open => 1,
+            Self::HalfOpen => 2,
+        }
+    }
+}
+
 /// Circuit breaker implementation
 #[derive(Debug)]
 pub struct CircuitBreaker {
@@ -81,6 +99,10 @@ impl CircuitBreaker {
         }
     }
 
+    pub(super) fn shares_state_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
     /// Check if a request can be executed
     pub fn can_execute(&self) -> bool {
         // First check if we need to transition from Open to HalfOpen
@@ -97,6 +119,11 @@ impl CircuitBreaker {
     /// Get the current state
     pub fn state(&self) -> CircuitState {
         self.check_and_update_state();
+        self.observed_state()
+    }
+
+    /// Registration publishes the initial gauge without advancing the breaker.
+    pub(super) fn observed_state(&self) -> CircuitState {
         *self.state.read().unwrap()
     }
 
@@ -207,17 +234,11 @@ impl CircuitBreaker {
                 }
             }
 
-            let from = match old_state {
-                CircuitState::Closed => "closed",
-                CircuitState::Open => "open",
-                CircuitState::HalfOpen => "half_open",
-            };
-            let to = match new_state {
-                CircuitState::Closed => "closed",
-                CircuitState::Open => "open",
-                CircuitState::HalfOpen => "half_open",
-            };
-            info!("Circuit breaker state transition: {} -> {}", from, to);
+            info!(
+                "Circuit breaker state transition: {} -> {}",
+                old_state.metric_label(),
+                new_state.metric_label()
+            );
             // Transition metrics are recorded at the worker level where the worker label is known
         }
     }

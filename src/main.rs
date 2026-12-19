@@ -9,6 +9,7 @@ use vllm_router_rs::config::{
     CircuitBreakerConfig, ConfigError, ConfigResult, ConnectionMode, DiscoveryConfig,
     HealthCheckConfig, HistoryBackend, KvConnector, MetricsConfig, PolicyConfig,
     ProgramSchedulingConfig, RetryConfig, RouterConfig, RoutingMode, TraceConfig,
+    WorkerMetricLabel,
 };
 use vllm_router_rs::metrics::PrometheusConfig;
 use vllm_router_rs::server::{self, ServerConfig};
@@ -355,6 +356,10 @@ struct CliArgs {
     #[arg(long, default_value = "127.0.0.1")]
     prometheus_host: String,
 
+    /// Label registered worker metrics by reusable slot or worker URL
+    #[arg(long, value_enum, default_value = "slot")]
+    worker_metric_label: WorkerMetricLabel,
+
     /// Custom HTTP headers to check for request IDs
     #[arg(long, num_args = 0..)]
     request_id_headers: Vec<String>,
@@ -652,6 +657,7 @@ impl CliArgs {
 
         // Metrics configuration
         let metrics = Some(MetricsConfig {
+            worker_metric_label: self.worker_metric_label,
             port: self.prometheus_port,
             host: self.prometheus_host.clone(),
         });

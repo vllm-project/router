@@ -1374,6 +1374,17 @@ impl Default for CircuitBreakerConfig {
     }
 }
 
+/// How registry-backed workers identify themselves in Prometheus.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerMetricLabel {
+    #[default]
+    #[value(name = "slot")]
+    Slot,
+    #[value(name = "url")]
+    Url,
+}
+
 /// Metrics configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricsConfig {
@@ -1381,6 +1392,9 @@ pub struct MetricsConfig {
     pub port: u16,
     /// Prometheus metrics host
     pub host: String,
+    /// Label used for registered workers in Prometheus metrics.
+    #[serde(default)]
+    pub worker_metric_label: WorkerMetricLabel,
 }
 
 impl Default for MetricsConfig {
@@ -1388,6 +1402,7 @@ impl Default for MetricsConfig {
         Self {
             port: 29000,
             host: "127.0.0.1".to_string(),
+            worker_metric_label: WorkerMetricLabel::default(),
         }
     }
 }
@@ -2188,6 +2203,9 @@ mod tests {
 
         assert_eq!(config.port, 29000);
         assert_eq!(config.host, "127.0.0.1");
+        let legacy: MetricsConfig =
+            serde_json::from_str(r#"{"host":"127.0.0.1","port":29000}"#).unwrap();
+        assert_eq!(legacy.worker_metric_label, WorkerMetricLabel::Slot);
     }
 
     #[test]
@@ -2195,6 +2213,7 @@ mod tests {
         let config = MetricsConfig {
             port: 9090,
             host: "0.0.0.0".to_string(),
+            ..Default::default()
         };
 
         assert_eq!(config.port, 9090);
@@ -2372,6 +2391,7 @@ mod tests {
             metrics: Some(MetricsConfig {
                 port: 9090,
                 host: "0.0.0.0".to_string(),
+                ..Default::default()
             }),
             log_dir: Some("/var/log/vllm".to_string()),
             log_level: Some("info".to_string()),
@@ -2522,6 +2542,7 @@ mod tests {
             metrics: Some(MetricsConfig {
                 port: 9999,
                 host: "::".to_string(), // IPv6 any
+                ..Default::default()
             }),
             log_dir: Some("/opt/logs/vllm".to_string()),
             log_level: Some("trace".to_string()),

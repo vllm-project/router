@@ -12,7 +12,6 @@
 
 use super::{get_healthy_worker_indices, pick_tied, LoadBalancingPolicy, RequestHeaders};
 use crate::core::Worker;
-use crate::metrics::RouterMetrics;
 use std::sync::Arc;
 
 /// Place a request on the healthy worker with the smallest in-flight load.
@@ -49,9 +48,7 @@ impl LoadBalancingPolicy for LeastLoadPolicy {
         loads: &[(usize, usize)],
     ) -> Option<usize> {
         let idx = least_by_load(loads)?;
-        let worker = workers[idx].url();
-        RouterMetrics::record_processed_request(worker);
-        RouterMetrics::record_policy_decision(self.name(), worker);
+        workers[idx].record_processed_policy_decision(self.name());
         Some(idx)
     }
 
@@ -111,6 +108,35 @@ mod tests {
         let policy = LeastLoadPolicy::new();
         let workers = workers(&[3, 1, 2]);
         assert_eq!(policy.select_worker(&workers, None).unwrap(), 1);
+    }
+
+    #[test]
+    fn records_the_selected_worker_slot() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let registry = crate::core::WorkerRegistry::new();
+        let workers = workers(&[3, 1]);
+        for worker in &workers {
+            registry.register(worker.clone());
+        }
+
+        assert_eq!(
+            LeastLoadPolicy::new().select_worker(&workers, None),
+            Some(1)
+        );
+        let scrape = handle.render();
+        let samples: Vec<_> = scrape
+            .lines()
+            .filter(|line| {
+                line.starts_with("vllm_router_processed_requests_total{")
+                    || line.starts_with("vllm_router_policy_decisions_total{")
+            })
+            .collect();
+        assert_eq!(samples.len(), 2);
+        assert!(samples.contains(&r#"vllm_router_processed_requests_total{worker="1"} 1"#));
+        assert!(samples
+            .contains(&r#"vllm_router_policy_decisions_total{policy="least_load",worker="1"} 1"#));
     }
 
     #[test]

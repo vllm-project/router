@@ -5,6 +5,84 @@ The vLLM Router supports multiple load balancing policies for distributing reque
 Worker URLs may be `http(s)://` or `grpc://`. Examples below use HTTP;
 the policy is the same for `grpc://host:port`.
 
+## Worker metric labels
+
+By default (`--worker-metric-label slot`), registered workers use reusable
+numeric slots in the `worker` label of the eight metrics below. To use
+URLs as labels for registered workers, start Router with
+`--worker-metric-label url`. In URL mode, `worker_load_slots` is empty and
+each new URL can create new time series.
+
+Each `WorkerRegistry` allocates slots starting at 0. If multiple registries
+share a metrics recorder, workers with the same slot share counters and
+overwrite each other's gauges. In this setup, create each registry with
+`WorkerRegistry::with_metric_label(WorkerMetricLabel::Url)` and use distinct
+worker URLs across registries. The label has no registry identifier, so
+reusing the same URL in URL mode also combines the two workers' metrics.
+
+| Metric | Other labels | Value |
+| --- | --- | --- |
+| `vllm_router_worker_load` | — | In-flight load |
+| `vllm_router_running_requests` | — | Slot total for HTTP paths that track running requests |
+| `vllm_router_worker_health` | — | Worker health |
+| `vllm_router_cb_state` | — | Circuit breaker state |
+| `vllm_router_cb_outcomes_total` | `outcome` | Circuit breaker outcomes |
+| `vllm_router_cb_state_transitions_total` | `from`, `to` | Circuit breaker state transitions |
+| `vllm_router_processed_requests_total` | — | Requests counted by placement paths |
+| `vllm_router_policy_decisions_total` | `policy` | Router placement decisions |
+
+For example, a response containing
+`"worker_load_slots":{"http://worker-a:8000":0}` maps this URL to
+`vllm_router_worker_load{worker="0"}`. The response also includes the
+existing `urls` list. A slot can point to a different URL after removal, so
+retain the mapping alongside historical scrapes if you need URL attribution.
+Counters accumulate across slot reuse. Rust callers can get the same snapshot
+with `WorkerRegistry::list_with_load_slots()`. A snapshot does not reserve a slot.
+Use `Worker::record_policy_decision` and `Worker::record_outcome` for updates
+that must stay tied to the current registration.
+
+Replacing a worker at the same URL keeps the old instance's in-flight load
+in both load gauges until those requests drain. Only the current instance
+publishes health and breaker state. In both modes, decisions and outcomes
+recorded after an instance is replaced or removed use `worker="unregistered"`.
+Previously, these late events counted toward the old URL. A worker with
+neither a registry binding nor discovery metrics uses the same fallback and increments
+`vllm_router_unbound_worker_events_total` once per decision or outcome.
+
+Custom Rust `Worker` implementations need `load_state()` for per-worker
+metrics in both modes. Wrappers should forward it and the load operations
+to the same inner worker. With the default `None`, a registered worker
+remains routable and appears in `urls` without a `worker_load_slots` entry.
+It publishes no per-worker gauges. Its default decision and outcome methods
+use the `unregistered` fallback and increment the unbound counter above.
+
+The Rust `RouterMetrics` helpers `worker_load_key`, `set_worker_load`,
+`record_processed_request` and `record_policy_decision` take the literal
+`worker` label. They do not resolve URLs. In slot mode, pass the current
+slot as a decimal string (e.g. `"0"`). Passing a URL creates a separate series.
+
+Python `Router` now validates the Prometheus configuration at startup even
+when only one option is supplied. Omitted `prometheus_host` and
+`prometheus_port` default independently to `127.0.0.1` and `29000`.
+For example, `prometheus_port=0` fails validation even if the host is omitted.
+
+Removing a worker or dropping its registry sets load and tracked running
+requests to zero in both modes.
+
+- **Slot mode** sets health and breaker state to `NaN` so a vacant slot does
+  not match `== 0` alerts. Exclude vacant slots before aggregating to avoid
+  propagating `NaN`, for example
+  `sum(vllm_router_worker_health == vllm_router_worker_health)`.
+- **URL mode** keeps the last health and breaker state for the removed URL.
+  These values can be stale. Use `GET /list_workers` to check which URLs are
+  still registered.
+
+`vllm_router_policy_decisions_total` counts individual policy selections.
+P/D can count both prefill and decode. Probes and provisional decode choices
+do not count. Program turns use a policy for prefill and a scheduler for
+decode. Engine-discovered P/D workers keep URL labels. The separate P/D
+request, error and occupancy metrics also keep URL labels in both modes.
+
 ## Available Policies
 
 | Policy | Best For | Session Affinity | Load Aware |

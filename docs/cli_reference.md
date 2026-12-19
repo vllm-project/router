@@ -251,6 +251,7 @@ The bootstrap port annotation is fixed to `vllm.ai/bootstrap-port`.
 | `--log-level` | `debug, info, warn, error` | `info` | `debug, info, warning, error, critical` | `info` | Log severity; Rust accepts `warn`, while Python accepts `warning` and `critical`. |
 | `--prometheus-port` | `u16` | `29000` | `integer` | `29000` | Prometheus listener port. Both CLI parsers enable metrics on `29000` by default. |
 | `--prometheus-host` | `string` | `127.0.0.1` | `string` | `127.0.0.1` | Prometheus listener bind address. |
+| `--worker-metric-label` | `slot, url` | `slot` | `slot, url` | `slot` | [Worker labels and migration](load_balancing/README.md#worker-metric-labels). |
 | `--request-id-headers` | `string [0..] (repeatable)` | `[]` | `string [0..]` | `unset` | Custom request ID header names; omitted values use common headers, described below. |
 
 The common request ID headers are `x-request-id`, `x-correlation-id`,

@@ -91,6 +91,7 @@ struct Router {
     bootstrap_port_annotation: String,
     prometheus_port: Option<u16>,
     prometheus_host: Option<String>,
+    worker_metric_label: config::WorkerMetricLabel,
     request_timeout_secs: u64,
     listen_backlog: u32,
     sse_forward_stall_timeout_secs: u64,
@@ -235,13 +236,12 @@ impl Router {
         };
 
         // Metrics configuration
-        let metrics = match (self.prometheus_port, self.prometheus_host.as_ref()) {
-            (Some(port), Some(host)) => Some(MetricsConfig {
-                port,
-                host: host.clone(),
-            }),
-            _ => None,
-        };
+        let defaults = MetricsConfig::default();
+        let metrics = Some(MetricsConfig {
+            port: self.prometheus_port.unwrap_or(defaults.port),
+            host: self.prometheus_host.clone().unwrap_or(defaults.host),
+            worker_metric_label: self.worker_metric_label,
+        });
 
         Ok(config::RouterConfig {
             epd: None,
@@ -424,7 +424,8 @@ impl Router {
         prefix_preparation_timeout_ms = 1000,
         listen_backlog = server::DEFAULT_LISTEN_BACKLOG,
         mooncake_store_events = None,
-        sse_forward_stall_timeout_secs = config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS
+        sse_forward_stall_timeout_secs = config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
+        worker_metric_label = String::from("slot")
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -512,7 +513,11 @@ impl Router {
         listen_backlog: u32,
         mooncake_store_events: Option<String>,
         sse_forward_stall_timeout_secs: u64,
+        worker_metric_label: String,
     ) -> PyResult<Self> {
+        use clap::ValueEnum;
+        let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
         let session_affinity = match session_affinity.as_str() {
             "off" => config::SessionAffinityMode::Off,
             "hard" => config::SessionAffinityMode::Hard,
@@ -586,6 +591,7 @@ impl Router {
             bootstrap_port_annotation,
             prometheus_port,
             prometheus_host,
+            worker_metric_label,
             request_timeout_secs,
             listen_backlog,
             sse_forward_stall_timeout_secs,
@@ -657,14 +663,13 @@ impl Router {
             None
         };
 
-        // Create Prometheus config if enabled
-        let prometheus_config = Some(PrometheusConfig {
-            port: self.prometheus_port.unwrap_or(29000),
-            host: self
-                .prometheus_host
-                .clone()
-                .unwrap_or_else(|| "127.0.0.1".to_string()),
-        });
+        let prometheus_config = router_config
+            .metrics
+            .as_ref()
+            .map(|metrics| PrometheusConfig {
+                port: metrics.port,
+                host: metrics.host.clone(),
+            });
 
         // Use tokio runtime instead of actix-web System for better compatibility
         let runtime = tokio::runtime::Runtime::new()
