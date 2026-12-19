@@ -2,10 +2,8 @@
 
 use super::super::pd_types::{Loads, Stage};
 use super::*;
-use crate::backend::{
-    control::get_grpc_server_info, is_grpc_url, preprocess::http_cache_read_fallback,
-    PreparedRequest,
-};
+use crate::backend::preprocess::http_cache_read_fallback;
+use crate::backend::{control::get_grpc_server_info, is_grpc_url, PreparedRequest};
 use crate::config::{PolicyConfig, RouterConfig, RoutingMode};
 use crate::kv_index::discovery::split_worker_rank;
 use crate::policies::{KvAwarePolicy, PromptHashes};
@@ -54,64 +52,59 @@ struct Capacity {
 }
 
 #[derive(Debug)]
-pub(crate) struct PrefillBypass {
+pub struct PrefillBypass {
     config: PdPrefillBypassConfig,
     budgets: parking_lot::RwLock<HashMap<String, Capacity>>,
 }
 
-pub(crate) fn prepare_prefill_bypass(
-    config: PdPrefillBypassConfig,
-    router: &RouterConfig,
-) -> Result<Option<PrefillBypass>, String> {
-    let Some(policy) = config.policy else {
-        return Ok(None);
-    };
-    if config.max_tokens < 2 {
-        return Err("--pd-bypass-d-max-tokens must be at least 2 when bypass is enabled".into());
-    }
-    if !(0.0 < config.max_ratio && config.max_ratio <= 1.0) {
-        return Err("--pd-bypass-d-max-ratio must be in (0, 1]".into());
-    }
-    if let Some(ratio) = config.p_busy_token_ratio {
-        if !ratio.is_finite() || ratio < 0.0 {
-            return Err("--pd-bypass-p-busy-ratio must be finite and non-negative".into());
-        }
-    } else if policy != PdPrefillBypassPolicy::ShortSuffix {
-        return Err("Load-based bypass requires --pd-bypass-p-busy-ratio".into());
-    }
-    if router.enable_igw {
-        return Err("prefill bypass is incompatible with IGW (--enable-igw)".into());
-    }
-    let RoutingMode::VllmPrefillDecode { decode_urls, .. } = &router.mode else {
-        return Err("prefill bypass requires vLLM P/D".into());
-    };
-    let decode = router.mode.get_decode_policy(&router.policy);
-    if router.epd.is_some()
-        || router.kv_connector != KvConnector::Nixl
-        || !matches!(decode, PolicyConfig::KvAware { .. })
-    {
-        return Err("prefill bypass requires NIXL P/D with kv_aware Decode and no EPD".into());
-    }
-    let sources = &router.pd_kv_event_sources;
-    for url in decode_urls {
-        if sources.contains_key(split_worker_rank(url).0) {
-            warn!(worker = %url, "Static KV sources disable prefill bypass for this Decode");
-        }
-    }
-    Ok(Some(PrefillBypass {
-        config,
-        budgets: Default::default(),
-    }))
-}
-
 impl PdPrefillBypassConfig {
+    /// Validate the policy before worker startup. A missing policy leaves bypass off.
+    pub fn prepare(self, router: &RouterConfig) -> Result<Option<PrefillBypass>, String> {
+        let Some(policy) = self.policy else {
+            return Ok(None);
+        };
+        if self.max_tokens < 2 {
+            return Err("--pd-bypass-d-max-tokens must be at least 2".into());
+        }
+        if !(0.0 < self.max_ratio && self.max_ratio <= 1.0) {
+            return Err("--pd-bypass-d-max-ratio must be in (0, 1]".into());
+        }
+        if let Some(ratio) = self.p_busy_token_ratio {
+            if !ratio.is_finite() || ratio < 0.0 {
+                return Err("--pd-bypass-p-busy-ratio must be finite and non-negative".into());
+            }
+        } else if policy != PdPrefillBypassPolicy::ShortSuffix {
+            return Err("Load-based bypass requires --pd-bypass-p-busy-ratio".into());
+        }
+        if router.enable_igw {
+            return Err("prefill bypass is incompatible with IGW (--enable-igw)".into());
+        }
+        let RoutingMode::VllmPrefillDecode { decode_urls, .. } = &router.mode else {
+            return Err("prefill bypass requires vLLM P/D".into());
+        };
+        let decode = router.mode.get_decode_policy(&router.policy);
+        if router.epd.is_some()
+            || router.kv_connector != KvConnector::Nixl
+            || !matches!(decode, PolicyConfig::KvAware { .. })
+        {
+            return Err("prefill bypass requires NIXL P/D with kv_aware Decode and no EPD".into());
+        }
+        let sources = &router.pd_kv_event_sources;
+        for url in decode_urls {
+            if sources.contains_key(split_worker_rank(url).0) {
+                warn!(worker = %url, "Static KV sources disable prefill bypass for this Decode");
+            }
+        }
+        Ok(Some(PrefillBypass {
+            config: self,
+            budgets: Default::default(),
+        }))
+    }
+
     // The worker enforces an inclusive limit. Keep the ratio strict even for 0.017 * 3000.
     fn limit(&self, prompt: usize, remaining: usize, load: Option<f64>) -> Option<usize> {
         use PdPrefillBypassPolicy::*;
-        let busy = self
-            .p_busy_token_ratio
-            .zip(load)
-            .is_some_and(|(threshold, ratio)| ratio > threshold);
+        let busy = matches!(load.zip(self.p_busy_token_ratio), Some((p, limit)) if p > limit);
         let mut limit = self.max_tokens.min(prompt).checked_sub(1)?;
         match self.policy? {
             BusyPrefill | ShortSuffixOrBusyPrefill if busy => {}
@@ -132,17 +125,15 @@ fn eligible_request(path: &str, request: &Value) -> bool {
         let Some(fields) = body.as_object() else {
             return false;
         };
-        fields
-            .iter()
-            .filter(|(_, v)| !v.is_null())
-            .all(|(k, v)| match k.as_str() {
-                "n" | "best_of" => v.as_u64() == Some(1),
-                "use_beam_search" | "echo" | "logprobs" | "top_logprobs" => v == false,
-                "kv_transfer_params" | "ec_transfer_params" | "prompt_embeds" => false,
-                "truncate_prompt_tokens" | "suffix" => false,
-                "extra_body" | "sampling_params" | "sampling_parameters" => supported(v),
-                _ => true,
-            })
+        fields.iter().all(|(k, v)| match k.as_str() {
+            _ if v.is_null() => true,
+            "n" | "best_of" => v.as_u64() == Some(1),
+            "use_beam_search" | "echo" | "logprobs" | "top_logprobs" => v == false,
+            "kv_transfer_params" | "ec_transfer_params" | "prompt_embeds" => false,
+            "truncate_prompt_tokens" | "suffix" => false,
+            "extra_body" | "sampling_params" | "sampling_parameters" => supported(v),
+            _ => true,
+        })
     }
     if http_cache_read_fallback(request).is_some() || !supported(request) {
         return false;
@@ -181,11 +172,11 @@ async fn query_prefill_capacity(
     }
     let base = base.trim_end_matches('/');
     let fetch = async |path: &str| {
-        let req = state.worker_probe(&format!("{base}/{path}"));
-        let resp = req.send().await.ok()?;
+        let probe = state.worker_probe(&format!("{base}/{path}"));
+        let resp = probe.send().await.ok()?;
         let resp = resp.status().is_success().then_some(resp)?;
-        let body = read_response_body(resp, 1024 * 1024).await.ok()?;
-        let ResponseBody::Buffered(bytes) = body else {
+        let ResponseBody::Buffered(bytes) = read_response_body(resp, 1024 * 1024).await.ok()?
+        else {
             return None;
         };
         let info: Value = serde_json::from_slice(&bytes).ok()?;
@@ -213,53 +204,46 @@ tokio::task_local! {
     static SPLIT_RETRY: ();
 }
 
-impl VllmPDRouter {
-    /// Install the optional policy before the router serves requests.
-    /// Load-based policies need a Tokio runtime for capacity probes.
-    pub fn configure_prefill_bypass(
-        &self,
-        router: &RouterConfig,
-        config: PdPrefillBypassConfig,
-    ) -> Result<(), String> {
-        if let Some(feature) = prepare_prefill_bypass(config, router)? {
-            self.set_prefill_bypass(feature)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn set_prefill_bypass(&self, feature: PrefillBypass) -> Result<(), String> {
-        let config = feature.config;
+impl PrefillBypass {
+    /// Install once before serving requests. Capacity probes require a Tokio runtime.
+    pub fn install(self, router: &dyn RouterTrait) -> Result<(), String> {
+        let pd = router
+            .as_any()
+            .downcast_ref::<VllmPDRouter>()
+            .ok_or("prefill bypass requires vLLM P/D")?;
+        let config = self.config;
         let load_aware = config.policy != Some(PdPrefillBypassPolicy::ShortSuffix);
         if load_aware && tokio::runtime::Handle::try_current().is_err() {
             return Err("Prefill capacity probing requires a Tokio runtime".into());
         }
-        if self.kv_connector != KvConnector::Nixl || self.epd.is_some() {
+        if pd.kv_connector != KvConnector::Nixl || pd.epd.is_some() {
             return Err("prefill bypass requires NIXL P/D without EPD".into());
         }
-        let state = self.pd_router.kv_state.as_ref().ok_or("missing KV state")?;
-        let feature = Arc::new(feature);
-        self.prefill_bypass
+        let state = pd.pd_router.kv_state.as_ref().ok_or("missing KV state")?;
+        let feature = Arc::new(self);
+        pd.prefill_bypass
             .set(feature.clone())
             .map_err(|_| "prefill bypass is already configured")?;
         RouterMetrics::init_prefill_bypass();
         info!(policy = ?config.policy, p_busy_ratio = ?config.p_busy_token_ratio,
             "Prefill bypass enabled max_tokens={} max_ratio={}", config.max_tokens, config.max_ratio);
-        if self.use_discovery {
-            let registry = self.service_registry.clone();
-            let dp_size = self.intra_node_data_parallel_size;
+        if pd.use_discovery {
+            use ServiceType::Decode;
+            let registry = pd.service_registry.clone();
+            let dp_size = pd.intra_node_data_parallel_size;
             state.track_discovered_decodes(Box::new(move |registrations| {
-                let instances = registry.registrations(ServiceType::Decode);
+                let instances = registry.registrations(Decode);
                 let bind = |url: &str, owner: &Weak<[u8]>| {
                     registrations.insert(url.to_owned(), owner.clone());
                 };
-                Self::expand_discovery_candidates(instances, ServiceType::Decode, dp_size, bind)
+                VllmPDRouter::expand_discovery_candidates(instances, Decode, dp_size, bind)
                     .unwrap_or_default()
             }));
         }
         if load_aware {
             let weak = Arc::downgrade(&feature);
-            let registry = self.pd_router.worker_registry.clone();
-            let services = self.use_discovery.then(|| self.service_registry.clone());
+            let registry = pd.pd_router.worker_registry.clone();
+            let services = pd.use_discovery.then(|| pd.service_registry.clone());
             let state = state.clone();
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(REFRESH);
@@ -271,7 +255,7 @@ impl VllmPDRouter {
                     let revision = registry.revision();
                     if let Some(services) = &services {
                         for (url, owner, _) in services.registrations(ServiceType::Prefill) {
-                            let base = Self::discovered_base_url(&url);
+                            let base = VllmPDRouter::discovered_base_url(&url);
                             targets.entry(base).or_default().push(owner);
                         }
                     } else {
@@ -294,7 +278,9 @@ impl VllmPDRouter {
         }
         Ok(())
     }
+}
 
+impl VllmPDRouter {
     /// Use the same HTTP Decode request setup for bypass and split dispatch.
     pub(super) async fn send_http_decode(
         &self,
@@ -485,10 +471,7 @@ impl VllmPDRouter {
                 .await;
             self.stop_profiling(base).await;
             duration = start.elapsed();
-            if response.is_ok() {
-                RouterMetrics::record_pd_decode_request(base);
-            }
-            match local_http_response(response, request["stream"] == true, attempt).await {
+            match local_http_response(response, request["stream"] == true, attempt, base).await {
                 Ok(response) => response,
                 Err(error) => {
                     attempt.finish_decode();
@@ -533,7 +516,7 @@ impl VllmPDRouter {
                     .increment(1)
             });
             record_grpc_decode_stream_failure(Some(outcome), base);
-        } else {
+        } else if grpc.is_some() {
             RouterMetrics::pd_bypass("accepted").increment(1);
         }
         Some(response)
@@ -545,8 +528,10 @@ async fn local_http_response(
     result: reqwest::Result<reqwest::Response>,
     streaming: bool,
     attempt: &PdAttempt,
+    base: &str,
 ) -> reqwest::Result<Option<Response>> {
     let response = result?;
+    RouterMetrics::record_pd_decode_request(base);
     let status = response.status();
     let code = response.headers().get(ERROR_HEADER);
     if status == StatusCode::UNPROCESSABLE_ENTITY && code.is_some_and(|v| v == ERROR_CODE) {
@@ -556,15 +541,33 @@ async fn local_http_response(
     headers.remove(ERROR_HEADER);
     headers.remove(http::header::CONTENT_LENGTH);
     let body = if streaming {
-        Body::from_stream(response.bytes_stream())
+        ResponseBody::Passthrough(Body::from_stream(response.bytes_stream()))
     } else {
-        match read_response_body(response, PD_BUFFERED_BODY_LIMIT_BYTES).await? {
-            ResponseBody::Buffered(bytes) => {
-                attempt.finish_decode();
-                Body::from(bytes)
+        read_response_body(response, PD_BUFFERED_BODY_LIMIT_BYTES).await?
+    };
+    let body = match body {
+        ResponseBody::Buffered(bytes) => {
+            attempt.finish_decode();
+            if status.is_success() {
+                RouterMetrics::pd_bypass("accepted").increment(1);
             }
-            ResponseBody::Passthrough(body) => body,
+            Body::from(bytes)
         }
+        ResponseBody::Passthrough(body) if status.is_success() => {
+            let state = (body.into_data_stream(), base.to_owned());
+            Body::from_stream(stream::try_unfold(state, |(mut source, base)| async move {
+                let Some(chunk) = source.next().await else {
+                    RouterMetrics::pd_bypass("accepted").increment(1);
+                    return Ok(None);
+                };
+                let bytes = chunk.inspect_err(|_| {
+                    RouterMetrics::record_pd_decode_error(&base);
+                    RouterMetrics::pd_bypass("stream_failed").increment(1);
+                })?;
+                Ok::<_, axum::Error>(Some((bytes, (source, base))))
+            }))
+        }
+        ResponseBody::Passthrough(body) => body,
     };
     Ok(Some((status, headers, body).into_response()))
 }

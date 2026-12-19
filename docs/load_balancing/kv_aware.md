@@ -223,8 +223,9 @@ from `/server_info`. gRPC workers report `GetServerInfo.max_batched_tokens`.
 
 Check `vllm_router_pd_prefill_capacity_checks_total` by `available`,
 `vllm_router_pd_prefill_bypass_skipped_total` by `reason`, and
-`vllm_router_pd_prefill_bypass_total` by dispatch `result`. An error after a
-gRPC stream opens counts as `stream_failed` and never triggers a retry.
+`vllm_router_pd_prefill_bypass_total` by dispatch `result`. HTTP streams and
+large responses count as `accepted` at EOF. An upstream HTTP or gRPC stream
+error counts as `stream_failed` and never triggers a retry.
 
 </details>
 

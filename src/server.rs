@@ -14,7 +14,7 @@ use crate::{
         worker_spec::{WorkerApiResponse, WorkerConfigRequest, WorkerErrorResponse},
     },
     routers::{
-        http::vllm_pd_router::{self, PdPrefillBypassConfig},
+        http::vllm_pd_router::PdPrefillBypassConfig,
         router_manager::{RouterId, RouterManager},
         RouterFactory, RouterTrait,
     },
@@ -1046,7 +1046,7 @@ pub async fn startup_with_prefill_bypass(
         None
     };
     println!("DEBUG: Logging initialized");
-    let prefill_bypass = vllm_pd_router::prepare_prefill_bypass(bypass, &config.router_config)?;
+    let prefill_bypass = bypass.prepare(&config.router_config)?;
 
     // Initialize prometheus metrics exporter
     println!("DEBUG: Initializing Prometheus metrics");
@@ -1167,11 +1167,7 @@ pub async fn startup_with_prefill_bypass(
             )
         };
     if let Some(feature) = prefill_bypass {
-        let pd = router
-            .as_any()
-            .downcast_ref::<vllm_pd_router::VllmPDRouter>()
-            .ok_or("prefill bypass requires vLLM P/D")?;
-        pd.set_prefill_bypass(feature)?;
+        feature.install(router.as_ref())?;
     }
 
     // Start health checker for all workers in the registry

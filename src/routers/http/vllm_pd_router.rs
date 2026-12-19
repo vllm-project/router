@@ -47,9 +47,7 @@ use uuid::Uuid;
 #[path = "prefill_bypass.rs"]
 mod prefill_bypass;
 
-pub(crate) use prefill_bypass::prepare_prefill_bypass;
-use prefill_bypass::PrefillBypass;
-pub use prefill_bypass::{PdPrefillBypassConfig, PdPrefillBypassPolicy};
+pub use prefill_bypass::{PdPrefillBypassConfig, PdPrefillBypassPolicy, PrefillBypass};
 
 type ProgramPrefillCandidate = (String, Arc<dyn Worker>);
 type MooncakePrefillTable = HashMap<u16, HashMap<String, MooncakePrefillInfo>>;

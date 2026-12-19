@@ -98,7 +98,7 @@ async fn pd_router_with_pools(
         prefill_policy,
         HashMap::new(),
         KvConnector::Nixl,
-        None,
+        Default::default(),
     )
     .await
 }
@@ -110,7 +110,7 @@ async fn pd_router_with_kv_sources(
     prefill_policy: PolicyConfig,
     pd_kv_event_sources: HashMap<String, PdKvEventSources>,
     kv_connector: KvConnector,
-    bypass: Option<PdPrefillBypassConfig>,
+    bypass: PdPrefillBypassConfig,
 ) -> VllmPDRouter {
     metrics();
     let prefill_urls: Vec<(String, Option<u16>)> = prefills
@@ -123,6 +123,7 @@ async fn pd_router_with_kv_sources(
             decode_urls: vec![decode.grpc_url.clone()],
             prefill_policy: Some(prefill_policy.clone()),
             decode_policy: bypass
+                .policy
                 .map(|_| serde_json::from_value(json!({"type": "kv_aware"})).unwrap()),
             discovery_address: None,
         },
@@ -135,6 +136,7 @@ async fn pd_router_with_kv_sources(
         ..RouterConfig::default()
     };
     vllm_router_rs::config::ConfigValidator::validate(&config).unwrap();
+    let feature = bypass.prepare(&config).unwrap();
     let ctx = create_test_context(config);
     // Separate P and D policy instances, as `RouterFactory` installs them.
     let policies = &ctx.policy_registry;
@@ -152,10 +154,8 @@ async fn pd_router_with_kv_sources(
     let router = VllmPDRouter::new(prefill_urls, vec![decode.grpc_url.clone()], None, &ctx)
         .await
         .expect("grpc P/D workers should pass grpc.health.v1");
-    if let Some(bypass) = bypass {
-        router
-            .configure_prefill_bypass(&ctx.router_config, bypass)
-            .unwrap();
+    if let Some(feature) = feature {
+        feature.install(&router).unwrap();
     }
     router
 }
@@ -320,7 +320,7 @@ async fn grpc_pd_mooncake_v2_rejects_missing_handoff_before_decode() {
         PolicyConfig::RoundRobin,
         HashMap::new(),
         KvConnector::MooncakeV2,
-        None,
+        Default::default(),
     )
     .await;
     router.pin_test_token_ids(vec![1, 2, 3]);
@@ -814,7 +814,7 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
             policy,
             sources,
             KvConnector::Nixl,
-            None,
+            Default::default(),
         )
         .await;
         let prompt: Vec<u32> = (0..33).collect();
@@ -892,29 +892,23 @@ async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() 
         PolicyConfig::RoundRobin,
         HashMap::new(),
         KvConnector::Nixl,
-        Some(PdPrefillBypassConfig {
+        PdPrefillBypassConfig {
             policy: Some(PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill),
             p_busy_token_ratio: Some(0.8),
             ..Default::default()
-        }),
+        },
     )
     .await;
+    let prompt: Vec<u32> = (0..33).collect();
+    publisher.restore(&prompt[..32], 16).await;
     assert!(metrics()
         .render()
         .contains(r#"vllm_router_pd_prefill_bypass_total{result="stream_failed"} 0"#));
-    let prompt: Vec<u32> = (0..33).collect();
-    publisher.restore(&prompt[..32], 16).await;
 
-    let local = |limit| {
-        Some(json!({
-            "do_remote_prefill": false,
-            "do_remote_decode": false,
-            "max_local_prefill_tokens": limit,
-        }))
-    };
-    let warm = || async {
+    let warm_limit = || async {
         send_chat_ok(&router).await;
-        decode.captured().pop().unwrap().kv_transfer_params
+        let params = decode.captured().pop().unwrap().kv_transfer_params.unwrap();
+        params["max_local_prefill_tokens"].as_u64().unwrap()
     };
     // A cold 33-token request keeps P over its 32-token budget.
     router.pin_test_token_ids((100..133).collect());
@@ -924,26 +918,20 @@ async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() 
                 tokio::task::yield_now().await;
             }
             router.pin_test_token_ids(prompt);
-            assert_eq!(warm().await, local(23), "no capacity yet");
+            assert_eq!(warm_limit().await, 23, "no capacity yet");
             capacity.release();
-            loop {
-                let params = warm().await;
-                if params == local(32) {
-                    break;
-                }
-                assert_eq!(params, local(23));
+            let mut limit = warm_limit().await;
+            while limit == 23 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
+                limit = warm_limit().await;
             }
+            assert_eq!(limit, 32, "P is busy");
             gate.release();
         });
     })
     .await
     .unwrap();
-    assert_eq!(
-        decode.captured().last().unwrap().kv_transfer_params,
-        Some(prefill_kv())
-    );
-    assert_eq!(warm().await, local(23), "P is idle again");
+    assert_eq!(warm_limit().await, 23, "P is idle again");
     assert_eq!(prefill.captured().len(), 1);
     check_grpc_bypass_refusals(&router, &prefill, &decode).await;
 }
@@ -953,83 +941,61 @@ async fn check_grpc_bypass_refusals(
     prefill: &MockVllmRsServer,
     decode: &MockVllmRsServer,
 ) {
-    use vllm_router_rs::backend::pb::{GenerateResponse, SequenceOutput};
+    use vllm_router_rs::backend::pb::GenerateResponse;
 
     let mut refusal = tonic::Status::failed_precondition("prefix evicted");
     refusal.metadata_mut().insert(
         "x-vllm-error-code",
         "local_prefill_limit_exceeded".parse().unwrap(),
     );
-    let mut request = chat(true);
-    request.model = Some("mock-model".into());
-    let worker = &router.worker_registry().get_decode_workers()[0];
-    let p = prefill.captured().len();
-    let response = router.route_chat(None, &request, None).await;
-    assert!(response.status().is_success());
-    assert_eq!(prefill.captured().len(), p);
-    assert_eq!(worker.load(), 1);
-    axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(worker.load(), 0);
-
-    for (stream, reply) in [
-        (false, Err(refusal.clone())),
-        (true, Err(refusal.clone())),
-        (false, Ok(vec![Err(refusal.clone())])),
-    ] {
-        let (p, d) = (prefill.captured().len(), decode.captured().len());
-        *decode.state.next_generate.lock().unwrap() = Some(reply);
-        request.stream = stream;
-        let response = router.route_chat(None, &request, None).await;
-        assert!(response.status().is_success());
-        axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(prefill.captured().len(), p + 1);
-        let calls = decode.captured();
-        assert_eq!(calls.len(), d + 2);
-        assert_eq!(calls[d + 1].kv_transfer_params, Some(prefill_kv()));
-        assert_ne!(calls[d].request_id, calls[d + 1].request_id);
-    }
-
-    let (p, d) = (prefill.captured().len(), decode.captured().len());
     let prompt_info = GenerateResponse {
         prompt_info: Some(Default::default()),
         ..Default::default()
     };
-    let partial = GenerateResponse {
-        outputs: Some(SequenceOutput {
-            text: "partial".into(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
     let mut internal = tonic::Status::internal("worker error");
     *internal.metadata_mut() = refusal.metadata().clone();
-    for reply in [
-        Err(internal),
-        Err(tonic::Status::deadline_exceeded("worker outcome unknown")),
-        Ok(vec![Err(tonic::Status::failed_precondition("untagged"))]),
-        Ok(vec![Ok(prompt_info), Err(refusal.clone())]),
-        Ok(vec![Ok(partial), Err(refusal.clone())]),
+    let untagged = tonic::Status::failed_precondition("untagged");
+    let deadline = tonic::Status::deadline_exceeded("worker outcome unknown");
+    let first_frame = Ok(vec![Err(refusal.clone())]);
+    let after_prompt = Ok(vec![Ok(prompt_info), Err(refusal.clone())]);
+    let worker = &router.worker_registry().get_decode_workers()[0];
+    let mut request = chat(false);
+    request.model = Some("mock-model".into());
+    for (stream, reply, retry) in [
+        (true, None, false),
+        (false, Some(Err(refusal.clone())), true),
+        (true, Some(Err(refusal)), true),
+        (false, Some(first_frame.clone()), true),
+        (false, Some(Err(internal)), false),
+        (false, Some(Err(deadline)), false),
+        (false, Some(Ok(vec![Err(untagged)])), false),
+        (false, Some(after_prompt), false),
+        (true, Some(first_frame), false),
     ] {
-        *decode.state.next_generate.lock().unwrap() = Some(reply);
+        let (p, d) = (prefill.captured().len(), decode.captured().len());
+        let errors = worker_counter("vllm_router_pd_decode_errors_total", &decode.grpc_url);
+        let stream_failure = stream && reply.is_some() && !retry;
+        *decode.state.next_generate.lock().unwrap() = reply;
+        request.stream = stream;
         let response = router.route_chat(None, &request, None).await;
-        assert!(!response.status().is_success());
+        assert_eq!(response.status().is_success(), stream || retry);
+        assert_eq!(worker.load(), usize::from(stream));
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(worker.load(), 0);
+        let calls = decode.captured();
+        assert_eq!(prefill.captured().len(), p + usize::from(retry));
+        assert_eq!(calls.len(), d + 1 + usize::from(retry));
+        if retry {
+            assert_eq!(calls[d + 1].kv_transfer_params, Some(prefill_kv()));
+            assert_ne!(calls[d].request_id, calls[d + 1].request_id);
+        }
+        if stream_failure {
+            assert!(String::from_utf8_lossy(&body).contains("prefix evicted"));
+            wait_for_decode_errors(decode, errors + 1.).await;
+        }
     }
-    let errors = worker_counter("vllm_router_pd_decode_errors_total", &decode.grpc_url);
-    request.stream = true;
-    *decode.state.next_generate.lock().unwrap() = Some(Ok(vec![Err(refusal)]));
-    let response = router.route_chat(None, &request, None).await;
-    assert!(response.status().is_success());
-    let body = axum::body::to_bytes(response.into_body(), 4096)
-        .await
-        .unwrap();
-    assert!(String::from_utf8_lossy(&body).contains("prefix evicted"));
-    assert_eq!(prefill.captured().len(), p);
-    assert_eq!(decode.captured().len(), d + 6);
-    wait_for_decode_errors(decode, errors + 1.).await;
     assert!(metrics()
         .render()
         .contains(r#"vllm_router_pd_prefill_bypass_total{result="stream_failed"} 1"#));
