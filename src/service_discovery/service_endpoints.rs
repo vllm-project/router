@@ -1,5 +1,5 @@
 //! Resolve a selected Service and a complete EndpointSlice snapshot without API calls.
-//! The metadata keys below are proposed by #530; no discovery watcher uses them yet.
+//! The metadata keys below come from #530. Runtime worker registration is separate.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
@@ -8,7 +8,7 @@ use k8s_openapi::api::{core::v1::Service, discovery::v1::EndpointSlice};
 
 pub const MODEL_ID_ANNOTATION: &str = "router.vllm.ai/model-id";
 pub const INFERENCE_PORT_ANNOTATION: &str = "router.vllm.ai/inference-port";
-const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
+pub(crate) const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
 const MANAGED_BY_LABEL: &str = "endpointslice.kubernetes.io/managed-by";
 const ENDPOINTSLICE_CONTROLLER: &str = "endpointslice-controller.k8s.io";
 
