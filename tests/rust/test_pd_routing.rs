@@ -798,6 +798,7 @@ mod test_pd_routing {
                 mode,
                 pd_kv_event_sources: Default::default(),
                 pd_worker_pairs: Default::default(),
+                moriio_peers: Default::default(),
                 kv_event_strict_recovery: false,
                 mooncake_store_events: None,
                 policy,

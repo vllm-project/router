@@ -44,6 +44,9 @@ pub struct RouterConfig {
     /// Explicit routing pairs by Prefill base URL for a heterogeneous P/D pool.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub pd_worker_pairs: HashMap<String, Vec<String>>,
+    /// Static MoRI-IO metadata, one entry per P/D worker base URL.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moriio_peers: Vec<String>,
     /// Opt in to hiding KV placement until a complete authoritative recovery.
     #[serde(default)]
     pub kv_event_strict_recovery: bool,
@@ -1443,6 +1446,7 @@ impl Default for RouterConfig {
             },
             pd_kv_event_sources: HashMap::new(),
             pd_worker_pairs: Default::default(),
+            moriio_peers: Default::default(),
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::Random,
@@ -2349,6 +2353,7 @@ mod tests {
             },
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
+            moriio_peers: Default::default(),
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::PowerOfTwo {
@@ -2422,6 +2427,7 @@ mod tests {
             },
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
+            moriio_peers: Default::default(),
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::CacheAware {
@@ -2496,6 +2502,7 @@ mod tests {
             },
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
+            moriio_peers: Default::default(),
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::RoundRobin,

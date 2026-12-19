@@ -940,7 +940,7 @@ impl PdRouterBase {
     }
 
     /// Start profiling on a backend server
-    pub async fn start_profiling(&self, worker_url: &str) {
+    pub async fn start_profiling(&self, worker_url: &str) -> bool {
         // Extract base URL if worker_url is in DP-aware format (e.g., http://127.0.0.1:8081@2)
         let (base_url, _) = super::dp_utils::parse_worker_url(worker_url);
 
@@ -948,6 +948,7 @@ impl PdRouterBase {
         match self.client.post(&url).send().await {
             Ok(res) if res.status().is_success() => {
                 info!("Started profiling on {}", base_url);
+                return true;
             }
             Ok(res) => {
                 warn!(
@@ -960,6 +961,7 @@ impl PdRouterBase {
                 warn!("Error starting profiling on {}: {}", base_url, e);
             }
         }
+        false
     }
 
     /// Stop profiling on a backend server
@@ -4477,6 +4479,37 @@ mod admission_tests {
         );
         assert_eq!(first.prefill.new_prefill_tokens, None);
         drop((a, b));
+        assert!(manager.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn releasing_response_does_not_release_either_pending_abort() {
+        let manager = Arc::new(PdLoadManager::default());
+        let (selection, attempt) = admit(&manager, &pool("p", 1), &pool("d", 1));
+        attempt.begin_decode();
+        let (p, prefill_done) = tokio::sync::oneshot::channel::<()>();
+        let (d, decode_done) = tokio::sync::oneshot::channel::<()>();
+        attempt.drain_leg(Stage::Prefill, prefill_done);
+        attempt.drain_leg(Stage::Decode, decode_done);
+        attempt.release();
+        let prefill =
+            || sample(&manager, Stage::Prefill, &selection.prefill.endpoint).prefill_requests;
+        let decode =
+            || sample(&manager, Stage::Decode, &selection.decode.endpoint).active_decode_requests;
+        assert_eq!((prefill(), decode()), (1, 1));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            drop(p);
+            while prefill() != 0 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(decode(), 1);
+            drop(d);
+            while decode() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(manager.snapshot().is_empty());
     }
 

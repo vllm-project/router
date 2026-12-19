@@ -844,7 +844,7 @@ mod tests {
     #[test]
     fn decode_target_is_resolved_from_live_discovery_after_admission() {
         let services = ServiceRegistry::new();
-        services.register_test_instance(
+        services.register_static_instance(
             "old-d:8000".into(),
             "old-zmq".into(),
             ServiceType::Decode,
@@ -852,7 +852,7 @@ mod tests {
             Some(1),
         );
         let before_admission = discovered_decode_instances(&services, 1);
-        services.register_test_instance(
+        services.register_static_instance(
             "new-d:8000".into(),
             "new-zmq".into(),
             ServiceType::Decode,

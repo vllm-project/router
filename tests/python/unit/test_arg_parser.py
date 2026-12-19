@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import pytest
 from vllm_router.launch_router import RouterArgs, parse_router_args
+from vllm_router.mini_lb import MiniLoadBalancer
 from vllm_router.router import Router, policy_from_str
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
@@ -149,6 +150,32 @@ def test_worker_canary_launcher_args(use_prefix):
     with patch("vllm_router.router._Router") as native_router:
         Router.from_args(args)
     assert native_router.call_args.kwargs["worker_canary_interval_secs"] == 7
+
+
+@pytest.mark.parametrize("mode", ["READ", "WRITE"])
+def test_static_moriio_peers_require_native_router(mode):
+    peers = [
+        f"http://p:8000={mode},127.0.0.1,9300,9500,1",
+        f"http://d:8001={mode},127.0.0.1,9301,9501,1",
+    ]
+    flags = [
+        "--vllm-pd-disaggregation",
+        "--prefill",
+        "http://p:8000",
+        "--decode",
+        "http://d:8001",
+        "--kv-connector",
+        "moriio",
+        "--moriio-peer",
+        peers[0],
+        "--moriio-peer",
+        peers[1],
+    ]
+    with pytest.raises(ValueError, match="--moriio-peer"):
+        MiniLoadBalancer(parse_router_args(["--mini-lb", *flags]))
+    with patch("vllm_router.router._Router") as native_router:
+        Router.from_args(parse_router_args(flags))
+    assert native_router.call_args.kwargs["moriio_peer"] == peers
 
 
 class TestSessionAffinityArgs:
