@@ -7,11 +7,19 @@
 //! reading. The relay counts the bytes it holds; the task waits for room before
 //! it reads the next chunk, so a stalled client stalls the engine's stream
 //! again, as TCP would on a direct proxy.
+//!
+//! A client that stays connected but takes nothing would hold that wait, and
+//! with it the request's worker load and peer-fetch slot, for as long as it
+//! likes: the task does not poll the engine, so the engine's own timeout or
+//! end of stream cannot release them. The wait for room therefore has a
+//! deadline (`RELAY_STALL_TIMEOUT`); a client that takes nothing within it is
+//! dropped, as a direct proxy's write timeout would.
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -25,6 +33,10 @@ pub(super) const RELAY_QUEUE_BYTES: usize = 64 * 1024;
 /// that frees a peer-fetch slot. Lifecycle events and heartbeats before the
 /// first output are small; the cap bounds a stream that never shows one.
 pub(super) const RELAY_LOOKAHEAD_BYTES: usize = 1024 * 1024;
+/// How long the task waits for a full relay to make room before it gives up
+/// on the client. Any chunk the client takes ends the wait, so a slow client
+/// that keeps reading is never cut off.
+pub(super) const RELAY_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(super) type RelayItem = Result<Bytes, String>;
 
@@ -35,6 +47,9 @@ pub(super) enum EngineRead<T> {
     End,
     /// The client's body is gone; the task stops without reading further.
     ClientGone,
+    /// The client is connected but took nothing for `RELAY_STALL_TIMEOUT`
+    /// while the relay was full; the task stops like it does for a gone client.
+    Stalled,
 }
 
 struct Shared {
@@ -111,7 +126,23 @@ impl RelaySender {
     /// that goes away ends this at once, while the task waits for room or for
     /// the engine, so the task drops the engine's stream (closing its
     /// connection) as a direct proxy would, instead of after one more chunk.
+    ///
+    /// Only the wait for room has a deadline, `RELAY_STALL_TIMEOUT`: a slow
+    /// engine is the engine's own timeout's business.
     pub(super) async fn read_next<S>(&self, stream: &mut S, limit: usize) -> EngineRead<S::Item>
+    where
+        S: futures_util::Stream + Unpin,
+    {
+        self.read_next_within(stream, limit, RELAY_STALL_TIMEOUT)
+            .await
+    }
+
+    async fn read_next_within<S>(
+        &self,
+        stream: &mut S,
+        limit: usize,
+        stall: Duration,
+    ) -> EngineRead<S::Item>
     where
         S: futures_util::Stream + Unpin,
     {
@@ -121,11 +152,21 @@ impl RelaySender {
             biased;
             _ = self.tx.closed() => EngineRead::ClientGone,
             item = async {
-                self.wait_for_room(limit).await;
-                stream.next().await
+                if tokio::time::timeout(stall, self.wait_for_room(limit)).await.is_err() {
+                    return None;
+                }
+                Some(stream.next().await)
             } => match item {
-                Some(item) => EngineRead::Chunk(item),
-                None => EngineRead::End,
+                Some(Some(item)) => EngineRead::Chunk(item),
+                Some(None) => EngineRead::End,
+                None => {
+                    tracing::warn!(
+                        queued_bytes = self.shared.queued.load(Ordering::Acquire),
+                        stall_secs = stall.as_secs_f32(),
+                        "client took no data while the relay was full; dropping the stream"
+                    );
+                    EngineRead::Stalled
+                }
             },
         }
     }
@@ -298,6 +339,56 @@ mod tests {
             tx.read_next(&mut engine, RELAY_QUEUE_BYTES).await,
             EngineRead::End
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_takes_nothing_ends_the_read_at_the_deadline() {
+        let (tx, _body) = relay();
+        assert!(tx.send(Ok(Bytes::from(vec![b'x'; RELAY_QUEUE_BYTES]))));
+        // The engine has a chunk ready, but the relay is full and the client
+        // stays connected without reading.
+        let mut engine = futures_util::stream::iter([RelayItem::Ok(Bytes::from_static(b"next"))]);
+        let stall = Duration::from_secs(30);
+        {
+            let read = tx.read_next_within(&mut engine, RELAY_QUEUE_BYTES, stall);
+            tokio::pin!(read);
+            tokio::time::sleep(stall - Duration::from_secs(1)).await;
+            assert!(futures_util::poll!(read.as_mut()).is_pending());
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(matches!(read.as_mut().await, EngineRead::Stalled));
+        }
+        // The chunk the engine had ready was not read.
+        assert!(engine.next().await.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_client_that_keeps_taking_chunks_is_not_cut_off() {
+        let (tx, mut body) = relay();
+        assert!(tx.send(Ok(Bytes::from(vec![b'x'; RELAY_QUEUE_BYTES]))));
+        let stall = Duration::from_secs(30);
+        let reader = tokio::spawn(async move {
+            let mut engine =
+                futures_util::stream::iter([RelayItem::Ok(Bytes::from_static(b"next"))]);
+            tx.read_next_within(&mut engine, RELAY_QUEUE_BYTES, stall)
+                .await
+        });
+        // Takes a chunk just inside the deadline: the wait ends with room.
+        tokio::time::sleep(stall - Duration::from_secs(1)).await;
+        assert!(body.next().await.is_some());
+        assert!(matches!(reader.await.unwrap(), EngineRead::Chunk(Ok(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_does_not_bound_a_slow_engine() {
+        let (tx, _body) = relay();
+        let mut engine = futures_util::stream::pending::<RelayItem>();
+        let stall = Duration::from_secs(30);
+        let read = tx.read_next_within(&mut engine, RELAY_QUEUE_BYTES, stall);
+        tokio::pin!(read);
+        // The relay has room, so the wait is over at once and only the engine
+        // is slow: no deadline applies to it.
+        tokio::time::sleep(stall * 10).await;
+        assert!(futures_util::poll!(read.as_mut()).is_pending());
     }
 
     #[test]

@@ -3024,7 +3024,7 @@ impl Router {
                     {
                         EngineRead::Chunk(chunk) => chunk,
                         EngineRead::End => break,
-                        EngineRead::ClientGone => {
+                        EngineRead::ClientGone | EngineRead::Stalled => {
                             stream_succeeded = false;
                             break;
                         }
@@ -3154,7 +3154,7 @@ impl Router {
                     let chunk = match tx.read_next(&mut stream, relay_limit(false)).await {
                         EngineRead::Chunk(chunk) => chunk,
                         EngineRead::End => break,
-                        EngineRead::ClientGone => {
+                        EngineRead::ClientGone | EngineRead::Stalled => {
                             stream_succeeded = false;
                             break;
                         }
@@ -4513,7 +4513,7 @@ impl RouterTrait for Router {
                             {
                                 EngineRead::Chunk(chunk) => chunk,
                                 EngineRead::End => break,
-                                EngineRead::ClientGone => {
+                                EngineRead::ClientGone | EngineRead::Stalled => {
                                     stream_ok = false;
                                     break;
                                 }
