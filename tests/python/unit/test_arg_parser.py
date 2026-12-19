@@ -47,7 +47,13 @@ class TestListenBacklogArg:
         backlog = names.index("listen_backlog")
         assert backlog > names.index("max_concurrent_requests")
         assert backlog > names.index("prefix_preparation_timeout_ms")
-        assert not any(n.startswith("pd_bypass_") for n in names[:backlog])
+        assert (
+            names.index("pd_bypass_d_max_tokens")
+            > names.index("worker_canary_interval_secs")
+            > names.index("sse_forward_stall_timeout_secs")
+            > names.index("mooncake_store_events")
+            > backlog
+        )
 
     @pytest.mark.parametrize("value", [0, -1, 2**31])
     def test_rejects_out_of_range_backlog(self, value):
@@ -143,6 +149,24 @@ class TestKvLauncherArgs:
         assert router._router is native_router.return_value
 
 
+@pytest.mark.parametrize("use_prefix", [False, True])
+def test_worker_canary_launcher_args(use_prefix):
+    parser = argparse.ArgumentParser()
+    RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+    assert (
+        RouterArgs.from_cli_args(
+            parser.parse_args([]), use_router_prefix=use_prefix
+        ).worker_canary_interval_secs
+        == 0
+    )
+    prefix = "router-" if use_prefix else ""
+    namespace = parser.parse_args([f"--{prefix}worker-canary-interval-secs", "7"])
+    args = RouterArgs.from_cli_args(namespace, use_router_prefix=use_prefix)
+    with patch("vllm_router.router._Router") as native_router:
+        Router.from_args(args)
+    assert native_router.call_args.kwargs["worker_canary_interval_secs"] == 7
+
+
 class TestSessionAffinityArgs:
     def test_defaults_leave_it_off(self):
         args = parse_router_args([])
@@ -189,6 +213,12 @@ class TestSessionAffinityArgs:
         assert names.index("session_affinity_ttl_secs") > events_at
         # New options are appended, so existing positional callers keep working.
         assert names.index("listen_backlog") > events_at
+        assert (
+            names.index("worker_canary_interval_secs")
+            > names.index("sse_forward_stall_timeout_secs")
+            > names.index("mooncake_store_events")
+            > names.index("listen_backlog")
+        )
 
         from vllm_router_rs import PolicyType
 

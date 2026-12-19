@@ -124,6 +124,7 @@ struct Router {
     health_check_timeout_secs: u64,
     health_check_interval_secs: u64,
     health_check_endpoint: String,
+    worker_canary_interval_secs: u64,
     // IGW (Inference Gateway) configuration
     enable_igw: bool,
     queue_size: usize,
@@ -427,6 +428,7 @@ impl Router {
         listen_backlog = server::DEFAULT_LISTEN_BACKLOG,
         mooncake_store_events = None,
         sse_forward_stall_timeout_secs = config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
+        worker_canary_interval_secs = 0,
         pd_bypass_d_max_tokens = 2048,
         pd_bypass_d_max_ratio = 0.7,
         pd_bypass_policy = None,
@@ -518,6 +520,7 @@ impl Router {
         listen_backlog: u32,
         mooncake_store_events: Option<String>,
         sse_forward_stall_timeout_secs: u64,
+        worker_canary_interval_secs: u64,
         pd_bypass_d_max_tokens: Option<usize>,
         pd_bypass_d_max_ratio: f64,
         pd_bypass_policy: Option<&str>,
@@ -634,6 +637,7 @@ impl Router {
             health_check_timeout_secs,
             health_check_interval_secs,
             health_check_endpoint,
+            worker_canary_interval_secs,
             enable_igw,
             queue_size,
             queue_timeout_secs,
@@ -717,7 +721,8 @@ impl Router {
                     None
                 },
             };
-            server::startup_with_prefill_bypass(config, self.pd_prefill_bypass)
+            let interval = std::time::Duration::from_secs(self.worker_canary_interval_secs);
+            server::startup_with_prefill_bypass(config, interval, self.pd_prefill_bypass)
                 .await
                 .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
         })

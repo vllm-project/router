@@ -41,6 +41,10 @@ pub(crate) struct WorkerRegistration {
 /// Control observations for the same owner used by its event subscribers.
 /// Descriptor failures and layout freshness have distinct clocks and evidence.
 pub(super) struct WorkerLifecycle {
+    // Retain the candidate across contradictory reports so a later refresh can re-admit it.
+    pub(super) external_rank: Option<u32>,
+    pub(super) external_rank_verified: bool,
+    pub(super) external_hash: Option<String>,
     pub(super) active: Arc<AtomicBool>,
     layout: bool,
     pub(super) state: Mutex<LifecycleState>,
@@ -87,6 +91,8 @@ pub(super) struct LifecycleState {
     // None schedules immediate descriptor discovery after a layout change.
     pub(super) checked: Option<Instant>,
     pub(super) probe_failures: u8,
+    pub(super) retry_sources: bool,
+    first_probe: bool,
     pub(super) trusted: bool,
     pub(super) verified_at: Instant,
     pub(super) pool_grant: Arc<AtomicBool>,
@@ -120,6 +126,29 @@ pub(super) enum SourceAction {
 }
 
 impl WorkerLifecycle {
+    pub(super) fn reports_external_rank(&self, configs: &EngineCacheConfigs) -> bool {
+        self.external_rank
+            .is_some_and(|rank| configs.len() == 1 && configs.contains_key(&rank))
+    }
+
+    pub(super) fn external_hash_report<'a>(
+        &self,
+        configs: &'a EngineCacheConfigs,
+    ) -> Option<&'a str> {
+        configs
+            .get(&self.external_rank?)?
+            .prefix_caching_hash_algo
+            .as_deref()
+    }
+
+    pub(super) fn index_rank(&self, local: u32) -> Option<u32> {
+        if self.external_rank_verified {
+            // One publisher can credit only the endpoint's local slot zero.
+            return self.external_rank.filter(|_| local == 0 && self.layout);
+        }
+        Some(local)
+    }
+
     pub(super) fn new(
         active: Arc<AtomicBool>,
         layout: bool,
@@ -127,6 +156,9 @@ impl WorkerLifecycle {
     ) -> Self {
         Self {
             active,
+            external_rank: None,
+            external_rank_verified: false,
+            external_hash: None,
             layout,
             state: Mutex::new(LifecycleState {
                 revision: crate::kv_index::next_owner_incarnation(),
@@ -136,6 +168,8 @@ impl WorkerLifecycle {
                 hash_fence: HashFence::None,
                 checked: Some(Instant::now()),
                 probe_failures: 0,
+                retry_sources: false,
+                first_probe: true,
                 trusted: true,
                 verified_at: Instant::now(),
                 pool_grant: Arc::new(AtomicBool::new(true)),
@@ -232,7 +266,15 @@ impl WorkerLifecycle {
     pub(super) fn refresh_due(&self) -> bool {
         let state = self.state.lock();
         state.checked.is_none_or(|checked| {
-            let interval = if state.hash_fence.is_active()
+            // Give a new, unverified or load-only publisher one early retry.
+            // Persistent disagreement and outages use the normal probe cadence.
+            let interval = if state.first_probe
+                && self.external_rank.is_some()
+                && (!self.external_rank_verified || !self.layout)
+            {
+                CONTROL_TIMEOUT
+            } else if state.retry_sources
+                || state.hash_fence.is_active()
                 || (state.info.is_some() && (!self.layout || self.trusted(&state)))
             {
                 REFRESH_INTERVAL
@@ -268,6 +310,7 @@ impl WorkerLifecycle {
     pub(super) fn observe_descriptor(&self, probe: Option<&mut RegistrationProbe>) -> SourceAction {
         let mut state = self.state.lock();
         state.checked = Some(Instant::now());
+        state.first_probe = false;
         let report = probe
             .as_ref()
             .and_then(|probe| probe.worker.native_startup.as_ref());
@@ -276,7 +319,18 @@ impl WorkerLifecycle {
             // Keep a load-only registration until admission publishes a replacement.
             _ if readmit => SourceAction::Rebuild,
             _ if state.hash_fence.is_active() => SourceAction::Keep,
-            Some(probe) if self.keeps_descriptor(&state, &probe.descriptor) => {
+            Some(probe)
+                if self.keeps_descriptor(&state, &probe.descriptor)
+                    && probe
+                        .worker
+                        .engine_cache_configs
+                        .as_ref()
+                        .is_none_or(|configs| {
+                            self.reports_external_rank(configs) == self.external_rank_verified
+                                && self.external_hash_report(configs)
+                                    == self.external_hash.as_deref()
+                        }) =>
+            {
                 state.probe_failures = 0;
                 state.base_models = probe.worker.base_models.take().unwrap_or_default();
                 SourceAction::Keep
@@ -415,6 +469,10 @@ impl LayoutWorkerProvider {
 }
 
 impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
+    fn index_rank(&self, local: u32) -> Option<u32> {
+        self.lifecycle.index_rank(local)
+    }
+
     fn shared_prefix_lookup(&self, rank: u32) -> Option<crate::kv_index::SharedPrefixLookup> {
         self.indexes.get(&rank)?.shared_prefix_lookup(rank)
     }
