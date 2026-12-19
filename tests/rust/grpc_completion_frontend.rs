@@ -2293,3 +2293,103 @@ async fn grpc_discovers_native_full_attention_without_layout_json() {
     assert_eq!(cold.captured().len(), 1);
     assert_eq!(cold.captured()[0].token_ids, uncached);
 }
+
+const INVALID_INDEX_ERROR: &str = "gRPC output index 1 out of range for requested choice count 1";
+
+async fn completion_with_invalid_index(stream: bool, valid_prefix: bool) -> String {
+    use std::time::Duration;
+
+    use axum::{body::to_bytes, http::StatusCode};
+    use common::mock_vllm_rs::MockVllmRs;
+    use vllm_router_rs::config::{PolicyConfig, RouterConfig};
+    use vllm_router_rs::routers::http::router::Router;
+
+    let state = MockVllmRs {
+        frames: valid_prefix.then(|| vec![("A".into(), vec![65]), ("B".into(), vec![66])]),
+        frame_output_indices: Some(if valid_prefix { vec![0, 1] } else { vec![1] }),
+        ..Default::default()
+    };
+    let model = fixture::model_fixture();
+    let worker = common::mock_vllm_rs::MockVllmRsServer::spawn_with_state(state).await;
+    let config = RouterConfig {
+        policy: PolicyConfig::KvAware {
+            router_temperature: 0.0,
+            kv_penalty_host: 0.8,
+            kv_penalty_external: 0.6,
+            kv_penalty_disk: 0.3,
+            static_kv_event_sources: Default::default(),
+        },
+        disable_circuit_breaker: true,
+        ..Default::default()
+    };
+    let context = common::create_test_context(config);
+    let router = Router::new(vec![worker.grpc_url.clone()], &context)
+        .await
+        .unwrap();
+
+    let mut payload = json!({
+        "model": model.path().to_str().unwrap(),
+        "prompt": [1, 2, 3],
+        "n": 1,
+        "stream": stream,
+    });
+    if stream {
+        payload["stream_options"] = json!({"include_usage": true});
+    } else {
+        payload["logprobs"] = json!(1);
+    }
+    let request: CompletionRequest = serde_json::from_value(payload).unwrap();
+    let response = router
+        .route_typed_request(None, &request, "/v1/completions", None)
+        .await;
+    if stream {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+    } else {
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    }
+    let body = tokio::time::timeout(
+        Duration::from_secs(5),
+        to_bytes(response.into_body(), 1024 * 1024),
+    )
+    .await
+    .expect("completion response did not end")
+    .unwrap();
+    String::from_utf8(body.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn grpc_completion_rejects_out_of_range_index() {
+    let body = completion_with_invalid_index(false, false).await;
+    assert_eq!(body, INVALID_INDEX_ERROR);
+}
+
+fn invalid_index_stream_frames(body: &str) -> Vec<serde_json::Value> {
+    assert!(!body.contains("[DONE]"), "{body}");
+    body.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn grpc_completion_stream_rejects_out_of_range_index_without_usage() {
+    let body = completion_with_invalid_index(true, false).await;
+    assert_eq!(
+        invalid_index_stream_frames(&body),
+        vec![json!({"error": INVALID_INDEX_ERROR})]
+    );
+}
+
+#[tokio::test]
+async fn grpc_completion_stream_preserves_prefix_before_out_of_range_index() {
+    let body = completion_with_invalid_index(true, true).await;
+    let frames = invalid_index_stream_frames(&body);
+    assert_eq!(frames.len(), 2, "{body}");
+    let choices = frames[0]["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0]["index"], 0);
+    assert_eq!(choices[0]["text"], "A");
+    assert!(choices[0]["finish_reason"].is_null());
+    assert_eq!(frames[1], json!({"error": INVALID_INDEX_ERROR}));
+}

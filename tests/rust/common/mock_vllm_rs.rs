@@ -64,6 +64,8 @@ pub struct MockVllmRs {
     /// `finish_info`. `None` sends a single frame: `reply_text` + `[7, 8, 9]`.
     /// Empty text with non-empty ids reproduces a buffered decoder fragment.
     pub frames: Option<Vec<(String, Vec<u32>)>>,
+    /// Choice index per frame, defaulting to zero for unspecified frames.
+    pub frame_output_indices: Option<Vec<u32>>,
     /// Per-frame logprobs/ranks/candidates, aligned with `frames` by index.
     pub frame_logprobs: Option<Vec<FrameLogprobs>>,
     /// Emit one `-0.1` prompt logprob per prompt token in `PromptInfo`.
@@ -155,6 +157,7 @@ impl Default for MockVllmRs {
             captured: Arc::new(Mutex::new(Vec::new())),
             reply_text: "hello from worker".to_string(),
             frames: None,
+            frame_output_indices: None,
             frame_logprobs: None,
             emit_prompt_logprobs: false,
             prompt_info_after_first_frame: false,
@@ -391,6 +394,7 @@ impl Inference for MockVllmRs {
             .map(|params| json_to_proto_struct(params).expect("JSON object"));
         let reply_delay = self.reply_delay;
         let cancelled = self.cancelled.clone();
+        let frame_output_indices = self.frame_output_indices.clone();
         let frame_logprobs = self.frame_logprobs.clone();
         let emit_prompt_logprobs = self.emit_prompt_logprobs;
         let prompt_info_after_first_frame = self.prompt_info_after_first_frame;
@@ -463,7 +467,11 @@ impl Inference for MockVllmRs {
                             None
                         },
                         outputs: Some(SequenceOutput {
-                            index: 0,
+                            index: frame_output_indices
+                                .as_ref()
+                                .and_then(|indices| indices.get(index))
+                                .copied()
+                                .unwrap_or_default(),
                             text,
                             num_tokens: token_ids.len() as u32,
                             token_ids,

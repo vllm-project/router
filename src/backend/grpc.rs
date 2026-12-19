@@ -1235,8 +1235,23 @@ async fn stream_openai(
                             continue;
                         };
                         let index = outputs.index as usize;
+                        // sequences.len() is the requested choice count. A worker
+                        // index outside that range violates the protocol.
                         if index >= sequences.len() {
-                            sequences.resize_with(index + 1, || SequenceAccum::new(logprob_offset_base));
+                            if let Some(observer) = &observer {
+                                observer.record_error();
+                            }
+                            let error = format!(
+                                "gRPC output index {index} out of range for requested choice count {}",
+                                sequences.len()
+                            );
+                            let _ = send_stream_chunk(
+                                &tx,
+                                &mut producer_output_frame,
+                                error_frame(&error),
+                                false,
+                            );
+                            return false;
                         }
                         while detoks.len() <= index {
                             detoks.push(tok.as_ref().map(|tokenizer| {
@@ -1741,8 +1756,17 @@ async fn collect_openai(
                     continue;
                 };
                 let index = outputs.index as usize;
+                // sequences.len() is the requested choice count. A worker
+                // index outside that range violates the protocol.
                 if index >= sequences.len() {
-                    sequences.resize_with(index + 1, || SequenceAccum::new(logprob_offset_base));
+                    if let Some(observer) = &observer {
+                        observer.record_error();
+                    }
+                    let error = format!(
+                        "gRPC output index {index} out of range for requested choice count {}",
+                        sequences.len()
+                    );
+                    return (StatusCode::BAD_GATEWAY, error).into_response();
                 }
                 while detoks.len() <= index {
                     detoks.push(tok.as_ref().map(|tokenizer| {
