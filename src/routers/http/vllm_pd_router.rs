@@ -1275,6 +1275,31 @@ impl VllmPDRouter {
         Some(AffinityKey::from_identity(identity, model_scope))
     }
 
+    /// Pin keys for the stage session module. Resolved only while a stage pin is on.
+    fn stage_session_keys(
+        &self,
+        headers: Option<&HeaderMap>,
+        request: &Value,
+        model_id: Option<&str>,
+    ) -> Option<super::router::SessionKeys> {
+        if !self.policy_registry.prefill_session_affinity().is_enabled()
+            && !self.policy_registry.decode_session_affinity().is_enabled()
+        {
+            return None;
+        }
+        let identity = crate::request_identity::resolve_affinity_identity(
+            headers,
+            crate::request_identity::IdentityFields::from_body(request),
+        )
+        .ok()
+        .flatten()?;
+        Some(super::router::SessionKeys::new(
+            &identity,
+            model_id.unwrap_or(""),
+            headers,
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn admit_pair(
         &self,
@@ -1409,6 +1434,7 @@ impl VllmPDRouter {
             policy.prepare_cache_selection(workers, inputs, model_id, None, cache_salt)
         });
         let affinity_key = Self::extract_affinity_key(decode_policy.as_ref(), headers, request);
+        let session_keys = self.stage_session_keys(headers, request, model_id);
         // The prepared selection gates deferral; token inputs are retained so
         // cache matches can be recomputed against the tree at dispatch.
         let decode_cache = decode_cache.map(Arc::new);
@@ -1417,6 +1443,9 @@ impl VllmPDRouter {
             prefill_inputs: prefill_inputs.as_ref(),
             model_id,
             legacy_policy_input: text.as_deref(),
+            session_keys: session_keys.as_ref(),
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
             prefill_cache: prefill_cache.as_ref(),
             decode_cache: decode_cache.as_deref(),
             headers: policy_headers.as_ref(),
@@ -1608,6 +1637,10 @@ impl VllmPDRouter {
             prefill_inputs: None,
             model_id: input.model_id.as_deref(),
             legacy_policy_input: None,
+            // Hard pins are resolved at admission. Never re-read session headers here.
+            session_keys: None,
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
             prefill_cache: None,
             decode_cache: decode_cache.as_ref(),
             headers: None,
@@ -1953,6 +1986,10 @@ impl VllmPDRouter {
             return None;
         }
         let policy = self.policy_registry.get_prefill_policy();
+        // Program turns do not use the stage pin. Discovery builds a new worker
+        // object every turn, and a pin belongs to one registration: a worker
+        // removed and added again at the same URL is a new instance. Native
+        // P/D keeps the registered worker, which is what the pin holds.
         // Discovery builds a new worker object every turn, so its local load
         // counter starts at zero. Sample the shared prefill occupancy that
         // `admit_bound` already charges, and hand the policy that view. Static
@@ -3411,6 +3448,14 @@ impl VllmPDRouter {
         let http_client = ctx.client.clone();
 
         if let Some(ref addr) = discovery_address {
+            // Discovery rebuilds worker objects on each admission. A URL alone cannot
+            // distinguish a replacement worker from the previous pin owner.
+            if ctx.policy_registry.prefill_session_affinity().is_enabled()
+                || ctx.policy_registry.decode_session_affinity().is_enabled()
+            {
+                return Err("hard session affinity requires static workers with vLLM ZMQ discovery disabled".into());
+            }
+
             // Discovery mode
             info!(
                 "VllmPDRouter::new called in discovery mode with address: {}",
@@ -6945,6 +6990,105 @@ mod tests {
             assert!(cancelled.await.unwrap_err().is_cancelled());
             assert!(router.pd_router.pd_load.snapshot().is_empty());
             server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_session_during_prefill_does_not_recreate_the_decode_pin() {
+        use crate::config::{RouterConfig, SessionAffinityMode};
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let app = Router::new().route("/health", get(|| async { "ok" }));
+        let p = spawn_test_server(app.clone().route(
+            "/v1/completions",
+            post({
+                let entered = entered.clone();
+                let release = release.clone();
+                move || async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    Json(json!({"kv_transfer_params": {"do_remote_prefill": true}}))
+                }
+            }),
+        ))
+        .await;
+        let d = spawn_test_server(app.route(
+            "/v1/completions",
+            post(|| async { Json(json!({"choices": [{"text": "ok"}]})) }),
+        ))
+        .await;
+        let config = RouterConfig {
+            kv_connector: KvConnector::Nixl,
+            decode_session_affinity: Some(SessionAffinityMode::Hard),
+            worker_startup_timeout_secs: 5,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
+                .unwrap(),
+        );
+        ctx.policy_registry
+            .set_prefill_policy(Arc::new(crate::policies::RoundRobinPolicy::new()));
+        ctx.policy_registry
+            .set_decode_policy(Arc::new(crate::policies::CacheAwarePolicy::new()));
+        let router = VllmPDRouter::new(vec![(p, None)], vec![d.clone()], None, &ctx)
+            .await
+            .unwrap();
+        let worker = router.worker_registry().get_by_url(&d).unwrap();
+        let affinity = ctx.policy_registry.decode_session_affinity();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", "child".parse().unwrap());
+        let request = router.route_transparent(
+            Some(&headers),
+            "/v1/completions",
+            &Method::POST,
+            json!({"model":"m","prompt":[1,2,3]}),
+        );
+        let finish = async {
+            entered.notified().await;
+            assert_eq!(affinity.active_sessions(worker.as_ref()), 1);
+            ctx.policy_registry.finish_session("child");
+            assert_eq!(affinity.active_sessions(worker.as_ref()), 0);
+            release.notify_one();
+        };
+        let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(request, finish)
+        })
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(affinity.active_sessions(worker.as_ref()), 0);
+    }
+
+    #[tokio::test]
+    async fn discovery_rejects_hard_session_pins_before_binding() {
+        use crate::config::SessionAffinityMode::{Hard, Off};
+        for (prefill, decode, global, rejected) in [
+            (Some(Hard), None, Off, true),
+            (None, Some(Hard), Off, true),
+            (None, None, Hard, true),
+            (None, Some(Off), Hard, false),
+        ] {
+            let config = crate::config::RouterConfig {
+                prefill_session_affinity: prefill,
+                decode_session_affinity: decode,
+                session_affinity: global,
+                policy: crate::config::PolicyConfig::RoundRobin,
+                ..Default::default()
+            };
+            let ctx = Arc::new(
+                crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
+                    .unwrap(),
+            );
+            let result = VllmPDRouter::new(vec![], vec![], Some("invalid".into()), &ctx).await;
+            assert_eq!(
+                result.is_err_and(|e| e.contains("hard session affinity")),
+                rejected
+            );
         }
     }
 

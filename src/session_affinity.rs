@@ -204,6 +204,44 @@ impl SessionAffinity {
             .unwrap_or(0)
     }
 
+    /// Bind only a new child. A live pin or an in-progress first pick always
+    /// wins. Check the load and insert under one lock so siblings cannot all
+    /// inherit from the same stale count. Do not refresh the parent's TTL.
+    pub(crate) fn try_bind_child(
+        &self,
+        key: &str,
+        parent: &str,
+        workers: &[Arc<dyn Worker>],
+    ) -> Option<usize> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let mut store = self.store.lock().unwrap();
+        let now = Instant::now();
+        evict_expired(&mut store, self.ttl, now);
+        if store.pins.contains_key(key) || store.binders.contains_key(key) {
+            return None;
+        }
+        let idx = live_pin(&store, parent, workers)?;
+        let count = |worker: &Arc<dyn Worker>| {
+            store
+                .counts
+                .get(&instance(worker.as_ref()))
+                .copied()
+                .unwrap_or(0)
+        };
+        let min = workers
+            .iter()
+            .filter(|w| w.is_available())
+            .map(count)
+            .min()?;
+        if count(&workers[idx]) > min + 1 {
+            return None;
+        }
+        self.store_pin(&mut store, key, &workers[idx], now);
+        Some(idx)
+    }
+
     /// Release `session_id` and every `session_id:*` pin. `task-10` is kept.
     pub fn finish_session(&self, session_id: &str) -> usize {
         if !self.enabled {
@@ -329,6 +367,17 @@ impl SessionAffinity {
         if binder.aborted.load(Ordering::Acquire) {
             return false;
         }
+        self.store_pin(&mut store, key, worker, now);
+        true
+    }
+
+    fn store_pin(
+        &self,
+        store: &mut SessionStore,
+        key: &str,
+        worker: &Arc<dyn Worker>,
+        now: Instant,
+    ) {
         if let Some(previous) = store.pins.get(key).map(|pin| pin.last_access) {
             store
                 .expiry
@@ -352,7 +401,6 @@ impl SessionAffinity {
             .expiry
             .insert((deadline(now, self.ttl), key.to_string()), ());
         store.reindex(key);
-        true
     }
 
     /// A failed first pick must not leave a binder behind: expiry only walks
@@ -490,6 +538,30 @@ mod tests {
     }
 
     #[test]
+    fn random_and_power_of_two_stick_for_the_same_session() {
+        let workers = pool(&["http://w0:8000", "http://w1:8000", "http://w2:8000"]);
+        for policy in [
+            Arc::new(crate::policies::RandomPolicy::new())
+                as Arc<dyn crate::policies::LoadBalancingPolicy>,
+            Arc::new(crate::policies::PowerOfTwoPolicy::new()),
+        ] {
+            let affinity = SessionAffinity::hard(7200);
+            let (first, outcome) = affinity
+                .route(Some("chat"), &workers, &[], false, |_| {
+                    policy.select_worker_with_headers(&workers, Some("hello"), None)
+                })
+                .unwrap();
+            assert_eq!(outcome, AffinityOutcome::Bind);
+            let (second, outcome) = affinity
+                .route(Some("chat"), &workers, &[], false, |_| {
+                    panic!("policy called again")
+                })
+                .unwrap();
+            assert_eq!((second, outcome), (first, AffinityOutcome::StickyHit));
+        }
+    }
+
+    #[test]
     fn least_load_first_pick_sees_active_session_counts() {
         let affinity = SessionAffinity::hard(7200);
         let workers = pool(&["http://w0:8000", "http://w1:8000"]);
@@ -573,6 +645,60 @@ mod tests {
         assert!(SessionAffinity::applies("least_load"));
         assert!(SessionAffinity::applies("power_of_two"));
         assert!(SessionAffinity::applies("cache_aware"));
+    }
+
+    #[test]
+    fn concurrent_children_only_take_one_spare_parent_slot() {
+        let affinity = SessionAffinity::hard(7200);
+        let workers = pool(&["http://a", "http://b"]);
+        affinity
+            .route(Some("root"), &workers, &[], true, |_| Some(0))
+            .unwrap();
+        let start = std::sync::Barrier::new(2);
+        let bind = |key| {
+            start.wait();
+            affinity.try_bind_child(key, "root", &workers)
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| bind("first"));
+            let second = bind("second");
+            assert_ne!(first.join().unwrap(), second);
+        });
+        assert_eq!(affinity.active_sessions(workers[0].as_ref()), 2);
+    }
+
+    #[test]
+    fn parent_hint_is_bounded_and_does_not_extend_the_parent_pin() {
+        let affinity = SessionAffinity::hard(7200);
+        let workers = pool(&["http://a", "http://b"]);
+        affinity
+            .route(Some("root"), &workers, &[], true, |_| Some(0))
+            .unwrap();
+        let bound = affinity.store.lock().unwrap().pins["root"].last_access;
+        let child = |id: &str| affinity.try_bind_child(id, "root", &workers);
+        assert_eq!(child("first"), Some(0));
+        assert_eq!(child("sibling"), None);
+        assert_eq!(affinity.active_sessions(workers[0].as_ref()), 2);
+        assert_eq!(
+            affinity.store.lock().unwrap().pins["root"].last_access,
+            bound
+        );
+        affinity
+            .route(Some("other"), &workers, &[], true, |_| Some(1))
+            .unwrap();
+        assert_eq!(child("other"), None);
+        workers[0].set_healthy(false);
+        assert_eq!(child("new"), None);
+        workers[0].set_healthy(true);
+        assert_eq!(affinity.finish_session("root"), 1);
+        assert_eq!(child("late"), None);
+        assert_eq!(
+            affinity.route(Some("first"), &workers, &[], true, |_| panic!(
+                "child lost its pin"
+            )),
+            Some((0, AffinityOutcome::StickyHit))
+        );
+        assert_index_matches(&affinity);
     }
 
     #[test]
