@@ -18,13 +18,14 @@ struct WorkerSpec {
     url: String,
     rank: Option<usize>,
     dp_size: usize,
+    bootstrap_port: Option<u16>,
 }
 
 impl WorkerSpec {
     fn build(&self) -> Arc<dyn Worker> {
         let role = if self.prefill {
             WorkerType::Prefill {
-                bootstrap_port: None,
+                bootstrap_port: self.bootstrap_port,
             }
         } else {
             WorkerType::Decode
@@ -56,6 +57,7 @@ fn planned_specs<T: Clone>(
     instances: Vec<Snapshot<T>>,
     service_type: ServiceType,
     min_dp: usize,
+    prefill_port: impl Fn(&str, Option<usize>) -> Option<u16>,
 ) -> Result<Vec<(WorkerSpec, T)>, String> {
     let prefill = matches!(service_type, ServiceType::Prefill);
     let mut planned = Vec::new();
@@ -63,12 +65,18 @@ fn planned_specs<T: Clone>(
         let dp_size = registered_dp_size.unwrap_or(1).max(min_dp).max(1);
         let url = base_url(&address);
         for rank in dp_utils::expand_dp_ranks(&address, dp_size)? {
+            let bootstrap_port = if prefill {
+                prefill_port(&url, rank)
+            } else {
+                None
+            };
             planned.push((
                 WorkerSpec {
                     prefill,
                     url: url.clone(),
                     rank,
                     dp_size,
+                    bootstrap_port,
                 },
                 value.clone(),
             ));
@@ -81,10 +89,11 @@ fn expand_with<T: Clone>(
     instances: Vec<Snapshot<T>>,
     service_type: ServiceType,
     min_dp: usize,
+    prefill_port: impl Fn(&str, Option<usize>) -> Option<u16>,
     mut worker: impl FnMut(WorkerSpec, &T) -> Arc<dyn Worker>,
 ) -> Result<Vec<Arc<dyn Worker>>, String> {
     let mut workers = Vec::new();
-    for (spec, value) in planned_specs(instances, service_type, min_dp)? {
+    for (spec, value) in planned_specs(instances, service_type, min_dp, prefill_port)? {
         workers.push(worker(spec, &value));
     }
     // Instances live in a HashMap. Endpoint order keeps a round-robin
@@ -103,12 +112,19 @@ pub(super) fn expand<T: Clone>(
     service_type: ServiceType,
     min_dp: usize,
     mut register: impl FnMut(&str, &T),
+    prefill_port: impl Fn(&str, Option<usize>) -> Option<u16>,
 ) -> Result<Vec<Arc<dyn Worker>>, String> {
-    expand_with(instances, service_type, min_dp, |spec, value| {
-        let worker = spec.build();
-        register(worker.url(), value);
-        worker
-    })
+    expand_with(
+        instances,
+        service_type,
+        min_dp,
+        prefill_port,
+        |spec, value| {
+            let worker = spec.build();
+            register(worker.url(), value);
+            worker
+        },
+    )
 }
 
 /// One worker per rank of each live registration.
@@ -132,13 +148,14 @@ impl DiscoveredWorkerCache {
         snapshot: impl FnOnce() -> Vec<Snapshot<u64>>,
         service_type: ServiceType,
         min_dp: usize,
+        prefill_port: impl Fn(&str, Option<usize>) -> Option<u16>,
     ) -> Result<Vec<Arc<dyn Worker>>, String> {
         let prefill = matches!(service_type, ServiceType::Prefill);
         let mut cache = self.workers.lock().unwrap();
         // Snapshot and expand under the lock, and only then mutate. A bad rank
         // after a valid registration must not leave a partial update, and a
         // turn with an older snapshot cannot drop a worker just pinned.
-        let planned = planned_specs(snapshot(), service_type, min_dp)?;
+        let planned = planned_specs(snapshot(), service_type, min_dp, prefill_port)?;
         let mut live = HashSet::new();
         let mut workers = Vec::with_capacity(planned.len());
         for (spec, generation) in planned {
@@ -176,11 +193,18 @@ mod tests {
                 assert!(cache.workers.try_lock().is_err(), "snapshot outside lock");
                 instances
             };
-            cache.workers(snapshot, ServiceType::Prefill, 1).unwrap()
+            cache
+                .workers(snapshot, ServiceType::Prefill, 1, |_, _| None)
+                .unwrap()
         };
 
         let decode = cache
-            .workers(|| vec![registration("d:1", 1)], ServiceType::Decode, 1)
+            .workers(
+                || vec![registration("d:1", 1)],
+                ServiceType::Decode,
+                1,
+                |_, _| None,
+            )
             .unwrap();
         let first = prefill(vec![registration("a:1", 2), registration("b:1", 3)]);
         assert_eq!(len(), 3);
@@ -190,7 +214,12 @@ mod tests {
         assert_eq!(len(), 2);
         assert!(Arc::ptr_eq(&first[0], &second[0]));
         let decode_again = cache
-            .workers(|| vec![registration("d:1", 1)], ServiceType::Decode, 1)
+            .workers(
+                || vec![registration("d:1", 1)],
+                ServiceType::Decode,
+                1,
+                |_, _| None,
+            )
             .unwrap();
         assert!(Arc::ptr_eq(&decode[0], &decode_again[0]));
 
@@ -206,7 +235,12 @@ mod tests {
         let cache = DiscoveredWorkerCache::default();
         for dp in [1, 2] {
             let workers = cache
-                .workers(|| vec![registration("p:1", 1)], ServiceType::Prefill, dp)
+                .workers(
+                    || vec![registration("p:1", 1)],
+                    ServiceType::Prefill,
+                    dp,
+                    |_, _| None,
+                )
                 .unwrap();
             assert_eq!(workers.len(), dp);
             for p in workers {
@@ -227,13 +261,19 @@ mod tests {
         let handle = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
         let cached = DiscoveredWorkerCache::default()
-            .workers(|| vec![registration("a:1@1", 1)], ServiceType::Decode, 2)
+            .workers(
+                || vec![registration("a:1@1", 1)],
+                ServiceType::Decode,
+                2,
+                |_, _| None,
+            )
             .unwrap();
         let fresh = expand(
             vec![registration("a:1@1", 1)],
             ServiceType::Decode,
             2,
             |_, _| {},
+            |_, _| None,
         )
         .unwrap();
         for worker in [&cached[0], &fresh[0]] {
@@ -250,13 +290,19 @@ mod tests {
         let handle = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
         let cached = DiscoveredWorkerCache::default()
-            .workers(|| vec![registration("a:1", 1)], ServiceType::Decode, 1)
+            .workers(
+                || vec![registration("a:1", 1)],
+                ServiceType::Decode,
+                1,
+                |_, _| None,
+            )
             .unwrap();
         let fresh = expand(
             vec![registration("a:1", 1)],
             ServiceType::Decode,
             1,
             |_, _| {},
+            |_, _| None,
         )
         .unwrap();
         for worker in [&cached[0], &fresh[0]] {
@@ -271,19 +317,30 @@ mod tests {
     fn a_bad_rank_leaves_the_discovery_cache_unchanged() {
         let cache = DiscoveredWorkerCache::default();
         let first = cache
-            .workers(|| vec![registration("a:1", 1)], ServiceType::Decode, 1)
+            .workers(
+                || vec![registration("a:1", 1)],
+                ServiceType::Decode,
+                1,
+                |_, _| None,
+            )
             .unwrap();
         let error = cache
             .workers(
                 || vec![registration("c:1", 3), ("b:1@1".to_string(), 2, Some(1))],
                 ServiceType::Decode,
                 1,
+                |_, _| None,
             )
             .unwrap_err();
         assert!(error.contains("outside DP size"), "{error}");
         assert_eq!(cache.workers.lock().unwrap().len(), 1);
         let again = cache
-            .workers(|| vec![registration("a:1", 1)], ServiceType::Decode, 1)
+            .workers(
+                || vec![registration("a:1", 1)],
+                ServiceType::Decode,
+                1,
+                |_, _| None,
+            )
             .unwrap();
         assert!(Arc::ptr_eq(&first[0], &again[0]));
         assert_eq!(cache.workers.lock().unwrap().len(), 1);
