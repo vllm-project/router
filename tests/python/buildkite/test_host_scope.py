@@ -52,7 +52,9 @@ def test_environment_is_not_a_second_resource_interface(key, value, tmp_path):
         )
     pipeline = tmp_path / "pipeline.yml"
     pipeline.write_text(
-        yaml.safe_dump({"env": {key: value}, "steps": [{"mirror_hardwares": "mi300_2"}]})
+        yaml.safe_dump(
+            {"env": {key: value}, "steps": [{"mirror_hardwares": "mi300_2"}]}
+        )
     )
     with pytest.raises(SystemExit, match="declare job resources"):
         render(pipeline)

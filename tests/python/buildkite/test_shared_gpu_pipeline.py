@@ -255,7 +255,8 @@ class SharedGpuPipelineTest(unittest.TestCase):
                 (ROOT / ".buildkite" / name).read_text(encoding="utf-8")
             )
             step = next(
-                s for s in leaves(doc["steps"])
+                s
+                for s in leaves(doc["steps"])
                 if s.get("env", {}).get("MORIIO_BACKEND") == "xgmi"
             )
             # Rolling back to exclusive changes only the command budget.
