@@ -443,4 +443,32 @@ mod tests {
         let default = registry.get_default_policy();
         assert_eq!(default.name(), "round_robin");
     }
+
+    #[test]
+    fn kv_default_keeps_the_pin_for_a_round_robin_model() {
+        let affinity = Arc::new(crate::session_affinity::SessionAffinity::hard(60));
+        let registry = PolicyRegistry::new(PolicyConfig::KvAware {
+            router_temperature: 0.0,
+            kv_penalty_host: 0.3,
+            kv_penalty_external: 0.05,
+            kv_penalty_disk: 0.01,
+            static_kv_event_sources: Default::default(),
+        })
+        .with_session_affinity(Arc::clone(&affinity));
+        assert!(registry.session_affinity().is_enabled());
+        assert!(Arc::ptr_eq(&registry.session_affinity(), &affinity));
+        let policy = registry.on_worker_added("llama", Some("round_robin"));
+        assert_eq!(policy.name(), "round_robin");
+        assert!(crate::session_affinity::SessionAffinity::applies(
+            policy.name()
+        ));
+        let workers = vec![Arc::new(crate::core::BasicWorker::new(
+            "http://w0:8000".to_string(),
+            crate::core::WorkerType::Regular,
+        )) as Arc<dyn crate::core::Worker>];
+        affinity
+            .route(Some("body|s|llama"), &workers, &[], false, |_| Some(0))
+            .unwrap();
+        assert_eq!(affinity.active_sessions(workers[0].as_ref()), 1);
+    }
 }

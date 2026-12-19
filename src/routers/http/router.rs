@@ -2004,6 +2004,7 @@ impl Router {
         policy: &dyn LoadBalancingPolicy,
         available: &[Arc<dyn Worker>],
         excluded: &[String],
+        avoid: Option<usize>,
         counts: Option<&crate::session_affinity::SessionCounts>,
         text: Option<&str>,
         headers: Option<&crate::policies::RequestHeaders>,
@@ -2012,12 +2013,34 @@ impl Router {
         lora_name: Option<&str>,
         cache_salt: Option<&str>,
     ) -> Option<usize> {
-        // Same rule as kv_aware: once every healthy worker has failed this
-        // request, retry them all instead of returning no worker.
+        // Retry failures and a soft-mode skip are different lists. The
+        // all-failed fallback looks only at workers that actually failed.
+        // Adding the healthy pin to that list would make an unhealthy
+        // leftover look like "everyone failed" and reopen the failed worker
+        // before the pin is tried.
         let every_healthy_failed = crate::policies::get_healthy_worker_indices(available)
             .iter()
             .all(|&idx| excluded.iter().any(|item| item == available[idx].url()));
-        let excluded = if every_healthy_failed { &[] } else { excluded };
+        let mut excluded_owned;
+        let excluded: &[String] = if every_healthy_failed {
+            &[]
+        } else if let Some(worker) = avoid.and_then(|idx| available.get(idx)) {
+            let healthy_alternative = crate::policies::get_healthy_worker_indices(available)
+                .into_iter()
+                .any(|idx| {
+                    available[idx].url() != worker.url()
+                        && !excluded.iter().any(|item| item == available[idx].url())
+                });
+            if healthy_alternative {
+                excluded_owned = excluded.to_vec();
+                excluded_owned.push(worker.url().to_string());
+                excluded_owned.as_slice()
+            } else {
+                excluded
+            }
+        } else {
+            excluded
+        };
         let allowed = |url: &str| !excluded.iter().any(|item| item == url);
         if let Some(counts) = counts.filter(|_| policy.ranks_by_load()) {
             let loads: Vec<(usize, usize)> = crate::policies::get_healthy_worker_indices(available)
@@ -2064,9 +2087,10 @@ impl Router {
         candidates.get(chosen).copied()
     }
 
-    /// Hard session pin in front of `policy`, shared by the typed and
-    /// transparent paths. A sticky hit skips the policy, so `cache_aware`
-    /// still records the prompt on the pinned worker.
+    /// Session pin in front of `policy`, shared by the typed and transparent
+    /// paths. A sticky hit skips the policy, so `cache_aware` still records
+    /// the prompt on the pinned worker. `Kept` means the policy already ran
+    /// and stayed on the pin, so this path must not record that request again.
     #[allow(clippy::too_many_arguments)]
     fn select_with_session_affinity(
         affinity: &crate::session_affinity::SessionAffinity,
@@ -2081,15 +2105,24 @@ impl Router {
         lora_name: Option<&str>,
         cache_salt: Option<&str>,
     ) -> Option<Arc<dyn Worker>> {
-        let (idx, outcome) = affinity.route(
+        let (idx, outcome) = affinity.route_first_pick(
             session_key,
             available,
             excluded,
             policy.ranks_by_load(),
-            |counts| {
+            |pick| {
                 Self::affinity_first_pick(
-                    policy, available, excluded, counts, text, headers, token_ids, model_id,
-                    lora_name, cache_salt,
+                    policy,
+                    available,
+                    excluded,
+                    pick.avoid,
+                    pick.counts,
+                    text,
+                    headers,
+                    token_ids,
+                    model_id,
+                    lora_name,
+                    cache_salt,
                 )
             },
         )?;
@@ -2650,7 +2683,12 @@ impl Router {
                 let load = RequestLoadGuard::from_selection(
                     worker.clone(),
                     kv_receipt,
-                    policy.tracks_request_load() || program_completion.is_some(),
+                    policy.tracks_request_load()
+                        || program_completion.is_some()
+                        || self
+                            .policy_registry
+                            .session_affinity()
+                            .needs_request_load(policy.name()),
                 );
 
                 let response = self
@@ -4406,8 +4444,13 @@ impl RouterTrait for Router {
         };
         let url = worker.endpoint_url(path);
 
-        let load_tracked =
-            policy.tracks_request_load() || program_completion.is_some() || kv_receipt.is_some();
+        let load_tracked = policy.tracks_request_load()
+            || program_completion.is_some()
+            || kv_receipt.is_some()
+            || self
+                .policy_registry
+                .session_affinity()
+                .needs_request_load(policy.name());
         let load = load_tracked
             .then(|| RequestLoadGuard::from_selection(worker.clone(), kv_receipt, true));
         let kv_attempt = load.as_ref().and_then(RequestLoadGuard::kv_attempt);
@@ -10132,6 +10175,137 @@ mod tests {
         let mut fresh = second.clone();
         fresh.extend([17, 18]);
         assert_eq!(pick("b", &fresh), pinned);
+    }
+
+    #[test]
+    fn soft_same_worker_records_one_policy_decision() {
+        use crate::core::{BasicWorker, WorkerType};
+        use crate::policies::RoundRobinPolicy;
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let policy = RoundRobinPolicy::new();
+        let workers: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://soft{i}:8000"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let affinity = crate::session_affinity::SessionAffinity::soft(7200);
+        let decisions = |rendered: &str| -> u64 {
+            rendered
+                .lines()
+                .filter(|line| line.starts_with("vllm_router_policy_decisions_total{"))
+                .map(|line| {
+                    line.split_whitespace()
+                        .last()
+                        .unwrap_or("0")
+                        .parse::<f64>()
+                        .unwrap_or(0.0) as u64
+                })
+                .sum()
+        };
+        metrics::with_local_recorder(&recorder, || {
+            let pinned = Router::select_with_session_affinity(
+                &affinity,
+                &policy,
+                Some("s"),
+                &workers,
+                &[],
+                None,
+                None,
+                KvRequestTokens::Shared(None),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            for _ in 0..5 {
+                pinned.increment_load();
+            }
+            let other = workers
+                .iter()
+                .find(|worker| worker.url() != pinned.url())
+                .unwrap()
+                .url()
+                .to_string();
+            let before = decisions(&recorder.handle().render());
+            let stayed = Router::select_with_session_affinity(
+                &affinity,
+                &policy,
+                Some("s"),
+                &workers,
+                &[other],
+                None,
+                None,
+                KvRequestTokens::Shared(None),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(stayed.url(), pinned.url());
+            assert_eq!(decisions(&recorder.handle().render()) - before, 1);
+        });
+    }
+
+    #[test]
+    fn soft_avoidance_does_not_reopen_a_failed_worker() {
+        use crate::core::{BasicWorker, WorkerType};
+        use crate::policies::RoundRobinPolicy;
+
+        let policy = RoundRobinPolicy::new();
+        let workers: Vec<Arc<dyn Worker>> = (0..3)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://retry{i}:8000"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let affinity = crate::session_affinity::SessionAffinity::soft(7200);
+        let pinned = Router::select_with_session_affinity(
+            &affinity,
+            &policy,
+            Some("s"),
+            &workers,
+            &[],
+            None,
+            None,
+            KvRequestTokens::Shared(None),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        for _ in 0..5 {
+            pinned.increment_load();
+        }
+        let failed = workers
+            .iter()
+            .find(|worker| worker.url() != pinned.url() && worker.is_healthy())
+            .unwrap();
+        let unhealthy = workers
+            .iter()
+            .find(|worker| worker.url() != pinned.url() && worker.url() != failed.url())
+            .unwrap();
+        unhealthy.set_healthy(false);
+        let stayed = Router::select_with_session_affinity(
+            &affinity,
+            &policy,
+            Some("s"),
+            &workers,
+            &[failed.url().to_string()],
+            None,
+            None,
+            KvRequestTokens::Shared(None),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(stayed.url(), pinned.url());
     }
 
     /// Helper: start a minimal mock server that responds 200 on /health.
