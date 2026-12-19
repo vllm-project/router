@@ -45,11 +45,17 @@ def test_no_declaration_defaults_to_two_hosts(name):
         ("AMD_CI_EXCLUSIVE", "false"),
     ],
 )
-def test_environment_is_not_a_second_resource_interface(key, value):
+def test_environment_is_not_a_second_resource_interface(key, value, tmp_path):
     with pytest.raises(SystemExit, match="declare job resources"):
         expand_steps(
             [{"mirror_hardwares": "mi300_2", "env": {key: value}}], load_presets()
         )
+    pipeline = tmp_path / "pipeline.yml"
+    pipeline.write_text(
+        yaml.safe_dump({"env": {key: value}, "steps": [{"mirror_hardwares": "mi300_2"}]})
+    )
+    with pytest.raises(SystemExit, match="declare job resources"):
+        render(pipeline)
 
 
 @pytest.mark.parametrize(
@@ -84,7 +90,7 @@ def test_caller_cannot_claim_backend_capability():
         )
 
 
-def test_real_rocm_jobs_declare_resources():
+def test_real_rocm_jobs_preserve_admission_requirements():
     root = Path(__file__).resolve().parents[3]
 
     def walk(steps):
@@ -101,6 +107,12 @@ def test_real_rocm_jobs_declare_resources():
         assert len(original_steps) == len(expanded_steps)
         for original, result in zip(original_steps, expanded_steps):
             if original.get("mirror_hardwares") in ("mi300_2", "mi300_rdma"):
+                if "resources" not in original:
+                    assert "run_moriio_" not in original.get("command", "")
+                    assert result["env"]["AMD_CI_NODES"] == "2"
+                    assert "AMD_CI_GPU_COUNT" not in result["env"]
+                    assert "AMD_CI_EXCLUSIVE" not in result["env"]
+                    continue
                 assert result["env"]["AMD_CI_NODES"] == str(
                     original["resources"]["nodes"]
                 )

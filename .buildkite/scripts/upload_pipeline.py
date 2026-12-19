@@ -119,6 +119,20 @@ def _prepend_hf_token_export(merged: dict[str, Any]) -> None:
         merged[key] = [CUDA_HF_TOKEN_EXPORT, existing]
 
 
+def check_resource_env(env: dict[str, Any]) -> None:
+    # Pipeline env is inherited by every step, including legacy two-host jobs.
+    if any(
+        key in env
+        for key in (
+            "ROCM_CI_HOST_SCOPE",
+            "AMD_CI_NODES",
+            "AMD_CI_GPU_COUNT",
+            "AMD_CI_EXCLUSIVE",
+        )
+    ):
+        raise SystemExit("declare job resources instead of resource environment variables")
+
+
 def job_resources(step: dict[str, Any]) -> tuple[int, int, bool] | None:
     """Read the job's sole resource declaration; absent means the original lane."""
     if "shared_gpu_count" in step:
@@ -318,18 +332,7 @@ def expand_steps(
         env = merged.get("env", {})
         if not isinstance(env, dict):
             raise SystemExit("step env must be a mapping")
-        if any(
-            key in env
-            for key in (
-                "ROCM_CI_HOST_SCOPE",
-                "AMD_CI_NODES",
-                "AMD_CI_GPU_COUNT",
-                "AMD_CI_EXCLUSIVE",
-            )
-        ):
-            raise SystemExit(
-                "declare job resources instead of resource environment variables"
-            )
+        check_resource_env(env)
         if backend == "rocm" and request is None:
             merged["env"] = {**env, "AMD_CI_NODES": "2"}
         if request:
@@ -369,6 +372,7 @@ def render(pipeline_path: Path, *, changed_files: list[str] | None = None) -> st
     if not isinstance(doc, dict) or not isinstance(doc.get("steps"), list):
         raise SystemExit(f"{pipeline_path} has no steps list")
     doc = dict(doc)
+    check_resource_env(doc.get("env") or {})
     doc["steps"] = expand_steps(doc["steps"], load_presets(), changed_files)
     return yaml.dump(
         doc,

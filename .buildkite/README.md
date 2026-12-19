@@ -143,9 +143,11 @@ example's 5400-second lease budget. Review these limits together before enabling
 sharing or changing the budget; shared leases also include setup before the
 command starts, so this arithmetic alone does not guarantee teardown headroom.
 
-For rollback, set `exclusive: true` on affected jobs or revert their resource
-declaration, then drain shared runners. Keep host claim guards installed until
-all shared claims have been resolved.
+For rollback, set `exclusive: true` on affected jobs and drain shared runners.
+To restore legacy two-host exclusion, remove both `resources` and
+`shared_gpu_timeout_in_minutes` in the same change. Keep host claim guards
+installed until all shared claims have been resolved.
+
 ### Mock KV reliability acceptance
 
 The existing `Python Tests` jobs in ready and nightly run the general CPU
