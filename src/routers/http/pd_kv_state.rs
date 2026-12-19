@@ -218,6 +218,13 @@ impl PdKvState {
             .await;
     }
 
+    pub(super) fn is_current_worker(&self, worker: &Arc<dyn Worker>) -> bool {
+        self.registry.as_ref().is_none_or(|registry| {
+            let current = registry.get_by_url(worker.url());
+            current.is_some_and(|registered| Arc::ptr_eq(worker, &registered))
+        })
+    }
+
     async fn bind_pools(&self, pools: [StagePool<'_>; 2]) {
         let mut discovered = HashMap::new();
         let decode = self.discovered_decodes.get().map(|f| f(&mut discovered));
@@ -257,19 +264,13 @@ impl PdKvState {
 
         let mut targets = self.targets.lock().await;
         // A source probe may outlive the worker it started for.
-        let is_current = |worker: &Arc<dyn Worker>| {
-            if let Some(handle) = discovered.get(worker.url()) {
-                let live = handle.strong_count() > 0;
-                if !live {
-                    self.supervisor.on_worker_removed(worker.base_url());
-                }
-                return live;
+        let is_current = |worker: &Arc<dyn Worker>| match discovered.get(worker.url()) {
+            None => self.is_current_worker(worker),
+            Some(handle) if handle.strong_count() > 0 => true,
+            Some(_) => {
+                self.supervisor.on_worker_removed(worker.base_url());
+                false
             }
-            self.registry.as_ref().is_none_or(|registry| {
-                registry
-                    .get_by_url(worker.url())
-                    .is_some_and(|current| Arc::ptr_eq(worker, &current))
-            })
         };
         targets.retain(|url, target| {
             let (workers, policy) = pools[usize::from(target.decode)];

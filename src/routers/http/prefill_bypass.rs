@@ -5,14 +5,13 @@ use super::*;
 use crate::backend::preprocess::http_cache_read_fallback;
 use crate::backend::{control::get_grpc_server_info, is_grpc_url, PreparedRequest};
 use crate::config::{PolicyConfig, RouterConfig, RoutingMode};
-use crate::kv_index::discovery::split_worker_rank;
+use crate::kv_index::discovery::{split_worker_rank, CONTROL_TIMEOUT};
 use crate::policies::{KvAwarePolicy, PromptHashes};
 use futures_util::{stream, FutureExt};
 use std::sync::Weak;
 use std::time::Duration;
 
 const REFRESH: Duration = Duration::from_secs(5);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const ERROR_CODE: &str = "local_prefill_limit_exceeded";
 const ERROR_HEADER: &str = "x-vllm-error-code";
 
@@ -167,7 +166,7 @@ async fn query_prefill_capacity(
     base: &str,
 ) -> Option<u64> {
     if is_grpc_url(base) {
-        let info = get_grpc_server_info(base, PROBE_TIMEOUT).await.ok()?;
+        let info = get_grpc_server_info(base, CONTROL_TIMEOUT).await.ok()?;
         return (info.max_batched_tokens > 0).then_some(info.max_batched_tokens);
     }
     let base = base.trim_end_matches('/');
@@ -196,7 +195,7 @@ async fn query_prefill_capacity(
             None => fetch("server_info?config_format=json").await,
         }
     };
-    tokio::time::timeout(PROBE_TIMEOUT, probe).await.ok()?
+    tokio::time::timeout(CONTROL_TIMEOUT, probe).await.ok()?
 }
 
 tokio::task_local! {
@@ -324,17 +323,11 @@ impl VllmPDRouter {
         if SPLIT_RETRY.try_with(|_| ()).is_ok() {
             return None;
         }
-        let push = self.get_nixl_push_identity(prefill.base_url(), prefill.dp_rank());
-        if push.is_some() || !eligible_request(path, request) {
+        let pinned = self.prefill_pinned_to_provisional(prefill.as_ref(), None);
+        if pinned || !eligible_request(path, request) {
             return skip_bypass("ineligible");
         }
         let config = feature.config;
-        let registry = &self.pd_router.worker_registry;
-        let current = |worker: &Arc<dyn Worker>| {
-            registry
-                .get_by_url(worker.url())
-                .is_some_and(|w| Arc::ptr_eq(&w, worker))
-        };
         let capacity = || {
             config.p_busy_token_ratio?;
             let budgets = feature.budgets.read();
@@ -342,7 +335,8 @@ impl VllmPDRouter {
             let live = if self.use_discovery {
                 sample.owners.iter().all(|w| w.strong_count() > 0)
             } else {
-                sample.revision == registry.revision() && current(prefill)
+                sample.revision == self.pd_router.worker_registry.revision()
+                    && state.is_current_worker(prefill)
             };
             (live && sample.observed.elapsed() <= REFRESH * 2).then_some(sample.tokens)?
         };
@@ -355,10 +349,9 @@ impl VllmPDRouter {
             }
         }
 
-        let endpoint = PdEndpoint::for_worker(decode.as_ref());
-        let reserved = commit.is_none().then_some(&endpoint);
+        let d_key = (Stage::Decode, PdEndpoint::for_worker(decode.as_ref()));
+        let reserved = commit.is_none().then_some(&d_key.1);
         // A pending slot held by this request does not count as competing Decode work.
-        let d_key = (Stage::Decode, endpoint.clone());
         let idle = |loads: &Loads| {
             loads.get(&d_key).map_or(0, |s| s.occupancy(Stage::Decode))
                 == usize::from(reserved.is_some())
@@ -390,7 +383,7 @@ impl VllmPDRouter {
         if remaining >= config.max_tokens.min(prompt.len()) {
             return skip_bypass("token_limit");
         }
-        if !decode.is_available() || (!self.use_discovery && !current(decode)) {
+        if !decode.is_available() || (!self.use_discovery && !state.is_current_worker(decode)) {
             return skip_bypass("worker_changed");
         }
 
