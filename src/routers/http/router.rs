@@ -17,6 +17,7 @@ use crate::backend::{
 use crate::config::types::RetryConfig;
 use crate::core::worker::worker_get;
 use crate::core::worker::UNLABELED_WORKER_MODEL_ID;
+use crate::core::worker_canary::UserTraffic;
 use crate::core::{
     is_retryable_status, BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig,
     RetryExecutor, Worker, WorkerRegistry, WorkerType,
@@ -140,6 +141,27 @@ pub(crate) struct SseForward {
 }
 
 impl SseForward {
+    // Detached producers must release the traffic guard even if the worker
+    // goes silent. Prefer upstream EOF to a simultaneous client disconnect.
+    async fn next_chunk<S: Stream + Unpin>(
+        &self,
+        stream: &mut S,
+        traffic: Option<&UserTraffic>,
+        succeeded: &mut bool,
+    ) -> Option<S::Item> {
+        if traffic.is_none() {
+            return stream.next().await;
+        }
+        tokio::select! {
+            biased;
+            chunk = stream.next() => chunk,
+            _ = self.tx.closed() => {
+                *succeeded = false;
+                None
+            }
+        }
+    }
+
     /// Waits for capacity for at most `stall_timeout`. Stop forwarding on either
     /// `ClientGone` or `StallTimeout`; only the latter produces a terminal error.
     pub(crate) async fn send(&self, chunk: bytes::Bytes) -> HandOff {
@@ -518,6 +540,7 @@ struct TypedDispatch<'a> {
     prepared: Option<crate::backend::PreparedRequest>,
     /// Body to forward instead of `typed_req` (usage-injected HTTP stream).
     request_body: Option<serde_json::Value>,
+    traffic: Option<UserTraffic>,
 }
 
 struct SelectedWorker {
@@ -2642,6 +2665,7 @@ impl Router {
                             load,
                             prepared: (*prepared).clone(),
                             request_body: injected_body.clone(),
+                            traffic: UserTraffic::begin(worker.as_ref()),
                         },
                         program_completion.clone(),
                     )
@@ -2830,6 +2854,7 @@ impl Router {
             load,
             prepared,
             request_body,
+            traffic,
         } = dispatch;
         let completion_echo = completion.map(|input| input.echo);
         let load_incremented = load.tracks_worker();
@@ -3111,7 +3136,10 @@ impl Router {
                 let mut usage_stripper = strip_usage.then(SseUsageStripper::default);
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
-                while let Some(chunk) = stream.next().await {
+                while let Some(chunk) = forward
+                    .next_chunk(&mut stream, traffic.as_ref(), &mut stream_succeeded)
+                    .await
+                {
                     match chunk {
                         Ok(bytes) => {
                             if completion_echo.is_none() {
@@ -3234,7 +3262,10 @@ impl Router {
                 let mut stream = stream;
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
-                while let Some(chunk) = stream.next().await {
+                while let Some(chunk) = forward
+                    .next_chunk(&mut stream, traffic.as_ref(), &mut stream_succeeded)
+                    .await
+                {
                     match chunk {
                         Ok(bytes) => {
                             if first_sse {
@@ -4465,6 +4496,7 @@ impl RouterTrait for Router {
         }
 
         // Send request
+        let traffic = UserTraffic::begin(worker.as_ref());
         let mut streaming_producer = None;
         let response = match otel_http::send_client_request(
             request_builder,
@@ -4528,6 +4560,11 @@ impl RouterTrait for Router {
                             Body::from_stream(observe_json_stream(stream, Some(attempt), status))
                         }
                         None => Body::from_stream(stream),
+                    };
+                    let body = if traffic.is_some() {
+                        Body::from_stream(UserTraffic::track(traffic, body.into_data_stream()))
+                    } else {
+                        body
                     };
                     response_builder.body(body).unwrap_or_else(|error| {
                         (
@@ -4594,7 +4631,10 @@ impl RouterTrait for Router {
                     streaming_producer = Some(tokio::spawn(async move {
                         let mut stream = stream;
                         let mut stream_ok = true;
-                        while let Some(chunk) = stream.next().await {
+                        while let Some(chunk) = forward
+                            .next_chunk(&mut stream, traffic.as_ref(), &mut stream_ok)
+                            .await
+                        {
                             match chunk {
                                 Ok(bytes) => {
                                     if let Some(completion) = &completion {
@@ -6622,6 +6662,7 @@ mod tests {
                     load: RequestLoadGuard::new(None, None),
                     prepared: None,
                     request_body: None,
+                    traffic: None,
                 },
                 None,
             )
@@ -8572,6 +8613,7 @@ mod tests {
                     load,
                     prepared: None,
                     request_body: None,
+                    traffic: None,
                 },
                 None,
             )
@@ -8833,6 +8875,7 @@ mod tests {
                         load,
                         prepared: None,
                         request_body: None,
+                        traffic: None,
                     },
                     None,
                 )
@@ -10460,6 +10503,7 @@ mod tests {
                     load: RequestLoadGuard::new(Some(worker.worker.clone()), None),
                     prepared: None,
                     request_body: None,
+                    traffic: None,
                 },
                 None,
             )
@@ -10612,6 +10656,7 @@ mod tests {
                         load: RequestLoadGuard::new(Some(worker.clone()), None),
                         prepared: None,
                         request_body: None,
+                        traffic: None,
                     },
                     None,
                 )

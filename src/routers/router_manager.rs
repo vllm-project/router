@@ -63,7 +63,6 @@ pub struct RouterManager {
     client: reqwest::Client,
 
     /// Configuration
-    #[allow(dead_code)] // May be used in future enhancements
     config: RouterConfig,
 }
 
@@ -269,10 +268,13 @@ impl RouterManager {
                 labels.clone(),
                 CircuitBreakerConfig::default(),
             ),
-            _ => WorkerFactory::create_regular_with_labels(
+            // IGW registers one endpoint per group. Keep its size so canaries
+            // skip unpinned multi-rank workers.
+            _ => WorkerFactory::create_regular_with_labels_and_dp_size(
                 config.url.clone(),
                 labels.clone(),
                 CircuitBreakerConfig::default(),
+                self.config.intra_node_data_parallel_size,
             ),
         };
 
