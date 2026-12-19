@@ -352,7 +352,9 @@ async fn grpc_pd_mooncake_prefill_timeout_keeps_load_until_abort() {
         while p.load() != 0 {
             tokio::task::yield_now().await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -366,19 +368,32 @@ async fn grpc_pd_mooncake_decode_rejection_counts_both_workers_in_either_order()
             MockVllmRs::default()
         } else {
             delayed()
-        }).await;
+        })
+        .await;
         let decode = MockVllmRsServer::spawn_with_state(delayed()).await;
         if prefill_first {
-            decode.state.stream_failures_remaining.store(1, Ordering::Relaxed);
+            decode
+                .state
+                .stream_failures_remaining
+                .store(1, Ordering::Relaxed);
         } else {
             decode.state.failures_remaining.store(1, Ordering::Relaxed);
         }
         let (router, _) = mooncake_router(&prefill, &decode).await;
         let response = router.route_chat(None, &chat(false), None).await;
         assert!(!response.status().is_success());
-        assert_eq!(worker_counter("vllm_router_pd_decode_errors_total", &decode.grpc_url), 1.0);
-        assert_eq!(worker_counter("vllm_router_pd_prefill_requests_total", &prefill.grpc_url), 1.0);
-        assert_eq!(worker_counter("vllm_router_pd_decode_requests_total", &decode.grpc_url), 1.0);
+        assert_eq!(
+            worker_counter("vllm_router_pd_decode_errors_total", &decode.grpc_url),
+            1.0
+        );
+        assert_eq!(
+            worker_counter("vllm_router_pd_prefill_requests_total", &prefill.grpc_url),
+            1.0
+        );
+        assert_eq!(
+            worker_counter("vllm_router_pd_decode_requests_total", &decode.grpc_url),
+            1.0
+        );
     }
 }
 
@@ -1289,7 +1304,11 @@ async fn disconnect_with_both_legs_active(
     drop(pending);
     // P is unary. D has already returned its stream, but no output yet.
     let load = |server: &MockVllmRsServer| {
-        router.worker_registry().get_by_url(&server.grpc_url).unwrap().load()
+        router
+            .worker_registry()
+            .get_by_url(&server.grpc_url)
+            .unwrap()
+            .load()
     };
     for server in [prefill, decode] {
         wait_for_cancel(server, 0).await;
@@ -1304,7 +1323,9 @@ async fn disconnect_with_both_legs_active(
             while load(server) != 0 {
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 }
 
