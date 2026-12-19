@@ -152,9 +152,14 @@ async fn hidden_reasoning_keeps_tool_calls_and_usage() {
     })
     .await;
     let frontend = EngineFrontend::new();
-    for stream in [false, true] {
+    for (stream, include_reasoning, stream_reasoning) in [
+        (false, false, true),
+        (true, false, true),
+        (true, true, false),
+    ] {
         let mut req = request(&model, stream);
-        req.include_reasoning = false;
+        req.include_reasoning = include_reasoning;
+        req.stream_reasoning = stream_reasoning;
         let prepared = frontend.prepare(req).await.unwrap();
         let response = frontend.dispatch(&worker.grpc_url, prepared).await;
         assert_eq!(response.status(), 200);

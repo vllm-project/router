@@ -278,6 +278,10 @@ the same thinking mode as the prompt. Schema support is checked before dispatch;
 with unversioned workers. Structured replies require the requested output token
 IDs for parser attribution; worker text alone is not sufficient.
 
+For parsed chat output, `include_reasoning=false` hides reasoning in JSON and
+SSE. Set `stream_reasoning=false` to hide reasoning deltas only in SSE. Both
+settings preserve tool calls and reasoning token counts in the usage report.
+
 In concurrent P/D, the router holds the decode body until prefill succeeds.
 An observed decode error signals failure even when the output queue is full.
 If a data frame is already blocked on that queue, the producer cannot read

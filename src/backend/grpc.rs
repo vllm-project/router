@@ -552,7 +552,8 @@ impl GrpcEngineBackend {
             prompt_ids: detok_prompt_ids,
             skip_special,
             prefer_worker_text: requires_worker_output_text(request),
-            include_reasoning: request.include_reasoning,
+            include_reasoning: request.include_reasoning
+                && (!request.stream || request.stream_reasoning),
             include_usage: request
                 .stream_options
                 .as_ref()

@@ -289,7 +289,6 @@ async fn stream_events(
             );
             let delta = &mut chunk.choices[0].delta;
             let mut generated = false;
-            let mut done = false;
             match event {
                 Ok(ChatEvent::Start { .. }) => delta.role = Some("assistant".into()),
                 Ok(ChatEvent::BlockDelta {
@@ -347,13 +346,16 @@ async fn stream_events(
                     finish_reason,
                     ..
                 }) => {
+                    // Done confirms engine completion. The client can still
+                    // disconnect while any of the final frames awaits capacity.
+                    reply.abort.disarm();
                     chunk.choices[0].finish_reason =
                         Some(finish_name(&finish_reason, message.has_tool_calls()));
                     if !producer_output_frame
                         .send_bounded(&tx, Ok(super::super::openai::format_sse(&chunk)), false)
                         .await
                     {
-                        break;
+                        return;
                     }
                     if reply.include_usage {
                         let line = sse_usage_chunk(
@@ -367,10 +369,13 @@ async fn stream_events(
                             .send_bounded(&tx, Ok(line), false)
                             .await
                         {
-                            break;
+                            return;
                         }
                     }
-                    done = true;
+                    let _ = producer_output_frame
+                        .send_bounded(&tx, Ok(SSE_DONE.into()), false)
+                        .await;
+                    return;
                 }
                 Err(error) => {
                     failure = format!("chat output stream: {error}");
@@ -378,18 +383,12 @@ async fn stream_events(
                 }
                 _ => continue,
             }
-            if done {
-                let _ = producer_output_frame
-                    .send_bounded(&tx, Ok(SSE_DONE.into()), false)
-                    .await;
-                reply.abort.disarm();
-                return;
-            }
             if !producer_output_frame
                 .send_bounded(&tx, Ok(super::super::openai::format_sse(&chunk)), generated)
                 .await
             {
-                break;
+                // A closed downstream cancels unfinished work via the guard.
+                return;
             }
         }
         let line = format!("data: {}\n\n", serde_json::json!({"error": failure}));
@@ -490,6 +489,53 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), failure)
                 .await
                 .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_while_delivering_done_does_not_fail_the_engine() {
+        // Leave the queue full at either the terminal chunk or the usage chunk.
+        for count in [FRAME_CAPACITY, FRAME_CAPACITY - 1] {
+            let observer = Arc::new(EngineOutcomeObserver::default());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let events = futures_util::stream::iter((0..count).map(|_| {
+                Ok(ChatEvent::BlockDelta {
+                    index: 0,
+                    kind: AssistantBlockKind::Text,
+                    delta: "x".into(),
+                    token_count: Some(1),
+                })
+            }))
+            .chain(futures_util::stream::once(async move {
+                tx.send(()).unwrap();
+                Ok(ChatEvent::Done {
+                    message: Default::default(),
+                    usage: Default::default(),
+                    timestamps: Default::default(),
+                    first_content_token_ts: None,
+                    spec_decode_metrics: None,
+                    finish_reason: vllm_chat::FinishReason::stop_eos(),
+                    kv_transfer_params: None,
+                    ec_transfer_params: None,
+                    weight_versions: None,
+                    routed_experts: None,
+                })
+            }));
+            let response = stream_events(events.boxed(), test_reply(Some(observer.clone()))).await;
+            let task = response
+                .extensions()
+                .get::<GrpcStreamTask>()
+                .unwrap()
+                .take()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                rx.await.unwrap();
+                drop(response);
+                task.await.unwrap();
+            })
+            .await
+            .unwrap();
+            assert!(!observer.failed());
         }
     }
 
