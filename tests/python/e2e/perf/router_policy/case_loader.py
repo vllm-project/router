@@ -16,7 +16,11 @@ from pathlib import Path
 from typing import Any
 from urllib.request import urlopen
 
-from tests.python.e2e.perf.path import get_perf_results_dir, get_perf_run_dir
+from tests.python.e2e.perf.path import (
+    get_perf_results_dir,
+    get_perf_run_dir,
+    retry_result_path,
+)
 
 RUN_SUFFIX_ENV = "AGENTX_RUN_SUFFIX"
 
@@ -477,12 +481,13 @@ def cell_output_dir(case: dict[str, Any], *, run_suffix: str | None = None) -> P
 
 
 def router_policy_result_path(
-    scenario: str, concurrency: int, task_num: int, run_suffix: str
+    scenario: str, concurrency: int, task_num: int, run_suffix: str, *, retry: int = 0
 ) -> Path:
     """``results/perf/router_policy/<scenario>_<stamp>/c<concurrency>_t<task_num>.json``."""
 
-    return (
+    return retry_result_path(
         PERF_RESULTS_DIR
         / f"{scenario}_{run_suffix}"
-        / f"c{int(concurrency)}_t{int(task_num)}.json"
+        / f"c{int(concurrency)}_t{int(task_num)}.json",
+        retry,
     )

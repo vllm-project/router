@@ -33,7 +33,6 @@ from tests.python.e2e.perf.l1_encode.check import (
     format_scenario_result,
     l1_bypass_lines,
     wave_id,
-    write_result,
 )
 from tests.python.e2e.perf.waves import WaveSpec
 
@@ -102,7 +101,7 @@ def _bind_case(case):
                     results_dir=l1_output_dir,
                     wave_id=row_id,
                     diagnostic_only=not comparable,
-                ):
+                ) as artifact:
                     summary = bench_mod.assert_wave_summary(payload["wave"], requests)
                     check_encode_reuse(summary, l1_on=l1_on, hit_rate=hit_rate)
                     check_l1_startup_log(l1_stack.router_log_text(), l1_on=l1_on)
@@ -115,14 +114,11 @@ def _bind_case(case):
                             )
                     attempt.check(payload)
 
-                artifact = (
-                    write_result(l1_output_dir, row_id, payload) if comparable else None
-                )
                 print(
                     format_scenario_result(
                         scenario_id=f"{case.test_name}/{row_id}",
                         summary=summary,
-                        artifact=artifact,
+                        artifact=str(artifact.resolve()),
                     ),
                     file=sys.stderr,
                     flush=True,

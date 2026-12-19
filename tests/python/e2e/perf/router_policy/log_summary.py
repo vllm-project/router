@@ -58,7 +58,7 @@ def print_artifacts(
 
 
 def _write_results_summary_from_calibration(out: Path) -> list[tuple[str, Path]]:
-    """Copy calibration.json to the results dir only when its ``ok`` field is true."""
+    """Copy each measured calibration to results, including failed attempts."""
 
     cal = out / "calibration.json"
     if not cal.is_file():
@@ -67,7 +67,7 @@ def _write_results_summary_from_calibration(out: Path) -> list[tuple[str, Path]]
         stats = json.loads(cal.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return []
-    if not isinstance(stats, dict) or stats.get("ok") is not True:
+    if not isinstance(stats, dict):
         return []
     required = ("scenario", "router_policy", "concurrency", "task_num")
     if any(key not in stats for key in required):
@@ -80,6 +80,10 @@ def _write_results_summary_from_calibration(out: Path) -> list[tuple[str, Path]]
         stats["concurrency"],
         stats["task_num"],
         cell_run_suffix(),
+        retry=stats.get(
+            "attempt", stats.get("baseline_comparison", {}).get("attempt", 1)
+        )
+        - 1,
     )
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(cal.read_text(encoding="utf-8"), encoding="utf-8")
@@ -611,6 +615,7 @@ def write_calibration(
             "topology": "pd_disaggregated" if case.prefill_count else "pd_merged",
             "concurrency": case.concurrency,
             "task_num": case.task_num,
+            "attempt": baseline.number if baseline is not None else 1,
         },
     )
     calibration = run.out / "calibration.json"
@@ -624,6 +629,7 @@ def write_calibration(
             stats["baseline_regressions"] = exc.failures
     calibration.write_text(json.dumps(stats, indent=2), encoding="utf-8")
     if regression is not None:
+        _write_results_summary_from_calibration(run.out)
         print_failure_diagnostics(run, hint=str(regression))
         raise regression
     emit_run_summary(

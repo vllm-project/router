@@ -62,19 +62,22 @@ metrics have different baselines. Set `hit_rate`, `concurrency`, `requests`, and
 the case's model, tokenizer, input token count, and maximum output tokens, with
 warmup on. The reference tokenizer defaults to the case's model. gRPC cases
 can also specify a reference tokenizer with the case's existing `model_dir` field.
-Other runs use the case-level baseline settings, if any, and save their results
-under `run/perf/` for diagnosis. Passing measurements with matching workloads
-also enter the dashboard directory. The `bench.hit_rates` matrix form supports
+Other runs use the case-level baseline settings, if any. Every completed
+measurement saves its summary JSON under `results/perf/`. The `bench.hit_rates` matrix form supports
 cases that share the same load definitions across hit rates.
 
-Nightly Buildkite uploads measured attempts with active baselines, failed
-measurements, and diagnostic runs from `tests/python/e2e/run/perf/`.
+Nightly Buildkite uploads every measured attempt, including failures and
+diagnostic measurements, from `tests/python/e2e/results/perf/`.
 The comparison report records the baseline, actual value, required improvement,
 whether equality is allowed, actual improvement, and pass status for each metric.
-The gRPC and L1 suites write `attempt-<number>.json` for each wave. Router-policy
-attempts keep `calibration.json`, replay files, and logs under
-`execution-<id>/attempt-<number>/`. The first passing attempt writes the dashboard
-JSON under `tests/python/e2e/results/perf/`.
+The initial attempt keeps its original JSON filename. Subsequent attempts append
+`-retry-1`, `-retry-2`, and so on before `.json`, retaining earlier results.
+gRPC and L1 reports include `ok` and `diagnostic_only`; router-policy reports
+retain their existing `ok` field and validation diagnostics. Readers should
+exclude failed and diagnostic measurements from comparable performance series.
+Component logs, replay files, metrics snapshots, and router-policy calibration
+files remain under `tests/python/e2e/run/perf/`. Router-policy keeps its existing
+`execution-<id>/attempt-<number>/` diagnostic layout when baselines are active.
 
 ## grpc
 

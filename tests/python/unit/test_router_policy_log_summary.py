@@ -26,6 +26,13 @@ def accepted_replay(result_dir, rows, *, task_num):
     return {"errors": []}
 
 
+def _assert_failed_result(run):
+    files = list((run.out / "published").rglob("*.json"))
+    assert len(files) == 1
+    assert json.loads(files[0].read_text(encoding="utf-8"))["ok"] is False
+    assert files[0].read_bytes() == (run.out / "calibration.json").read_bytes()
+
+
 def _write_replay_artifacts(tmp_path, source_keys, sampled_sources, dependencies=None):
     sessions = [
         {
@@ -294,7 +301,7 @@ def calibration_run(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("passes_on_retry", [True, False])
-def test_baseline_retry_only_publishes_a_passing_calibration(
+def test_baseline_retry_retains_each_calibration_without_overwriting(
     calibration_run, passes_on_retry
 ):
     run = calibration_run
@@ -317,7 +324,14 @@ def test_baseline_retry_only_publishes_a_passing_calibration(
     attempts = []
 
     def measure(attempt):
-        assert not published.exists()
+        current = case_loader.router_policy_result_path(
+            run.case.scenario,
+            run.case.concurrency,
+            run.case.task_num,
+            "unit_test",
+            retry=attempt.number - 1,
+        )
+        assert not current.exists()
         attempts.append(attempt.number)
         ttft = 0.89 if passes_on_retry and attempt.number == 2 else 0.9
         out = run.out / f"attempt-{attempt.number}"
@@ -348,19 +362,88 @@ def test_baseline_retry_only_publishes_a_passing_calibration(
 
     if passes_on_retry:
         run_with_baseline(config, measure)
-        stats = json.loads(published.read_text(encoding="utf-8"))
+        stats = json.loads(
+            published.with_stem(published.stem + "-retry-1").read_text(encoding="utf-8")
+        )
         assert stats["ttft_s"]["p50"] == 0.89
         assert stats["baseline_comparison"]["passed"] is True
     else:
         with pytest.raises(BaselineRegression, match="requires more than 10%"):
             run_with_baseline(config, measure)
-        assert not published.exists()
+    assert json.loads(published.read_text(encoding="utf-8"))["ok"] is False
+    assert len(list(published.parent.glob("*.json"))) == 2
+    second = published.with_stem(published.stem + "-retry-1")
+    assert json.loads(second.read_text(encoding="utf-8"))["ok"] is passes_on_retry
     assert attempts == [1, 2]
     for number in attempts:
         calibration = run.out / f"attempt-{number}" / "calibration.json"
         stats = json.loads(calibration.read_text(encoding="utf-8"))
         assert stats["ok"] is (passes_on_retry and number == 2)
         assert stats["baseline_comparison"]["attempt"] == number
+
+
+@pytest.mark.parametrize("fault", ["snapshot", "replay", "coverage"])
+def test_non_threshold_retry_failure_retains_the_initial_report(calibration_run, fault):
+    run = calibration_run
+    config = BaselineConfig.from_case(
+        {
+            "retry": 1,
+            "baseline_metrics": {
+                "ttft_s.p50": {
+                    "baseline": 1,
+                    "direction": "lower",
+                    "improvement_pct": 10,
+                }
+            },
+        },
+        where="case.json",
+    )
+    initial = case_loader.router_policy_result_path(
+        run.case.scenario, run.case.concurrency, run.case.task_num, "unit_test"
+    )
+    original = []
+
+    def measure(attempt):
+        out = run.out / f"attempt-{attempt.number}"
+        result = out / "result"
+        shutil.copytree(run.out / "result", result)
+        shutil.copytree(run.out / "after", out / "after")
+        row = dict(
+            status="success",
+            ttft_seconds=0.9 if attempt.number == 1 else 0.1,
+            latency_seconds=2,
+            output_tokens=3,
+        )
+        if attempt.number == 2 and fault == "coverage":
+            row.pop("ttft_seconds")
+        (result / "requests.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+        try:
+            log_summary.write_calibration(
+                SimpleNamespace(case=run.case, out=out),
+                replay_validator=accepted_replay,
+                result_dir=result,
+                replay_rc=1 if attempt.number == 2 and fault == "replay" else 0,
+                wall_seconds=1,
+                stalled=False,
+                baseline=attempt,
+                snapshot_errors=["snapshot failed"]
+                if attempt.number == 2 and fault == "snapshot"
+                else [],
+            )
+        except BaselineRegression:
+            original.append(initial.read_bytes())
+            raise
+
+    with pytest.raises(SystemExit, match="1"):
+        run_with_baseline(config, measure)
+    retry = initial.with_stem(initial.stem + "-retry-1")
+    assert initial.read_bytes() == original[0]
+    assert len(list(initial.parent.glob("*.json"))) == 2
+    first = json.loads(initial.read_text(encoding="utf-8"))
+    second = json.loads(retry.read_text(encoding="utf-8"))
+    assert first["attempt"] == 1 and first["ok"] is False
+    assert second["attempt"] == 2 and second["ok"] is False
+    assert "baseline_comparison" not in second
 
 
 @pytest.mark.parametrize("prefill_count", [0, 2], ids=["pd_merge", "pd_disagg"])
@@ -424,7 +507,7 @@ def test_invalid_measurements_fail_before_publication(
         "DIAGNOSTIC missing latency measurements: " + ", ".join(expected)
         in capsys.readouterr().out
     )
-    assert not list((run.out / "published").rglob("*.json"))
+    _assert_failed_result(run)
 
 
 @pytest.mark.parametrize("replay_rc", [0, 42])
@@ -434,6 +517,10 @@ def test_failure_summary_prints_all_applicable_diagnostics(
     run = calibration_run
     stats = dict(
         ok=False,
+        scenario=run.case.scenario,
+        router_policy=run.case.policy,
+        concurrency=run.case.concurrency,
+        task_num=run.case.task_num,
         success=0,
         requests=28,
         missing_latency_metrics=["ttft_s", "tpot_ms", "jct_s"],
@@ -462,7 +549,7 @@ def test_failure_summary_prints_all_applicable_diagnostics(
         assert f"DIAGNOSTIC {reason}" in diagnostics
     if replay_rc:
         assert "DIAGNOSTIC replay failed (exit 42)" in diagnostics
-    assert not list((run.out / "published").rglob("*.json"))
+    _assert_failed_result(run)
 
 
 @pytest.mark.parametrize(
@@ -526,7 +613,7 @@ def test_incomplete_timing_coverage_blocks_publication(
     assert "tpot_ms" in stats["incomplete_latency_metrics"]
     assert "missing_latency_metrics" not in stats
     assert f"tpot_ms=1/{request_count}" in capsys.readouterr().out
-    assert not list((run.out / "published").rglob("*.json"))
+    _assert_failed_result(run)
 
 
 @pytest.mark.parametrize("prefill_count", [0, 2], ids=["pd_merge", "pd_disagg"])
@@ -581,7 +668,7 @@ def test_invalid_timing_samples_cannot_satisfy_coverage(
     assert stats["requests"] == stats["success"] == 3
     assert stats["latency_coverage"]["tpot_ms"] == {"expected": 3, "actual": 2}
     assert stats["tpot_ms"]["n"] == 2
-    assert not list((run.out / "published").rglob("*.json"))
+    _assert_failed_result(run)
 
 
 @pytest.mark.parametrize("prefill_count", [0, 2], ids=["pd_merge", "pd_disagg"])
@@ -639,7 +726,7 @@ def test_coverage_counts_eligible_successes_and_publishes_complete_metrics(
     assert stats["ttft_s"]["n"] == 4
     assert stats["tpot_ms"]["n"] == 2
     published = list((run.out / "published").rglob("*.json"))
-    assert len(published) == (0 if include_failed else 1)
+    assert len(published) == 1
     if published:
         assert published[0].read_bytes() == (run.out / "calibration.json").read_bytes()
 
@@ -738,7 +825,7 @@ def test_publication_schema_and_precomputed_jct(
                 wall_seconds=1,
                 stalled=False,
             )
-        assert not list((run.out / "published").rglob("*.json"))
+        _assert_failed_result(run)
         return
 
     log_summary.write_calibration(
@@ -835,7 +922,7 @@ def test_pd_rejects_request_duration_without_session_jct(prefill_run, summary, c
     assert stats["ok"] is False
     assert stats["missing_latency_metrics"] == ["jct_s"]
     assert "missing latency measurements: jct_s" in capsys.readouterr().out
-    assert not list((run.out / "published").rglob("*.json"))
+    _assert_failed_result(run)
 
 
 @pytest.mark.parametrize("scenario", ["pd-disagg-cache-aware", "pd_merge_cache_aware"])
@@ -947,7 +1034,7 @@ def test_supplied_replay_validator_can_prevent_publication(prefill_run):
     assert stats["replay_validation"]["errors"] == [
         "injected replay validation failure"
     ]
-    assert not list((run.out / "published").rglob("*.json"))
+    _assert_failed_result(run)
 
 
 @pytest.mark.parametrize(
@@ -978,7 +1065,7 @@ def test_unavailable_kv_index_fails_before_publication(
     assert stats["requests"] == stats["success"] == 1
     assert stats["ok"] is False
     assert "zero KV placement lookups" in capsys.readouterr().out
-    assert not list((run.out / "published").rglob("*.json"))
+    _assert_failed_result(run)
 
 
 @pytest.mark.parametrize(
@@ -1040,7 +1127,7 @@ def test_missing_or_invalid_lookup_counters_fail(prefill_run, prefill_count, sam
     stats = json.loads((run.out / "calibration.json").read_text(encoding="utf-8"))
     assert len(stats["router_policy_checks"]["errors"]) == 1
     assert "sha256_cbor" in stats["router_policy_checks"]["errors"][0]
-    assert not list((run.out / "published").rglob("*.json"))
+    _assert_failed_result(run)
 
 
 @pytest.mark.parametrize(
@@ -1089,7 +1176,7 @@ def test_affinity_requires_the_matching_stage_and_outcome(
         stats = json.loads((run.out / "calibration.json").read_text(encoding="utf-8"))
         assert len(stats["router_policy_checks"]["errors"]) == 1
         assert "affinity decisions" in capsys.readouterr().out
-        assert not list((run.out / "published").rglob("*.json"))
+        _assert_failed_result(run)
 
 
 @pytest.mark.parametrize("prefill_count", [0, 2], ids=["pd_merge", "pd_disagg"])

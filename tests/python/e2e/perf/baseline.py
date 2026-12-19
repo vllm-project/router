@@ -12,7 +12,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, TypeVar
 
-from tests.python.e2e.perf.path import get_perf_results_dir, get_perf_run_dir
+from tests.python.e2e.perf.path import get_perf_results_dir, retry_result_path
 
 T = TypeVar("T")
 
@@ -181,22 +181,20 @@ class BaselineAttempt:
         results_dir: str | Path,
         wave_id: str,
         diagnostic_only: bool = False,
-    ) -> Iterator[None]:
-        """Retain gated attempts, failed measurements, and diagnostic-only runs."""
+    ) -> Iterator[Path]:
+        """Save every measured wave, including failed and diagnostic attempts."""
+        directory = Path(results_dir)
+        directory.relative_to(get_perf_results_dir(suite))
+        path = retry_result_path(directory / f"{wave_id}.json", self.number - 1)
         passed = False
         try:
-            yield
+            yield path
             passed = True
         finally:
-            if self.metrics or not passed or diagnostic_only:
-                relative_dir = Path(results_dir).relative_to(
-                    get_perf_results_dir(suite)
-                )
-                directory = get_perf_run_dir(suite) / relative_dir / wave_id
-                directory.mkdir(parents=True, exist_ok=True)
-                path = directory / f"attempt-{self.number}.json"
-                path.write_text(json.dumps(result, indent=2), encoding="utf-8")
-                print(f"[perf] wrote attempt: {path}", file=sys.stderr, flush=True)
+            directory.mkdir(parents=True, exist_ok=True)
+            report = {**result, "ok": passed, "diagnostic_only": diagnostic_only}
+            path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+            print(f"[perf] wrote result: {path}", file=sys.stderr, flush=True)
 
 
 def run_with_baseline(config: BaselineConfig, run: Callable[[BaselineAttempt], T]) -> T:

@@ -39,9 +39,7 @@ def test_all_metrics_must_exceed_their_targets_in_one_attempt(
         where="case.json",
     )
     output = tmp_path / "results" / "grpc"
-    runs = tmp_path / "run" / "grpc"
     monkeypatch.setattr(baseline, "get_perf_results_dir", lambda suite: output)
-    monkeypatch.setattr(baseline, "get_perf_run_dir", lambda suite: runs)
 
     def measure(attempt):
         if attempt.number == 1:
@@ -68,9 +66,9 @@ def test_all_metrics_must_exceed_their_targets_in_one_attempt(
 
     first, second = [
         json.loads(
-            (runs / "case" / "wave" / f"attempt-{number}.json").read_text(
-                encoding="utf-8"
-            )
+            (
+                output / "case" / ("wave.json" if number == 1 else "wave-retry-1.json")
+            ).read_text(encoding="utf-8")
         )["baseline_comparison"]
         for number in (1, 2)
     ]

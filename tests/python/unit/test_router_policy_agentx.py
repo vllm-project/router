@@ -567,7 +567,9 @@ def test_final_snapshot_failure_retains_failed_calibration(
     assert stats["replay_validation"] == {"errors": []}
     assert stats["ttft_s"]["n"] == stats["tpot_ms"]["n"] == 1
     assert "DIAGNOSTIC metrics snapshot failed" in capsys.readouterr().out
-    assert not list((tmp_path / "published").rglob("*.json"))
+    published = list((tmp_path / "published").rglob("*.json"))
+    assert len(published) == 1
+    assert published[0].read_bytes() == (tmp_path / "calibration.json").read_bytes()
     if fault == "directory":
         assert not requests
     else:

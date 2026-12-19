@@ -150,10 +150,11 @@ def test_grpc_fixed_baseline_and_publication_require_matching_workload(
     )
 
     assert calls == [ROUTER_URL]
-    assert bool(list(output_dir.glob("*.json"))) is comparable
-    archive = next(path.get_perf_run_dir("grpc").rglob("attempt-1.json"))
+    archive = next(output_dir.glob("*.json"))
     result = json.loads(archive.read_text(encoding="utf-8"))
     assert ("baseline_comparison" in result) is comparable
+    assert result["ok"] is True
+    assert result["diagnostic_only"] is (not comparable)
 
 
 @pytest.mark.parametrize(
@@ -199,12 +200,21 @@ def test_grpc_only_retries_when_it_can_start_a_fresh_stack(
             grpc_test.test_prefix_kvhit_waves(*args)
 
     assert len(calls) == expected_attempts
-    archives = sorted(path.get_perf_run_dir("grpc").rglob("attempt-*.json"))
+    archives = [
+        output_dir
+        / (
+            "hit099_c16_r32.json"
+            if number == 0
+            else f"hit099_c16_r32-retry-{number}.json"
+        )
+        for number in range(expected_attempts)
+    ]
     assert len(archives) == expected_attempts
     first = json.loads(archives[0].read_text(encoding="utf-8"))
     assert first["baseline_comparison"]["passed"] is False
     assert first["baseline_comparison"]["max_attempts"] == expected_attempts
-    assert bool(list(output_dir.glob("*.json"))) is accepted
+    assert len(list(output_dir.glob("*.json"))) == expected_attempts
+    assert json.loads(archives[-1].read_text(encoding="utf-8"))["ok"] is accepted
 
 
 def test_l1_functional_failure_archives_measurement_with_no_active_baseline(
@@ -223,9 +233,10 @@ def test_l1_functional_failure_archives_measurement_with_no_active_baseline(
     with pytest.raises(AssertionError, match="L1 off encode_reuse"):
         l1_test._bind_case(case)().test_l1_encode(stack, case, output_dir, bench, wave)
 
-    archive = next(path.get_perf_run_dir("l1_encode").rglob("attempt-1.json"))
-    assert json.loads(archive.read_text(encoding="utf-8")) == payload
-    assert not list(output_dir.glob("*.json"))
+    archive = next(output_dir.glob("*.json"))
+    assert json.loads(archive.read_text(encoding="utf-8")) == dict(
+        payload, ok=False, diagnostic_only=False
+    )
 
 
 @pytest.mark.parametrize(
@@ -257,11 +268,12 @@ def test_l1_publication_requires_comparable_workload(
 
     l1_test._bind_case(case)().test_l1_encode(stack, case, output_dir, bench, wave)
 
-    archive = next(path.get_perf_run_dir("l1_encode").rglob("attempt-1.json"))
+    archive = next(output_dir.glob("*.json"))
     archived = json.loads(archive.read_text(encoding="utf-8"))
     assert archived["wave"] == payload["wave"]
     assert ("baseline_comparison" in archived) is comparable
-    assert bool(list(output_dir.glob("*.json"))) is comparable
+    assert archived["ok"] is True
+    assert archived["diagnostic_only"] is (not comparable)
 
 
 @pytest.mark.parametrize("warmup", [True, False], ids=["nightly", "cold-baseline"])
@@ -311,13 +323,19 @@ def test_l1_retry_starts_fresh_stack(monkeypatch, warmup):
 
     first_start = [] if warmup else ["stop", "start"]
     assert events == [*first_start, "measure", "stop", "start", "measure"]
-    attempts = sorted(path.get_perf_run_dir("l1_encode").rglob("attempt-*.json"))
+    attempts = [
+        output_dir / "hit0.30_c4_r8.json",
+        output_dir / "hit0.30_c4_r8-retry-1.json",
+    ]
     comparisons = [
         json.loads(p.read_text(encoding="utf-8"))["baseline_comparison"]
         for p in attempts
     ]
     assert [comparison["passed"] for comparison in comparisons] == [False, True]
-    assert bool(list(output_dir.glob("*.json"))) is warmup
+    assert all(
+        json.loads(p.read_text(encoding="utf-8"))["diagnostic_only"] is (not warmup)
+        for p in attempts
+    )
 
 
 def test_l1_next_wave_recovers_after_retry_start_fails(monkeypatch):
@@ -352,4 +370,7 @@ def test_l1_next_wave_recovers_after_retry_start_fails(monkeypatch):
     test(stack, case, output_dir, bench, waves[1])
 
     assert len(launches) == 3
-    assert [p.name for p in output_dir.glob("*.json")] == ["hit0.30_c16_r32.json"]
+    assert sorted(p.name for p in output_dir.glob("*.json")) == [
+        "hit0.30_c16_r32.json",
+        "hit0.30_c4_r8.json",
+    ]
