@@ -88,7 +88,7 @@ impl GrpcLoadMonitor {
                         if group.has_consumer && !group.ambiguous {
                             true
                         } else {
-                            group.publish(None, None);
+                            group.clear_reports();
                             false
                         }
                     });
@@ -124,7 +124,8 @@ impl GrpcLoadMonitor {
                             match loads {
                                 Ok(loads) => {
                                     state.failures.previous_failed = false;
-                                    state.expires_at = group.publish(Some(&loads), expires_at);
+                                    state.expires_at =
+                                        group.publish(&loads, expires_at).or(state.expires_at);
                                 }
                                 Err(error) => {
                                     // Leave the last report and its deadline untouched.
@@ -237,9 +238,10 @@ struct EndpointWorkers {
 impl EndpointWorkers {
     fn publish(
         &self,
-        loads: Option<&load_metrics::EngineLoads>,
+        loads: &load_metrics::EngineLoads,
         expires_at: Option<Instant>,
     ) -> Option<Instant> {
+        let expires_at = expires_at?;
         if self.topology.strong_count() == 0 {
             return None;
         }
@@ -249,14 +251,23 @@ impl EndpointWorkers {
                 let rank = parse_dp_rank(worker.url())
                     .map(|rank| rank as usize)
                     .or_else(|| worker.dp_rank());
-                let count = loads.and_then(|loads| loads.load_for(rank));
-                if count.is_some() {
-                    published = expires_at;
+                if let Some(count) = loads.load_for(rank) {
+                    load.set_reported_load(Some((count, expires_at)), &self.topology);
+                    published = Some(expires_at);
                 }
-                load.set_reported_load(count.zip(expires_at), &self.topology);
             }
         }
         published
+    }
+
+    fn clear_reports(&self) {
+        if self.topology.strong_count() != 0 {
+            for worker in &self.workers {
+                if let Some(load) = worker.load_state() {
+                    load.set_reported_load(None, &self.topology);
+                }
+            }
+        }
     }
 }
 
@@ -683,6 +694,73 @@ mod tests {
             }
         })
         .await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn partial_scrape_keeps_missing_ranks_until_their_original_expiry() {
+        const FULL: &str = "vllm:num_requests_running{engine=\"0\"} 3\n\
+            vllm:num_requests_waiting{engine=\"0\"} 0\n\
+            vllm:num_requests_running{engine=\"1\"} 5\n\
+            vllm:num_requests_waiting{engine=\"1\"} 0\n";
+        const PARTIAL: &str = "vllm:num_requests_running{engine=\"0\"} 7\n\
+            vllm:num_requests_waiting{engine=\"0\"} 0\n";
+        let app = Router::new().route(
+            "/metrics",
+            get({
+                let probes = Arc::new(AtomicUsize::new(0));
+                move || {
+                    let body = if probes.fetch_add(1, Ordering::Relaxed) == 0 {
+                        FULL
+                    } else {
+                        PARTIAL
+                    };
+                    async move { body }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = NonZeroU16::new(listener.local_addr().unwrap().port()).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let interval = Duration::from_secs(1);
+        let monitor = GrpcLoadMonitor::new(port, interval).unwrap();
+        let registry = WorkerRegistry::new();
+        let grpc_port = if port.get() == 50051 { 50052 } else { 50051 };
+        let workers = [0, 1].map(|rank| {
+            Arc::new(BasicWorker::new(
+                format!("grpc://127.0.0.1:{grpc_port}@{rank}"),
+                WorkerType::Regular,
+            ))
+        });
+        for worker in &workers {
+            registry.register(worker.clone());
+        }
+        let groups = monitor.endpoint_groups(&registry, &power_of_two());
+        let (url, group) = groups.iter().next().unwrap();
+        let start = Instant::now();
+        let expiry = start + interval * 2;
+        let full = load_metrics::scrape(&monitor.client, url, interval)
+            .await
+            .unwrap();
+        group.publish(&full, Some(expiry));
+
+        let rank0 = workers[0].load_state().unwrap();
+        let rank1 = workers[1].load_state().unwrap();
+        let refresh_at = start + interval;
+        assert_eq!(rank0.reported_load(refresh_at), Some(3));
+        assert_eq!(rank1.reported_load(refresh_at), Some(5));
+
+        let partial = load_metrics::scrape(&monitor.client, url, interval)
+            .await
+            .unwrap();
+        group.publish(&partial, Some(expiry + interval));
+        assert_eq!(rank0.reported_load(refresh_at), Some(7));
+        assert_eq!(
+            rank1.reported_load(expiry - Duration::from_nanos(1)),
+            Some(5)
+        );
+        assert_eq!(rank0.reported_load(expiry), Some(7));
+        assert_eq!(rank1.reported_load(expiry), None);
         server.abort();
     }
 
