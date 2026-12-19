@@ -59,7 +59,7 @@ pub(super) fn worker_descriptor(worker: &WorkerDiscovery) -> Result<WorkerDescri
         server_info,
         sources,
         model_id: worker.model_id.clone(),
-        hybrid: worker.hybrid.clone(),
+        hybrid: worker.hybrid.as_ref().map(CacheCapabilities::local_layout),
         assumed_plain_full: worker.assumed_plain_full,
         connector: None,
     })
@@ -75,7 +75,13 @@ impl KvIndexSupervisor {
         deadline: Instant,
     ) -> Result<RegistrationProbe, String> {
         let mut worker = self.discover_for_role(base, connector).await;
-        let fenced = lifecycle.state.lock().hash_fence.is_active();
+        let fenced = {
+            let mut state = lifecycle.state.lock();
+            if worker.sources.as_ref().is_err_and(|e| !e.probe.retryable()) {
+                state.retry_sources = false;
+            }
+            state.hash_fence.is_active()
+        };
         if fenced {
             let report = self.probe_startup_hash(base, &mut worker, true).await;
             let state = lifecycle.state.lock();
@@ -122,7 +128,10 @@ impl KvIndexSupervisor {
                     .unwrap_or_default(),
             });
         }
-        if fenced || !lifecycle.keeps_descriptor(&lifecycle.state.lock(), &descriptor) {
+        if fenced
+            || lifecycle.external_rank.is_some()
+            || !lifecycle.keeps_descriptor(&lifecycle.state.lock(), &descriptor)
+        {
             self.probe_admission_hashes(base, &mut worker, Some(deadline))
                 .await;
             if !fenced {
@@ -310,7 +319,9 @@ pub(super) fn layout_model<'a>(
 ) -> &'a str {
     info.model_path
         .as_deref()
-        .filter(|path| layout.ranks.iter().all(|rank| rank.model == *path))
+        .into_iter()
+        .chain(info.served_model_aliases.iter().map(String::as_str))
+        .find(|name| layout.ranks.iter().all(|rank| rank.model == *name))
         .unwrap_or(served_model)
 }
 

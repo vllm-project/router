@@ -359,19 +359,20 @@ fn select_stage(
         let decode_prices = if !decode_tokens_known {
             None
         } else {
-            context.marginal_decode_context().filter(|prices| {
+            context.validated_decode_prices().filter(|prices| {
                 projected
                     .iter()
-                    .all(|worker| prices.contains_key(worker.url()))
+                    .all(|worker| prices.tokens().contains_key(worker.url()))
             })
         };
         decode_prices_used = decode_prices.is_some();
-        let pick = kv.select_decode(
+        let pick = kv.select_decode_with_pool(
             &projected,
             context.affinity_key.as_ref(),
             context.lora_name,
             context.cache_salt,
-            decode_prices,
+            decode_prices.map(|prices| prices.tokens()),
+            decode_prices.and_then(|prices| prices.decode_pool_credits()),
         )?;
         (
             pick.index,
@@ -485,8 +486,8 @@ fn select_stage(
             Stage::Decode => {
                 let additional = if decode_prices_used {
                     context
-                        .marginal_decode_context()
-                        .and_then(|prices| prices.get(worker.url()))
+                        .validated_decode_prices()
+                        .and_then(|prices| prices.tokens().get(worker.url()))
                         .copied()
                         .unwrap_or(0)
                 } else {
@@ -1461,6 +1462,7 @@ impl PdRouterBase {
                     ctx.router_config.api_key.clone(),
                     ctx.router_config.prefix_preparation_timeout(),
                     ctx.router_config.pd_kv_event_sources.clone(),
+                    ctx.router_config.mooncake_store_events.clone(),
                     ctx.router_config.kv_connector,
                     ctx.router_config.pd_worker_pairs.clone(),
                     Arc::clone(&ctx.worker_registry),
@@ -2320,8 +2322,8 @@ mod tests {
         );
         assert_eq!(payload["errors"].as_array().unwrap().len(), 2, "{payload}");
 
-        // A failed poll must also clear a previously cached load so that both
-        // policies fall back to the worker's local in-flight count.
+        // A failed poll must clear its stale report. The policy now combines
+        // reported and local load, so a positive stale report changes the choice.
         let (healthy_url, healthy_server, healthy_requests) =
             start_admin_auth_mock_server(Some("other-key")).await;
         let failed_url = format!("{url}@0");
@@ -2329,7 +2331,7 @@ mod tests {
             router.worker_registry.get_by_url(&failed_url).unwrap(),
             Arc::new(BasicWorker::new(healthy_url.clone(), WorkerType::Decode)),
         ];
-        for _ in 0..8 {
+        for _ in 0..3 {
             workers[0].increment_load();
         }
         let prefill_policy: Arc<dyn LoadBalancingPolicy> =
@@ -2338,10 +2340,10 @@ mod tests {
             Arc::new(crate::policies::PowerOfTwoPolicy::new());
         for policy in [&prefill_policy, &decode_policy] {
             policy.update_loads(&HashMap::from([
-                (failed_url.clone(), 0),
+                (failed_url.clone(), 9),
                 (healthy_url.clone(), 7),
             ]));
-            assert_eq!(policy.select_worker(&workers, None), Some(0));
+            assert_eq!(policy.select_worker(&workers, None), Some(1));
         }
         let (tx, mut monitored) = tokio::sync::watch::channel(HashMap::new());
         let monitor = tokio::spawn(PdRouterBase::monitor_worker_loads_with_client(
@@ -2372,7 +2374,7 @@ mod tests {
             [("/get_load".into(), StatusCode::OK)]
         );
         for policy in [prefill_policy, decode_policy] {
-            assert_eq!(policy.select_worker(&workers, None), Some(1));
+            assert_eq!(policy.select_worker(&workers, None), Some(0));
         }
 
         server.abort();
@@ -2380,6 +2382,36 @@ mod tests {
     }
 
     // ============= Worker Management Tests =============
+
+    #[tokio::test]
+    async fn pd_router_forwards_mooncake_endpoint() {
+        use crate::config::{PolicyConfig, RouterConfig, RoutingMode};
+
+        let config = RouterConfig {
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            policy: PolicyConfig::KvAware {
+                router_temperature: 0.0,
+                kv_penalty_host: 0.8,
+                kv_penalty_external: 0.6,
+                kv_penalty_disk: 0.3,
+                static_kv_event_sources: Default::default(),
+            },
+            mooncake_store_events: Some("tcp://127.0.0.1:5556".into()),
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
+        );
+        let router = PdRouterBase::new(vec![], vec![], &ctx).await.unwrap();
+        let kv = router.kv_state.as_ref().unwrap();
+        assert_eq!(kv.mooncake_endpoint(), Some("tcp://127.0.0.1:5556"));
+    }
 
     #[tokio::test]
     async fn test_add_prefill_server_already_exists() {
@@ -3868,7 +3900,7 @@ mod admission_tests {
             };
             let binding = Arc::new(full_binding(target.clone(), 16));
             binding.begin_empty(0);
-            if i == 1 {
+            if i == 1 && stored_tokens != 0 {
                 warm_full(&binding, 0, &tokens[..stored_tokens]);
             }
             policy.register_target_with_cache_identity(
@@ -4217,6 +4249,35 @@ mod admission_tests {
             route: "/v1/completions",
             probe: false,
         }
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    #[test]
+    fn decode_stage_forwards_pool_credit_for_equal_prices() {
+        use crate::policies::{KvAwareOps, PromptHashes};
+
+        let workers = pool("d", 2);
+        let prompts = [vec![42; 33]];
+        let policy = prefix_policy_with_blocks(&workers, &prompts[0], 0);
+        let inputs = workers
+            .iter()
+            .map(|worker| (worker.as_ref(), prompts.as_slice(), true))
+            .collect::<Vec<_>>();
+        let prices = policy
+            .prepare_decode_prices(&inputs, &mut PromptHashes::new(), false)
+            .unwrap();
+        let mut validated = prices.validate(&workers);
+        assert_eq!(
+            validated.tokens()[workers[0].url()],
+            validated.tokens()[workers[1].url()]
+        );
+        validated.set_decode_pool_credit_for_test(workers[1].as_ref(), 8);
+        let ctx = PdRequestContext {
+            decode_pricing: Some(StagePricing::Validated(&validated)),
+            ..context()
+        };
+        let selection = select_decode_stage(&Loads::new(), &workers, &policy, &ctx).unwrap();
+        assert_eq!(selection.worker_index, 1);
     }
 
     #[test]

@@ -9,6 +9,10 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).parents[3]
+HTTP_PD_JOB = "pd-disagg-smoke"
+GRPC_PD_JOB = "grpc-pd-disagg-smoke"
+L4_JOBS = {HTTP_PD_JOB, GRPC_PD_JOB}
+H100_JOB = "kv-aware-hybrid-smoke"
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
@@ -33,6 +37,39 @@ def _leaf_steps(steps):
             yield from _leaf_steps(step["steps"])
         else:
             yield step
+
+
+@pytest.fixture
+def upload_test_steps(monkeypatch, upload_pipeline):
+    bootstrap = yaml.safe_load(
+        (ROOT / ".buildkite/bootstrap-upload-steps.yml").read_text(encoding="utf-8")
+    )
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "639")
+
+    def upload(pipeline_key, changed_files):
+        step = next(
+            step for step in bootstrap["steps"] if step.get("key") == pipeline_key
+        )
+        args = shlex.split(step["command"])[2:]
+        path = ROOT / args[-1]
+        args[-1] = str(path)
+        uploads = []
+        monkeypatch.setattr(
+            upload_pipeline, "resolve_changed_files", lambda env: changed_files
+        )
+        monkeypatch.setattr(
+            upload_pipeline.subprocess,
+            "run",
+            lambda command, *, input, **kwargs: uploads.append(input),
+        )
+
+        assert upload_pipeline.main(args) == 0
+        (uploaded,) = uploads
+        steps = list(_leaf_steps(yaml.safe_load(uploaded)["steps"]))
+        assert all("source_file_dependencies" not in step for step in steps)
+        return path, steps
+
+    return upload
 
 
 @pytest.mark.parametrize(
@@ -82,44 +119,86 @@ def _leaf_steps(steps):
         (None, True),
     ],
 )
-def test_ready_upload_filters_only_h100(
-    changed_files, expect_h100, monkeypatch, upload_pipeline
-):
-    bootstrap = yaml.safe_load(
-        (ROOT / ".buildkite/bootstrap-upload-steps.yml").read_text(encoding="utf-8")
-    )
-    ready = next(
-        step
-        for step in bootstrap["steps"]
-        if step.get("key") == "upload-ready-pipeline"
-    )
-    args = shlex.split(ready["command"])[2:]
-    path = ROOT / args[-1]
-    args[-1] = str(path)
-    uploads = []
-    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "639")
-    monkeypatch.setattr(
-        upload_pipeline, "resolve_changed_files", lambda env: changed_files
-    )
-    monkeypatch.setattr(
-        upload_pipeline.subprocess,
-        "run",
-        lambda command, *, input, **kwargs: uploads.append(input),
-    )
+def test_ready_upload_filters_h100(changed_files, expect_h100, upload_test_steps):
+    _, steps = upload_test_steps("upload-ready-pipeline", changed_files)
+    assert any(step.get("key") == H100_JOB for step in steps) is expect_h100
 
-    assert upload_pipeline.main(args) == 0
-    (upload,) = uploads
-    expected = yaml.safe_load(upload_pipeline.render(path))["steps"]
-    if not expect_h100:
-        expected = [
-            step for step in expected if step.get("key") != "kv-aware-hybrid-smoke"
-        ]
-    steps = yaml.safe_load(upload)["steps"]
-    assert steps == expected
-    assert (
-        any(step.get("key") == "kv-aware-hybrid-smoke" for step in steps) is expect_h100
-    )
-    assert all("source_file_dependencies" not in step for step in _leaf_steps(steps))
+
+@pytest.mark.parametrize(
+    ("changed_files", "expected_l4_jobs"),
+    [
+        pytest.param(None, L4_JOBS, id="unavailable-diff"),
+        pytest.param(["src/tokenizer/cache.rs"], L4_JOBS, id="router-source"),
+        pytest.param(["wit/router-middleware.wit"], L4_JOBS, id="wasm-interface"),
+        pytest.param(["docker/Dockerfile.ci"], L4_JOBS, id="ci-image"),
+        pytest.param(
+            [".buildkite/ci_apt_packages.conf"], L4_JOBS, id="ci-apt-packages"
+        ),
+        pytest.param(
+            [".buildkite/scripts/install_packages.sh"], L4_JOBS, id="ci-image-install"
+        ),
+        pytest.param([".cargo/config.toml"], set(), id="cargo-config"),
+        pytest.param(["Cargo.toml"], {GRPC_PD_JOB}, id="cargo-manifest"),
+        pytest.param(["Cargo.lock"], {GRPC_PD_JOB}, id="cargo-lock"),
+        pytest.param([".buildkite/ci_mirror_hardwares.yml"], set(), id="ci-hardware"),
+        pytest.param([".buildkite/test-ready.yml"], set(), id="ci-pipeline"),
+        pytest.param(["pytest.ini"], {GRPC_PD_JOB}, id="pytest-config"),
+        pytest.param(["conftest.py"], {GRPC_PD_JOB}, id="pytest-bootstrap"),
+        pytest.param(
+            ["tests/python/helpers/mark.py"], {GRPC_PD_JOB}, id="hardware-marks"
+        ),
+        pytest.param(
+            ["tests/python/e2e/pd_disagg_vllm/run_accuracy_test.sh"],
+            {HTTP_PD_JOB},
+            id="http-pd",
+        ),
+        pytest.param(
+            ["tests/python/e2e/pd_disagg_vllm/test_grpc_pd_chat.py"],
+            {GRPC_PD_JOB},
+            id="grpc-pd",
+        ),
+        pytest.param(
+            ["tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py"],
+            set(),
+            id="nightly-lm-eval",
+        ),
+        pytest.param(
+            ["tests/python/e2e/perf/router_policy/cases/pd_disagg_kv_aware.json"],
+            set(),
+            id="router-policy-case",
+        ),
+        pytest.param(["tests/python/e2e/perf/baseline.py"], set(), id="perf-helper"),
+        pytest.param(
+            ["tests/python/e2e/perf/l1_encode/cases/qwen3_16k.json"],
+            set(),
+            id="unrelated-perf-case",
+        ),
+    ],
+)
+def test_ready_upload_filters_l4_jobs(
+    changed_files, expected_l4_jobs, upload_test_steps, upload_pipeline
+):
+    path, steps = upload_test_steps("upload-ready-pipeline", changed_files)
+    selected_l4_jobs = {step["key"] for step in steps if step.get("key") in L4_JOBS}
+    full_steps = _leaf_steps(yaml.safe_load(upload_pipeline.render(path))["steps"])
+    filtered_keys = (L4_JOBS - expected_l4_jobs) | {H100_JOB}
+    assert [step for step in steps if step.get("key") != H100_JOB] == [
+        step for step in full_steps if step.get("key") not in filtered_keys
+    ]
+    assert selected_l4_jobs == expected_l4_jobs
+
+
+@pytest.mark.parametrize(
+    "name", ["test-ready.yml", "test-merge.yml", "test-nightly.yml"]
+)
+def test_source_file_dependency_paths_exist(name):
+    pipeline = ROOT / ".buildkite" / name
+    source = yaml.safe_load(pipeline.read_text(encoding="utf-8"))
+    for step in _leaf_steps(source["steps"]):
+        for dependency in step.get("source_file_dependencies", []):
+            path = ROOT / dependency
+            exists = path.is_dir() if dependency.endswith("/") else path.is_file()
+            assert exists, f"{name}: {step.get('key')} lists missing {dependency}"
 
 
 @pytest.mark.parametrize("dependencies", [None, [], [""], ["  "], "src/", [123]])

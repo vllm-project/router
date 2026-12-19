@@ -1,3 +1,4 @@
+use super::worker_canary::CanaryState;
 use super::{CircuitBreaker, CircuitBreakerConfig, WorkerError, WorkerResult};
 use crate::metrics::RouterMetrics;
 use async_trait::async_trait;
@@ -17,8 +18,17 @@ static WORKER_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 
 pub(crate) const UNLABELED_WORKER_MODEL_ID: &str = "unknown";
 
-/// Attach the router's API key as a bearer token when one is configured.
-fn worker_request(
+/// GET request to a worker, with the router's API key as a bearer token when
+/// one is configured.
+pub(crate) fn worker_get(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    worker_http_auth(client.get(url), api_key)
+}
+
+fn worker_http_auth(
     request: reqwest::RequestBuilder,
     api_key: Option<&str>,
 ) -> reqwest::RequestBuilder {
@@ -28,16 +38,6 @@ fn worker_request(
     }
 }
 
-/// GET request to a worker, with the router's API key as a bearer token when
-/// one is configured.
-pub(crate) fn worker_get(
-    client: &reqwest::Client,
-    url: &str,
-    api_key: Option<&str>,
-) -> reqwest::RequestBuilder {
-    worker_request(client.get(url), api_key)
-}
-
 /// Flush the cache at one HTTP worker endpoint.
 pub(crate) async fn flush_worker_cache(
     client: &reqwest::Client,
@@ -45,7 +45,7 @@ pub(crate) async fn flush_worker_cache(
     api_key: Option<&str>,
 ) -> Result<(), String> {
     let request = client.post(format!("{base_url}/flush_cache"));
-    let response = worker_request(request, api_key)
+    let response = worker_http_auth(request, api_key)
         .send()
         .await
         .map_err(|error| format!("error: {error}"))?;
@@ -104,6 +104,18 @@ pub trait Worker: Send + Sync + fmt::Debug {
 
     /// Set the worker's health status
     fn set_healthy(&self, healthy: bool);
+
+    #[doc(hidden)]
+    fn canary_state(&self) -> Option<&CanaryState> {
+        None
+    }
+
+    /// Attach credentials bound to this registration. The caller constructs
+    /// an unauthenticated request to this worker's HTTP endpoint.
+    #[doc(hidden)]
+    fn authorize_http_probe(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        request
+    }
 
     /// Perform an async health check on the worker
     async fn check_health_async(&self) -> WorkerResult<()>;
@@ -444,6 +456,7 @@ pub struct BasicWorker {
     load: Arc<WorkerLoad>,
     processed_counter: Arc<AtomicUsize>,
     healthy: Arc<AtomicBool>,
+    canary: CanaryState,
     consecutive_failures: Arc<AtomicUsize>,
     consecutive_successes: Arc<AtomicUsize>,
     circuit_breaker: CircuitBreaker,
@@ -486,6 +499,7 @@ impl BasicWorker {
             load: Arc::new(WorkerLoad::new(&url)),
             processed_counter: Arc::new(AtomicUsize::new(0)),
             healthy: Arc::new(AtomicBool::new(true)),
+            canary: CanaryState::default(),
             consecutive_failures: Arc::new(AtomicUsize::new(0)),
             consecutive_successes: Arc::new(AtomicUsize::new(0)),
             circuit_breaker: CircuitBreaker::new(),
@@ -508,7 +522,7 @@ impl BasicWorker {
         self
     }
 
-    /// Set the API key sent as a bearer token on this worker's HTTP health checks.
+    /// Bind a bearer credential to this worker's HTTP health and generation probes.
     pub fn with_worker_api_key(mut self, api_key: Option<Arc<str>>) -> Self {
         self.api_key = api_key;
         self
@@ -556,12 +570,22 @@ impl Worker for BasicWorker {
     }
 
     fn is_healthy(&self) -> bool {
-        self.healthy.load(Ordering::Acquire)
+        self.healthy.load(Ordering::Acquire) && self.canary.healthy()
     }
 
     fn set_healthy(&self, healthy: bool) {
-        self.healthy.store(healthy, Ordering::Release);
-        RouterMetrics::set_worker_health(self.url(), healthy);
+        self.canary.update_passive_health(|| {
+            self.healthy.store(healthy, Ordering::Release);
+            RouterMetrics::set_worker_health(self.url(), self.is_healthy());
+        });
+    }
+
+    fn canary_state(&self) -> Option<&CanaryState> {
+        Some(&self.canary)
+    }
+
+    fn authorize_http_probe(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        worker_http_auth(request, self.api_key.as_deref())
     }
 
     async fn check_health_async(&self) -> WorkerResult<()> {
@@ -575,7 +599,8 @@ impl Worker for BasicWorker {
                 let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
 
                 // Use the shared client with a custom timeout for this request
-                match worker_get(&WORKER_CLIENT, &health_url, self.api_key.as_deref())
+                match self
+                    .authorize_http_probe(WORKER_CLIENT.get(&health_url))
                     .timeout(timeout)
                     .send()
                     .await
@@ -598,7 +623,7 @@ impl Worker for BasicWorker {
                 let successes = self.consecutive_successes.fetch_add(1, Ordering::AcqRel) + 1;
 
                 // Mark healthy if we've reached the success threshold
-                if !self.is_healthy()
+                if !self.healthy.load(Ordering::Acquire)
                     && successes >= self.metadata.health_config.success_threshold as usize
                 {
                     self.set_healthy(true);
@@ -612,7 +637,7 @@ impl Worker for BasicWorker {
                 let failures = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
 
                 // Mark unhealthy if we've reached the failure threshold
-                if self.is_healthy()
+                if self.healthy.load(Ordering::Acquire)
                     && failures >= self.metadata.health_config.failure_threshold as usize
                 {
                     // Logged once per transition; a rejected key shows as 401.
@@ -710,7 +735,7 @@ impl DPAwareWorker {
         self
     }
 
-    /// Set the API key sent as a bearer token on this worker's HTTP health checks.
+    /// Bind a bearer credential to this worker's HTTP health and generation probes.
     pub fn with_worker_api_key(mut self, api_key: Option<Arc<str>>) -> Self {
         self.base_worker = self.base_worker.with_worker_api_key(api_key);
         self
@@ -744,6 +769,14 @@ impl Worker for DPAwareWorker {
 
     fn set_healthy(&self, healthy: bool) {
         self.base_worker.set_healthy(healthy);
+    }
+
+    fn canary_state(&self) -> Option<&CanaryState> {
+        self.base_worker.canary_state()
+    }
+
+    fn authorize_http_probe(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        self.base_worker.authorize_http_probe(request)
     }
 
     async fn check_health_async(&self) -> WorkerResult<()> {
@@ -904,12 +937,21 @@ impl WorkerFactory {
         labels: std::collections::HashMap<String, String>,
         circuit_breaker_config: CircuitBreakerConfig,
     ) -> Box<dyn Worker> {
-        let mut worker = BasicWorker::new(url.clone(), WorkerType::Regular)
+        Self::create_regular_with_labels_and_dp_size(url, labels, circuit_breaker_config, 1)
+    }
+
+    pub(crate) fn create_regular_with_labels_and_dp_size(
+        url: String,
+        labels: std::collections::HashMap<String, String>,
+        circuit_breaker_config: CircuitBreakerConfig,
+        dp_size: usize,
+    ) -> Box<dyn Worker> {
+        let mut worker = BasicWorker::new(url, WorkerType::Regular)
+            .with_labels(labels)
             .with_circuit_breaker_config(circuit_breaker_config);
-
-        // Add labels to metadata
-        worker.metadata.labels = labels;
-
+        if dp_size > 1 {
+            worker = worker.with_dp_size(dp_size);
+        }
         Box::new(worker)
     }
 
