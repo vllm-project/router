@@ -1,0 +1,49 @@
+name: Rust tests
+
+on:
+  pull_request:
+    branches: [main, "release-**"]
+  push:
+    branches: [main, "release-**"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  rust-tests:
+    runs-on: ubuntu-latest
+    # Match the Buildkite CPU lane. ZeroMQ-backed tests crashed when built
+    # and run directly on the GitHub-hosted runner (#571).
+    container: rust:1.95.0-bookworm
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: "0"
+      # Keep backtrace locations without full debug info for every test binary.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      RUST_BACKTRACE: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: Swatinem/rust-cache@v2
+      - name: Install system dependencies
+        run: |
+          for attempt in 1 2 3; do
+            if bash .buildkite/scripts/install_packages.sh rust; then
+              exit 0
+            fi
+            if [[ "$attempt" == 3 ]]; then
+              exit 1
+            fi
+            sleep 10
+          done
+      - name: Unit tests
+        run: cargo test --locked --features cpu,ready --lib --bins -- --test-threads=1
+      - name: Integration tests
+        run: cargo test --locked --features cpu,ready --test '*'
