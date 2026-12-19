@@ -265,6 +265,21 @@ impl GrpcEngineBackend {
         }
     }
 
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) fn seed_test_channel(&self, worker_url: &str) {
+        let uri = grpc_connect_uri(worker_url).unwrap();
+        let channel = Channel::from_shared(uri.clone()).unwrap().connect_lazy();
+        self.clients.insert(uri, channel);
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) fn has_test_channel(&self, worker_url: &str) -> bool {
+        self.clients
+            .contains_key(&grpc_connect_uri(worker_url).unwrap())
+    }
+
     /// P/D prefill leg as unary `Generate`. Returns the engine's
     /// `FinishInfo.kv_transfer_params`, which the decode leg consumes.
     pub(crate) async fn prefill_prepared(

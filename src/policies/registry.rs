@@ -10,6 +10,7 @@ use super::{
     RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
 };
 use crate::config::types::PolicyConfig;
+use crate::core::{Worker, WorkerType};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -139,7 +140,85 @@ impl PolicyRegistry {
         policy
     }
 
-    /// Called when a worker is removed
+    /// Update consumer policies while the worker registry serializes topology
+    /// changes. Replacing a worker invalidates old affinity, even for the same
+    /// model and role: the new backend can have a cold cache.
+    pub(crate) fn notify_consumer_registered(
+        &self,
+        worker: &dyn Worker,
+        previous: Option<&dyn Worker>,
+        policy_hint: Option<&str>,
+    ) -> Arc<dyn LoadBalancingPolicy> {
+        let previous = previous.filter(|worker| worker.worker_type().is_consumer());
+        if let Some(previous) = previous {
+            self.detach_pd_kv(previous);
+            self.update_cache_aware_state(previous, false);
+        }
+        let model_id = worker.model_id();
+        let policy = match previous {
+            Some(previous) if previous.model_id() == model_id => {
+                self.get_policy_or_default(model_id)
+            }
+            previous => {
+                if let Some(previous) = previous {
+                    self.on_worker_removed(previous.model_id());
+                }
+                self.on_worker_added(model_id, policy_hint)
+            }
+        };
+        self.update_cache_aware_state(worker, true);
+        policy
+    }
+
+    /// Retire cache policy state and model accounting in the synchronous
+    /// registry removal, before the URL can be reused or KV cleanup can await.
+    pub(crate) fn notify_consumer_removed(&self, removed: &dyn Worker) {
+        if removed.worker_type().is_consumer() {
+            self.detach_pd_kv(removed);
+            self.update_cache_aware_state(removed, false);
+            self.on_worker_removed(removed.model_id());
+        }
+    }
+
+    /// Retire a PD policy binding while the worker registry serializes topology
+    /// changes, before another worker can be published at the same URL.
+    fn detach_pd_kv(&self, worker: &dyn Worker) {
+        let policy = match worker.worker_type() {
+            WorkerType::Prefill { .. } => self.get_prefill_policy(),
+            WorkerType::Decode => self.get_decode_policy(),
+            WorkerType::Regular => return,
+        };
+        if let Some(kv) = super::kv_aware_ops(policy.as_ref()) {
+            kv.unregister_worker(worker.url());
+        }
+    }
+
+    fn update_cache_aware_state(&self, worker: &dyn Worker, add: bool) {
+        let model_policy = self.get_policy_or_default(worker.model_id());
+        // PD routing uses role-specific instances, even when their configs
+        // match the model policy. Unconfigured roles share the default Arc.
+        let routing_policy = match worker.worker_type() {
+            WorkerType::Prefill { .. } => self.get_prefill_policy(),
+            WorkerType::Decode => self.get_decode_policy(),
+            WorkerType::Regular => self.get_default_policy(),
+        };
+        let distinct_routing_policy =
+            (!Arc::ptr_eq(&routing_policy, &model_policy)).then_some(routing_policy);
+        for policy in std::iter::once(model_policy).chain(distinct_routing_policy) {
+            if let Some(cache_aware) = super::cache_aware_policy(policy.as_ref()) {
+                if add {
+                    cache_aware.add_worker(worker);
+                } else {
+                    // PD affinity can live under request model/adapter names
+                    // that do not match the worker's advertised model.
+                    cache_aware.remove_worker_by_url(worker.url());
+                }
+            }
+        }
+    }
+
+    /// Decrement model accounting without worker-specific cleanup.
+    /// Use `notify_consumer_removed` after removing a consumer from the registry.
     pub fn on_worker_removed(&self, model_id: &str) {
         let should_cleanup = {
             let mut counts = self.model_worker_counts.write().unwrap();

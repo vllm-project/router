@@ -1,5 +1,5 @@
 use crate::{
-    config::{HistoryBackend, RouterConfig, TraceConfig},
+    config::{HistoryBackend, RouterConfig, RoutingMode, TraceConfig},
     core::{WorkerRegistry, WorkerType},
     data_connector::{MemoryResponseStorage, NoOpResponseStorage, SharedResponseStorage},
     logging::{self, LoggingConfig},
@@ -587,12 +587,14 @@ async fn remove_worker(
         return response;
     }
 
-    state.router.remove_worker(&url);
-    (
-        StatusCode::OK,
-        format!("Successfully removed worker: {url}"),
-    )
-        .into_response()
+    match remove_registered_worker(&state, &url).await {
+        Ok(_) => (
+            StatusCode::OK,
+            format!("Successfully removed worker: {url}"),
+        )
+            .into_response(),
+        Err((status, error)) => (status, error.error).into_response(),
+    }
 }
 
 async fn flush_cache(State(state): State<Arc<AppState>>, headers: http::HeaderMap) -> Response {
@@ -766,22 +768,29 @@ async fn get_worker(
             };
             (StatusCode::NOT_FOUND, Json(error)).into_response()
         }
+    } else if let Some(worker) = state.context.worker_registry.get_by_url(&url) {
+        Json(json!({
+            "url": worker.url(),
+            "model_id": worker.model_id(),
+            "is_healthy": worker.is_healthy()
+        }))
+        .into_response()
+    } else if matches!(state.context.router_config.mode, RoutingMode::OpenAI { .. })
+        && state.router.get_worker_urls().contains(&url)
+    {
+        // OpenAI routers expose their base URL without registering a worker.
+        Json(json!({
+            "url": url,
+            "model_id": "unknown",
+            "is_healthy": true
+        }))
+        .into_response()
     } else {
-        let workers = state.router.get_worker_urls();
-        if workers.contains(&url) {
-            Json(json!({
-                "url": url,
-                "model_id": "unknown",
-                "is_healthy": true
-            }))
-            .into_response()
-        } else {
-            let error = WorkerErrorResponse {
-                error: format!("Worker {url} not found"),
-                code: "WORKER_NOT_FOUND".to_string(),
-            };
-            (StatusCode::NOT_FOUND, Json(error)).into_response()
-        }
+        let error = WorkerErrorResponse {
+            error: format!("Worker {url} not found"),
+            code: "WORKER_NOT_FOUND".to_string(),
+        };
+        (StatusCode::NOT_FOUND, Json(error)).into_response()
     }
 }
 
@@ -795,20 +804,35 @@ async fn delete_worker(
         return response;
     }
 
+    match remove_registered_worker(&state, &url).await {
+        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+        Err((status, error)) => (status, Json(error)).into_response(),
+    }
+}
+
+async fn remove_registered_worker(
+    state: &AppState,
+    url: &str,
+) -> Result<WorkerApiResponse, (StatusCode, WorkerErrorResponse)> {
     if let Some(router_manager) = &state.router_manager {
-        match router_manager.remove_worker_from_registry(&url) {
-            Ok(response) => (StatusCode::OK, Json(response)).into_response(),
-            Err(error) => (StatusCode::BAD_REQUEST, Json(error)).into_response(),
-        }
-    } else {
-        // In single router mode, use router's remove_worker
-        state.router.remove_worker(&url);
-        let response = WorkerApiResponse {
+        router_manager
+            .remove_worker_from_registry(url)
+            .await
+            .map_err(|error| (StatusCode::BAD_REQUEST, error))
+    } else if state.router.remove_worker(url).await {
+        Ok(WorkerApiResponse {
             success: true,
             message: format!("Worker {url} removed successfully"),
             worker: None,
-        };
-        (StatusCode::OK, Json(response)).into_response()
+        })
+    } else {
+        Err((
+            StatusCode::NOT_FOUND,
+            WorkerErrorResponse {
+                error: format!("Worker {url} not found"),
+                code: "WORKER_NOT_FOUND".to_string(),
+            },
+        ))
     }
 }
 
@@ -1660,6 +1684,69 @@ mod tests {
         }
         backend.abort();
         let _ = backend.await;
+    }
+
+    #[tokio::test]
+    async fn worker_detail_resolves_registry_backed_pd_roles() {
+        use axum::body::{to_bytes, Body};
+        use serde_json::Value;
+        use tower::ServiceExt;
+
+        let context = Arc::new(
+            AppContext::new(RouterConfig::default(), Client::new(), 16, None, Vec::new()).unwrap(),
+        );
+        let router = crate::routers::http::router::Router::new(Vec::new(), &context)
+            .await
+            .unwrap();
+        for (url, role) in [
+            (
+                "http://prefill:8000",
+                WorkerType::Prefill {
+                    bootstrap_port: Some(9000),
+                },
+            ),
+            ("http://decode:8000", WorkerType::Decode),
+        ] {
+            context
+                .worker_registry
+                .register(Arc::new(crate::core::BasicWorker::new(
+                    url.to_string(),
+                    role,
+                )));
+        }
+        let app = build_app_with_request_tracing(
+            Arc::new(AppState {
+                router: Arc::new(router),
+                context,
+                concurrency_queue_tx: None,
+                router_manager: None,
+            }),
+            128,
+            Vec::new(),
+            Vec::new(),
+            false,
+            false,
+        );
+
+        for url in ["http://prefill:8000", "http://decode:8000"] {
+            let encoded: String = url::form_urlencoded::byte_serialize(url.as_bytes()).collect();
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/workers/{encoded}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{url}");
+            let detail: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap())
+                    .unwrap();
+            assert_eq!(detail["url"], url);
+            assert_eq!(detail["model_id"], "unknown");
+            assert_eq!(detail["is_healthy"], true);
+        }
     }
 
     #[tokio::test]

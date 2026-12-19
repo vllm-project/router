@@ -60,7 +60,7 @@ pub struct PreparedRequest {
     pub emit_token_ids: bool,
 }
 
-/// Load-once tokenizer + tonic client. One replica per router process.
+/// Load-once tokenizer + tonic client. Regular and P/D routers own separate caches.
 #[derive(Clone, Debug)]
 pub struct EngineFrontend {
     tokenizer: Arc<TokenizerCache>,
@@ -328,6 +328,43 @@ impl EngineFrontend {
 
     pub fn remove_worker(&self, worker_url: &str) {
         self.grpc.remove_client(worker_url);
+    }
+
+    /// Only ranks served by this frontend share its channel at a connect URI.
+    /// Check and evict atomically with topology changes.
+    pub(crate) fn remove_worker_if_unused(
+        &self,
+        registry: &crate::core::WorkerRegistry,
+        worker_url: &str,
+        serves: impl Fn(crate::core::WorkerType) -> bool,
+    ) {
+        let Ok(uri) = super::detect::grpc_connect_uri(worker_url) else {
+            return;
+        };
+        registry.with_topology_lock(|| {
+            if !registry
+                .get_by_connection(&crate::core::ConnectionMode::Grpc)
+                .iter()
+                .any(|worker| {
+                    serves(worker.worker_type())
+                        && super::detect::grpc_connect_uri(worker.url()).as_ref() == Ok(&uri)
+                })
+            {
+                self.remove_worker(worker_url);
+            }
+        });
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn seed_test_channel(&self, worker_url: &str) {
+        self.grpc.seed_test_channel(worker_url);
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn has_test_channel(&self, worker_url: &str) -> bool {
+        self.grpc.has_test_channel(worker_url)
     }
 
     /// P/D prefill leg: one sampled token on `worker_url`. Returns the
