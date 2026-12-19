@@ -63,6 +63,7 @@ impl PdKvState {
         api_key: Option<String>,
         prefix_preparation_timeout: Duration,
         sources: HashMap<String, crate::config::types::PdKvEventSources>,
+        mooncake_endpoint: Option<String>,
         connector: KvConnector,
         pairs: HashMap<String, Vec<String>>,
         registry: Arc<WorkerRegistry>,
@@ -86,6 +87,7 @@ impl PdKvState {
         state.nixl_decode_replay = connector == KvConnector::Nixl;
         state.supervisor.set_api_key(state.api_key.clone());
         state.supervisor.set_strict_recovery(strict_recovery);
+        state.supervisor.set_mooncake_endpoint(mooncake_endpoint);
         state.supervisor.set_pd_connector(connector);
         state.registry = Some(registry);
         state.prefill_policy = prefill_policy;
@@ -114,6 +116,12 @@ impl PdKvState {
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) async fn lock_bindings_for_test(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.credit_gate.lock().await
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) fn mooncake_endpoint(&self) -> Option<&str> {
+        self.supervisor.mooncake_endpoint()
     }
 
     fn new_with_statics(
@@ -269,11 +277,17 @@ impl PdKvState {
                 }
                 policy.unregister_worker(worker.url());
                 let info = registration.and_then(|registration| registration.info.as_ref());
-                let provider = info
-                    .filter(|info| info.ranks.contains(&(worker.dp_rank().unwrap_or(0) as u32)))
-                    .and_then(|_| {
-                        registration.and_then(|registration| registration.provider.clone())
-                    });
+                let local = worker.dp_rank().unwrap_or(0) as u32;
+                let provider = registration
+                    .and_then(|reg| reg.provider.as_ref())
+                    .filter(|provider| {
+                        info.is_some_and(|info| {
+                            provider
+                                .index_rank(local)
+                                .is_some_and(|rank| info.ranks.contains(&rank))
+                        })
+                    })
+                    .cloned();
                 policy.register_worker(worker.as_ref(), info, provider);
                 targets.insert(worker.url().to_owned(), target);
             }
@@ -948,7 +962,7 @@ mod kv_input_tests {
             }
         }
 
-        async fn replay_empty_and_publish(&self, events: &[crate::kv_index::KVEvent]) {
+        async fn replay_empty_and_publish(&self, rank: u32, events: &[crate::kv_index::KVEvent]) {
             async fn receive(socket: &zmq::Socket) -> Vec<Vec<u8>> {
                 tokio::time::timeout(Duration::from_secs(3), async {
                     loop {
@@ -985,7 +999,7 @@ mod kv_input_tests {
                 )
                 .unwrap();
             let payload =
-                crate::kv_index::source::test_support::event_payload(1.0, events, Some(0));
+                crate::kv_index::source::test_support::event_payload(1.0, events, Some(rank));
             self.live
                 .send_multipart([self.topic.as_bytes(), &0_i64.to_be_bytes(), &payload], 0)
                 .unwrap();
@@ -999,7 +1013,7 @@ mod kv_input_tests {
         use axum::{routing::get, Json, Router};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        for static_source in [false, true] {
+        for (static_source, rank) in [(false, 0_u32), (true, 0), (false, 3)] {
             let publisher = TestPublisher::new("kv/boot");
             let (endpoint, replay_endpoint) = publisher.endpoints();
             let probes = Arc::new(AtomicUsize::new(0));
@@ -1011,11 +1025,17 @@ mod kv_input_tests {
                 let info_probes = probes.clone();
                 let source_probes = probes.clone();
                 let layout_probes = probes.clone();
-                let sources = json!({"0": {
+                let sources = json!({(rank.to_string()): {
                     "publisher": "zmq", "endpoint": endpoint, "replay_endpoint": replay_endpoint,
                     "topic": publisher.topic, "enable_kv_cache_events": true
                 }});
-                let layout = publisher.layout("engine-model");
+                let mut layout = publisher.layout("engine-model");
+                layout["ranks"][0]["rank"] = json!(rank);
+                if rank != 0 {
+                    app = app.route("/metrics", get(move || async move {
+                        format!("vllm:cache_config_info{{engine=\"{rank}\",prefix_caching_hash_algo=\"sha256_cbor\"}} 1\n")
+                    }));
+                }
                 app = app
                     .route("/server_info", get(move || {
                         let probes = info_probes.clone();
@@ -1067,10 +1087,21 @@ mod kv_input_tests {
             state.supervisor.set_api_key(state.api_key.clone());
             let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(KvAwarePolicy::default());
             let ops = kv_aware_ops(policy.as_ref()).unwrap();
-            let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(BasicWorker::new(
-                base.clone(),
-                WorkerType::Regular,
-            ))];
+            let workers: Vec<Arc<dyn Worker>> = if rank == 0 {
+                vec![Arc::new(BasicWorker::new(
+                    base.clone(),
+                    WorkerType::Regular,
+                ))]
+            } else {
+                vec![Arc::new(crate::core::DPAwareWorker::new(
+                    base.clone(),
+                    0,
+                    8,
+                    WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                ))]
+            };
             let tokens: Vec<u32> = (0..33).collect();
             let request = json!({"model":"m", "prompt":tokens});
             state.bind(&workers, ops).await;
@@ -1088,11 +1119,10 @@ mod kv_input_tests {
             assert!(work.placement_verified);
 
             publisher
-                .replay_empty_and_publish(&[KVEvent::BlockStored(full_store(
-                    &tokens[..32],
-                    16,
-                    None,
-                ))])
+                .replay_empty_and_publish(
+                    rank,
+                    &[KVEvent::BlockStored(full_store(&tokens[..32], 16, None))],
+                )
                 .await;
             tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
@@ -1243,6 +1273,7 @@ mod kv_input_tests {
                 (p_base.clone(), prefill_publisher.static_source("m")),
                 (d_base.clone(), decode_publisher.static_source("m")),
             ]),
+            None,
             KvConnector::Nixl,
             HashMap::new(),
             registry.clone(),
@@ -1254,8 +1285,8 @@ mod kv_input_tests {
         )
         .await;
         tokio::join!(
-            prefill_publisher.replay_empty_and_publish(&[]),
-            decode_publisher.replay_empty_and_publish(&[]),
+            prefill_publisher.replay_empty_and_publish(0, &[]),
+            decode_publisher.replay_empty_and_publish(0, &[]),
         );
         let request = json!({"model":"m","prompt":[1,2,3]});
         let credit = state
