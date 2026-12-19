@@ -696,6 +696,26 @@ fn kv_placement_lookup_counter(result: &'static str) -> metrics::Counter {
 
 pub struct RouterMetrics;
 
+// Transparent proxy paths can contain request-specific IDs. Only publish the
+// inference route names used by the regular and P/D routers.
+fn metric_route(path: &str) -> &'static str {
+    const ROUTES: &[&str] = &[
+        "/generate",
+        "/inference/v1/generate",
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/embeddings",
+        "/v1/responses",
+        "/rerank",
+        "/v1/rerank",
+    ];
+    ROUTES
+        .iter()
+        .copied()
+        .find(|&route| route == path)
+        .unwrap_or("unmatched")
+}
+
 pub struct TokenizerMetrics;
 
 // Transparent routing passes through raw paths. Keep this metric's label set
@@ -775,21 +795,21 @@ impl RouterMetrics {
     // Request metrics
     pub fn record_request(route: &str) {
         counter!("vllm_router_requests_total",
-            "route" => route.to_string()
+            "route" => metric_route(route)
         )
         .increment(1);
     }
 
     pub fn record_request_duration(route: &str, duration: Duration) {
         histogram!("vllm_router_request_duration_seconds",
-            "route" => route.to_string()
+            "route" => metric_route(route)
         )
         .record(duration.as_secs_f64());
     }
 
     pub fn record_request_error(route: &str, error_type: &str) {
         counter!("vllm_router_request_errors_total",
-            "route" => route.to_string(),
+            "route" => metric_route(route),
             "error_type" => error_type.to_string()
         )
         .increment(1);
@@ -805,7 +825,7 @@ impl RouterMetrics {
 
     pub fn record_retry(route: &str) {
         counter!("vllm_router_retries_total",
-            "route" => route.to_string()
+            "route" => metric_route(route)
         )
         .increment(1);
     }
@@ -819,7 +839,7 @@ impl RouterMetrics {
 
     pub fn record_retries_exhausted(route: &str) {
         counter!("vllm_router_retries_exhausted_total",
-            "route" => route.to_string()
+            "route" => metric_route(route)
         )
         .increment(1);
     }
@@ -1337,14 +1357,14 @@ impl RouterMetrics {
     // PD-specific metrics
     pub fn record_pd_request(route: &str) {
         counter!("vllm_router_pd_requests_total",
-            "route" => route.to_string()
+            "route" => metric_route(route)
         )
         .increment(1);
     }
 
     pub fn record_pd_request_duration(route: &str, duration: Duration) {
         histogram!("vllm_router_pd_request_duration_seconds",
-            "route" => route.to_string()
+            "route" => metric_route(route)
         )
         .record(duration.as_secs_f64());
     }
@@ -1643,6 +1663,61 @@ impl TokenizerMetrics {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn metric_route_matches_only_exact_builtin_paths() {
+        for path in [
+            "/generate",
+            "/inference/v1/generate",
+            "/v1/chat/completions",
+            "/v1/completions",
+            "/v1/embeddings",
+            "/v1/responses",
+            "/rerank",
+            "/v1/rerank",
+        ] {
+            assert_eq!(metric_route(path), path);
+        }
+        assert_eq!(metric_route("/v1/completions/123"), "unmatched");
+    }
+
+    #[test]
+    fn transparent_route_labels_do_not_grow_with_custom_paths() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            for path in ["/jobs/first", "/jobs/second", "/v1/completions"] {
+                RouterMetrics::record_request(path);
+                RouterMetrics::record_request_error(path, "backend_error");
+                RouterMetrics::record_request_duration(path, Duration::ZERO);
+                RouterMetrics::record_retry(path);
+                RouterMetrics::record_retries_exhausted(path);
+                RouterMetrics::record_pd_request(path);
+                RouterMetrics::record_pd_request_duration(path, Duration::ZERO);
+            }
+        });
+        let scrape = recorder.handle().render();
+        assert!(!scrape.contains("/jobs/"), "{scrape}");
+        for family in [
+            "vllm_router_requests_total",
+            "vllm_router_request_errors_total",
+            "vllm_router_request_duration_seconds_count",
+            "vllm_router_retries_total",
+            "vllm_router_retries_exhausted_total",
+            "vllm_router_pd_requests_total",
+            "vllm_router_pd_request_duration_seconds_count",
+        ] {
+            for (route, count) in [("unmatched", 2), ("/v1/completions", 1)] {
+                assert!(
+                    scrape
+                        .lines()
+                        .any(|line| line.starts_with(&format!("{family}{{"))
+                            && line.contains(&format!("route=\"{route}\""))
+                            && line.ends_with(&format!(" {count}"))),
+                    "{family}: {scrape}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn publishes_routing_metric_descriptions_and_buckets() {
