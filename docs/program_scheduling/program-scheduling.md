@@ -440,6 +440,82 @@ unavailable or insufficiently supported return prediction falls back to the
 existing fitted TTL. Output-length prediction remains observational in this
 branch. vLLM PD mode accepts only `off` or `shadow`.
 
+### Return-time utility observations
+
+For a sufficiently supported return prediction, each Program diagnostic may
+include `return_prediction_utility`. It decomposes the existing histogram
+objective at `predicted_ttl_seconds`:
+
+```text
+modeled_cache_benefit_seconds =
+    cache_miss_impact_seconds * return_probability_within_ttl
+modeled_utility_seconds =
+    modeled_cache_benefit_seconds - expected_retention_seconds
+```
+
+For example, suppose 60% of calls return at 0.1s, 20% return at 0.5s, and 20%
+never return. With a modeled miss impact of 0.6s and a configured TTL limit
+of 10s, the predictor selects 0.1s and reports the following estimates.
+
+```json
+{
+  "return_prediction_utility": {
+    "ttl_seconds": 0.1,
+    "effective_ttl_cap_seconds": 0.6,
+    "cache_miss_impact_seconds": 0.6,
+    "return_probability_within_ttl": 0.6,
+    "no_return_probability": 0.2,
+    "expected_retention_seconds": 0.1,
+    "modeled_cache_benefit_seconds": 0.36,
+    "modeled_utility_seconds": 0.26
+  }
+}
+```
+
+`predicted_return_probability` estimates a return within the diagnostic horizon
+given the time already elapsed. It treats the bucket beyond the last boundary
+as unbounded. `return_probability_within_ttl` counts returns by the suggested
+TTL, measured from the start of the gap. It uses the largest observed return
+beyond the last boundary as the upper bound for the entire blended bucket.
+For example, suppose the last boundary is 1s and 99 offline returns exceeded
+it. The seed has no recorded maximum. One online return at 2s supplies that
+maximum. At completion, with both the horizon and suggested TTL at 2s, the
+same prediction reports
+`predicted_return_probability = 0.0` and `return_probability_within_ttl = 1.0`.
+The latter credits all 100 returns based on the single observed maximum.
+With no finite upper bound, overflow pays the full TTL and gets zero hit
+credit. Explicit no-return samples also pay the full TTL.
+
+`effective_ttl_cap_seconds` is the smaller of `max_acting_ttl_seconds` and
+`cache_miss_impact_seconds`. When `ttl_seconds` is zero, a zero cap means only
+zero was allowed. A positive cap means every positive candidate had utility
+less than or equal to zero. Both cases report zero chosen benefit and utility.
+The diagnostics endpoint omits the object when a supported evaluation is
+unavailable.
+
+These are **legacy model terms**, not measured latency savings, physical KV
+survival probabilities, or incremental keep-versus-release benefits. The
+legacy objective prices one second of expected retention as one second of
+cost. No residency, re-admission, criticality, or queue-externality estimate is
+introduced by these observations.
+
+The object describes the **suggested** TTL even in Shadow mode or when an
+explicit request TTL overrides it. It does not assert that the Program was
+retained for that duration. The `return_time_prediction` DEBUG event reports
+`effective_ttl_cap_seconds`, `modeled_return_probability_within_ttl`,
+`modeled_expected_retention_seconds`, `modeled_cache_benefit_seconds`, and
+`modeled_utility_seconds`. `prediction_ttl_applied` records whether the
+predictor supplied the applied TTL. `ttl_armed=true` means completion set a
+deadline. Check `applied_ttl_seconds > 0` as well to identify a positive
+retention window. A zero TTL expires on the scheduler pass at the end of the
+same completion. A completion-time capacity pause has `ttl_armed=false`.
+To measure coverage through the next return, also check for intervening
+capacity pauses or expiration.
+
+No new configuration is needed. Prediction mode `off` does not collect these
+terms, and the existing TTL objective, cost cap, request override precedence,
+admission, and capacity-repair policies remain unchanged.
+
 ## PD Program scheduling
 
 Program-scoped PD scheduling and warm remote KV reuse with automatic TTL are documented in
