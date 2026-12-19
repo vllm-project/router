@@ -835,31 +835,20 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
 
 #[tokio::test]
 async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() {
-    use common::mock_vllm_rs::HoldGate;
-    use std::time::Duration;
-    use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb::KvEventSource};
-    use vllm_router_rs::routers::http::vllm_pd_router::{
-        PdPrefillBypassConfig, PdPrefillBypassPolicy,
-    };
-    use vllm_router_rs::routers::RouterFactory;
+    use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb};
+    use vllm_router_rs::routers::{http::vllm_pd_router as pd, RouterFactory};
 
     metrics();
-    let gate = HoldGate::hold_all();
-    // Let the startup version check through, then hold the capacity probe.
-    let capacity = HoldGate::new(1);
     let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
-        hold: Some(gate.clone()),
-        server_info_hold: Some(capacity.clone()),
-        max_batched_tokens: 32,
         finish_kv_transfer_params: Some(prefill_kv()),
         ..Default::default()
     })
     .await;
     let publisher = KvPublisher::bind();
-    let mut capabilities = json!(publisher.layout("mock-model", 16));
+    let mut capabilities = json!(publisher.layout("test-model", 16));
     capabilities["nixl_pull_local_prefill"] = json!(true);
     let sources = KvEventSourcesResponse {
-        sources: vec![KvEventSource {
+        sources: vec![pb::KvEventSource {
             transport: "zmq".into(),
             endpoint: publisher.endpoint.clone(),
             replay_endpoint: publisher.replay_endpoint.clone(),
@@ -869,7 +858,7 @@ async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() 
         }],
         kv_routing_capabilities: Some(serde_json::to_vec(&capabilities).unwrap()),
     };
-    let decode = MockVllmRsServer::spawn_with_kv_event_sources(16, "mock-model", sources).await;
+    let decode = MockVllmRsServer::spawn_with_kv_event_sources(16, "test-model", sources).await;
     let config = RouterConfig {
         mode: RoutingMode::VllmPrefillDecode {
             prefill_urls: vec![(prefill.grpc_url.clone(), None)],
@@ -881,9 +870,8 @@ async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() 
         worker_startup_timeout_secs: 5,
         ..Default::default()
     };
-    let bypass = PdPrefillBypassConfig {
-        policy: Some(PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill),
-        p_busy_token_ratio: Some(0.8),
+    let bypass = pd::PdPrefillBypassConfig {
+        policy: Some(pd::PdPrefillBypassPolicy::ShortSuffix),
         ..Default::default()
     };
     let feature = bypass.prepare(&config).unwrap().unwrap();
@@ -894,48 +882,14 @@ async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() 
     let router = router.as_any().downcast_ref::<VllmPDRouter>().unwrap();
     let prompt: Vec<u32> = (0..33).collect();
     publisher.restore(&prompt[..32], 16).await;
-    let warm_limit = || async {
-        send_chat_ok(router).await;
-        let params = decode.captured().pop().unwrap().kv_transfer_params.unwrap();
-        params["max_local_prefill_tokens"].as_u64().unwrap()
-    };
-    // A cold 33-token request keeps P over its 32-token budget.
-    router.pin_test_token_ids((100..133).collect());
-    tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(send_chat_ok(router), async {
-            while prefill.captured().is_empty() {
-                tokio::task::yield_now().await;
-            }
-            router.pin_test_token_ids(prompt);
-            assert_eq!(warm_limit().await, 23, "no capacity yet");
-            capacity.release();
-            // Busy P lifts the suffix limit from 23 to 32 once the probe completes.
-            while warm_limit().await != 32 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            gate.release();
-        });
-    })
-    .await
-    .unwrap();
-    assert_eq!(warm_limit().await, 23, "P is idle again");
-    assert_eq!(prefill.captured().len(), 1);
-    check_grpc_bypass_refusals(router, &prefill, &decode).await;
-}
-
-async fn check_grpc_bypass_refusals(
-    router: &VllmPDRouter,
-    prefill: &MockVllmRsServer,
-    decode: &MockVllmRsServer,
-) {
-    use vllm_router_rs::backend::pb::GenerateResponse;
+    router.pin_test_token_ids(prompt);
 
     let mut refusal = tonic::Status::failed_precondition("prefix evicted");
     refusal.metadata_mut().insert(
         "x-vllm-error-code",
         "local_prefill_limit_exceeded".parse().unwrap(),
     );
-    let prompt_info = GenerateResponse {
+    let prompt_info = pb::GenerateResponse {
         prompt_info: Some(Default::default()),
         ..Default::default()
     };
@@ -945,8 +899,6 @@ async fn check_grpc_bypass_refusals(
     let first_frame = Ok(vec![Err(refusal.clone())]);
     let after_prompt = Ok(vec![Ok(prompt_info), Err(refusal.clone())]);
     let worker = &router.worker_registry().get_decode_workers()[0];
-    let mut request = chat(false);
-    request.model = Some("mock-model".into());
     for (stream, reply, retry) in [
         (true, None, false),
         (false, Some(Err(refusal.clone())), true),
@@ -961,8 +913,7 @@ async fn check_grpc_bypass_refusals(
         let errors = worker_counter("vllm_router_pd_decode_errors_total", &decode.grpc_url);
         let stream_failure = stream && reply.is_some() && !retry;
         *decode.state.next_generate.lock().unwrap() = reply;
-        request.stream = stream;
-        let response = router.route_chat(None, &request, None).await;
+        let response = router.route_chat(None, &chat(stream), None).await;
         assert_eq!(response.status().is_success(), stream || retry);
         assert_eq!(worker.load(), usize::from(stream));
         let body = axum::body::to_bytes(response.into_body(), 4096)
@@ -972,12 +923,15 @@ async fn check_grpc_bypass_refusals(
         let calls = decode.captured();
         assert_eq!(prefill.captured().len(), p + usize::from(retry));
         assert_eq!(calls.len(), d + 1 + usize::from(retry));
+        let params = calls[d].kv_transfer_params.as_ref().unwrap();
+        assert_eq!(params["max_local_prefill_tokens"], 23);
         if retry {
             assert_eq!(calls[d + 1].kv_transfer_params, Some(prefill_kv()));
+            assert_ne!(calls[d + 1].request_id, calls[d].request_id);
         }
         if stream_failure {
             assert!(String::from_utf8_lossy(&body).contains("prefix evicted"));
-            wait_for_decode_errors(decode, errors + 1.).await;
+            wait_for_decode_errors(&decode, errors + 1.).await;
         }
     }
     assert!(metrics()

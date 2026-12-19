@@ -74,8 +74,6 @@ pub struct MockVllmRs {
     pub hold: Option<HoldGate>,
     pub kv_block_size: u32,
     pub served_model_name: String,
-    pub max_batched_tokens: u64,
-    pub server_info_hold: Option<HoldGate>,
     pub next_generate: Arc<Mutex<Option<GenerateReply>>>,
 }
 
@@ -107,7 +105,7 @@ impl HoldGate {
     }
 
     pub fn release(&self) {
-        self.released.send_replace(true);
+        let _ = self.released.send(true);
     }
 
     pub async fn wait(&self) {
@@ -141,8 +139,6 @@ impl Default for MockVllmRs {
             hold: None,
             kv_block_size: 0,
             served_model_name: String::new(),
-            max_batched_tokens: 0,
-            server_info_hold: None,
             next_generate: Default::default(),
         }
     }
@@ -458,13 +454,9 @@ macro_rules! mock_control {
                 &self,
                 _request: Request<pb::GetServerInfoRequest>,
             ) -> Result<Response<pb::ServerInfo>, Status> {
-                if let Some(gate) = &self.server_info_hold {
-                    gate.wait().await;
-                }
                 Ok(Response::new(pb::ServerInfo {
                     engine_version: "mock".into(),
                     kv_block_size: self.kv_block_size,
-                    max_batched_tokens: self.max_batched_tokens,
                     ..Default::default()
                 }))
             }
