@@ -117,8 +117,9 @@ class RouterArgs:
     mooncake_store_events: Optional[str] = None
     # Maximum wait for a frame to enter the Rust router's downstream SSE queue.
     sse_forward_stall_timeout_secs: int = 120
-    # Idle worker generation probe interval; appended last to preserve positional slots.
+    # Idle worker generation probe interval; preserve its upstream positional slot.
     worker_canary_interval_secs: int = 0
+    grpc_worker_metrics_port: Optional[int] = None
 
     @staticmethod
     def add_cli_args(
@@ -157,6 +158,12 @@ class RouterArgs:
             nargs="*",
             default=[],
             help="List of worker URLs (e.g., http://worker1:8000 http://worker2:8000)",
+        )
+        parser.add_argument(
+            f"--{prefix}grpc-worker-metrics-port",
+            type=int,
+            default=RouterArgs.grpc_worker_metrics_port,
+            help="Shared HTTP metrics port on gRPC worker hosts; omit to disable scraping",
         )
 
         parser.add_argument(

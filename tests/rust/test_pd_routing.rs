@@ -796,6 +796,7 @@ mod test_pd_routing {
         for (mode, policy) in test_cases {
             let config = RouterConfig {
                 mode,
+                grpc_worker_metrics_port: None,
                 pd_kv_event_sources: Default::default(),
                 pd_worker_pairs: Default::default(),
                 kv_event_strict_recovery: false,

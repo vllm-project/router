@@ -5,14 +5,19 @@
 use super::worker_canary::RetiredTraffic;
 
 use crate::{
+    backend::grpc_connect_uri,
     core::{ConnectionMode, Worker, WorkerType},
     metrics::RouterMetrics,
 };
 use dashmap::DashMap;
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc, RwLock,
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, RwLock, Weak,
+    },
 };
+use url::Url;
 use uuid::Uuid;
 
 /// Unique identifier for a worker
@@ -71,9 +76,9 @@ pub struct WorkerRegistry {
     revision: Arc<AtomicU64>,
     canary: parking_lot::Mutex<Option<RetiredTraffic>>,
 
-    /// Serialize ownership transfers, including concurrent first registration
-    /// and removal/re-registration of the same URL. Load transitions never take it.
-    mutation_lock: parking_lot::Mutex<()>,
+    /// Serialize registration changes and own one load-report token per gRPC
+    /// host. Dropping a token invalidates cached and in-flight reports for that host.
+    mutation_lock: parking_lot::Mutex<HashMap<String, Arc<()>>>,
 }
 
 impl WorkerRegistry {
@@ -88,13 +93,13 @@ impl WorkerRegistry {
             url_to_id: Arc::new(DashMap::new()),
             revision: Arc::new(AtomicU64::new(0)),
             canary: parking_lot::Mutex::new(None),
-            mutation_lock: parking_lot::Mutex::new(()),
+            mutation_lock: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
     /// Register a new worker
     pub fn register(&self, worker: Arc<dyn Worker>) -> WorkerId {
-        let _mutation = self.mutation_lock.lock();
+        let mut mutation = self.mutation_lock.lock();
         let (worker_id, is_new) = if let Some(existing_id) = self.url_to_id.get(worker.url()) {
             // Worker with this URL already exists, update it
             (existing_id.clone(), false)
@@ -111,6 +116,18 @@ impl WorkerRegistry {
         let previous = self.get(&worker_id);
         let worker_type = worker.worker_type();
         let connection_mode = worker.connection_mode();
+        if connection_mode == ConnectionMode::Grpc
+            || previous
+                .as_ref()
+                .is_some_and(|worker| worker.connection_mode() == ConnectionMode::Grpc)
+        {
+            if let Some(host) = grpc_load_address(worker.url())
+                .as_ref()
+                .and_then(Url::host_str)
+            {
+                mutation.remove(host);
+            }
+        }
         let mut replaces_same_type = false;
         let mut replaces_same_connection = false;
 
@@ -237,13 +254,25 @@ impl WorkerRegistry {
 
     /// Remove a worker by ID
     pub fn remove(&self, worker_id: &WorkerId) -> Option<Arc<dyn Worker>> {
-        let _mutation = self.mutation_lock.lock();
-        self.remove_locked(worker_id)
+        let mut mutation = self.mutation_lock.lock();
+        self.remove_locked(worker_id, &mut mutation)
     }
 
     /// Caller must hold mutation_lock throughout the topology change.
-    fn remove_locked(&self, worker_id: &WorkerId) -> Option<Arc<dyn Worker>> {
+    fn remove_locked(
+        &self,
+        worker_id: &WorkerId,
+        load_epochs: &mut HashMap<String, Arc<()>>,
+    ) -> Option<Arc<dyn Worker>> {
         let worker = self.get(worker_id)?;
+        if worker.connection_mode() == ConnectionMode::Grpc {
+            if let Some(host) = grpc_load_address(worker.url())
+                .as_ref()
+                .and_then(Url::host_str)
+            {
+                load_epochs.remove(host);
+            }
+        }
         {
             let entry = self.model_index.get(worker.model_id());
             let mut model_workers = entry
@@ -276,9 +305,9 @@ impl WorkerRegistry {
 
     /// Remove a worker by URL
     pub fn remove_by_url(&self, url: &str) -> Option<Arc<dyn Worker>> {
-        let _mutation = self.mutation_lock.lock();
-        if let Some((_, worker_id)) = self.url_to_id.remove(url) {
-            self.remove_locked(&worker_id)
+        let mut mutation = self.mutation_lock.lock();
+        if let Some(worker_id) = self.url_to_id.get(url).map(|id| id.clone()) {
+            self.remove_locked(&worker_id, &mut mutation)
         } else {
             None
         }
@@ -365,6 +394,26 @@ impl WorkerRegistry {
             .get(connection_mode)
             .map(|ids| ids.iter().filter_map(|id| self.get(id)).collect())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn grpc_load_snapshot(&self) -> Vec<(Arc<dyn Worker>, Url, Weak<()>)> {
+        let mut epochs = self.mutation_lock.lock();
+        self.get_by_connection(&ConnectionMode::Grpc)
+            .into_iter()
+            .filter_map(|worker| {
+                let address = grpc_load_address(worker.url())?;
+                let host = address.host_str()?;
+                let epoch = if let Some(epoch) = epochs.get(host) {
+                    Arc::downgrade(epoch)
+                } else {
+                    let epoch = Arc::new(());
+                    let weak = Arc::downgrade(&epoch);
+                    epochs.insert(host.to_owned(), epoch);
+                    weak
+                };
+                Some((worker, address, epoch))
+            })
+            .collect()
     }
 
     /// Get all workers
@@ -579,6 +628,19 @@ impl WorkerRegistry {
 
         crate::core::HealthChecker::new(handle, shutdown)
     }
+}
+
+fn grpc_load_address(worker_url: &str) -> Option<Url> {
+    let url = Url::parse(&grpc_connect_uri(worker_url).ok()?).ok()?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    Some(url)
 }
 
 impl Default for WorkerRegistry {

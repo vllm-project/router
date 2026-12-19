@@ -10,6 +10,7 @@ use super::{
     RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
 };
 use crate::config::types::PolicyConfig;
+use crate::core::{worker::UNLABELED_WORKER_MODEL_ID, Worker, WorkerType};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -199,6 +200,32 @@ impl PolicyRegistry {
             .unwrap_or_else(|| self.get_default_policy())
     }
 
+    /// Whether any routing policy that can select this worker reads its reported load.
+    pub(crate) fn uses_worker_reported_load(&self, worker: &dyn Worker) -> bool {
+        match worker.worker_type() {
+            WorkerType::Regular => {
+                // Requests without a routing model use the default even for workers
+                // whose model has a different policy.
+                if self.default_policy.name() == "power_of_two" {
+                    return true;
+                }
+                let model_id = worker.model_id();
+                let policies = self.model_policies.read().unwrap();
+                if model_id == UNLABELED_WORKER_MODEL_ID {
+                    policies
+                        .values()
+                        .any(|policy| policy.name() == "power_of_two")
+                } else {
+                    policies
+                        .get(model_id)
+                        .is_some_and(|policy| policy.name() == "power_of_two")
+                }
+            }
+            WorkerType::Prefill { .. } => self.get_prefill_policy().name() == "power_of_two",
+            WorkerType::Decode => self.get_decode_policy().name() == "power_of_two",
+        }
+    }
+
     /// Determine policy for a new model
     fn determine_policy_for_model(
         &self,
@@ -383,6 +410,7 @@ impl std::fmt::Debug for PolicyRegistry {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::core::BasicWorker;
 
     #[test]
     fn test_policy_registry_basic() {
@@ -442,5 +470,59 @@ mod tests {
         // Get default directly
         let default = registry.get_default_policy();
         assert_eq!(default.name(), "round_robin");
+    }
+
+    #[test]
+    fn reported_load_eligibility_follows_regular_model_hints() {
+        let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let unlabeled = BasicWorker::new("http://unlabeled:8000".into(), WorkerType::Regular);
+        let hinted = BasicWorker::new("http://hinted:8000".into(), WorkerType::Regular)
+            .with_labels(HashMap::from([("model_id".into(), "hinted".into())]));
+        let other = BasicWorker::new("http://other:8000".into(), WorkerType::Regular)
+            .with_labels(HashMap::from([("model_id".into(), "other".into())]));
+
+        assert!(!registry.uses_worker_reported_load(&unlabeled));
+        assert!(!registry.uses_worker_reported_load(&hinted));
+        registry.on_worker_added("hinted", Some("power_of_two"));
+        assert!(registry.uses_worker_reported_load(&hinted));
+        assert!(registry.uses_worker_reported_load(&unlabeled));
+        assert!(!registry.uses_worker_reported_load(&other));
+    }
+
+    #[test]
+    fn reported_load_eligibility_includes_model_less_regular_requests() {
+        let registry = PolicyRegistry::new(PolicyConfig::PowerOfTwo {
+            load_check_interval_secs: 1,
+        });
+        let worker = BasicWorker::new("http://worker:8000".into(), WorkerType::Regular)
+            .with_labels(HashMap::from([("model_id".into(), "model".into())]));
+        registry.on_worker_added("model", Some("round_robin"));
+        assert!(registry.uses_worker_reported_load(&worker));
+    }
+
+    #[test]
+    fn reported_load_eligibility_uses_stage_policy_instead_of_model_policy() {
+        let registry = PolicyRegistry::new(PolicyConfig::PowerOfTwo {
+            load_check_interval_secs: 1,
+        });
+        let prefill = BasicWorker::new(
+            "http://prefill:8000".into(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        );
+        let decode = BasicWorker::new("http://decode:8000".into(), WorkerType::Decode);
+        registry.on_worker_added(UNLABELED_WORKER_MODEL_ID, Some("round_robin"));
+        assert!(registry.uses_worker_reported_load(&prefill));
+        assert!(registry.uses_worker_reported_load(&decode));
+
+        registry.set_prefill_policy(Arc::new(RoundRobinPolicy::new()));
+        assert!(!registry.uses_worker_reported_load(&prefill));
+        assert!(registry.uses_worker_reported_load(&decode));
+
+        let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        registry.set_decode_policy(Arc::new(PowerOfTwoPolicy::new()));
+        assert!(!registry.uses_worker_reported_load(&prefill));
+        assert!(registry.uses_worker_reported_load(&decode));
     }
 }
