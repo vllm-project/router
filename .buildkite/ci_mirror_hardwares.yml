@@ -259,6 +259,7 @@ mirror_hardwares:
           - name: hf-cache
             emptyDir: {}
   mi300_2:
+    resource_backend: rocm
     retry: *hardware_retry
     agents:
       queue: router_rocm_mi300_2
@@ -291,6 +292,8 @@ mirror_hardwares:
         - stack=67108864
         propagate-environment: true
   mi300_rdma:
+    required_nodes: 2
+    resource_backend: rocm
     retry: *hardware_retry
     agents:
       queue: router_rocm_mi300_2
