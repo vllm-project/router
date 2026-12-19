@@ -1284,14 +1284,6 @@ mod tests {
             completion,
             false,
         );
-        assert!(response
-            .extensions()
-            .get::<request_metrics::RequiresBodyEof>()
-            .is_none());
-        assert_eq!(
-            response.headers()[header::CONTENT_LENGTH],
-            payload.len().to_string()
-        );
         // Simulate Hyper stopping after Content-Length bytes without polling for None.
         let mut stream = response.into_body().into_data_stream();
         let chunk = stream.next().await.unwrap().unwrap();

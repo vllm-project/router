@@ -2,7 +2,7 @@ use super::completion_route::{prepare_completion_route, reject_full_report, Comp
 use super::program_adapter::{
     prepare_stream_usage_body, settle_grpc_response, ProgramCompletion, SseUsageStripper, StreamEnd,
 };
-use super::request_metrics::{self, Phase, ProducerEvidence, RequiresBodyEof, Stage};
+use super::request_metrics::{self, Phase, ProducerEvidence, Stage};
 use super::response_usage::{observe_json_response, observe_json_stream, observe_unavailable};
 use crate::backend::health::check_grpc_health_within;
 use crate::backend::preprocess::{
@@ -3045,7 +3045,6 @@ impl Router {
             } else {
                 None
             };
-            let requires_eof = completion.is_some();
 
             // Preserve headers for streaming response
             let mut response_headers = header_utils::preserve_response_headers(res.headers());
@@ -3187,9 +3186,6 @@ impl Router {
             if let Some(evidence) = evidence {
                 response.extensions_mut().insert(evidence);
             }
-            if requires_eof {
-                response.extensions_mut().insert(RequiresBodyEof);
-            }
             hold_request_load_with_output_frame(response, load, Some(producer), output_frame)
         } else {
             // For requests without load tracking, just stream
@@ -3213,7 +3209,6 @@ impl Router {
             } else {
                 None
             };
-            let requires_eof = completion.is_some();
 
             // Spawn task to forward stream
             tokio::spawn(async move {
@@ -3264,9 +3259,6 @@ impl Router {
             *response.headers_mut() = response_headers;
             if let Some(evidence) = evidence {
                 response.extensions_mut().insert(evidence);
-            }
-            if requires_eof {
-                response.extensions_mut().insert(RequiresBodyEof);
             }
             response
         }
@@ -4572,7 +4564,6 @@ impl RouterTrait for Router {
                     let evidence = ProducerEvidence::current();
                     let producer_evidence = evidence.clone();
                     let completion = status.is_success().then_some(program_completion).flatten();
-                    let requires_eof = completion.is_some();
                     let stream_end = StreamEnd::for_http_route(path);
                     streaming_producer = Some(tokio::spawn(async move {
                         let mut stream = stream;
@@ -4602,9 +4593,6 @@ impl RouterTrait for Router {
                     }));
                     if let Some(evidence) = evidence {
                         response_builder = response_builder.extension(evidence);
-                    }
-                    if requires_eof {
-                        response_builder = response_builder.extension(RequiresBodyEof);
                     }
                     response_builder
                         .body(Body::from_stream(body_stream))

@@ -20,7 +20,7 @@ use tokio::{
 use tokio_stream::wrappers::ReceiverStream;
 use vllm_router_rs::{
     config::{KvConnector, PolicyConfig, RouterConfig, RoutingMode},
-    metrics::install_prometheus_recorder,
+    metrics::{build_prometheus_recorder, init_metrics},
     middleware::QueuedRequest,
     routers::{RouterFactory, RouterTrait},
     server::{build_app, AppContext, AppState},
@@ -221,15 +221,11 @@ fn sample(scrape: &str, suffix: &str, labels: &[(&str, &str)]) -> f64 {
 struct Metrics(PrometheusHandle);
 
 impl Metrics {
-    fn start() -> Self {
-        Self(install_prometheus_recorder())
-    }
-
     fn scrape(&self) -> String {
         self.0.render()
     }
 
-    async fn wait(&self, cond: impl Fn(&str) -> bool) {
+    async fn wait(&self, what: &str, cond: impl Fn(&str) -> bool) {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if cond(&self.scrape()) {
@@ -239,15 +235,15 @@ impl Metrics {
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
     }
 }
 
-async fn expect_cancel(metrics: &Metrics, stage: &str, stage_total: f64, all: f64) {
+async fn expect_cancel(metrics: &Metrics, stage: &str, all: f64) {
     metrics
-        .wait(|scrape| {
+        .wait(&format!("{stage} cancellation"), |scrape| {
             sample(scrape, "active_requests", &[]) == 0.
-                && sample(scrape, "requests_cancelled_total", &[("stage", stage)]) == stage_total
+                && sample(scrape, "requests_cancelled_total", &[("stage", stage)]) == 1.
         })
         .await;
     let scrape = metrics.scrape();
@@ -359,7 +355,7 @@ async fn ordinary(metrics: &Metrics) {
     );
     let _tx = stream_reply(worker.call().await);
     drop(request.await.unwrap());
-    expect_cancel(metrics, "streaming", 1., 1.).await;
+    expect_cancel(metrics, "streaming", 1.).await;
 }
 
 async fn chat_and_responses(metrics: &Metrics) {
@@ -478,7 +474,7 @@ async fn queue_and_routing_cancellation(metrics: &Metrics) {
     let _queued = pending.recv().await.unwrap();
     request.abort();
     let _ = request.await;
-    expect_cancel(metrics, "queued", 1., 2.).await;
+    expect_cancel(metrics, "queued", 1.).await;
 
     // Cache-aware render RPC holds routing open before worker dispatch.
     let routing_router = router(
@@ -507,7 +503,7 @@ async fn queue_and_routing_cancellation(metrics: &Metrics) {
     );
     request.abort();
     let _ = request.await;
-    expect_cancel(metrics, "routing", 1., 3.).await;
+    expect_cancel(metrics, "routing", 2.).await;
 }
 
 fn completion_reply() -> Response {
@@ -518,6 +514,7 @@ fn completion_reply() -> Response {
 fn prefill_reply() -> Response {
     Json(json!({
         "choices":[{"text":"p"}],
+        "status":"completed",
         "kv_transfer_params":{
             "transfer_mode":"push","do_remote_prefill":true,
             "remote_engine_id":"mock-P","remote_host":"127.0.0.1","remote_port":1234,"tp_size":1
@@ -613,7 +610,7 @@ async fn pd(metrics: &Metrics) {
     assert_eq!(sample(&scrape, "pd_handoff_total", &[("result", "ok")]), 2.);
     assert_eq!(
         sample(&scrape, "ttft_seconds_count", &[("route", COMPLETIONS)]),
-        2.
+        1.
     );
     assert_eq!(sample(&scrape, "stage_requests", &[]), 0.);
 
@@ -622,21 +619,21 @@ async fn pd(metrics: &Metrics) {
     let (_p, _d) = tokio::join!(prefill.call(), decode.call());
     request.abort();
     let _ = request.await;
-    expect_cancel(metrics, "prefill", 1., 4.).await;
+    expect_cancel(metrics, "prefill", 1.).await;
 
     // Cancellation after P completes attributes to `decode`.
     let request = post(&router, COMPLETIONS, request_body());
     let (p, _d) = tokio::join!(prefill.call(), decode.call());
     p.respond.send(prefill_reply()).unwrap();
     metrics
-        .wait(|scrape| {
+        .wait("decode after prefill", |scrape| {
             sample(scrape, "stage_requests", &[("stage", "prefill_dispatch")]) == 0.
                 && sample(scrape, "stage_requests", &[("stage", "decode_dispatch")]) == 1.
         })
         .await;
     request.abort();
     let _ = request.await;
-    expect_cancel(metrics, "decode", 1., 5.).await;
+    expect_cancel(metrics, "decode", 2.).await;
 
     // Native /generate P/D route settles clean non-empty responses as handoff `ok`.
     let before_gen = metrics.scrape();
@@ -682,7 +679,7 @@ async fn pd(metrics: &Metrics) {
             sample(&scrape, "pd_handoff_total", &[("result", result)]),
             1.
         );
-        assert_eq!(sample(&scrape, "requests_cancelled_total", &[]), 5.);
+        assert_eq!(sample(&scrape, "requests_cancelled_total", &[]), 2.);
         assert_eq!(sample(&scrape, "active_requests", &[]), 0.);
     }
 
@@ -690,8 +687,25 @@ async fn pd(metrics: &Metrics) {
     let chat =
         json!({"model":"test-model","messages":[{"role":"user","content":"hi"}],"stream":false});
     let usage = json!({"prompt_tokens":6,"completion_tokens":2});
-    for (path, body) in [(COMPLETIONS, request_body()), (CHAT, chat)] {
-        for reply in [json!({"usage":usage}), json!({"choices":{},"usage":usage})] {
+    let responses = json!({"model":"test-model","input":"hi","stream":false});
+    for (path, body) in [
+        (RESPONSES, responses),
+        (COMPLETIONS, request_body()),
+        (CHAT, chat),
+    ] {
+        let replies = if path == RESPONSES {
+            vec![
+                json!({}),
+                json!({"usage":{"input_tokens":6,"output_tokens":2}}),
+            ]
+        } else {
+            vec![
+                json!({"usage":usage}),
+                json!({"choices":{},"usage":usage}),
+                json!({"choices":[],"usage":usage}),
+            ]
+        };
+        for reply in replies {
             let before = metrics.scrape();
             let request = post(&router, path, body.clone());
             let (p, d) = tokio::join!(prefill.call(), decode.call());
@@ -747,11 +761,9 @@ async fn program_queue_pauses_route_stage(metrics: &Metrics) {
     prefill.call().await.respond.send(prefill_reply()).unwrap();
     let first_decode = decode.call().await;
 
-    let before = metrics.scrape();
-    let queued_before = sample(&before, "requests_cancelled_total", &[("stage", "queued")]);
     let second = post(&router, COMPLETIONS, body("queued-program"));
     metrics
-        .wait(|s| {
+        .wait("second program to queue", |s| {
             sample(s, "active_requests", &[]) == 2.
                 && sample(s, "stage_requests", &[("stage", "route")]) == 0.
         })
@@ -760,10 +772,9 @@ async fn program_queue_pauses_route_stage(metrics: &Metrics) {
     second.abort();
     let _ = second.await;
     metrics
-        .wait(|s| {
+        .wait("queued program cancellation", |s| {
             sample(s, "active_requests", &[]) == 1.
-                && sample(s, "requests_cancelled_total", &[("stage", "queued")])
-                    == queued_before + 1.
+                && sample(s, "requests_cancelled_total", &[("stage", "queued")]) == 1.
         })
         .await;
 
@@ -841,7 +852,6 @@ async fn igw_http_with_unrelated_grpc_worker(metrics: &Metrics) {
             .unwrap();
     }
 
-    let before = metrics.scrape();
     let pending = post(
         &app,
         RESPONSES,
@@ -872,8 +882,7 @@ async fn igw_http_with_unrelated_grpc_worker(metrics: &Metrics) {
         .unwrap();
     let after = metrics.scrape();
     assert_eq!(
-        sample(&after, "input_tokens_count", &[("route", RESPONSES)])
-            - sample(&before, "input_tokens_count", &[("route", RESPONSES)]),
+        sample(&after, "input_tokens_count", &[("route", RESPONSES)]),
         1.
     );
     assert_eq!(sample(&after, "active_requests", &[]), 0.);
@@ -906,17 +915,44 @@ async fn igw_http_with_unrelated_grpc_worker(metrics: &Metrics) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn scrape_http_inference_metrics() {
-    tokio::time::timeout(Duration::from_secs(60), async {
-        let metrics = Metrics::start();
-        ordinary(&metrics).await;
-        queue_and_routing_cancellation(&metrics).await;
-        pd(&metrics).await;
-        chat_and_responses(&metrics).await;
-        program_queue_pauses_route_stage(&metrics).await;
-        igw_http_with_unrelated_grpc_worker(&metrics).await;
-    })
-    .await
-    .unwrap();
+// Tokio's current-thread runtime keeps the router and its workers on the
+// same thread as the test's local recorder.
+async fn run_scenario(scenario: impl AsyncFnOnce(&Metrics)) {
+    let recorder = build_prometheus_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    init_metrics();
+    let metrics = Metrics(recorder.handle());
+    tokio::time::timeout(Duration::from_secs(20), scenario(&metrics))
+        .await
+        .expect("HTTP metrics scenario timed out");
+}
+
+#[tokio::test]
+async fn completion_stream_retry_and_disconnect() {
+    run_scenario(ordinary).await;
+}
+
+#[tokio::test]
+async fn chat_and_responses_ttft_and_usage() {
+    run_scenario(chat_and_responses).await;
+}
+
+#[tokio::test]
+async fn cancellation_before_dispatch() {
+    run_scenario(queue_and_routing_cancellation).await;
+}
+
+#[tokio::test]
+async fn pd_stages_and_handoff_outcomes() {
+    run_scenario(pd).await;
+}
+
+#[tokio::test]
+async fn program_admission_excludes_queue_time_from_routing() {
+    run_scenario(program_queue_pauses_route_stage).await;
+}
+
+#[tokio::test]
+async fn mixed_igw_pool_measures_only_http() {
+    run_scenario(igw_http_with_unrelated_grpc_worker).await;
 }

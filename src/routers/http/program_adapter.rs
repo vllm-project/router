@@ -236,7 +236,9 @@ pub(super) fn prepare_stream_usage_body<T: serde::Serialize>(
 ///
 /// The Router injects `stream_options.include_usage` upstream for exact token
 /// facts, but a client that did not request usage must not receive that chunk.
-/// Lines are buffered across chunk boundaries; other bytes pass through.
+/// ProgramUsageAccumulator merges partial usage across events for scheduling.
+/// Metrics need the final usage-only event, which the outgoing observer never
+/// sees when this filter removes it.
 #[derive(Debug, Default)]
 pub(super) struct SseUsageStripper {
     pending: Vec<u8>,

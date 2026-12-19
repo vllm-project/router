@@ -101,7 +101,7 @@ impl Observer {
                     .filter(|value| {
                         let choices = choices(value);
                         value.is_object()
-                            && (route == "/v1/responses" || choices.is_some())
+                            && (route == "/v1/responses" || choices.is_some_and(|c| !c.is_empty()))
                             && !is_error(value)
                             && !bad_response_status(route, value)
                             && !has_aborted_choice(route, choices)
@@ -169,9 +169,10 @@ fn reached_output_cap(route: &str, response: &Value) -> bool {
 
 pub(super) fn bad_response_status(route: &str, value: &Value) -> bool {
     match value.get("status").and_then(Value::as_str) {
+        Some("completed" | "queued" | "in_progress") => false,
         Some("failed" | "cancelled") => true,
         Some("incomplete") => !reached_output_cap(route, value),
-        _ => false,
+        _ => route == "/v1/responses",
     }
 }
 
@@ -454,6 +455,9 @@ mod tests {
             (Some(Value::Null), false, false),
             (Some(json!("not an object")), false, false),
             (Some(json!([])), false, false),
+            (Some(json!({})), false, false),
+            (Some(json!({"usage":{"output_tokens":1}})), false, false),
+            (Some(valid("unknown")), false, false),
             (Some(valid("queued")), false, false),
             (Some(valid("in_progress")), false, false),
             (Some(valid("completed")), true, true),
@@ -492,6 +496,10 @@ mod tests {
         let mut no_usage = capped.clone();
         no_usage["usage"] = Value::Null;
         for (kind, response, trailing_error, outcome, usage) in [
+            (None, &json!({}), false, false, false),
+            (None, &json!({"status":null}), false, false, false),
+            (None, &json!({"status":"unknown"}), false, false, false),
+            (None, &json!({"status":"completed"}), false, true, false),
             (None, &capped, false, true, true),
             (None, &error, false, false, false),
             (None, &no_reason, false, false, false),
@@ -516,6 +524,14 @@ mod tests {
         for status in ["queued", "in_progress"] {
             let response = json!({"status":status,"usage":{"input_tokens":4,"output_tokens":2}});
             assert_observation(RESPONSES, false, &[response.to_string()], None, false);
+        }
+    }
+
+    #[test]
+    fn empty_choices_are_not_a_buffered_completion() {
+        for route in [CHAT, COMPLETIONS] {
+            let body = json!({"choices":[], "usage":{"prompt_tokens":4,"completion_tokens":2}});
+            assert_observation(route, false, &[body.to_string()], Some(false), false);
         }
     }
 

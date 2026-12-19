@@ -631,14 +631,9 @@ pub fn start_prometheus(config: PrometheusConfig) {
     init_metrics();
 }
 
-/// Install an in-process Prometheus recorder with the router's standard
-/// histogram buckets and metric descriptions.
-pub fn install_prometheus_recorder() -> metrics_exporter_prometheus::PrometheusHandle {
-    let handle = configure_prometheus_buckets(PrometheusBuilder::new())
-        .install_recorder()
-        .expect("failed to install Prometheus recorder");
-    init_metrics();
-    handle
+/// Build a recorder with the same histogram buckets as the HTTP exporter.
+pub fn build_prometheus_recorder() -> metrics_exporter_prometheus::PrometheusRecorder {
+    configure_prometheus_buckets(PrometheusBuilder::new()).build_recorder()
 }
 
 fn set_http_inference_buckets(mut builder: PrometheusBuilder) -> PrometheusBuilder {

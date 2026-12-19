@@ -956,7 +956,7 @@ pub fn build_app_with_wasm_middleware(
             middleware::concurrency_limit_middleware,
         ))
         .route_layer(axum::middleware::from_fn_with_state(
-            crate::routers::http::request_metrics::MiddlewareState::new(app_state.clone()),
+            crate::routers::http::request_metrics::MiddlewareState::new(app_state.context.clone()),
             crate::routers::http::request_metrics::middleware,
         ));
 

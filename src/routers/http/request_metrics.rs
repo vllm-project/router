@@ -4,7 +4,7 @@ use std::{
     future::{poll_fn, Future},
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
     task::{Context, Poll},
@@ -21,7 +21,11 @@ use http_body::{Body as HttpBody, Frame, SizeHint};
 use metrics::{counter, gauge, histogram, Gauge};
 use parking_lot::Mutex;
 
-use crate::{config::types::RoutingMode, core::Worker, server::AppState};
+use crate::{
+    config::types::RoutingMode,
+    core::{ConnectionMode, Worker},
+    server::AppContext,
+};
 
 use super::response_metrics::{Observer, Usage};
 
@@ -469,41 +473,32 @@ pub(super) fn disable() {
     });
 }
 
-/// Shared state for [`middleware`] that caches the dynamic-pool all-gRPC check
-/// against [`crate::core::WorkerRegistry::revision`] to avoid per-request
-/// snapshot allocations on the hot path.
 pub(crate) struct MiddlewareState {
-    app: Arc<AppState>,
-    /// `0` = uninitialized; otherwise `((revision + 1) << 1) | all_grpc as u64`.
-    all_grpc_cache: AtomicU64,
+    context: Arc<AppContext>,
+    // Avoid rebuilding connection snapshots on every request to a dynamic pool.
+    all_grpc_cache: Mutex<Option<(u64, bool)>>,
 }
 
 impl MiddlewareState {
-    pub(crate) fn new(app: Arc<AppState>) -> Arc<Self> {
+    pub(crate) fn new(context: Arc<AppContext>) -> Arc<Self> {
         Arc::new(Self {
-            app,
-            all_grpc_cache: AtomicU64::new(0),
+            context,
+            all_grpc_cache: Mutex::new(None),
         })
     }
 
     fn is_all_grpc(&self) -> bool {
-        let registry = &self.app.context.worker_registry;
+        let registry = &self.context.worker_registry;
         let revision = registry.revision();
-        let cacheable = revision < (u64::MAX >> 1);
-        let expected_tag = revision.wrapping_add(1) << 1;
-        if cacheable {
-            let cached = self.all_grpc_cache.load(Ordering::Acquire);
-            if cached != 0 && (cached & !1) == expected_tag {
-                return (cached & 1) == 1;
+        if let Some((cached_revision, all_grpc)) = *self.all_grpc_cache.lock() {
+            if revision == cached_revision {
+                return all_grpc;
             }
         }
-        use crate::core::ConnectionMode;
         let all_grpc = registry.get_by_connection(&ConnectionMode::Http).is_empty()
             && !registry.get_by_connection(&ConnectionMode::Grpc).is_empty();
-        // Only cache a consistent snapshot if topology did not change mid-check.
-        if cacheable && registry.revision() == revision {
-            self.all_grpc_cache
-                .store(expected_tag | u64::from(all_grpc), Ordering::Release);
+        if registry.revision() == revision {
+            *self.all_grpc_cache.lock() = Some((revision, all_grpc));
         }
         all_grpc
     }
@@ -526,7 +521,7 @@ fn enabled(state: &MiddlewareState, request: &Request) -> bool {
         return false;
     }
 
-    let config = &state.app.context.router_config;
+    let config = &state.context.router_config;
     if config.epd.is_some() {
         return false;
     }
@@ -1309,62 +1304,30 @@ mod tests {
         });
     }
 
-    #[test]
-    fn middleware_state_caches_all_grpc_by_registry_revision() {
-        use crate::{
-            config::RouterConfig,
-            core::{BasicWorker, ConnectionMode, WorkerType},
-            routers::RouterFactory,
-            server::AppContext,
-        };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let cfg = RouterConfig {
-                mode: RoutingMode::Regular {
-                    worker_urls: vec![],
-                },
-                ..Default::default()
-            };
-            let context =
-                Arc::new(AppContext::new(cfg, reqwest::Client::new(), 64, None, vec![]).unwrap());
-            let router: Arc<dyn crate::routers::RouterTrait> =
-                Arc::from(RouterFactory::create_router(&context).await.unwrap());
-            let app_state = Arc::new(AppState {
-                router,
-                context: context.clone(),
-                concurrency_queue_tx: None,
-                router_manager: None,
-            });
-            let state = MiddlewareState::new(app_state);
-            assert!(!state.is_all_grpc());
-            let cached_empty = state.all_grpc_cache.load(Ordering::Acquire);
-            assert_ne!(cached_empty, 0);
+    #[tokio::test]
+    async fn all_grpc_check_tracks_worker_changes() {
+        use crate::core::{BasicWorker, WorkerType};
 
-            let grpc_id =
-                context
-                    .worker_registry
-                    .register(Arc::new(BasicWorker::with_connection_mode(
-                        "grpc://127.0.0.1:50051".into(),
-                        WorkerType::Regular,
-                        ConnectionMode::Grpc,
-                    )));
-            assert!(state.is_all_grpc());
-            assert_ne!(state.all_grpc_cache.load(Ordering::Acquire), cached_empty);
+        let context =
+            AppContext::new(Default::default(), reqwest::Client::new(), 64, None, vec![]).unwrap();
+        let state = MiddlewareState::new(Arc::new(context));
+        let registry = &state.context.worker_registry;
+        assert!(!state.is_all_grpc());
 
-            let http_id = context.worker_registry.register(Arc::new(BasicWorker::new(
-                "http://127.0.0.1:8000".into(),
-                WorkerType::Regular,
-            )));
-            assert!(!state.is_all_grpc());
-
-            context.worker_registry.remove(&http_id);
-            assert!(state.is_all_grpc());
-
-            context.worker_registry.remove(&grpc_id);
-            assert!(!state.is_all_grpc());
-        });
+        let grpc = registry.register(Arc::new(BasicWorker::with_connection_mode(
+            "grpc://127.0.0.1:50051".into(),
+            WorkerType::Regular,
+            ConnectionMode::Grpc,
+        )));
+        assert!(state.is_all_grpc());
+        let http = registry.register(Arc::new(BasicWorker::new(
+            "http://127.0.0.1:8000".into(),
+            WorkerType::Regular,
+        )));
+        assert!(!state.is_all_grpc());
+        registry.remove(&http);
+        assert!(state.is_all_grpc());
+        registry.remove(&grpc);
+        assert!(!state.is_all_grpc());
     }
 }
