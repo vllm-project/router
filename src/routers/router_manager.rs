@@ -4,7 +4,7 @@
 //! - Single Router Mode (enable_igw=false): Router owns workers directly
 //! - Multi-Router Mode (enable_igw=true): RouterManager coordinates everything
 
-use crate::config::RouterConfig;
+use crate::config::{RouterConfig, RoutingMode};
 use crate::core::{CircuitBreakerConfig, Worker, WorkerFactory, WorkerRegistry, WorkerType};
 use crate::policies::kv_aware_ops;
 use crate::protocols::spec::{
@@ -208,6 +208,49 @@ impl RouterManager {
         // Build labels from configuration
         let mut labels = config.labels.clone();
 
+        let is_decode = config.worker_type.as_deref() == Some("decode");
+        {
+            let policy_hint = labels.get("policy").map(String::as_str);
+            let decode_uses_smetric = is_decode
+                && (policy_hint == Some("smetric")
+                    || self.policy_registry.get_decode_policy().name() == "smetric");
+            let unknown_decode_hint = is_decode
+                && self.config.policy.is_smetric()
+                && !decode_uses_smetric
+                && policy_hint.is_some_and(|hint| {
+                    !hint.is_empty()
+                        && crate::policies::PolicyFactory::create_by_name(hint)
+                            .is_none_or(|p| p.name() == "smetric")
+                });
+            if policy_hint == Some("smetric") || decode_uses_smetric || unknown_decode_hint {
+                let reason = if matches!(self.config.mode, RoutingMode::OpenAI { .. }) {
+                    Some("SMetric is not supported in OpenAI backend mode")
+                } else if self.config.program_scheduling.is_some() {
+                    Some("SMetric cannot be combined with --enable-program-scheduling")
+                } else if unknown_decode_hint {
+                    Some("Unknown decode policy; select a valid non-SMetric decode policy")
+                } else if is_decode {
+                    Some("SMetric is a prefill policy; select another decode policy")
+                } else if matches!(
+                    &self.config.mode,
+                    RoutingMode::VllmPrefillDecode {
+                        discovery_address: Some(_),
+                        ..
+                    }
+                ) {
+                    Some("SMetric requires persistent workers; vLLM ZMQ discovery recreates workers per request")
+                } else {
+                    None
+                };
+                if let Some(error) = reason {
+                    return Err(WorkerErrorResponse {
+                        error: error.to_string(),
+                        code: "INVALID_POLICY".into(),
+                    });
+                }
+            }
+        }
+
         // Discover the model through the backend's standard model API if the
         // caller did not provide it.
         let model_id = if let Some(model_id) = config.model_id {
@@ -278,14 +321,22 @@ impl RouterManager {
             ),
         };
 
-        // Register worker
+        // Register worker before retiring any replaced entry at the same URL
+        // so the model's worker count never drops to zero transiently and its
+        // per-model policy is preserved across same-model replacement.
         let worker_arc: Arc<dyn Worker> = Arc::from(worker);
-        let worker_id = self.worker_registry.register(worker_arc.clone());
+        let (worker_id, replaced) = self.worker_registry.register_replacing(worker_arc.clone());
 
-        // Notify PolicyRegistry about the new worker
-        // Extract policy hint from labels if provided
-        let policy_hint = labels.get("policy").map(|s| s.as_str());
+        // Avoid letting a decode-only policy hint override http-regular's per-model policy.
+        let policy_hint = if is_decode && self.config.policy.is_smetric() {
+            None
+        } else {
+            labels.get("policy").map(String::as_str)
+        };
         let policy = self.policy_registry.on_worker_added(&model_id, policy_hint);
+        if let Some(prev) = replaced {
+            self.policy_registry.notify_worker_removed(&prev);
+        }
         if worker_arc.worker_type() == WorkerType::Regular {
             let regular = self
                 .routers
@@ -371,7 +422,7 @@ impl RouterManager {
                     );
                 }
             }
-            self.policy_registry.on_worker_removed(worker.model_id());
+            self.policy_registry.notify_worker_removed(&worker);
             info!(
                 "Removed worker with URL {} for model {}",
                 url,
@@ -940,6 +991,7 @@ impl RouterTrait for RouterManager {
             (StatusCode::SERVICE_UNAVAILABLE, "No routers configured").into_response()
         } else {
             // TODO: Actually flush cache on all routers
+            self.policy_registry.notify_cache_flushed();
             (StatusCode::OK, "Cache flush requested").into_response()
         }
     }
@@ -1160,5 +1212,193 @@ mod tests {
             get_models_json(&manager).await,
             serde_json::json!({"object": "list", "data": []})
         );
+    }
+
+    fn test_manager(config: RouterConfig) -> (RouterManager, Arc<crate::policies::PolicyRegistry>) {
+        let policies = Arc::new(crate::policies::PolicyRegistry::new(config.policy.clone()));
+        let manager = RouterManager::new(
+            config,
+            reqwest::Client::new(),
+            Arc::new(WorkerRegistry::new()),
+            policies.clone(),
+        );
+        (manager, policies)
+    }
+
+    fn worker_req(
+        url: &str,
+        model: &str,
+        worker_type: Option<&str>,
+        policy: Option<&str>,
+    ) -> WorkerConfigRequest {
+        WorkerConfigRequest {
+            url: url.to_string(),
+            model_id: Some(model.to_string()),
+            worker_type: worker_type.map(str::to_string),
+            priority: None,
+            cost: None,
+            labels: policy
+                .map(|p| HashMap::from([("policy".to_string(), p.to_string())]))
+                .unwrap_or_default(),
+            bootstrap_port: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn add_worker_validates_smetric_and_decode_policy_hints() {
+        let smetric_cfg = || PolicyConfig::SMetric {
+            config: Box::new(crate::config::SMetricConfig::default()),
+        };
+        let rr_cfg = |mode| RouterConfig::new(mode, PolicyConfig::RoundRobin);
+
+        // Incompatible modes/features reject explicit smetric hint.
+        let mut with_program = rr_cfg(RoutingMode::Regular {
+            worker_urls: vec![],
+        });
+        with_program.program_scheduling = Some(crate::config::ProgramSchedulingConfig::default());
+        for (cfg, worker_type, expected) in [
+            (
+                rr_cfg(RoutingMode::OpenAI {
+                    worker_urls: vec!["http://openai:8000".into()],
+                }),
+                None,
+                "OpenAI",
+            ),
+            (with_program, None, "--enable-program-scheduling"),
+            (
+                rr_cfg(RoutingMode::Regular {
+                    worker_urls: vec![],
+                }),
+                Some("decode"),
+                "decode",
+            ),
+            (
+                rr_cfg(RoutingMode::VllmPrefillDecode {
+                    prefill_urls: vec![],
+                    decode_urls: vec![],
+                    prefill_policy: None,
+                    decode_policy: None,
+                    discovery_address: Some("0.0.0.0:30001".into()),
+                }),
+                Some("prefill"),
+                "discovery",
+            ),
+        ] {
+            let (manager, _) = test_manager(cfg);
+            let err = manager
+                .add_worker(worker_req(
+                    "http://w:8000",
+                    "m",
+                    worker_type,
+                    Some("smetric"),
+                ))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "INVALID_POLICY");
+            assert!(err.error.contains(expected), "{err:?}");
+        }
+
+        // Default SMetric: decode fails while decode_policy is SMetric.
+        let (manager, policies) = test_manager(RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec![],
+            },
+            smetric_cfg(),
+        ));
+        for hint in [None, Some("round_robin")] {
+            let err = manager
+                .add_worker(worker_req("http://d:8000", "model-a", Some("decode"), hint))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "INVALID_POLICY");
+            assert!(err.error.contains("decode"), "{err:?}");
+        }
+
+        // Once decode_policy is RoundRobin (IGW), empty labels and known hints succeed,
+        // smetric/unknown hints fail, and decode hints must not poison model_policies.
+        policies.set_decode_policy(Arc::new(crate::policies::RoundRobinPolicy::new()));
+        for bad_hint in [Some("smetric"), Some("bogus")] {
+            let err = manager
+                .add_worker(worker_req(
+                    "http://d:8000",
+                    "model-a",
+                    Some("decode"),
+                    bad_hint,
+                ))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "INVALID_POLICY");
+            assert!(err.error.contains("decode"), "{err:?}");
+        }
+        manager
+            .add_worker(worker_req("http://d:8000", "model-a", Some("decode"), None))
+            .await
+            .unwrap();
+        manager
+            .add_worker(worker_req(
+                "http://d:8001",
+                "model-b",
+                Some("decode"),
+                Some("round_robin"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(policies.get_policy("model-b").unwrap().name(), "smetric");
+
+        // Regular mode accepts explicit smetric hint.
+        let (manager, policies) = test_manager(rr_cfg(RoutingMode::Regular {
+            worker_urls: vec![],
+        }));
+        manager
+            .add_worker(worker_req(
+                "http://w:8000",
+                "model-a",
+                None,
+                Some("smetric"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(policies.get_policy("model-a").unwrap().name(), "smetric");
+    }
+
+    #[tokio::test]
+    async fn add_worker_replaces_same_url_and_preserves_custom_model_policy() {
+        let (manager, policies) = test_manager(RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec![],
+            },
+            PolicyConfig::RoundRobin,
+        ));
+        manager
+            .add_worker(worker_req(
+                "http://w:8000",
+                "model-a",
+                None,
+                Some("cache_aware"),
+            ))
+            .await
+            .unwrap();
+        let original = policies.get_policy("model-a").unwrap();
+        assert_eq!(original.name(), "cache_aware");
+
+        // Sole-worker same-URL replacement keeps count=1 and preserves custom policy Arc.
+        manager
+            .add_worker(worker_req("http://w:8000", "model-a", None, None))
+            .await
+            .unwrap();
+        assert_eq!(policies.get_worker_counts().get("model-a"), Some(&1));
+        assert!(Arc::ptr_eq(
+            &original,
+            &policies.get_policy("model-a").unwrap()
+        ));
+
+        // Re-registering the same URL under a new model cleans up the old model's policy.
+        manager
+            .add_worker(worker_req("http://w:8000", "model-b", None, None))
+            .await
+            .unwrap();
+        assert_eq!(policies.get_worker_counts().get("model-a"), None);
+        assert!(policies.get_policy("model-a").is_none());
+        assert_eq!(policies.get_worker_counts().get("model-b"), Some(&1));
     }
 }

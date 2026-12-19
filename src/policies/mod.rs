@@ -20,6 +20,7 @@ mod random;
 mod registry;
 mod rendezvous_hash;
 mod round_robin;
+mod smetric;
 mod sticky_least_loaded;
 
 pub(crate) use cache_aware::cache_aware_policy;
@@ -49,6 +50,7 @@ pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use rendezvous_hash::RendezvousHashPolicy;
 pub use round_robin::RoundRobinPolicy;
+pub use smetric::{SMetricConfig, SMetricPolicy};
 pub use sticky_least_loaded::StickyLeastLoadedPolicy;
 
 /// HTTP headers passed to policies for routing decisions
@@ -64,11 +66,73 @@ pub struct SelectionContext {
     lock: parking_lot::Mutex<()>,
 }
 
+/// Borrowed request metadata passed to lifecycle-aware routing policies.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PolicyRequestInput<'a> {
+    pub route: &'a str,
+    pub body_json: Option<&'a serde_json::Value>,
+    pub headers: Option<&'a http::HeaderMap>,
+    pub loads: Option<&'a [usize]>,
+    pub colocated: bool,
+    pub is_streaming: bool,
+}
+
+/// Opaque per-request lifecycle guard owned by a routing policy.
+///
+/// The mainline router forwards transport-level lifecycle events without
+/// knowing the policy's internal state model. Dropping the guard before
+/// completion releases any in-flight policy reservation (e.g. on retry,
+/// disconnect, or upstream error).
+pub trait PolicyRequestGuard: Send + Sync + Debug {
+    /// Observe a raw HTTP SSE stream chunk from an upstream worker.
+    fn on_stream_chunk(&self, _chunk: &[u8]) {}
+
+    /// Signal that the worker produced its first generated output (e.g. gRPC
+    /// output frame or validated P/D prefill completion receipt).
+    fn on_first_output(&self) {}
+
+    /// Signal that a non-streaming request is about to await its full response.
+    fn on_non_streaming_dispatch(&self) {}
+
+    /// Signal that the request completed (`success = true` on 2xx completion or
+    /// clean stream EOF; `false` discards any deferred state commit).
+    fn on_complete(&self, _success: bool) {}
+}
+
 /// Core trait for load balancing policies
 ///
 /// This trait provides a unified interface for implementing routing algorithms
 /// that can work with both regular single-worker selection and PD dual-worker selection.
 pub trait LoadBalancingPolicy: Send + Sync + Debug {
+    /// Notify stateful policies when a worker is removed from the pool.
+    fn on_worker_removed(&self, _worker: &Arc<dyn Worker>) {}
+
+    /// Notify stateful policies when worker KV caches are flushed (e.g. `POST /flush_cache`).
+    fn on_cache_flushed(&self) {}
+
+    /// Whether this policy uses request-scoped lifecycle tracking via
+    /// [`Self::select_worker_with_lifecycle`].
+    fn uses_request_lifecycle(&self) -> bool {
+        false
+    }
+
+    /// Whether to serialize `typed_req` into `PolicyRequestInput::body_json` for `route`.
+    fn wants_lifecycle_body(&self, _route: &str, _typed_req: &dyn std::any::Any) -> bool {
+        true
+    }
+
+    /// Select a worker using borrowed request inputs and return an optional
+    /// opaque policy-owned lifecycle guard.
+    fn select_worker_with_lifecycle(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        request_text: Option<&str>,
+        headers: Option<&RequestHeaders>,
+        _input: &PolicyRequestInput<'_>,
+    ) -> Option<(usize, Option<Arc<dyn PolicyRequestGuard>>)> {
+        self.select_worker_with_headers(workers, request_text, headers)
+            .map(|idx| (idx, None))
+    }
     /// Select a single worker from the available workers
     ///
     /// This is used for regular routing mode where requests go to a single worker.

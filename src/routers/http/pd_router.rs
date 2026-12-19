@@ -13,7 +13,10 @@ use crate::core::{
     Worker, WorkerRegistry, WorkerResult, WorkerType,
 };
 use crate::policies::WorkerTokenInputs;
-use crate::policies::{cache_aware_policy, kv_aware_ops, LoadBalancingPolicy, PolicyRegistry};
+use crate::policies::{
+    cache_aware_policy, kv_aware_ops, LoadBalancingPolicy, PolicyRegistry, PolicyRequestGuard,
+    PolicyRequestInput,
+};
 use crate::routers::header_utils;
 use async_trait::async_trait;
 use axum::{
@@ -127,15 +130,29 @@ pub(super) fn select_pd_pair(
     if prefill_indices.is_empty() || decode_indices.is_empty() {
         return None;
     }
-    let prefill = select_stage(
-        loads,
-        Stage::Prefill,
-        prefill_workers,
-        &prefill_endpoints,
-        &prefill_indices,
-        prefill_policy,
-        context,
-    )?;
+    let (prefill, prefill_guard) = if prefill_policy.uses_request_lifecycle() && !context.probe {
+        select_prefill_with_lifecycle(
+            loads,
+            prefill_workers,
+            &prefill_endpoints,
+            &prefill_indices,
+            prefill_policy,
+            context,
+        )?
+    } else {
+        (
+            select_stage(
+                loads,
+                Stage::Prefill,
+                prefill_workers,
+                &prefill_endpoints,
+                &prefill_indices,
+                prefill_policy,
+                context,
+            )?,
+            None,
+        )
+    };
     if let Some(pairs) = context.worker_pairs {
         decode_indices
             .retain(|&d| pairs.contains(&(prefill.endpoint.clone(), decode_endpoints[d].clone())));
@@ -149,16 +166,26 @@ pub(super) fn select_pd_pair(
             &decode_indices,
             decode_policy,
             context,
-        )?
+        )
     } else {
         // The deferred pickup is provisional: it only seeds the request identity
         // and the Prefill KV parameters. Scoring it through the policy would
         // consume the decode tie cursor, so the commitment - which advances the
         // cursor itself - would start one tick late and break the tie rotation.
-        provisional_decode(loads, &decode_endpoints, &decode_indices)?
+        provisional_decode(loads, &decode_endpoints, &decode_indices)
+    };
+    let Some(decode) = decode else {
+        if let Some(guard) = prefill_guard {
+            guard.on_complete(false);
+        }
+        return None;
     };
 
-    Some(PdSelection { prefill, decode })
+    Some(PdSelection {
+        prefill,
+        decode,
+        prefill_guard,
+    })
 }
 
 /// Deterministic stand-in for a decode decision that will be taken later.
@@ -223,6 +250,73 @@ pub(super) fn select_decode_stage(
 /// be chosen cannot deny credit to the ones that can.
 pub(super) fn model_eligible(worker: &dyn Worker, model_id: Option<&str>) -> bool {
     model_id.is_none_or(|model| worker.model_id() == "unknown" || worker.model_id() == model)
+}
+
+fn select_prefill_with_lifecycle(
+    loads: &Loads,
+    workers: &[Arc<dyn Worker>],
+    endpoints: &[PdEndpoint],
+    indices: &[usize],
+    policy: &dyn LoadBalancingPolicy,
+    context: &PdRequestContext<'_>,
+) -> Option<(StageDecision, Option<Arc<dyn PolicyRequestGuard>>)> {
+    // Pass the original Arc<dyn Worker> handles (not ephemeral PolicyWorker
+    // wrappers) so lifecycle-aware policies can track per-worker state by
+    // stable worker identity while observing P/D stage occupancy.
+    let original_workers: Vec<Arc<dyn Worker>> = indices
+        .iter()
+        .map(|&index| workers[index].clone())
+        .collect();
+    let stage_loads: Vec<usize> = indices
+        .iter()
+        .map(|&index| {
+            loads
+                .get(&(Stage::Prefill, endpoints[index].clone()))
+                .copied()
+                .unwrap_or_default()
+                .occupancy(Stage::Prefill)
+        })
+        .collect();
+    let base = context.policy_input.unwrap_or(PolicyRequestInput {
+        route: context.route,
+        ..Default::default()
+    });
+    let input = PolicyRequestInput {
+        loads: Some(&stage_loads),
+        colocated: false,
+        ..base
+    };
+    let (picked, guard) = policy.select_worker_with_lifecycle(
+        &original_workers,
+        context.legacy_policy_input,
+        context.headers,
+        &input,
+    )?;
+    let Some(&worker_index) = indices.get(picked) else {
+        if let Some(guard) = guard {
+            guard.on_complete(false);
+        }
+        return None;
+    };
+    let endpoint = endpoints[worker_index].clone();
+    let selected_tokens = context
+        .prefill_inputs
+        .and_then(|inputs| inputs.get(&endpoint.http_url))
+        .and_then(|input| input.prompts.as_deref())
+        .map(|prompts| prompts.iter().map(|prompt| prompt.len() as u64).sum());
+    Some((
+        StageDecision {
+            fallback_reason: None,
+            credited_prefix_tokens: selected_tokens.map(|_| 0),
+            worker_index,
+            endpoint,
+            score: None,
+            new_prefill_tokens: selected_tokens,
+            affinity_outcome: None,
+            affinity: None,
+        },
+        guard,
+    ))
 }
 
 fn select_stage(
@@ -379,7 +473,9 @@ fn select_stage(
             context.affinity_key.is_some().then_some(pick.outcome),
             pick.binding,
         )
-    } else if stage == Stage::Prefill && kv_aware {
+    } else if stage == Stage::Prefill
+        && (kv_aware || (policy.uses_request_lifecycle() && context.probe))
+    {
         // Unknown token work or refused costs use projected occupancy,
         // without session binding or a request-count affinity limit on P.
         // PD admission owns the candidate lifecycle and load snapshot here;
@@ -814,7 +910,9 @@ impl PdRouterBase {
             .as_ref()
             .and_then(|state| state.allowed_worker_pairs(prefill_workers, decode_workers));
         let mut context = context.clone();
-        context.worker_pairs = pairs.as_ref();
+        if let Some(pairs) = pairs.as_ref() {
+            context.worker_pairs = Some(pairs);
+        }
         // Deferred selection has no prefill pair. When any hybrid pairs are
         // configured, commit decode at admission for the entire pool.
         let defer = defer_decode && decode_policy_can_defer(decode_policy.as_ref(), &context);
@@ -1114,9 +1212,12 @@ impl PdRouterBase {
 
     /// Register a worker and notify the policy registry.
     fn register_and_notify(&self, worker_arc: Arc<dyn Worker>) {
-        self.worker_registry.register(worker_arc.clone());
+        let (_, prev) = self.worker_registry.register_replacing(worker_arc.clone());
         let model_id = worker_arc.model_id();
         let policy = self.policy_registry.on_worker_added(model_id, None);
+        if let Some(prev) = prev {
+            self.policy_registry.notify_worker_removed(&prev);
+        }
         if let Some(cache_aware) = cache_aware_policy(policy.as_ref()) {
             let model_workers = self.worker_registry.get_by_model_fast(model_id);
             cache_aware.init_workers(&model_workers);
@@ -1207,7 +1308,7 @@ impl PdRouterBase {
             let model_id = removed.model_id().to_string();
             let decode = matches!(removed.worker_type(), WorkerType::Decode);
             self.unregister_kv_worker(url, decode).await;
-            self.policy_registry.on_worker_removed(&model_id);
+            self.policy_registry.notify_worker_removed(&removed);
             if let Some(policy) = self.policy_registry.get_policy(&model_id) {
                 if let Some(cache_aware) = cache_aware_policy(policy.as_ref()) {
                     cache_aware.remove_worker_by_url(url);
@@ -1241,7 +1342,7 @@ impl PdRouterBase {
             let model_id = removed.model_id().to_string();
             let decode = matches!(removed.worker_type(), WorkerType::Decode);
             self.unregister_kv_worker(url, decode).await;
-            self.policy_registry.on_worker_removed(&model_id);
+            self.policy_registry.notify_worker_removed(&removed);
             if let Some(policy) = self.policy_registry.get_policy(&model_id) {
                 if let Some(cache_aware) = cache_aware_policy(policy.as_ref()) {
                     cache_aware.remove_worker_by_url(url);
@@ -1286,7 +1387,7 @@ impl PdRouterBase {
                     let model_id = removed.model_id().to_string();
                     let decode = matches!(removed.worker_type(), WorkerType::Decode);
                     self.unregister_kv_worker(removed.url(), decode).await;
-                    self.policy_registry.on_worker_removed(&model_id);
+                    self.policy_registry.notify_worker_removed(&removed);
                     if let Some(policy) = self.policy_registry.get_policy(&model_id) {
                         if let Some(cache_aware) = cache_aware_policy(policy.as_ref()) {
                             cache_aware.remove_worker_by_url(removed.url());
@@ -1575,6 +1676,7 @@ impl PdRouterBase {
     pub fn remove_worker(&self, worker_url: &str) {
         // Remove from registry
         if let Some(worker) = self.worker_registry.remove_by_url(worker_url) {
+            self.policy_registry.notify_worker_removed(&worker);
             match worker.worker_type() {
                 WorkerType::Prefill { .. } => {
                     info!("Removed prefill worker: {}", worker_url);
@@ -1669,6 +1771,7 @@ impl PdRouterBase {
             cache_salt: None,
             prefill_pricing: None,
             decode_pricing: None,
+            policy_input: None,
             route: "/health_generate",
             probe: true,
         };
@@ -1886,6 +1989,10 @@ impl PdRouterBase {
             }
         }
 
+        if !results.is_empty() {
+            self.policy_registry.notify_cache_flushed();
+        }
+
         if errors.is_empty() {
             (
                 StatusCode::OK,
@@ -2018,7 +2125,7 @@ mod tests {
         start_admin_auth_mock_server, start_pd_admin_auth_mock_server,
     };
 
-    fn create_test_pd_router() -> PdRouterBase {
+    pub(super) fn create_test_pd_router() -> PdRouterBase {
         let worker_registry = Arc::new(WorkerRegistry::new());
         let policy_registry =
             Arc::new(PolicyRegistry::new(crate::config::PolicyConfig::RoundRobin));
@@ -2574,6 +2681,7 @@ mod tests {
             cache_salt: None,
             prefill_pricing: None,
             decode_pricing: None,
+            policy_input: None,
             route: "/health_generate",
             probe: true,
         };
@@ -2607,6 +2715,7 @@ mod tests {
             cache_salt: None,
             prefill_pricing: None,
             decode_pricing: None,
+            policy_input: None,
             route: "/health_generate",
             probe: true,
         };
@@ -4246,6 +4355,7 @@ mod admission_tests {
             cache_salt: None,
             prefill_pricing: None,
             decode_pricing: None,
+            policy_input: None,
             route: "/v1/completions",
             probe: false,
         }
@@ -4365,6 +4475,7 @@ mod admission_tests {
             cache_salt: None,
             prefill_pricing: None,
             decode_pricing: None,
+            policy_input: None,
             route: "/v1/completions",
             probe: false,
         }
@@ -5194,6 +5305,7 @@ mod admission_tests {
                 cache_salt: None,
                 prefill_pricing: None,
                 decode_pricing: None,
+                policy_input: None,
                 route: "/v1/completions",
                 probe: false,
             }
@@ -5294,5 +5406,278 @@ mod admission_tests {
             attempt.track_response(axum::response::Response::new(Body::from("prefill error")));
         assert!(manager.snapshot().is_empty());
         drop(response);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_prefill_policy_receives_worker_identities_loads_pairs_skips_probe_and_notifies_removal(
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        #[derive(Debug, Default)]
+        struct GuardState(AtomicUsize, AtomicUsize, AtomicBool); // (first_output, complete_false, dropped)
+        #[derive(Debug)]
+        struct MockGuard(Arc<GuardState>);
+        impl PolicyRequestGuard for MockGuard {
+            fn on_first_output(&self) {
+                self.0 .0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn on_complete(&self, ok: bool) {
+                if !ok {
+                    self.0 .1.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        impl Drop for MockGuard {
+            fn drop(&mut self) {
+                self.0 .2.store(true, Ordering::SeqCst);
+            }
+        }
+
+        #[derive(Debug)]
+        struct Call {
+            workers: Vec<Arc<dyn Worker>>,
+            loads: Option<Vec<usize>>,
+            colocated: bool,
+            route: String,
+            has_body_json: bool,
+            is_streaming: bool,
+        }
+
+        #[derive(Debug, Default)]
+        struct MockLifecyclePolicy {
+            calls: Mutex<Vec<Call>>,
+            legacy_calls: AtomicUsize,
+            removed_urls: Mutex<Vec<String>>,
+            guards: Mutex<Vec<Arc<GuardState>>>,
+        }
+        impl LoadBalancingPolicy for MockLifecyclePolicy {
+            fn uses_request_lifecycle(&self) -> bool {
+                true
+            }
+            fn select_worker_with_lifecycle(
+                &self,
+                workers: &[Arc<dyn Worker>],
+                _: Option<&str>,
+                _: Option<&RequestHeaders>,
+                input: &PolicyRequestInput<'_>,
+            ) -> Option<(usize, Option<Arc<dyn PolicyRequestGuard>>)> {
+                let loads = input.loads.map(<[usize]>::to_vec);
+                let picked = loads
+                    .as_ref()
+                    .and_then(|s| {
+                        s.iter()
+                            .enumerate()
+                            .min_by_key(|(_, l)| **l)
+                            .map(|(i, _)| i)
+                    })
+                    .unwrap_or(0);
+                self.calls.lock().unwrap().push(Call {
+                    workers: workers.to_vec(),
+                    loads,
+                    colocated: input.colocated,
+                    route: input.route.to_string(),
+                    has_body_json: input.body_json.is_some(),
+                    is_streaming: input.is_streaming,
+                });
+                let state = Arc::new(GuardState::default());
+                self.guards.lock().unwrap().push(Arc::clone(&state));
+                let guard: Arc<dyn PolicyRequestGuard> = Arc::new(MockGuard(state));
+                Some((picked, Some(guard)))
+            }
+            fn select_worker_with_headers(
+                &self,
+                _: &[Arc<dyn Worker>],
+                _: Option<&str>,
+                _: Option<&RequestHeaders>,
+            ) -> Option<usize> {
+                self.legacy_calls.fetch_add(1, Ordering::SeqCst);
+                Some(0)
+            }
+            fn on_worker_removed(&self, worker: &Arc<dyn Worker>) {
+                self.removed_urls
+                    .lock()
+                    .unwrap()
+                    .push(worker.url().to_string());
+            }
+            fn name(&self) -> &'static str {
+                "mock_lifecycle"
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        #[derive(Debug)]
+        struct RejectDecode;
+        impl LoadBalancingPolicy for RejectDecode {
+            fn select_worker_with_headers(
+                &self,
+                _: &[Arc<dyn Worker>],
+                _: Option<&str>,
+                _: Option<&RequestHeaders>,
+            ) -> Option<usize> {
+                None
+            }
+            fn name(&self) -> &'static str {
+                "reject_decode"
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let router = super::tests::create_test_pd_router();
+        let lifecycle = Arc::new(MockLifecyclePolicy::default());
+        router.policy_registry.set_prefill_policy(lifecycle.clone());
+        router
+            .policy_registry
+            .set_decode_policy(Arc::new(RoundRobinPolicy::new()));
+
+        let mk = |url: &str, ty| -> Arc<dyn Worker> { Arc::new(BasicWorker::new(url.into(), ty)) };
+        let prefill_workers = vec![
+            mk(
+                "http://p0",
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ),
+            mk(
+                "http://p1",
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ),
+        ];
+        let decode_workers = vec![
+            mk("http://d0", WorkerType::Decode),
+            mk("http://d1", WorkerType::Decode),
+        ];
+        for w in prefill_workers.iter().chain(&decode_workers) {
+            router.worker_registry.register(w.clone());
+        }
+        let allowed_pairs = HashSet::from([(
+            PdEndpoint::for_worker(prefill_workers[1].as_ref()),
+            PdEndpoint::for_worker(decode_workers[0].as_ref()),
+        )]);
+
+        // Probe skips lifecycle updates while still honoring worker_pairs.
+        let mut probe_ctx = context();
+        probe_ctx.worker_pairs = Some(&allowed_pairs);
+        probe_ctx.route = "/health_generate";
+        probe_ctx.probe = true;
+        let (probe_sel, probe_attempt) = router
+            .select_and_admit(&prefill_workers, &decode_workers, &probe_ctx)
+            .unwrap();
+        assert_eq!(probe_sel.prefill.endpoint.http_url, "http://p1");
+        assert_eq!(probe_sel.decode.endpoint.http_url, "http://d0");
+        assert!(probe_sel.prefill_guard.is_none() && lifecycle.calls.lock().unwrap().is_empty());
+        assert_eq!(lifecycle.legacy_calls.load(Ordering::SeqCst), 0);
+        drop(probe_attempt);
+
+        // Real admission passes original Arc<dyn Worker>, stage_loads, colocated=false, pairs.
+        let body = json!({ "prompt": "SECRET_PD_PROMPT", "stream": true });
+        let mut paired_ctx = context();
+        paired_ctx.worker_pairs = Some(&allowed_pairs);
+        paired_ctx.route = "/v1/chat/completions";
+        paired_ctx.policy_input = Some(PolicyRequestInput {
+            route: "/v1/chat/completions",
+            body_json: Some(&body),
+            colocated: true,
+            is_streaming: true,
+            ..Default::default()
+        });
+        let (first_sel, first_attempt) = router
+            .select_and_admit(&prefill_workers, &decode_workers, &paired_ctx)
+            .unwrap();
+        assert_eq!(first_sel.prefill.endpoint.http_url, "http://p1");
+        assert_eq!(first_sel.decode.endpoint.http_url, "http://d0");
+        assert!(first_sel.prefill_guard.is_some());
+        {
+            let calls = lifecycle.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].workers.len(), 1);
+            assert!(Arc::ptr_eq(&calls[0].workers[0], &prefill_workers[1]));
+            assert_eq!(calls[0].loads.as_deref(), Some(&[0][..]));
+            assert!(!calls[0].colocated && calls[0].has_body_json && calls[0].is_streaming);
+            assert_eq!(calls[0].route, "/v1/chat/completions");
+        }
+
+        // Second concurrent admission sees live stage_loads ([0, 1]) and picks idle p0.
+        let mut open_ctx = context();
+        open_ctx.route = "/v1/completions";
+        open_ctx.policy_input = Some(PolicyRequestInput {
+            route: "/v1/completions",
+            body_json: Some(&body),
+            ..Default::default()
+        });
+        let (second_sel, second_attempt) = router
+            .select_and_admit(&prefill_workers, &decode_workers, &open_ctx)
+            .unwrap();
+        assert_eq!(second_sel.prefill.endpoint.http_url, "http://p0");
+        assert!(second_sel.prefill_guard.is_some());
+        {
+            let calls = lifecycle.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert!(Arc::ptr_eq(&calls[1].workers[0], &prefill_workers[0]));
+            assert!(Arc::ptr_eq(&calls[1].workers[1], &prefill_workers[1]));
+            assert_eq!(calls[1].loads.as_deref(), Some(&[0, 1][..]));
+            assert!(!calls[1].colocated);
+        }
+
+        // Dropping selection releases the policy guard.
+        let first_guard = lifecycle.guards.lock().unwrap()[0].clone();
+        assert!(!first_guard.2.load(Ordering::SeqCst));
+        drop((first_sel, first_attempt, second_sel, second_attempt));
+        assert!(first_guard.2.load(Ordering::SeqCst));
+
+        // Decode rejection settles and drops the prefill guard with failure.
+        assert!(select_pd_pair(
+            &Loads::new(),
+            &prefill_workers,
+            &decode_workers,
+            lifecycle.as_ref(),
+            &RejectDecode,
+            &open_ctx,
+            true,
+        )
+        .is_none());
+        let rejected = lifecycle.guards.lock().unwrap()[2].clone();
+        assert_eq!(rejected.0.load(Ordering::SeqCst), 0);
+        assert_eq!(rejected.1.load(Ordering::SeqCst), 1);
+        assert!(rejected.2.load(Ordering::SeqCst));
+        assert_eq!(lifecycle.legacy_calls.load(Ordering::SeqCst), 0);
+
+        // PdSelection Debug formats cleanly without recursing or leaking prompts.
+        let smetric = crate::policies::SMetricPolicy::new(crate::policies::SMetricConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        });
+        let sm_sel = select_pd_pair(
+            &Loads::new(),
+            &prefill_workers,
+            &decode_workers,
+            &smetric,
+            &RoundRobinPolicy::new(),
+            &open_ctx,
+            true,
+        )
+        .unwrap();
+        let g = sm_sel.prefill_guard.as_ref().unwrap();
+        g.on_first_output();
+        g.on_complete(true);
+        let dbg = format!("{sm_sel:?}");
+        assert!(
+            !dbg.is_empty() && !dbg.contains("SECRET_PD_PROMPT"),
+            "{dbg}"
+        );
+
+        // Worker removal notifies on_worker_removed through both removal paths.
+        router.remove_prefill_server("http://p1").await.unwrap();
+        router.remove_worker("http://p0");
+        assert_eq!(
+            *lifecycle.removed_urls.lock().unwrap(),
+            vec!["http://p1", "http://p0"]
+        );
     }
 }

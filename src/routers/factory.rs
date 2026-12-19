@@ -66,18 +66,27 @@ impl RouterFactory {
         main_policy_config: &PolicyConfig,
         ctx: &Arc<AppContext>,
     ) -> Result<Box<dyn RouterTrait>, String> {
+        let effective_decode = decode_policy_config.unwrap_or(main_policy_config);
+        if effective_decode.is_smetric() {
+            return Err("SMetric is a prefill policy; select another decode policy".into());
+        }
         // Both stages inherit the main policy unless they have a stage override.
         // Build both policies against the registry-owned affinity table so the
         // router-level kv_aware session-affinity TTL applies to the PD path too.
         let kv_affinity_table = ctx.policy_registry.kv_affinity_table();
-        let prefill_policy = PolicyFactory::create_from_config(
-            prefill_policy_config.unwrap_or(main_policy_config),
-            Some(&kv_affinity_table),
-        );
-        let decode_policy = PolicyFactory::create_from_config(
-            decode_policy_config.unwrap_or(main_policy_config),
-            Some(&kv_affinity_table),
-        );
+        if let Some(PolicyConfig::SMetric { config }) = prefill_policy_config {
+            ctx.policy_registry.set_smetric_template((**config).clone());
+        }
+        let prefill_policy = if prefill_policy_config.is_none() && main_policy_config.is_smetric() {
+            ctx.policy_registry.get_default_policy()
+        } else {
+            PolicyFactory::create_from_config(
+                prefill_policy_config.unwrap_or(main_policy_config),
+                Some(&kv_affinity_table),
+            )
+        };
+        let decode_policy =
+            PolicyFactory::create_from_config(effective_decode, Some(&kv_affinity_table));
 
         // Set the prefill and decode policies in the registry
         ctx.policy_registry.set_prefill_policy(prefill_policy);
@@ -189,5 +198,90 @@ mod tests {
                 "{name} policy must inherit the registry affinity TTL"
             );
         }
+    }
+
+    fn pd_ctx(
+        policy: PolicyConfig,
+        prefill_policy: Option<PolicyConfig>,
+        decode_policy: Option<PolicyConfig>,
+    ) -> Arc<AppContext> {
+        let config = RouterConfig::new(
+            RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                prefill_policy,
+                decode_policy,
+                discovery_address: None,
+            },
+            policy,
+        );
+        Arc::new(AppContext::new(config, reqwest::Client::new(), 8, None, vec![]).unwrap())
+    }
+
+    #[tokio::test]
+    async fn pd_router_smetric_policy_wiring_and_decode_rejection() {
+        use crate::policies::{SMetricConfig, SMetricPolicy};
+
+        let custom = SMetricConfig {
+            ttft_slo_secs: 3.0,
+            ttft_slo_secs_per_1k_tokens: 0.1,
+            attention_crossover_tokens: 4096.0,
+            prefill_rate: Some(2048.0),
+            max_tree_size: 2048,
+            eviction_interval_secs: 0,
+        };
+        let smetric = PolicyConfig::SMetric {
+            config: Box::new(custom.clone()),
+        };
+
+        // Main SMetric without prefill override reuses default_policy Arc.
+        let ctx = pd_ctx(smetric.clone(), None, Some(PolicyConfig::RoundRobin));
+        RouterFactory::create_router(&ctx).await.unwrap();
+        assert!(Arc::ptr_eq(
+            &ctx.policy_registry.get_prefill_policy(),
+            &ctx.policy_registry.get_default_policy(),
+        ));
+
+        // Prefill SMetric override installs its config template on PolicyRegistry.
+        let ctx2 = pd_ctx(
+            PolicyConfig::RoundRobin,
+            Some(smetric.clone()),
+            Some(PolicyConfig::RoundRobin),
+        );
+        RouterFactory::create_router(&ctx2).await.unwrap();
+        let per_model = ctx2.policy_registry.on_worker_added("m1", Some("smetric"));
+        assert_eq!(
+            per_model
+                .as_any()
+                .downcast_ref::<SMetricPolicy>()
+                .unwrap()
+                .config(),
+            &custom
+        );
+
+        // Main SMetric without decode override is rejected; explicit non-SMetric override succeeds.
+        let ctx3 = pd_ctx(smetric.clone(), None, None);
+        let err = RouterFactory::create_vllm_pd_router(&[], &[], None, None, None, &smetric, &ctx3)
+            .await
+            .err()
+            .expect("main SMetric without decode override must be rejected");
+        assert!(err.contains("decode"), "unexpected error: {err}");
+
+        RouterFactory::create_vllm_pd_router(
+            &[],
+            &[],
+            None,
+            None,
+            Some(&PolicyConfig::RoundRobin),
+            &smetric,
+            &ctx3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ctx3.policy_registry.get_prefill_policy().name(), "smetric");
+        assert_eq!(
+            ctx3.policy_registry.get_decode_policy().name(),
+            "round_robin"
+        );
     }
 }

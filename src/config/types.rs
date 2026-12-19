@@ -1155,6 +1155,8 @@ impl RoutingMode {
     }
 }
 
+pub use crate::policies::SMetricConfig;
+
 /// Policy configuration for routing
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -1224,6 +1226,9 @@ pub enum PolicyConfig {
 
     #[serde(rename = "rendezvous_hash")]
     RendezvousHash,
+
+    #[serde(rename = "smetric")]
+    SMetric { config: Box<SMetricConfig> },
 }
 
 impl PolicyConfig {
@@ -1238,7 +1243,12 @@ impl PolicyConfig {
             PolicyConfig::StickyLeastLoaded => "sticky_least_loaded",
             PolicyConfig::LeastLoad => "least_load",
             PolicyConfig::RendezvousHash => "rendezvous_hash",
+            PolicyConfig::SMetric { .. } => "smetric",
         }
+    }
+
+    pub fn is_smetric(&self) -> bool {
+        matches!(self, PolicyConfig::SMetric { .. })
     }
 }
 

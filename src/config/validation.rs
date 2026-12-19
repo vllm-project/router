@@ -57,6 +57,33 @@ impl ConfigValidator {
 
         Self::validate_mode(&config.mode, has_service_discovery)?;
         Self::validate_policy(&config.policy)?;
+        if let RoutingMode::VllmPrefillDecode {
+            prefill_policy,
+            decode_policy,
+            discovery_address,
+            ..
+        } = &config.mode
+        {
+            if decode_policy
+                .as_ref()
+                .unwrap_or(&config.policy)
+                .is_smetric()
+            {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "SMetric is a prefill policy; select another decode policy".into(),
+                });
+            }
+            if discovery_address.is_some()
+                && prefill_policy
+                    .as_ref()
+                    .unwrap_or(&config.policy)
+                    .is_smetric()
+            {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "SMetric requires persistent workers; vLLM ZMQ discovery recreates workers per request".into(),
+                });
+            }
+        }
         Self::validate_server_settings(config)?;
         if let Some(program_scheduling) = &config.program_scheduling {
             Self::validate_program_scheduling(program_scheduling)?;
@@ -544,6 +571,9 @@ impl ConfigValidator {
             PolicyConfig::RendezvousHash => {
                 // No specific validation needed
             }
+            PolicyConfig::SMetric { config } => {
+                config.validate()?;
+            }
         }
         Ok(())
     }
@@ -748,6 +778,30 @@ impl ConfigValidator {
     /// Validate compatibility between different configuration sections
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
         if let Some(program) = &config.program_scheduling {
+            let uses_smetric = match &config.mode {
+                RoutingMode::VllmPrefillDecode {
+                    prefill_policy,
+                    decode_policy,
+                    ..
+                } => {
+                    prefill_policy
+                        .as_ref()
+                        .unwrap_or(&config.policy)
+                        .is_smetric()
+                        || decode_policy
+                            .as_ref()
+                            .unwrap_or(&config.policy)
+                            .is_smetric()
+                }
+                RoutingMode::Regular { .. } | RoutingMode::OpenAI { .. } => {
+                    config.policy.is_smetric()
+                }
+            };
+            if uses_smetric {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "SMetric cannot be combined with --enable-program-scheduling".into(),
+                });
+            }
             let pd_mode = matches!(config.mode, RoutingMode::VllmPrefillDecode { .. });
             if (!matches!(config.mode, RoutingMode::Regular { .. }) && !pd_mode)
                 || (pd_mode && config.connection_mode != ConnectionMode::Http)
@@ -816,6 +870,12 @@ impl ConfigValidator {
                 });
             }
         }
+        if matches!(config.mode, RoutingMode::OpenAI { .. }) && config.policy.is_smetric() {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "SMetric is not supported in OpenAI backend mode".to_string(),
+            });
+        }
+
         // IGW mode is independent - skip other compatibility checks when enabled
         if config.enable_igw {
             return Ok(());
@@ -2136,5 +2196,78 @@ mod tests {
         };
         let err = ConfigValidator::validate(&config).unwrap_err().to_string();
         assert!(err.contains("policy is not kv_aware"), "{err}");
+    }
+
+    #[test]
+    fn smetric_rejects_program_scheduling_in_regular_and_pd_modes() {
+        let smetric = || PolicyConfig::SMetric {
+            config: Box::new(SMetricConfig::default()),
+        };
+        let pd_program = ProgramSchedulingConfig {
+            token_capacity_per_dp_rank: Some(100_000),
+            enable_batch_gain_admission: false,
+            ..Default::default()
+        };
+        let pd_mode = |prefill_policy, decode_policy| RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![("http://prefill:8000".into(), None)],
+            decode_urls: vec!["http://decode:8000".into()],
+            prefill_policy,
+            decode_policy,
+            discovery_address: None,
+        };
+        let regular_mode = || RoutingMode::Regular {
+            worker_urls: vec!["http://worker:8000".into()],
+        };
+
+        for (mode, policy, program, expect_ok) in [
+            (regular_mode(), smetric(), None, true),
+            (
+                regular_mode(),
+                smetric(),
+                Some(ProgramSchedulingConfig::default()),
+                false,
+            ),
+            (
+                pd_mode(Some(smetric()), Some(PolicyConfig::RoundRobin)),
+                PolicyConfig::RoundRobin,
+                None,
+                true,
+            ),
+            (
+                pd_mode(Some(smetric()), Some(PolicyConfig::RoundRobin)),
+                PolicyConfig::RoundRobin,
+                Some(ProgramSchedulingConfig::default()),
+                false,
+            ),
+            (
+                pd_mode(None, Some(PolicyConfig::RoundRobin)),
+                smetric(),
+                Some(pd_program.clone()),
+                false,
+            ),
+            // Both stage overrides replace main SMetric, so PD-valid program scheduling is accepted.
+            (
+                pd_mode(
+                    Some(PolicyConfig::RoundRobin),
+                    Some(PolicyConfig::RoundRobin),
+                ),
+                smetric(),
+                Some(pd_program),
+                true,
+            ),
+        ] {
+            let mut cfg = RouterConfig::new(mode, policy);
+            cfg.program_scheduling = program;
+            let res = ConfigValidator::validate(&cfg);
+            if expect_ok {
+                res.unwrap();
+            } else {
+                let err = res.unwrap_err();
+                assert!(
+                    matches!(&err, ConfigError::IncompatibleConfig { reason } if reason == "SMetric cannot be combined with --enable-program-scheduling"),
+                    "unexpected error: {err}"
+                );
+            }
+        }
     }
 }

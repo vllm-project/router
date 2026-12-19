@@ -32,7 +32,7 @@ use crate::policies::kv_aware_policy;
 use crate::policies::KvRequestTokens;
 use crate::policies::{
     kv_aware_ops, select_with_kv_observation, AffinityKey, KvRequestSlot, LoadBalancingPolicy,
-    ObservedKvSelection, PolicyRegistry, QualifiedKvInput,
+    ObservedKvSelection, PolicyRegistry, PolicyRequestGuard, PolicyRequestInput, QualifiedKvInput,
 };
 use crate::program_scheduling::{
     ArrivalTokenFacts, BackendObservationProvider, ProgramIdentity, ProgramScheduler,
@@ -328,6 +328,13 @@ async fn emit_http_first_sse(
     forward.send_with_output(comment, output_frame, false).await
 }
 
+fn is_compressed_response(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(http::header::CONTENT_ENCODING)
+        .iter()
+        .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+}
+
 struct LoadTrackedBody {
     inner: Pin<
         Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, axum::Error>> + Send + 'static>,
@@ -339,6 +346,7 @@ struct LoadTrackedBody {
     /// gRPC and Completion streams report the frame containing model output.
     /// Other HTTP streams retain their first-frame behavior.
     output_frame: Option<OutputFrameConsumer>,
+    complete_on_eof: bool,
 }
 
 struct AbortProducerOnDrop(Option<tokio::task::AbortHandle>);
@@ -355,7 +363,19 @@ struct RequestLoadState {
     worker: Option<Arc<dyn Worker>>,
     kv_slot: Option<KvRequestSlot>,
     kv_attempt: Option<Arc<KvRouteAttempt>>,
+    policy_guard: Option<Arc<dyn PolicyRequestGuard>>,
     released: AtomicBool,
+}
+
+impl RequestLoadState {
+    fn on_first_output(&self) {
+        if let Some(slot) = &self.kv_slot {
+            slot.begin_decode();
+        }
+        if let Some(guard) = &self.policy_guard {
+            guard.on_first_output();
+        }
+    }
 }
 
 /// Owns an admitted attempt across dispatch and response consumption. Any
@@ -372,6 +392,7 @@ impl RequestLoadGuard {
                 worker,
                 kv_slot,
                 kv_attempt: None,
+                policy_guard: None,
                 released: AtomicBool::new(false),
             }),
         }
@@ -401,8 +422,40 @@ impl RequestLoadGuard {
                 worker: tracked.then_some(worker),
                 kv_slot,
                 kv_attempt,
+                policy_guard: None,
                 released: AtomicBool::new(false),
             }),
+        }
+    }
+
+    pub(super) fn with_policy_guard(mut self, guard: Option<Arc<dyn PolicyRequestGuard>>) -> Self {
+        if let Some(guard) = guard {
+            Arc::get_mut(&mut self.state)
+                .expect("with_policy_guard requires a unique RequestLoadGuard")
+                .policy_guard = Some(guard);
+        }
+        self
+    }
+
+    fn has_policy_guard(&self) -> bool {
+        self.state.policy_guard.is_some()
+    }
+
+    fn on_http_stream_chunk(&self, chunk: &[u8]) {
+        if let Some(guard) = &self.state.policy_guard {
+            guard.on_stream_chunk(chunk);
+        }
+    }
+
+    fn on_non_streaming_dispatch(&self) {
+        if let Some(guard) = &self.state.policy_guard {
+            guard.on_non_streaming_dispatch();
+        }
+    }
+
+    fn complete_policy(&self, success: bool) {
+        if let Some(guard) = &self.state.policy_guard {
+            guard.on_complete(success);
         }
     }
 
@@ -461,23 +514,43 @@ impl Drop for RequestLoadGuard {
     }
 }
 
+impl Drop for LoadTrackedBody {
+    fn drop(&mut self) {
+        if std::mem::take(&mut self.complete_on_eof) {
+            self.load.complete_policy(false);
+        }
+    }
+}
+
 impl futures_util::Stream for LoadTrackedBody {
     type Item = Result<bytes::Bytes, axum::Error>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let item = self.inner.as_mut().poll_next(cx);
-        if matches!(&item, Poll::Ready(Some(Ok(_)))) {
-            let output_started = self
-                .output_frame
-                .as_mut()
-                .is_none_or(OutputFrameConsumer::on_frame);
-            if output_started {
-                self.load.begin_decode();
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let item = this.inner.as_mut().poll_next(cx);
+        match &item {
+            Poll::Ready(Some(Ok(_))) => {
+                let output_started = this
+                    .output_frame
+                    .as_mut()
+                    .is_none_or(OutputFrameConsumer::on_frame);
+                if output_started {
+                    this.load.begin_decode();
+                }
             }
-        }
-        if matches!(item, Poll::Ready(None)) {
-            self.load.release();
-            self.producer_abort.0.take();
+            Poll::Ready(Some(Err(_))) => {
+                if std::mem::take(&mut this.complete_on_eof) {
+                    this.load.complete_policy(false);
+                }
+            }
+            Poll::Ready(None) => {
+                if std::mem::take(&mut this.complete_on_eof) {
+                    this.load.complete_policy(true);
+                }
+                this.load.release();
+                this.producer_abort.0.take();
+            }
+            Poll::Pending => {}
         }
         item
     }
@@ -504,7 +577,13 @@ pub(super) fn hold_request_load_until_body_done(
         .remove::<crate::backend::grpc::GrpcStreamTask>();
     let output_frame = task.as_ref().and_then(|task| task.output_frame());
     let producer = task.and_then(|task| task.take());
-    hold_request_load_with_output_frame(response, load, producer, output_frame)
+    let complete_on_eof = if response.status().is_success() {
+        true
+    } else {
+        load.complete_policy(false);
+        false
+    };
+    hold_request_load_with_output_frame(response, load, producer, output_frame, complete_on_eof)
 }
 
 fn hold_request_load_with_output_frame(
@@ -512,6 +591,7 @@ fn hold_request_load_with_output_frame(
     load: RequestLoadGuard,
     producer: Option<tokio::task::JoinHandle<()>>,
     output_frame: Option<OutputFrameConsumer>,
+    complete_on_eof: bool,
 ) -> Response {
     let producer_abort = producer.as_ref().map(tokio::task::JoinHandle::abort_handle);
     if let Some(producer) = producer {
@@ -521,12 +601,14 @@ fn hold_request_load_with_output_frame(
             producer_load.release();
         });
     }
+    let complete_on_eof = complete_on_eof && load.has_policy_guard();
     let (parts, body) = response.into_parts();
     let stream = LoadTrackedBody {
         inner: Box::pin(body.into_data_stream()),
         load,
         output_frame,
         producer_abort: AbortProducerOnDrop(producer_abort),
+        complete_on_eof,
     };
     Response::from_parts(parts, Body::from_stream(stream))
 }
@@ -547,6 +629,7 @@ struct TypedDispatch<'a> {
 struct SelectedWorker {
     worker: Arc<dyn Worker>,
     kv_receipt: Option<ObservedKvSelection>,
+    policy_guard: Option<Arc<dyn PolicyRequestGuard>>,
 }
 
 /// Regular router that uses injected load balancing policies
@@ -839,7 +922,7 @@ impl Router {
                         .with_worker_api_key(worker_api_key.clone()),
                 )
             };
-            ctx.worker_registry.register(worker_arc.clone());
+            let (_, prev) = ctx.worker_registry.register_replacing(worker_arc.clone());
 
             if let Some(kv_aware) = kv_aware_ops(default_policy.as_ref()) {
                 let provider = kv_index_supervisor.as_ref().and_then(|supervisor| {
@@ -857,6 +940,9 @@ impl Router {
             // Notify PolicyRegistry about the new worker
             let model_id = worker_arc.model_id();
             let policy = ctx.policy_registry.on_worker_added(model_id, None);
+            if let Some(prev) = prev {
+                ctx.policy_registry.notify_worker_removed(&prev);
+            }
 
             // If this is a cache-aware policy and it's the first worker for this model,
             // initialize it with the worker
@@ -2125,12 +2211,54 @@ impl Router {
         affinity_key: Option<&AffinityKey>,
         excluded_workers: &[String],
         session_key: Option<&str>,
+        lifecycle_input: Option<&PolicyRequestInput<'_>>,
     ) -> Option<SelectedWorker> {
         if available.is_empty() {
             return None;
         }
 
         let policy = self.policy_for_model(model_id);
+
+        if policy.uses_request_lifecycle() {
+            let filtered: Vec<Arc<dyn Worker>>;
+            let candidates: &[Arc<dyn Worker>] = if excluded_workers.is_empty() {
+                available
+            } else {
+                filtered = available
+                    .iter()
+                    .filter(|worker| !excluded_workers.iter().any(|url| url == worker.url()))
+                    .cloned()
+                    .collect();
+                if filtered.is_empty() {
+                    available
+                } else {
+                    &filtered
+                }
+            };
+            let default_input = PolicyRequestInput {
+                headers,
+                ..PolicyRequestInput::default()
+            };
+            let (idx, policy_guard) = match lifecycle_input {
+                Some(input) => {
+                    policy.select_worker_with_lifecycle(candidates, text, None, input)?
+                }
+                None => {
+                    policy.select_worker_with_lifecycle(candidates, text, None, &default_input)?
+                }
+            };
+            let Some(worker) = candidates.get(idx).cloned() else {
+                if let Some(guard) = policy_guard {
+                    guard.on_complete(false);
+                }
+                return None;
+            };
+            return Some(SelectedWorker {
+                worker,
+                kv_receipt: None,
+                policy_guard,
+            });
+        }
 
         // Convert headers for policies that need them (e.g., consistent_hash)
         let request_headers = Self::headers_to_request_headers(headers);
@@ -2154,6 +2282,7 @@ impl Router {
             return Some(SelectedWorker {
                 worker,
                 kv_receipt: None,
+                policy_guard: None,
             });
         }
 
@@ -2175,6 +2304,7 @@ impl Router {
             return Some(SelectedWorker {
                 worker: available.get(receipt.0.worker_index)?.clone(),
                 kv_receipt: Some(receipt),
+                policy_guard: None,
             });
         }
 
@@ -2191,10 +2321,11 @@ impl Router {
         Some(SelectedWorker {
             worker: available.get(idx)?.clone(),
             kv_receipt: None,
+            policy_guard: None,
         })
     }
 
-    pub async fn route_typed_request<T: GenerationRequest + serde::Serialize + Clone>(
+    pub async fn route_typed_request<T: GenerationRequest + serde::Serialize + Clone + 'static>(
         &self,
         headers: Option<&HeaderMap>,
         typed_req: &T,
@@ -2206,7 +2337,7 @@ impl Router {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn route_prepared_request<T: GenerationRequest + serde::Serialize + Clone>(
+    async fn route_prepared_request<T: GenerationRequest + serde::Serialize + Clone + 'static>(
         &self,
         headers: Option<&HeaderMap>,
         typed_req: &T,
@@ -2405,19 +2536,15 @@ impl Router {
                 None
             }
         };
-        let text = match (pool, typed_req.grpc_request()) {
-            (
-                Some(crate::backend::WorkerPoolKind::Grpc),
-                Some(GrpcRequestRef::Completion(completion)),
-            ) if route == "/v1/completions" => completion.extract_text_for_grpc_routing(),
-            _ => typed_req.extract_text_for_routing(),
-        };
+        let text = std::sync::OnceLock::new();
         let text = &text;
         let prepared = &prepared;
         let injected_body = &injected_body;
         let completion = completion.as_ref();
         let cache_key = std::sync::OnceLock::new();
         let cache_key = &cache_key;
+        let lifecycle_body = std::sync::OnceLock::new();
+        let lifecycle_body = &lifecycle_body;
 
         let http_inputs = tokio::sync::OnceCell::new();
 
@@ -2575,6 +2702,24 @@ impl Router {
                         .map(KvRequestTokens::PerWorker)
                         .unwrap_or(KvRequestTokens::Shared(None))
                 };
+                let lifecycle_input = policy.uses_request_lifecycle().then(|| {
+                    let body_json = policy
+                        .wants_lifecycle_body(route, typed_req)
+                        .then(|| {
+                            lifecycle_body
+                                .get_or_init(|| serde_json::to_value(typed_req).ok())
+                                .as_ref()
+                        })
+                        .flatten();
+                    PolicyRequestInput {
+                        route,
+                        body_json,
+                        headers,
+                        loads: None,
+                        colocated: true,
+                        is_streaming: is_stream,
+                    }
+                });
                 let selected_worker = if let Some(target) = forced_worker_url {
                     let worker = self
                         .worker_registry
@@ -2605,7 +2750,11 @@ impl Router {
                             &[],
                         )
                     });
-                    Some(SelectedWorker { worker, kv_receipt })
+                    Some(SelectedWorker {
+                        worker,
+                        kv_receipt,
+                        policy_guard: None,
+                    })
                 } else {
                     let eligibility = kv_ops.and_then(|_| self.kv_placement_eligibility(
                         &workers,
@@ -2616,10 +2765,23 @@ impl Router {
                     self.select_worker_for_model(
                         model_id,
                         &workers,
-                        Some(if policy.needs_cache_routing_key() {
-                            cache_key.get_or_init(|| typed_req.extract_cache_routing_key())
+                        Some(if policy.uses_request_lifecycle() && kv_ops.is_none() {
+                            ""
+                        } else if policy.needs_cache_routing_key() {
+                            cache_key
+                                .get_or_init(|| typed_req.extract_cache_routing_key())
+                                .as_str()
                         } else {
-                            text
+                            text.get_or_init(|| match (pool, typed_req.grpc_request()) {
+                                (
+                                    Some(crate::backend::WorkerPoolKind::Grpc),
+                                    Some(GrpcRequestRef::Completion(completion)),
+                                ) if route == "/v1/completions" => {
+                                    completion.extract_text_for_grpc_routing()
+                                }
+                                _ => typed_req.extract_text_for_routing(),
+                            })
+                            .as_str()
                         }),
                         headers,
                         request_tokens,
@@ -2629,9 +2791,14 @@ impl Router {
                         affinity_key.as_ref(),
                         &excluded_workers,
                         session_key.as_deref(),
+                        lifecycle_input.as_ref(),
                     )
                 };
-                let SelectedWorker { worker, kv_receipt } = match selected_worker {
+                let SelectedWorker {
+                    worker,
+                    kv_receipt,
+                    policy_guard,
+                } = match selected_worker {
                     Some(selection) => selection,
                     None => {
                         RouterMetrics::record_request_error(route, "no_available_workers");
@@ -2654,7 +2821,8 @@ impl Router {
                     worker.clone(),
                     kv_receipt,
                     policy.tracks_request_load() || program_completion.is_some(),
-                );
+                )
+                .with_policy_guard(policy_guard);
 
                 let response = self
                     .send_typed_request(
@@ -2684,6 +2852,7 @@ impl Router {
                 }
                 if is_retryable_status(status)
                     && (kv_ops.is_some()
+                        || policy.uses_request_lifecycle()
                         || (self.policy_registry.session_affinity().is_enabled()
                             && crate::session_affinity::SessionAffinity::applies(policy.name())))
                 {
@@ -2879,12 +3048,26 @@ impl Router {
                 )
                     .into_response();
             };
+            let saw_grpc_output =
+                (!is_stream && load.has_policy_guard()).then(|| Arc::new(AtomicBool::new(false)));
             let on_first_output = if is_stream {
-                None
-            } else {
-                let load = load.clone();
-                Some(Arc::new(move || load.begin_decode())
+                load.state.policy_guard.as_ref().map(|guard| {
+                    let guard = Arc::clone(guard);
+                    Arc::new(move || guard.on_first_output())
+                        as crate::backend::grpc::FirstOutputCallback
+                })
+            } else if load.state.kv_slot.is_some() || load.has_policy_guard() {
+                let state = Arc::clone(&load.state);
+                let saw = saw_grpc_output.clone();
+                Some(Arc::new(move || {
+                    if let Some(saw) = &saw {
+                        saw.store(true, Ordering::Release);
+                    }
+                    state.on_first_output();
+                })
                     as crate::backend::grpc::FirstOutputCallback)
+            } else {
+                None
             };
             let engine_observer = program_completion
                 .as_ref()
@@ -2900,6 +3083,12 @@ impl Router {
             }
             if is_stream && response.status().is_success() {
                 response = hold_request_load_until_body_done(response, load);
+            } else {
+                let completed_with_output = response.status().is_success()
+                    && saw_grpc_output
+                        .as_ref()
+                        .is_some_and(|saw| saw.load(Ordering::Acquire));
+                load.complete_policy(completed_with_output);
             }
             return response;
         }
@@ -2960,6 +3149,7 @@ impl Router {
                 )
             };
 
+        let force_identity_encoding = strip_usage || (is_stream && load.has_policy_guard());
         // Copy all headers from original request if provided, skipping
         // Content-Type/Content-Length (.json() sets them) and trace headers
         // (propagate_trace_headers below injects fresh context).
@@ -2968,7 +3158,7 @@ impl Router {
             for (name, value) in &forwarded {
                 if *name != CONTENT_TYPE
                     && *name != CONTENT_LENGTH
-                    && !(strip_usage && *name == http::header::ACCEPT_ENCODING)
+                    && !(force_identity_encoding && *name == http::header::ACCEPT_ENCODING)
                     && !header_utils::TRACE_HEADER_NAMES
                         .iter()
                         .any(|&th| name.as_str().eq_ignore_ascii_case(th))
@@ -2983,15 +3173,20 @@ impl Router {
             request_builder = request_builder.header("X-data-parallel-rank", dp_rank.to_string());
         }
 
-        if strip_usage {
-            // The usage filter consumes SSE text. Negotiate an identity body
-            // even when the original client accepts compressed responses.
+        if force_identity_encoding {
+            // Usage filtering and streaming policy observation consume plaintext
+            // SSE frames. Negotiate an identity body even when the original
+            // client accepts compressed responses.
             request_builder = request_builder.header(http::header::ACCEPT_ENCODING, "identity");
         }
 
         // Opt-in: VLLM_ROUTER_STAGES=1. HTTP remains a transparent proxy; the
         // stage split reports worker header wait and first SSE byte only.
         let stages_on = crate::backend::stages_enabled();
+
+        if !is_stream {
+            load.on_non_streaming_dispatch();
+        }
 
         let t_send = Instant::now();
         let res = match otel_http::send_client_request(
@@ -3008,6 +3203,7 @@ impl Router {
         {
             Ok(res) => res,
             Err(e) => {
+                load.complete_policy(false);
                 if let Some(attempt) = &kv_attempt {
                     observe_unavailable(
                         attempt,
@@ -3039,13 +3235,10 @@ impl Router {
         );
         let http_ttfb_ms = t_send.elapsed().as_secs_f64() * 1000.0;
 
-        if strip_usage
-            && res
-                .headers()
-                .get_all(http::header::CONTENT_ENCODING)
-                .iter()
-                .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
-        {
+        let upstream_compressed = is_compressed_response(res.headers());
+
+        if strip_usage && upstream_compressed {
+            load.complete_policy(false);
             RouterMetrics::record_agent_aware_usage_filter_error();
             if let Some(attempt) = &kv_attempt {
                 observe_unavailable(attempt, status, UnavailableReason::ResponseError);
@@ -3092,12 +3285,13 @@ impl Router {
                 }
             };
 
+            load.complete_policy(response.status().is_success());
             if let Some(completion) = &program_completion {
                 completion.finish(response.status().is_success());
             }
 
             response
-        } else if load_incremented {
+        } else if load_incremented || load.has_policy_guard() {
             let mut completion_output = completion.map(|input| input.output_observer(status));
             // The forwarding task and response body share one cleanup receipt.
             let completion = if status.is_success() {
@@ -3133,6 +3327,8 @@ impl Router {
             };
 
             // Spawn task to forward stream and detect completion
+            let observe_policy_chunks =
+                load.has_policy_guard() && status.is_success() && !upstream_compressed;
             let producer_load = load.clone();
             let producer = tokio::spawn(async move {
                 let mut stream = stream;
@@ -3145,6 +3341,9 @@ impl Router {
                 {
                     match chunk {
                         Ok(bytes) => {
+                            if observe_policy_chunks {
+                                producer_load.on_http_stream_chunk(&bytes);
+                            }
                             if completion_echo.is_none() {
                                 producer_load.begin_decode();
                             }
@@ -3229,6 +3428,9 @@ impl Router {
                 {
                     stream_succeeded = forward.send(tail).await == HandOff::Sent;
                 }
+                if observe_policy_chunks && !stream_succeeded {
+                    producer_load.complete_policy(false);
+                }
                 if let Some(completion) = &completion {
                     completion.finish_http_stream(stream_succeeded, stream_end);
                 }
@@ -3239,7 +3441,19 @@ impl Router {
             let mut response = Response::new(body);
             *response.status_mut() = status;
             *response.headers_mut() = response_headers;
-            hold_request_load_with_output_frame(response, load, Some(producer), output_frame)
+            let complete_on_eof = if status.is_success() && !upstream_compressed {
+                true
+            } else {
+                load.complete_policy(false);
+                false
+            };
+            hold_request_load_with_output_frame(
+                response,
+                load,
+                Some(producer),
+                output_frame,
+                complete_on_eof,
+            )
         } else {
             // For requests without load tracking, just stream
             // Preserve headers for streaming response
@@ -3430,7 +3644,8 @@ impl Router {
                                 return Err(format!("KV registration for {base} was removed during discovery; retry the add"));
                             }
                             let worker_arc: Arc<dyn Worker> = Arc::new(new_worker);
-                            self.worker_registry.register(worker_arc.clone());
+                            let (_, prev) =
+                                self.worker_registry.register_replacing(worker_arc.clone());
                             let attach = |worker: &dyn Worker| {
                                 Self::attach_kv_provider(
                                     &self.policy_registry,
@@ -3458,6 +3673,9 @@ impl Router {
                             // Notify PolicyRegistry about the new worker
                             let model_id = worker_arc.model_id();
                             let policy = self.policy_registry.on_worker_added(model_id, None);
+                            if let Some(prev) = prev {
+                                self.policy_registry.notify_worker_removed(&prev);
+                            }
 
                             // If this is a cache-aware policy, update it with all workers for this model
                             if policy.needs_cache_routing_key() {
@@ -3512,12 +3730,15 @@ impl Router {
                                 .with_worker_api_key(worker_api_key.clone());
 
                         let worker_arc: Arc<dyn Worker> = Arc::new(new_worker);
-                        self.worker_registry.register(worker_arc.clone());
+                        let (_, prev) = self.worker_registry.register_replacing(worker_arc.clone());
                         self.register_kv_target(&worker_arc);
 
                         // Notify PolicyRegistry about the new worker
                         let model_id = worker_arc.model_id();
                         let policy = self.policy_registry.on_worker_added(model_id, None);
+                        if let Some(prev) = prev {
+                            self.policy_registry.notify_worker_removed(&prev);
+                        }
 
                         // If this is a cache-aware policy, add this worker to it
                         if policy.needs_cache_routing_key() {
@@ -3568,16 +3789,14 @@ impl Router {
             for w in all_workers.iter() {
                 if w.url().starts_with(&worker_url_prefix) {
                     let removed_url = w.url().to_string();
-                    // Get model_id before removing
-                    let model_id = w.model_id().to_string();
 
                     if let Some(removed) = self.worker_registry.remove_by_url(&removed_url) {
                         self.frontend.remove_worker(&removed_url);
                         info!("Removed worker: {}", removed_url);
-                        removed_workers.push(removed);
 
                         // Notify PolicyRegistry about the removed worker
-                        self.policy_registry.on_worker_removed(&model_id);
+                        self.policy_registry.notify_worker_removed(&removed);
+                        removed_workers.push(removed);
                     } else {
                         warn!("Worker {} not found, skipping removal", w.url());
                     }
@@ -3618,7 +3837,7 @@ impl Router {
                 info!("Removed worker: {}", worker_url);
 
                 // Notify PolicyRegistry about the removed worker
-                self.policy_registry.on_worker_removed(&model_id);
+                self.policy_registry.notify_worker_removed(&removed);
 
                 RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
                 self.remove_kv_workers(std::slice::from_ref(&removed));
@@ -4020,6 +4239,10 @@ impl RouterTrait for Router {
         // Wait for all responses
         let results = futures_util::future::join_all(tasks).await;
 
+        if results.iter().any(Result::is_ok) {
+            self.policy_registry.notify_cache_flushed();
+        }
+
         // Check if all succeeded
         let all_success = results.iter().all(Result::is_ok);
 
@@ -4209,6 +4432,14 @@ impl RouterTrait for Router {
         } else {
             None
         };
+        let lifecycle_input = policy.uses_request_lifecycle().then(|| PolicyRequestInput {
+            route: path,
+            body_json: (!body.is_null()).then_some(&body),
+            headers,
+            loads: None,
+            colocated: true,
+            is_streaming: is_stream,
+        });
         let selection = if let Some(completion) = &program_completion {
             self.worker_registry
                 .get_by_url(&completion.dispatch().target_id)
@@ -4234,7 +4465,27 @@ impl RouterTrait for Router {
                             &[],
                         )
                     });
-                    SelectedWorker { worker, kv_receipt }
+                    SelectedWorker {
+                        worker,
+                        kv_receipt,
+                        policy_guard: None,
+                    }
+                })
+        } else if let Some(input) = lifecycle_input.as_ref() {
+            policy
+                .select_worker_with_lifecycle(&workers, request_text.as_deref(), None, input)
+                .and_then(|(index, policy_guard)| {
+                    let Some(worker) = workers.get(index).cloned() else {
+                        if let Some(guard) = policy_guard {
+                            guard.on_complete(false);
+                        }
+                        return None;
+                    };
+                    Some(SelectedWorker {
+                        worker,
+                        kv_receipt: None,
+                        policy_guard,
+                    })
                 })
         } else if self.policy_registry.session_affinity().is_enabled()
             && crate::session_affinity::SessionAffinity::applies(policy.name())
@@ -4263,6 +4514,7 @@ impl RouterTrait for Router {
             .map(|worker| SelectedWorker {
                 worker,
                 kv_receipt: None,
+                policy_guard: None,
             })
         } else if kv_ops.is_some() {
             let eligibility = self.kv_placement_eligibility(
@@ -4286,6 +4538,7 @@ impl RouterTrait for Router {
             .map(|receipt| SelectedWorker {
                 worker: workers[receipt.0.worker_index].clone(),
                 kv_receipt: Some(receipt),
+                policy_guard: None,
             })
         } else if let Some(cache) = policy
             .as_any()
@@ -4303,6 +4556,7 @@ impl RouterTrait for Router {
                 .map(|index| SelectedWorker {
                     worker: workers[index].clone(),
                     kv_receipt: None,
+                    policy_guard: None,
                 })
         } else {
             let cache_key = (policy.needs_cache_routing_key())
@@ -4318,9 +4572,15 @@ impl RouterTrait for Router {
                 .map(|worker| SelectedWorker {
                     worker,
                     kv_receipt: None,
+                    policy_guard: None,
                 })
         };
-        let Some(SelectedWorker { worker, kv_receipt }) = selection else {
+        let Some(SelectedWorker {
+            worker,
+            kv_receipt,
+            policy_guard,
+        }) = selection
+        else {
             if let Some(completion) = &program_completion {
                 completion.finish(false);
             }
@@ -4333,10 +4593,13 @@ impl RouterTrait for Router {
         };
         let url = worker.endpoint_url(path);
 
-        let load_tracked =
+        let track_worker =
             policy.tracks_request_load() || program_completion.is_some() || kv_receipt.is_some();
-        let load = load_tracked
-            .then(|| RequestLoadGuard::from_selection(worker.clone(), kv_receipt, true));
+        let load_tracked = track_worker || policy_guard.is_some();
+        let load = load_tracked.then(|| {
+            RequestLoadGuard::from_selection(worker.clone(), kv_receipt, track_worker)
+                .with_policy_guard(policy_guard)
+        });
         let kv_attempt = load.as_ref().and_then(RequestLoadGuard::kv_attempt);
 
         let (body, mut transfers) = if let Some(epd) = &self.epd {
@@ -4393,6 +4656,10 @@ impl RouterTrait for Router {
         }
 
         // Add authorization if configured
+        let force_identity_encoding = is_stream
+            && load
+                .as_ref()
+                .is_some_and(RequestLoadGuard::has_policy_guard);
         if self.epd.is_some() {
             if let Some(headers) = headers {
                 // The same connection-aware filter the other forwarding paths
@@ -4409,6 +4676,7 @@ impl RouterTrait for Router {
                     // reqwest derives these from the body and URL it sends.
                     if name == http::header::CONTENT_LENGTH
                         || name == http::header::CONTENT_TYPE
+                        || (force_identity_encoding && name == http::header::ACCEPT_ENCODING)
                         || (worker.dp_rank().is_some() && name == "x-data-parallel-rank")
                         || header_utils::TRACE_HEADER_NAMES.contains(&name.as_str())
                     {
@@ -4418,13 +4686,32 @@ impl RouterTrait for Router {
                 }
             }
         }
+        if force_identity_encoding {
+            // Streaming policy observation consumes plaintext SSE frames.
+            // Negotiate an identity body even when the original client accepts
+            // compressed responses.
+            request_builder = request_builder.header(http::header::ACCEPT_ENCODING, "identity");
+        }
         if let Some(ref key) = self.api_key {
             request_builder = request_builder.header("Authorization", format!("Bearer {}", key));
         }
 
         // Send request
+        let direct_non_stream =
+            !is_stream && Self::should_proxy_transparent_directly(program_completion.is_some());
+        let use_transparent_producer = is_stream
+            && (program_completion.is_some()
+                || load
+                    .as_ref()
+                    .is_some_and(RequestLoadGuard::has_policy_guard));
+        if !is_stream {
+            if let Some(load) = &load {
+                load.on_non_streaming_dispatch();
+            }
+        }
         let traffic = UserTraffic::begin(worker.as_ref());
         let mut streaming_producer = None;
+        let mut upstream_compressed = false;
         let response = match otel_http::send_client_request(
             request_builder,
             headers,
@@ -4439,6 +4726,7 @@ impl RouterTrait for Router {
         {
             Ok(response) => {
                 let status = response.status();
+                upstream_compressed = is_stream && is_compressed_response(response.headers());
                 let kv_attempt = load.as_ref().and_then(|guard| {
                     guard.response_observation(
                         status,
@@ -4476,8 +4764,13 @@ impl RouterTrait for Router {
                 }
 
                 // Only Program completion needs a full JSON buffer. Ordinary KV
-                // observation stays on the forwarding stream with a bounded copy.
-                if Self::should_proxy_transparent_directly(program_completion.is_some()) {
+                // observation stays on the forwarding stream with a bounded
+                // copy; streaming requests with Program completion or an active
+                // policy lifecycle guard use the decoupled producer so slow
+                // clients do not stall upstream observation.
+                if !use_transparent_producer
+                    && Self::should_proxy_transparent_directly(program_completion.is_some())
+                {
                     let stream = response.bytes_stream();
                     let body = match kv_attempt {
                         Some(attempt) if is_stream => Body::from_stream(
@@ -4555,6 +4848,12 @@ impl RouterTrait for Router {
                         sse_forward_channel(self.sse_forward_stall_timeout, worker.url(), path);
                     let completion = status.is_success().then_some(program_completion).flatten();
                     let stream_end = StreamEnd::for_http_route(path);
+                    let producer_load = load
+                        .as_ref()
+                        .filter(|guard| {
+                            guard.has_policy_guard() && status.is_success() && !upstream_compressed
+                        })
+                        .cloned();
                     streaming_producer = Some(tokio::spawn(async move {
                         let mut stream = stream;
                         let mut stream_ok = true;
@@ -4564,6 +4863,9 @@ impl RouterTrait for Router {
                         {
                             match chunk {
                                 Ok(bytes) => {
+                                    if let Some(load) = &producer_load {
+                                        load.on_http_stream_chunk(&bytes);
+                                    }
                                     if let Some(completion) = &completion {
                                         completion.observe_sse_chunk(&bytes);
                                     }
@@ -4577,6 +4879,11 @@ impl RouterTrait for Router {
                                     forward.fail(format!("Stream error: {error}"));
                                     break;
                                 }
+                            }
+                        }
+                        if !stream_ok {
+                            if let Some(load) = &producer_load {
+                                load.complete_policy(false);
                             }
                         }
                         if let Some(completion) = completion {
@@ -4621,18 +4928,30 @@ impl RouterTrait for Router {
                     .into_response()
             }
         };
-        if response.status().is_success() {
+        let succeeded = response.status().is_success();
+        if succeeded {
             RouterMetrics::record_request(path);
             RouterMetrics::record_generate_duration(start.elapsed());
         } else {
             RouterMetrics::record_request_error(path, "backend_error");
         }
         if load_tracked {
+            let load = load.expect("tracked requests must own a load guard");
+            let complete_on_eof = if !succeeded || upstream_compressed {
+                load.complete_policy(false);
+                false
+            } else if !is_stream && !direct_non_stream {
+                load.complete_policy(true);
+                false
+            } else {
+                true
+            };
             hold_request_load_with_output_frame(
                 response,
-                load.expect("tracked requests must own a load guard"),
+                load,
                 streaming_producer,
                 None,
+                complete_on_eof,
             )
         } else {
             response
@@ -8657,6 +8976,7 @@ mod tests {
             load,
             None,
             Some(consumer),
+            true,
         );
         let mut body = response.into_body().into_data_stream();
         body.next().await.unwrap().unwrap();
@@ -9130,6 +9450,204 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grpc_streaming_dispatch_keeps_kv_slot_in_prefill_until_output_frame_polled() {
+        use crate::backend::pb::{
+            finish_info::FinishReason,
+            inference_server::{Inference, InferenceServer},
+            FinishInfo, GenerateRequest as PbGenerateRequest, GenerateResponse, PromptInfo,
+            SequenceOutput,
+        };
+        use crate::policies::{LoadProvider, LoadSample};
+
+        #[derive(Clone, Default)]
+        struct PromptThenOutput {
+            sent_output: Arc<tokio::sync::Notify>,
+            release_end: Arc<tokio::sync::Notify>,
+        }
+
+        #[tonic::async_trait]
+        impl Inference for PromptThenOutput {
+            type GenerateStreamStream =
+                Pin<Box<dyn Stream<Item = Result<GenerateResponse, tonic::Status>> + Send>>;
+
+            async fn generate(
+                &self,
+                _request: tonic::Request<PbGenerateRequest>,
+            ) -> Result<tonic::Response<GenerateResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn generate_stream(
+                &self,
+                _request: tonic::Request<PbGenerateRequest>,
+            ) -> Result<tonic::Response<Self::GenerateStreamStream>, tonic::Status> {
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                let sent_output = Arc::clone(&self.sent_output);
+                let release_end = Arc::clone(&self.release_end);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(GenerateResponse {
+                            prompt_info: Some(PromptInfo {
+                                num_prompt_tokens: 64,
+                                ..Default::default()
+                            }),
+                            outputs: None,
+                        }))
+                        .await;
+                    let _ = tx
+                        .send(Ok(GenerateResponse {
+                            prompt_info: None,
+                            outputs: Some(SequenceOutput {
+                                index: 0,
+                                text: "hi".into(),
+                                num_tokens: 1,
+                                token_ids: vec![7],
+                                ..Default::default()
+                            }),
+                        }))
+                        .await;
+                    sent_output.notify_one();
+                    release_end.notified().await;
+                    let _ = tx
+                        .send(Ok(GenerateResponse {
+                            prompt_info: None,
+                            outputs: Some(SequenceOutput {
+                                index: 0,
+                                finish_info: Some(FinishInfo {
+                                    finish_reason: FinishReason::Stop as i32,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                        }))
+                        .await;
+                });
+                Ok(tonic::Response::new(Box::pin(ReceiverStream::new(rx))))
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct Guard {
+            seen: tokio::sync::Notify,
+            first_outputs: AtomicU64,
+            completed: Mutex<Option<bool>>,
+        }
+
+        impl PolicyRequestGuard for Guard {
+            fn on_first_output(&self) {
+                self.first_outputs.fetch_add(1, Ordering::AcqRel);
+                self.seen.notify_one();
+            }
+
+            fn on_complete(&self, success: bool) {
+                *self.completed.lock() = Some(success);
+            }
+        }
+
+        let service = PromptThenOutput::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let grpc_url = format!("grpc://{}", listener.local_addr().unwrap());
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server_service = service.clone();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(InferenceServer::new(server_service))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+        tokio::task::yield_now().await;
+
+        let router = create_test_regular_router();
+        router.pin_test_token_ids(vec![1, 2, 3]);
+        let worker: Arc<dyn Worker> =
+            Arc::new(BasicWorker::new(grpc_url.clone(), WorkerType::Regular));
+        let manager = Arc::new(crate::policies::InMemorySlotManager::new());
+        let target = crate::kv_index::RoutableTarget {
+            instance_id: Arc::from("prompt-info"),
+            dp_rank: 0,
+        };
+        let sample = || LoadProvider::sample(manager.as_ref(), &target);
+        let prefill = LoadSample {
+            active_prefill_tokens: 64,
+            active_requests: 1,
+        };
+        let decode = LoadSample {
+            active_prefill_tokens: 0,
+            active_requests: 1,
+        };
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": true,
+        }))
+        .unwrap();
+
+        for with_guard in [false, true] {
+            let guard = with_guard.then(|| Arc::new(Guard::default()));
+            let load = admitted_kv_load(worker.clone(), manager.clone(), target.clone())
+                .with_policy_guard(
+                    guard
+                        .as_ref()
+                        .map(|g| Arc::clone(g) as Arc<dyn PolicyRequestGuard>),
+                );
+            let prepared = router.frontend.prepare(request.clone()).await.unwrap();
+            let response = router
+                .send_typed_request(
+                    &request,
+                    TypedDispatch {
+                        headers: None,
+                        route: "/v1/chat/completions",
+                        worker_url: &grpc_url,
+                        is_stream: true,
+                        completion: None,
+                        load,
+                        prepared: Some(prepared),
+                        request_body: None,
+                        traffic: None,
+                    },
+                    None,
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            tokio::time::timeout(Duration::from_secs(5), service.sent_output.notified())
+                .await
+                .expect("mock gRPC server did not send output frame");
+            if let Some(g) = &guard {
+                tokio::time::timeout(Duration::from_secs(5), g.seen.notified())
+                    .await
+                    .expect("policy guard did not observe gRPC first output");
+                assert_eq!(g.first_outputs.load(Ordering::Acquire), 1);
+            }
+            assert_eq!(sample(), prefill);
+
+            let mut body = response.into_body().into_data_stream();
+            let first = body.next().await.unwrap().unwrap();
+            assert!(!std::str::from_utf8(&first).unwrap().contains("\"hi\""));
+            assert_eq!(sample(), prefill);
+            loop {
+                let chunk = body.next().await.unwrap().unwrap();
+                if std::str::from_utf8(&chunk).unwrap().contains("\"hi\"") {
+                    break;
+                }
+                assert_eq!(sample(), prefill);
+            }
+            assert_eq!(sample(), decode);
+
+            service.release_end.notify_one();
+            while let Some(chunk) = body.next().await {
+                chunk.unwrap();
+            }
+            assert_eq!(worker.load(), 0);
+            assert_eq!(sample(), LoadSample::default());
+            if let Some(g) = &guard {
+                assert_eq!(*g.completed.lock(), Some(true));
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn producer_completion_and_body_drop_release_shared_load_once() {
         let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
             "grpc://producer:50051".into(),
@@ -9153,6 +9671,7 @@ mod tests {
                 load,
                 Some(producer),
                 None,
+                true,
             );
             if cancel {
                 drop(response);
@@ -9610,6 +10129,7 @@ mod tests {
                     None,
                     &[],
                     None,
+                    None,
                 )
                 .expect("Should select a worker");
             selected_urls.push(worker.worker.url().to_string());
@@ -9652,6 +10172,7 @@ mod tests {
                 None,
                 &[],
                 None,
+                None,
             )
             .expect("Should select the remaining healthy worker");
 
@@ -9685,6 +10206,7 @@ mod tests {
             None,
             &[],
             None,
+            None,
         );
         assert!(
             result.is_none(),
@@ -9708,6 +10230,7 @@ mod tests {
                     None,
                     None,
                     excluded,
+                    None,
                     None,
                 )
                 .expect("Should select a worker")
@@ -9741,6 +10264,7 @@ mod tests {
                 None,
                 None,
                 &[],
+                None,
                 None,
             ) {
                 worker_urls_seen.insert(worker.worker.url().to_string());
