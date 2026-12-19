@@ -7,7 +7,7 @@ use crate::backend::preprocess::{
 };
 use crate::config::KvConnector;
 use crate::core::{Worker, WorkerRegistry};
-use crate::kv_index::discovery::CONTROL_TIMEOUT;
+use crate::kv_index::discovery::{split_worker_rank, CONTROL_TIMEOUT};
 use crate::kv_index::KvIndexSupervisor;
 use crate::policies::{
     kv_aware_ops, KvAwareOps, KvAwarePolicy, LoadBalancingPolicy, PdWorkPrices, PromptHashes,
@@ -15,7 +15,7 @@ use crate::policies::{
 use axum::http::HeaderMap;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -23,11 +23,13 @@ use tokio::sync::Mutex;
 const REFRESH_TICK: Duration = Duration::from_secs(1);
 
 type StagePool<'a> = (&'a [Arc<dyn Worker>], Option<&'a dyn KvAwareOps>);
+type DiscoveryHandles = HashMap<String, Weak<[u8]>>;
+type DiscoveredDecodes = dyn Fn(&mut DiscoveryHandles) -> Vec<Arc<dyn Worker>> + Send + Sync;
 
-#[derive(PartialEq, Eq)]
 struct TargetRegistration {
     revision: u64,
     decode: bool,
+    discovery: Option<Weak<[u8]>>,
 }
 
 pub(super) struct PdKvState {
@@ -36,6 +38,7 @@ pub(super) struct PdKvState {
     prefix_preparation_timeout: Duration,
     supervisor: KvIndexSupervisor,
     registry: Option<Arc<WorkerRegistry>>,
+    discovered_decodes: OnceLock<Box<DiscoveredDecodes>>,
     prefill_policy: Option<Arc<dyn LoadBalancingPolicy>>,
     decode_policy: Option<Arc<dyn LoadBalancingPolicy>>,
     // Serializes updates to the target bindings in both policies.
@@ -138,6 +141,7 @@ impl PdKvState {
             ),
             supervisor,
             registry: None,
+            discovered_decodes: OnceLock::new(),
             prefill_policy: None,
             decode_policy: None,
             targets: Mutex::new(HashMap::new()),
@@ -188,6 +192,10 @@ impl PdKvState {
         });
     }
 
+    pub(super) fn track_discovered_decodes(&self, snapshot: Box<DiscoveredDecodes>) {
+        self.discovered_decodes.get_or_init(|| snapshot);
+    }
+
     async fn bind_refresh(&self) {
         let Some(registry) = &self.registry else {
             return;
@@ -210,7 +218,18 @@ impl PdKvState {
             .await;
     }
 
+    pub(super) fn is_current_worker(&self, worker: &Arc<dyn Worker>) -> bool {
+        self.registry.as_ref().is_none_or(|registry| {
+            let current = registry.get_by_url(worker.url());
+            current.is_some_and(|registered| Arc::ptr_eq(worker, &registered))
+        })
+    }
+
     async fn bind_pools(&self, pools: [StagePool<'_>; 2]) {
+        let mut discovered = HashMap::new();
+        let decode = self.discovered_decodes.get().map(|f| f(&mut discovered));
+        let workers = decode.as_deref().unwrap_or(pools[1].0);
+        let pools = [pools[0], (workers, pools[1].1)];
         let bases: HashSet<String> = pools
             .iter()
             .filter(|(_, policy)| policy.is_some())
@@ -227,6 +246,17 @@ impl PdKvState {
         } else {
             bases.clone()
         };
+        let same_registration = |url: &str, old: &TargetRegistration| {
+            let pair = old.discovery.as_ref().zip(discovered.get(url));
+            pair.is_some_and(|(a, b)| a.ptr_eq(b) && a.strong_count() > 0)
+        };
+        if decode.is_some() {
+            for (url, old) in self.targets.lock().await.iter() {
+                if old.decode && !same_registration(url, old) {
+                    self.supervisor.on_worker_removed(split_worker_rank(url).0);
+                }
+            }
+        }
         let registrations = self
             .supervisor
             .refresh_workers(&bases, &plain_only, &prefill_bases)
@@ -234,17 +264,19 @@ impl PdKvState {
 
         let mut targets = self.targets.lock().await;
         // A source probe may outlive the worker it started for.
-        let is_current = |worker: &Arc<dyn Worker>| {
-            self.registry.as_ref().is_none_or(|registry| {
-                registry
-                    .get_by_url(worker.url())
-                    .is_some_and(|current| Arc::ptr_eq(worker, &current))
-            })
+        let is_current = |worker: &Arc<dyn Worker>| match discovered.get(worker.url()) {
+            None => self.is_current_worker(worker),
+            Some(handle) if handle.strong_count() > 0 => true,
+            Some(_) => {
+                self.supervisor.on_worker_removed(worker.base_url());
+                false
+            }
         };
         targets.retain(|url, target| {
             let (workers, policy) = pools[usize::from(target.decode)];
             if let Some(policy) = policy {
                 let still_registered = match &self.registry {
+                    _ if target.decode && decode.is_some() => same_registration(url, target),
                     Some(registry) => registry.get_by_url(url).is_some_and(|worker| {
                         if target.decode {
                             worker.worker_type() == crate::core::WorkerType::Decode
@@ -271,8 +303,11 @@ impl PdKvState {
                 let target = TargetRegistration {
                     revision: registration.map_or(0, |registration| registration.revision),
                     decode: stage == 1,
+                    discovery: discovered.get(worker.url()).cloned(),
                 };
-                if targets.get(worker.url()) == Some(&target) {
+                if targets.get(worker.url()).is_some_and(|old| {
+                    old.revision == target.revision && old.decode == target.decode
+                }) {
                     continue;
                 }
                 policy.unregister_worker(worker.url());
@@ -335,7 +370,7 @@ impl PdKvState {
         }
     }
 
-    async fn credit_by_base(&self, bases: &[String], request: &Value) -> HashMap<String, bool> {
+    pub async fn credit_by_base(&self, bases: &[String], request: &Value) -> HashMap<String, bool> {
         #[cfg(all(test, feature = "cpu", feature = "ready"))]
         let _wait = self.credit_gate.lock().await;
         self.supervisor
@@ -430,7 +465,7 @@ impl PdKvState {
     }
 
     /// Render the request against each base, or reuse the router's own ids.
-    async fn tokenize(
+    pub(super) async fn tokenize(
         &self,
         bases: Vec<String>,
         request: &Value,
@@ -549,6 +584,24 @@ impl PdKvState {
             return None;
         }
         kv.prepare_decode_prices(&inputs, hashes, self.nixl_decode_replay)
+    }
+
+    pub(super) fn local_prefill_revision(&self, worker: &dyn Worker) -> Option<u64> {
+        let rank = u32::try_from(worker.dp_rank().unwrap_or(0)).ok()?;
+        let base = worker.base_url();
+        let revision = self.supervisor.local_prefill_revision(base, rank)?;
+        if self.discovered_decodes.get().is_some() {
+            let targets = self.targets.try_lock().ok()?;
+            let target = targets.get(worker.url())?;
+            if target.revision != revision || target.discovery.as_ref()?.strong_count() == 0 {
+                return None;
+            }
+        }
+        Some(revision)
+    }
+
+    pub(super) fn worker_probe(&self, url: &str) -> reqwest::RequestBuilder {
+        crate::core::worker::worker_get(&self.client, url, self.api_key.as_deref())
     }
 
     /// Marginal Decode context per candidate, priced against the KV index.
@@ -1031,6 +1084,7 @@ mod kv_input_tests {
                 }});
                 let mut layout = publisher.layout("engine-model");
                 layout["ranks"][0]["rank"] = json!(rank);
+                layout["nixl_pull_local_prefill"] = json!(true);
                 if rank != 0 {
                     app = app.route("/metrics", get(move || async move {
                         format!("vllm:cache_config_info{{engine=\"{rank}\",prefix_caching_hash_algo=\"sha256_cbor\"}} 1\n")
@@ -1147,6 +1201,9 @@ mod kv_input_tests {
             assert_eq!(work.new_prefill_tokens, 1);
             assert!(work.placement_verified);
             drop(validated);
+            let revision = state.local_prefill_revision(workers[0].as_ref());
+            assert_eq!(revision.is_some(), !static_source, "publisher rank {rank}");
+            assert!(state.supervisor.local_prefill_revision(&base, 3).is_none());
             drop(state);
             task.abort();
         }
@@ -1224,6 +1281,7 @@ mod kv_input_tests {
                 TargetRegistration {
                     revision: 1,
                     decode: true,
+                    discovery: None,
                 },
             );
         }
