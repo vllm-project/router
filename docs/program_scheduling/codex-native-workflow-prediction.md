@@ -1,0 +1,79 @@
+# Codex-native workflow prediction
+
+Status: **implemented**. Return-time prediction for live Codex traffic using
+**only** Codex wire signals from `openai/codex` (`codex-rs`). The router does
+**not** synthesize `vllm_xargs.agentic_context` and does not invent SWE
+role/spawn vocabularies.
+
+Histogram / EU / CVaR **algorithms** are shared with AgentInfer, but
+`workflow_profile_id=codex-native` uses **Codex-native key columns** on
+`ReturnTimeKey` / `ProgramIdentity` — not AgentInfer's `agent_role` /
+`spawn_reason`.
+
+Implementation: `src/program_scheduling/codex_workflow.rs` + overlay in
+`identity.rs` + Codex backoff in `return_time.rs`.
+
+## Codex-native key columns
+
+| Key column | Codex-native source |
+| --- | --- |
+| `workflow_profile_id` | constant `codex-native` |
+| `model_pool` | request model (unchanged) |
+| `subagent_kind` | metadata `subagent_kind` only (not `x-openai-subagent`, not `agent_name`, not `thread_source`) |
+| `request_kind` | `request_kind`, or compaction.reason/phase when `request_kind=compaction` (not `turn_trigger`) |
+| `blocks_parent` | `true` iff `parent_thread_id` present **and** metadata `subagent_kind=thread_spawn` |
+| `expected_resume` | `true` for absent / `turn` / `prewarm` / `compaction`; `false` only for detached `memory` |
+| `step_id` / `step_bucket` | unset (scheduler auto-increments; not `window_number`) |
+
+AgentInfer continues to use `agent_role` / `spawn_reason`. Codex leaves those
+unset and fills `subagent_kind` / `request_kind` instead.
+
+## Codex wire ingress
+
+Single ingress: both `session-id` and a non-empty `x-codex-turn-metadata`
+payload
+([`CodexResponsesMetadata`](https://github.com/openai/codex/blob/main/codex-rs/core/src/responses_metadata.rs)).
+A bare `session-id` alone does not select `codex-native`.
+There is no `vllm_xargs.codex_workflow` body mirror, no `x-openai-subagent`
+fallback, and no `x-codex-parent-thread-id` header fallback.
+
+| Codex signal | Record field |
+| --- | --- |
+| `session-id` (identity gate) | `session_id` |
+| metadata `parent_thread_id` | `parent_thread_id` |
+| metadata `subagent_kind` | `subagent_kind` (canonical role-like key) |
+| metadata `request_kind` | `request_kind` (`turn` / `prewarm` / `compaction` / `memory`) |
+| metadata `compaction.{phase,reason}` | `compaction_phase` / `compaction_reason` |
+Canonical `agentic_context` remains a separate path (takes precedence; no Codex overlay).
+
+## What we deliberately do **not** do
+
+- Change histogram / EU / CVaR **algorithms** relative to AgentInfer; only the
+  Codex key schema differs.
+- Stuff Codex values into AgentInfer columns (`agent_role` / `spawn_reason`).
+- Fall back to `x-openai-subagent` / `collab_spawn` for `subagent_kind` or
+  `blocks_parent` (different token than metadata `thread_spawn`; splits buckets).
+- Fall back to `agent_name` for `subagent_kind` (Codex `agent_name` is a path
+  such as `/root` / `/root/worker`, not a kind token).
+- Read workflow facts from a body mirror or compatibility headers, or
+  invent a profile version: Codex turn metadata carries no version field.
+- Map `thread_source` or `turn_trigger` into prediction keys (origin/launch
+  modality, not workflow role/stage).
+- Pin `window_number` → `step_id` (freezes step buckets; leave unset to auto-increment).
+- Borrow AgentInfer body fields (`agentic_context.step_id`, SWE `spawn_reason`, …)
+  into the Codex contract.
+- Invent `lead` / `child` roles.
+
+## Backoff
+
+1. drop `step_bucket` (auto-incremented step)
+2. drop `request_kind`
+3. keep `subagent_kind` + model under `codex-native`
+4. model only under `codex-native`
+5. global `codex-native`
+
+## Acceptance
+
+- No path synthesizes `agentic_context` from Codex headers.
+- Codex keys use Codex-named columns; AgentInfer keys stay on AgentInfer columns.
+- Histogram / EU / CVaR algorithms unchanged.

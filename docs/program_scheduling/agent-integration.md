@@ -147,6 +147,18 @@ seat. It does not reserve physical vLLM KV. To make a retained seat useful:
 - verify actual cached prompt tokens, because physical eviction can still
   remove a logically retained prefix.
 
+## Codex-native workflow prediction
+
+Live Codex traffic under `program_scheduling_enable_key=auto` uses **Codex-native
+prediction key columns** (`subagent_kind`, `request_kind`, plus shared
+`blocks_parent` / `expected_resume` / `step_bucket`) sourced from Codex wire
+metadata only (`x-codex-turn-metadata.subagent_kind` / `request_kind` /
+`parent_thread_id`, …)—not from `agentic_context`, not from any header or
+body fallback, and not by stuffing values into AgentInfer's `agent_role` /
+`spawn_reason`. Histogram/EU algorithms are shared; the key schema is
+Codex-specific. See
+[Codex-native workflow prediction](codex-native-workflow-prediction.md).
+
 ## Router rollout
 
 Enable Program scheduling with the canonical opt-in contract and start workflow

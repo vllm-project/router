@@ -27,6 +27,10 @@ pub struct ProgramDiagnostic {
     pub blocks_parent: bool,
     pub agent_role: Option<String>,
     pub spawn_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_kind: Option<String>,
     pub workflow_profile_id: Option<String>,
     pub profile_version: Option<String>,
     pub step_id: u64,
@@ -289,6 +293,8 @@ impl ProgramScheduler {
                     blocks_parent: decision.blocks_parent,
                     agent_role: decision.agent_role.clone(),
                     spawn_reason: decision.spawn_reason.clone(),
+                    subagent_kind: decision.subagent_kind.clone(),
+                    request_kind: decision.request_kind.clone(),
                     workflow_profile_id: decision.workflow_profile_id.clone(),
                     profile_version: decision.profile_version.clone(),
                     step_id: decision.step_id,

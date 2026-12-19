@@ -50,8 +50,16 @@ pub(crate) struct ReturnTimeKey {
     pub workflow_profile_id: Option<String>,
     pub profile_version: Option<String>,
     pub model_pool: Option<String>,
+    /// AgentInfer / canonical path role dimension.
     pub agent_role: Option<String>,
+    /// AgentInfer / canonical path stage dimension.
     pub spawn_reason: Option<String>,
+    /// Codex-native path role-like dimension (`subagent_kind` / subagent / agent_name).
+    #[serde(default)]
+    pub subagent_kind: Option<String>,
+    /// Codex-native path stage-like dimension (`request_kind` / compaction subtype).
+    #[serde(default)]
+    pub request_kind: Option<String>,
     pub blocks_parent: Option<bool>,
     pub expected_resume: Option<bool>,
     pub step_bucket: Option<u64>,
@@ -698,6 +706,8 @@ mod tests {
             model_pool: Some("model".into()),
             agent_role: None,
             spawn_reason: None,
+            subagent_kind: None,
+            request_kind: None,
             blocks_parent: None,
             expected_resume: None,
             step_bucket: None,

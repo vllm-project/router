@@ -2585,4 +2585,164 @@ mod tests {
             ProgramState::Paused
         );
     }
+
+    #[tokio::test]
+    async fn codex_headers_flow_through_scheduler_to_prediction_keys() {
+        use crate::program_scheduling::codex_workflow::CODEX_NATIVE_PROFILE;
+        use crate::program_scheduling::{output_length, WorkflowSchema};
+        use crate::request_identity::{
+            CODEX_SESSION_HEADER, CODEX_THREAD_HEADER, CODEX_TURN_METADATA_HEADER,
+        };
+        use http::HeaderMap;
+
+        let mut config = ProgramSchedulerConfig::default();
+        config.prediction_profile.mode = PredictionMode::Shadow;
+        config.prediction_profile.step_bucket_size = 1;
+        let scheduler = ProgramScheduler::new(config);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CODEX_SESSION_HEADER, "session-a".parse().unwrap());
+        headers.insert(CODEX_THREAD_HEADER, "child".parse().unwrap());
+        headers.insert(
+            CODEX_TURN_METADATA_HEADER,
+            concat!(
+                r#"{"request_kind":"turn","subagent_kind":"thread_spawn","#,
+                r#""parent_thread_id":"lead"}"#
+            )
+            .parse()
+            .unwrap(),
+        );
+        let identity = ProgramIdentity::from_request(Some(&headers), None, Some("model"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(identity.workflow_schema(), WorkflowSchema::CodexNative);
+
+        let dispatch = scheduler
+            .acquire(
+                identity,
+                crate::program_scheduling::ContextTokens::estimated(100),
+                &[target()],
+                None,
+            )
+            .await
+            .unwrap();
+
+        {
+            let state = scheduler.state.lock();
+            let decision = &state.decisions[dispatch.program()];
+            assert_eq!(decision.workflow_schema, WorkflowSchema::CodexNative);
+            assert_eq!(
+                decision.workflow_profile_id.as_deref(),
+                Some(CODEX_NATIVE_PROFILE)
+            );
+            assert_eq!(decision.subagent_kind.as_deref(), Some("thread_spawn"));
+            assert_eq!(decision.request_kind.as_deref(), Some("turn"));
+            assert!(decision.expected_resume);
+            assert!(decision.blocks_parent);
+            assert!(decision.agent_role.is_none());
+            assert!(decision.spawn_reason.is_none());
+        }
+
+        let return_keys = dispatch.return_time_keys();
+        assert!(!return_keys.is_empty());
+        assert_eq!(
+            return_keys[0].workflow_profile_id.as_deref(),
+            Some(CODEX_NATIVE_PROFILE)
+        );
+        assert_eq!(
+            return_keys[0].subagent_kind.as_deref(),
+            Some("thread_spawn")
+        );
+        assert_eq!(return_keys[0].request_kind.as_deref(), Some("turn"));
+        assert!(return_keys[0].agent_role.is_none());
+        assert!(return_keys[0].spawn_reason.is_none());
+        assert!(return_keys.iter().any(|k| k.request_kind.is_none()
+            && k.subagent_kind.as_deref() == Some("thread_spawn")
+            && k.workflow_profile_id.as_deref() == Some(CODEX_NATIVE_PROFILE)));
+
+        let output_keys = output_length::keys_for_request(
+            &ProgramIdentity::from_request(Some(&headers), None, Some("model"))
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(
+            output_keys[0].workflow_profile_id.as_deref(),
+            Some(CODEX_NATIVE_PROFILE)
+        );
+        assert_eq!(output_keys[0].profile_role.as_deref(), Some("turn"));
+
+        scheduler.complete(&dispatch, true, true, Some(100), Some(0.1));
+    }
+
+    #[tokio::test]
+    async fn canonical_profile_named_codex_native_keeps_agentinfer_ladder() {
+        use crate::program_scheduling::codex_workflow::CODEX_NATIVE_PROFILE;
+        use crate::program_scheduling::{output_length, WorkflowSchema};
+
+        let mut config = ProgramSchedulerConfig::default();
+        config.prediction_profile.mode = PredictionMode::Shadow;
+        let scheduler = ProgramScheduler::new(config);
+
+        let identity = ProgramIdentity::from_request(
+            None,
+            Some(&json!({"vllm_xargs":{"agentic_context":{
+                "program_id":"task:worker",
+                "task_id":"task",
+                "agent_id":"worker",
+                "agent_role":"subagent",
+                "spawn_reason":"explore",
+                "workflow_profile_id":"codex-native",
+                "expected_resume":true
+            }}})),
+            Some("model"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            identity.workflow_schema(),
+            WorkflowSchema::CanonicalAgenticContext
+        );
+        assert_eq!(identity.workflow_profile_id(), Some(CODEX_NATIVE_PROFILE));
+
+        let dispatch = scheduler
+            .acquire(
+                identity.clone(),
+                crate::program_scheduling::ContextTokens::estimated(100),
+                &[target()],
+                None,
+            )
+            .await
+            .unwrap();
+
+        {
+            let state = scheduler.state.lock();
+            let decision = &state.decisions[dispatch.program()];
+            assert_eq!(
+                decision.workflow_schema,
+                WorkflowSchema::CanonicalAgenticContext
+            );
+            assert_eq!(decision.agent_role.as_deref(), Some("subagent"));
+            assert_eq!(decision.spawn_reason.as_deref(), Some("explore"));
+            assert!(decision.subagent_kind.is_none());
+            assert!(decision.request_kind.is_none());
+        }
+
+        let return_keys = dispatch.return_time_keys();
+        assert_eq!(return_keys[0].agent_role.as_deref(), Some("subagent"));
+        assert_eq!(return_keys[0].spawn_reason.as_deref(), Some("explore"));
+        assert!(return_keys[0].subagent_kind.is_none());
+        assert!(return_keys[0].request_kind.is_none());
+        assert!(return_keys
+            .iter()
+            .any(|k| k.spawn_reason.is_none() && k.agent_role.as_deref() == Some("subagent")));
+
+        let output_keys = output_length::keys_for_request(&identity);
+        assert_eq!(output_keys[0].profile_role.as_deref(), Some("explore"));
+        assert_eq!(
+            output_keys[0].workflow_profile_id.as_deref(),
+            Some(CODEX_NATIVE_PROFILE)
+        );
+
+        scheduler.complete(&dispatch, true, true, Some(100), Some(0.1));
+    }
 }

@@ -10,7 +10,7 @@ use super::return_time::PendingReturnPrediction;
 use super::{
     ContextTokens, ProgramBindingStrategy, ProgramBindings, ProgramRef, ProgramRuntime,
     ProgramSchedulingEnableKey, ProgramTarget, ProgressTtlConfig, ProgressTtlFactors,
-    TokenCountMode, TokenizerFingerprint,
+    TokenCountMode, TokenizerFingerprint, WorkflowSchema,
 };
 use crate::config::types::PredictionProfileConfig;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -249,7 +249,10 @@ pub(crate) struct ProgramDecisionState {
     pub(crate) expected_resume: bool,
     pub(crate) agent_role: Option<String>,
     pub(crate) spawn_reason: Option<String>,
+    pub(crate) subagent_kind: Option<String>,
+    pub(crate) request_kind: Option<String>,
     pub(crate) workflow_profile_id: Option<String>,
+    pub(crate) workflow_schema: WorkflowSchema,
     pub(crate) profile_version: Option<String>,
     pub(crate) step_id: u64,
     pub(crate) home_target: Option<String>,
@@ -311,7 +314,10 @@ impl ProgramDecisionState {
             expected_resume: true,
             agent_role: None,
             spawn_reason: None,
+            subagent_kind: None,
+            request_kind: None,
             workflow_profile_id: None,
+            workflow_schema: WorkflowSchema::CanonicalAgenticContext,
             profile_version: None,
             step_id: 0,
             last_target: home_target.clone(),
