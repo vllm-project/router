@@ -236,13 +236,56 @@ pub(super) fn prepare_stream_usage_body<T: serde::Serialize>(
 ///
 /// The Router injects `stream_options.include_usage` upstream for exact token
 /// facts, but a client that did not request usage must not receive that chunk.
-/// Lines are buffered across chunk boundaries; other bytes pass through.
+/// ProgramUsageAccumulator merges partial usage across events for scheduling.
+/// Metrics need the final usage-only event, which the outgoing observer never
+/// sees when this filter removes it.
 #[derive(Debug, Default)]
 pub(super) struct SseUsageStripper {
     pending: Vec<u8>,
+    stripped_usage: Option<super::response_metrics::Usage>,
+    usage_candidate: Option<super::response_metrics::Usage>,
+    saw_done: bool,
 }
 
 impl SseUsageStripper {
+    /// A blank line or EOF commits the last complete usage event.
+    fn commit_usage(&mut self) {
+        if let Some(usage) = self.usage_candidate.take() {
+            self.stripped_usage = Some(usage);
+        }
+    }
+
+    fn strip_pending_line(&mut self) -> bool {
+        use super::response_metrics::{classify_terminal_usage_frame, TerminalUsageFrame};
+
+        let Some(data) = sse_data(&self.pending) else {
+            return false;
+        };
+        if data == b"[DONE]" {
+            self.saw_done = true;
+            self.usage_candidate = None;
+            return false;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(data) else {
+            return false;
+        };
+        let frame = classify_terminal_usage_frame(&value);
+        if !self.saw_done {
+            self.usage_candidate = match frame {
+                TerminalUsageFrame::UsageOnly(usage) => Some(usage),
+                TerminalUsageFrame::NonEmptyChoices => {
+                    self.stripped_usage = None;
+                    None
+                }
+                TerminalUsageFrame::StripOnly | TerminalUsageFrame::Ignore => None,
+            };
+        }
+        matches!(
+            frame,
+            TerminalUsageFrame::UsageOnly(_) | TerminalUsageFrame::StripOnly
+        )
+    }
+
     pub(super) fn push(&mut self, chunk: &[u8]) -> Result<Option<Bytes>, &'static str> {
         let mut out = Vec::new();
         for part in chunk.split_inclusive(|byte| *byte == b'\n') {
@@ -254,7 +297,10 @@ impl SseUsageStripper {
             }
             self.pending.extend_from_slice(part);
             if part.ends_with(b"\n") {
-                if !is_usage_sse_line(&self.pending) {
+                if self.pending.trim_ascii().is_empty() {
+                    self.commit_usage();
+                }
+                if !self.strip_pending_line() {
                     out.extend_from_slice(&self.pending);
                 }
                 self.pending.clear();
@@ -263,9 +309,15 @@ impl SseUsageStripper {
         Ok((!out.is_empty()).then(|| Bytes::from(out)))
     }
 
+    pub(super) fn stripped_usage(&self) -> Option<super::response_metrics::Usage> {
+        self.stripped_usage
+    }
+
     pub(super) fn finish(&mut self) -> Option<Bytes> {
-        let line = std::mem::take(&mut self.pending);
-        (!line.is_empty() && !is_usage_sse_line(&line)).then(|| Bytes::from(line))
+        let strip = self.strip_pending_line();
+        let tail = std::mem::take(&mut self.pending);
+        self.commit_usage();
+        (!strip && !tail.is_empty()).then(|| Bytes::from(tail))
     }
 }
 
@@ -273,35 +325,8 @@ fn sse_data(line: &[u8]) -> Option<&[u8]> {
     Some(line.strip_prefix(b"data:")?.trim_ascii())
 }
 
-fn is_error_frame(value: &Value) -> bool {
-    value.get("error").is_some_and(|error| !error.is_null())
-        || value.get("object").and_then(Value::as_str) == Some("error")
-}
-
 fn top_level_usage(value: &Value) -> Option<&Value> {
     value.get("usage").filter(|usage| !usage.is_null())
-}
-
-/// Whether one SSE line is the final usage-only frame.
-///
-/// Only the trailing frame emitted for `stream_options.include_usage` may be
-/// removed. A backend that also attaches `usage` (possibly `null`) to ordinary
-/// deltas, or emits usage alongside non-empty `choices`, must keep those
-/// frames: dropping them would lose content, tool calls and finish reasons.
-/// Error frames must also survive, even when they include usage.
-fn is_usage_sse_line(line: &[u8]) -> bool {
-    let Some(data) = sse_data(line) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_slice::<Value>(data) else {
-        return false;
-    };
-    !is_error_frame(&value)
-        && top_level_usage(&value).is_some()
-        && value
-            .get("choices")
-            .and_then(Value::as_array)
-            .is_none_or(Vec::is_empty)
 }
 
 impl ProgramCompletionInner {
@@ -384,7 +409,7 @@ struct ProgramUsageAccumulator {
 impl ProgramUsageAccumulator {
     fn observe_json(&mut self, body: &[u8]) {
         if let Ok(value) = serde_json::from_slice::<Value>(body) {
-            self.wire_error |= is_error_frame(&value);
+            self.wire_error |= super::response_metrics::is_error(&value);
             self.observe_value(&value);
         }
     }
@@ -531,6 +556,58 @@ mod tests {
         assert!(stripper.push(part_a).unwrap().is_none());
         assert_eq!(stripper.push(part_b).unwrap().as_deref(), Some(&b"\n"[..]));
         assert!(stripper.finish().is_none());
+    }
+
+    #[test]
+    fn metrics_only_observe_complete_final_stripped_usage() {
+        let mut stripper = SseUsageStripper::default();
+        stripper
+            .push(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3}}\n")
+            .unwrap();
+        assert_eq!(stripper.stripped_usage(), None);
+        stripper.push(b"\n").unwrap();
+        assert_eq!(stripper.stripped_usage(), Some((Some(3), None)));
+        stripper
+            .push(b"data: {\"choices\":[{\"text\":\"x\"}]}\n\n")
+            .unwrap();
+        assert_eq!(stripper.stripped_usage(), None);
+        stripper
+            .push(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4}}\n\ndata: [DONE]\n\n")
+            .unwrap();
+        stripper
+            .push(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":999}}\n\n")
+            .unwrap();
+        assert_eq!(stripper.stripped_usage(), Some((Some(4), None)));
+
+        // Suppress injected usage even without choices, but don't count it as final.
+        for frame in [
+            &b"data: {\"usage\":{\"prompt_tokens\":5}}"[..],
+            &b"data: {\"choices\":[],\"usage\":{\"total_tokens\":5}}"[..],
+        ] {
+            for suffix in [b"".as_slice(), b"\n\n"] {
+                let mut hidden = SseUsageStripper::default();
+                assert!(hidden.push(&frame[..8]).unwrap().is_none());
+                let tail = [&frame[8..], suffix].concat();
+                assert_eq!(
+                    hidden.push(&tail).unwrap().unwrap_or_default().trim_ascii(),
+                    b""
+                );
+                assert!(hidden.finish().is_none());
+                assert_eq!(hidden.stripped_usage(), None);
+            }
+        }
+
+        // finish() promotes a pending usage-only line at EOF with or without a trailing newline.
+        for tail in [
+            &b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":6,\"completion_tokens\":2}}\n"[..],
+            &b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":6,\"completion_tokens\":2}}"[..],
+        ] {
+            let mut eof_stripper = SseUsageStripper::default();
+            assert!(eof_stripper.push(tail).unwrap().is_none());
+            assert_eq!(eof_stripper.stripped_usage(), None);
+            assert!(eof_stripper.finish().is_none());
+            assert_eq!(eof_stripper.stripped_usage(), Some((Some(6), Some(2))));
+        }
     }
 
     #[test]
