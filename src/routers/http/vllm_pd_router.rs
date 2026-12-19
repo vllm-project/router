@@ -2385,7 +2385,10 @@ impl VllmPDRouter {
                 headers,
                 true,
                 Some(&router_prompts),
-                self.decode_commit_can_defer(&prefill_workers),
+                // A schema rejection after prefill would strand KV on P.
+                // Bind the actual D now so both checks run before Generate.
+                prepared.engine_reasoning_gate.is_none()
+                    && self.decode_commit_can_defer(&prefill_workers),
             )
             .await
         else {
@@ -2401,8 +2404,7 @@ impl VllmPDRouter {
             decode_worker.url(),
             self.policy_registry.get_decode_policy().name()
         );
-        // The gRPC handshake carries the same connector JSON as HTTP, so a
-        // connector that tolerates a late decode choice gets one here too.
+        // Only requests that need no pair preflight can defer Decode.
         let commit = attempt.decode_pending_commit().then(|| {
             DecodeCommitInput::for_request(
                 DecodePoolSource::Registry,
@@ -2909,7 +2911,7 @@ impl VllmPDRouter {
     #[allow(clippy::too_many_arguments)]
     async fn process_grpc_two_stage(
         &self,
-        prepared: crate::backend::PreparedRequest,
+        mut prepared: crate::backend::PreparedRequest,
         prefill_worker: Arc<dyn Worker>,
         decode_worker: Arc<dyn Worker>,
         path: &str,
@@ -2919,6 +2921,17 @@ impl VllmPDRouter {
         headers: Option<&HeaderMap>,
     ) -> Response {
         let start_time = Instant::now();
+        if commit.is_none() {
+            if let Err(response) = self
+                .grpc_frontend
+                .preflight_pair(&mut prepared, prefill_worker.url(), decode_worker.url())
+                .await
+            {
+                attempt.release();
+                return response;
+            }
+        }
+
         let prefill_base_url = prefill_worker.base_url().to_string();
         let prefill_dp_rank = prefill_worker.dp_rank();
         let decode_base_url = decode_worker.base_url().to_string();
