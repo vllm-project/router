@@ -473,7 +473,7 @@ impl BasicWorker {
         self
     }
 
-    /// Bind a bearer credential to this worker's HTTP health and generation probes.
+    /// Bind a bearer credential to this worker's health and HTTP generation probes.
     pub fn with_worker_api_key(mut self, api_key: Option<Arc<str>>) -> Self {
         self.api_key = api_key;
         self
@@ -563,7 +563,12 @@ impl Worker for BasicWorker {
             }
             ConnectionMode::Grpc => {
                 let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
-                crate::backend::check_grpc_health(self.url(), timeout).await
+                crate::backend::health::check_grpc_health_with_auth(
+                    self.url(),
+                    self.api_key.as_deref(),
+                    timeout,
+                )
+                .await
             }
         };
 
@@ -686,7 +691,7 @@ impl DPAwareWorker {
         self
     }
 
-    /// Bind a bearer credential to this worker's HTTP health and generation probes.
+    /// Bind a bearer credential to this worker's health and HTTP generation probes.
     pub fn with_worker_api_key(mut self, api_key: Option<Arc<str>>) -> Self {
         self.base_worker = self.base_worker.with_worker_api_key(api_key);
         self
