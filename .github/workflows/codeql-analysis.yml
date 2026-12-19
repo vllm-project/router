@@ -20,6 +20,14 @@ on:
   schedule:
     - cron: '0 */24 * * *'
 
+# A retry uses the original SHA and must not displace the latest PR scan.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == '1'
+      && format('pr-{0}', github.event.pull_request.number)
+      || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
 jobs:
   analyze:
     name: Analyze
@@ -42,6 +50,7 @@ jobs:
 
     # Initializes the CodeQL tools for scanning.
     - name: Initialize CodeQL
+      id: init
       uses: github/codeql-action/init@v4
       with:
         languages: ${{ matrix.language }}
@@ -50,5 +59,17 @@ jobs:
         # Prefix the list here with "+" to use these queries and those in the config file.
         # queries: ./path/to/local/query, your-org/your-repo/queries@main
 
+    # Keep Cargo output outside the source tree and separate from pre-commit's cache.
+    - name: Cache Cargo dependencies for CodeQL
+      uses: Swatinem/rust-cache@v2
+      with:
+        key: codeql-${{ steps.init.outputs.codeql-version }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', '.cargo/config.toml') }}
+        cache-bin: false
+        cache-targets: false
+        cache-directories: ${{ runner.temp }}/codeql-rust-target
+        save-if: ${{ github.event_name != 'pull_request' }}
+
     - name: Perform CodeQL Analysis
       uses: github/codeql-action/analyze@v4
+      env:
+        CODEQL_EXTRACTOR_RUST_OPTION_CARGO_TARGET_DIR: ${{ runner.temp }}/codeql-rust-target
