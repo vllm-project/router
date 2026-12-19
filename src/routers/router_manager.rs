@@ -197,6 +197,15 @@ impl RouterManager {
         &self,
         config: WorkerConfigRequest,
     ) -> Result<WorkerApiResponse, WorkerErrorResponse> {
+        // This entry point builds BasicWorker, which never expands HTTP ranks.
+        if !matches!(config.worker_type.as_deref(), Some("prefill" | "decode")) {
+            crate::routers::router::validate_http_rank(&config.url, 1).map_err(|error| {
+                WorkerErrorResponse {
+                    error,
+                    code: "INVALID_WORKER_URL".into(),
+                }
+            })?;
+        }
         // Build labels from configuration
         let mut labels = config.labels.clone();
 
@@ -285,17 +294,8 @@ impl RouterManager {
                     .as_any()
                     .downcast_ref::<crate::routers::router::Router>()
             }) {
-                let info = router.discover_kv_worker(worker_arc.base_url()).await;
-                if self
-                    .worker_registry
-                    .get_by_url(worker_arc.url())
-                    .is_some_and(|current| Arc::ptr_eq(&current, &worker_arc))
-                {
-                    router.register_kv_target(
-                        worker_arc.as_ref(),
-                        info.as_ref().map(|(info, _)| info),
-                    );
-                }
+                router.discover_kv_worker(worker_arc.base_url()).await;
+                router.register_kv_target(&worker_arc);
             } else {
                 if let Some(kv) = kv_aware_ops(policy.as_ref()) {
                     kv.register_worker(worker_arc.as_ref(), None, None);
@@ -1070,6 +1070,12 @@ mod tests {
                 registry.clone(),
                 policies,
             );
+            let pinned = format!("{url}@0");
+            assert!(WorkerManagement::add_worker(&manager, &pinned)
+                .await
+                .unwrap_err()
+                .contains("without @rank"));
+            assert!(registry.get_by_url(&pinned).is_none());
             let labels = hint.map_or_else(Default::default, |value| {
                 [("policy".to_string(), value.to_string())]
                     .into_iter()
