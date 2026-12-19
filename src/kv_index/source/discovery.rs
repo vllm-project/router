@@ -402,6 +402,7 @@ impl KvIndexSupervisor {
     pub(crate) fn local_prefill_revision(&self, base: &str, rank: u32) -> Option<u64> {
         let lifecycles = self.lifecycles.lock();
         let lifecycle = lifecycles.get(base)?;
+        let rank = lifecycle.index_rank(rank)?;
         let state = lifecycle.state.lock();
         let descriptor = state.descriptor.as_ref()?;
         (!self.static_pd_sources.contains_key(base)

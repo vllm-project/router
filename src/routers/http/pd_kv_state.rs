@@ -1083,6 +1083,7 @@ mod kv_input_tests {
                 }});
                 let mut layout = publisher.layout("engine-model");
                 layout["ranks"][0]["rank"] = json!(rank);
+                layout["nixl_pull_local_prefill"] = json!(true);
                 if rank != 0 {
                     app = app.route("/metrics", get(move || async move {
                         format!("vllm:cache_config_info{{engine=\"{rank}\",prefix_caching_hash_algo=\"sha256_cbor\"}} 1\n")
@@ -1199,6 +1200,9 @@ mod kv_input_tests {
             assert_eq!(work.new_prefill_tokens, 1);
             assert!(work.placement_verified);
             drop(validated);
+            let revision = state.local_prefill_revision(workers[0].as_ref());
+            assert_eq!(revision.is_some(), !static_source, "publisher rank {rank}");
+            assert!(state.supervisor.local_prefill_revision(&base, 3).is_none());
             drop(state);
             task.abort();
         }
