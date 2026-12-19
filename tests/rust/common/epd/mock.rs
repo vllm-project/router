@@ -32,7 +32,7 @@ pub enum Mode {
     /// Hold, then the normal reply.
     HoldThenReply,
     /// Hold, then this status and a JSON error.
-    HoldThenFailWithStatus(u16),
+    HoldThenFailWithStatus(StatusCode),
     /// The headers and the first byte of the body at once; hold the rest.
     StallBody,
     /// `StallBody`, but the body is not JSON.
@@ -386,14 +386,6 @@ fn prefill_reply(push: bool) -> Value {
     json!({"kv_transfer_params": kv})
 }
 
-fn failure(status: u16) -> Response {
-    (
-        StatusCode::from_u16(status).unwrap(),
-        Json(json!({"error": "injected failure"})),
-    )
-        .into_response()
-}
-
 /// The axum handler for `serve`.
 async fn handle(State(mock): State<Mock>, Json(request): Json<Value>) -> Response {
     let life = mock.arrive(request.clone());
@@ -410,7 +402,7 @@ async fn handle(State(mock): State<Mock>, Json(request): Json<Value>) -> Respons
         Mode::HoldThenFailWithStatus(status) => {
             mock.hold().await;
             life.finish();
-            failure(status)
+            (status, Json(json!({"error": "injected failure"}))).into_response()
         }
         Mode::StallBody
         | Mode::StallBodyInvalidJson
