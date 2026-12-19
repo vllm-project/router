@@ -444,11 +444,7 @@ mod tests {
             t_req: Instant::now(),
             on_first_output: None,
             fail_on_abort: false,
-            abort: EngineAbortGuard {
-                target: None,
-                timeout: Duration::from_secs(1),
-                answered: false,
-            },
+            abort: EngineAbortGuard::default(),
             observer,
         }
     }

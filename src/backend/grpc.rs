@@ -60,6 +60,7 @@ pub(crate) struct KvHandoff {
 /// vLLM registers a request before it answers the RPC, and an Abort for an
 /// unregistered id is a no-op. A leg dropped before its answer may race its
 /// own registration, so it gets a second Abort after a short delay.
+#[cfg_attr(test, derive(Default))]
 struct EngineAbortGuard {
     target: Option<(Channel, String)>,
     timeout: Duration,
