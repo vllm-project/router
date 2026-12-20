@@ -362,27 +362,42 @@ async fn mooncake_router(
 
 #[tokio::test]
 async fn grpc_pd_mooncake_prefill_timeout_keeps_load_until_abort() {
+    check_mooncake_timeout(true).await;
+}
+
+#[tokio::test]
+async fn grpc_pd_mooncake_decode_timeout_before_headers_keeps_load_until_abort() {
+    check_mooncake_timeout(false).await;
+}
+
+async fn check_mooncake_timeout(timeout_prefill: bool) {
     let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
-    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
-        reply_delay: std::time::Duration::from_secs(30),
+    let stalled = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        hold: Some(common::mock_vllm_rs::HoldGate::hold_all()),
         abort_gate: Some(gate.clone()),
         ..Default::default()
     })
     .await;
-    let decode = MockVllmRsServer::spawn().await;
-    let (router, _) = mooncake_router(&prefill, &decode).await;
+    let peer = MockVllmRsServer::spawn().await;
+    let (router, _) = if timeout_prefill {
+        mooncake_router(&stalled, &peer).await
+    } else {
+        mooncake_router(&peer, &stalled).await
+    };
     let response = router.route_chat(None, &chat(false), None).await;
     assert_eq!(response.status(), axum::http::StatusCode::GATEWAY_TIMEOUT);
-    let id = prefill.captured()[0].request_id.clone();
-    wait_for_abort(&prefill, &id).await;
+    let id = stalled.captured()[0].request_id.clone();
+    wait_for_abort(&stalled, &id).await;
     let registry = router.worker_registry();
-    let p = registry.get_by_url(&prefill.grpc_url).unwrap();
-    assert_eq!(p.load(), 1);
-    assert_eq!(registry.get_by_url(&decode.grpc_url).unwrap().load(), 0);
-    gate.add_permits(2);
-    wait_for_aborts(&prefill, &id, 2).await;
+    let worker = registry.get_by_url(&stalled.grpc_url).unwrap();
+    assert_eq!(worker.load(), 1);
+    assert_eq!(registry.get_by_url(&peer.grpc_url).unwrap().load(), 0);
+    gate.add_permits(1);
+    wait_for_aborts(&stalled, &id, 2).await;
+    assert_eq!(worker.load(), 1);
+    gate.add_permits(1);
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while p.load() != 0 {
+        while worker.load() != 0 {
             tokio::task::yield_now().await;
         }
     })
