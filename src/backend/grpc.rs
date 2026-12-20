@@ -212,6 +212,13 @@ fn send_stream_chunk(
     output.send(tx, chunk, has_generated_output)
 }
 
+// tonic enforces grpc-timeout too. Its timer can win the race with Tokio's
+// timeout and report Cancelled. Neither expiry confirms engine completion.
+fn generation_timed_out(status: &tonic::Status, deadline: tokio::time::Instant) -> bool {
+    status.code() == tonic::Code::DeadlineExceeded
+        || (status.code() == tonic::Code::Cancelled && tokio::time::Instant::now() >= deadline)
+}
+
 fn grpc_status_code(status: &tonic::Status) -> StatusCode {
     match status.code() {
         tonic::Code::InvalidArgument
@@ -317,14 +324,13 @@ impl GrpcEngineBackend {
                 .metadata_mut()
                 .insert(DP_RANK_METADATA, rank.to_string().parse().unwrap());
         }
-        let response = match tokio::time::timeout(self.request_timeout, client.generate(tonic_req))
-            .await
-        {
+        let deadline = tokio::time::Instant::now() + self.request_timeout;
+        let response = match tokio::time::timeout_at(deadline, client.generate(tonic_req)).await {
             Ok(Ok(response)) => {
                 abort.disarm();
                 response.into_inner()
             }
-            Ok(Err(status)) => {
+            Ok(Err(status)) if !generation_timed_out(&status, deadline) => {
                 abort.disarm();
                 warn!(code = ?status.code(), msg = %status.message(), "prefill Generate failed");
                 return Err((
@@ -333,7 +339,7 @@ impl GrpcEngineBackend {
                 )
                     .into_response());
             }
-            Err(_) => {
+            Ok(Err(_)) | Err(_) => {
                 return Err((
                     StatusCode::GATEWAY_TIMEOUT,
                     "grpc Generate exceeded request timeout",
@@ -428,15 +434,14 @@ impl GrpcEngineBackend {
         }
 
         let t_invoke = Instant::now();
+        let deadline = tokio::time::Instant::now() + self.request_timeout;
         let stream =
-            match tokio::time::timeout(self.request_timeout, client.generate_stream(tonic_req))
-                .await
-            {
+            match tokio::time::timeout_at(deadline, client.generate_stream(tonic_req)).await {
                 Ok(Ok(s)) => {
                     abort.answered();
                     s.into_inner()
                 }
-                Ok(Err(status)) => {
+                Ok(Err(status)) if !generation_timed_out(&status, deadline) => {
                     abort.disarm();
                     warn!(code = ?status.code(), msg = %status.message(), "GenerateStream failed");
                     return (
@@ -445,7 +450,7 @@ impl GrpcEngineBackend {
                     )
                         .into_response();
                 }
-                Err(_) => {
+                Ok(Err(_)) | Err(_) => {
                     return (
                         StatusCode::GATEWAY_TIMEOUT,
                         "grpc GenerateStream exceeded request timeout",
@@ -1023,6 +1028,27 @@ mod tests {
     use super::*;
     use crate::backend::pb::{GenerateResponse, PromptInfo, SequenceOutput};
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn generation_deadline_distinguishes_tonic_expiry_from_early_cancellation() {
+        let now = tokio::time::Instant::now();
+        let later = now + Duration::from_secs(60);
+        let cancelled = tonic::Status::from_error(Box::new(tonic::TimeoutExpired(())));
+        assert_eq!(cancelled.code(), tonic::Code::Cancelled);
+        assert!(generation_timed_out(&cancelled, now));
+        assert!(!generation_timed_out(
+            &tonic::Status::cancelled("worker cancelled"),
+            later
+        ));
+        assert!(generation_timed_out(
+            &tonic::Status::deadline_exceeded("worker deadline"),
+            later
+        ));
+        assert!(!generation_timed_out(
+            &tonic::Status::unavailable("worker down"),
+            now
+        ));
+    }
 
     #[test]
     fn prompt_info_does_not_count_as_generated_output() {
