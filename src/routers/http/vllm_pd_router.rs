@@ -43,7 +43,7 @@ use axum::{
 use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Once, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::OwnedSemaphorePermit;
@@ -165,6 +165,9 @@ struct PdRuntime {
     mooncake_prefill_info: Arc<RwLock<MooncakePrefillTable>>,
     /// NIXL push identity per prefill base_url and dp_rank; never held across an await.
     nixl_prefill_info: RwLock<HashMap<String, HashMap<usize, Value>>>,
+    /// Discovered-prefill endpoints already warned about a missing registered
+    /// Mooncake bootstrap port (one warning per endpoint).
+    discovery_bootstrap_port_warned: std::sync::Mutex<HashSet<String>>,
     /// Tokenizer and tonic clients for `grpc://` prefill and decode pools.
     grpc_frontend: crate::backend::EngineFrontend,
 }
@@ -722,6 +725,7 @@ impl VllmPDRouter {
             MOONCAKE_STARTUP_BOOTSTRAP_RETRIES,
             None,
             &[],
+            false,
         )
         .await
     }
@@ -730,13 +734,17 @@ impl VllmPDRouter {
     /// timeout, for callers that must not block for the startup budget. A 200
     /// response missing any of `expected_dp_ranks` is a retryable failure, so
     /// a mid-startup bootstrap server cannot publish a worker with unusable
-    /// metadata for the ranks it did not report.
+    /// metadata for the ranks it did not report. `retry_invalid` controls
+    /// whether a malformed/schema-invalid 200 consumes the retry budget
+    /// (runtime adds, where the server may be warming up) or fails fast
+    /// (static startup, where a bad schema is usually permanent).
     async fn query_mooncake_bootstrap_with_retries(
         client: &reqwest::Client,
         bootstrap_addr: &str,
         max_retries: u32,
         request_timeout: Option<Duration>,
         expected_dp_ranks: &[usize],
+        retry_invalid: bool,
     ) -> Result<HashMap<usize, String>, String> {
         let url = format!("{}/query", bootstrap_addr);
         let mut backoff_secs = 1u64;
@@ -771,6 +779,9 @@ impl VllmPDRouter {
                     let dp_engine_ids = match parsed {
                         Ok(dp_engine_ids) => dp_engine_ids,
                         Err(e) => {
+                            if !retry_invalid {
+                                return Err(e);
+                            }
                             if attempt == max_retries {
                                 return Err(format!(
                                     "Mooncake bootstrap query to {} failed after {} attempts: {}",
@@ -1305,6 +1316,7 @@ impl PdRuntime {
             MOONCAKE_RUNTIME_BOOTSTRAP_RETRIES,
             Some(MOONCAKE_RUNTIME_BOOTSTRAP_TIMEOUT),
             expected_dp_ranks,
+            true,
         )
         .await?;
         Ok(MooncakeRegistration {
@@ -1530,19 +1542,57 @@ impl PdRuntime {
         }
     }
 
-    /// Bootstrap port registered for the prefill worker at `base_url`: the
+    /// Canonical `host:port` identity for matching a discovered instance
+    /// address (scheme-less ZMQ `host:port`, possibly carrying a scheme,
+    /// path or trailing slash) with the `http://{ip}:{port}` worker URLs the
+    /// Kubernetes watcher registers.
+    fn normalized_worker_endpoint(url: &str) -> String {
+        let trimmed = url.trim_end_matches('/');
+        let without_scheme = trimmed
+            .strip_prefix("http://")
+            .or_else(|| trimmed.strip_prefix("https://"))
+            .unwrap_or(trimmed);
+        without_scheme
+            .split('/')
+            .next()
+            .unwrap_or(without_scheme)
+            .to_string()
+    }
+
+    /// Bootstrap port registered for a discovered prefill candidate: the
     /// dynamic add path records the pod's annotated port on its worker, so
-    /// discovered candidates must look up the same Mooncake metadata bucket.
-    fn registered_prefill_bootstrap_port(&self, base_url: &str) -> Option<u16> {
-        self.pd_router
-            .worker_registry
-            .get_prefill_workers()
-            .into_iter()
-            .find(|worker| worker.base_url() == base_url)
-            .and_then(|worker| match worker.worker_type() {
-                WorkerType::Prefill { bootstrap_port } => bootstrap_port,
-                _ => None,
-            })
+    /// candidates look up the `http://{ip}:{port}` (optionally `@rank`)
+    /// worker registered by the Kubernetes watcher. Returns `None` when no
+    /// matching prefill worker is registered (warning once per endpoint) or
+    /// when the registered worker carries no annotated port.
+    fn discovered_prefill_bootstrap_port(&self, url: &str, rank: Option<usize>) -> Option<u16> {
+        let endpoint = Self::normalized_worker_endpoint(url);
+        let unpinned = format!("http://{endpoint}");
+        let registry = &self.pd_router.worker_registry;
+        let worker = match rank {
+            Some(rank) => registry
+                .get_by_url(&format!("http://{endpoint}@{rank}"))
+                .or_else(|| registry.get_by_url(&unpinned)),
+            None => registry.get_by_url(&unpinned),
+        };
+        let Some(worker) = worker else {
+            if self
+                .discovery_bootstrap_port_warned
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(endpoint)
+            {
+                warn!(
+                    prefill = %url,
+                    "Discovered prefill has no registered Mooncake bootstrap port; using the default port"
+                );
+            }
+            return None;
+        };
+        match worker.worker_type() {
+            WorkerType::Prefill { bootstrap_port } => bootstrap_port,
+            _ => None,
+        }
     }
 
     fn discovery_candidates(
@@ -1555,9 +1605,9 @@ impl PdRuntime {
             KvConnector::MoriIO => 1,
             _ => self.intra_node_data_parallel_size,
         };
-        let prefill_port = |url: &str, _rank: Option<usize>| {
+        let prefill_port = |url: &str, rank: Option<usize>| {
             if matches!(self.kv_connector, KvConnector::Mooncake) {
-                self.registered_prefill_bootstrap_port(url)
+                self.discovered_prefill_bootstrap_port(url, rank)
             } else {
                 None
             }
@@ -2186,6 +2236,7 @@ impl VllmPDRouter {
                     // this table via query_mooncake_registration + install_mooncake_prefill.
                     mooncake_prefill_info: Arc::new(RwLock::new(HashMap::new())),
                     nixl_prefill_info: RwLock::new(HashMap::new()),
+                    discovery_bootstrap_port_warned: std::sync::Mutex::new(HashSet::new()),
                     grpc_frontend: crate::backend::EngineFrontend::new(),
                 },
             })
@@ -2313,6 +2364,7 @@ impl VllmPDRouter {
                     prefill_bypass: Default::default(),
                     mooncake_prefill_info: Arc::new(RwLock::new(mooncake_prefill_info)),
                     nixl_prefill_info: RwLock::new(HashMap::new()),
+                    discovery_bootstrap_port_warned: std::sync::Mutex::new(HashSet::new()),
                     grpc_frontend,
                 },
             })
@@ -3864,6 +3916,41 @@ mod tests {
             .get_mooncake_info(&worker_url, Some(port_b), Some(1))
             .is_some());
 
+        // Discovered candidates resolve each rank's own registered bootstrap
+        // port: rank 0 on port_a, rank 1 on port_b.
+        router.runtime.service_registry.register_test_instance(
+            worker_url.clone(),
+            "tcp://prefill:5557".to_string(),
+            ServiceType::Prefill,
+            1,
+            Some(2),
+        );
+        let candidates = router
+            .runtime
+            .discovery_candidates(
+                router
+                    .runtime
+                    .service_registry
+                    .get_instance_snapshots(ServiceType::Prefill),
+                ServiceType::Prefill,
+            )
+            .unwrap();
+        assert_eq!(candidates.len(), 2);
+        for candidate in &candidates {
+            let rank = candidate
+                .dp_rank()
+                .expect("rank-pinned discovered candidate");
+            let params = router
+                .runtime
+                .build_decode_kv_transfer_params(candidate.as_ref(), None, Some("xfer-1"), None)
+                .expect("discovered candidate must resolve its own bootstrap port");
+            assert_eq!(
+                params["remote_engine_id"],
+                if rank == 0 { "engine-a" } else { "engine-b" },
+                "rank {rank}"
+            );
+        }
+
         // Removing rank0 must drop its own port bucket even though rank1
         // still serves the same base URL on another port.
         router.remove_prefill_server(&rank0).await.unwrap();
@@ -4396,6 +4483,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mooncake_discovered_candidate_port_lookup_normalizes_address_forms() {
+        // Review follow-up: the ZMQ instance address and the Kubernetes
+        // worker URL are produced independently; the port lookup normalizes
+        // both to host:port before matching.
+        let worker_url = spawn_mock_prefill_worker().await;
+        let mut bootstrap = spawn_mock_mooncake_bootstrap().await;
+        while bootstrap.1 == MOONCAKE_DEFAULT_BOOTSTRAP_PORT {
+            bootstrap = spawn_mock_mooncake_bootstrap().await;
+        }
+        let (_bootstrap_url, bootstrap_port) = bootstrap;
+
+        let mut router = test_vllm_pd_router().await;
+        router.runtime.kv_connector = KvConnector::Mooncake;
+        router
+            .add_prefill_server(worker_url.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+
+        let bare = worker_url.trim_start_matches("http://");
+        for address in [
+            bare.to_string(),
+            format!("{bare}/"),
+            format!("{worker_url}/"),
+        ] {
+            let candidates = router
+                .runtime
+                .discovery_candidates(
+                    vec![(address.clone(), String::new(), Some(1))],
+                    ServiceType::Prefill,
+                )
+                .unwrap();
+            assert_eq!(candidates.len(), 1);
+            assert!(
+                matches!(
+                    candidates[0].worker_type(),
+                    WorkerType::Prefill { bootstrap_port: Some(port) } if port == bootstrap_port
+                ),
+                "address '{address}' must resolve the registered port"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mooncake_static_bootstrap_query_fails_fast_on_invalid_reply() {
+        // Review follow-up: malformed 200s are retryable for runtime adds but
+        // a permanent schema error should fail static startup immediately
+        // instead of burning the 30-attempt budget.
+        let (bootstrap_port, served) = spawn_sequenced_mooncake_bootstrap(
+            r#"{"0": {"engine_id": 7}}"#,
+            1,
+            r#"{"0": {"engine_id": "engine-0"}}"#,
+        )
+        .await;
+        let addr = format!("http://127.0.0.1:{bootstrap_port}");
+        let client = reqwest::Client::new();
+        let result = VllmPDRouter::query_mooncake_bootstrap_with_retries(
+            &client,
+            &addr,
+            3,
+            Some(Duration::from_secs(1)),
+            &[],
+            false,
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(
+            served.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "static bootstrap query must not retry an invalid reply"
+        );
+    }
+
+    #[tokio::test]
     async fn mooncake_malformed_bootstrap_response_retried_until_parseable() {
         // Review follow-up: a truncated JSON body or a schema error returned
         // early with `?` instead of consuming an attempt, so one malformed
@@ -4503,6 +4663,7 @@ mod tests {
             1,
             Some(Duration::from_secs(1)),
             &[],
+            true,
         )
         .await;
         let elapsed = started.elapsed();
