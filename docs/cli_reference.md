@@ -281,13 +281,14 @@ has tracing support.
 | `--api-key` | `string` | `unset` | `string` | `unset` | Authorization key for the router's own requests to workers, including HTTP health checks. |
 | `--api-key-validation-urls` | `string [0..] (repeatable)` | `[]` | — | — | Validation URLs; an empty list falls back to comma-separated `API_KEY_VALIDATION_URLS` from the environment or `.env`. |
 
-When `--api-key` is set, the router sends it as a Bearer token on its HTTP
+When `--api-key` is set, the router sends it as a Bearer token on its own HTTP
 requests to workers: health checks, `POST /flush_cache`, and `GET /get_load`
 (including background load polling). For P/D, flush and load probes send it only
-to worker base URLs configured at startup. Flush and load probes to other URLs
-are anonymous. gRPC calls and health checks for IGW-registered workers omit the
-token. Clients authenticate to the router separately with
-`--api-key-validation-urls`. Load polling requires workers that serve `/get_load`.
+to worker base URLs configured at startup. Other P/D URLs and all workers in
+`--vllm-discovery-address` mode receive anonymous flush and load probes. gRPC
+calls and health checks for IGW-registered workers omit the token. Clients
+authenticate to the router separately with `--api-key-validation-urls`.
+Load polling requires workers that serve `/get_load`.
 
 The startup wait and `add_worker` always probe `/health`, regardless of
 `--health-check-endpoint`.
