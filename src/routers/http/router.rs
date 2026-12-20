@@ -17,6 +17,7 @@ use crate::backend::{
 use crate::config::types::RetryConfig;
 use crate::core::worker::worker_get;
 use crate::core::worker::UNLABELED_WORKER_MODEL_ID;
+use crate::core::worker_canary::UserTraffic;
 use crate::core::{
     is_retryable_status, BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig,
     RetryExecutor, Worker, WorkerRegistry, WorkerType,
@@ -140,6 +141,27 @@ pub(crate) struct SseForward {
 }
 
 impl SseForward {
+    // Detached producers must release the traffic guard even if the worker
+    // goes silent. Prefer upstream EOF to a simultaneous client disconnect.
+    async fn next_chunk<S: Stream + Unpin>(
+        &self,
+        stream: &mut S,
+        traffic: Option<&UserTraffic>,
+        succeeded: &mut bool,
+    ) -> Option<S::Item> {
+        if traffic.is_none() {
+            return stream.next().await;
+        }
+        tokio::select! {
+            biased;
+            chunk = stream.next() => chunk,
+            _ = self.tx.closed() => {
+                *succeeded = false;
+                None
+            }
+        }
+    }
+
     /// Waits for capacity for at most `stall_timeout`. Stop forwarding on either
     /// `ClientGone` or `StallTimeout`; only the latter produces a terminal error.
     pub(crate) async fn send(&self, chunk: bytes::Bytes) -> HandOff {
@@ -518,6 +540,7 @@ struct TypedDispatch<'a> {
     prepared: Option<crate::backend::PreparedRequest>,
     /// Body to forward instead of `typed_req` (usage-injected HTTP stream).
     request_body: Option<serde_json::Value>,
+    traffic: Option<UserTraffic>,
 }
 
 struct SelectedWorker {
@@ -632,6 +655,29 @@ struct KvDiscoveryBinding {
     provider: Option<Arc<dyn crate::policies::TieredMatchProvider>>,
 }
 
+pub(crate) fn validate_http_rank(url: &str, dp_size: usize) -> Result<(), String> {
+    if dp_size <= 1 && !crate::backend::is_grpc_url(url) && dp_utils::extract_dp_rank(url).is_ok() {
+        return Err(
+            "Use a plain HTTP worker URL without @rank when intra-node DP size is 1".into(),
+        );
+    }
+    Ok(())
+}
+
+fn kv_discovery_urls(urls: &[String], dp_size: usize) -> Vec<String> {
+    // Registration and reconciliation use Worker::base_url(). Only
+    // DPAwareWorker removes the rank suffix from the configured URL.
+    if dp_size <= 1 {
+        return urls.to_vec();
+    }
+    let mut seen = std::collections::HashSet::new();
+    urls.iter()
+        .map(|url| crate::backend::strip_dp_suffix(url))
+        .filter(|origin| seen.insert(*origin))
+        .map(str::to_owned)
+        .collect()
+}
+
 impl Router {
     /// Create a new router with injected policy and client
     #[allow(clippy::too_many_arguments)]
@@ -644,6 +690,9 @@ impl Router {
 
         // All-http or all-grpc. Mixed schemes fail here (not a silent fallback).
         let pool_kind = crate::backend::classify_worker_urls(&worker_urls)?;
+        for url in &worker_urls {
+            validate_http_rank(url, ctx.router_config.intra_node_data_parallel_size)?;
+        }
         let default_policy = ctx.policy_registry.get_default_policy();
         let pending_kv_supervisor = if kv_aware_ops(default_policy.as_ref()).is_some() {
             let (mut supervisor, signals) =
@@ -698,18 +747,15 @@ impl Router {
             .await?;
         }
 
-        let kv_discovery_urls = worker_urls.clone();
+        let dp_size = ctx.router_config.intra_node_data_parallel_size;
+        let kv_discovery_urls = kv_discovery_urls(&worker_urls, dp_size);
 
         // Automatically expand to DP-aware workers when intra_node_data_parallel_size > 1
-        let worker_urls = if ctx.router_config.intra_node_data_parallel_size > 1 {
+        let worker_urls = if dp_size > 1 {
             // worker address now in the format of "http://host:port@dp_rank"
-            dp_utils::get_dp_aware_workers(
-                &worker_urls,
-                &ctx.router_config.api_key,
-                ctx.router_config.intra_node_data_parallel_size,
-            )
-            .await
-            .map_err(|e| format!("Failed to get dp-aware workers: {}", e))?
+            dp_utils::get_dp_aware_workers(&worker_urls, &ctx.router_config.api_key, dp_size)
+                .await
+                .map_err(|e| format!("Failed to get dp-aware workers: {}", e))?
         } else {
             worker_urls
         };
@@ -725,7 +771,6 @@ impl Router {
 
         // Register workers in the registry
         // In IGW mode, we need to fetch model info from workers
-        let dp_size = ctx.router_config.intra_node_data_parallel_size;
         let health_config = HealthConfig {
             timeout_secs: ctx.router_config.health_check.timeout_secs,
             check_interval_secs: ctx.router_config.health_check.check_interval_secs,
@@ -987,26 +1032,14 @@ impl Router {
                     let Some(supervisor) = supervisor.upgrade() else {
                         break;
                     };
-                    let targets = workers.get_by_type(&WorkerType::Regular);
                     let registrations = supervisor.refresh_discovered_workers().await;
-                    for worker in targets {
-                        let Some(refresh) = registrations.get(worker.base_url()) else {
-                            continue;
-                        };
-                        workers.with_current_worker(&worker, |worker| {
-                            if let Some(registration) = supervisor
-                                .worker_registration(worker.base_url())
-                                .filter(|registration| registration.revision == refresh.revision)
-                            {
-                                Self::attach_kv_provider(
-                                    &policies,
-                                    worker,
-                                    registration.info.as_ref(),
-                                    registration.provider,
-                                );
-                            }
-                        });
+                    if registrations.is_empty() {
+                        continue;
                     }
+
+                    Self::publish_kv_changes(&supervisor, &workers, &policies, |url| {
+                        registrations.contains_key(url)
+                    });
                 }
             })
         });
@@ -1090,6 +1123,31 @@ impl Router {
         }
     }
 
+    // A completed probe only tells us which bases changed. Membership and the
+    // provider may both have changed before we acquired the publication lock.
+    fn publish_kv_changes(
+        supervisor: &crate::kv_index::KvIndexSupervisor,
+        workers: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        changed: impl Fn(&str) -> bool,
+    ) {
+        workers.with_topology_lock(|| {
+            for worker in workers.get_by_type(&WorkerType::Regular) {
+                if !changed(worker.base_url()) {
+                    continue;
+                }
+                if let Some(registration) = supervisor.worker_registration(worker.base_url()) {
+                    Self::attach_kv_provider(
+                        policies,
+                        worker.as_ref(),
+                        registration.info.as_ref(),
+                        registration.provider,
+                    );
+                }
+            }
+        });
+    }
+
     pub(crate) fn finish_kv_registration(
         &self,
         worker: &Arc<dyn Worker>,
@@ -1132,7 +1190,7 @@ impl Router {
         if removed.is_empty() {
             return;
         }
-        // A Manager BasicWorker can have an explicit @rank URL, while the
+        // A BasicWorker can have an explicit @rank URL, while the
         // direct Router installs one source at the base for all its ranks.
         fn base_url(url: &str) -> &str {
             dp_utils::extract_dp_rank(url).map_or(url, |(base, _)| base)
@@ -2608,6 +2666,7 @@ impl Router {
                             load,
                             prepared: (*prepared).clone(),
                             request_body: injected_body.clone(),
+                            traffic: UserTraffic::begin(worker.as_ref()),
                         },
                         program_completion.clone(),
                     )
@@ -2796,6 +2855,7 @@ impl Router {
             load,
             prepared,
             request_body,
+            traffic,
         } = dispatch;
         let completion_echo = completion.map(|input| input.echo);
         let load_incremented = load.tracks_worker();
@@ -3077,7 +3137,10 @@ impl Router {
                 let mut usage_stripper = strip_usage.then(SseUsageStripper::default);
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
-                while let Some(chunk) = stream.next().await {
+                while let Some(chunk) = forward
+                    .next_chunk(&mut stream, traffic.as_ref(), &mut stream_succeeded)
+                    .await
+                {
                     match chunk {
                         Ok(bytes) => {
                             if completion_echo.is_none() {
@@ -3200,7 +3263,10 @@ impl Router {
                 let mut stream = stream;
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
-                while let Some(chunk) = stream.next().await {
+                while let Some(chunk) = forward
+                    .next_chunk(&mut stream, traffic.as_ref(), &mut stream_succeeded)
+                    .await
+                {
                     match chunk {
                         Ok(bytes) => {
                             if first_sse {
@@ -3246,6 +3312,8 @@ impl Router {
     }
 
     pub async fn add_worker(&self, worker_url: &str) -> Result<String, String> {
+        validate_http_rank(worker_url, self.intra_node_data_parallel_size)?;
+        let base = self.worker_base_url(worker_url);
         let mut urls = self.get_worker_urls();
         urls.push(worker_url.to_string());
         crate::backend::classify_worker_urls(&urls)?;
@@ -3277,7 +3345,7 @@ impl Router {
                 // would hinge on a sub-second wall-clock bound.
                 check_grpc_health_within(worker_url, budget.probe(Duration::from_secs(2))).await
             } else {
-                let health_url = format!("{}/health", worker_url);
+                let health_url = format!("{base}/health");
                 match worker_get(&client, &health_url, self.api_key.as_deref())
                     .timeout(budget.probe(health_timeout))
                     .send()
@@ -3303,19 +3371,13 @@ impl Router {
                         )
                         .await
                         .map_err(|e| format!("Failed to get dp-aware workers: {}", e))?;
-                        let mut workers: Vec<Arc<dyn Worker>> = Vec::new();
-                        let mut pending = None;
-                        let mut probed = false;
+                        let mut added = false;
                         for dp_url in &dp_url_vec {
                             if self.worker_registry.get_by_url(dp_url).is_some() {
                                 warn!("Worker {} already exists", dp_url);
                                 continue;
                             }
                             let (base_url, dp_rank) = dp_utils::parse_worker_url(dp_url);
-                            if !probed {
-                                pending = self.discover_kv_worker(&base_url).await;
-                                probed = true;
-                            }
                             let policy = self.policy_registry.get_default_policy();
                             let labels = if kv_aware_ops(policy.as_ref()).is_some() {
                                 crate::kv_index::discovery::served_model_labels(
@@ -3329,6 +3391,17 @@ impl Router {
                             } else {
                                 HashMap::new()
                             };
+                            // The last sibling may disappear while fetching labels.
+                            // Only decide whether we can reuse its registration now.
+                            let discover = self
+                                .kv_index_supervisor
+                                .as_ref()
+                                .is_some_and(|s| s.match_provider_for_worker(&base).is_none());
+                            let pending = if discover {
+                                self.discover_kv_worker(&base).await
+                            } else {
+                                None
+                            };
                             let new_worker = DPAwareWorker::new(
                                 base_url,
                                 dp_rank.unwrap_or(0),
@@ -3339,9 +3412,9 @@ impl Router {
                             .with_circuit_breaker_config(self.circuit_breaker_config.clone())
                             .with_health_config(self.health_config.clone())
                             .with_worker_api_key(worker_api_key.clone());
-                            workers.push(Arc::new(new_worker));
+                            added |= self.register_new_worker(Arc::new(new_worker), pending)?;
                         }
-                        if self.register_new_workers(workers, pending) == 0 {
+                        if !added {
                             return Err(format!("No worker added for {}", worker_url));
                         }
                     } else {
@@ -3378,7 +3451,7 @@ impl Router {
                                 .with_health_config(self.health_config.clone())
                                 .with_worker_api_key(worker_api_key.clone());
 
-                        if self.register_new_workers(vec![Arc::new(new_worker)], pending) == 0 {
+                        if !self.register_new_worker(Arc::new(new_worker), pending)? {
                             return Err(format!("Worker {} already exists", worker_url));
                         }
                     }
@@ -3405,29 +3478,60 @@ impl Router {
         }
     }
 
-    fn register_new_workers(
+    fn register_new_worker(
         &self,
-        workers: Vec<Arc<dyn Worker>>,
-        mut pending: Option<crate::kv_index::discovery::PendingWorkerDiscovery>,
-    ) -> usize {
-        let mut binding = None;
-        self.worker_registry
-            .register_vacant_workers(workers, true, |worker| {
-                let binding = binding.get_or_insert_with(|| {
-                    self.install_kv_discovery(worker.base_url(), pending.take())
-                });
+        worker: Arc<dyn Worker>,
+        pending: Option<crate::kv_index::discovery::PendingWorkerDiscovery>,
+    ) -> Result<bool, String> {
+        self.worker_registry.try_register_vacant(
+            worker,
+            |worker| {
+                let base = worker.base_url();
+                let probed = pending.is_some();
+                let binding = self.install_kv_discovery(base, pending);
+                let Some(supervisor) = self
+                    .kv_index_supervisor
+                    .as_ref()
+                    .filter(|_| worker.dp_rank().is_some())
+                else {
+                    return Ok(binding);
+                };
+                // A sibling may have won discovery, or the last rank may have
+                // retired the lifecycle while this probe was in flight.
+                let registration = supervisor.worker_registration(base).ok_or_else(|| {
+                    format!(
+                        "KV registration for {base} was removed during discovery; retry the add"
+                    )
+                })?;
+                if probed && registration.provider.is_some() {
+                    for sibling in self.worker_registry.get_by_type(&WorkerType::Regular) {
+                        if sibling.base_url() == base {
+                            Self::attach_kv_provider(
+                                &self.policy_registry,
+                                sibling.as_ref(),
+                                registration.info.as_ref(),
+                                registration.provider.clone(),
+                            );
+                        }
+                    }
+                }
+                Ok(registration.info.map(|info| KvDiscoveryBinding {
+                    info,
+                    provider: registration.provider,
+                }))
+            },
+            |worker, binding| {
                 self.policy_registry
                     .notify_consumer_registered(worker, None, None);
                 Self::attach_kv_provider(
                     &self.policy_registry,
                     worker,
-                    binding.as_ref().map(|binding| &binding.info),
-                    binding
-                        .as_ref()
-                        .and_then(|binding| binding.provider.clone()),
+                    binding.as_ref().map(|b| &b.info),
+                    binding.as_ref().and_then(|b| b.provider.clone()),
                 );
                 info!("Added worker: {}", worker.url());
-            })
+            },
+        )
     }
 
     fn remove_and_notify(
@@ -4365,6 +4469,7 @@ impl RouterTrait for Router {
         }
 
         // Send request
+        let traffic = UserTraffic::begin(worker.as_ref());
         let mut streaming_producer = None;
         let response = match otel_http::send_client_request(
             request_builder,
@@ -4428,6 +4533,11 @@ impl RouterTrait for Router {
                             Body::from_stream(observe_json_stream(stream, Some(attempt), status))
                         }
                         None => Body::from_stream(stream),
+                    };
+                    let body = if traffic.is_some() {
+                        Body::from_stream(UserTraffic::track(traffic, body.into_data_stream()))
+                    } else {
+                        body
                     };
                     response_builder.body(body).unwrap_or_else(|error| {
                         (
@@ -4494,7 +4604,10 @@ impl RouterTrait for Router {
                     streaming_producer = Some(tokio::spawn(async move {
                         let mut stream = stream;
                         let mut stream_ok = true;
-                        while let Some(chunk) = stream.next().await {
+                        while let Some(chunk) = forward
+                            .next_chunk(&mut stream, traffic.as_ref(), &mut stream_ok)
+                            .await
+                        {
                             match chunk {
                                 Ok(bytes) => {
                                     if let Some(completion) = &completion {
@@ -4576,6 +4689,26 @@ impl RouterTrait for Router {
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[test]
+    fn discover_pinned_workers_once_per_origin() {
+        assert!(super::validate_http_rank("http://host:8000@0", 1).is_err());
+        assert!(super::validate_http_rank("http://host:8000@0", 2).is_ok());
+        assert!(super::validate_http_rank("grpc://host:8000@0", 1).is_ok());
+        let urls = [
+            "http://p:80@0",
+            "http://p:80@1",
+            "http://d:81",
+            "http://p:80",
+        ];
+        assert_eq!(
+            super::kv_discovery_urls(&urls.map(String::from), 2),
+            ["http://p:80", "http://d:81"]
+        );
+        let url = "grpc://host:9000@0".to_owned();
+        let worker = BasicWorker::new(url.clone(), WorkerType::Regular);
+        assert_eq!(super::kv_discovery_urls(&[url], 1), [worker.base_url()]);
+    }
+
     use super::*;
     use crate::backend::outcome::EngineUsage;
     use crate::kv_index::KvRoutePrediction;
@@ -5416,10 +5549,7 @@ mod tests {
                 delayed.await.unwrap();
                 assert!(router.worker_registry.get_by_url(&url).is_none());
                 assert!(supervisor.worker_registration(&url).is_none());
-                assert_eq!(
-                    policy.target_for_worker(old.as_ref()).instance_id.as_ref(),
-                    url
-                );
+                assert!(policy.index_target_for_worker(old.as_ref()).is_none());
             } else {
                 let current = if matches!(interleaving, RefreshSameWorker) {
                     // Publish a newer source and binding without replacing the Arc,
@@ -5435,7 +5565,8 @@ mod tests {
                 let provider = supervisor.match_provider_for_worker(&url).unwrap();
                 assert_eq!(
                     policy
-                        .target_for_worker(current.as_ref())
+                        .index_target_for_worker(current.as_ref())
+                        .unwrap()
                         .instance_id
                         .as_ref(),
                     "current"
@@ -5448,7 +5579,8 @@ mod tests {
                 ));
                 assert_eq!(
                     policy
-                        .target_for_worker(current.as_ref())
+                        .index_target_for_worker(current.as_ref())
+                        .unwrap()
                         .instance_id
                         .as_ref(),
                     "current"
@@ -5548,6 +5680,252 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sequential_pinned_adds_keep_warm_siblings_and_remove_exactly_one_rank() {
+        check_pinned_adds(AddOrder::Sequential).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_pinned_adds_share_the_winning_registration() {
+        check_pinned_adds(AddOrder::Concurrent).await;
+    }
+
+    #[tokio::test]
+    async fn pinned_add_rediscovers_after_last_sibling_removed_during_labels() {
+        check_pinned_adds(AddOrder::Replace).await;
+    }
+
+    #[tokio::test]
+    async fn second_rank_restores_load_only_sibling_after_a_failed_probe() {
+        check_pinned_adds(AddOrder::Retry).await;
+    }
+
+    #[tokio::test]
+    async fn removed_registration_rejects_late_probe_and_allows_retry() {
+        check_pinned_adds(AddOrder::RemoveDuringRetry).await;
+    }
+
+    #[tokio::test]
+    async fn single_worker_recovers_from_first_source_503_without_another_add() {
+        check_pinned_adds(AddOrder::BackgroundRetry).await;
+    }
+
+    enum AddOrder {
+        BackgroundRetry,
+        Sequential,
+        Concurrent,
+        Replace,
+        Retry,
+        RemoveDuringRetry,
+    }
+
+    async fn check_pinned_adds(order: AddOrder) {
+        let interrupted = matches!(order, AddOrder::RemoveDuringRetry);
+        let background = matches!(order, AddOrder::BackgroundRetry);
+        let retry = interrupted || matches!(order, AddOrder::Retry);
+        let concurrent = matches!(order, AddOrder::Concurrent);
+        let replace = matches!(order, AddOrder::Replace);
+        use crate::kv_index::source::test_support::{event_payload, full_store};
+        use crate::kv_index::KVEvent;
+        use axum::{routing::get, Json};
+        use serde_json::json;
+
+        let publishers = [NativePublisher::new(), NativePublisher::new()];
+        let topic = "kv/slots";
+        let endpoints = |pair: &[NativePublisher; 2]| {
+            let mut sources = pair[0].sources(0, topic);
+            sources["1"] = pair[1].sources(1, topic)["1"].take();
+            sources
+        };
+        let sources = endpoints(&publishers);
+        // Isolate the retired subscriber's pending replay from the new one.
+        let retired = replace.then(|| [NativePublisher::new(), NativePublisher::new()]);
+        let original = retired.as_ref().map(endpoints);
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(replace));
+        let mut layout = plain_native_layout("router-dense", 0, 8, topic);
+        layout["ranks"]
+            .as_array_mut()
+            .unwrap()
+            .push(plain_native_layout("router-dense", 1, 8, topic)["ranks"][0].take());
+        let fail_once = Arc::new(std::sync::atomic::AtomicBool::new(retry || background));
+        let labels = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let gates = (labels.clone(), resume.clone());
+        let probe_gates = gates.clone();
+        let pause = Arc::new(std::sync::atomic::AtomicBool::new(interrupted));
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                get(move |headers: axum::http::HeaderMap| async move {
+                    if replace
+                        && headers
+                            .get("x-data-parallel-rank")
+                            .is_some_and(|h| h == "1")
+                    {
+                        gates.0.notify_one();
+                        gates.1.notified().await;
+                    }
+                    Json(json!({"data":[]}))
+                }),
+            )
+            .route("/health", get(|| async { "ok" }))
+            .route(
+                "/get_server_info",
+                get(|| async {
+                    Json(json!({
+                        "model_id": "router-dense", "instance_id": "shared", "kv_block_size": 8
+                    }))
+                }),
+            )
+            .route(
+                "/kv_event_sources",
+                get(move || async move {
+                    if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        return Json(original.unwrap()).into_response();
+                    }
+                    if fail_once.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    if pause.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        probe_gates.0.notify_one();
+                        probe_gates.1.notified().await;
+                    }
+                    Json(sources).into_response()
+                }),
+            )
+            .route(
+                "/kv_routing_capabilities",
+                get(move || async move { Json(layout) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = crate::config::RouterConfig {
+            intra_node_data_parallel_size: 2,
+            policy: crate::config::PolicyConfig::KvAware {
+                router_temperature: 0.0,
+                kv_penalty_host: 0.8,
+                kv_penalty_external: 0.6,
+                kv_penalty_disk: 0.3,
+                static_kv_event_sources: Default::default(),
+            },
+            worker_startup_timeout_secs: 5,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
+        );
+        let router = Router::new(vec![], &ctx).await.unwrap();
+        let zero = format!("{base}@0");
+        let one = format!("{base}@1");
+        if concurrent {
+            let (a, b) = tokio::join!(router.add_worker(&zero), router.add_worker(&one));
+            a.unwrap();
+            b.unwrap();
+        } else if !replace {
+            router.add_worker(&zero).await.unwrap();
+        }
+        let supervisor = router.kv_index_supervisor.as_ref().unwrap();
+        if replace || interrupted {
+            let remove = async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), labels.notified())
+                    .await
+                    .unwrap();
+                router.remove_worker(&zero);
+                assert!(supervisor.match_provider_for_worker(&base).is_none());
+                resume.notify_one();
+            };
+            let target = if interrupted { &one } else { &base };
+            let (add, ()) = tokio::join!(router.add_worker(target), remove);
+            if interrupted {
+                assert!(add.unwrap_err().contains("removed during discovery"));
+                assert!(router.get_worker_urls().is_empty());
+            } else {
+                add.unwrap();
+            }
+        }
+        if background {
+            assert!(supervisor.match_provider_for_worker(&base).is_none());
+            // Only the router's periodic refresh can make progress.
+            wait_for_kv(|| supervisor.match_provider_for_worker(&base).is_some()).await;
+        }
+        if retry {
+            assert!(supervisor.match_provider_for_worker(&base).is_none());
+            let stale = supervisor.worker_registrations();
+            router.add_worker(&one).await.unwrap();
+            if !interrupted {
+                assert!(stale[&base].provider.is_none());
+                Router::publish_kv_changes(
+                    supervisor,
+                    &ctx.worker_registry,
+                    &ctx.policy_registry,
+                    |url| stale.contains_key(url),
+                );
+            }
+        }
+        let provider = supervisor.match_provider_for_worker(&base).unwrap();
+        for (rank, publisher) in publishers.iter().enumerate() {
+            publisher.bootstrap(topic).await;
+            let token = rank as u32 + 1;
+            let store = full_store(&[token; 8], 8, None);
+            let warm = event_payload(1.0, &[KVEvent::BlockStored(store)], Some(rank as u32));
+            publisher.send(topic, 0, &warm);
+            wait_for_kv(|| {
+                !provider
+                    .matches(&[token; 9], 8, None, rank as u32)
+                    .is_empty()
+            })
+            .await;
+        }
+        if matches!(order, AddOrder::Sequential) {
+            router.add_worker(&one).await.unwrap();
+        }
+        let policy = ctx.policy_registry.get_default_policy();
+        let kv = kv_aware_policy(policy.as_ref()).unwrap();
+        let check = |url: &str, token| {
+            let worker = ctx.worker_registry.get_by_url(url).unwrap();
+            let receipt = kv
+                .select_worker_with_receipt(
+                    std::slice::from_ref(&worker),
+                    Some(&[token; 9]),
+                    None,
+                    None,
+                    None,
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(receipt.new_prefill_tokens, 1);
+            receipt.slot.unwrap().release();
+            worker.decrement_load();
+        };
+        if background {
+            check(&zero, 1);
+            router.remove_worker(&zero);
+            assert!(supervisor.match_provider_for_worker(&base).is_none());
+            server.abort();
+            return;
+        }
+        if !replace && !interrupted {
+            check(&zero, 1);
+            check(&one, 2);
+            router.remove_worker(&zero);
+        }
+        assert!(ctx.worker_registry.get_by_url(&zero).is_none());
+        check(&one, 2);
+        let old = ctx.worker_registry.get_by_url(&one).unwrap();
+        router.add_worker(&zero).await.unwrap();
+        check(&zero, 1);
+        // Delayed removal cleanup must leave a replacement at the same URL bound.
+        router.remove_worker(&one);
+        router.add_worker(&one).await.unwrap();
+        router.retire_kv_source(&[old]);
+        check(&one, 2);
+        router.remove_worker(&base);
+        assert!(router.get_worker_urls().is_empty());
+        assert!(supervisor.match_provider_for_worker(&base).is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn discovered_http_sources_use_full_attention_admission_through_router_startup_and_add() {
         use crate::config::{PolicyConfig, RouterConfig};
         use crate::kv_index::source::test_support::{event_payload, full_store};
@@ -5556,7 +5934,7 @@ mod tests {
         use serde_json::json;
 
         let topic = "kv/router";
-        for empty_start in [false, true] {
+        for (empty_start, pinned) in [(false, false), (true, false), (false, true), (true, true)] {
             let publisher = NativePublisher::new();
             let sources = publisher.sources(3, topic);
             let layout = plain_native_layout("router-dense", 3, 8, topic);
@@ -5564,6 +5942,13 @@ mod tests {
             let metadata_requests = requests.clone();
             let app = axum::Router::new()
                 .route("/health", get(|| async { "ok" }))
+                .route(
+                    "/v1/completions",
+                    axum::routing::post(|headers: HeaderMap| async move {
+                        assert_eq!(headers["X-data-parallel-rank"], "0");
+                        Json(json!({"choices": []}))
+                    }),
+                )
                 .fallback(get(move |request: Request| {
                     let (sources, layout, requests) =
                         (sources.clone(), layout.clone(), metadata_requests.clone());
@@ -5585,6 +5970,7 @@ mod tests {
                                 "kv_block_size": 8
                             }))
                             .into_response(),
+                            "/metrics" if pinned => r#"vllm:cache_config_info{engine="3",prefix_caching_hash_algo="sha256_cbor"} 1"#.into_response(),
                             "/kv_event_sources" => Json(sources).into_response(),
                             "/kv_routing_capabilities" => Json(layout).into_response(),
                             _ => StatusCode::NOT_FOUND.into_response(),
@@ -5595,6 +5981,7 @@ mod tests {
             let worker = format!("http://{}", listener.local_addr().unwrap());
             let http_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let config = RouterConfig {
+                intra_node_data_parallel_size: if pinned { 2 } else { 1 },
                 api_key: Some("backend-key".to_owned()),
                 mooncake_store_events: Some("tcp://127.0.0.1:5556".into()),
                 policy: PolicyConfig::KvAware {
@@ -5611,14 +5998,31 @@ mod tests {
             let ctx = Arc::new(
                 crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
             );
+            let configured = if pinned {
+                format!("{worker}@0")
+            } else {
+                worker.clone()
+            };
             let urls = if empty_start {
                 vec![]
             } else {
-                vec![worker.clone()]
+                vec![configured.clone()]
             };
             let router = Router::new(urls, &ctx).await.unwrap();
             if empty_start {
-                router.add_worker(&worker).await.unwrap();
+                router.add_worker(&configured).await.unwrap();
+            }
+            if pinned {
+                let slot = ctx.worker_registry.get_by_url(&configured).unwrap();
+                assert_eq!(slot.dp_rank(), Some(0));
+                let policy = ctx.policy_registry.get_default_policy();
+                assert_eq!(
+                    kv_aware_policy(policy.as_ref())
+                        .unwrap()
+                        .target_for_worker(slot.as_ref())
+                        .dp_rank,
+                    0
+                );
             }
             let supervisor = router.kv_index_supervisor.as_ref().unwrap();
             assert_eq!(supervisor.mooncake_endpoint(), Some("tcp://127.0.0.1:5556"));
@@ -5656,6 +6060,19 @@ mod tests {
             publisher.send(topic, 0, &warm);
             wait_for_kv(|| !lookup(1).is_empty()).await;
             check_hit(1);
+
+            if pinned {
+                assert_eq!(provider.index_rank(0), Some(3));
+                // The KV lookup uses publisher rank 3, but the worker serves local rank 0.
+                let request: CompletionRequest = serde_json::from_value(json!({
+                    "model": "router-dense", "prompt": vec![1; 9]
+                }))
+                .unwrap();
+                let response = router
+                    .route_typed_request(None, &request, "/v1/completions", None)
+                    .await;
+                assert_eq!(response.status(), StatusCode::OK);
+            }
 
             if empty_start {
                 let removed = KVEvent::BlockRemoved(BlockRemoved {
@@ -6467,6 +6884,7 @@ mod tests {
                     load: RequestLoadGuard::new(None, None),
                     prepared: None,
                     request_body: None,
+                    traffic: None,
                 },
                 None,
             )
@@ -7831,7 +8249,7 @@ mod tests {
             let mut remaining = router.worker_registry.get_all();
             assert_eq!(remaining.len(), 1);
             let previous = remaining.pop().unwrap();
-            // Manager registrations are BasicWorkers even for an explicit rank URL.
+            // Simulate a replacement registered directly at the explicit rank URL.
             let current: Arc<dyn Worker> = Arc::new(BasicWorker::new(
                 previous.url().to_owned(),
                 WorkerType::Regular,
@@ -8676,6 +9094,7 @@ mod tests {
                     load,
                     prepared: None,
                     request_body: None,
+                    traffic: None,
                 },
                 None,
             )
@@ -8937,6 +9356,7 @@ mod tests {
                         load,
                         prepared: None,
                         request_body: None,
+                        traffic: None,
                     },
                     None,
                 )
@@ -10563,6 +10983,7 @@ mod tests {
                     load: RequestLoadGuard::new(Some(worker.worker.clone()), None),
                     prepared: None,
                     request_body: None,
+                    traffic: None,
                 },
                 None,
             )
@@ -10715,6 +11136,7 @@ mod tests {
                         load: RequestLoadGuard::new(Some(worker.clone()), None),
                         prepared: None,
                         request_body: None,
+                        traffic: None,
                     },
                     None,
                 )

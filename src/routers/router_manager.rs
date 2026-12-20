@@ -5,7 +5,10 @@
 //! - Multi-Router Mode (enable_igw=true): RouterManager coordinates everything
 
 use crate::config::RouterConfig;
-use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerRegistry, WorkerType};
+use crate::core::{
+    BasicWorker, CircuitBreakerConfig, DPAwareWorker, Worker, WorkerFactory, WorkerRegistry,
+    WorkerType,
+};
 use crate::policies::kv_aware_ops;
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest,
@@ -227,6 +230,16 @@ impl RouterManager {
             (config.url.as_str(), None)
         };
 
+        // Regular registration builds BasicWorker, which never expands HTTP ranks.
+        if role == WorkerType::Regular {
+            crate::routers::router::validate_http_rank(&config.url, 1).map_err(|error| {
+                WorkerErrorResponse {
+                    error,
+                    code: "INVALID_WORKER_URL".into(),
+                }
+            })?;
+        }
+
         // Build labels from configuration
         let mut labels = config.labels.clone();
 
@@ -295,6 +308,13 @@ impl RouterManager {
                 DPAwareWorker::new(endpoint.to_owned(), rank, size, role)
                     .with_labels(labels.clone()),
             )
+        } else if role == WorkerType::Regular {
+            Arc::from(WorkerFactory::create_regular_with_labels_and_dp_size(
+                config.url.clone(),
+                labels.clone(),
+                CircuitBreakerConfig::default(),
+                self.config.intra_node_data_parallel_size,
+            ))
         } else {
             Arc::new(BasicWorker::new(config.url.clone(), role).with_labels(labels.clone()))
         };
@@ -1292,6 +1312,12 @@ mod tests {
                 registry.clone(),
                 policies,
             );
+            let pinned = format!("{url}@0");
+            assert!(WorkerManagement::add_worker(&manager, &pinned)
+                .await
+                .unwrap_err()
+                .contains("without @rank"));
+            assert!(registry.get_by_url(&pinned).is_none());
             let labels = hint.map_or_else(Default::default, |value| {
                 [("policy".to_string(), value.to_string())]
                     .into_iter()
