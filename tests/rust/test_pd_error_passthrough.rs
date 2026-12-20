@@ -180,7 +180,9 @@ async fn required_prefill_protocol_is_checked_and_optional_push_body_is_not_requ
 #[tokio::test]
 async fn concurrent_prefill_success_body_timeout_is_a_504() {
     for discovery in [false, true] {
-        let f = Fixture::new(Duration::from_millis(150), discovery).await;
+        // The body under test never ends; the warmup must still fit the
+        // request timeout on a loaded machine.
+        let f = Fixture::new(Duration::from_secs(1), discovery).await;
         f.warmup().await;
         assert_error(
             f.request("/v1/chat/completions", "p-body-timeout", false)
@@ -198,7 +200,7 @@ async fn decode_body_timeout_during_usage_reconciliation_is_a_504() {
     for discovery in [false, true] {
         for concurrent in [false, true] {
             for path in ["/v1/chat/completions", "/v1/completions", "/v1/responses"] {
-                let f = Fixture::new(Duration::from_millis(150), discovery).await;
+                let f = Fixture::new(Duration::from_secs(1), discovery).await;
                 if concurrent {
                     f.warmup().await;
                 }

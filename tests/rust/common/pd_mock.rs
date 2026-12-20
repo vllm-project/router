@@ -9,7 +9,7 @@ use axum::{
 use serde_json::{json, Value};
 use std::{
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -413,7 +413,17 @@ async fn stage(State(stage): State<Stage>, request: Request) -> Response {
     } else { json!({"choices":[]}) }).into_response()
 }
 
+/// Re-registers discovered workers like a live vLLM worker would; the
+/// registry drops an instance about 5s after its last registration.
+pub struct Registration(Arc<AtomicBool>);
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 pub struct Fixture {
+    pub _registration: Option<Registration>,
     pub _p: Server,
     pub _d: Server,
     pub gateway: Server,
@@ -502,14 +512,32 @@ impl Fixture {
             Arc::new(AppContext::new(config.clone(), client.clone(), 64, None, vec![]).unwrap());
         let router: Arc<dyn RouterTrait> =
             Arc::from(RouterFactory::create_router(&context).await.unwrap());
+        let mut registration = None;
         if let Some(address) = discovery_address {
             let zmq_context = zmq::Context::new();
             let socket = zmq_context.socket(zmq::DEALER).unwrap();
             socket.connect(&format!("tcp://{address}")).unwrap();
-            for (phase, url) in [("P", &p.url), ("D", &d.url)] {
-                let registration = rmp_serde::to_vec_named(&json!({"type": phase, "http_address": url.trim_start_matches("http://"), "zmq_address": "127.0.0.1:9999"})).unwrap();
-                socket.send(registration, 0).unwrap();
+            let messages: Vec<Vec<u8>> = [("P", &p.url), ("D", &d.url)]
+                .into_iter()
+                .map(|(phase, url)| rmp_serde::to_vec_named(&json!({"type": phase, "http_address": url.trim_start_matches("http://"), "zmq_address": "127.0.0.1:9999"})).unwrap())
+                .collect();
+            for message in &messages {
+                socket.send(message.as_slice(), 0).unwrap();
             }
+            let stopped = Arc::new(AtomicBool::new(false));
+            registration = Some(Registration(stopped.clone()));
+            std::thread::spawn(move || {
+                let _context = zmq_context;
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                    if stopped.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    for message in &messages {
+                        let _ = socket.send(message.as_slice(), 0);
+                    }
+                }
+            });
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
                     let response = router
@@ -531,6 +559,7 @@ impl Fixture {
         ))
         .await;
         Self {
+            _registration: registration,
             _p: p,
             _d: d,
             gateway,
