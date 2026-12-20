@@ -26,35 +26,26 @@ impl PowerOfTwoPolicy {
     }
 
     fn get_worker_load(&self, worker: &dyn Worker) -> isize {
-        // First check cached loads (from external monitoring)
+        let local = worker.load() as isize;
+
+        // Combine cached load (external monitoring, e.g. vLLM /load endpoint)
+        // with local counter (in-flight requests tracked by router).
+        // This avoids thundering herd when cached loads go stale between
+        // 5-second polling intervals.
         if let Ok(loads) = self.cached_loads.read() {
-            if let Some(&load) = loads.get(worker.url()) {
-                return load;
+            if let Some(&cached) = loads.get(worker.url()) {
+                return cached + local;
             }
         }
 
-        // Fall back to local load counter
-        worker.load() as isize
+        local
     }
-}
 
-impl LoadBalancingPolicy for PowerOfTwoPolicy {
-    fn select_worker_with_headers(
+    fn select_from_two_choices(
         &self,
         workers: &[Arc<dyn Worker>],
-        _request_text: Option<&str>,
-        _headers: Option<&RequestHeaders>,
-    ) -> Option<usize> {
-        let healthy_indices = get_healthy_worker_indices(workers);
-
-        if healthy_indices.is_empty() {
-            return None;
-        }
-
-        if healthy_indices.len() == 1 {
-            return Some(healthy_indices[0]);
-        }
-
+        healthy_indices: &[usize],
+    ) -> usize {
         // Select two random workers
         let mut rng = rand::rng();
         let idx1 = rng.random_range(0..healthy_indices.len());
@@ -88,12 +79,38 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
             workers[selected_idx].url()
         );
 
+        selected_idx
+    }
+}
+
+impl LoadBalancingPolicy for PowerOfTwoPolicy {
+    fn select_worker_with_headers(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        _request_text: Option<&str>,
+        _headers: Option<&RequestHeaders>,
+    ) -> Option<usize> {
+        let healthy_indices = get_healthy_worker_indices(workers);
+
+        let selected_idx = match healthy_indices.as_slice() {
+            [] => return None,
+            [only] => *only,
+            candidates => self.select_from_two_choices(workers, candidates),
+        };
+
         // Increment processed counter
         workers[selected_idx].increment_processed();
         RouterMetrics::record_processed_request(workers[selected_idx].url());
         RouterMetrics::record_policy_decision(self.name(), workers[selected_idx].url());
 
         Some(selected_idx)
+    }
+
+    fn tracks_request_load(&self) -> bool {
+        // `/get_load` is the steady-state source. Until that cache is filled
+        // (gRPC workers never expose it), selection falls back to the local
+        // in-flight counter, which only moves when the router tracks load.
+        true
     }
 
     fn name(&self) -> &'static str {
@@ -117,7 +134,8 @@ impl Default for PowerOfTwoPolicy {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::core::{BasicWorker, WorkerType};
@@ -184,19 +202,101 @@ mod tests {
             }
         }
 
-        // Worker2 should be selected significantly more often
-        assert!(w2_selected > 35); // Should win most of the time
+        // With only 2 workers, power-of-two always picks the same pair,
+        // so the less-loaded one wins every time
+        assert_eq!(w2_selected, 50);
+    }
+
+    /// Verify that cached_load and local_counter are combined:
+    /// When two workers have equal cached_load, local_counter should break the tie.
+    /// This prevents thundering herd when cached_load goes stale between polling intervals.
+    #[test]
+    fn test_power_of_two_combines_cached_and_local_load() {
+        let policy = PowerOfTwoPolicy::new();
+        let worker1 = BasicWorker::new("http://w1:8000".to_string(), WorkerType::Regular);
+        let worker2 = BasicWorker::new("http://w2:8000".to_string(), WorkerType::Regular);
+
+        // Set equal cached_loads, but worker1 has higher local counter
+        let mut loads = HashMap::new();
+        loads.insert("http://w1:8000".to_string(), 50);
+        loads.insert("http://w2:8000".to_string(), 50);
+        policy.update_loads(&loads);
+
+        // Increment worker1's local counter
+        for _ in 0..5 {
+            worker1.increment_load();
+        }
+        // worker2 local counter remains 0
+
+        // worker1 total load = cached(50) + local(5) = 55
+        // worker2 total load = cached(50) + local(0) = 50
+        // So worker2 should be selected more often
+        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(worker1), Arc::new(worker2)];
+
+        let mut w2_selected = 0;
+        for _ in 0..50 {
+            if let Some(idx) = policy.select_worker(&workers, None) {
+                if idx == 1 {
+                    w2_selected += 1;
+                }
+            }
+        }
+
+        // With only 2 workers, the less-loaded one is always selected
+        assert_eq!(w2_selected, 50);
+    }
+
+    /// Verify that without cached_load, only local_counter is used
+    #[test]
+    fn test_power_of_two_without_cached_loads_uses_local() {
+        let policy = PowerOfTwoPolicy::new();
+        let worker1 = BasicWorker::new("http://w1:8000".to_string(), WorkerType::Regular);
+        let worker2 = BasicWorker::new("http://w2:8000".to_string(), WorkerType::Regular);
+
+        // No cached_load set, rely only on local counter
+        for _ in 0..10 {
+            worker1.increment_load();
+        }
+
+        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(worker1), Arc::new(worker2)];
+
+        let mut w2_selected = 0;
+        for _ in 0..50 {
+            if let Some(idx) = policy.select_worker(&workers, None) {
+                if idx == 1 {
+                    w2_selected += 1;
+                }
+            }
+        }
+
+        // With only 2 workers, the less-loaded one is always selected
+        assert_eq!(w2_selected, 50);
     }
 
     #[test]
-    fn test_power_of_two_single_worker() {
+    fn test_power_of_two_counts_selection_with_one_healthy_worker() {
         let policy = PowerOfTwoPolicy::new();
-        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(BasicWorker::new(
-            "http://w1:8000".to_string(),
-            WorkerType::Regular,
-        ))];
+        let unavailable = BasicWorker::new("http://w1:8000".to_string(), WorkerType::Regular);
+        unavailable.set_healthy(false);
+        let survivor = BasicWorker::new("http://w2:8000".to_string(), WorkerType::Regular);
+        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(unavailable), Arc::new(survivor)];
 
-        // With single worker, should always select it
-        assert_eq!(policy.select_worker(&workers, None), Some(0));
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            assert_eq!(policy.select_worker(&workers, None), Some(1));
+        });
+        assert_eq!(workers[0].processed_requests(), 0);
+        assert_eq!(workers[1].processed_requests(), 1);
+
+        let metrics = recorder.handle().render();
+        for expected in [
+            r#"vllm_router_processed_requests_total{worker="http://w2:8000"} 1"#,
+            r#"vllm_router_policy_decisions_total{policy="power_of_two",worker="http://w2:8000"} 1"#,
+        ] {
+            assert!(
+                metrics.lines().any(|line| line == expected),
+                "missing {expected} in {metrics}"
+            );
+        }
     }
 }

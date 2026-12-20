@@ -5,12 +5,14 @@
 /// All subsequent workers of the same model use the established policy.
 /// When the last worker of a model is removed, the policy mapping is cleaned up.
 use super::{
-    CacheAwareConfig, CacheAwarePolicy, ConsistentHashPolicy, LoadBalancingPolicy,
-    PowerOfTwoPolicy, RandomPolicy, RoundRobinPolicy,
+    CacheAwareConfig, CacheAwarePolicy, ConsistentHashPolicy, CostParams, KvAffinityTable,
+    KvAwarePolicy, LeastLoadPolicy, LoadBalancingPolicy, PowerOfTwoPolicy, RandomPolicy,
+    RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
 };
 use crate::config::types::PolicyConfig;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tracing::{debug, info, warn};
 
 /// Registry for managing model-to-policy mappings
@@ -30,12 +32,29 @@ pub struct PolicyRegistry {
 
     /// Decode policy for PD mode
     decode_policy: Arc<RwLock<Option<Arc<dyn LoadBalancingPolicy>>>>,
+
+    /// Affinity table shared by every KV-aware policy this registry creates,
+    /// bounding affinity state across models.
+    kv_affinity_table: Arc<KvAffinityTable>,
+
+    /// Hard session pin for stateless policies. Off until the CLI turns it on.
+    session_affinity: Arc<crate::session_affinity::SessionAffinity>,
 }
 
 impl PolicyRegistry {
     /// Create a new PolicyRegistry with a default policy
     pub fn new(default_policy_config: PolicyConfig) -> Self {
-        let default_policy = Self::create_policy_from_config(&default_policy_config);
+        Self::new_with_affinity_ttl(default_policy_config, None)
+    }
+
+    /// Create a policy registry with an optional idle TTL for KV-aware affinity.
+    pub fn new_with_affinity_ttl(
+        default_policy_config: PolicyConfig,
+        affinity_ttl: Option<Duration>,
+    ) -> Self {
+        let kv_affinity_table = Arc::new(KvAffinityTable::with_ttl(affinity_ttl));
+        let default_policy =
+            Self::create_policy_from_config(&default_policy_config, &kv_affinity_table);
 
         Self {
             model_policies: Arc::new(RwLock::new(HashMap::new())),
@@ -43,7 +62,32 @@ impl PolicyRegistry {
             default_policy,
             prefill_policy: Arc::new(RwLock::new(None)),
             decode_policy: Arc::new(RwLock::new(None)),
+            kv_affinity_table,
+            session_affinity: Arc::new(crate::session_affinity::SessionAffinity::off()),
         }
+    }
+
+    /// Turn on the hard session pin. Each request checks its own model's
+    /// policy, so a `round_robin` model under a `kv_aware` default is pinned
+    /// and the `kv_aware` models keep their own map.
+    pub fn with_session_affinity(
+        mut self,
+        affinity: Arc<crate::session_affinity::SessionAffinity>,
+    ) -> Self {
+        if affinity.is_enabled()
+            && !crate::session_affinity::SessionAffinity::applies(self.default_policy.name())
+        {
+            warn!(
+                policy = self.default_policy.name(),
+                "session affinity skips models on this policy; it keeps its own placement"
+            );
+        }
+        self.session_affinity = affinity;
+        self
+    }
+
+    pub fn session_affinity(&self) -> Arc<crate::session_affinity::SessionAffinity> {
+        Arc::clone(&self.session_affinity)
     }
 
     /// Called when a worker is added
@@ -142,6 +186,13 @@ impl PolicyRegistry {
         Arc::clone(&self.default_policy)
     }
 
+    /// The registry-owned KV affinity table. Its idle TTL carries the
+    /// router-level session-affinity setting; policies created outside this
+    /// registry must share this table or their affinity gate stays closed.
+    pub fn kv_affinity_table(&self) -> Arc<KvAffinityTable> {
+        Arc::clone(&self.kv_affinity_table)
+    }
+
     /// Get policy for a model, or default if not found
     pub fn get_policy_or_default(&self, model_id: &str) -> Arc<dyn LoadBalancingPolicy> {
         self.get_policy(model_id)
@@ -171,7 +222,14 @@ impl PolicyRegistry {
             "round_robin" => Arc::new(RoundRobinPolicy::new()),
             "random" => Arc::new(RandomPolicy::new()),
             "cache_aware" => Arc::new(CacheAwarePolicy::new()),
+            "kv_aware" => Arc::new(
+                KvAwarePolicy::default().with_shared_affinity(Arc::clone(&self.kv_affinity_table)),
+            ),
             "power_of_two" => Arc::new(PowerOfTwoPolicy::new()),
+            "consistent_hash" => Arc::new(ConsistentHashPolicy::new()),
+            "sticky_least_loaded" => Arc::new(StickyLeastLoadedPolicy::new()),
+            "least_load" => Arc::new(LeastLoadPolicy::new()),
+            "rendezvous_hash" => Arc::new(RendezvousHashPolicy::new()),
             _ => {
                 warn!("Unknown policy type '{}', using default", policy_type);
                 Arc::clone(&self.default_policy)
@@ -180,7 +238,10 @@ impl PolicyRegistry {
     }
 
     /// Create a policy from a PolicyConfig
-    fn create_policy_from_config(config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
+    fn create_policy_from_config(
+        config: &PolicyConfig,
+        kv_affinity_table: &Arc<KvAffinityTable>,
+    ) -> Arc<dyn LoadBalancingPolicy> {
         match config {
             PolicyConfig::RoundRobin => Arc::new(RoundRobinPolicy::new()),
             PolicyConfig::Random => Arc::new(RandomPolicy::new()),
@@ -200,8 +261,30 @@ impl PolicyRegistry {
                 };
                 Arc::new(CacheAwarePolicy::with_config(cache_config))
             }
+            PolicyConfig::KvAware {
+                router_temperature,
+                kv_penalty_host,
+                kv_penalty_external,
+                kv_penalty_disk,
+                ..
+            } => Arc::new(
+                KvAwarePolicy::new(CostParams {
+                    router_temperature: *router_temperature,
+                    transfer_credits: TransferCredits {
+                        device: 1.0,
+                        host_pinned: *kv_penalty_host,
+                        external: *kv_penalty_external,
+                        disk: *kv_penalty_disk,
+                    },
+                    ..CostParams::default()
+                })
+                .with_shared_affinity(Arc::clone(kv_affinity_table)),
+            ),
             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
             PolicyConfig::ConsistentHash { .. } => Arc::new(ConsistentHashPolicy::new()),
+            PolicyConfig::StickyLeastLoaded => Arc::new(StickyLeastLoadedPolicy::new()),
+            PolicyConfig::LeastLoad => Arc::new(LeastLoadPolicy::new()),
+            PolicyConfig::RendezvousHash => Arc::new(RendezvousHashPolicy::new()),
         }
     }
 
@@ -219,12 +302,40 @@ impl PolicyRegistry {
         self.model_worker_counts.read().unwrap().clone()
     }
 
-    /// Clear all policies (useful for testing)
+    /// Mark a session as finished across all registered policies.
+    ///
+    /// Session-aware policies (e.g. `sticky_least_loaded`) will release
+    /// the replica capacity held by the session; all other policies ignore it.
+    /// This fans out to the default policy, every per-model policy, and the
+    /// prefill/decode policies (for PD mode), since we don't know which policy
+    /// instance is tracking the session.
+    pub fn finish_session(&self, session_id: &str) {
+        self.session_affinity.finish_session(session_id);
+        self.default_policy.finish_session(session_id);
+
+        {
+            let policies = self.model_policies.read().unwrap();
+            for policy in policies.values() {
+                policy.finish_session(session_id);
+            }
+        }
+
+        if let Some(policy) = self.prefill_policy.read().unwrap().as_ref() {
+            policy.finish_session(session_id);
+        }
+        if let Some(policy) = self.decode_policy.read().unwrap().as_ref() {
+            policy.finish_session(session_id);
+        }
+    }
+
+    /// Clear all policies (useful for testing). Policy rebuilds also drop
+    /// every affinity binding recorded against the old policy set.
     pub fn clear(&self) {
         let mut policies = self.model_policies.write().unwrap();
         policies.clear();
         let mut counts = self.model_worker_counts.write().unwrap();
         counts.clear();
+        self.kv_affinity_table.clear();
     }
 
     /// Set the prefill policy for PD mode
@@ -248,7 +359,7 @@ impl PolicyRegistry {
             .unwrap_or_else(|| self.get_default_policy())
     }
 
-    /// Get the decode policy for PD mode, or default if not set
+    /// Get the decode override, or the main policy when no override is set.
     pub fn get_decode_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
         let decode_policy = self.decode_policy.read().unwrap();
         decode_policy
@@ -268,7 +379,8 @@ impl std::fmt::Debug for PolicyRegistry {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

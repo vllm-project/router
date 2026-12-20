@@ -6,8 +6,9 @@ import asyncio
 import ipaddress
 import logging
 import random
-import urllib
+from contextlib import asynccontextmanager
 from http import HTTPStatus
+from urllib.parse import urlparse
 from itertools import chain
 from typing import Optional
 
@@ -31,6 +32,44 @@ def maybe_wrap_ipv6_address(address: str) -> str:
         return f"[{address}]"
     except ValueError:
         return address
+
+
+async def _first_stream_error(prefill, decode):
+    pending = {prefill, decode}
+    error = None
+    try:
+        while pending:
+            done, pending = await asyncio.wait(
+                pending, return_when=asyncio.FIRST_COMPLETED
+            )
+            # Prefer a known HTTP error over a simultaneous transport failure, and decode on a tie.
+            for task in (decode, prefill):
+                if task in done and not task.cancelled() and task.exception() is None:
+                    if task.result().status >= 400:
+                        error = task.result()
+                        return error
+            for task in done:
+                task.result()
+        return None
+    finally:
+        for task in pending:
+            task.cancel()
+        results = await asyncio.gather(prefill, decode, return_exceptions=True)
+        if error is not None:
+            for result in results:
+                if isinstance(result, aiohttp.ClientResponse) and result is not error:
+                    result.close()
+
+
+class _WorkerStreamingResponse(StreamingResponse):
+    def __init__(self, open_stream):
+        super().__init__(content=())
+        self.open_stream = open_stream
+
+    async def stream_response(self, send):
+        # Keep upstream requests in Starlette's cancellable streaming task, including the wait for headers.
+        async with self.open_stream() as response:
+            await response.stream_response(send)
 
 
 class MiniLoadBalancer:
@@ -57,7 +96,7 @@ class MiniLoadBalancer:
             logger.warning("[MiniLB] Overriding policy to random")
             router_args.policy = "random"
 
-        if not router_args.pd_disaggregation:
+        if not router_args.vllm_pd_disaggregation:
             raise ValueError("MiniLB only supports PD disaggregation mode")
 
         if len(router_args.prefill_urls) == 0 or len(router_args.decode_urls) == 0:
@@ -100,7 +139,6 @@ class MiniLoadBalancer:
             prefill_response, decode_response = await asyncio.gather(*tasks)
 
             if "return_logprob" in modified_request:
-
                 prefill_json = await prefill_response.json()
                 ret_json = await decode_response.json()
 
@@ -124,64 +162,77 @@ class MiniLoadBalancer:
     ):
         assert endpoint[0] != "/", f"Endpoint should not start with '/': {endpoint}"
 
-        async def stream_results():
+        @asynccontextmanager
+        async def open_stream():
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(
                     total=self.timeout
                 )  # Add timeout for request reliability
             ) as session:
-                # Create the tasks for both prefill and decode requests
-                tasks = [
-                    session.post(f"{prefill_server}/{endpoint}", json=modified_request),
-                    session.post(f"{decode_server}/{endpoint}", json=modified_request),
-                ]
-                # Wait for both responses to complete. Since this is streaming, they return immediately.
-                prefill_response, decode_response = await asyncio.gather(*tasks)
-
-                if modified_request.get("return_logprob", False):
-                    prefill_chunks = []
-                    async for chunk in prefill_response.content:
-                        prefill_chunks.append(chunk)
-
-                    first_prefill_chunk = (
-                        prefill_chunks[0].decode("utf-8")[5:].strip("\n")
+                prefill, decode = (
+                    asyncio.create_task(
+                        session.post(f"{server}/{endpoint}", json=modified_request)
                     )
-                    first_prefill_chunk_json = orjson.loads(first_prefill_chunk)
+                    for server in (prefill_server, decode_server)
+                )
+                error = await _first_stream_error(prefill, decode)
+                if error is not None:
+                    headers = {
+                        key: error.headers[key]
+                        for key in ("Content-Type", "Retry-After")
+                        if key in error.headers
+                    }
+                    yield StreamingResponse(
+                        error.content.iter_chunked(AIOHTTP_STREAM_READ_CHUNK_SIZE),
+                        status_code=error.status,
+                        headers=headers,
+                    )
+                    return
 
-                    async for chunk in decode_response.content:
-                        # Note: This is inefficient
-                        # merge prefill input_token_logprobs, output_token_logprobs to decode
-                        decoded_chunk = chunk.decode("utf-8")
-                        if (
-                            decoded_chunk
-                            and decoded_chunk.startswith("data:")
-                            and "[DONE]" not in decoded_chunk
-                        ):
-                            ret_json = orjson.loads(decoded_chunk[5:].strip("\n"))
-                            ret_json["meta_info"]["input_token_logprobs"] = (
-                                first_prefill_chunk_json["meta_info"][
-                                    "input_token_logprobs"
-                                ]
-                                + ret_json["meta_info"]["input_token_logprobs"]
-                            )
-
-                            yield b"data: " + orjson.dumps(ret_json) + b"\n\n"
-                        else:
-                            yield chunk
+                prefill_response, decode_response = prefill.result(), decode.result()
+                if modified_request.get("return_logprob", False):
+                    body = merge_logprobs(prefill_response, decode_response)
                 else:
-                    async for chunk in decode_response.content.iter_chunked(
+                    body = decode_response.content.iter_chunked(
                         AIOHTTP_STREAM_READ_CHUNK_SIZE
-                    ):
-                        yield chunk
+                    )
+                yield StreamingResponse(
+                    body,
+                    status_code=decode_response.status,
+                    media_type="text/event-stream",
+                )
 
-        return StreamingResponse(
-            stream_results(),
-            media_type="text/event-stream",
-        )
+        async def merge_logprobs(prefill_response, decode_response):
+            prefill_chunks = [chunk async for chunk in prefill_response.content]
+            first_prefill_chunk = prefill_chunks[0].decode("utf-8")[5:].strip("\n")
+            first_prefill_chunk_json = orjson.loads(first_prefill_chunk)
+
+            async for chunk in decode_response.content:
+                decoded_chunk = chunk.decode("utf-8")
+                if decoded_chunk.startswith("data:") and "[DONE]" not in decoded_chunk:
+                    ret_json = orjson.loads(decoded_chunk[5:].strip("\n"))
+                    ret_json["meta_info"]["input_token_logprobs"] = (
+                        first_prefill_chunk_json["meta_info"]["input_token_logprobs"]
+                        + ret_json["meta_info"]["input_token_logprobs"]
+                    )
+                    yield b"data: " + orjson.dumps(ret_json) + b"\n\n"
+                else:
+                    yield chunk
+
+        return _WorkerStreamingResponse(open_stream)
 
 
 app = FastAPI()
 lb: Optional[MiniLoadBalancer] = None
+
+
+def _require_lb() -> MiniLoadBalancer:
+    if lb is None:
+        raise HTTPException(
+            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            detail="Load balancer is not initialized",
+        )
+    return lb
 
 
 @app.get("/health")
@@ -288,10 +339,11 @@ async def get_model_info():
 
 @app.post("/generate")
 async def handle_generate_request(request_data: dict):
-    prefill_server, bootstrap_port, decode_server = lb.select_pair()
+    balancer = _require_lb()
+    prefill_server, bootstrap_port, decode_server = balancer.select_pair()
 
     # Parse and transform prefill_server for bootstrap data
-    parsed_url = urllib.parse.urlparse(prefill_server)
+    parsed_url = urlparse(prefill_server)
     hostname = maybe_wrap_ipv6_address(parsed_url.hostname)
     modified_request = request_data.copy()
 
@@ -316,20 +368,21 @@ async def handle_generate_request(request_data: dict):
         )
 
     if request_data.get("stream", False):
-        return await lb.generate_stream(
+        return await balancer.generate_stream(
             modified_request, prefill_server, decode_server, "generate"
         )
     else:
-        return await lb.generate(
+        return await balancer.generate(
             modified_request, prefill_server, decode_server, "generate"
         )
 
 
 async def _forward_to_backend(request_data: dict, endpoint_name: str):
-    prefill_server, bootstrap_port, decode_server = lb.select_pair()
+    balancer = _require_lb()
+    prefill_server, bootstrap_port, decode_server = balancer.select_pair()
 
     # Parse and transform prefill_server for bootstrap data
-    parsed_url = urllib.parse.urlparse(prefill_server)
+    parsed_url = urlparse(prefill_server)
     hostname = maybe_wrap_ipv6_address(parsed_url.hostname)
     modified_request = request_data.copy()
     modified_request.update(
@@ -341,14 +394,14 @@ async def _forward_to_backend(request_data: dict, endpoint_name: str):
     )
 
     if request_data.get("stream", False):
-        return await lb.generate_stream(
+        return await balancer.generate_stream(
             modified_request,
             prefill_server,
             decode_server,
             endpoint=endpoint_name,
         )
     else:
-        return await lb.generate(
+        return await balancer.generate(
             modified_request,
             prefill_server,
             decode_server,
