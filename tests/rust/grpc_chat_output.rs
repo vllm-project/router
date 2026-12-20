@@ -840,6 +840,13 @@ async fn auto_tools_compose_the_answer_in_one_wire_constraint() {
             "json_schema",
         ),
         (
+            "response_format",
+            json!({"type":"json_schema","json_schema":{"name":"answer","schema":{
+                "type":"object","properties":{"city_name":{"type":"string"}}
+            }}}),
+            "city_name",
+        ),
+        (
             "structured_outputs",
             json!({"regex":"answer[0-9]+"}),
             "answer[0-9]+",
@@ -847,6 +854,9 @@ async fn auto_tools_compose_the_answer_in_one_wire_constraint() {
     ] {
         let mut value = serde_json::to_value(request(&model, false)).unwrap();
         value[field] = answer;
+        if field == "structured_outputs" {
+            value["response_format"] = json!({"type":"text"});
+        }
         for strict in [false, true] {
             value["tools"][0]["function"]["strict"] = json!(strict);
             let prepared = frontend
@@ -870,6 +880,10 @@ async fn auto_tools_compose_the_answer_in_one_wire_constraint() {
             assert!(tag.contains(marker) && tag.contains("tool_call"), "{tag}");
         }
     }
+    let mut conflict = request(&model, false);
+    conflict.response_format = Some(serde_json::from_value(json!({"type":"json_object"})).unwrap());
+    conflict.structured_outputs = Some(serde_json::from_value(json!({"regex":".*"})).unwrap());
+    assert!(frontend.prepare(conflict).await.is_err());
     for invalid in [json!({"grammar":""}), json!({"structural_tag":"{}"})] {
         let mut req = request(&model, false);
         req.structured_outputs = Some(serde_json::from_value(invalid).unwrap());
@@ -984,12 +998,16 @@ async fn explicit_answer_constraints_use_rendered_reasoning_kwargs_on_both_pd_le
             );
             assert_eq!(kwargs["reasoning_effort"], "high");
             assert_eq!(kwargs["enable_thinking"], thinking);
-            assert!(captured[0]
-                .decoding
-                .as_ref()
-                .unwrap()
-                .structured_output
-                .is_some());
+            use vllm_router_rs::backend::pb::decoding_parameters::StructuredOutput;
+            let expected = if field == "response_format" {
+                StructuredOutput::JsonObject(true)
+            } else {
+                StructuredOutput::Regex(".*".into())
+            };
+            assert_eq!(
+                captured[0].decoding.as_ref().unwrap().structured_output,
+                Some(expected)
+            );
         }
     }
 }

@@ -240,62 +240,22 @@ tekken tokenizers, boundaries inside long messages, and HTTP worker pools.
 
 ## Capability Boundaries
 
-Reasoning/tool history, tool definitions, tool choice, template kwargs,
-documents, and response format are preserved while rendering. `documents`
-follows the upstream chat schema: an array of objects with string values.
-Non-string document values return 400; they are not converted to strings.
-
-Active tool calling and explicit `reasoning_effort` use the pinned `vllm-chat`
-output processor to produce `tool_calls` and `reasoning` in JSON and SSE replies.
-Parser selection is automatic from the loaded model source name, not the served
-alias; unrecognized tool/reasoning parsers return 400 before dispatch. There is
-no parser override in this adapter. Native Harmony reasoning is not yet enabled.
-
-Parser decoding options are applied before rendering/tokenization to preserve
-special tokens. Output constraints are built from the final prompt token IDs,
-after truncation. Required,
-named, and strict tools need a parser with constraint support; auto tool choice
-can combine a supported answer constraint with the tool grammar. Required or
-named tools with an answer constraint, custom structural tags with tools, and
-parsers unable to compose both branches return 400. `auto`
-tools may still produce ordinary text, and `tool_choice: "none"` without
-`reasoning_effort` retains the plain-text response path.
-
-Parser-generated structural-tag constraints need a worker containing
-[vLLM #61892](https://github.com/vllm-project/vllm/pull/61892). Older Rust gRPC
-workers select the guidance backend for each request, which cannot compile the
-parser's current structural-tag format. Setting the engine's backend to xgrammar
-does not override that request-level selection; upgrade the worker.
-
-Constraints that cover generation from the first token, and explicit answer
-constraints combined with reasoning, require the worker to advertise protocol
-schema 0.6.0 or newer through `GetServerInfo`. A matching worker reasoning parser is
-required when the engine must defer an answer constraint until reasoning ends.
-A combined tool and answer grammar that covers reasoning from the first token
-does not need that parser. The router
-forwards the effective template kwargs from rendering so that parser observes
-the same thinking mode as the prompt. Schema support is checked before dispatch; requests without this requirement remain usable
-with unversioned workers. Structured replies require the requested output token
-IDs for parser attribution; worker text alone is not sufficient.
-
-For parsed chat output, `include_reasoning=false` hides reasoning in JSON and
-SSE. Set `stream_reasoning=false` to hide reasoning deltas only in SSE. Both
-settings preserve tool calls and reasoning token counts in the usage report.
-
-In concurrent P/D, the router holds the decode body until prefill succeeds.
-An observed decode error signals failure even when the output queue is full.
-If a data frame is already blocked on that queue, the producer cannot read
-a later error until prefill completes or the request times out.
-
-L0/L1 encoding caches remain in use. Output parser state is fresh per generation
-attempt; P/D parses only D's output. CPU integration tests exercise Qwen and Kimi
-K3 formats with real parsers/tokenizers and a mock gRPC worker. They do not
-establish full-model accuracy or an AgentX latency improvement.
-
-Multimodal content also currently returns 400 on the gRPC path. The proto has
-`GenerateRequest.media`, but the router does not yet populate it from OpenAI
-chat content. Supporting it requires mapping OpenAI image/media parts into the
-proto media fields and adding parity tests against vLLM HTTP behavior.
+- Use `tools` or `reasoning_effort` for parsed `tool_calls` and `reasoning` in
+  JSON and SSE. The router selects parsers from the model source name, not the
+  served alias. Unknown parsers return 400. Harmony reasoning is unsupported.
+- Set `include_reasoning=false` to hide reasoning in both formats, or
+  `stream_reasoning=false` for SSE only. Tool calls and usage counts are preserved.
+- Use `tool_choice: "auto"` to allow a constrained answer or a tool call.
+  Required, named and strict tools need a compatible parser. Required or named
+  tools with an answer constraint, custom structural tags with tools, and
+  unsupported combinations return 400.
+- For parser-generated structural tags, use workers with
+  [vLLM #61892](https://github.com/vllm-project/vllm/pull/61892). Constraints
+  covering the first token or combined with reasoning require schema 0.6.0+
+  on both P/D workers. For constraints applied after reasoning, configure a
+  matching reasoning parser on the worker.
+- Send `documents` as objects with string values in an array. Non-string
+  values and multimodal content return 400.
 
 ## P/D Disaggregation
 

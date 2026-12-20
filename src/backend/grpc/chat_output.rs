@@ -449,6 +449,16 @@ mod tests {
         }
     }
 
+    fn arm_abort(reply: &mut ChatReply) -> tokio::sync::oneshot::Receiver<()> {
+        let (probe, rx) = tokio::sync::oneshot::channel();
+        let channel = Channel::from_static("http://localhost").connect_lazy();
+        reply.abort =
+            EngineAbortGuard::new(&channel, Some(&reply.request_id), reply.request_timeout);
+        reply.abort.answered();
+        reply.abort.abort_probe = Some(probe);
+        rx
+    }
+
     #[tokio::test]
     async fn decode_failure_is_signalled_as_soon_as_backpressure_allows_reading_it() {
         for extra in [0, 1] {
@@ -517,7 +527,9 @@ mod tests {
                     routed_experts: None,
                 })
             }));
-            let response = stream_events(events.boxed(), test_reply(Some(observer.clone()))).await;
+            let mut reply = test_reply(Some(observer.clone()));
+            let abort = arm_abort(&mut reply);
+            let response = stream_events(events.boxed(), reply).await;
             let task = response
                 .extensions()
                 .get::<GrpcStreamTask>()
@@ -532,6 +544,7 @@ mod tests {
             .await
             .unwrap();
             assert!(!observer.failed());
+            assert!(abort.await.is_err(), "Done must disarm the engine abort");
         }
     }
 
@@ -547,7 +560,9 @@ mod tests {
                 token_count: Some(1),
             })
         });
-        let response = stream_events(events.boxed(), test_reply(None)).await;
+        let mut reply = test_reply(None);
+        let abort = arm_abort(&mut reply);
+        let response = stream_events(events.boxed(), reply).await;
         let task = response
             .extensions()
             .get::<GrpcStreamTask>()
@@ -562,6 +577,7 @@ mod tests {
             assert!(rx.is_empty());
             drop(response);
             task.await.unwrap();
+            abort.await.expect("disconnect before Done must abort");
         })
         .await
         .unwrap();

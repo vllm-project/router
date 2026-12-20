@@ -62,6 +62,8 @@ pub(crate) struct KvHandoff {
 /// own registration, so it gets a second Abort after a short delay.
 #[cfg_attr(test, derive(Default))]
 struct EngineAbortGuard {
+    #[cfg(test)]
+    abort_probe: Option<tokio::sync::oneshot::Sender<()>>,
     target: Option<(Channel, String)>,
     timeout: Duration,
     answered: bool,
@@ -70,6 +72,8 @@ struct EngineAbortGuard {
 impl EngineAbortGuard {
     fn new(channel: &Channel, engine_request_id: Option<&str>, timeout: Duration) -> Self {
         Self {
+            #[cfg(test)]
+            abort_probe: None,
             target: engine_request_id.map(|id| (channel.clone(), id.to_string())),
             timeout,
             answered: false,
@@ -90,6 +94,11 @@ impl Drop for EngineAbortGuard {
         let Some((channel, request_id)) = self.target.take() else {
             return;
         };
+        #[cfg(test)]
+        if let Some(probe) = self.abort_probe.take() {
+            let _ = probe.send(());
+            return;
+        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };

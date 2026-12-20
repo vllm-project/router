@@ -9,6 +9,7 @@ use crate::backend::pb;
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, GenerationRequest, PromptInput, StringOrArray,
 };
+use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 
 /// Passthrough keys the gRPC pipeline forwards to the worker. Anything else is
 /// rejected: a field the adapter cannot express must not be dropped silently.
@@ -122,7 +123,7 @@ pub fn chat_to_generate_request(
         logit_bias,
         ..Default::default()
     };
-    decoding.structured_output = structured_output(request)?;
+    decoding.structured_output = structured_output(request)?.map(wire_constraint);
 
     if let Some(top_k) = request.top_k {
         if top_k == -1 {
@@ -191,51 +192,59 @@ pub fn chat_to_generate_request(
     })
 }
 
+fn wire_constraint(params: StructuredOutputsParams) -> pb::decoding_parameters::StructuredOutput {
+    use pb::decoding_parameters::{StringChoices, StructuredOutput};
+    use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputConstraint::*;
+    match params.constraint {
+        Json(schema) => StructuredOutput::Json(schema.to_string()),
+        JsonObject => StructuredOutput::JsonObject(true),
+        Regex(regex) => StructuredOutput::Regex(regex),
+        Grammar(grammar) => StructuredOutput::Grammar(grammar),
+        Choice(choices) => StructuredOutput::Choice(StringChoices { choices }),
+        StructuralTag(tag) => StructuredOutput::StructuralTag(tag),
+    }
+}
+
+/// Select one answer constraint for both vllm-chat and the gRPC wire.
 pub(crate) fn structured_output(
     request: &ChatCompletionRequest,
-) -> Result<Option<pb::decoding_parameters::StructuredOutput>, String> {
-    use pb::decoding_parameters::StructuredOutput;
-
+) -> Result<Option<StructuredOutputsParams>, String> {
     let mut selected = Vec::new();
     if let Some(regex) = &request.regex {
-        selected.push(StructuredOutput::Regex(regex.clone()));
+        selected.push(StructuredOutputsParams::regex(regex.clone()));
     }
     if let Some(ebnf) = &request.ebnf {
-        selected.push(StructuredOutput::Grammar(ebnf.clone()));
+        selected.push(StructuredOutputsParams::grammar(ebnf.clone()));
     }
     if let Some(format) = &request.response_format {
         match format {
             crate::protocols::spec::ResponseFormat::Text => {}
             crate::protocols::spec::ResponseFormat::JsonObject => {
-                selected.push(StructuredOutput::JsonObject(true));
+                selected.push(StructuredOutputsParams::json_object());
             }
             crate::protocols::spec::ResponseFormat::JsonSchema { json_schema } => {
-                selected.push(StructuredOutput::Json(json_schema.schema.to_string()));
+                selected.push(StructuredOutputsParams::json(json_schema.schema.clone()));
             }
         }
     }
     if let Some(params) = &request.structured_outputs {
         if let Some(json) = &params.json {
-            selected.push(StructuredOutput::Json(json.to_string()));
+            selected.push(StructuredOutputsParams::json(json.clone()));
         }
         if let Some(regex) = &params.regex {
-            selected.push(StructuredOutput::Regex(regex.clone()));
+            selected.push(StructuredOutputsParams::regex(regex.clone()));
         }
         if let Some(choices) = &params.choice {
-            selected.push(StructuredOutput::Choice(
-                pb::decoding_parameters::StringChoices {
-                    choices: choices.clone(),
-                },
-            ));
+            selected.push(StructuredOutputsParams::choice(choices.clone()));
         }
         if let Some(grammar) = &params.grammar {
-            selected.push(StructuredOutput::Grammar(grammar.clone()));
+            selected.push(StructuredOutputsParams::grammar(grammar.clone()));
         }
         if params.json_object == Some(true) {
-            selected.push(StructuredOutput::JsonObject(true));
+            selected.push(StructuredOutputsParams::json_object());
         }
         if let Some(tag) = &params.structural_tag {
-            selected.push(StructuredOutput::StructuralTag(tag.clone()));
+            selected.push(StructuredOutputsParams::structural_tag(tag.clone()));
         }
     }
     match selected.len() {

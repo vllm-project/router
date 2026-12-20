@@ -178,10 +178,14 @@ impl EngineFrontend {
         // Explicit answer constraints need the same thinking mode as rendering,
         // even when the output parser did not construct a tool grammar. Keep
         // the initial state unset unless the grammar covers token zero.
-        let engine_reasoning_gate = if output_chat.is_some()
-            && super::convert::structured_output(&request)
-                .map_err(PrepareError::Invalid)?
-                .is_some()
+        let constrained = output_chat.as_ref().is_some_and(|chat| {
+            chat.sampling_params.structured_outputs.is_some()
+                || request
+                    .structured_outputs
+                    .as_ref()
+                    .is_some_and(|p| p.structural_tag.is_some())
+        });
+        let engine_reasoning_gate = if constrained
             && (reasoning_ended.is_some() || handle.reasoning_parser_name().is_some())
         {
             Some(super::pb::EngineReasoningGate {

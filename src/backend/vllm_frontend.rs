@@ -11,6 +11,7 @@ use vllm_chat::{
     ChatToolChoice, EffortValue, GenerationPromptMode, LoadModelBackendsOptions,
     LoadedModelBackends, ResolvedToolContext, SamplingParams,
 };
+use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 use vllm_text::backend::hf::{load_model_config, ResolvedModelFiles};
 use vllm_text::{Prompt, TextDecodeOptions};
 
@@ -205,6 +206,7 @@ pub struct OpenAiChatRequest {
     pub parallel_tool_calls: bool,
     pub reasoning_effort: Option<EffortValue>,
     pub response_format: Option<Value>,
+    pub structured_outputs: Option<StructuredOutputsParams>,
     pub add_special_tokens: bool,
     pub documents: Option<Vec<vllm_chat::ChatDocument>>,
     pub priority: i32,
@@ -242,7 +244,10 @@ pub fn chat_request_from_openai(input: OpenAiChatRequest) -> Result<ChatRequest>
     let request = ChatRequest {
         request_id: input.request_id,
         messages: input.messages,
-        sampling_params: SamplingParams::default(),
+        sampling_params: SamplingParams {
+            structured_outputs: input.structured_outputs,
+            ..SamplingParams::default()
+        },
         chat_options: ChatOptions {
             generation_prompt_mode,
             reasoning_effort: input.reasoning_effort,

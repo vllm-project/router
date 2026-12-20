@@ -994,43 +994,34 @@ impl FrontendHandle {
         chat: &vllm_chat::ChatRequest,
         prompt_token_ids: &[u32],
     ) -> Result<Option<bool>> {
-        use super::pb::decoding_parameters::StructuredOutput;
         use vllm_engine_core_client::protocol::structured_outputs::{
-            StructuredOutputBackend, StructuredOutputsParams as Answer,
+            StructuredOutputBackend, StructuredOutputConstraint,
         };
 
-        // vllm-chat reads the answer branch from sampling_params, not ChatOptions.
-        let mut grammar_chat = chat.clone();
-        let compose =
-            !chat.tools().is_empty() && !matches!(chat.tool_choice(), ChatToolChoice::None);
-        if compose {
-            if let Some(constraint) =
-                super::convert::structured_output(request).map_err(|e| anyhow!(e))?
-            {
-                if !matches!(chat.tool_choice(), ChatToolChoice::Auto) {
-                    return Err(anyhow!("an answer constraint requires auto tool choice"));
-                }
-                let answer = match constraint {
-                    StructuredOutput::JsonObject(_) => Answer::json_object(),
-                    StructuredOutput::Json(schema) => Answer::json(serde_json::from_str(&schema)?),
-                    StructuredOutput::Choice(values) => Answer::choice(values.choices),
-                    StructuredOutput::Regex(regex) => Answer::regex(regex),
-                    StructuredOutput::Grammar(grammar) => Answer::grammar(grammar),
-                    StructuredOutput::StructuralTag(_) => {
-                        return Err(anyhow!("cannot combine a custom structural tag with tools"))
-                    }
-                };
-                answer.validate()?;
-                StructuredOutputBackend::Xgrammar.check_supported(&answer.constraint)?;
-                grammar_chat.sampling_params.structured_outputs = Some(answer);
+        let answer = chat.sampling_params.structured_outputs.as_ref();
+        if let Some(answer) = answer {
+            // Without active tools the worker applies the original constraint
+            // after reasoning. Only auto tools need a composed grammar.
+            if chat.tools().is_empty() || matches!(chat.tool_choice(), ChatToolChoice::None) {
+                return Ok(None);
             }
+            if !matches!(chat.tool_choice(), ChatToolChoice::Auto) {
+                return Err(anyhow!("an answer constraint requires auto tool choice"));
+            }
+            if matches!(
+                answer.constraint,
+                StructuredOutputConstraint::StructuralTag(_)
+            ) {
+                return Err(anyhow!("cannot combine a custom structural tag with tools"));
+            }
+            answer.validate()?;
+            StructuredOutputBackend::Xgrammar.check_supported(&answer.constraint)?;
         }
-        let composed = grammar_chat.sampling_params.structured_outputs.is_some();
         let grammar = self
-            .chat_output_processor(grammar_chat, prompt_token_ids)?
+            .chat_output_processor(chat.clone(), prompt_token_ids)?
             .build_output_grammar()?;
         let Some(grammar) = grammar else {
-            if composed {
+            if answer.is_some() {
                 return Err(anyhow!(
                     "this parser cannot combine tools and an answer constraint"
                 ));
@@ -1048,19 +1039,10 @@ impl FrontendHandle {
             }
             return Ok(None);
         };
-        if composed {
-            // Send only the composed structural tag on the wire.
-            request.response_format = None;
-            request.regex = None;
-            request.ebnf = None;
-        } else if super::convert::structured_output(request)
-            .map_err(|e| anyhow!(e))?
-            .is_some()
-        {
-            return Err(anyhow!(
-                "cannot replace an explicit answer constraint with a parser grammar"
-            ));
-        }
+        // Send only the composed structural tag on the wire.
+        request.response_format = None;
+        request.regex = None;
+        request.ebnf = None;
         let reasoning_ended = matches!(
             grammar.coverage,
             vllm_parser::output_grammar::GrammarCoverage::FromTokenZero
@@ -1151,7 +1133,8 @@ pub(crate) fn prepare_chat_request_timed(
         ));
     };
     let started = Instant::now();
-    let mut upstream = upstream_chat_request(request)?;
+    let answer = super::convert::structured_output(request).map_err(|e| anyhow!(e))?;
+    let mut upstream = upstream_chat_request(request, answer)?;
     upstream.decode_options.skip_special_tokens = Some(request.skip_special_tokens);
     // Validate before dispatch; recreate state per generation attempt (including retries).
     let original = Arc::new(upstream.clone());
@@ -1230,7 +1213,12 @@ pub fn tokenize_completion_text(
     }
 }
 
-fn upstream_chat_request(request: &ChatCompletionRequest) -> Result<vllm_chat::ChatRequest> {
+fn upstream_chat_request(
+    request: &ChatCompletionRequest,
+    structured_outputs: Option<
+        vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams,
+    >,
+) -> Result<vllm_chat::ChatRequest> {
     let kwargs = request.chat_template_kwargs.clone().unwrap_or_default();
     if request.other.contains_key("chat_template") {
         return Err(anyhow!(
@@ -1275,6 +1263,7 @@ fn upstream_chat_request(request: &ChatCompletionRequest) -> Result<vllm_chat::C
         tool_choice: spec_tool_choice_to_upstream(request.tool_choice.as_ref())?,
         parallel_tool_calls: request.parallel_tool_calls.unwrap_or(true),
         reasoning_effort: spec_reasoning_effort(request)?,
+        structured_outputs,
         response_format: request
             .response_format
             .as_ref()
@@ -1300,7 +1289,9 @@ fn upstream_chat_request(request: &ChatCompletionRequest) -> Result<vllm_chat::C
 
 fn tokenize_vllm(request: &ChatCompletionRequest, frontend: &VllmFrontend) -> Result<TokenizeOut> {
     let started = Instant::now();
-    let upstream = upstream_chat_request(request)?;
+    // Prompt-only rendering also serves HTTP token counts. It must not
+    // validate or compose the worker's output constraints.
+    let upstream = upstream_chat_request(request, None)?;
     tokenize_upstream(
         &upstream,
         frontend,
@@ -2405,6 +2396,7 @@ mod tests {
             parallel_tool_calls: true,
             reasoning_effort: None,
             response_format: None,
+            structured_outputs: None,
             add_special_tokens: false,
             documents: None,
             priority: 0,
@@ -2505,13 +2497,18 @@ mod tests {
             "documents": [{"title":"Fact", "text":"北京"}]
         }))
         .unwrap();
-        let documents = upstream_chat_request(&request).unwrap().documents.unwrap();
+        let documents = upstream_chat_request(&request, None)
+            .unwrap()
+            .documents
+            .unwrap();
         assert_eq!(documents[0]["title"], "Fact");
         assert_eq!(documents[0]["text"], "北京");
         request
             .other
             .insert("documents".into(), serde_json::json!([{"text": 4}]));
-        let error = upstream_chat_request(&request).unwrap_err().to_string();
+        let error = upstream_chat_request(&request, None)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("invalid documents"), "{error}");
         assert!(error.contains("expected a string"), "{error}");
     }
