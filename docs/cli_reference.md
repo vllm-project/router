@@ -281,13 +281,12 @@ has tracing support.
 | `--api-key` | `string` | `unset` | `string` | `unset` | Bearer token for supported HTTP worker calls and [configured gRPC workers](backend/grpc.md#worker-authentication). |
 | `--api-key-validation-urls` | `string [0..] (repeatable)` | `[]` | — | — | Validation URLs; an empty list falls back to comma-separated `API_KEY_VALIDATION_URLS` from the environment or `.env`. |
 
-Regular HTTP worker health checks and HTTP health probes for static and
-Kubernetes-registered P/D workers use `--api-key`. HTTP worker calls to
-`POST /flush_cache` and `GET /get_load` omit the token, as do health checks
-for workers registered through `--enable-igw`.
+When `--api-key` is set, the router sends it as a Bearer token on its own HTTP
+requests to workers, including health checks, cache flushes, and load queries.
+For P/D, flush and load probes send it only to workers configured at startup.
+Health checks for workers registered through `--enable-igw` remain anonymous.
 Configured gRPC transports use the token for health, inference and control RPCs.
-Clients authenticate to the router separately with
-`--api-key-validation-urls`.
+Clients authenticate to the router separately with `--api-key-validation-urls`.
 
 The startup wait and `add_worker` always probe `/health`, regardless of
 `--health-check-endpoint`.
