@@ -2401,6 +2401,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                peer_fetch: None,
             },
             mooncake_store_events: Some("tcp://127.0.0.1:5556".into()),
             ..Default::default()

@@ -1,6 +1,7 @@
 #![cfg(all(test, feature = "cpu", feature = "ready"))]
 
 use super::*;
+use crate::kv_index::StoreDiskContinuation;
 
 #[test]
 fn mixed_store_credit_prices_only_the_uncached_portion_of_each_tier() {
@@ -186,6 +187,7 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     let input = QualifiedKvInput {
         tokens: KvRequestTokens::PerWorker(&token_inputs),
         eligibility: None,
+        allow_transfer_plan: true,
     };
     let mut plan = policy
         .prepare_selection(&workers, input, None, None, true, false)
@@ -199,6 +201,7 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
             QualifiedKvInput {
                 tokens: KvRequestTokens::Shared(Some(&batch[0])),
                 eligibility: None,
+                allow_transfer_plan: true,
             },
             None,
             None,
