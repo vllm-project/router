@@ -19,7 +19,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::Stream;
 use tonic::{transport::Server, Request, Response, Status};
 use vllm_router_rs::backend::control::KvEventSourcesResponse;
-use vllm_router_rs::backend::convert::{json_to_proto_struct, proto_struct_to_json};
+use vllm_router_rs::backend::convert::json_to_proto_struct;
 use vllm_router_rs::backend::pb::{
     self,
     control_server::{Control, ControlServer},
@@ -314,10 +314,16 @@ impl Inference for MockVllmRs {
                     request_id: req.request_id,
                     max_new_tokens: stopping.max_new_tokens,
                     min_new_tokens: stopping.min_new_tokens,
-                    kv_transfer_params: req
-                        .kv
-                        .and_then(|kv| kv.kv_transfer_params)
-                        .map(|params| proto_struct_to_json(&params)),
+                    kv_transfer_params: req.kv.and_then(|kv| {
+                        match kv.kv_transfer_params_encoding {
+                            Some(
+                                pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParamsJson(
+                                    json,
+                                ),
+                            ) => serde_json::from_str(&json).ok(),
+                            _ => None,
+                        }
+                    }),
                     unary: false,
                     dp_rank,
                     received_at: Some(Instant::now()),
@@ -485,4 +491,7 @@ mock_control! {
     finish_weight_update(FinishWeightUpdateRequest) -> FinishWeightUpdateResponse;
     update_weight_version(UpdateWeightVersionRequest) -> UpdateWeightVersionResponse;
     get_weight_version(GetWeightVersionRequest) -> GetWeightVersionResponse;
+    reset_prefix_cache(ResetPrefixCacheRequest) -> ResetPrefixCacheResponse;
+    start_profile(StartProfileRequest) -> StartProfileResponse;
+    stop_profile(StopProfileRequest) -> StopProfileResponse;
 }

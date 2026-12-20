@@ -2362,6 +2362,14 @@ impl VllmPDRouter {
             .await
     }
 
+    /// Prompts the deferred Decode commit scores. After the encoder stage this
+    /// is the expanded prompt when the stage published one.
+    fn grpc_pd_decode_commit_prompts(
+        prepared: &crate::backend::PreparedRequest,
+    ) -> Arc<[Vec<u32>]> {
+        Arc::from([prepared.routing_token_ids().to_vec()])
+    }
+
     /// Shared gRPC P/D admission and dispatch for an already prepared request.
     async fn route_grpc_prepared(
         &self,
@@ -2444,17 +2452,37 @@ impl VllmPDRouter {
                 }
             }
         }
+        // Admission may have scored the marker prompt: Mooncake encodes only
+        // after the pair is chosen. The deferred Decode commit runs after that
+        // encode, so it prices the prompt PD will actually see.
+        let commit_prompts = Self::grpc_pd_decode_commit_prompts(&prepared);
+        let commit_decode_tokens = if attempt.decode_pending_commit()
+            && commit_prompts.as_ref() != router_prompts.as_ref()
+        {
+            self.pd_router
+                .prepare_decode_inputs(
+                    &decode_workers,
+                    &request_json,
+                    path,
+                    headers,
+                    Some(&commit_prompts),
+                )
+                .await
+                .or(decode_tokens)
+        } else {
+            decode_tokens
+        };
         // The gRPC handshake carries the same connector JSON as HTTP, so a
         // connector that tolerates a late decode choice gets one here too.
         let commit = attempt.decode_pending_commit().then(|| {
             DecodeCommitInput::for_request(
                 DecodePoolSource::Registry,
                 selection.decode.endpoint.clone(),
-                decode_tokens,
+                commit_decode_tokens,
                 affinity_key,
                 &request_json,
                 path,
-                Some(router_prompts),
+                Some(commit_prompts),
             )
         });
         let response = self
@@ -9372,5 +9400,38 @@ mod tests {
                 decode.decrement_load();
             }
         }
+    }
+
+    /// Mooncake admission scores the marker prompt. After encode, the deferred
+    /// Decode commit must score the expanded ids, not that marker snapshot.
+    /// This fails if `grpc_pd_decode_commit_prompts` returns the tokenized
+    /// marker prompt after `routing_token_ids` has been filled.
+    #[tokio::test]
+    async fn grpc_decode_commit_prompts_follow_encoder_expansion() {
+        let frontend = crate::backend::EngineFrontend::new();
+        frontend.pin_test_token_ids(vec![50, 1, 51]);
+        let request: crate::protocols::spec::ChatCompletionRequest =
+            serde_json::from_value(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "http://x/a.png"}},
+                    {"type": "text", "text": "describe"},
+                ]}],
+            }))
+            .unwrap();
+        let mut prepared = frontend.prepare_with_media(request).await.unwrap();
+        let marker = prepared.routing_token_ids().to_vec();
+        assert_eq!(marker, vec![50, 1, 51]);
+        assert_eq!(
+            VllmPDRouter::grpc_pd_decode_commit_prompts(&prepared).as_ref(),
+            std::slice::from_ref(&marker)
+        );
+
+        prepared.media.as_mut().unwrap().routing_token_ids =
+            Some(std::sync::Arc::from(vec![50, 1, 1, 1, 51]));
+        prepared.media.as_mut().unwrap().encoded = true;
+        let commit = VllmPDRouter::grpc_pd_decode_commit_prompts(&prepared);
+        assert_eq!(commit.as_ref(), &[vec![50, 1, 1, 1, 51]]);
+        assert_ne!(commit.as_ref(), &[marker]);
     }
 }
