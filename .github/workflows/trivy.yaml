@@ -1,25 +1,28 @@
+# Image CVE scan for the nightly lane. Not a required check on feature PRs.
+# GitHub runs this schedule from the default branch only. workflow_dispatch
+# is the manual run. This stays its own workflow; it is not part of the
+# release image publish (NIGHTLY=1 on router-release).
 name: Trivy vulnerability scanner
 on:
-  push:
-    branches:
-      - main
-  pull_request:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
       - name: Build an image from Dockerfile
         run: |
-          docker build --no-cache --output=type=docker -t test/router:latest -f ./Dockerfile.router .
-      
+          docker build --no-cache --output=type=docker -t test/router:latest -f ./docker/Dockerfile.router .
+
       - name: Run Trivy vulnerability scanner
-        uses: aquasecurity/trivy-action@1994662b5555670344cd84d29ed3cad4bd26f31c # master
-        env:
-          TRIVY_DB_REPOSITORY: "public.ecr.aws/aquasecurity/trivy-db:2"
+        uses: aquasecurity/trivy-action@475ab18123c21804f6ef7a5d0f5c80d7f136cc78 # master (Trivy v0.77.0)
         with:
           image-ref: 'test/router:latest'
           format: 'table'
