@@ -729,13 +729,19 @@ async fn regular_grpc_registration_omits_shared_api_key_for_unconfigured_worker(
     let urls = vec![servers[0].grpc_url.clone()];
     let mut cfg = config(urls.clone(), PolicyConfig::RoundRobin);
     cfg.api_key = Some("worker-secret".to_string());
-    let router = Router::new(urls, &create_test_context(cfg)).await.unwrap();
+    let ctx = create_test_context(cfg);
+    let router = Router::new(urls, &ctx).await.unwrap();
     router.pin_test_token_ids(vec![1]);
 
     router
         .add_worker(&servers[1].grpc_url)
         .await
         .expect("an unconfigured worker must pass its startup probe without the shared key");
+
+    for server in &servers {
+        let worker = ctx.worker_registry.get_by_url(&server.grpc_url).unwrap();
+        worker.check_health_async().await.unwrap();
+    }
 
     // One round-robin cycle exercises both transports while both are registered.
     for _ in &servers {
@@ -825,7 +831,9 @@ async fn igw_registration_discovery_and_inference_omit_the_shared_api_key() {
         .unwrap();
     let registration =
         serde_json::from_value(json!({"url": server.grpc_url, "model_id": "mock-model"})).unwrap();
+    server.state.control_calls.lock().unwrap().clear();
     manager.add_worker(registration).await.unwrap();
+    server.assert_control_authorization(&["GetModelInfo", "GetServerInfo", "GetKvEventSources"]);
     let request = serde_json::from_value(prompt(&[1], json!({"model": "mock-model"}))).unwrap();
     let response = manager.route_completion(None, &request, None).await;
     assert!(response.status().is_success(), "{}", response.status());

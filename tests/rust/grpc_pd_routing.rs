@@ -1273,11 +1273,12 @@ async fn grpc_pd_client_disconnect_during_prefill_cancels_prefill() {
     let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
         finish_kv_transfer_params: Some(prefill_kv()),
         reply_delay: PREFILL_DELAY,
+        authorization: AuthorizationCheck::Bearer("worker-secret".into()),
         ..Default::default()
     })
     .await;
     let decode = MockVllmRsServer::spawn().await;
-    let router = pd_router(&prefill, &decode).await;
+    let router = pd_router_with_api_key(&prefill, &decode, "worker-secret").await;
 
     disconnect_during_prefill(&router, &prefill).await;
     assert!(decode.captured().is_empty(), "D is never reached");
