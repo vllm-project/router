@@ -2,7 +2,7 @@
 //!
 //! Kept apart so the planner does not import the policy that calls it.
 
-use crate::kv_index::{RoutableTarget, StorageTier, TierMatch};
+use crate::kv_index::{RoutableTarget, StorageTier, StoreDiskContinuation, TierMatch};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LoadSample {
@@ -70,7 +70,7 @@ pub struct CandidateView<'a> {
     pub matches: &'a [TierMatch],
     pub load: LoadSample,
     pub input_tokens: usize,
-    /// Sum of independently matched batch prompts, when this is a batch.
+    /// Precomputed work for a batch or a mixed-media Store restore.
     pub prefill_tokens: Option<u64>,
 }
 
@@ -93,7 +93,7 @@ pub(super) fn prefix_estimate(
     candidate: &CandidateView<'_>,
     params: &CostParams,
 ) -> PrefixEstimate {
-    prefix_estimate_with_device_prefix(candidate, params, 0)
+    prefix_estimate_with(candidate, params, 0, &[])
 }
 
 /// [`prefix_estimate`] as if the candidate also held device blocks
@@ -102,6 +102,24 @@ pub(super) fn prefix_estimate_with_device_prefix(
     candidate: &CandidateView<'_>,
     params: &CostParams,
     extra_device_prefix: u32,
+) -> PrefixEstimate {
+    prefix_estimate_with(candidate, params, extra_device_prefix, &[])
+}
+
+/// [`prefix_estimate`] that also counts the Store's disk continuations.
+pub(super) fn prefix_estimate_with_store(
+    candidate: &CandidateView<'_>,
+    params: &CostParams,
+    store_disk_continuations: &[StoreDiskContinuation],
+) -> PrefixEstimate {
+    prefix_estimate_with(candidate, params, 0, store_disk_continuations)
+}
+
+fn prefix_estimate_with(
+    candidate: &CandidateView<'_>,
+    params: &CostParams,
+    extra_device_prefix: u32,
+    store_disk_continuations: &[StoreDiskContinuation],
 ) -> PrefixEstimate {
     let device_blocks = crate::kv_index::layout::full_attention_prefix(
         candidate
@@ -140,6 +158,15 @@ pub(super) fn prefix_estimate_with_device_prefix(
                 best_continuation = best_continuation.max(f64::from(blocks) * credit);
             }
         }
+    }
+    for continuation in store_disk_continuations {
+        let (blocks, credit) = continuation.after_device(
+            device_blocks,
+            params.transfer_credits.external,
+            params.transfer_credits.disk,
+        );
+        longest_continuation = longest_continuation.max(blocks);
+        best_continuation = best_continuation.max(credit);
     }
 
     let credited_blocks = f64::from(device_blocks) + best_continuation;

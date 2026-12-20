@@ -13,7 +13,6 @@ pub mod pd_types;
 mod pd_warm_remote;
 mod peer_fetch;
 mod program_adapter;
-mod relay;
 mod response_usage;
 pub mod router;
 mod sse;

@@ -19,6 +19,53 @@ use crate::metrics::RouterMetrics;
 const END_SEQ: i64 = -1;
 const MAX_REPLAY_FAILURES: u32 = 3;
 const REPLAY_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest the live loop keeps its runtime worker during a sustained burst.
+const MAX_HOLD: Duration = Duration::from_millis(1);
+
+/// Paces the live loop when a sustained publisher never returns EAGAIN.
+/// Tokio's coop budget yields after about 128 frames, which batches cheap
+/// frames, but 128 large batches with their index updates can hold a worker
+/// for tens of milliseconds. The MAX_HOLD cap yields earlier by wall time.
+struct HoldPacer {
+    since: std::time::Instant,
+}
+
+impl HoldPacer {
+    fn new() -> Self {
+        Self {
+            since: std::time::Instant::now(),
+        }
+    }
+
+    /// The task just waited, so a new hold starts.
+    fn reset(&mut self) {
+        self.since = std::time::Instant::now();
+    }
+
+    async fn frame_applied(&mut self) {
+        if self.since.elapsed() >= MAX_HOLD {
+            tokio::task::yield_now().await;
+        } else {
+            // Without budget left, consume_budget yields.
+            let yields = !tokio::task::coop::has_budget_remaining();
+            tokio::task::coop::consume_budget().await;
+            if !yields {
+                return;
+            }
+        }
+        self.reset();
+    }
+}
+
+fn decode_subscriber_batch(payload: &[u8]) -> Result<KVEventBatch, ()> {
+    match decode_batch(payload) {
+        Ok(batch) => Ok(batch),
+        Err(_) => {
+            RouterMetrics::record_kv_batch_rejection("decode_failed");
+            Err(())
+        }
+    }
+}
 
 struct ReplayProgress {
     applied_seq: i64,
@@ -143,7 +190,7 @@ impl Subscriber {
     }
 
     fn apply_next_batch(&self, seq: i64, payload: &[u8]) -> Result<(), ()> {
-        let batch = decode_batch(payload).ok();
+        let batch = decode_subscriber_batch(payload).ok();
         let cleared = if let Some((stream, lease)) = &self.binding {
             stream
                 .apply_next_batch(*lease, seq as u64, batch.as_ref())
@@ -156,7 +203,7 @@ impl Subscriber {
     }
 
     fn apply_fresh_live_batch(&self, seq: i64, payload: &[u8]) -> Result<(), ()> {
-        let batch = decode_batch(payload).map_err(|_| ())?;
+        let batch = decode_subscriber_batch(payload)?;
         let cleared = if let Some((stream, lease)) = &self.binding {
             stream
                 .reset_and_try_publish_from_live_batch(*lease, seq as u64, &batch)
@@ -184,9 +231,10 @@ impl Subscriber {
     /// A retained suffix can start after the requested cursor. Discard earlier
     /// claims only if the suffix supplies a valid clear for this worker rank.
     fn apply_replay_clear_if_present(&self, seq: i64, payload: &[u8]) -> Result<bool, ReplayError> {
-        let batch = decode_batch(payload).map_err(|_| ReplayError::Rejected)?;
+        let batch = decode_subscriber_batch(payload).map_err(|()| ReplayError::Rejected)?;
         // Check even skipped batches while looking for a clear.
         if batch.data_parallel_rank != Some(self.source.dp_rank) {
+            RouterMetrics::record_kv_batch_rejection("rank_mismatch");
             return Err(ReplayError::Rejected);
         }
         if !batch_contains_clear(&batch) {
@@ -310,6 +358,9 @@ impl Subscriber {
                         watermarks.highest_seen_replay_seq.max(Some(seq));
                     if seq != next_expected_seq {
                         if next_expected_seq != requested_start_seq || seq < requested_start_seq {
+                            if seq < next_expected_seq {
+                                RouterMetrics::record_kv_event_warning("stale_sequence", 1);
+                            }
                             warn!(%topic, seq, expected = next_expected_seq, "KV replay sequence gap");
                             return Err(ReplayError::Rejected);
                         }
@@ -381,7 +432,13 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
     let hwm = source.hwm;
     let can_replay = subscriber.binding.is_some();
 
-    tokio::spawn(async move {
+    let age = Arc::new(super::liveness::SourceAge::new(
+        &source_id,
+        dp_rank,
+        &pub_endpoint,
+    ));
+    let live_age = Arc::clone(&age);
+    let run = async move {
         let mut failures = 0u32;
         loop {
             if is_shutdown(&mut shutdown_rx) || !subscriber.active() {
@@ -426,6 +483,7 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
             let mut watermarks = ReplayWatermarks::default();
             let mut replay_failures = 0;
             let mut monitor_error = None;
+            let mut pacer = HoldPacer::new();
 
             'live: loop {
                 if is_shutdown(&mut shutdown_rx) || !subscriber.active() {
@@ -523,6 +581,7 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
                             !suspended,
                             &mut sub,
                             topic.as_bytes(),
+                            &live_age,
                             |frames, topic| live_events.push(frames, topic),
                         )
                         .await
@@ -677,7 +736,7 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
                         .pop(topic.as_bytes(), applied_seq_for_duplicates)
                         .map_or_else(
                             || {
-                                sub.socket().recv_multipart(zmq::DONTWAIT).map(|frames| {
+                                live_age.recv(sub.socket(), topic.as_bytes()).map(|frames| {
                                     let is_duplicate = live_events.is_replayed_duplicate(
                                         &frames,
                                         topic.as_bytes(),
@@ -691,12 +750,12 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
                     match received {
                         Ok((frames, is_replayed_duplicate)) => {
                             let seq = match live_sequence(&frames, topic.as_bytes()) {
-                                Ok(Some(seq)) if (0..i64::MAX).contains(&seq) => seq,
+                                Ok(Some(seq)) => seq,
                                 Ok(None) => {
                                     tokio::task::yield_now().await;
                                     continue 'live;
                                 }
-                                Ok(Some(_)) | Err(()) => {
+                                Err(()) => {
                                     if replay_failures == MAX_REPLAY_FAILURES {
                                         tokio::task::yield_now().await;
                                         continue 'live;
@@ -727,6 +786,10 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
                                 bootstrap = false;
                                 replay_socket = None;
                                 continue 'live;
+                            }
+                            // Verified replay overlap was consumed above; zero can start a new incarnation.
+                            if seq > 0 && seq <= applied_seq {
+                                RouterMetrics::record_kv_event_warning("stale_sequence", 1);
                             }
                             // Sequence zero outside the verified replay overlap
                             // can belong to a new publisher lifetime.
@@ -812,9 +875,9 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
                             check_live_duplicates = false;
                             live_events.clear_fingerprints(topic.as_bytes());
                             debug!(source = %source_id, rank = dp_rank, seq, "kv_index live sequence advanced");
-                            // A sustained publisher starves EAGAIN; yield so this task
-                            // can't monopolize the runtime worker.
-                            tokio::task::yield_now().await;
+                            // A sustained publisher starves EAGAIN; the pacer yields so
+                            // this task can't monopolize the runtime worker.
+                            pacer.frame_applied().await;
                         }
                         Err(zmq::Error::EAGAIN) => {
                             tokio::select! {
@@ -834,6 +897,7 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
                                 // Preserve timely lease checks even without incoming messages.
                                 _ = tokio::time::sleep(Duration::from_millis(10)) => {}
                             }
+                            pacer.reset();
                         }
                         Err(e) => {
                             warn!("kv_index sub {} recv: {}", source_id, e);
@@ -871,6 +935,12 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
                 _ = tokio::time::sleep(delay) => {},
                 _ = shutdown_rx.recv() => return,
             }
+        }
+    };
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = run => {},
+            _ = age.report() => {},
         }
     });
 

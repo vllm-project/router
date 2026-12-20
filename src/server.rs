@@ -39,7 +39,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     signal, spawn,
     sync::RwLock,
 };
@@ -886,6 +886,10 @@ async fn delete_worker(
 /// backend already closed races and surfaces as sporadic transport-error 502s.
 pub const DEFAULT_POOL_IDLE_TIMEOUT_SECS: u64 = 2;
 
+/// Default `listen(2)` backlog of the client-facing listener. The kernel caps it
+/// at `net.core.somaxconn`.
+pub const DEFAULT_LISTEN_BACKLOG: u32 = 128;
+
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
@@ -902,6 +906,10 @@ pub struct ServerConfig {
     /// Idle timeout in seconds for pooled backend connections. A value of 0
     /// disables connection reuse entirely.
     pub pool_idle_timeout_secs: u64,
+    /// `listen(2)` backlog of the client-facing listener: how many completed
+    /// connections may wait to be accepted. The kernel caps it at
+    /// `net.core.somaxconn`.
+    pub listen_backlog: u32,
     pub request_id_headers: Option<Vec<String>>,
     pub trace_config: Option<TraceConfig>,
 }
@@ -1058,7 +1066,19 @@ pub fn build_app_with_wasm_middleware(
         .with_state(app_state)
 }
 
+/// Start the server with worker generation canaries disabled.
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    startup_with_worker_canary(config, Duration::ZERO).await
+}
+
+/// Start the server with idle worker probes at the given interval. Zero disables probes.
+pub async fn startup_with_worker_canary(
+    config: ServerConfig,
+    canary_interval: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Fail before starting services. WorkerCanary::start also checks direct callers.
+    crate::core::worker_canary::WorkerCanary::validate_interval(canary_interval)?;
+
     println!("DEBUG: Server startup function called");
 
     // Only initialize logging if not already done (for Python bindings support)
@@ -1233,6 +1253,20 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         config.router_config.health_check.check_interval_secs
     );
 
+    let worker_canary = if matches!(
+        config.router_config.mode,
+        crate::config::RoutingMode::Regular { .. }
+    ) && config.router_config.epd.is_none()
+    {
+        crate::core::worker_canary::WorkerCanary::start(
+            app_context.worker_registry.clone(),
+            canary_interval,
+            &config.router_config.health_check,
+        )?
+    } else {
+        None
+    };
+
     // Set up concurrency limiter with queue if configured
     let (limiter, processor) = middleware::ConcurrencyLimiter::new(
         app_context.rate_limiter.clone(),
@@ -1356,14 +1390,15 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     );
 
     let addr = format!("{}:{}", config.host, config.port);
-    let listener = bind_listener(&addr).await?;
+    let listener = bind_listener(&addr, config.listen_backlog).await?;
     info!("Starting server on {}", addr);
-    serve(listener, app)
+    let result = serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
-
-    Ok(())
+        .await;
+    if let Some(canary) = worker_canary {
+        canary.shutdown().await;
+    }
+    result.map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
 }
 
 /// Bind the client-facing listener with `TCP_NODELAY` on every accepted connection.
@@ -1373,12 +1408,50 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
 /// connections.
 async fn bind_listener(
     addr: &str,
+    backlog: u32,
 ) -> std::io::Result<impl Listener<Io = TcpStream, Addr = SocketAddr>> {
-    let listener = TcpListener::bind(addr).await?;
+    let listener = bind_tcp_listener(addr, backlog).await?;
     Ok(listener.tap_io(|tcp| {
         if let Err(err) = tcp.set_nodelay(true) {
             warn!("Failed to set TCP_NODELAY on incoming connection: {err}");
         }
+    }))
+}
+
+/// Create, bind and listen on one address. Every step is a per-address failure,
+/// so the caller can fall through to the next resolved address.
+fn bind_socket(sock_addr: SocketAddr, backlog: u32) -> std::io::Result<TcpListener> {
+    let socket = if sock_addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(sock_addr)?;
+    socket.listen(backlog)
+}
+
+/// Like `TcpListener::bind`, but with an explicit `listen(2)` backlog.
+///
+/// A client that opens many connections at once (for example a benchmark
+/// phase that starts every session together) can overflow a small accept
+/// queue while the router is busy; the kernel then drops or resets the
+/// excess connections. Each resolved address is tried in turn, as
+/// `TcpListener::bind` does.
+async fn bind_tcp_listener(addr: &str, backlog: u32) -> std::io::Result<TcpListener> {
+    let mut last_err = None;
+    for sock_addr in tokio::net::lookup_host(addr).await? {
+        match bind_socket(sock_addr, backlog) {
+            Ok(listener) => return Ok(listener),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "could not resolve to any socket address",
+        )
     }))
 }
 
@@ -1850,12 +1923,64 @@ mod tests {
 
     #[tokio::test]
     async fn test_bind_listener_sets_tcp_nodelay_on_accepted_connections() {
-        let mut listener = bind_listener("127.0.0.1:0").await.unwrap();
+        let mut listener = bind_listener("127.0.0.1:0", DEFAULT_LISTEN_BACKLOG)
+            .await
+            .unwrap();
         let addr = listener.local_addr().unwrap();
 
         let _client = TcpStream::connect(addr).await.unwrap();
         let (accepted, _) = listener.accept().await;
 
         assert!(accepted.nodelay().unwrap());
+    }
+
+    /// Number of connections out of `attempts` that complete the handshake while
+    /// nobody calls `accept`.
+    async fn connections_queued(backlog: u32, attempts: usize) -> usize {
+        let listener = bind_tcp_listener("127.0.0.1:0", backlog).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tasks: Vec<_> = (0..attempts)
+            .map(|_| {
+                spawn(async move {
+                    tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(addr))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                })
+            })
+            .collect();
+        let mut queued = 0;
+        let mut keep = Vec::new();
+        for task in tasks {
+            if let Some(stream) = task.await.unwrap() {
+                queued += 1;
+                keep.push(stream);
+            }
+        }
+        drop(listener);
+        queued
+    }
+
+    #[tokio::test]
+    async fn test_listen_backlog_bounds_unaccepted_connections() {
+        // The kernel counts one extra connection beyond the backlog, and the
+        // first SYN retransmit comes after 1 s, so an overflowing client stays
+        // short of `attempts` within the 400 ms window.
+        #[cfg(target_os = "linux")]
+        if std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .is_some_and(|max| max < 256)
+        {
+            eprintln!("skipping: net.core.somaxconn is below 256");
+            return;
+        }
+        let small = connections_queued(8, 64).await;
+        assert!(
+            (8..64).contains(&small),
+            "backlog 8 queued {small} of 64 connections"
+        );
+        let large = connections_queued(256, 64).await;
+        assert_eq!(large, 64, "backlog 256 queued {large} of 64 connections");
     }
 }

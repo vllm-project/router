@@ -6,7 +6,7 @@ pub(crate) mod observation;
 pub mod request_hash;
 mod routing_provider;
 pub use routing_provider::TieredMatchProvider;
-pub(crate) use routing_provider::{PlacementEvidence, PlacementPinError, PromptKey};
+pub(crate) use routing_provider::{MatchLookup, PlacementEvidence, PlacementPinError, PromptKey};
 #[doc(hidden)]
 pub use routing_provider::{RequestHashCache, SharedPrefixLookup};
 pub(crate) mod source;
@@ -34,7 +34,8 @@ pub use discovery::{
     PeerLookupRecord, WorkerKvInfo,
 };
 pub use layout::{
-    AdapterCapability, CacheCapabilities, CacheGroup, GroupCapability, GroupRule, RankCapability,
+    AdapterCapability, CacheCapabilities, CacheGroup, GroupCapability, GroupRule,
+    MooncakePoolConfig, PoolAccess, PoolGroup, RankCapability,
 };
 pub use source::binding::SourceBinding;
 pub(crate) use source::endpoints::canonical_endpoint;
@@ -42,6 +43,7 @@ pub use source::events::decode::decode_batch;
 pub use source::events::event_stream::{
     EventStream, EventSubscriberHandle, StreamError, StreamLease,
 };
+pub(crate) use source::events::mooncake_store::StoreDiskContinuation;
 pub use source::SourceError;
 pub use storage::KvBlockIndexer;
 pub use types::{

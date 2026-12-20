@@ -348,10 +348,14 @@ impl Fixture {
             .filter(|worker| worker.is_available())
             .collect();
         let decision = kv.decision_for(&workers, Some(tokens)).expect("a decision");
-        (
-            decision.target.instance_id.to_string(),
-            decision.components.ptoken,
-        )
+        // An HTTP worker's load key is its URL: name the mock behind it.
+        let chosen = decision.target.instance_id.to_string();
+        let instance = self
+            .mocks
+            .iter()
+            .find(|mock| mock.url == chosen)
+            .map_or(chosen, |mock| mock.config().instance_id.to_string());
+        (instance, decision.components.ptoken)
     }
 
     /// Wait until the router's index makes `tokens` route to `instance` with

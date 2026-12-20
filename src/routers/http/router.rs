@@ -13,12 +13,14 @@ use crate::backend::token_count::{
     client_token_ids_fingerprint, exact_prompt_tokens_from_json, prepared_chat_fingerprint,
 };
 use crate::backend::{
-    stream_output::{output_frame_tracking, FrameSink, OutputFrameConsumer, OutputFrameProducer},
+    stream_output::{output_frame_tracking, OutputFrameConsumer, OutputFrameProducer},
     PrepareError,
 };
 use crate::config::types::RetryConfig;
-use crate::core::worker::worker_get;
-use crate::core::worker::UNLABELED_WORKER_MODEL_ID;
+use crate::core::worker::{
+    fetch_worker_load, flush_worker_cache, worker_get, UNLABELED_WORKER_MODEL_ID,
+};
+use crate::core::worker_canary::UserTraffic;
 use crate::core::{
     is_retryable_status, BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig,
     RetryExecutor, Worker, WorkerRegistry, WorkerType,
@@ -60,33 +62,243 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use futures_util::{Stream, StreamExt};
 use parking_lot::Mutex;
 use reqwest::Client;
 use std::collections::HashMap;
+use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-
-use super::relay::{relay, EngineRead, RELAY_LOOKAHEAD_BYTES, RELAY_QUEUE_BYTES};
+use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, error, info, warn};
+
+/// Number of upstream body chunks the Router is willing to hold on behalf of a
+/// client that is not reading.
+///
+/// The forwarding task hands bytes over one chunk at a time, so this queue is
+/// the only Router-owned buffer on a streaming response. When it is unbounded
+/// the task pulls from the worker as fast as the worker produces, no matter how
+/// fast the client reads, and a stalled reader turns into unbounded memory.
+///
+/// This bounds the number of held chunks, not bytes: Router-owned memory on a
+/// stalled stream is up to `SSE_FORWARD_QUEUE_CHUNKS * max_chunk_size` plus the
+/// socket buffers, and nothing here caps how large a single upstream chunk can
+/// be. Size it as a queue depth, not as an RSS ceiling.
+const SSE_FORWARD_QUEUE_CHUNKS: usize = 8;
+
+/// The forwarding outcome, shared by the producer and the response body.
+///
+/// The forwarder can be parked on a full queue when the worker's stream fails,
+/// and it must not wait for a slot: the request is over, so its accounting has
+/// to finish. Recording the failure in a slot that never blocks lets the
+/// forwarder end immediately while the body still reports a truncated stream
+/// rather than a clean end of body. The body reads the slot only once the queue
+/// is drained, so the frames already handed over still reach the client first.
+/// `fail()` must be followed by dropping `SseForward`: closing its sender wakes
+/// the body, which does not have a separate waker for this slot.
+struct SseForwardState {
+    terminal: Mutex<Option<String>>,
+    route: String,
+    stop_recorded: AtomicBool,
+}
+
+impl SseForwardState {
+    fn set_error(&self, message: String) {
+        let mut slot = self.terminal.lock();
+        if slot.is_none() {
+            *slot = Some(message);
+        }
+    }
+
+    fn take_error(&self) -> Option<String> {
+        self.terminal.lock().take()
+    }
+
+    fn record_stop(&self, reason: &'static str) {
+        if !self.stop_recorded.swap(true, Ordering::Relaxed) {
+            RouterMetrics::record_sse_forward_stop(&self.route, reason);
+        }
+    }
+}
+
+/// Result of handing a frame to the downstream response body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandOff {
+    Sent,
+    ClientGone,
+    StallTimeout,
+}
+
+/// Hand-off from a forwarding task to the body of a streaming response: data
+/// goes through the bounded queue, the terminal error goes around it.
+pub(crate) struct SseForward {
+    tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
+    state: Arc<SseForwardState>,
+    /// Maximum wait for capacity on each hand-off, independent of stream age.
+    /// This does not replace the HTTP client's upstream request timeout.
+    stall_timeout: Duration,
+    worker: String,
+    bytes_enqueued: AtomicU64,
+}
+
+impl SseForward {
+    // Detached producers must release the traffic guard even if the worker
+    // goes silent. Prefer upstream EOF to a simultaneous client disconnect.
+    async fn next_chunk<S: Stream + Unpin>(
+        &self,
+        stream: &mut S,
+        traffic: Option<&UserTraffic>,
+        succeeded: &mut bool,
+    ) -> Option<S::Item> {
+        if traffic.is_none() {
+            return stream.next().await;
+        }
+        tokio::select! {
+            biased;
+            chunk = stream.next() => chunk,
+            _ = self.tx.closed() => {
+                *succeeded = false;
+                None
+            }
+        }
+    }
+
+    /// Waits for capacity for at most `stall_timeout`. Stop forwarding on either
+    /// `ClientGone` or `StallTimeout`; only the latter produces a terminal error.
+    pub(crate) async fn send(&self, chunk: bytes::Bytes) -> HandOff {
+        let len = chunk.len();
+        self.wait_for_capacity(async { self.tx.send(chunk).await.is_ok() }, len)
+            .await
+    }
+
+    pub(crate) async fn send_with_output(
+        &self,
+        chunk: bytes::Bytes,
+        output_frame: Option<&mut OutputFrameProducer>,
+        has_output: bool,
+    ) -> HandOff {
+        match output_frame {
+            Some(frame) => {
+                let len = chunk.len();
+                // Cancelling mid-reservation leaves the output marker unpublished.
+                self.wait_for_capacity(frame.send_bounded(&self.tx, chunk, has_output), len)
+                    .await
+            }
+            None => self.send(chunk).await,
+        }
+    }
+
+    async fn wait_for_capacity(&self, send: impl Future<Output = bool>, len: usize) -> HandOff {
+        tokio::select! {
+            // Prefer a ready send (or receiver closure) when the timer and the
+            // channel both become ready before the task is polled again.
+            biased;
+            sent = send => self.record_send(sent, len),
+            _ = tokio::time::sleep(self.stall_timeout) => self.expire(),
+        }
+    }
+
+    fn record_send(&self, sent: bool, len: usize) -> HandOff {
+        if sent {
+            self.bytes_enqueued.fetch_add(len as u64, Ordering::Relaxed);
+            HandOff::Sent
+        } else {
+            self.state.record_stop("client_gone");
+            HandOff::ClientGone
+        }
+    }
+
+    /// Records the error without waiting for capacity. The caller must then
+    /// return and drop this forwarder so the body wakes to read the error.
+    pub(crate) fn fail(&self, message: String) {
+        self.state.set_error(message);
+    }
+
+    fn expire(&self) -> HandOff {
+        self.state.record_stop("stall_timeout");
+        warn!(
+            worker = %self.worker,
+            route = %self.state.route,
+            bytes_enqueued = self.bytes_enqueued.load(Ordering::Relaxed),
+            stall_timeout_secs = self.stall_timeout.as_secs_f64(),
+            "SSE forwarding stopped while waiting for downstream capacity",
+        );
+        self.fail("Stream error: downstream queue stalled past the hand-off timeout".to_string());
+        HandOff::StallTimeout
+    }
+}
+
+/// Body of a forwarded streaming response: every frame the worker produced,
+/// then the error that ended it, if there was one.
+pub(crate) struct SseForwardBody {
+    rx: ReceiverStream<bytes::Bytes>,
+    state: Arc<SseForwardState>,
+    read_terminal: bool,
+}
+
+impl Stream for SseForwardBody {
+    type Item = Result<bytes::Bytes, String>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.rx).poll_next(cx) {
+            Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(chunk))),
+            // The queue is drained, which is the first moment the client can be
+            // told the stream failed without losing frames it is owed.
+            Poll::Ready(None) if !this.read_terminal => {
+                this.read_terminal = true;
+                Poll::Ready(this.state.take_error().map(Err))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for SseForwardBody {
+    fn drop(&mut self) {
+        let rx = self.rx.as_ref();
+        // The HTTP server may drop a fully delivered body without polling EOF.
+        if !self.read_terminal && (!rx.is_closed() || !rx.is_empty()) {
+            self.state.record_stop("client_gone");
+        }
+    }
+}
+
+pub(crate) fn sse_forward_channel(
+    stall_timeout: Duration,
+    worker: &str,
+    route: &str,
+) -> (SseForward, SseForwardBody) {
+    let (tx, rx) = tokio::sync::mpsc::channel(SSE_FORWARD_QUEUE_CHUNKS);
+    let state = Arc::new(SseForwardState {
+        terminal: Mutex::new(None),
+        route: route.to_owned(),
+        stop_recorded: AtomicBool::new(false),
+    });
+    (
+        SseForward {
+            tx,
+            state: state.clone(),
+            stall_timeout,
+            worker: worker.to_owned(),
+            bytes_enqueued: AtomicU64::new(0),
+        },
+        SseForwardBody {
+            rx: ReceiverStream::new(rx),
+            state,
+            read_terminal: false,
+        },
+    )
+}
 
 pub(super) fn prepare_error_status(error: &PrepareError) -> StatusCode {
     match error {
         PrepareError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         PrepareError::Invalid(_) => StatusCode::BAD_REQUEST,
-    }
-}
-
-/// How much the relay may hold before the task stops reading the engine: the
-/// queue bound, or, while a peer-fetch slot waits for the first output, the
-/// lookahead cap, so a stalled client cannot keep the slot held.
-fn relay_limit(awaiting_peer_output: bool) -> usize {
-    if awaiting_peer_output {
-        RELAY_LOOKAHEAD_BYTES
-    } else {
-        RELAY_QUEUE_BYTES
     }
 }
 
@@ -109,28 +321,37 @@ fn http_stages_json(http_ttfb_ms: f64, first_sse_ms: f64) -> serde_json::Value {
     })
 }
 
-fn emit_http_first_sse<E>(
-    tx: &impl FrameSink<bytes::Bytes, E>,
+async fn emit_http_first_sse(
+    forward: &SseForward,
     stages: &serde_json::Value,
     output_frame: Option<&mut OutputFrameProducer>,
-) -> bool {
+) -> HandOff {
     let comment = bytes::Bytes::from(format!(": router-stages {stages}\n\n"));
     info!(%stages, "http proxy stages");
-    match output_frame {
-        Some(output_frame) => output_frame.send(tx, comment, false),
-        None => tx.push(Ok(comment)),
-    }
+    forward.send_with_output(comment, output_frame, false).await
 }
 
 struct LoadTrackedBody {
     inner: Pin<
         Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, axum::Error>> + Send + 'static>,
     >,
+    // Fields drop in declaration order. Let the SSE body observe the live
+    // sender on disconnect before cancellation can close it.
+    producer_abort: AbortProducerOnDrop,
     load: RequestLoadGuard,
     /// gRPC and Completion streams report the frame containing model output.
     /// Other HTTP streams retain their first-frame behavior.
     output_frame: Option<OutputFrameConsumer>,
-    producer_abort: Option<tokio::task::AbortHandle>,
+}
+
+struct AbortProducerOnDrop(Option<tokio::task::AbortHandle>);
+
+impl Drop for AbortProducerOnDrop {
+    fn drop(&mut self) {
+        if let Some(abort) = self.0.take() {
+            abort.abort();
+        }
+    }
 }
 
 struct RequestLoadState {
@@ -305,12 +526,6 @@ impl Drop for RequestLoadGuard {
     }
 }
 
-impl LoadTrackedBody {
-    fn release(&mut self) {
-        self.load.release();
-    }
-}
-
 impl futures_util::Stream for LoadTrackedBody {
     type Item = Result<bytes::Bytes, axum::Error>;
 
@@ -326,19 +541,10 @@ impl futures_util::Stream for LoadTrackedBody {
             }
         }
         if matches!(item, Poll::Ready(None)) {
-            self.release();
-            self.producer_abort.take();
+            self.load.release();
+            self.producer_abort.0.take();
         }
         item
-    }
-}
-
-impl Drop for LoadTrackedBody {
-    fn drop(&mut self) {
-        if let Some(abort) = self.producer_abort.take() {
-            abort.abort();
-        }
-        self.release();
     }
 }
 
@@ -385,7 +591,7 @@ fn hold_request_load_with_output_frame(
         inner: Box::pin(body.into_data_stream()),
         load,
         output_frame,
-        producer_abort,
+        producer_abort: AbortProducerOnDrop(producer_abort),
     };
     Response::from_parts(parts, Body::from_stream(stream))
 }
@@ -410,6 +616,7 @@ struct TypedDispatch<'a> {
     peer_fetch: Option<PeerEndpoint>,
     /// Body to forward instead of `typed_req` (usage-injected HTTP stream).
     request_body: Option<serde_json::Value>,
+    traffic: Option<UserTraffic>,
 }
 
 struct SelectedWorker {
@@ -424,6 +631,8 @@ pub struct Router {
     worker_registry: Arc<WorkerRegistry>,
     policy_registry: Arc<PolicyRegistry>,
     client: Client,
+    /// Maximum time a single SSE hand-off can wait for downstream capacity.
+    sse_forward_stall_timeout: Duration,
     worker_startup_timeout_secs: u64,
     worker_startup_check_interval_secs: u64,
     intra_node_data_parallel_size: usize,
@@ -438,6 +647,8 @@ pub struct Router {
     _load_monitor_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     kv_index_supervisor: Option<Arc<crate::kv_index::KvIndexSupervisor>>,
     kv_reconcile_handle: Option<tokio::task::JoinHandle<()>>,
+    // Serialize rank publication with last-sibling retirement, never network probes.
+    kv_membership: Arc<Mutex<()>>,
     program_scheduler: Option<Arc<ProgramScheduler>>,
     _program_observation_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     program_targets_cache: Mutex<HashMap<String, ProgramTargetCacheEntry>>,
@@ -517,6 +728,29 @@ impl Drop for Router {
     }
 }
 
+pub(crate) fn validate_http_rank(url: &str, dp_size: usize) -> Result<(), String> {
+    if dp_size <= 1 && !crate::backend::is_grpc_url(url) && dp_utils::extract_dp_rank(url).is_ok() {
+        return Err(
+            "Use a plain HTTP worker URL without @rank when intra-node DP size is 1".into(),
+        );
+    }
+    Ok(())
+}
+
+fn kv_discovery_urls(urls: &[String], dp_size: usize) -> Vec<String> {
+    // Registration and reconciliation use Worker::base_url(). Only
+    // DPAwareWorker removes the rank suffix from the configured URL.
+    if dp_size <= 1 {
+        return urls.to_vec();
+    }
+    let mut seen = std::collections::HashSet::new();
+    urls.iter()
+        .map(|url| crate::backend::strip_dp_suffix(url))
+        .filter(|origin| seen.insert(*origin))
+        .map(str::to_owned)
+        .collect()
+}
+
 impl Router {
     /// Create a new router with injected policy and client
     #[allow(clippy::too_many_arguments)]
@@ -529,6 +763,9 @@ impl Router {
 
         // All-http or all-grpc. Mixed schemes fail here (not a silent fallback).
         let pool_kind = crate::backend::classify_worker_urls(&worker_urls)?;
+        for url in &worker_urls {
+            validate_http_rank(url, ctx.router_config.intra_node_data_parallel_size)?;
+        }
         let default_policy = ctx.policy_registry.get_default_policy();
         let pending_kv_supervisor = if kv_aware_ops(default_policy.as_ref()).is_some() {
             let (mut supervisor, signals) =
@@ -542,7 +779,8 @@ impl Router {
                 } => static_kv_event_sources.as_ref().clone(),
                 _ => HashMap::new(),
             };
-            let supervisor = supervisor.with_static_sources(static_sources);
+            let mut supervisor = supervisor.with_static_sources(static_sources);
+            supervisor.set_mooncake_endpoint(ctx.router_config.mooncake_store_events.clone());
             Some((supervisor, signals))
         } else {
             None
@@ -582,18 +820,15 @@ impl Router {
             .await?;
         }
 
-        let kv_discovery_urls = worker_urls.clone();
+        let dp_size = ctx.router_config.intra_node_data_parallel_size;
+        let kv_discovery_urls = kv_discovery_urls(&worker_urls, dp_size);
 
         // Automatically expand to DP-aware workers when intra_node_data_parallel_size > 1
-        let worker_urls = if ctx.router_config.intra_node_data_parallel_size > 1 {
+        let worker_urls = if dp_size > 1 {
             // worker address now in the format of "http://host:port@dp_rank"
-            dp_utils::get_dp_aware_workers(
-                &worker_urls,
-                &ctx.router_config.api_key,
-                ctx.router_config.intra_node_data_parallel_size,
-            )
-            .await
-            .map_err(|e| format!("Failed to get dp-aware workers: {}", e))?
+            dp_utils::get_dp_aware_workers(&worker_urls, &ctx.router_config.api_key, dp_size)
+                .await
+                .map_err(|e| format!("Failed to get dp-aware workers: {}", e))?
         } else {
             worker_urls
         };
@@ -609,7 +844,6 @@ impl Router {
 
         // Register workers in the registry
         // In IGW mode, we need to fetch model info from workers
-        let dp_size = ctx.router_config.intra_node_data_parallel_size;
         let health_config = HealthConfig {
             timeout_secs: ctx.router_config.health_check.timeout_secs,
             check_interval_secs: ctx.router_config.health_check.check_interval_secs,
@@ -732,6 +966,7 @@ impl Router {
             let monitor_interval = ctx.router_config.worker_startup_check_interval_secs;
             let policy_clone = default_policy.clone();
             let client_clone = ctx.client.clone();
+            let monitor_api_key = ctx.router_config.api_key.clone();
 
             Some(Arc::new(tokio::spawn(async move {
                 Self::monitor_worker_loads(
@@ -740,6 +975,7 @@ impl Router {
                     monitor_interval,
                     policy_clone,
                     client_clone,
+                    monitor_api_key,
                 )
                 .await;
             })))
@@ -876,7 +1112,9 @@ impl Router {
             }))
         });
 
+        let kv_membership = Arc::new(Mutex::new(()));
         let kv_reconcile_handle = kv_index_supervisor.as_ref().map(|supervisor| {
+            let membership = kv_membership.clone();
             let supervisor = Arc::downgrade(supervisor);
             let workers = ctx.worker_registry.clone();
             let policies = ctx.policy_registry.clone();
@@ -890,17 +1128,10 @@ impl Router {
                     if registrations.is_empty() {
                         continue;
                     }
-                    for worker in workers.get_by_type(&WorkerType::Regular) {
-                        let Some(registration) = registrations.get(worker.base_url()) else {
-                            continue;
-                        };
-                        Self::attach_kv_provider(
-                            &policies,
-                            worker.as_ref(),
-                            registration.info.as_ref(),
-                            registration.provider.clone(),
-                        );
-                    }
+                    let _guard = membership.lock();
+                    Self::publish_kv_changes(&supervisor, &workers, &policies, |url| {
+                        registrations.contains_key(url)
+                    });
                 }
             })
         });
@@ -914,6 +1145,9 @@ impl Router {
             worker_registry: ctx.worker_registry.clone(),
             policy_registry: ctx.policy_registry.clone(),
             client: ctx.client.clone(),
+            sse_forward_stall_timeout: Duration::from_secs(
+                ctx.router_config.sse_forward_stall_timeout_secs,
+            ),
             worker_startup_timeout_secs: ctx.router_config.worker_startup_timeout_secs,
             worker_startup_check_interval_secs: ctx
                 .router_config
@@ -932,6 +1166,7 @@ impl Router {
             _load_monitor_handle: load_monitor_handle,
             kv_index_supervisor,
             kv_reconcile_handle,
+            kv_membership,
             program_scheduler,
             _program_observation_handle: program_observation_handle,
             program_targets_cache: Mutex::new(HashMap::new()),
@@ -967,16 +1202,49 @@ impl Router {
         }
     }
 
-    pub(crate) fn register_kv_target(
-        &self,
-        worker: &dyn Worker,
-        info: Option<&crate::kv_index::WorkerKvInfo>,
+    // A completed probe only tells us which bases changed. Membership and the
+    // provider may both have changed before we acquired the publication lock.
+    fn publish_kv_changes(
+        supervisor: &crate::kv_index::KvIndexSupervisor,
+        workers: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        changed: impl Fn(&str) -> bool,
     ) {
-        let provider = self
+        let current = supervisor.worker_registrations();
+        for worker in workers.get_by_type(&WorkerType::Regular) {
+            if !changed(worker.base_url()) {
+                continue;
+            }
+            if let Some(registration) = current.get(worker.base_url()) {
+                Self::attach_kv_provider(
+                    policies,
+                    worker.as_ref(),
+                    registration.info.as_ref(),
+                    registration.provider.clone(),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn register_kv_target(&self, worker: &Arc<dyn Worker>) {
+        let _membership = self.kv_membership.lock();
+        if !self
+            .worker_registry
+            .get_by_url(worker.url())
+            .is_some_and(|current| Arc::ptr_eq(&current, worker))
+        {
+            return;
+        }
+        let registration = self
             .kv_index_supervisor
             .as_ref()
-            .and_then(|supervisor| supervisor.match_provider_for_worker(worker.base_url()));
-        Self::attach_kv_provider(&self.policy_registry, worker, info, provider);
+            .and_then(|s| s.worker_registrations().remove(worker.base_url()));
+        Self::attach_kv_provider(
+            &self.policy_registry,
+            worker.as_ref(),
+            registration.as_ref().and_then(|r| r.info.as_ref()),
+            registration.as_ref().and_then(|r| r.provider.clone()),
+        );
     }
 
     fn attach_kv_provider(
@@ -999,6 +1267,7 @@ impl Router {
 
     pub(crate) fn remove_kv_workers(&self, removed: &[Arc<dyn Worker>]) {
         let Some(first) = removed.first() else { return };
+        let _membership = self.kv_membership.lock();
         let base = first.base_url();
         // A manager may remove one target while another rank still uses the
         // same publisher. Retire the source only after its last regular target.
@@ -1013,7 +1282,9 @@ impl Router {
             }
         }
         for worker in removed {
-            Self::unregister_kv_target(&self.policy_registry, worker.as_ref());
+            if self.worker_registry.get_by_url(worker.url()).is_none() {
+                Self::unregister_kv_target(&self.policy_registry, worker.as_ref());
+            }
         }
     }
 
@@ -2492,6 +2763,7 @@ impl Router {
                             prepared: (*prepared).clone(),
                             peer_fetch,
                             request_body: injected_body.clone(),
+                            traffic: UserTraffic::begin(worker.as_ref()),
                         },
                         program_completion.clone(),
                     )
@@ -2714,6 +2986,7 @@ impl Router {
             prepared,
             peer_fetch,
             request_body,
+            traffic,
         } = dispatch;
         let completion_echo = completion.map(|input| input.echo);
         let load_incremented = load.tracks_worker();
@@ -3001,7 +3274,8 @@ impl Router {
 
             let stream =
                 super::usage_stream::observe_sse_stream(res.bytes_stream(), kv_attempt, status);
-            let (tx, rx) = relay();
+            let (forward, body_stream) =
+                sse_forward_channel(self.sse_forward_stall_timeout, worker_url, route);
             let (mut producer_output_frame, output_frame) = if completion_echo.is_some() {
                 let (producer, consumer) = output_frame_tracking();
                 (Some(producer), Some(consumer))
@@ -3017,18 +3291,10 @@ impl Router {
                 let mut usage_stripper = strip_usage.then(SseUsageStripper::default);
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
-                loop {
-                    let chunk = match tx
-                        .read_next(&mut stream, relay_limit(peer_output.is_some()))
-                        .await
-                    {
-                        EngineRead::Chunk(chunk) => chunk,
-                        EngineRead::End => break,
-                        EngineRead::ClientGone | EngineRead::Stalled => {
-                            stream_succeeded = false;
-                            break;
-                        }
-                    };
+                while let Some(chunk) = forward
+                    .next_chunk(&mut stream, traffic.as_ref(), &mut stream_succeeded)
+                    .await
+                {
                     match chunk {
                         Ok(bytes) => {
                             if peer_output
@@ -3046,11 +3312,13 @@ impl Router {
                                 let first_ms = t_send.elapsed().as_secs_f64() * 1000.0;
                                 if stages_on {
                                     let stages = http_stages_json(http_ttfb_ms, first_ms);
-                                    if !emit_http_first_sse(
-                                        &tx,
+                                    if emit_http_first_sse(
+                                        &forward,
                                         &stages,
                                         producer_output_frame.as_mut(),
-                                    ) && completion_echo.is_some()
+                                    )
+                                    .await
+                                        != HandOff::Sent
                                     {
                                         stream_succeeded = false;
                                         break;
@@ -3085,17 +3353,20 @@ impl Router {
                                         RouterMetrics::record_agent_aware_usage_filter_error();
                                         warn!(event = "token_fact_usage_filter_failed", error);
                                         stream_succeeded = false;
-                                        let _ = tx.send(Err(error.to_string()));
+                                        forward.fail(error.to_string());
                                         break;
                                     }
                                 },
                                 None => bytes,
                             };
-                            let sent = match producer_output_frame.as_mut() {
-                                Some(output_frame) => output_frame.send(&tx, outgoing, has_output),
-                                None => tx.send(Ok(outgoing)),
-                            };
-                            if !sent {
+                            let sent = forward
+                                .send_with_output(
+                                    outgoing,
+                                    producer_output_frame.as_mut(),
+                                    has_output,
+                                )
+                                .await;
+                            if sent != HandOff::Sent {
                                 stream_succeeded = false;
                                 break;
                             }
@@ -3105,22 +3376,24 @@ impl Router {
                         }
                         Err(e) => {
                             stream_succeeded = false;
-                            let _ = tx.send(Err(format!("Stream error: {}", e)));
+                            forward.fail(format!("Stream error: {}", e));
                             break;
                         }
                     }
                 }
-                if let Some(stripper) = usage_stripper.as_mut().filter(|_| stream_succeeded) {
-                    if let Some(tail) = stripper.finish() {
-                        let _ = tx.send(Ok(tail));
-                    }
+                if let Some(tail) = usage_stripper
+                    .as_mut()
+                    .filter(|_| stream_succeeded)
+                    .and_then(SseUsageStripper::finish)
+                {
+                    stream_succeeded = forward.send(tail).await == HandOff::Sent;
                 }
                 if let Some(completion) = &completion {
                     completion.finish_http_stream(stream_succeeded, stream_end);
                 }
             });
 
-            let body = Body::from_stream(rx);
+            let body = Body::from_stream(body_stream);
 
             let mut response = Response::new(body);
             *response.status_mut() = status;
@@ -3138,7 +3411,8 @@ impl Router {
             }
 
             let stream = res.bytes_stream();
-            let (tx, rx) = relay();
+            let (forward, body_stream) =
+                sse_forward_channel(self.sse_forward_stall_timeout, worker_url, route);
             let completion = if status.is_success() {
                 program_completion
             } else {
@@ -3150,15 +3424,10 @@ impl Router {
                 let mut stream = stream;
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
-                loop {
-                    let chunk = match tx.read_next(&mut stream, relay_limit(false)).await {
-                        EngineRead::Chunk(chunk) => chunk,
-                        EngineRead::End => break,
-                        EngineRead::ClientGone | EngineRead::Stalled => {
-                            stream_succeeded = false;
-                            break;
-                        }
-                    };
+                while let Some(chunk) = forward
+                    .next_chunk(&mut stream, traffic.as_ref(), &mut stream_succeeded)
+                    .await
+                {
                     match chunk {
                         Ok(bytes) => {
                             if first_sse {
@@ -3166,20 +3435,25 @@ impl Router {
                                 let first_ms = t_send.elapsed().as_secs_f64() * 1000.0;
                                 if stages_on {
                                     let stages = http_stages_json(http_ttfb_ms, first_ms);
-                                    emit_http_first_sse(&tx, &stages, None);
+                                    if emit_http_first_sse(&forward, &stages, None).await
+                                        != HandOff::Sent
+                                    {
+                                        stream_succeeded = false;
+                                        break;
+                                    }
                                 }
                             }
                             if let Some(completion) = &completion {
                                 completion.observe_sse_chunk(&bytes);
                             }
-                            if !tx.send(Ok(bytes)) {
+                            if forward.send(bytes).await != HandOff::Sent {
                                 stream_succeeded = false;
                                 break;
                             }
                         }
                         Err(e) => {
                             stream_succeeded = false;
-                            let _ = tx.send(Err(format!("Stream error: {}", e)));
+                            forward.fail(format!("Stream error: {}", e));
                             break;
                         }
                     }
@@ -3189,7 +3463,7 @@ impl Router {
                 }
             });
 
-            let body = Body::from_stream(rx);
+            let body = Body::from_stream(body_stream);
 
             let mut response = Response::new(body);
             *response.status_mut() = status;
@@ -3199,6 +3473,8 @@ impl Router {
     }
 
     pub async fn add_worker(&self, worker_url: &str) -> Result<String, String> {
+        validate_http_rank(worker_url, self.intra_node_data_parallel_size)?;
+        let base = self.worker_base_url(worker_url);
         let mut urls = self.get_worker_urls();
         urls.push(worker_url.to_string());
         crate::backend::classify_worker_urls(&urls)?;
@@ -3230,7 +3506,7 @@ impl Router {
                 // would hinge on a sub-second wall-clock bound.
                 check_grpc_health_within(worker_url, budget.probe(Duration::from_secs(2))).await
             } else {
-                let health_url = format!("{}/health", worker_url);
+                let health_url = format!("{base}/health");
                 match worker_get(&client, &health_url, self.api_key.as_deref())
                     .timeout(budget.probe(health_timeout))
                     .send()
@@ -3257,19 +3533,10 @@ impl Router {
                         .await
                         .map_err(|e| format!("Failed to get dp-aware workers: {}", e))?;
                         let mut worker_added: bool = false;
-                        let mut kv_discovery_attempted = false;
-                        let mut kv_info = None;
                         for dp_url in &dp_url_vec {
                             if self.worker_registry.get_by_url(dp_url).is_some() {
                                 warn!("Worker {} already exists", dp_url);
                                 continue;
-                            }
-                            if !kv_discovery_attempted {
-                                kv_info = self
-                                    .discover_kv_worker(worker_url)
-                                    .await
-                                    .map(|(info, _)| info);
-                                kv_discovery_attempted = true;
                             }
                             info!("Added worker: {}", dp_url);
                             let (base_url, dp_rank) = dp_utils::parse_worker_url(dp_url);
@@ -3286,6 +3553,15 @@ impl Router {
                             } else {
                                 HashMap::new()
                             };
+                            // The last sibling may disappear while fetching labels.
+                            // Only decide whether we can reuse its registration now.
+                            let discover = self
+                                .kv_index_supervisor
+                                .as_ref()
+                                .is_some_and(|s| s.match_provider_for_worker(&base).is_none());
+                            if discover {
+                                self.discover_kv_worker(&base).await;
+                            }
                             let new_worker = DPAwareWorker::new(
                                 base_url,
                                 dp_rank.unwrap_or(0),
@@ -3297,9 +3573,46 @@ impl Router {
                             .with_health_config(self.health_config.clone())
                             .with_worker_api_key(worker_api_key.clone());
 
+                            let _membership = self.kv_membership.lock();
+                            if self.worker_registry.get_by_url(dp_url).is_some() {
+                                continue;
+                            }
+                            // A sibling may have installed the registration during discovery.
+                            // Read metadata and provider together after the last await.
+                            let registration = self
+                                .kv_index_supervisor
+                                .as_ref()
+                                .and_then(|s| s.worker_registrations().remove(&base));
+                            // Removing the last rank also retires an in-flight probe.
+                            // Do not advertise a worker with no lifecycle to refresh it.
+                            if self.kv_index_supervisor.is_some() && registration.is_none() {
+                                return Err(format!("KV registration for {base} was removed during discovery; retry the add"));
+                            }
                             let worker_arc: Arc<dyn Worker> = Arc::new(new_worker);
                             self.worker_registry.register(worker_arc.clone());
-                            self.register_kv_target(worker_arc.as_ref(), kv_info.as_ref());
+                            let attach = |worker: &dyn Worker| {
+                                Self::attach_kv_provider(
+                                    &self.policy_registry,
+                                    worker,
+                                    registration.as_ref().and_then(|r| r.info.as_ref()),
+                                    registration.as_ref().and_then(|r| r.provider.clone()),
+                                )
+                            };
+                            attach(worker_arc.as_ref());
+                            // A retry can restore a subscriber for earlier, load-only ranks.
+                            if discover
+                                && registration.as_ref().is_some_and(|r| r.provider.is_some())
+                            {
+                                for sibling in
+                                    self.worker_registry.get_by_type(&WorkerType::Regular)
+                                {
+                                    if sibling.base_url() == base
+                                        && sibling.url() != worker_arc.url()
+                                    {
+                                        attach(sibling.as_ref());
+                                    }
+                                }
+                            }
 
                             // Notify PolicyRegistry about the new worker
                             let model_id = worker_arc.model_id();
@@ -3357,12 +3670,9 @@ impl Router {
                                 .with_health_config(self.health_config.clone())
                                 .with_worker_api_key(worker_api_key.clone());
 
-                        let worker_arc = Arc::new(new_worker);
+                        let worker_arc: Arc<dyn Worker> = Arc::new(new_worker);
                         self.worker_registry.register(worker_arc.clone());
-                        self.register_kv_target(
-                            worker_arc.as_ref(),
-                            kv_info.as_ref().map(|(info, _)| info),
-                        );
+                        self.register_kv_target(&worker_arc);
 
                         // Notify PolicyRegistry about the new worker
                         let model_id = worker_arc.model_id();
@@ -3405,7 +3715,8 @@ impl Router {
     }
 
     pub fn remove_worker(&self, worker_url: &str) {
-        if self.intra_node_data_parallel_size > 1 {
+        if self.intra_node_data_parallel_size > 1 && dp_utils::extract_dp_rank(worker_url).is_err()
+        {
             // remove dp-aware workers in a prefix-matching fashion
             // without contacting the remote worker
             let mut removed_workers = Vec::new();
@@ -3486,55 +3797,7 @@ impl Router {
     }
 
     async fn get_worker_load(&self, worker_url: &str) -> Option<isize> {
-        let worker_url = if self.intra_node_data_parallel_size > 1 {
-            // Need to extract the URL from "http://host:port@dp_rank"
-            let (worker_url_prefix, _dp_rank) = match dp_utils::extract_dp_rank(worker_url) {
-                Ok(tup) => tup,
-                Err(e) => {
-                    error!("Failed to extract dp_rank: {}", e);
-                    return None;
-                }
-            };
-            worker_url_prefix
-        } else {
-            worker_url
-        };
-
-        match self
-            .client
-            .get(format!("{}/get_load", worker_url))
-            .send()
-            .await
-        {
-            Ok(res) if res.status().is_success() => match res.bytes().await {
-                Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    Ok(data) => data
-                        .get("load")
-                        .and_then(|v| v.as_i64())
-                        .map(|v| v as isize),
-                    Err(e) => {
-                        debug!("Failed to parse load response from {}: {}", worker_url, e);
-                        None
-                    }
-                },
-                Err(e) => {
-                    debug!("Failed to read load response from {}: {}", worker_url, e);
-                    None
-                }
-            },
-            Ok(res) => {
-                debug!(
-                    "Worker {} returned non-success status: {}",
-                    worker_url,
-                    res.status()
-                );
-                None
-            }
-            Err(e) => {
-                debug!("Failed to get load from {}: {}", worker_url, e);
-                None
-            }
-        }
+        Self::get_worker_load_static(&self.client, worker_url, self.api_key.as_deref()).await
     }
 
     // Background task to monitor worker loads
@@ -3544,6 +3807,7 @@ impl Router {
         interval_secs: u64,
         policy: Arc<dyn LoadBalancingPolicy>,
         client: Client,
+        api_key: Option<String>,
     ) {
         let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
 
@@ -3552,25 +3816,27 @@ impl Router {
 
             let mut loads = HashMap::new();
             for url in &worker_urls {
-                if let Some(load) = Self::get_worker_load_static(&client, url).await {
+                if let Some(load) =
+                    Self::get_worker_load_static(&client, url, api_key.as_deref()).await
+                {
                     loads.insert(url.clone(), load);
                 }
             }
 
-            if !loads.is_empty() {
-                // Update policy with new loads
-                policy.update_loads(&loads);
-
-                // Send to watchers
-                if let Err(e) = tx.send(loads) {
-                    error!("Failed to send load update: {}", e);
-                }
+            // An empty poll clears the last samples so selection uses local load.
+            policy.update_loads(&loads);
+            if tx.send(loads).is_err() {
+                break;
             }
         }
     }
 
     // Static version of get_worker_load for use in monitoring task
-    async fn get_worker_load_static(client: &reqwest::Client, worker_url: &str) -> Option<isize> {
+    async fn get_worker_load_static(
+        client: &reqwest::Client,
+        worker_url: &str,
+        api_key: Option<&str>,
+    ) -> Option<isize> {
         let worker_url = if worker_url.contains("@") {
             // Need to extract the URL from "http://host:port@dp_rank"
             let (worker_url_prefix, _dp_rank) = match dp_utils::extract_dp_rank(worker_url) {
@@ -3585,36 +3851,7 @@ impl Router {
             worker_url
         };
 
-        match client.get(format!("{}/get_load", worker_url)).send().await {
-            Ok(res) if res.status().is_success() => match res.bytes().await {
-                Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    Ok(data) => data
-                        .get("load")
-                        .and_then(|v| v.as_i64())
-                        .map(|v| v as isize),
-                    Err(e) => {
-                        debug!("Failed to parse load response from {}: {}", worker_url, e);
-                        None
-                    }
-                },
-                Err(e) => {
-                    debug!("Failed to read load response from {}: {}", worker_url, e);
-                    None
-                }
-            },
-            Ok(res) => {
-                debug!(
-                    "Worker {} returned non-success status: {}",
-                    worker_url,
-                    res.status()
-                );
-                None
-            }
-            Err(e) => {
-                debug!("Failed to get load from {}: {}", worker_url, e);
-                None
-            }
-        }
+        fetch_worker_load(client, worker_url, api_key).await
     }
 
     async fn build_rerank_response(
@@ -3913,39 +4150,37 @@ impl RouterTrait for Router {
         // Get all worker URLs
         let worker_urls = self.get_worker_urls();
 
-        // Send requests to all workers concurrently without headers
+        // Send one flush per physical endpoint, concurrently.
+        let mut endpoints = std::collections::HashSet::new();
         let mut tasks = Vec::new();
         for worker_url in &worker_urls {
-            let worker_url = if self.intra_node_data_parallel_size > 1 {
-                // Need to extract the URL from "http://host:port@dp_rank"
-                let (worker_url_prefix, _dp_rank) = match dp_utils::extract_dp_rank(worker_url) {
-                    Ok(tup) => tup,
-                    Err(e) => {
-                        error!("Failed to extract dp_rank: {}", e);
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("Failed to extract dp_rank: {}", e),
-                        )
-                            .into_response();
-                    }
-                };
-                worker_url_prefix
-            } else {
-                worker_url
-            };
-            let request_builder = self.client.post(format!("{}/flush_cache", worker_url));
-            tasks.push(request_builder.send());
+            let base_url = match dp_utils::extract_dp_rank(worker_url) {
+                Ok((base_url, _)) => base_url,
+                Err(e) if self.intra_node_data_parallel_size > 1 => {
+                    error!("Failed to extract dp_rank: {}", e);
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Failed to extract dp_rank: {}", e),
+                    )
+                        .into_response();
+                }
+                Err(_) => worker_url,
+            }
+            .trim_end_matches('/');
+            if endpoints.insert(base_url) {
+                tasks.push(flush_worker_cache(
+                    &self.client,
+                    base_url,
+                    self.api_key.as_deref(),
+                ));
+            }
         }
 
         // Wait for all responses
         let results = futures_util::future::join_all(tasks).await;
 
         // Check if all succeeded
-        let all_success = results.iter().all(|r| {
-            r.as_ref()
-                .map(|res| res.status().is_success())
-                .unwrap_or(false)
-        });
+        let all_success = results.iter().all(Result::is_ok);
 
         if all_success {
             (StatusCode::OK, "Cache flushed on all servers").into_response()
@@ -4371,6 +4606,8 @@ impl RouterTrait for Router {
         }
 
         // Send request
+        let traffic = UserTraffic::begin(worker.as_ref());
+        let mut streaming_producer = None;
         let response = match otel_http::send_client_request(
             request_builder,
             headers,
@@ -4441,6 +4678,11 @@ impl RouterTrait for Router {
                         }
                         None => Body::from_stream(stream),
                     };
+                    let body = if traffic.is_some() {
+                        Body::from_stream(UserTraffic::track(traffic, body.into_data_stream()))
+                    } else {
+                        body
+                    };
                     response_builder.body(body).unwrap_or_else(|error| {
                         (
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -4499,25 +4741,18 @@ impl RouterTrait for Router {
                         kv_attempt,
                         status,
                     );
-                    let (tx, rx) = relay();
+                    let (forward, body_stream) =
+                        sse_forward_channel(self.sse_forward_stall_timeout, worker.url(), path);
                     let completion = status.is_success().then_some(program_completion).flatten();
                     let stream_end = StreamEnd::for_http_route(path);
                     let producer_load = load.clone();
-                    tokio::spawn(async move {
+                    streaming_producer = Some(tokio::spawn(async move {
                         let mut stream = stream;
                         let mut stream_ok = true;
-                        loop {
-                            let chunk = match tx
-                                .read_next(&mut stream, relay_limit(peer_output.is_some()))
-                                .await
-                            {
-                                EngineRead::Chunk(chunk) => chunk,
-                                EngineRead::End => break,
-                                EngineRead::ClientGone | EngineRead::Stalled => {
-                                    stream_ok = false;
-                                    break;
-                                }
-                            };
+                        while let Some(chunk) = forward
+                            .next_chunk(&mut stream, traffic.as_ref(), &mut stream_ok)
+                            .await
+                        {
                             match chunk {
                                 Ok(bytes) => {
                                     if peer_output
@@ -4532,14 +4767,14 @@ impl RouterTrait for Router {
                                     if let Some(completion) = &completion {
                                         completion.observe_sse_chunk(&bytes);
                                     }
-                                    if !tx.send(Ok(bytes)) {
+                                    if forward.send(bytes).await != HandOff::Sent {
                                         stream_ok = false;
                                         break;
                                     }
                                 }
                                 Err(error) => {
                                     stream_ok = false;
-                                    let _ = tx.send(Err(format!("Stream error: {error}")));
+                                    forward.fail(format!("Stream error: {error}"));
                                     break;
                                 }
                             }
@@ -4547,9 +4782,9 @@ impl RouterTrait for Router {
                         if let Some(completion) = completion {
                             completion.finish_http_stream(stream_ok, stream_end);
                         }
-                    });
+                    }));
                     response_builder
-                        .body(Body::from_stream(rx))
+                        .body(Body::from_stream(body_stream))
                         .unwrap_or_else(|error| {
                             (
                                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -4593,9 +4828,11 @@ impl RouterTrait for Router {
             RouterMetrics::record_request_error(path, "backend_error");
         }
         if load_tracked {
-            hold_request_load_until_body_done(
+            hold_request_load_with_output_frame(
                 response,
                 load.expect("tracked requests must own a load guard"),
+                streaming_producer,
+                None,
             )
         } else {
             response
@@ -4606,11 +4843,31 @@ impl RouterTrait for Router {
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[test]
+    fn discover_pinned_workers_once_per_origin() {
+        assert!(super::validate_http_rank("http://host:8000@0", 1).is_err());
+        assert!(super::validate_http_rank("http://host:8000@0", 2).is_ok());
+        assert!(super::validate_http_rank("grpc://host:8000@0", 1).is_ok());
+        let urls = [
+            "http://p:80@0",
+            "http://p:80@1",
+            "http://d:81",
+            "http://p:80",
+        ];
+        assert_eq!(
+            super::kv_discovery_urls(&urls.map(String::from), 2),
+            ["http://p:80", "http://d:81"]
+        );
+        let url = "grpc://host:9000@0".to_owned();
+        let worker = BasicWorker::new(url.clone(), WorkerType::Regular);
+        assert_eq!(super::kv_discovery_urls(&[url], 1), [worker.base_url()]);
+    }
+
     use super::*;
     use crate::backend::outcome::EngineUsage;
     use crate::kv_index::KvRoutePrediction;
     use crate::routers::http::program_adapter::MAX_SSE_LINE_BYTES;
-    use futures_util::StreamExt;
+    use crate::routers::test_support::start_admin_auth_mock_server;
     use std::collections::HashMap;
     use tokio_stream::wrappers::UnboundedReceiverStream;
 
@@ -4751,6 +5008,118 @@ mod tests {
                 "{route}: the load's end frees the slot"
             );
         }
+    }
+
+    /// A delayed upstream and a continuously reading client may outlive the
+    /// per-hand-off budget. Only an individual wait for capacity may expire.
+    #[tokio::test]
+    async fn sse_forward_slow_reader_outlives_the_stall_budget() {
+        let budget = Duration::from_millis(500);
+        let (forward, mut body) = sse_forward_channel(budget, "worker", "/slow");
+        let start = tokio::time::Instant::now();
+        tokio::time::sleep(budget + Duration::from_millis(100)).await;
+        for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
+            assert_eq!(
+                forward.send(bytes::Bytes::from_static(b"a")).await,
+                HandOff::Sent
+            );
+        }
+        let producer = async move {
+            for _ in 0..24 {
+                assert_eq!(
+                    forward.send(bytes::Bytes::from_static(b"b")).await,
+                    HandOff::Sent
+                );
+            }
+        };
+        let consumer = async move {
+            let mut received = Vec::new();
+            while let Some(chunk) = body.next().await {
+                received.extend_from_slice(&chunk.expect("a reading client was timed out"));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            received
+        };
+        let (_, received) = tokio::join!(producer, consumer);
+        assert!(start.elapsed() > budget * 2);
+        assert_eq!(
+            received,
+            [vec![b'a'; SSE_FORWARD_QUEUE_CHUNKS], vec![b'b'; 24]].concat()
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_forward_distinguishes_disconnect_from_stall() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        let (forward, body) = sse_forward_channel(Duration::from_millis(50), "worker", "/stall");
+        for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
+            assert_eq!(
+                forward.send(bytes::Bytes::from_static(b"a")).await,
+                HandOff::Sent
+            );
+        }
+        assert_eq!(
+            forward.send(bytes::Bytes::from_static(b"b")).await,
+            HandOff::StallTimeout
+        );
+        drop(forward);
+        let frames: Vec<_> = body.collect().await;
+        assert_eq!(frames.len(), SSE_FORWARD_QUEUE_CHUNKS + 1);
+        assert!(frames[..SSE_FORWARD_QUEUE_CHUNKS].iter().all(Result::is_ok));
+        assert!(frames
+            .last()
+            .unwrap()
+            .as_ref()
+            .unwrap_err()
+            .contains("hand-off timeout"));
+
+        let (forward, body) = sse_forward_channel(Duration::from_secs(5), "worker", "/gone");
+        drop(body);
+        assert_eq!(
+            forward.send(bytes::Bytes::from_static(b"a")).await,
+            HandOff::ClientGone
+        );
+        assert!(forward.state.take_error().is_none());
+        let rendered = handle.render();
+        assert!(rendered.contains(
+            "vllm_router_sse_forward_stops_total{route=\"other\",reason=\"client_gone\"} 1\n"
+        ));
+        assert!(rendered.contains(
+            "vllm_router_sse_forward_stops_total{route=\"other\",reason=\"stall_timeout\"} 1\n"
+        ));
+    }
+
+    #[tokio::test]
+    async fn sse_forward_timeout_does_not_publish_output_marker() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        let (forward, body) = sse_forward_channel(Duration::from_millis(50), "worker", "/output");
+        for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
+            assert_eq!(
+                forward.send(bytes::Bytes::from_static(b"metadata")).await,
+                HandOff::Sent
+            );
+        }
+        let (mut producer, _consumer) = output_frame_tracking();
+        assert_eq!(
+            forward
+                .send_with_output(
+                    bytes::Bytes::from_static(b"output"),
+                    Some(&mut producer),
+                    true
+                )
+                .await,
+            HandOff::StallTimeout
+        );
+        assert_eq!(producer.first_output_frame_index(), 0);
+        // The queue is still full when the response is dropped after a stall.
+        drop(Response::new(Body::from_stream(body)).into_body());
+        let rendered = handle.render();
+        assert!(rendered.contains("reason=\"stall_timeout\"} 1\n"));
+        assert!(!rendered.contains("reason=\"client_gone\""));
     }
 
     #[tokio::test]
@@ -5364,6 +5733,254 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sequential_pinned_adds_keep_warm_siblings_and_remove_exactly_one_rank() {
+        check_pinned_adds(AddOrder::Sequential).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_pinned_adds_share_the_winning_registration() {
+        check_pinned_adds(AddOrder::Concurrent).await;
+    }
+
+    #[tokio::test]
+    async fn pinned_add_rediscovers_after_last_sibling_removed_during_labels() {
+        check_pinned_adds(AddOrder::Replace).await;
+    }
+
+    #[tokio::test]
+    async fn second_rank_restores_load_only_sibling_after_a_failed_probe() {
+        check_pinned_adds(AddOrder::Retry).await;
+    }
+
+    #[tokio::test]
+    async fn removed_registration_rejects_late_probe_and_allows_retry() {
+        check_pinned_adds(AddOrder::RemoveDuringRetry).await;
+    }
+
+    #[tokio::test]
+    async fn single_worker_recovers_from_first_source_503_without_another_add() {
+        check_pinned_adds(AddOrder::BackgroundRetry).await;
+    }
+
+    enum AddOrder {
+        BackgroundRetry,
+        Sequential,
+        Concurrent,
+        Replace,
+        Retry,
+        RemoveDuringRetry,
+    }
+
+    async fn check_pinned_adds(order: AddOrder) {
+        let interrupted = matches!(order, AddOrder::RemoveDuringRetry);
+        let background = matches!(order, AddOrder::BackgroundRetry);
+        let retry = interrupted || matches!(order, AddOrder::Retry);
+        let concurrent = matches!(order, AddOrder::Concurrent);
+        let replace = matches!(order, AddOrder::Replace);
+        use crate::kv_index::source::test_support::{event_payload, full_store};
+        use crate::kv_index::KVEvent;
+        use axum::{routing::get, Json};
+        use serde_json::json;
+
+        let publishers = [NativePublisher::new(), NativePublisher::new()];
+        let topic = "kv/slots";
+        let endpoints = |pair: &[NativePublisher; 2]| {
+            let mut sources = pair[0].sources(0, topic);
+            sources["1"] = pair[1].sources(1, topic)["1"].take();
+            sources
+        };
+        let sources = endpoints(&publishers);
+        // Isolate the retired subscriber's pending replay from the new one.
+        let retired = replace.then(|| [NativePublisher::new(), NativePublisher::new()]);
+        let original = retired.as_ref().map(endpoints);
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(replace));
+        let mut layout = plain_native_layout("router-dense", 0, 8, topic);
+        layout["ranks"]
+            .as_array_mut()
+            .unwrap()
+            .push(plain_native_layout("router-dense", 1, 8, topic)["ranks"][0].take());
+        let fail_once = Arc::new(std::sync::atomic::AtomicBool::new(retry || background));
+        let labels = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let gates = (labels.clone(), resume.clone());
+        let probe_gates = gates.clone();
+        let pause = Arc::new(std::sync::atomic::AtomicBool::new(interrupted));
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                get(move |headers: axum::http::HeaderMap| async move {
+                    if replace
+                        && headers
+                            .get("x-data-parallel-rank")
+                            .is_some_and(|h| h == "1")
+                    {
+                        gates.0.notify_one();
+                        gates.1.notified().await;
+                    }
+                    Json(json!({"data":[]}))
+                }),
+            )
+            .route("/health", get(|| async { "ok" }))
+            .route(
+                "/get_server_info",
+                get(|| async {
+                    Json(json!({
+                        "model_id": "router-dense", "instance_id": "shared", "kv_block_size": 8
+                    }))
+                }),
+            )
+            .route(
+                "/kv_event_sources",
+                get(move || async move {
+                    if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        return Json(original.unwrap()).into_response();
+                    }
+                    if fail_once.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    if pause.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        probe_gates.0.notify_one();
+                        probe_gates.1.notified().await;
+                    }
+                    Json(sources).into_response()
+                }),
+            )
+            .route(
+                "/kv_routing_capabilities",
+                get(move || async move { Json(layout) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = crate::config::RouterConfig {
+            intra_node_data_parallel_size: 2,
+            policy: crate::config::PolicyConfig::KvAware {
+                router_temperature: 0.0,
+                kv_penalty_host: 0.8,
+                kv_penalty_external: 0.6,
+                kv_penalty_disk: 0.3,
+                static_kv_event_sources: Default::default(),
+                peer_fetch: None,
+            },
+            worker_startup_timeout_secs: 5,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
+        );
+        let router = Router::new(vec![], &ctx).await.unwrap();
+        let zero = format!("{base}@0");
+        let one = format!("{base}@1");
+        if concurrent {
+            let (a, b) = tokio::join!(router.add_worker(&zero), router.add_worker(&one));
+            a.unwrap();
+            b.unwrap();
+        } else if !replace {
+            router.add_worker(&zero).await.unwrap();
+        }
+        let supervisor = router.kv_index_supervisor.as_ref().unwrap();
+        if replace || interrupted {
+            let remove = async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), labels.notified())
+                    .await
+                    .unwrap();
+                router.remove_worker(&zero);
+                assert!(supervisor.match_provider_for_worker(&base).is_none());
+                resume.notify_one();
+            };
+            let target = if interrupted { &one } else { &base };
+            let (add, ()) = tokio::join!(router.add_worker(target), remove);
+            if interrupted {
+                assert!(add.unwrap_err().contains("removed during discovery"));
+                assert!(router.get_worker_urls().is_empty());
+            } else {
+                add.unwrap();
+            }
+        }
+        if background {
+            assert!(supervisor.match_provider_for_worker(&base).is_none());
+            // Only the router's periodic refresh can make progress.
+            wait_for_kv(|| supervisor.match_provider_for_worker(&base).is_some()).await;
+        }
+        if retry {
+            assert!(supervisor.match_provider_for_worker(&base).is_none());
+            let stale = supervisor.worker_registrations();
+            router.add_worker(&one).await.unwrap();
+            if !interrupted {
+                assert!(stale[&base].provider.is_none());
+                let _guard = router.kv_membership.lock();
+                Router::publish_kv_changes(
+                    supervisor,
+                    &ctx.worker_registry,
+                    &ctx.policy_registry,
+                    |url| stale.contains_key(url),
+                );
+            }
+        }
+        let provider = supervisor.match_provider_for_worker(&base).unwrap();
+        for (rank, publisher) in publishers.iter().enumerate() {
+            publisher.bootstrap(topic).await;
+            let token = rank as u32 + 1;
+            let store = full_store(&[token; 8], 8, None);
+            let warm = event_payload(1.0, &[KVEvent::BlockStored(store)], Some(rank as u32));
+            publisher.send(topic, 0, &warm);
+            wait_for_kv(|| {
+                !provider
+                    .matches(&[token; 9], 8, None, rank as u32)
+                    .is_empty()
+            })
+            .await;
+        }
+        if matches!(order, AddOrder::Sequential) {
+            router.add_worker(&one).await.unwrap();
+        }
+        let policy = ctx.policy_registry.get_default_policy();
+        let kv = kv_aware_policy(policy.as_ref()).unwrap();
+        let check = |url: &str, token| {
+            let worker = ctx.worker_registry.get_by_url(url).unwrap();
+            let receipt = kv
+                .select_worker_with_receipt(
+                    std::slice::from_ref(&worker),
+                    Some(&[token; 9]),
+                    None,
+                    None,
+                    None,
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(receipt.new_prefill_tokens, 1);
+            receipt.slot.unwrap().release();
+            worker.decrement_load();
+        };
+        if background {
+            check(&zero, 1);
+            router.remove_worker(&zero);
+            assert!(supervisor.match_provider_for_worker(&base).is_none());
+            server.abort();
+            return;
+        }
+        if !replace && !interrupted {
+            check(&zero, 1);
+            check(&one, 2);
+            router.remove_worker(&zero);
+        }
+        assert!(ctx.worker_registry.get_by_url(&zero).is_none());
+        check(&one, 2);
+        let old = ctx.worker_registry.get_by_url(&one).unwrap();
+        router.add_worker(&zero).await.unwrap();
+        check(&zero, 1);
+        // Delayed removal cleanup must leave a replacement at the same URL bound.
+        router.remove_worker(&one);
+        router.add_worker(&one).await.unwrap();
+        router.remove_kv_workers(&[old]);
+        check(&one, 2);
+        router.remove_worker(&base);
+        assert!(router.get_worker_urls().is_empty());
+        assert!(supervisor.match_provider_for_worker(&base).is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn discovered_http_sources_use_full_attention_admission_through_router_startup_and_add() {
         use crate::config::{PolicyConfig, RouterConfig};
         use crate::kv_index::source::test_support::{event_payload, full_store};
@@ -5372,7 +5989,7 @@ mod tests {
         use serde_json::json;
 
         let topic = "kv/router";
-        for empty_start in [false, true] {
+        for (empty_start, pinned) in [(false, false), (true, false), (false, true), (true, true)] {
             let publisher = NativePublisher::new();
             let sources = publisher.sources(3, topic);
             let layout = plain_native_layout("router-dense", 3, 8, topic);
@@ -5380,6 +5997,13 @@ mod tests {
             let metadata_requests = requests.clone();
             let app = axum::Router::new()
                 .route("/health", get(|| async { "ok" }))
+                .route(
+                    "/v1/completions",
+                    axum::routing::post(|headers: HeaderMap| async move {
+                        assert_eq!(headers["X-data-parallel-rank"], "0");
+                        Json(json!({"choices": []}))
+                    }),
+                )
                 .fallback(get(move |request: Request| {
                     let (sources, layout, requests) =
                         (sources.clone(), layout.clone(), metadata_requests.clone());
@@ -5401,6 +6025,7 @@ mod tests {
                                 "kv_block_size": 8
                             }))
                             .into_response(),
+                            "/metrics" if pinned => r#"vllm:cache_config_info{engine="3",prefix_caching_hash_algo="sha256_cbor"} 1"#.into_response(),
                             "/kv_event_sources" => Json(sources).into_response(),
                             "/kv_routing_capabilities" => Json(layout).into_response(),
                             _ => StatusCode::NOT_FOUND.into_response(),
@@ -5411,7 +6036,9 @@ mod tests {
             let worker = format!("http://{}", listener.local_addr().unwrap());
             let http_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let config = RouterConfig {
+                intra_node_data_parallel_size: if pinned { 2 } else { 1 },
                 api_key: Some("backend-key".to_owned()),
+                mooncake_store_events: Some("tcp://127.0.0.1:5556".into()),
                 policy: PolicyConfig::KvAware {
                     router_temperature: 0.0,
                     kv_penalty_host: 0.8,
@@ -5427,16 +6054,34 @@ mod tests {
             let ctx = Arc::new(
                 crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
             );
+            let configured = if pinned {
+                format!("{worker}@0")
+            } else {
+                worker.clone()
+            };
             let urls = if empty_start {
                 vec![]
             } else {
-                vec![worker.clone()]
+                vec![configured.clone()]
             };
             let router = Router::new(urls, &ctx).await.unwrap();
             if empty_start {
-                router.add_worker(&worker).await.unwrap();
+                router.add_worker(&configured).await.unwrap();
+            }
+            if pinned {
+                let slot = ctx.worker_registry.get_by_url(&configured).unwrap();
+                assert_eq!(slot.dp_rank(), Some(0));
+                let policy = ctx.policy_registry.get_default_policy();
+                assert_eq!(
+                    kv_aware_policy(policy.as_ref())
+                        .unwrap()
+                        .target_for_worker(slot.as_ref())
+                        .dp_rank,
+                    0
+                );
             }
             let supervisor = router.kv_index_supervisor.as_ref().unwrap();
+            assert_eq!(supervisor.mooncake_endpoint(), Some("tcp://127.0.0.1:5556"));
             let provider = supervisor.match_provider_for_worker(&worker).unwrap();
             {
                 let requests = requests.lock();
@@ -5471,6 +6116,19 @@ mod tests {
             publisher.send(topic, 0, &warm);
             wait_for_kv(|| !lookup(1).is_empty()).await;
             check_hit(1);
+
+            if pinned {
+                assert_eq!(provider.index_rank(0), Some(3));
+                // The KV lookup uses publisher rank 3, but the worker serves local rank 0.
+                let request: CompletionRequest = serde_json::from_value(json!({
+                    "model": "router-dense", "prompt": vec![1; 9]
+                }))
+                .unwrap();
+                let response = router
+                    .route_typed_request(None, &request, "/v1/completions", None)
+                    .await;
+                assert_eq!(response.status(), StatusCode::OK);
+            }
 
             if empty_start {
                 let removed = KVEvent::BlockRemoved(BlockRemoved {
@@ -6285,6 +6943,7 @@ mod tests {
                     peer_fetch: None,
                     prepared: None,
                     request_body: None,
+                    traffic: None,
                 },
                 None,
             )
@@ -7398,6 +8057,9 @@ mod tests {
             intra_node_data_parallel_size: 1,
             api_key: None,
             client: Client::new(),
+            sse_forward_stall_timeout: Duration::from_secs(
+                crate::config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
+            ),
             retry_config: RetryConfig::default(),
             circuit_breaker_config: CircuitBreakerConfig::default(),
             health_config: HealthConfig::default(),
@@ -7406,6 +8068,7 @@ mod tests {
             _load_monitor_handle: None,
             kv_index_supervisor: None,
             kv_reconcile_handle: None,
+            kv_membership: Default::default(),
             kv_aware_session_affinity_ttl_secs: None,
             prefix_preparation_timeout: Duration::from_secs(1),
             program_scheduler: None,
@@ -7433,6 +8096,9 @@ mod tests {
             intra_node_data_parallel_size: 1,
             api_key: None,
             client: Client::new(),
+            sse_forward_stall_timeout: Duration::from_secs(
+                crate::config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
+            ),
             retry_config: RetryConfig::default(),
             circuit_breaker_config: CircuitBreakerConfig::default(),
             health_config: HealthConfig::default(),
@@ -7442,6 +8108,7 @@ mod tests {
             _load_monitor_handle: None,
             kv_index_supervisor: None,
             kv_reconcile_handle: None,
+            kv_membership: Default::default(),
             kv_aware_session_affinity_ttl_secs: None,
             prefix_preparation_timeout: Duration::from_secs(1),
             program_scheduler: None,
@@ -8232,6 +8899,7 @@ mod tests {
                     prepared: None,
                     peer_fetch: None,
                     request_body: None,
+                    traffic: None,
                 },
                 None,
             )
@@ -8327,20 +8995,23 @@ mod tests {
         };
         let load = admitted_kv_load(worker.clone(), manager.clone(), target.clone());
         let (mut producer, consumer) = crate::backend::stream_output::output_frame_tracking();
-        let (tx, rx) =
-            tokio::sync::mpsc::unbounded_channel::<Result<bytes::Bytes, std::io::Error>>();
-        assert!(emit_http_first_sse(
-            &tx,
-            &serde_json::json!({}),
-            Some(&mut producer)
-        ));
-        assert!(producer.send(
-            &tx,
-            bytes::Bytes::from_static(b"data: {\"choices\":[{\"text\":\"output\"}]}\n\n"),
-            true
-        ));
+        let (forward, body_stream) =
+            sse_forward_channel(Duration::from_secs(5), worker.url(), "/v1/completions");
+        assert_eq!(
+            emit_http_first_sse(&forward, &serde_json::json!({}), Some(&mut producer)).await,
+            HandOff::Sent
+        );
+        assert!(
+            producer
+                .send_bounded(
+                    &forward.tx,
+                    bytes::Bytes::from_static(b"data: {\"choices\":[{\"text\":\"output\"}]}\n\n"),
+                    true
+                )
+                .await
+        );
         let response = hold_request_load_with_output_frame(
-            Response::new(Body::from_stream(UnboundedReceiverStream::new(rx))),
+            Response::new(Body::from_stream(body_stream)),
             load,
             None,
             Some(consumer),
@@ -8365,6 +9036,80 @@ mod tests {
         assert_eq!(worker.load(), 1);
         drop(body);
         assert_eq!(worker.load(), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_load_tracked_sse_response_records_client_gone_once() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        let fixture = completion_response_fixture().await;
+        let metric =
+            "vllm_router_sse_forward_stops_total{route=\"/v1/completions\",reason=\"client_gone\"}";
+        let disconnect_count = || {
+            handle
+                .render()
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix(metric)
+                        .map(|value| value.trim().parse::<u64>().unwrap())
+                })
+                .unwrap_or_default()
+        };
+
+        for disconnect in [false, true] {
+            let (tx, rx) =
+                tokio::sync::mpsc::unbounded_channel::<Result<bytes::Bytes, std::io::Error>>();
+            fixture
+                .responses
+                .send(Response::new(Body::from_stream(
+                    UnboundedReceiverStream::new(rx),
+                )))
+                .unwrap();
+            let raw =
+                bytes::Bytes::from_static(br#"{"model":"qwen3","prompt":"hello","stream":true}"#);
+            let request = serde_json::from_slice(&raw).unwrap();
+            let response = tokio::time::timeout(
+                Duration::from_secs(5),
+                fixture
+                    .router
+                    .route_completion_raw(None, Arc::new(request), raw, None),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = response.into_body().into_data_stream();
+            tx.send(Ok(bytes::Bytes::from_static(
+                b"data: {\"choices\":[{\"text\":\"first frame\"}]}\n\n",
+            )))
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+
+            if disconnect {
+                assert_eq!(fixture.worker.load(), 1);
+                // Keep the upstream stream open. The producer is waiting for
+                // input and cannot observe a failed send before it is aborted.
+                drop(body);
+                assert_eq!(fixture.worker.load(), 0);
+                assert_eq!(disconnect_count(), 1);
+                tokio::time::timeout(Duration::from_secs(5), tx.closed())
+                    .await
+                    .expect("dropping the response must cancel the upstream stream");
+                assert_eq!(disconnect_count(), 1);
+            } else {
+                drop(tx);
+                assert!(tokio::time::timeout(Duration::from_secs(5), body.next())
+                    .await
+                    .unwrap()
+                    .is_none());
+                drop(body);
+                assert_eq!(disconnect_count(), 0);
+            }
+        }
     }
 
     #[tokio::test]
@@ -8417,6 +9162,7 @@ mod tests {
                         prepared: None,
                         peer_fetch: None,
                         request_body: None,
+                        traffic: None,
                     },
                     None,
                 )
@@ -9137,6 +9883,9 @@ mod tests {
             intra_node_data_parallel_size: 1,
             api_key: None,
             client: Client::new(),
+            sse_forward_stall_timeout: Duration::from_secs(
+                crate::config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
+            ),
             retry_config: RetryConfig::default(),
             circuit_breaker_config: CircuitBreakerConfig::default(),
             health_config: HealthConfig::default(),
@@ -9145,6 +9894,7 @@ mod tests {
             _load_monitor_handle: None,
             kv_index_supervisor: None,
             kv_reconcile_handle: None,
+            kv_membership: Default::default(),
             kv_aware_session_affinity_ttl_secs: None,
             prefix_preparation_timeout: Duration::from_secs(1),
             program_scheduler: None,
@@ -9883,6 +10633,382 @@ mod tests {
 
         health_checker.shutdown().await;
     }
+    #[tokio::test]
+    async fn streaming_response_pulls_from_the_worker_only_as_the_client_reads() {
+        use axum::routing::post;
+        use std::sync::atomic::AtomicUsize;
+
+        const CHUNK_BYTES: usize = 8 * 1024;
+        const CHUNKS: usize = 8192;
+
+        let produced = Arc::new(AtomicUsize::new(0));
+        let counter = produced.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            WorkerType::Regular,
+        ));
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let counter = counter.clone();
+                async move {
+                    let stream = futures_util::stream::iter(0..CHUNKS).map(move |_| {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'a'; CHUNK_BYTES]))
+                    });
+                    Response::new(Body::from_stream(stream))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut router = create_test_regular_router();
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        router.worker_registry.register(worker);
+        router.policy_registry =
+            Arc::new(PolicyRegistry::new(crate::config::PolicyConfig::KvAware {
+                router_temperature: 0.0,
+                kv_penalty_host: 0.8,
+                kv_penalty_external: 0.6,
+                kv_penalty_disk: 0.3,
+                static_kv_event_sources: Default::default(),
+                peer_fetch: None,
+            }));
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hello"}], "stream": true,
+        }))
+        .unwrap();
+
+        let response = router
+            .route_typed_request(None, &request, "/v1/chat/completions", None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Hold the response without reading a single byte of the body.
+        //
+        // The bar is "production stopped", not an absolute byte count. Loopback
+        // TCP buffers absorb whatever the host's sysctls allow (12-16 MiB per
+        // direction on some machines, ~1 MiB on others) before the queue becomes
+        // the only thing left, so an absolute threshold here would measure the
+        // kernel configuration instead of this bound. Waiting for a plateau and
+        // then requiring that the plateau is short of the whole response keeps the
+        // check meaningful on both: an unbounded hand-off drains all of it.
+        let mut last = produced.load(Ordering::Relaxed);
+        let mut stable = 0;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while stable < 5 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = produced.load(Ordering::Relaxed);
+            stable = if now == last { stable + 1 } else { 0 };
+            last = now;
+        }
+        assert!(last > 0, "the response never started streaming");
+        assert_eq!(
+            stable, 5,
+            "the router was still pulling from the worker while the client read nothing"
+        );
+        assert!(
+            last < CHUNKS,
+            "the router pulled all {} chunks of a {} byte response while the client read nothing",
+            CHUNKS,
+            CHUNKS * CHUNK_BYTES
+        );
+
+        // Reading the body still yields every byte the worker produced.
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.len(), CHUNKS * CHUNK_BYTES);
+        assert!(body.iter().all(|byte| *byte == b'a'));
+        server.abort();
+    }
+
+    /// A worker that hands over exactly one frame per queue slot and only then
+    /// fails its stream, so the forwarder reaches the error arm with every slot
+    /// occupied.
+    ///
+    /// `reached` fires when the forwarder polls the failing chunk, which it can
+    /// only do after every data hand-off that does not need a reader has
+    /// completed. `release` keeps the failure back until the test asks for it,
+    /// so the error always lands on a full queue.
+    struct FailingStreamWorker {
+        url: String,
+        worker: Arc<dyn Worker>,
+        reached: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    /// One frame per queue slot. Frames are kept small on purpose: a large
+    /// frame can be split across reads and would fill the queue before the
+    /// error is reached, turning these tests into plain back-pressure checks.
+    const FAILING_STREAM_CHUNK_BYTES: usize = 64;
+
+    async fn spawn_worker_that_fails_on_a_full_queue() -> FailingStreamWorker {
+        use axum::routing::post;
+
+        const CHUNKS: usize = SSE_FORWARD_QUEUE_CHUNKS;
+
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (handler_reached, handler_release) = (reached.clone(), release.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular));
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let reached = handler_reached.clone();
+                let release = handler_release.clone();
+                async move {
+                    let body = futures_util::stream::iter(0..CHUNKS)
+                        .map(|_| {
+                            Ok::<_, std::io::Error>(bytes::Bytes::from(vec![
+                                b'a';
+                                FAILING_STREAM_CHUNK_BYTES
+                            ]))
+                        })
+                        .chain(futures_util::stream::once(async move {
+                            reached.notify_one();
+                            release.notified().await;
+                            Err(std::io::Error::other("backend died mid-stream"))
+                        }));
+                    Response::new(Body::from_stream(body))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        FailingStreamWorker {
+            url,
+            worker,
+            reached,
+            release,
+            server,
+        }
+    }
+
+    /// Dispatches one streaming request at `worker` and returns the response
+    /// with the body still unread.
+    async fn stalled_stream_response(worker: &FailingStreamWorker) -> Response {
+        let router = create_test_regular_router();
+
+        // Admission: the dispatch owns a guard on the worker, and this path
+        // releases it when the forwarding task ends — not when the body is
+        // dropped, so keep the body alive through the cleanup check.
+        worker.worker.increment_load();
+        let response = router
+            .send_typed_request(
+                &serde_json::json!({"model": "test", "messages": [], "stream": true}),
+                TypedDispatch {
+                    headers: None,
+                    route: "/v1/chat/completions",
+                    worker_url: &worker.url,
+                    is_stream: true,
+                    completion: None,
+                    load: RequestLoadGuard::new(Some(worker.worker.clone()), None),
+                    prepared: None,
+                    request_body: None,
+                    traffic: None,
+                    peer_fetch: None,
+                },
+                None,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            worker.worker.load(),
+            1,
+            "the request was never accounted for"
+        );
+        response
+    }
+
+    /// A worker that fails mid-stream must not keep the request accounted for
+    /// just because the client stopped reading.
+    #[tokio::test]
+    async fn worker_error_with_a_stalled_client_reaches_the_client() {
+        let worker = spawn_worker_that_fails_on_a_full_queue().await;
+        let response = stalled_stream_response(&worker).await;
+
+        tokio::time::timeout(Duration::from_secs(10), worker.reached.notified())
+            .await
+            .expect("the forwarder never reached the failing chunk");
+        // The client has read nothing and the queue is full. Release the failure
+        // and wait for the forwarder to finish before touching the body: reading
+        // first would free slots, and an implementation that drops the error on a
+        // full queue would then deliver it through the freed slot and pass.
+        assert_eq!(
+            worker.worker.load(),
+            1,
+            "the live producer must hold worker load"
+        );
+        worker.release.notify_one();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while worker.worker.load() != 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            worker.worker.load(),
+            0,
+            "the forwarder never finished after the worker failed"
+        );
+
+        let mut frames = response.into_body().into_data_stream();
+        let mut delivered = 0;
+        let terminal = loop {
+            match tokio::time::timeout(Duration::from_secs(5), frames.next()).await {
+                Ok(Some(Ok(_))) => delivered += 1,
+                Ok(Some(Err(error))) => break Some(error.to_string()),
+                Ok(None) => break None,
+                Err(_) => panic!("the body neither produced a frame nor ended"),
+            }
+        };
+
+        assert_eq!(
+            delivered, SSE_FORWARD_QUEUE_CHUNKS,
+            "queued frames were lost"
+        );
+        let error = terminal.expect("the body ended cleanly after the worker failed mid-stream");
+        // reqwest wraps the worker's own message ("error decoding response
+        // body"), so what is asserted here is the forwarder's error, not the
+        // text the mock backend returned.
+        assert!(
+            error.contains("Stream error"),
+            "the body ended with something other than the forwarder's error: {error}"
+        );
+
+        worker.server.abort();
+    }
+
+    /// A full queue starts a timer for the pending hand-off. Expiry releases
+    /// worker load even though the forwarder cannot poll the upstream body.
+    #[tokio::test]
+    async fn stalled_client_is_cut_off_at_the_hand_off_timeout() {
+        assert_stalled_client_is_cut_off(false).await;
+    }
+
+    #[tokio::test]
+    async fn transparent_stalled_client_releases_worker_at_the_hand_off_timeout() {
+        assert_stalled_client_is_cut_off(true).await;
+    }
+
+    async fn assert_stalled_client_is_cut_off(transparent: bool) {
+        use axum::routing::post;
+
+        const CHUNKS: usize = SSE_FORWARD_QUEUE_CHUNKS * 2;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular));
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move {
+                // More frames than the queue holds, then a body that stays open
+                // long past the deadline without producing anything.
+                let body = futures_util::stream::iter(0..CHUNKS)
+                    .map(|_| {
+                        Ok::<_, std::io::Error>(bytes::Bytes::from(vec![
+                            b'a';
+                            FAILING_STREAM_CHUNK_BYTES
+                        ]))
+                    })
+                    .chain(futures_util::stream::once(async {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        Ok(bytes::Bytes::from_static(b"\n\n"))
+                    }));
+                Response::new(Body::from_stream(body))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut router = create_test_regular_router();
+        router.client = Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        router.sse_forward_stall_timeout = Duration::from_secs(1);
+
+        let response = if transparent {
+            router.program_scheduler = Some(Arc::new(ProgramScheduler::new(
+                ProgramSchedulerConfig::default(),
+            )));
+            router.worker_registry = Arc::new(WorkerRegistry::new());
+            router.worker_registry.register(worker.clone());
+            router.policy_registry = Arc::new(PolicyRegistry::new(
+                crate::config::PolicyConfig::PowerOfTwo {
+                    load_check_interval_secs: 60,
+                },
+            ));
+            router
+                .route_transparent(
+                    None,
+                    "/v1/chat/completions",
+                    &Method::POST,
+                    serde_json::json!({"model": "test", "messages": [], "stream": true,
+                        "vllm_xargs": {"agentic_context": {"program_id": "stalled", "expected_resume": true}}}),
+                )
+                .await
+        } else {
+            worker.increment_load();
+            router
+                .send_typed_request(
+                    &serde_json::json!({"model": "test", "messages": [], "stream": true}),
+                    TypedDispatch {
+                        headers: None,
+                        route: "/v1/chat/completions",
+                        worker_url: &url,
+                        is_stream: true,
+                        completion: None,
+                        load: RequestLoadGuard::new(Some(worker.clone()), None),
+                        prepared: None,
+                        request_body: None,
+                        traffic: None,
+                        peer_fetch: None,
+                    },
+                    None,
+                )
+                .await
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(worker.load(), 1, "the request was never accounted for");
+
+        // Keep the body unread while waiting for the producer to release load.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while worker.load() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the stalled producer did not release its load");
+        assert_eq!(
+            worker.load(),
+            0,
+            "a client that never reads kept the worker counted past the hand-off timeout"
+        );
+
+        // The body still reports the failure instead of ending cleanly.
+        let mut frames = response.into_body().into_data_stream();
+        let mut delivered = 0;
+        let terminal = loop {
+            match tokio::time::timeout(Duration::from_secs(5), frames.next()).await {
+                Ok(Some(Ok(_))) => delivered += 1,
+                Ok(Some(Err(error))) => break Some(error.to_string()),
+                Ok(None) => break None,
+                Err(_) => panic!("the body neither produced a frame nor ended"),
+            }
+        };
+        assert_eq!(
+            delivered, SSE_FORWARD_QUEUE_CHUNKS,
+            "the frames the queue already held were lost"
+        );
+        let error = terminal.expect("the body ended cleanly after the hand-off timeout");
+        assert!(
+            error.contains("hand-off timeout"),
+            "the body ended with something other than the hand-off timeout error: {error}"
+        );
+
+        server.abort();
+    }
 
     #[tokio::test]
     async fn missing_http_usage_stops_injection_and_optional_preparation() {
@@ -10047,35 +11173,6 @@ mod tests {
         server.abort();
     }
 
-    /// Helper: start a mock server whose /health returns 200 only for the given
-    /// bearer token, or only without an Authorization header when the key is
-    /// `None`. Anything else gets 401.
-    async fn start_auth_mock_server(
-        api_key: Option<&str>,
-    ) -> (String, tokio::task::JoinHandle<()>) {
-        use axum::{http::header::AUTHORIZATION, routing::get, Router as AxumRouter};
-        use tokio::net::TcpListener;
-
-        let expected = api_key.map(|key| format!("Bearer {key}"));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = AxumRouter::new().route(
-            "/health",
-            get(move |headers: HeaderMap| async move {
-                let sent = headers.get(AUTHORIZATION).map(|value| value.as_bytes());
-                if sent == expected.as_deref().map(str::as_bytes) {
-                    StatusCode::OK
-                } else {
-                    StatusCode::UNAUTHORIZED
-                }
-            }),
-        );
-        let handle = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        (format!("http://{}", addr), handle)
-    }
-
     /// Helper: start a server that accepts connections and never answers.
     /// Also returns the number of connections it has accepted.
     async fn start_silent_mock_server() -> (
@@ -10118,8 +11215,8 @@ mod tests {
     async fn assert_health_checks_pass(api_key: Option<&str>, dp_size: usize) {
         use crate::config::RouterConfig;
 
-        let (startup_url, startup_server) = start_auth_mock_server(api_key).await;
-        let (added_url, added_server) = start_auth_mock_server(api_key).await;
+        let (startup_url, startup_server, _) = start_admin_auth_mock_server(api_key).await;
+        let (added_url, added_server, _) = start_admin_auth_mock_server(api_key).await;
         let config = RouterConfig {
             api_key: api_key.map(str::to_owned),
             intra_node_data_parallel_size: dp_size,
@@ -10171,7 +11268,7 @@ mod tests {
     async fn test_wait_for_healthy_workers_reports_rejected_api_key() {
         use crate::config::RouterConfig;
 
-        let (url, server) = start_auth_mock_server(Some("worker-key")).await;
+        let (url, server, _) = start_admin_auth_mock_server(Some("worker-key")).await;
 
         let error =
             Router::wait_for_healthy_workers(std::slice::from_ref(&url), 1, 1, Some("other-key"))
@@ -10196,6 +11293,202 @@ mod tests {
         let error = worker.check_health_async().await.unwrap_err().to_string();
         assert!(error.contains("401"), "{error}");
 
+        server.abort();
+    }
+
+    async fn assert_admin_requests_use_api_key(api_key: Option<&str>, dp_size: usize) {
+        use crate::config::RouterConfig;
+
+        let (url, server, requests) = start_admin_auth_mock_server(api_key).await;
+        let config = RouterConfig {
+            api_key: api_key.map(str::to_owned),
+            intra_node_data_parallel_size: dp_size,
+            worker_startup_timeout_secs: 5,
+            worker_startup_check_interval_secs: 1,
+            ..Default::default()
+        };
+        let (router, _ctx) = start_router(config, vec![url.clone()]).await;
+
+        let flush = router.flush_cache().await;
+        assert_eq!(flush.status(), StatusCode::OK, "flush_cache");
+        assert_eq!(
+            requests
+                .borrow()
+                .iter()
+                .filter(|(path, _)| path == "/flush_cache")
+                .count(),
+            1
+        );
+
+        let loads = router.get_worker_loads().await;
+        assert_eq!(loads.status(), StatusCode::OK, "get_loads");
+        let body = axum::body::to_bytes(loads.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let workers = payload["workers"].as_array().unwrap();
+        assert_eq!(workers.len(), dp_size);
+        assert!(
+            workers.iter().all(|worker| worker["load"] == 7),
+            "{payload}"
+        );
+        assert_eq!(
+            Router::get_worker_load_static(&Client::new(), &url, api_key).await,
+            Some(7)
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_flush_cache_and_get_load_send_api_key() {
+        assert_admin_requests_use_api_key(Some("worker-key"), 2).await;
+    }
+
+    #[tokio::test]
+    async fn test_flush_cache_and_get_load_send_no_authorization_without_api_key() {
+        assert_admin_requests_use_api_key(None, 1).await;
+    }
+
+    #[tokio::test]
+    async fn test_get_load_normalizes_trailing_slash() {
+        use crate::config::RouterConfig;
+
+        let (url, server, requests) = start_admin_auth_mock_server(Some("worker-key")).await;
+        let config = RouterConfig {
+            api_key: Some("worker-key".to_string()),
+            worker_startup_timeout_secs: 5,
+            worker_startup_check_interval_secs: 1,
+            ..Default::default()
+        };
+        let (router, ctx) = start_router(config, vec![]).await;
+        ctx.worker_registry.register(Arc::new(
+            BasicWorker::new(format!("{url}/"), WorkerType::Regular)
+                .with_worker_api_key(Some(Arc::from("worker-key"))),
+        ));
+        let load_probes = || {
+            requests
+                .borrow()
+                .iter()
+                .filter(|(path, _)| path.ends_with("get_load"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+
+        // The background monitor uses get_worker_load_static directly.
+        let slash_url = format!("{url}/");
+        assert_eq!(
+            Router::get_worker_load_static(&Client::new(), &slash_url, Some("worker-key")).await,
+            Some(7)
+        );
+        let loads = router.get_worker_loads().await;
+        let body = axum::body::to_bytes(loads.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["workers"][0]["load"], 7, "{payload}");
+        assert_eq!(
+            load_probes(),
+            [
+                ("/get_load".to_string(), StatusCode::OK),
+                ("/get_load".to_string(), StatusCode::OK)
+            ]
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_flush_cache_and_get_load_fail_without_matching_api_key() {
+        use crate::config::RouterConfig;
+
+        let (url, server, _) = start_admin_auth_mock_server(Some("worker-key")).await;
+        let config = RouterConfig {
+            api_key: Some("other-key".to_string()),
+            worker_startup_timeout_secs: 1,
+            worker_startup_check_interval_secs: 1,
+            ..Default::default()
+        };
+        let (router, ctx) = start_router(config, vec![]).await;
+        ctx.worker_registry.register(Arc::new(
+            BasicWorker::new(url.clone(), WorkerType::Regular)
+                .with_worker_api_key(Some(Arc::from("other-key"))),
+        ));
+
+        let flush = router.flush_cache().await;
+        assert_eq!(flush.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let loads = router.get_worker_loads().await;
+        let body = axum::body::to_bytes(loads.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["workers"][0]["load"], -1, "{payload}");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_load_poll_clears_stale_samples_after_rejected_key() {
+        let (expected_key, key) = tokio::sync::watch::channel("Bearer worker-key");
+        let app = axum::Router::new().route(
+            "/get_load",
+            axum::routing::get(move |headers: HeaderMap| {
+                let authorized = headers.get("authorization").and_then(|v| v.to_str().ok())
+                    == Some(*key.borrow());
+                async move {
+                    if authorized {
+                        Ok(Json(serde_json::json!({"load": 4})))
+                    } else {
+                        Err(StatusCode::UNAUTHORIZED)
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let workers: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular)),
+            Arc::new(BasicWorker::new("http://peer".into(), WorkerType::Regular)),
+        ];
+        // A positive report plus the local load favors the peer before the
+        // failed poll. Local in-flight counts favor the first worker afterward.
+        workers[0].increment_load();
+        workers[1].increment_load();
+        workers[1].increment_load();
+        let policy: Arc<dyn LoadBalancingPolicy> =
+            Arc::new(crate::policies::PowerOfTwoPolicy::new());
+        let (tx, mut monitored) = tokio::sync::watch::channel(HashMap::new());
+        let monitor = tokio::spawn(Router::monitor_worker_loads(
+            vec![url.clone()],
+            tx,
+            1,
+            policy.clone(),
+            Client::new(),
+            Some("worker-key".into()),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), monitored.changed())
+            .await
+            .expect("successful poll must publish the worker's load")
+            .unwrap();
+        assert_eq!(*monitored.borrow(), HashMap::from([(url, 4)]));
+        assert_eq!(policy.select_worker(&workers, None), Some(1));
+
+        expected_key.send("Bearer rotated-key").unwrap();
+        drop(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                monitored.wait_for(HashMap::is_empty),
+            )
+            .await
+            .expect("failed poll must publish an empty map")
+            .unwrap(),
+        );
+        assert_eq!(policy.select_worker(&workers, None), Some(0));
+
+        monitor.abort();
         server.abort();
     }
 
