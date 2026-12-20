@@ -29,7 +29,7 @@ pub struct BackendObservation {
     pub running_requests: Option<usize>,
     /// Native requests waiting inside the engine.
     pub waiting_requests: Option<usize>,
-    /// Local monotonic time at which the response was converted.
+    /// Local monotonic time at which the response body finished loading.
     pub observed_at: Instant,
 }
 
@@ -147,6 +147,8 @@ impl BackendObservationProvider for VllmMetricsObservationProvider {
                         Ok(response) if response.status().is_success() => response
                             .text()
                             .await
+                            // A slow peer must not refresh this sample at the join barrier.
+                            .map(|text| (text, Instant::now()))
                             .map_err(|error| format!("failed to read response: {error}")),
                         Ok(response) => Err(format!("HTTP {}", response.status())),
                         Err(error) => Err(error.to_string()),
@@ -159,7 +161,9 @@ impl BackendObservationProvider for VllmMetricsObservationProvider {
         let mut failures = unresolved;
         for (base_url, targets, result) in join_all(scrapes).await {
             match result {
-                Ok(text) => observations.extend(observations_from_metrics(&targets, &text)),
+                Ok((text, observed_at)) => {
+                    observations.extend(observations_from_metrics(&targets, &text, observed_at))
+                }
                 Err(error) => failures.push(BackendObservationFailure { base_url, error }),
             }
         }
@@ -176,9 +180,12 @@ struct VllmEngineMetrics {
     waiting_requests: Option<usize>,
 }
 
-fn observations_from_metrics(targets: &[ProgramTarget], text: &str) -> Vec<BackendObservation> {
+fn observations_from_metrics(
+    targets: &[ProgramTarget],
+    text: &str,
+    observed_at: Instant,
+) -> Vec<BackendObservation> {
     let parsed = parse_vllm_metrics(text);
-    let observed_at = Instant::now();
     targets
         .iter()
         .filter_map(|target| {
@@ -324,6 +331,7 @@ mod tests {
     use super::*;
 
     const METRICS: &str = r#"
+vllm:cache_config_info{engine="0",kv_cache_size_tokens="1000",num_gpu_blocks="100"} 1
 # HELP vllm:kv_cache_usage_perc GPU KV cache usage. 1 means 100 percent usage.
 vllm:kv_cache_usage_perc{engine="0",model_name="m"} 0.25
 vllm:num_requests_running{engine="0",model_name="m"} 2
@@ -346,6 +354,56 @@ unrelated_metric{engine="1",label="escaped\"comma,value"} 99
         assert_eq!(parsed[&1].waiting_requests, Some(3));
     }
 
+    #[tokio::test]
+    async fn delayed_peer_does_not_refresh_fast_backend_headroom() {
+        use crate::program_scheduling::{ProgramScheduler, ProgramSchedulerConfig};
+        use axum::{routing::get, Router};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/fast/metrics", get(|| async { METRICS }))
+            .route(
+                "/slow/metrics",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    METRICS
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let targets = ["fast", "slow"].map(|id| ProgramTarget {
+            id: id.into(),
+            base_url: format!("http://{addr}/{id}"),
+            dp_rank: Some(0),
+        });
+        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
+            dynamic_token_capacity: true,
+            metrics_interval: Duration::from_millis(10),
+            ..Default::default()
+        });
+        scheduler.sync_targets("m", &targets);
+        let epoch = scheduler.begin_observation(&targets);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (samples, failures) = VllmMetricsObservationProvider::new(client, None)
+            .observe(&targets)
+            .await;
+        server.abort();
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(samples.len(), 2);
+        let now = samples
+            .iter()
+            .find(|s| s.target_id == "slow")
+            .unwrap()
+            .observed_at;
+        scheduler.apply_observations(epoch, samples);
+        let state = scheduler.state.lock();
+        assert_eq!(scheduler.tao_token_capacity(&state, "fast", now), None);
+        assert_eq!(
+            scheduler.tao_token_capacity(&state, "slow", now),
+            Some(1000)
+        );
+    }
+
     #[test]
     fn maps_internal_dp_rank_to_target() {
         let targets = vec![
@@ -360,7 +418,7 @@ unrelated_metric{engine="1",label="escaped\"comma,value"} 99
                 dp_rank: Some(1),
             },
         ];
-        let observations = observations_from_metrics(&targets, METRICS);
+        let observations = observations_from_metrics(&targets, METRICS, Instant::now());
         assert_eq!(observations.len(), 2);
         assert_eq!(observations[0].target_id, "worker@0");
         assert_eq!(observations[0].kv_cache_usage, Some(0.25));
@@ -390,7 +448,7 @@ unrelated_metric{engine="1",label="escaped\"comma,value"} 99
             base_url: "http://worker".into(),
             dp_rank: Some(2),
         }];
-        assert!(observations_from_metrics(&targets, METRICS).is_empty());
+        assert!(observations_from_metrics(&targets, METRICS, Instant::now()).is_empty());
     }
 
     #[test]
