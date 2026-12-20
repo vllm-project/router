@@ -284,10 +284,10 @@ has tracing support.
 | `--api-key` | `string` | `unset` | `string` | `unset` | Authorization key for the router's own requests to workers, including HTTP health checks. |
 | `--api-key-validation-urls` | `string [0..] (repeatable)` | `[]` | — | — | Validation URLs; an empty list falls back to comma-separated `API_KEY_VALIDATION_URLS` from the environment or `.env`. |
 
-The key is the bearer token the router sends on its own requests to HTTP
-workers, including health checks; clients authenticate to the router
-separately with `--api-key-validation-urls`. It is not sent yet on
-`/flush_cache`, `/get_load`, gRPC requests, or `--enable-igw` health checks.
+When `--api-key` is set, the router sends it as a Bearer token on its own HTTP
+requests to workers, including health checks, cache flushes, and load queries.
+For P/D, flush and load probes send it only to workers configured at startup.
+Clients authenticate to the router separately with `--api-key-validation-urls`.
 
 ## WASM middleware
 
