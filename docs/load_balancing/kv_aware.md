@@ -194,66 +194,20 @@ When one Router serves multiple transfer-compatible groups, add one `--pd-pair P
 
 #### Prefill bypass
 
-The Rust and Python CLIs accept the same bypass options.
-For NIXL pull, add `--decode-policy kv_aware --pd-bypass-policy short_suffix`.
-An idle Decode worker (D) can skip Prefill (P) for a single text request with
-`n=1` when D has at least one reusable local KV block.
+For NIXL pull, use `--decode-policy kv_aware` and choose **one** option below.
+Rust and Python use the same flags. Omit `--pd-bypass-policy` to keep bypass off.
 
-Router checks **only the D chosen at admission**. In a static NIXL pull pool,
-the provisional pick uses the lowest occupancy and breaks ties by pool order.
-If only another D has the prefix, the request follows P→D. This keeps the
-bypass check to at most one D-side render for HTTP text.
+| Add to your Router command | Skip Prefill (P) when |
+| --- | --- |
+| `--pd-bypass-policy short_suffix` | Decode (D) needs to compute less than 70% of the prompt. |
+| `--pd-bypass-policy busy_prefill --pd-bypass-p-busy-ratio 0.8` | P uses more than 80% of its batch token budget. |
+| `--pd-bypass-policy short_suffix_or_busy_prefill --pd-bypass-p-busy-ratio 0.8` | Either condition holds. |
 
-Explicit worker URLs are fine. D must report its own KV sources and
-`nixl_pull_local_prefill: true`. A D listed in `--pd-kv-events` or
-`--kv-hybrid-layout` stays on P→D. Program turns keep their usual path.
-Router rejects bypass with encoder disaggregation (EPD).
+- **D** must be idle and have a cached prefix for a single text request (`n=1`). All policies require fewer than `2048` uncached tokens (`--pd-bypass-d-max-tokens`). Set `--pd-bypass-d-max-ratio` to change the short-suffix threshold (default `0.7`).
+- **P** must report its batch token budget for load checks. Both load-based policies require `--pd-bypass-p-busy-ratio` (`0.8` is an example).
 
-| Router option | Default | What it controls |
-| --- | --- | --- |
-| `--pd-bypass-policy` | Off | `short_suffix` needs a short D suffix. `busy_prefill` needs a busy P. `short_suffix_or_busy_prefill` accepts either. |
-| `--pd-bypass-d-max-tokens` | `2048` | All policies require uncached tokens below both this limit (minimum `2`) and the prompt length. |
-| `--pd-bypass-d-max-ratio` | `0.7` | Short-suffix checks require D's uncached fraction to be below this limit. |
-| `--pd-bypass-p-busy-ratio` | Unset | P is busy above this fraction of its reported batch token budget. Required for `busy_prefill` and `short_suffix_or_busy_prefill`. |
-
-<details>
-<summary>Worker requirements and troubleshooting</summary>
-
-**Decode.** Support is capability-based. The benchmark used an experimental
-vLLM 0.33.0 worker. No minimum stock vLLM version has been verified.
-Only NIXL pull workers that enforce the following contract should advertise the flag.
-
-- When `kv_transfer_params` sets both `do_remote_prefill` and `do_remote_decode`
-  to `false`, recheck local KV before generation. The per-request
-  `max_local_prefill_tokens` is inclusive.
-- If more tokens are needed, refuse before generating. Return HTTP `422` or
-  gRPC `FailedPrecondition` with `x-vllm-error-code: local_prefill_limit_exceeded`
-  in the headers or gRPC metadata. Router retries P→D once. For non-streaming
-  gRPC this includes a refusal in place of the first message. Router never
-  retries after a worker message or after opening the client stream.
-
-**Worker restarts.** Give each new process a fresh ZMQ identity for discovery
-or a distinct `instance_id` for static URLs. Reusing the same identity and
-endpoints within the 5-second registration TTL can look like a heartbeat.
-After expiry, a new registration must establish KV state again.
-
-**Prefill.** Stock HTTP `vllm serve` 0.33.0 does not serve `/get_server_info`.
-Its [development routes](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/entrypoints/launchers/api_server/routers.py#L42-L45)
-include `/server_info?config_format=json` only with `VLLM_SERVER_DEV_MODE=1`.
-With stock defaults P's budget is unavailable, so `busy_prefill` stays on P→D
-and the combined policy checks only the suffix.
-
-Router reads `max_num_batched_tokens` (or `max_batched_tokens`) from HTTP
-`/get_server_info`, then tries `vllm_config.scheduler_config.max_num_batched_tokens`
-from `/server_info`. gRPC workers report `GetServerInfo.max_batched_tokens`.
-
-Check `vllm_router_pd_prefill_capacity_checks_total` by `available`,
-`vllm_router_pd_prefill_bypass_skipped_total` by `reason`, and
-`vllm_router_pd_prefill_bypass_total` by dispatch `result`. HTTP streams and
-large responses count as `accepted` at EOF. An upstream HTTP or gRPC stream
-error counts as `stream_failed` and never triggers a retry.
-
-</details>
+Use a D that reports its own KV sources and `nixl_pull_local_prefill: true`.
+Leave D out of `--pd-kv-events` and `--kv-hybrid-layout`. EPD and IGW are unsupported.
 
 ## Mooncake Store events
 

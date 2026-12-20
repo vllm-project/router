@@ -44,10 +44,9 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-#[path = "prefill_bypass.rs"]
 mod prefill_bypass;
 
-pub use prefill_bypass::{PdPrefillBypassConfig, PdPrefillBypassPolicy, PrefillBypass};
+use prefill_bypass::PrefillBypass;
 
 type ProgramPrefillCandidate = (String, Arc<dyn Worker>);
 type MooncakePrefillTable = HashMap<u16, HashMap<String, MooncakePrefillInfo>>;
@@ -2891,14 +2890,8 @@ impl VllmPDRouter {
         self.start_profiling(&decode_base_url).await;
 
         attempt.begin_decode();
-        let sent = self.send_http_decode(
-            &decode_url,
-            decode_dp_rank,
-            &request_id,
-            path,
-            headers,
-            &decode_request,
-        );
+        let target = (decode_url.as_str(), decode_dp_rank);
+        let sent = self.send_http_decode(target, &request_id, (&decode_request, path, headers));
         let decode_response = match sent.await {
             Ok(resp) => resp,
             Err(e) => {

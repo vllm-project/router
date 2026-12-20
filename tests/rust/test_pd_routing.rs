@@ -23,10 +23,8 @@ mod test_pd_routing {
         CircuitBreakerConfig, ConnectionMode, PolicyConfig, RetryConfig, RouterConfig, RoutingMode,
     };
     use vllm_router_rs::core::BasicWorker;
-    use vllm_router_rs::routers::http::vllm_pd_router::{
-        PdPrefillBypassConfig, PdPrefillBypassPolicy as Policy,
-    };
     use vllm_router_rs::routers::{RouterFactory, RouterTrait};
+    use vllm_router_rs::server::{PdPrefillBypassConfig, PdPrefillBypassPolicy as Policy};
 
     async fn mock_pd_router(
         decode: axum::routing::MethodRouter,
@@ -307,6 +305,10 @@ mod test_pd_routing {
                 }
                 assert_eq!(take(), ["P", "bound", "P", "bound", "local"]);
             } else if matches!(case, Case::Refusal) {
+                let mut multi = completion("warm");
+                multi["extra_body"] = json!({"n": 2});
+                assert_eq!(send(multi).await.status(), StatusCode::OK);
+                assert_eq!(take(), ["P", "D"]);
                 let refused = send(completion("untagged")).await;
                 assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
                 assert_eq!(take(), ["local"]);

@@ -11,8 +11,7 @@ use vllm_router_rs::config::{
     ProgramSchedulingConfig, RetryConfig, RouterConfig, RoutingMode, TraceConfig,
 };
 use vllm_router_rs::metrics::PrometheusConfig;
-use vllm_router_rs::routers::http::vllm_pd_router::{PdPrefillBypassConfig, PdPrefillBypassPolicy};
-use vllm_router_rs::server::{self, ServerConfig};
+use vllm_router_rs::server::{self, PdPrefillBypassConfig, PdPrefillBypassPolicy, ServerConfig};
 use vllm_router_rs::service_discovery::ServiceDiscoveryConfig;
 
 type PrefillArgs = (String, Option<u16>);

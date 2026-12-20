@@ -833,10 +833,43 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
     }
 }
 
+fn bypass_config(p: &str, d: &str) -> RouterConfig {
+    RouterConfig {
+        mode: RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![(p.into(), None)],
+            decode_urls: vec![d.into()],
+            prefill_policy: Some(PolicyConfig::RoundRobin),
+            decode_policy: Some(serde_json::from_value(json!({"type": "kv_aware"})).unwrap()),
+            discovery_address: None,
+        },
+        worker_startup_timeout_secs: 5,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn bypass_validates_thresholds_before_startup() {
+    use vllm_router_rs::server::{PdPrefillBypassConfig, PdPrefillBypassPolicy::*};
+    let router = bypass_config("grpc://p", "grpc://d");
+    let mut config = PdPrefillBypassConfig::default();
+    assert!(config.prepare(&router).unwrap().is_none());
+    for policy in [BusyPrefill, ShortSuffixOrBusyPrefill] {
+        config.policy = Some(policy);
+        assert!(config.prepare(&router).is_err());
+    }
+    config.p_busy_token_ratio = Some(0.8);
+    assert!(config.prepare(&router).unwrap().is_some());
+    config.max_tokens = 1;
+    assert!(config.prepare(&router).is_err());
+    config.max_tokens = 2;
+    config.max_ratio = 0.0;
+    assert!(config.prepare(&router).is_err());
+}
+
 #[tokio::test]
 async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() {
     use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb};
-    use vllm_router_rs::routers::{http::vllm_pd_router as pd, RouterFactory};
+    use vllm_router_rs::{routers::RouterFactory, server as pd};
 
     metrics();
     let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
@@ -859,17 +892,7 @@ async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() 
         kv_routing_capabilities: Some(serde_json::to_vec(&capabilities).unwrap()),
     };
     let decode = MockVllmRsServer::spawn_with_kv_event_sources(16, "test-model", sources).await;
-    let config = RouterConfig {
-        mode: RoutingMode::VllmPrefillDecode {
-            prefill_urls: vec![(prefill.grpc_url.clone(), None)],
-            decode_urls: vec![decode.grpc_url.clone()],
-            prefill_policy: Some(PolicyConfig::RoundRobin),
-            decode_policy: Some(serde_json::from_value(json!({"type": "kv_aware"})).unwrap()),
-            discovery_address: None,
-        },
-        worker_startup_timeout_secs: 5,
-        ..Default::default()
-    };
+    let config = bypass_config(&prefill.grpc_url, &decode.grpc_url);
     let bypass = pd::PdPrefillBypassConfig {
         policy: Some(pd::PdPrefillBypassPolicy::ShortSuffix),
         ..Default::default()
@@ -879,6 +902,9 @@ async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() 
         .await
         .unwrap();
     feature.install(router.as_ref()).unwrap();
+    assert!(metrics()
+        .render()
+        .contains(r#"vllm_router_pd_prefill_bypass_total{result="accepted"} 0"#));
     let router = router.as_any().downcast_ref::<VllmPDRouter>().unwrap();
     let prompt: Vec<u32> = (0..33).collect();
     publisher.restore(&prompt[..32], 16).await;

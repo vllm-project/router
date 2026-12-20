@@ -26,7 +26,7 @@ pub mod tokenizer;
 pub mod tree;
 pub mod wasm_middleware;
 use crate::metrics::PrometheusConfig;
-use crate::routers::http::vllm_pd_router::PdPrefillBypassConfig;
+use crate::server::PdPrefillBypassConfig;
 
 #[pyclass(eq)]
 #[derive(Clone, PartialEq, Debug)]

@@ -24,7 +24,8 @@ const REFRESH_TICK: Duration = Duration::from_secs(1);
 
 type StagePool<'a> = (&'a [Arc<dyn Worker>], Option<&'a dyn KvAwareOps>);
 type DiscoveryHandles = HashMap<String, Weak<[u8]>>;
-type DiscoveredDecodes = dyn Fn(&mut DiscoveryHandles) -> Vec<Arc<dyn Worker>> + Send + Sync;
+type DiscoveredDecodes =
+    dyn Fn(&mut DiscoveryHandles) -> Result<Vec<Arc<dyn Worker>>, String> + Send + Sync;
 
 struct TargetRegistration {
     revision: u64,
@@ -227,7 +228,12 @@ impl PdKvState {
 
     async fn bind_pools(&self, pools: [StagePool<'_>; 2]) {
         let mut discovered = HashMap::new();
-        let decode = self.discovered_decodes.get().map(|f| f(&mut discovered));
+        // Discovery rebuilds workers on each refresh. The sender identifies a live registration.
+        let snapshot = self.discovered_decodes.get().map(|f| f(&mut discovered));
+        let decode = match snapshot.transpose() {
+            Ok(workers) => workers,
+            Err(error) => return tracing::warn!(%error, "Skipping invalid Decode snapshot"),
+        };
         let workers = decode.as_deref().unwrap_or(pools[1].0);
         let pools = [pools[0], (workers, pools[1].1)];
         let bases: HashSet<String> = pools

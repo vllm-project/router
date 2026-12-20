@@ -14,7 +14,6 @@ use crate::{
         worker_spec::{WorkerApiResponse, WorkerConfigRequest, WorkerErrorResponse},
     },
     routers::{
-        http::vllm_pd_router::PdPrefillBypassConfig,
         router_manager::{RouterId, RouterManager},
         RouterFactory, RouterTrait,
     },
@@ -823,6 +822,33 @@ pub const DEFAULT_POOL_IDLE_TIMEOUT_SECS: u64 = 2;
 /// Default `listen(2)` backlog of the client-facing listener. The kernel caps it
 /// at `net.core.somaxconn`.
 pub const DEFAULT_LISTEN_BACKLOG: u32 = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum PdPrefillBypassPolicy {
+    ShortSuffix,
+    BusyPrefill,
+    ShortSuffixOrBusyPrefill,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PdPrefillBypassConfig {
+    pub max_tokens: usize,
+    pub max_ratio: f64,
+    pub policy: Option<PdPrefillBypassPolicy>,
+    pub p_busy_token_ratio: Option<f64>,
+}
+
+impl Default for PdPrefillBypassConfig {
+    fn default() -> Self {
+        Self {
+            max_tokens: 2048,
+            max_ratio: 0.7,
+            policy: None,
+            p_busy_token_ratio: None,
+        }
+    }
+}
 
 pub struct ServerConfig {
     pub host: String,
