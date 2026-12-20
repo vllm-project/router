@@ -353,14 +353,8 @@ mod tests {
         );
         s
     }
-    fn enqueue(
-        s: &ProgramScheduler,
-        id: &str,
-        total: impl Into<super::super::ContextTokens>,
-        text: &str,
-    ) -> ProgramRequestHandle {
-        let total = total.into();
-        let identity = ProgramIdentity::from_request(
+    fn identity(id: &str) -> ProgramIdentity {
+        ProgramIdentity::from_request(
             None,
             Some(
                 &json!({"vllm_xargs":{"agentic_context":{"program_id":id,"expected_resume":true}}}),
@@ -368,7 +362,17 @@ mod tests {
             Some("m"),
         )
         .unwrap()
-        .unwrap();
+        .unwrap()
+    }
+
+    fn enqueue(
+        s: &ProgramScheduler,
+        id: &str,
+        total: impl Into<super::super::ContextTokens>,
+        text: &str,
+    ) -> ProgramRequestHandle {
+        let total = total.into();
+        let identity = identity(id);
         let mut st = s.state.lock();
         let now = Instant::now();
         let h = st.runtime.retain_request(&identity, total, Some(text), now);
@@ -388,6 +392,40 @@ mod tests {
             .bindings
             .commit_placement(h.program(), text, target);
     }
+    #[tokio::test]
+    async fn terminal_turn_cancels_tao_successors_and_releases_reservation() {
+        use futures::FutureExt;
+        let s = setup(&[100]);
+        let targets = [ProgramTarget {
+            id: "t0".into(),
+            base_url: "http://t0".into(),
+            dp_rank: None,
+        }];
+        let acquire = || s.acquire(identity("p"), 60, &targets, Some("prompt".into()));
+        let first = acquire().await.unwrap();
+        let mut next = std::pin::pin!(acquire());
+        let mut tail = std::pin::pin!(acquire());
+        assert!(futures::poll!(&mut next).is_pending());
+        assert!(futures::poll!(&mut tail).is_pending());
+        s.complete(&first, true, true, None, None);
+        {
+            let state = s.state.lock();
+            assert!(state.runtime.request_pool_is_empty());
+            assert!(state.runtime.view(first.program()).is_none());
+            assert!(!state.decisions.contains_key(first.program()));
+            assert_eq!(s.tao_reserved_tokens(&state, "t0"), 0);
+        }
+        let fresh = acquire().await.unwrap();
+        assert_ne!(fresh.program(), first.program());
+        for waiter in [next, tail] {
+            assert!(matches!(
+                waiter.now_or_never(),
+                Some(Err(super::super::ScheduleError::ProgramTerminated))
+            ));
+        }
+        s.complete(&fresh, true, true, None, None);
+    }
+
     #[test]
     fn kv_admission_uses_the_applied_input_fact_not_the_original_estimate() {
         use super::super::{ContextTokens, TokenFacts, TokenizerFingerprint};

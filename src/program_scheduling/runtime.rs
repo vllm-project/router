@@ -207,6 +207,11 @@ impl ProgramRuntime {
         true
     }
 
+    /// Preserve placement until release_program accounts for the final dispatch.
+    pub(crate) fn cancel_successors(&mut self, program: &ProgramRef) {
+        self.request_pool.cancel_all(program);
+    }
+
     /// Cancel one retained request and report whether it was present.
     pub fn cancel_request(&mut self, handle: &ProgramRequestHandle) -> bool {
         let Some(was_front) = self.request_pool.cancel(handle) else {

@@ -190,6 +190,9 @@ impl ProgramScheduler {
         if !state.runtime.complete_request(dispatch, usage) {
             return;
         }
+        if terminate {
+            state.runtime.cancel_successors(dispatch.program());
+        }
         let runtime_after = state.runtime.view(dispatch.program());
         if self.uses_tao_admission()
             && runtime_after

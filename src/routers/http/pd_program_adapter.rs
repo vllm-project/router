@@ -649,6 +649,7 @@ pub(super) fn error_response(error: ScheduleError) -> Response {
     let status = match error {
         ScheduleError::InvalidIdentity(_) => StatusCode::BAD_REQUEST,
         ScheduleError::NoTargets => StatusCode::SERVICE_UNAVAILABLE,
+        ScheduleError::ProgramTerminated => StatusCode::CONFLICT,
         ScheduleError::QueueTimeout => StatusCode::TOO_MANY_REQUESTS,
     };
     (status, error.to_string()).into_response()

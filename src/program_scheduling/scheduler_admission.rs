@@ -119,6 +119,14 @@ impl ProgramScheduler {
                 arrived_at,
             );
             let reference = handle.program().clone();
+            if state
+                .decisions
+                .get(&reference)
+                .is_some_and(|d| d.terminate_when_idle)
+            {
+                state.runtime.cancel_request(&handle);
+                return Err(ScheduleError::ProgramTerminated);
+            }
             let continuity = state
                 .runtime
                 .view(&reference)
@@ -349,7 +357,9 @@ impl ProgramScheduler {
                 state
                     .decisions
                     .get(guard.handle().program())
-                    .and_then(|decision| decision.force_resume_deadline)
+                    .filter(|decision| !decision.terminate_when_idle)
+                    .ok_or(ScheduleError::ProgramTerminated)?
+                    .force_resume_deadline
             };
             let wake_at = force_deadline.filter(|force| *force > now).map_or(
                 (now + self.config.metrics_interval).min(deadline),
@@ -1271,7 +1281,37 @@ mod tests {
         assert_eq!(successor.program(), first.program());
         scheduler.complete(&first, true, true, None, None);
         assert!(scheduler.claim_dispatch(&successor).is_none());
-        scheduler.cancel_retained_request(&successor);
+        assert!(scheduler
+            .state
+            .lock()
+            .runtime
+            .view(first.program())
+            .is_none());
+        tokio::time::timeout(Duration::from_secs(1), successor.notified())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_program_rejects_new_turns_until_other_dispatches_drain() {
+        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
+        let targets = [target()];
+        let acquire = || scheduler.acquire(identity("p"), 100, &targets, None);
+        let first = acquire().await.unwrap();
+        let other = acquire().await.unwrap();
+        scheduler.complete(&first, true, true, None, None);
+        assert!(matches!(
+            acquire().await,
+            Err(ScheduleError::ProgramTerminated)
+        ));
+        assert!(scheduler.state.lock().runtime.is_live_attempt(&other));
+        scheduler.complete(&other, true, false, None, None);
+        assert!(scheduler
+            .state
+            .lock()
+            .runtime
+            .view(first.program())
+            .is_none());
     }
 
     #[tokio::test]

@@ -9,6 +9,9 @@ pub enum ScheduleError {
     /// No healthy DP target is available for the request.
     #[error("no healthy DP targets are available")]
     NoTargets,
+    /// A terminal turn invalidated this queued successor.
+    #[error("Program terminated before dispatch")]
+    ProgramTerminated,
     /// A retained request exceeded the configured admission timeout.
     #[error("Program request exceeded its admission queue timeout")]
     QueueTimeout,

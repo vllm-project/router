@@ -110,6 +110,16 @@ impl RequestPool {
         request
     }
 
+    /// Drop every waiter from this generation and wake even non-front requests.
+    pub(crate) fn cancel_all(&mut self, program: &ProgramRef) {
+        if let Some(queue) = self.requests.remove(program) {
+            self.retained_request_count -= queue.len();
+            for request in queue {
+                request.notifier.notify_one();
+            }
+        }
+    }
+
     /// Cancel one request regardless of its position in the Program FIFO.
     ///
     /// Returns whether the removed request was the front request so the caller
