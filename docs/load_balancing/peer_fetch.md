@@ -276,6 +276,26 @@ Each successful `POST` is logged at `WARN` with the new state and sets `vllm_rou
 - gRPC workers with `active`: rejected at startup. A gRPC worker discovered later is never asked to fetch.
 - `kv_aware` policies created from a worker's `policy` label get no planner; peer fetch covers the main policy only. Those workers are registered without KV discovery, so they have no cache identity to plan with.
 
+## Upgrading
+
+Configuration files and command lines need no change. `peer_fetch` is optional, an absent block means `off`, and `off` is not written back out, so existing YAML and JSON load and serialize as before.
+
+Rust code that links this crate has one small change, because `peer_fetch` is a new field of the public `config::PolicyConfig::KvAware` variant:
+
+- A struct literal must name the field. `peer_fetch: None` keeps today's behavior:
+
+  ```rust
+  PolicyConfig::KvAware {
+      router_temperature: 0.0,
+      // ... the fields you already set ...
+      peer_fetch: None,
+  }
+  ```
+
+- A pattern that lists every field needs `peer_fetch` or a trailing `..`. Patterns that already end in `..` are unaffected, and so is a `match` over the variants, because no variant was added.
+
+This is the same kind of change as the earlier `kv_penalty_*` and `static_kv_event_sources` fields of this variant: the enum is not `#[non_exhaustive]`, so a new field in it has this effect.
+
 ## Metrics
 
 | Metric | Labels | Meaning |

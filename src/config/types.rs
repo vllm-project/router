@@ -1184,6 +1184,12 @@ pub enum PolicyConfig {
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         static_kv_event_sources: Box<HashMap<String, StaticKvEventSources>>,
         /// Optional KV transfer planning. Absent means off.
+        ///
+        /// YAML and JSON need no change: an absent block loads as `None`, and
+        /// `None` is not serialized. Rust code that builds this variant must
+        /// name the field (`peer_fetch: None` keeps today's behavior), and a
+        /// pattern that lists every field needs `peer_fetch` or `..`. See
+        /// "Upgrading" in `docs/load_balancing/peer_fetch.md`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         peer_fetch: Option<Box<PeerFetchConfig>>,
     },
