@@ -10875,6 +10875,8 @@ mod tests {
         server.abort();
     }
 
+    /// Serve `accepted_status` at `path` only when the Authorization header
+    /// matches `expected`, including an absent header.
     async fn start_health_auth_mock(
         path: &str,
         expected: Option<String>,
