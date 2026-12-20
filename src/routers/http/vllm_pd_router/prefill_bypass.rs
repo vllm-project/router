@@ -186,35 +186,31 @@ impl PrefillBypass {
     /// Install once before serving requests. Capacity probes require a Tokio runtime.
     pub fn install(self, router: &dyn RouterTrait) -> Result<(), String> {
         let pd = router.as_any().downcast_ref::<VllmPDRouter>();
-        let pd = pd.ok_or("prefill bypass requires vLLM P/D")?;
-        let config = self.config;
-        let load_aware = config.policy != Some(PdPrefillBypassPolicy::ShortSuffix);
+        let pd = pd.filter(|p| p.kv_connector == KvConnector::Nixl && p.epd.is_none());
+        let pd = pd.ok_or("prefill bypass requires vLLM NIXL P/D without EPD")?;
+        let load_aware = self.config.policy != Some(PdPrefillBypassPolicy::ShortSuffix);
         if load_aware && tokio::runtime::Handle::try_current().is_err() {
             return Err("Prefill capacity probing requires a Tokio runtime".into());
         }
-        if pd.kv_connector != KvConnector::Nixl || pd.epd.is_some() {
-            return Err("prefill bypass requires NIXL P/D without EPD".into());
-        }
         let state = pd.pd_router.kv_state.as_ref().ok_or("missing KV state")?;
-        let feature = Arc::new(self);
-        pd.prefill_bypass
-            .set(feature.clone())
-            .map_err(|_| "prefill bypass is already configured")?;
-        RouterMetrics::init_prefill_bypass();
-        tracing::info!(policy = ?config.policy, p_busy_ratio = ?config.p_busy_token_ratio,
-            "Prefill bypass enabled max_tokens={} max_ratio={}", config.max_tokens, config.max_ratio);
         let services = pd.use_discovery.then(|| pd.service_registry.clone());
         if let Some(registry) = services.clone() {
             use ServiceType::Decode;
             let dp_size = pd.intra_node_data_parallel_size;
-            state.track_discovered_decodes(Box::new(move |registrations| {
+            state.track_zmq_decodes(Box::new(move |registrations| {
                 let instances = registry.registrations(Decode);
                 let bind = |url: &str, owner: &Weak<[u8]>| {
                     registrations.insert(url.to_owned(), owner.clone());
                 };
                 VllmPDRouter::expand_discovery_candidates(instances, Decode, dp_size, bind)
-            }));
+            }))?;
         }
+        let feature = Arc::new(self);
+        pd.prefill_bypass
+            .set(feature.clone())
+            .map_err(|_| "prefill bypass is already configured")?;
+        RouterMetrics::init_prefill_bypass();
+        tracing::info!(config = ?feature.config, "Prefill bypass enabled");
         if load_aware {
             let weak = Arc::downgrade(&feature);
             let registry = pd.pd_router.worker_registry.clone();

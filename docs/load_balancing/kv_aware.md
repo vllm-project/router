@@ -207,7 +207,8 @@ Rust and Python use the same flags. Omit `--pd-bypass-policy` to keep bypass off
 - **P** must report its batch token budget for load checks. Both load-based policies require `--pd-bypass-p-busy-ratio` (`0.8` is an example).
 
 Use a D that reports its own KV sources and `nixl_pull_local_prefill: true`.
-Leave D out of `--pd-kv-events` and `--kv-hybrid-layout`. EPD and IGW are unsupported.
+Leave D out of `--pd-kv-events` and `--kv-hybrid-layout`. With `--api-key`, use static
+worker URLs instead of ZMQ discovery. EPD and IGW are unsupported.
 
 ## Mooncake Store events
 

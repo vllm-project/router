@@ -193,8 +193,12 @@ impl PdKvState {
         });
     }
 
-    pub(super) fn track_discovered_decodes(&self, snapshot: Box<DiscoveredDecodes>) {
-        self.discovered_decodes.get_or_init(|| snapshot);
+    pub(super) fn track_zmq_decodes(&self, source: Box<DiscoveredDecodes>) -> Result<(), String> {
+        if self.api_key.as_deref().is_some_and(|key| !key.is_empty()) {
+            return Err("ZMQ prefill bypass cannot probe advertised URLs with --api-key".into());
+        }
+        self.discovered_decodes.get_or_init(|| source);
+        Ok(())
     }
 
     async fn bind_refresh(&self) {
