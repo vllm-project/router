@@ -4,7 +4,7 @@
 //! session ID or user ID, ensuring that requests from the same user/session are
 //! consistently routed to the same worker for better cache locality.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
 use tracing::debug;
@@ -20,23 +20,27 @@ use crate::metrics::RouterMetrics;
 /// Number of virtual nodes per physical worker (for better load distribution)
 pub const VIRTUAL_NODES_PER_WORKER: u32 = 160;
 
+type HashRing = BTreeMap<u64, String>;
+
+#[derive(Debug, Default)]
+struct RingCache {
+    current_workers: Vec<String>,
+    hash_ring: Arc<HashRing>,
+}
+
 /// Consistent hashing policy
 ///
 /// Routes requests based on session ID or user ID using consistent hashing,
 /// ensuring that requests from the same user/session consistently go to the same worker.
 #[derive(Debug)]
 pub struct ConsistentHashPolicy {
-    /// Hash ring mapping hash values to worker URLs
-    hash_ring: RwLock<BTreeMap<u64, String>>,
-    /// Current set of workers (for detecting changes)
-    current_workers: RwLock<Vec<String>>,
+    cache: RwLock<RingCache>,
 }
 
 impl ConsistentHashPolicy {
     pub fn new() -> Self {
         Self {
-            hash_ring: RwLock::new(BTreeMap::new()),
-            current_workers: RwLock::new(Vec::new()),
+            cache: RwLock::default(),
         }
     }
 
@@ -243,14 +247,14 @@ impl ConsistentHashPolicy {
     }
 
     /// Update the hash ring when workers change
-    fn update_hash_ring(&self, workers: &[Arc<dyn Worker>]) {
+    fn update_hash_ring(&self, workers: &[Arc<dyn Worker>]) -> Arc<HashRing> {
         let worker_urls: Vec<String> = workers.iter().map(|w| w.url().to_string()).collect();
 
         // Check if workers have changed
         {
-            let current = self.current_workers.read().unwrap();
-            if *current == worker_urls {
-                return; // No change needed
+            let cache = self.cache.read().unwrap();
+            if cache.current_workers == worker_urls {
+                return Arc::clone(&cache.hash_ring);
             }
         }
 
@@ -266,28 +270,22 @@ impl ConsistentHashPolicy {
             }
         }
 
-        // Update both the ring and current workers
-        {
-            let mut ring = self.hash_ring.write().unwrap();
-            *ring = new_ring;
-        }
-        {
-            let mut current = self.current_workers.write().unwrap();
-            *current = worker_urls;
-        }
+        let ring = Arc::new(new_ring);
+        *self.cache.write().unwrap() = RingCache {
+            current_workers: worker_urls,
+            hash_ring: Arc::clone(&ring),
+        };
 
         info!(
             "Updated consistent hash ring with {} workers and {} virtual nodes",
             workers.len(),
             workers.len() as u32 * VIRTUAL_NODES_PER_WORKER
         );
+        ring
     }
 
     /// Find the worker for a given hash key using consistent hashing
-    fn find_worker_by_hash(&self, hash_key: &str) -> Option<String> {
-        let hash_value = Self::fbi_hash(hash_key);
-
-        let ring = self.hash_ring.read().unwrap();
+    fn find_worker_by_hash(ring: &HashRing, hash_value: u64) -> Option<String> {
         if ring.is_empty() {
             return None;
         }
@@ -302,8 +300,8 @@ impl ConsistentHashPolicy {
 
         if let Some(ref worker) = selected_worker {
             debug!(
-                "Consistent hash: key='{}' hash={:016x} -> worker='{}'",
-                hash_key, hash_value, worker
+                "Consistent hash: hash={:016x} -> worker='{}'",
+                hash_value, worker
             );
         }
 
@@ -338,7 +336,7 @@ impl LoadBalancingPolicy for ConsistentHashPolicy {
         }
 
         // Update hash ring if needed
-        self.update_hash_ring(workers);
+        let ring = self.update_hash_ring(workers);
 
         // Extract hash key with priority: headers > body > fallback
         let hash_key = hash_key::extract_hash_key(request_text, headers);
@@ -356,7 +354,8 @@ impl LoadBalancingPolicy for ConsistentHashPolicy {
         info!("CONSISTENT_HASH_DEBUG: Extracted hash key: {}", hash_key);
 
         // Find target worker using consistent hashing
-        let target_worker_url = match self.find_worker_by_hash(&hash_key) {
+        let hash = Self::fbi_hash(&hash_key);
+        let target_worker_url = match Self::find_worker_by_hash(&ring, hash) {
             Some(url) => {
                 info!(
                     "CONSISTENT_HASH_DEBUG: Hash key '{}' mapped to worker: {}",
@@ -419,12 +418,26 @@ impl LoadBalancingPolicy for ConsistentHashPolicy {
 
                     Some(idx)
                 } else {
-                    // Target worker is unhealthy, fall back to first healthy worker
+                    // Walk clockwise from the owner's virtual node, wrapping once.
+                    let eligible: HashMap<_, _> = healthy_indices
+                        .iter()
+                        .copied()
+                        .filter(|&i| i != idx)
+                        .map(|i| (workers[i].url(), i))
+                        .collect();
+                    if eligible.is_empty() {
+                        return None;
+                    }
+                    let fallback_idx = ring
+                        .range(hash..)
+                        .chain(ring.range(..hash))
+                        .skip(1)
+                        .find_map(|(_, url)| eligible.get(url.as_str()).copied())?;
                     debug!(
-                        "Target worker '{}' is unhealthy, falling back to healthy worker",
-                        workers[idx].url()
+                        "Target worker '{}' unavailable, using '{}'",
+                        workers[idx].url(),
+                        workers[fallback_idx].url()
                     );
-                    let fallback_idx = healthy_indices[0];
                     let worker_url = workers[fallback_idx].url();
 
                     workers[fallback_idx].increment_processed();
@@ -466,14 +479,7 @@ impl LoadBalancingPolicy for ConsistentHashPolicy {
 
     fn reset(&self) {
         // Clear the hash ring and force rebuild on next request
-        {
-            let mut ring = self.hash_ring.write().unwrap();
-            ring.clear();
-        }
-        {
-            let mut current = self.current_workers.write().unwrap();
-            current.clear();
-        }
+        *self.cache.write().unwrap() = RingCache::default();
         info!("Consistent hash policy reset - hash ring cleared");
     }
 
@@ -512,6 +518,103 @@ mod tests {
     use super::*;
     use crate::core::BasicWorker;
     use crate::core::WorkerType;
+
+    fn workers(urls: &[&str]) -> Vec<Arc<dyn Worker>> {
+        urls.iter()
+            .map(|url| {
+                Arc::new(BasicWorker::new((*url).to_owned(), WorkerType::Regular))
+                    as Arc<dyn Worker>
+            })
+            .collect()
+    }
+
+    #[test]
+    fn empty_pool_preserves_cached_ring() {
+        let policy = ConsistentHashPolicy::new();
+        let pool = workers(&["w1", "w2"]);
+        let cached = policy.update_hash_ring(&pool);
+        assert_eq!(policy.select_worker(&[], None), None);
+        assert!(Arc::ptr_eq(&cached, &policy.update_hash_ring(&pool)));
+    }
+
+    #[test]
+    fn request_keeps_its_ring_after_pool_replacement() {
+        let policy = ConsistentHashPolicy::new();
+        let pool = workers(&["w1", "w2"]);
+        let first = policy.update_hash_ring(&pool);
+        let other = policy.update_hash_ring(&workers(&["w1", "w3"]));
+        let hash = ConsistentHashPolicy::fbi_hash("w2:0");
+        assert_eq!(first.get(&hash).map(String::as_str), Some("w2"));
+        assert!(!other.contains_key(&hash));
+    }
+
+    #[test]
+    fn failover_wraps_past_open_breaker_and_unhealthy_successor() {
+        let policy = ConsistentHashPolicy::new();
+        // Header-derived routing keys carry this prefix. Using it for the fixture
+        // URLs lets the request land exactly on the last virtual node.
+        let mut pool = workers(&[
+            "header:x-session-id:w1",
+            "header:x-session-id:w2",
+            "header:x-session-id:w3",
+            "header:x-session-id:w4",
+        ]);
+        let ring = policy.update_hash_ring(&pool);
+        let (&last_hash, owner_url) = ring.last_key_value().unwrap();
+        let index = |url: &String| pool.iter().position(|w| w.url() == url).unwrap();
+        let owner = index(owner_url);
+        let key = (0..VIRTUAL_NODES_PER_WORKER)
+            .map(|i| format!("{}:{i}", pool[owner].url()))
+            .find(|key| ConsistentHashPolicy::fbi_hash(key) == last_hash)
+            .unwrap();
+        let headers = RequestHeaders::from([(
+            "x-session-id".to_owned(),
+            key.strip_prefix("header:x-session-id:").unwrap().to_owned(),
+        )]);
+        let pick = |pool: &[Arc<dyn Worker>]| {
+            policy
+                .select_worker_with_headers(pool, None, Some(&headers))
+                .unwrap()
+        };
+        assert_eq!(pick(&pool), owner);
+        let next = ring.values().map(index).find(|&idx| idx != owner).unwrap();
+        let winner = ring
+            .values()
+            .map(index)
+            .find(|&idx| idx != owner && idx != next)
+            .unwrap();
+        for _ in 0..crate::core::circuit_breaker::CircuitBreakerConfig::default().failure_threshold
+        {
+            pool[owner].circuit_breaker().record_failure();
+        }
+        assert!(!pool[owner].circuit_breaker().can_execute());
+        pool[next].set_healthy(false);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let expected_url = pool[winner].url().to_owned();
+        metrics::with_local_recorder(&recorder, || assert_eq!(pick(&pool), winner));
+        let metrics = recorder.handle().render();
+        for name in [
+            "vllm_router_processed_requests_total",
+            "vllm_router_policy_decisions_total",
+        ] {
+            let samples: Vec<_> = metrics
+                .lines()
+                .filter(|line| line.starts_with(name))
+                .collect();
+            assert_eq!(samples.len(), 1, "{metrics}");
+            assert!(
+                samples[0].contains(&format!("worker=\"{expected_url}\"")),
+                "{metrics}"
+            );
+            assert!(samples[0].ends_with(" 1"), "{metrics}");
+        }
+        pool.reverse();
+        assert_eq!(pool[pick(&pool)].url(), expected_url);
+        pool.reverse();
+        assert_eq!(pool[winner].processed_requests(), 2);
+        assert_eq!(pool[owner].processed_requests(), 1);
+        assert_eq!(pool[next].processed_requests(), 0);
+    }
 
     #[test]
     fn test_fbi_hash_consistency() {
