@@ -122,10 +122,6 @@ pool returns `501`.
 `VLLM_ROUTER_TOKENIZER`, then `VLLM_ROUTER_MODEL`, then the request `model`.
 The request `model` remains the protobuf model name sent to the worker.
 
-The lowering in `src/backend/vllm_frontend.rs` tracks vLLM 0.29's private
-`prepare_chat_request` conversion. Replace the local adapter if vLLM exposes a
-public frontend-only lowering API.
-
 Omitted temperature is resolved from the loaded model's `generation_config.json`
 and then falls back to OpenAI's `1.0`; protobuf omission is not used because
 vLLM 0.29 gRPC rewrites it to greedy `0.0`. When hidden stop strings/tokens are

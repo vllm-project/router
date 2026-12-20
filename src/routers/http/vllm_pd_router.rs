@@ -3146,7 +3146,8 @@ impl VllmPDRouter {
                     return fail(response, false);
                 }
                 // D's stream can fail after it opened, while P is still
-                // running. Its error frame is already queued in `response`.
+                // running. The failure signal can precede the error frame
+                // when the response queue is full.
                 let decode_failed = async {
                     match decode_failed {
                         Some(failed) => failed.await,

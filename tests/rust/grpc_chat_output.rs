@@ -825,6 +825,19 @@ async fn constrained_chat_rejects_unversioned_worker_before_generation() {
 
 #[tokio::test]
 async fn auto_tools_compose_the_answer_in_one_wire_constraint() {
+    // Tool parameters have their own JSON schema. Look for the answer
+    // constraint itself, independent of the parser's surrounding wrappers.
+    fn contains_constraint(node: &Value, key: &str, expected: &Value) -> bool {
+        match node {
+            Value::Object(map) => {
+                map.get(key) == Some(expected)
+                    || map.values().any(|v| contains_constraint(v, key, expected))
+            }
+            Value::Array(items) => items.iter().any(|v| contains_constraint(v, key, expected)),
+            _ => false,
+        }
+    }
+
     let model = model();
     let frontend = EngineFrontend::new();
     use vllm_router_rs::backend::pb::decoding_parameters::StructuredOutput;
@@ -833,23 +846,25 @@ async fn auto_tools_compose_the_answer_in_one_wire_constraint() {
         ..Default::default()
     })
     .await;
-    for (field, answer, marker) in [
+    let schema = json!({"type":"object","properties":{"city_name":{"type":"string"}}});
+    for (field, answer, key, expected) in [
         (
             "response_format",
             json!({"type":"json_object"}),
             "json_schema",
+            json!({"type":"object"}),
         ),
         (
             "response_format",
-            json!({"type":"json_schema","json_schema":{"name":"answer","schema":{
-                "type":"object","properties":{"city_name":{"type":"string"}}
-            }}}),
-            "city_name",
+            json!({"type":"json_schema","json_schema":{"name":"answer","schema":schema}}),
+            "json_schema",
+            schema,
         ),
         (
             "structured_outputs",
             json!({"regex":"answer[0-9]+"}),
-            "answer[0-9]+",
+            "pattern",
+            json!("answer[0-9]+"),
         ),
     ] {
         let mut value = serde_json::to_value(request(&model, false)).unwrap();
@@ -877,7 +892,9 @@ async fn auto_tools_compose_the_answer_in_one_wire_constraint() {
             else {
                 panic!("expected one composed structural tag on the worker request");
             };
-            assert!(tag.contains(marker) && tag.contains("tool_call"), "{tag}");
+            let grammar: Value = serde_json::from_str(tag).unwrap();
+            assert!(contains_constraint(&grammar, key, &expected), "{tag}");
+            assert!(tag.contains("tool_call"), "{tag}");
         }
     }
     let mut conflict = request(&model, false);
