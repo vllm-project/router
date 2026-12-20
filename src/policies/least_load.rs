@@ -111,35 +111,6 @@ mod tests {
     }
 
     #[test]
-    fn records_the_selected_worker_slot() {
-        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-        let handle = recorder.handle();
-        let _recorder = metrics::set_default_local_recorder(&recorder);
-        let registry = crate::core::WorkerRegistry::new();
-        let workers = workers(&[3, 1]);
-        for worker in &workers {
-            registry.register(worker.clone());
-        }
-
-        assert_eq!(
-            LeastLoadPolicy::new().select_worker(&workers, None),
-            Some(1)
-        );
-        let scrape = handle.render();
-        let samples: Vec<_> = scrape
-            .lines()
-            .filter(|line| {
-                line.starts_with("vllm_router_processed_requests_total{")
-                    || line.starts_with("vllm_router_policy_decisions_total{")
-            })
-            .collect();
-        assert_eq!(samples.len(), 2);
-        assert!(samples.contains(&r#"vllm_router_processed_requests_total{worker="1"} 1"#));
-        assert!(samples
-            .contains(&r#"vllm_router_policy_decisions_total{policy="least_load",worker="1"} 1"#));
-    }
-
-    #[test]
     fn ties_spread_and_never_pick_a_busier_worker() {
         let policy = LeastLoadPolicy::new();
         let workers = workers(&[1, 0, 0, 0]);

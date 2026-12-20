@@ -104,6 +104,14 @@ pub fn init_metrics() {
         "Total number of circuit breaker outcomes by worker and outcome type (success/failure)"
     );
 
+    describe_counter!(
+        "vllm_router_worker_canary_total",
+        "One-token generation checks of idle HTTP workers by result"
+    );
+    describe_gauge!(
+        "vllm_router_worker_idle_seconds",
+        "Longest Router-observed idle duration among workers eligible for generation checks, in seconds"
+    );
     // Worker metrics
     describe_gauge!(
         "vllm_router_active_workers",
@@ -135,6 +143,27 @@ pub fn init_metrics() {
         "vllm_router_kv_placement_lookups_total",
         "KV-aware placement lookups and reasons for skipping them"
     );
+    describe_counter!(
+        "vllm_router_kv_events_total",
+        "Indexed KV events by event type and admission outcome"
+    );
+    describe_counter!(
+        "vllm_router_kv_batch_rejections_total",
+        "KV batches rejected before event admission by reason"
+    );
+    describe_counter!(
+        "vllm_router_kv_index_requests_total",
+        "Completed index lookups by result, counting a shared miss once"
+    );
+    describe_histogram!(
+        "vllm_router_kv_index_request_duration_seconds",
+        "Time spent on completed placement lookups or shared prefix probes that require per-rank lookups, in seconds"
+    );
+    describe_counter!(
+        "vllm_router_kv_event_warnings_total",
+        "KV event ingestion warnings by bounded kind"
+    );
+    describe_gauge!("vllm_router_kv_source_last_event_age_seconds", "Seconds since Router read the last matching live KV frame, or since the subscriber started; NaN for inactive slots");
     describe_counter!(
         "vllm_router_kv_source_recovery_events_total",
         "KV event source recovery events by mode and reason"
@@ -734,6 +763,32 @@ impl RouterMetrics {
         kv_placement_lookup_counter(result).increment(1);
     }
 
+    /// Record one executed index lookup. Request-local memo hits reuse its result.
+    /// A shared probe that settles a miss counts once, regardless of rank count.
+    pub(crate) fn record_kv_index_lookup(hit: bool, duration: Duration) {
+        let result = if hit { "hit" } else { "miss" };
+        counter!("vllm_router_kv_index_requests_total", "result" => result).increment(1);
+        Self::record_kv_index_duration("lookup", duration);
+    }
+
+    pub(crate) fn record_kv_index_duration(op: &'static str, duration: Duration) {
+        histogram!("vllm_router_kv_index_request_duration_seconds", "op" => op)
+            .record(duration.as_secs_f64());
+    }
+
+    pub(crate) fn record_kv_event_warning(kind: &'static str, count: u64) {
+        counter!("vllm_router_kv_event_warnings_total", "kind" => kind).increment(count);
+    }
+
+    pub(crate) fn record_kv_batch_rejection(reason: &'static str) {
+        counter!("vllm_router_kv_batch_rejections_total", "reason" => reason).increment(1);
+    }
+
+    pub(crate) fn record_kv_events(event_type: &'static str, status: &'static str, count: u64) {
+        counter!("vllm_router_kv_events_total", "event_type" => event_type, "status" => status)
+            .increment(count);
+    }
+
     pub(crate) fn record_kv_source_recovery(strict: bool, reason: &'static str) {
         counter!("vllm_router_kv_source_recovery_events_total",
             "mode" => if strict { "strict" } else { "compatible" },
@@ -836,9 +891,9 @@ impl RouterMetrics {
         gauge!("vllm_router_active_workers").set(count as f64);
     }
 
-    pub fn set_worker_health(worker: &str, healthy: bool) {
+    pub fn set_worker_health(worker_url: &str, healthy: bool) {
         gauge!("vllm_router_worker_health",
-            "worker" => worker.to_string()
+            "worker" => worker_url.to_string()
         )
         .set(if healthy { 1.0 } else { 0.0 });
     }
@@ -886,10 +941,10 @@ impl RouterMetrics {
     }
 
     /// Count a decision using the literal `worker` label (see [`Self::worker_load_key`]).
-    pub fn record_policy_decision(policy: &str, label: &str) {
+    pub fn record_policy_decision(policy: &str, worker: &str) {
         counter!("vllm_router_policy_decisions_total",
-            "policy" => policy.to_owned(),
-            "worker" => label.to_owned()
+            "policy" => policy.to_string(),
+            "worker" => worker.to_string()
         )
         .increment(1);
     }
@@ -1929,10 +1984,10 @@ mod tests {
 
         RouterMetrics::set_active_workers(5);
         RouterMetrics::set_worker_health("http://worker1", true);
-        RouterMetrics::set_worker_load("0", 10);
-        RouterMetrics::record_processed_request("0");
+        RouterMetrics::set_worker_load("http://worker1", 10);
+        RouterMetrics::record_processed_request("http://worker1");
 
-        RouterMetrics::record_policy_decision("random", "0");
+        RouterMetrics::record_policy_decision("random", "http://worker1");
         RouterMetrics::record_cache_hit();
         RouterMetrics::record_cache_miss();
         RouterMetrics::set_tree_size("http://worker1", 1000);
@@ -2042,9 +2097,10 @@ mod tests {
         for i in 0..3 {
             let done_clone = done.clone();
             let handle = thread::spawn(move || {
+                let worker = format!("http://worker{}", i);
                 while !done_clone.load(Ordering::Relaxed) {
-                    RouterMetrics::set_worker_load(&i.to_string(), i * 10);
-                    RouterMetrics::record_processed_request(&i.to_string());
+                    RouterMetrics::set_worker_load(&worker, i * 10);
+                    RouterMetrics::record_processed_request(&worker);
                     thread::sleep(Duration::from_millis(1));
                 }
             });
@@ -2068,7 +2124,7 @@ mod tests {
         // Test that empty strings don't cause issues
         RouterMetrics::record_request("");
         RouterMetrics::set_worker_health("", true);
-        RouterMetrics::record_policy_decision("", "unregistered");
+        RouterMetrics::record_policy_decision("", "");
     }
 
     #[test]
@@ -2101,8 +2157,8 @@ mod tests {
         RouterMetrics::set_active_workers(0);
         RouterMetrics::set_active_workers(usize::MAX);
 
-        RouterMetrics::set_worker_load("0", 0);
-        RouterMetrics::set_worker_load("0", usize::MAX);
+        RouterMetrics::set_worker_load("worker", 0);
+        RouterMetrics::set_worker_load("worker", usize::MAX);
 
         RouterMetrics::record_request_duration("route", Duration::from_nanos(1));
         // 24 hours

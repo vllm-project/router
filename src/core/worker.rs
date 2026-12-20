@@ -1,3 +1,4 @@
+use super::worker_canary::CanaryState;
 use super::{CircuitBreaker, CircuitBreakerConfig, WorkerError, WorkerResult};
 use crate::config::WorkerMetricLabel;
 use crate::metrics::RouterMetrics;
@@ -25,7 +26,13 @@ pub(crate) fn worker_get(
     url: &str,
     api_key: Option<&str>,
 ) -> reqwest::RequestBuilder {
-    let request = client.get(url);
+    worker_http_auth(client.get(url), api_key)
+}
+
+fn worker_http_auth(
+    request: reqwest::RequestBuilder,
+    api_key: Option<&str>,
+) -> reqwest::RequestBuilder {
     match api_key {
         Some(key) => request.bearer_auth(key),
         None => request,
@@ -49,6 +56,18 @@ pub trait Worker: Send + Sync + fmt::Debug {
 
     /// Set the worker's health status
     fn set_healthy(&self, healthy: bool);
+
+    #[doc(hidden)]
+    fn canary_state(&self) -> Option<&CanaryState> {
+        None
+    }
+
+    /// Attach credentials bound to this registration. The caller constructs
+    /// an unauthenticated request to this worker's HTTP endpoint.
+    #[doc(hidden)]
+    fn authorize_http_probe(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        request
+    }
 
     /// Perform an async health check on the worker
     async fn check_health_async(&self) -> WorkerResult<()>;
@@ -373,15 +392,12 @@ fn with_load_label(
     record(MetricTarget::Unbound);
 }
 
-pub(super) fn publish_worker_status(worker: &dyn Worker) {
-    with_metric_label(worker, |label| {
+// A clone with an independent breaker can still share the health flag.
+pub(super) fn publish_worker_health(worker: &dyn Worker) {
+    with_load_label(worker, None, |label| {
         if let MetricTarget::Active(label) = label {
             let _status = worker.load_state().map(|load| load.status.lock());
             RouterMetrics::set_worker_health(label, worker.is_healthy());
-            RouterMetrics::set_cb_state(
-                label,
-                worker.circuit_breaker().observed_state().metric_code(),
-            );
         }
     });
 }
@@ -490,6 +506,8 @@ impl WorkerLoad {
             active.total += self.current();
             gauge.publish_load(active);
         }
+        // Publish before this generation can receive its first outcome.
+        RouterMetrics::set_cb_state(&gauge.label, breaker.observed_state().metric_code());
         *generation += 1;
         // A clone can share load and health but have a separately configured breaker.
         *attached = Some(Arc::new(WorkerMetricBinding {
@@ -500,19 +518,20 @@ impl WorkerLoad {
     }
 
     pub(crate) fn track_running_requests(&self) {
-        if let Some(binding) = self.gauge.lock().as_ref() {
-            let generation = binding.gauge.generation.read();
-            // A same-URL handoff can happen after reservation but before the
-            // HTTP guard starts tracking. The old load still contributes.
-            if *generation != binding.generation && self.current() == 0 {
-                return;
-            }
-            if let Some(active) = binding.gauge.state.lock().as_mut() {
-                if !active.reports_running {
-                    active.reports_running = true;
-                    RouterMetrics::set_running_requests(&binding.gauge.label, active.total);
-                }
-            }
+        let attached = self.gauge.lock();
+        let Some(binding) = attached.as_ref() else {
+            return;
+        };
+        let gauge = &binding.gauge;
+        let generation = gauge.generation.read();
+        // A reservation can outlive a same-URL handoff.
+        if *generation != binding.generation && self.current() == 0 {
+            return;
+        }
+        let mut state = gauge.state.lock();
+        if let Some(active) = state.as_mut().filter(|s| !s.reports_running) {
+            active.reports_running = true;
+            RouterMetrics::set_running_requests(&gauge.label, active.total);
         }
     }
 }
@@ -526,6 +545,7 @@ pub struct BasicWorker {
     load: Arc<WorkerLoad>,
     processed_counter: Arc<AtomicUsize>,
     healthy: Arc<AtomicBool>,
+    canary: CanaryState,
     consecutive_failures: Arc<AtomicUsize>,
     consecutive_successes: Arc<AtomicUsize>,
     circuit_breaker: CircuitBreaker,
@@ -568,6 +588,7 @@ impl BasicWorker {
             load: Arc::default(),
             processed_counter: Arc::new(AtomicUsize::new(0)),
             healthy: Arc::new(AtomicBool::new(true)),
+            canary: CanaryState::default(),
             consecutive_failures: Arc::new(AtomicUsize::new(0)),
             consecutive_successes: Arc::new(AtomicUsize::new(0)),
             circuit_breaker: CircuitBreaker::new(),
@@ -599,7 +620,7 @@ impl BasicWorker {
         self
     }
 
-    /// Set the API key sent as a bearer token on this worker's HTTP health checks.
+    /// Bind a bearer credential to this worker's HTTP health and generation probes.
     pub fn with_worker_api_key(mut self, api_key: Option<Arc<str>>) -> Self {
         self.api_key = api_key;
         self
@@ -647,18 +668,22 @@ impl Worker for BasicWorker {
     }
 
     fn is_healthy(&self) -> bool {
-        self.healthy.load(Ordering::Acquire)
+        self.healthy.load(Ordering::Acquire) && self.canary.healthy()
     }
 
     fn set_healthy(&self, healthy: bool) {
-        self.healthy.store(healthy, Ordering::Release);
-        // Health is shared even when a clone installs a different breaker.
-        with_load_label(self, None, |label| {
-            if let MetricTarget::Active(label) = label {
-                let _status = self.load.status.lock();
-                RouterMetrics::set_worker_health(label, self.is_healthy());
-            }
+        self.canary.update_passive_health(|| {
+            self.healthy.store(healthy, Ordering::Release);
+            publish_worker_health(self);
         });
+    }
+
+    fn canary_state(&self) -> Option<&CanaryState> {
+        Some(&self.canary)
+    }
+
+    fn authorize_http_probe(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        worker_http_auth(request, self.api_key.as_deref())
     }
 
     async fn check_health_async(&self) -> WorkerResult<()> {
@@ -672,7 +697,8 @@ impl Worker for BasicWorker {
                 let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
 
                 // Use the shared client with a custom timeout for this request
-                match worker_get(&WORKER_CLIENT, &health_url, self.api_key.as_deref())
+                match self
+                    .authorize_http_probe(WORKER_CLIENT.get(&health_url))
                     .timeout(timeout)
                     .send()
                     .await
@@ -695,7 +721,7 @@ impl Worker for BasicWorker {
                 let successes = self.consecutive_successes.fetch_add(1, Ordering::AcqRel) + 1;
 
                 // Mark healthy if we've reached the success threshold
-                if !self.is_healthy()
+                if !self.healthy.load(Ordering::Acquire)
                     && successes >= self.metadata.health_config.success_threshold as usize
                 {
                     self.set_healthy(true);
@@ -709,7 +735,7 @@ impl Worker for BasicWorker {
                 let failures = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
 
                 // Mark unhealthy if we've reached the failure threshold
-                if self.is_healthy()
+                if self.healthy.load(Ordering::Acquire)
                     && failures >= self.metadata.health_config.failure_threshold as usize
                 {
                     // Logged once per transition; a rejected key shows as 401.
@@ -812,7 +838,7 @@ impl DPAwareWorker {
         self
     }
 
-    /// Set the API key sent as a bearer token on this worker's HTTP health checks.
+    /// Bind a bearer credential to this worker's HTTP health and generation probes.
     pub fn with_worker_api_key(mut self, api_key: Option<Arc<str>>) -> Self {
         self.base_worker = self.base_worker.with_worker_api_key(api_key);
         self
@@ -846,6 +872,14 @@ impl Worker for DPAwareWorker {
 
     fn set_healthy(&self, healthy: bool) {
         self.base_worker.set_healthy(healthy);
+    }
+
+    fn canary_state(&self) -> Option<&CanaryState> {
+        self.base_worker.canary_state()
+    }
+
+    fn authorize_http_probe(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        self.base_worker.authorize_http_probe(request)
     }
 
     async fn check_health_async(&self) -> WorkerResult<()> {
@@ -1006,12 +1040,21 @@ impl WorkerFactory {
         labels: std::collections::HashMap<String, String>,
         circuit_breaker_config: CircuitBreakerConfig,
     ) -> Box<dyn Worker> {
-        let mut worker = BasicWorker::new(url.clone(), WorkerType::Regular)
+        Self::create_regular_with_labels_and_dp_size(url, labels, circuit_breaker_config, 1)
+    }
+
+    pub(crate) fn create_regular_with_labels_and_dp_size(
+        url: String,
+        labels: std::collections::HashMap<String, String>,
+        circuit_breaker_config: CircuitBreakerConfig,
+        dp_size: usize,
+    ) -> Box<dyn Worker> {
+        let mut worker = BasicWorker::new(url, WorkerType::Regular)
+            .with_labels(labels)
             .with_circuit_breaker_config(circuit_breaker_config);
-
-        // Add labels to metadata
-        worker.metadata.labels = labels;
-
+        if dp_size > 1 {
+            worker = worker.with_dp_size(dp_size);
+        }
         Box::new(worker)
     }
 

@@ -3,6 +3,7 @@
 //! Provides centralized registry for workers with model-based indexing
 
 use super::worker::WorkerLoadGauge;
+use super::worker_canary::RetiredTraffic;
 use crate::config::WorkerMetricLabel;
 use crate::core::{ConnectionMode, Worker, WorkerType};
 use dashmap::DashMap;
@@ -95,6 +96,7 @@ pub struct WorkerRegistry {
 
     /// Monotonic topology and availability revision for read-side caches.
     revision: Arc<AtomicU64>,
+    canary: parking_lot::Mutex<Option<RetiredTraffic>>,
 
     /// Serialize ownership transfers, including concurrent first registration
     /// and removal/re-registration of the same URL. Load transitions never take it.
@@ -128,6 +130,7 @@ impl WorkerRegistry {
             registration_order: Arc::new(RwLock::new(Vec::new())),
             url_to_id: Arc::new(DashMap::new()),
             revision: Arc::new(AtomicU64::new(0)),
+            canary: parking_lot::Mutex::new(None),
             mutation_lock: parking_lot::Mutex::new(WorkerLoadSlots {
                 label,
                 ..Default::default()
@@ -179,7 +182,24 @@ impl WorkerRegistry {
             }
         }
 
-        self.publish_worker(&worker_id, &worker, previous.as_deref());
+        {
+            // Keep publication and the canary lifecycle ordered with canary
+            // startup/shutdown, without holding this lock during load handoff.
+            let mut canary = self.canary.lock();
+            let replaced = previous
+                .as_ref()
+                .filter(|old| !Arc::ptr_eq(old, &worker))
+                .map(Arc::as_ref);
+            if let Some(retired) = canary.as_mut() {
+                // Attach traffic accounting before this worker is visible to
+                // new requests. Probe evidence stays registration-scoped.
+                retired.enable(worker.as_ref(), replaced);
+            }
+            self.publish_worker(&worker_id, &worker, previous.as_deref());
+            if let Some(old) = replaced {
+                super::worker_canary::retire_replaced(old, worker.as_ref());
+            }
+        }
         self.url_to_id
             .insert(worker.url().to_string(), worker_id.clone());
 
@@ -198,7 +218,7 @@ impl WorkerRegistry {
         }
 
         // Publish the initial state even if no health transition occurs.
-        super::worker::publish_worker_status(worker.as_ref());
+        super::worker::publish_worker_health(worker.as_ref());
 
         self.notify_worker_state_change();
 
@@ -282,6 +302,11 @@ impl WorkerRegistry {
                 model_workers.retain(|old| old.url() != worker.url());
             }
         }
+        if let Some(retired) = self.canary.lock().as_mut() {
+            retired.retire(worker.as_ref());
+        } else if let Some(state) = worker.canary_state() {
+            state.retire();
+        }
         slots.remove(worker.url());
         self.url_to_id.remove(worker.url());
         self.remove_type_index(worker_id, &worker.worker_type());
@@ -311,15 +336,15 @@ impl WorkerRegistry {
     /// mapping for future writes. Prefer the Worker methods for decisions and outcomes.
     pub fn list_with_load_slots(&self) -> (Vec<String>, HashMap<String, usize>) {
         let slots = self.mutation_lock.lock();
-        let urls = self.get_all_urls();
-        if slots.label == WorkerMetricLabel::Url {
-            return (urls, HashMap::new());
-        }
-        let mapping = urls
-            .iter()
-            .filter_map(|url| slots.by_url.get(url).map(|gauge| (url.clone(), gauge.slot)))
-            .collect();
-        (urls, mapping)
+        let mapping = match slots.label {
+            WorkerMetricLabel::Slot => slots
+                .by_url
+                .iter()
+                .map(|(url, gauge)| (url.clone(), gauge.slot))
+                .collect(),
+            WorkerMetricLabel::Url => HashMap::new(),
+        };
+        (self.get_all_urls(), mapping)
     }
 
     /// Get a worker by ID
@@ -528,6 +553,52 @@ impl WorkerRegistry {
         }
     }
 
+    pub(crate) fn enable_canary(&self) -> bool {
+        let mut canary = self.canary.lock();
+        if canary.is_some() {
+            return false;
+        }
+        let mut retired = RetiredTraffic::default();
+        for entry in self.workers.iter() {
+            retired.enable(entry.value().as_ref(), None);
+        }
+        *canary = Some(retired);
+        true
+    }
+
+    pub(crate) fn prune_retired_canary_traffic(&self) {
+        if let Some(retired) = self.canary.lock().as_mut() {
+            retired.prune();
+        }
+    }
+
+    pub(crate) fn disable_canary(&self) {
+        let mut canary = self.canary.lock();
+        *canary = None;
+        for entry in self.workers.iter() {
+            let worker = entry.value();
+            if let Some(state) = worker.canary_state() {
+                let was = worker.is_healthy();
+                state.retire();
+                if worker.is_healthy() != was {
+                    super::worker::publish_worker_health(worker.as_ref());
+                    self.notify_worker_state_change();
+                }
+            }
+        }
+    }
+
+    /// Fence verdict publication against removal and same-URL replacement.
+    pub(crate) fn with_registered_worker<T>(
+        &self,
+        id: &WorkerId,
+        expected: &Arc<dyn Worker>,
+        inspect: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let worker = self.workers.get(id)?;
+        Arc::ptr_eq(worker.value(), expected).then(inspect)
+    }
+
     /// Start a health checker for all workers in the registry
     /// This should be called once after the registry is populated with workers
     pub fn start_health_checker(&self, check_interval_secs: u64) -> crate::core::HealthChecker {
@@ -676,51 +747,57 @@ mod tests {
         );
     }
 
+    fn assert_samples(handle: &metrics_exporter_prometheus::PrometheusHandle, samples: &[&str]) {
+        let scrape = handle.render();
+        for sample in samples {
+            assert!(
+                scrape.lines().any(|s| s == *sample),
+                "missing {sample} in {scrape}"
+            );
+        }
+    }
+
     #[test]
     fn worker_load_series_stay_bounded_when_registered_urls_change() {
-        const ACTIVE: usize = 8;
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _guard = metrics::set_default_local_recorder(&recorder);
         let registry = WorkerRegistry::new();
         let register = |n| {
             registry.register(Arc::new(BasicWorker::new(
-                format!("http://worker-{n}:8000"),
+                format!("http://worker-{n}"),
                 WorkerType::Regular,
             )))
         };
-        let mut current: Vec<_> = (0..ACTIVE).map(register).collect();
-        let series = || {
-            handle
-                .render()
-                .lines()
-                .filter(|line| line.starts_with("vllm_router_worker_load{"))
-                .count()
-        };
-        let initial = series();
-        assert_eq!(initial, ACTIVE);
-        for i in 0..8 * ACTIVE {
-            let slot = &mut current[i % ACTIVE];
-            registry.remove(slot).unwrap();
-            *slot = register(ACTIVE + i);
+        let mut ids: Vec<_> = (0..8).map(register).collect();
+        for i in 0..64 {
+            let id = &mut ids[i % 8];
+            registry.remove(id).unwrap();
+            *id = register(8 + i);
         }
         let (urls, slots) = registry.list_with_load_slots();
-        assert_eq!(urls.len(), ACTIVE);
-        assert_eq!(slots.len(), ACTIVE);
-        for (slot, id) in current.iter().enumerate() {
-            assert_eq!(slots.get(registry.get(id).unwrap().url()), Some(&slot));
+        assert_eq!(urls.len(), 8);
+        for (slot, id) in ids.iter().enumerate() {
+            assert_eq!(slots[registry.get(id).unwrap().url()], slot);
         }
-        // Free several non-adjacent slots before registering in a new order.
+        // Free several non-adjacent slots before registering in a different order.
         for i in [1, 5, 3] {
-            registry.remove(&current[i]).unwrap();
+            registry.remove(&ids[i]).unwrap();
         }
         for i in [5, 3, 1] {
-            current[i] = register(9 * ACTIVE + i);
+            register(72 + i);
         }
         let mut assigned: Vec<_> = registry.list_with_load_slots().1.into_values().collect();
         assigned.sort_unstable();
-        assert_eq!(assigned, (0..ACTIVE).collect::<Vec<_>>());
-        assert_eq!(series(), initial, "replacing workers grew the load series");
+        assert_eq!(assigned, (0..8).collect::<Vec<_>>());
+        assert_eq!(
+            handle
+                .render()
+                .lines()
+                .filter(|l| l.starts_with("vllm_router_worker_load{"))
+                .count(),
+            8
+        );
     }
 
     #[test]
@@ -883,15 +960,16 @@ mod tests {
             worker.record_processed_policy_decision("round_robin");
             worker.record_outcome(true);
 
-            let metrics = handle.render();
-            for sample in [
-                r#"vllm_router_processed_requests_total{worker="unregistered"} 1"#,
-                r#"vllm_router_policy_decisions_total{policy="round_robin",worker="unregistered"} 1"#,
-                r#"vllm_router_cb_outcomes_total{worker="unregistered",outcome="success"} 1"#,
-                "vllm_router_unbound_worker_events_total 2",
-            ] {
-                assert!(metrics.lines().any(|line| line == sample), "{metrics}");
-            }
+            assert_samples(
+                &handle,
+                &[
+                    r#"vllm_router_processed_requests_total{worker="unregistered"} 1"#,
+                    r#"vllm_router_policy_decisions_total{policy="round_robin",worker="unregistered"} 1"#,
+                    r#"vllm_router_cb_outcomes_total{worker="unregistered",outcome="success"} 1"#,
+                    "vllm_router_unbound_worker_events_total 2",
+                ],
+            );
+            let scrape = handle.render();
             for gauge in [
                 "worker_load",
                 "running_requests",
@@ -899,8 +977,8 @@ mod tests {
                 "cb_state",
             ] {
                 assert!(
-                    !metrics.contains(&format!("vllm_router_{gauge}{{")),
-                    "{metrics}"
+                    !scrape.contains(&format!("vllm_router_{gauge}{{")),
+                    "{scrape}"
                 );
             }
         }
@@ -976,14 +1054,13 @@ mod tests {
         );
         registry.register(current.clone());
         old.record_outcome(false);
-        let scrape = handle.render();
-        assert!(
-            scrape.contains(r#"vllm_router_cb_state{worker="0"} 0"#),
-            "{scrape}"
+        assert_samples(
+            &handle,
+            &[
+                r#"vllm_router_cb_state{worker="0"} 0"#,
+                r#"vllm_router_cb_outcomes_total{worker="unregistered",outcome="failure"} 1"#,
+            ],
         );
-        assert!(scrape.contains(
-            r#"vllm_router_cb_outcomes_total{worker="unregistered",outcome="failure"} 1"#
-        ));
         assert_eq!(current.load(), 1);
         assert_load_sample(&handle, 1);
         old.decrement_load();
@@ -1009,20 +1086,17 @@ mod tests {
         next.register(worker("http://new"));
         old.increment_load();
         old.set_healthy(false);
-        let scrape = handle.render();
-        for sample in [
-            r#"vllm_router_worker_load{worker="0"} 0"#,
-            r#"vllm_router_worker_health{worker="0"} 1"#,
-            r#"vllm_router_worker_load{worker="1"} 0"#,
-            r#"vllm_router_running_requests{worker="1"} 0"#,
-            r#"vllm_router_worker_health{worker="1"} NaN"#,
-            r#"vllm_router_cb_state{worker="1"} NaN"#,
-        ] {
-            assert!(
-                scrape.lines().any(|line| line == sample),
-                "missing {sample} in {scrape}"
-            );
-        }
+        assert_samples(
+            &handle,
+            &[
+                r#"vllm_router_worker_load{worker="0"} 0"#,
+                r#"vllm_router_worker_health{worker="0"} 1"#,
+                r#"vllm_router_worker_load{worker="1"} 0"#,
+                r#"vllm_router_running_requests{worker="1"} 0"#,
+                r#"vllm_router_worker_health{worker="1"} NaN"#,
+                r#"vllm_router_cb_state{worker="1"} NaN"#,
+            ],
+        );
     }
 
     #[test]
@@ -1041,15 +1115,7 @@ mod tests {
                 ),
             )
         };
-        let check = |samples: &[&str]| {
-            let scrape = handle.render();
-            for sample in samples {
-                assert!(
-                    scrape.lines().any(|s| s == *sample),
-                    "missing {sample} in {scrape}"
-                );
-            }
-        };
+        let check = |samples: &[&str]| assert_samples(&handle, samples);
         let old = worker("http://first");
         registry.register(old.clone());
         old.increment_load();
@@ -1100,40 +1166,46 @@ mod tests {
 
     #[test]
     fn policy_decisions_reuse_slots_across_worker_churn() {
-        use crate::policies::{LoadBalancingPolicy, PowerOfTwoPolicy, RoundRobinPolicy};
+        use crate::policies::{
+            LeastLoadPolicy, LoadBalancingPolicy, PowerOfTwoPolicy, RoundRobinPolicy,
+        };
 
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
         let registry = WorkerRegistry::new();
-        let policy = PowerOfTwoPolicy::new();
+        let power = PowerOfTwoPolicy::new();
         let round_robin = RoundRobinPolicy::new();
-        let workers: Vec<Arc<dyn Worker>> = (0..32)
-            .map(|i| {
-                Arc::new(BasicWorker::new(
-                    format!("http://worker-{i}"),
-                    WorkerType::Regular,
-                )) as Arc<dyn Worker>
-            })
-            .collect();
-        for worker in &workers {
-            registry.register(worker.clone());
-            assert_eq!(
-                policy.select_worker(std::slice::from_ref(worker), None),
-                Some(0)
-            );
-            assert_eq!(
-                round_robin.select_worker(std::slice::from_ref(worker), None),
-                Some(0)
-            );
-            registry.remove_by_url(worker.url()).unwrap();
+        let select = |workers: &[Arc<dyn Worker>]| {
+            assert_eq!(power.select_worker(workers, None), Some(0));
+            assert_eq!(round_robin.select_worker(workers, None), Some(0));
+        };
+        let worker = |i| {
+            Arc::new(BasicWorker::new(
+                format!("http://worker-{i}"),
+                WorkerType::Regular,
+            )) as Arc<dyn Worker>
+        };
+        let retired = worker(0);
+        for w in std::iter::once(retired.clone()).chain((1..32).map(worker)) {
+            let id = registry.register(w.clone());
+            select(&[w]);
+            registry.remove(&id).unwrap();
         }
-        // The last worker owns slot 0 again. A choice through a retired
-        // handle must not increase the active registration's counter.
-        registry.register(workers.last().unwrap().clone());
-        assert_eq!(policy.select_worker(&workers[..1], None), Some(0));
-        assert_eq!(round_robin.select_worker(&workers[..1], None), Some(0));
-        assert!(policy.select_worker(&[], None).is_none());
+        // A retired handle must not increment the new owner's counters.
+        let busy = worker(32);
+        registry.register(busy.clone());
+        select(&[retired]);
+        assert!(power.select_worker(&[], None).is_none());
+
+        // Least-load must label the selected worker, even when it is not slot zero.
+        busy.increment_load();
+        let idle = worker(33);
+        registry.register(idle.clone());
+        assert_eq!(
+            LeastLoadPolicy::new().select_worker(&[busy, idle], None),
+            Some(1)
+        );
         let rendered = handle.render();
         let mut series: Vec<_> = rendered
             .lines()
@@ -1146,11 +1218,13 @@ mod tests {
         assert_eq!(
             series,
             [
+                r#"vllm_router_policy_decisions_total{policy="least_load",worker="1"} 1"#,
                 r#"vllm_router_policy_decisions_total{policy="power_of_two",worker="0"} 32"#,
                 r#"vllm_router_policy_decisions_total{policy="power_of_two",worker="unregistered"} 1"#,
                 r#"vllm_router_policy_decisions_total{policy="round_robin",worker="0"} 32"#,
                 r#"vllm_router_policy_decisions_total{policy="round_robin",worker="unregistered"} 1"#,
                 r#"vllm_router_processed_requests_total{worker="0"} 64"#,
+                r#"vllm_router_processed_requests_total{worker="1"} 1"#,
                 r#"vllm_router_processed_requests_total{worker="unregistered"} 2"#,
             ]
         );
