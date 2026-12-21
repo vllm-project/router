@@ -5478,11 +5478,16 @@ mod tests {
     #[tokio::test]
     async fn empty_router_retains_static_mapping_for_future_http_add_worker() {
         for managed in [false, true] {
-            exercise_future_http_worker(managed).await;
+            exercise_future_http_worker(managed, true).await;
         }
     }
 
-    async fn exercise_future_http_worker(managed: bool) {
+    #[tokio::test]
+    async fn failed_rediscovery_must_not_reuse_live_credit_without_history() {
+        exercise_future_http_worker(false, false).await;
+    }
+
+    async fn exercise_future_http_worker(managed: bool, history: bool) {
         use crate::config::{PolicyConfig, RouterConfig};
         use crate::kv_index::source::test_support::{event_payload, full_store, gpu_remove};
         use crate::kv_index::KVEvent;
@@ -5514,7 +5519,7 @@ mod tests {
                 ),
             },
             kv_event_strict_recovery: true,
-            kv_aware_completion_history: true,
+            kv_aware_completion_history: history,
             worker_startup_timeout_secs: 5,
             ..Default::default()
         };
@@ -5551,7 +5556,7 @@ mod tests {
             );
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let router = Arc::new(Router::new(vec![], &ctx).await.unwrap());
-        assert_eq!(router.kv_aware_completion_history, !managed);
+        assert_eq!(router.kv_aware_completion_history, history && !managed);
         let reconcile = router.kv_reconcile_handle.as_ref().unwrap().abort_handle();
         let manager = managed.then(|| {
             let manager = RouterManager::new(
@@ -5601,7 +5606,32 @@ mod tests {
         // was consumed. The extra token leaves a full block eligible to match.
         assert!(provider.matches(&[77; 9], 8, None, 0).is_empty());
 
-        if let Some(manager) = &manager {
+        let prompts = [vec![1; 9]];
+        let remaining = |policy: &Arc<dyn LoadBalancingPolicy>, worker: &dyn Worker| {
+            kv_aware_ops(policy.as_ref())
+                .unwrap()
+                .estimate_prefill_work(
+                    &[(worker, &prompts, true)],
+                    &mut crate::policies::PromptHashes::new(),
+                )[0]
+            .new_prefill_tokens
+        };
+        if !history {
+            let old = router.worker_registry.get_by_url(&worker).unwrap();
+            assert_eq!(remaining(&policy, old.as_ref()), 1);
+            let registration = supervisor.worker_registration_for_worker(&worker).unwrap();
+            let info = registration.info.unwrap();
+            // Keep the publisher alive while replacing only the local Worker.
+            router.worker_registry.remove_by_url(&worker).unwrap();
+            let replacement: Arc<dyn Worker> =
+                Arc::new(BasicWorker::new(worker.clone(), WorkerType::Regular));
+            router.worker_registry.register(replacement.clone());
+            router.register_kv_target(&replacement, None);
+            assert!(!lookup().is_empty());
+            assert_eq!(remaining(&policy, replacement.as_ref()), 9);
+            router.register_kv_target(&replacement, Some(&info));
+            assert_eq!(remaining(&policy, replacement.as_ref()), 1);
+        } else if let Some(manager) = &manager {
             let target = router.available_workers(Some("future-model"));
             let other = router.available_workers(Some("other-model"));
             assert_eq!(target.len(), 1);
@@ -5611,16 +5641,6 @@ mod tests {
             let model = ctx.policy_registry.get_policy_or_default("future-model");
             let default = ctx.policy_registry.get_default_policy();
             assert!(!Arc::ptr_eq(&model, &default));
-            let prompts = [vec![1; 9]];
-            let remaining = |policy: &Arc<dyn LoadBalancingPolicy>, worker: &dyn Worker| {
-                kv_aware_ops(policy.as_ref())
-                    .unwrap()
-                    .estimate_prefill_work(
-                        &[(worker, &prompts, true)],
-                        &mut crate::policies::PromptHashes::new(),
-                    )[0]
-                .new_prefill_tokens
-            };
             for policy in [&model, &default] {
                 assert_eq!(remaining(policy, target[0].as_ref()), 1);
                 assert_eq!(remaining(policy, other[0].as_ref()), 9);
