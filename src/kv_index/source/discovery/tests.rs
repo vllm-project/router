@@ -3157,43 +3157,75 @@ fn placement_evidence_comes_from_the_accepted_retry() {
     // Revoking the layout must fence a local miss even without a stream change.
     {
         use crate::kv_index::routing_provider::{PlacementEvidence, PlacementPinError};
+        let mut host = full_store(&[77; 32], 16, None);
+        host.medium = Some("CPU".into());
+        source
+            .apply_batch(2, &event_batch(vec![KVEvent::BlockStored(host)]))
+            .unwrap();
         let mut cache = RequestHashCache::for_single_target();
         cache.placement = Some(Vec::new());
         cache.track_misses = true;
-        cache.pin_miss_layout = true;
+        cache.pin_history_layout = true;
         lifecycle.match_rank(&source, &mut cache, |cache| {
             source.lookup_placement(&[99; 33], 16, None, 0, cache)
         });
         let proofs = cache.placement.unwrap();
         assert_eq!(proofs.len(), 1);
         assert!(!proofs[0].is_pool());
-        assert!(PlacementEvidence::try_pin_all(proofs.iter()).is_ok());
-        // A later successful probe cannot extend the deadline of a captured miss.
+        assert!(PlacementEvidence::try_pin_history(proofs.iter()).is_ok());
+        // A later successful probe cannot extend the deadline of a captured layout.
         let past = Instant::now() - Duration::from_secs(6);
         lifecycle.state.lock().verified_at = past;
-        let mut delayed = RequestHashCache::for_single_target();
-        delayed.placement = Some(Vec::new());
-        delayed.track_misses = true;
-        delayed.pin_miss_layout = true;
-        let (miss, grant) = lifecycle
-            .read_rank(
-                &source,
-                None,
-                || past,
-                RankRead::TrackedMiss,
-                || source.lookup_placement(&[99; 33], 16, None, 0, &mut delayed),
-            )
-            .unwrap();
-        miss.publish(&source, &mut delayed, grant);
-        lifecycle.state.lock().verified_at = Instant::now();
-        assert!(matches!(
-            PlacementEvidence::try_pin_all(delayed.placement.as_ref().unwrap().iter()),
-            Err(PlacementPinError::Revoked)
-        ));
-        lifecycle.state.lock().verified_at = past;
+        for token in [99, 77] {
+            let ids = [token; 33];
+            let mut delayed = RequestHashCache::for_single_target();
+            delayed.placement = Some(Vec::new());
+            delayed.track_misses = true;
+            delayed.pin_history_layout = true;
+            let (hit, grant) = lifecycle
+                .read_rank(
+                    &source,
+                    None,
+                    || past,
+                    RankRead::History,
+                    || source.lookup_placement(&ids, 16, None, 0, &mut delayed),
+                )
+                .unwrap();
+            let hits = hit.publish(&source, &mut delayed, grant);
+            if token == 77 {
+                use crate::policies::{cost_components, CandidateView, CostParams};
+                assert_eq!(hits[0].tier, crate::kv_index::StorageTier::HostPinned);
+                assert_eq!(hits[0].segments, [(0, 2)]);
+                let mut params = CostParams::default();
+                params.transfer_credits.host_pinned = 0.0;
+                let candidate = CandidateView {
+                    target: &source.target,
+                    matches: &hits,
+                    load: Default::default(),
+                    input_tokens: ids.len(),
+                    prefill_tokens: None,
+                };
+                assert_eq!(cost_components(&candidate, &params).ptoken, 33);
+            } else {
+                assert!(hits.is_empty());
+            }
+            lifecycle.state.lock().verified_at = Instant::now();
+            let evidence = delayed.placement.as_ref().unwrap();
+            assert_eq!(evidence.len(), 1);
+            // The stream is still current. Only the advisory tie-break lost permission.
+            assert!(PlacementEvidence::try_pin_all(evidence.iter()).is_ok());
+            assert!(
+                matches!(
+                    PlacementEvidence::try_pin_history(evidence.iter()),
+                    Err(PlacementPinError::Revoked)
+                ),
+                "expired local layout: {token}"
+            );
+            lifecycle.state.lock().verified_at = past;
+        }
         assert!(lifecycle.expire_if_needed());
         assert!(matches!(
-            PlacementEvidence::try_pin_all(proofs.iter()),
+            PlacementEvidence::try_pin_history(proofs.iter()),
             Err(PlacementPinError::Revoked)
         ));
         assert_eq!(

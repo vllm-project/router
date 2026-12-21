@@ -146,10 +146,10 @@ pub(crate) struct QualifiedKvInput<'a> {
 
 /// Cache and affinity scope of the actual request being selected.
 #[derive(Default)]
-pub struct SelectionIdentity<'a> {
-    pub lora_name: Option<&'a str>,
-    pub cache_salt: Option<&'a str>,
-    pub affinity_key: Option<&'a AffinityKey>,
+pub(crate) struct SelectionIdentity<'a> {
+    pub(crate) lora_name: Option<&'a str>,
+    pub(crate) cache_salt: Option<&'a str>,
+    pub(crate) affinity_key: Option<&'a AffinityKey>,
 }
 
 impl QualifiedKvInput<'_> {
@@ -2597,7 +2597,7 @@ impl KvAwarePolicy {
                         if position != base {
                             // Every feasible worker must have proved zero for its own
                             // prompts. Keep those snapshots valid until commit.
-                            match PlacementEvidence::try_pin_all(
+                            match PlacementEvidence::try_pin_history(
                                 feasible.iter().flat_map(|&i| plan.history_placement(i)),
                             ) {
                                 Ok(pins) => {
@@ -3033,7 +3033,7 @@ impl KvAwarePolicy {
                 PredictionShape::Unavailable
             };
             query_cache.hashes.track_misses = track_single;
-            query_cache.hashes.pin_miss_layout = history_evidence_needed;
+            query_cache.hashes.pin_history_layout = history_evidence_needed;
             if has_tokens {
                 for ids in prompts.iter() {
                     total_input = total_input.saturating_add(ids.len());

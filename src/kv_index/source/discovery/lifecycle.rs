@@ -148,7 +148,7 @@ pub(super) enum SourceAction {
 
 pub(super) enum RankRead {
     Local,
-    TrackedMiss,
+    History,
     WithPool,
 }
 
@@ -223,8 +223,7 @@ impl WorkerLifecycle {
         mut query: impl FnMut() -> Option<T>,
     ) -> Option<(T, Option<WorkerLayoutGrant>)> {
         let allow_cold_local = matches!(access, RankRead::WithPool);
-        let retain_grant =
-            allow_cold_local || (self.layout && matches!(access, RankRead::TrackedMiss));
+        let retain_grant = allow_cold_local || (self.layout && matches!(access, RankRead::History));
         for _ in 0..2 {
             let generation = rank.control.generation();
             let (initial, grant) = {
@@ -273,8 +272,8 @@ impl WorkerLifecycle {
             .layout
             .then(|| *cache.first_trust_check.get_or_insert_with(Instant::now));
         // Only the accepted attempt can publish evidence for the reservation.
-        let access = if cache.pin_miss_layout {
-            RankRead::TrackedMiss
+        let access = if cache.pin_history_layout {
+            RankRead::History
         } else {
             RankRead::Local
         };
@@ -585,7 +584,7 @@ impl TieredMatchProvider for LayoutWorkerProvider {
                 return crate::kv_index::MatchLookup::default();
             };
             let hits = local.map_or_else(Vec::new, |hit| {
-                let local_grant = cache.pin_miss_layout.then(|| grant.clone());
+                let local_grant = cache.pin_history_layout.then(|| grant.clone());
                 hit.publish(index, cache, local_grant)
             });
             return index.append_pool_matches(hits, pool, grant, cache);

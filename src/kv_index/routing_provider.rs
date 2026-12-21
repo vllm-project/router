@@ -186,9 +186,9 @@ impl PlacementMatch {
     ) -> Vec<TierMatch> {
         if let Some(placement) = &mut cache.placement {
             placement.push(PlacementEvidence {
-                // A miss can authorize an advisory override. A Device hit doesn't
-                // depend on the worker's permission to use a shared Store.
-                layout_grant: layout_grant.filter(|_| self.hits.is_empty()),
+                // A nonempty tier match can still carry zero transfer credit.
+                // The policy, not the provider, decides whether this is a tie.
+                layout_grant,
                 ..PlacementEvidence::new(
                     self.snapshot,
                     binding.control.clone(),
@@ -275,16 +275,36 @@ impl PlacementEvidence {
     }
 
     pub(crate) fn is_revoked(&self) -> bool {
+        self.revoked_for(false)
+    }
+
+    // Local pricing and prediction do not depend on a shared Store grant.
+    // History must additionally validate the layout of every feasible rank.
+    fn revoked_for(&self, history: bool) -> bool {
         !self.snapshot.is_current(&self.control, self.lease.as_ref())
-            || self
-                .layout_grant
-                .as_ref()
-                .is_some_and(|grant| !grant.is_current())
+            || (history || self.is_pool())
+                && self
+                    .layout_grant
+                    .as_ref()
+                    .is_some_and(|grant| !grant.is_current())
     }
 
     /// Try the source guards without waiting under the policy's selection lock.
     pub(crate) fn try_pin_all<'a>(
         evidence: impl Iterator<Item = &'a Self>,
+    ) -> Result<SmallVec<[SourceReadGuard<'a>; 1]>, PlacementPinError> {
+        Self::pin(evidence, false)
+    }
+
+    pub(crate) fn try_pin_history<'a>(
+        evidence: impl Iterator<Item = &'a Self>,
+    ) -> Result<SmallVec<[SourceReadGuard<'a>; 1]>, PlacementPinError> {
+        Self::pin(evidence, true)
+    }
+
+    fn pin<'a>(
+        evidence: impl Iterator<Item = &'a Self>,
+        history: bool,
     ) -> Result<SmallVec<[SourceReadGuard<'a>; 1]>, PlacementPinError> {
         let mut pins = SmallVec::new();
         for proof in evidence {
@@ -293,7 +313,7 @@ impl PlacementEvidence {
                 .version
                 .try_read()
                 .ok_or(PlacementPinError::Busy)?;
-            if proof.is_revoked() {
+            if proof.revoked_for(history) {
                 return Err(PlacementPinError::Revoked);
             }
             pins.push(guard);
@@ -451,7 +471,7 @@ pub struct RequestHashCache<'a> {
     pub(crate) allow_pool: bool,
     pub(crate) track_misses: bool,
     /// Retain the accepted layout deadline for a zero-credit history decision.
-    pub(crate) pin_miss_layout: bool,
+    pub(crate) pin_history_layout: bool,
     /// Lower bound used only for the initial trust check within this routing stage.
     pub(crate) first_trust_check: Option<Instant>,
     /// A single candidate reads its own source snapshot without collecting other ranks.
