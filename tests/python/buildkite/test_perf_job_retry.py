@@ -27,9 +27,15 @@ def jobs(tmp_path):
         source_change=False,
         collection_change=False,
         ready_probe=False,
+        timestamped_results=False,
+        promotion_failure=False,
     ):
         work = tmp_path / f"job-{attempt}"
         work.mkdir()
+        if promotion_failure:
+            existing = work / "tests/python/e2e/results/perf/grpc/run-0/first.json"
+            existing.parent.mkdir(parents=True)
+            existing.write_text('{"current_job": true}', encoding="utf-8")
         (work / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
         # Only the artifact transport is replaced; pytest collects, runs fixtures,
         # classifies real exceptions, persists state and resumes in a fresh cwd.
@@ -40,6 +46,14 @@ def jobs(tmp_path):
                 import shutil
                 from pathlib import Path
                 from tests.python.helpers import perf_job_retry
+
+                original_copy = shutil.copyfile
+                def copyfile(source, destination, *args, **kwargs):
+                    blocked = Path.cwd() / "tests/python/e2e/results/perf/grpc/run-0/second.json"
+                    if os.environ["PROMOTION_FAILURE"] == "1" and Path(destination) == blocked:
+                        raise OSError("publishing restored result failed")
+                    return original_copy(source, destination, *args, **kwargs)
+                shutil.copyfile = copyfile
 
                 def artifact(self, operation, pattern, *args):
                     store = Path(os.environ["ARTIFACT_STORE"])
@@ -80,6 +94,12 @@ def jobs(tmp_path):
 
                 def test_already_passed():
                     record("passed")
+                    if os.environ["TIMESTAMPED_RESULTS"] == "1":
+                        directory = Path("tests/python/e2e/results/perf/grpc") / ("run-" + os.environ["BUILDKITE_RETRY_COUNT"])
+                        directory.mkdir(parents=True, exist_ok=True)
+                        for name in ("first", "second"):
+                            (directory / (name + ".json")).write_text('{"ok": true}')
+                        return
                     path = Path("tests/python/e2e/results/perf/grpc/result.json")
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text('{"first_attempt": true}')
@@ -138,6 +158,8 @@ def jobs(tmp_path):
             ARTIFACT_STORE=str(store),
             EXECUTION_LOG=str(log),
             MODE=mode,
+            TIMESTAMPED_RESULTS=str(int(timestamped_results)),
+            PROMOTION_FAILURE=str(int(promotion_failure)),
         )
         result = subprocess.run(
             [
@@ -287,6 +309,54 @@ def test_unusable_manifest_cannot_skip_tests(jobs, problem):
     assert result.returncode == 0, result.stdout + result.stderr
     assert manifest["retained"] == 0
     assert log.read_text().splitlines().count("passed") == 2
+
+
+@pytest.mark.parametrize("initial_mode,expected", [("threshold", 1), ("pass", 0)])
+@pytest.mark.parametrize("problem", ["missing", "corrupt"])
+def test_missing_result_fallback_preserves_validated_failure_history(
+    jobs, initial_mode, expected, problem
+):
+    run, store, _ = jobs
+    run(0, initial_mode)
+    artifact = store / "tests/python/e2e/results/perf/grpc/result.json"
+    if problem == "missing":
+        artifact.unlink()
+    else:
+        artifact.write_text("invalid JSON", encoding="utf-8")
+    result, manifest, _ = run(1, "skip")
+    assert result.returncode == expected, result.stdout + result.stderr
+    assert manifest["retained"] == 0
+    assert manifest["outcomes"]["test_probe.py::test_candidate"] == (
+        "failed" if initial_mode == "threshold" else "skipped"
+    )
+
+
+def test_partial_result_restore_does_not_publish_stale_json(jobs):
+    run, store, _ = jobs
+    first, initial, _ = run(0, "threshold", timestamped_results=True)
+    assert first.returncode == 42
+    assert len(initial["results"]) == 2
+    (store / initial["results"][1]).unlink()
+    result, manifest, work = run(1, timestamped_results=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert manifest["retained"] == 0
+    assert len(manifest["results"]) == 2
+    assert all("/run-1/" in path for path in manifest["results"])
+    assert not list((work / "tests/python/e2e/results/perf/grpc/run-0").glob("*.json"))
+
+
+def test_restore_publication_failure_rolls_back_current_job_results(jobs):
+    run, _, _ = jobs
+    run(0, "threshold", timestamped_results=True)
+    result, manifest, work = run(1, timestamped_results=True, promotion_failure=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert manifest["retained"] == 0
+    old = work / "tests/python/e2e/results/perf/grpc/run-0"
+    assert json.loads((old / "first.json").read_text(encoding="utf-8")) == {
+        "current_job": True
+    }
+    assert not (old / "second.json").exists()
+    assert len(manifest["results"]) == 3
 
 
 def _steps(items):

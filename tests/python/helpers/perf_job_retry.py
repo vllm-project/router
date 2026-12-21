@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -118,9 +119,13 @@ class _RetrySession:
             or not isinstance(previous.get("results"), list)
         ):
             raise ValueError("retry manifest does not match this pytest session")
+        # Validated outcomes remain authoritative even if result restoration
+        # forces full selection. In particular, a prior failure cannot skip green.
+        self.previous = previous
         # Carry earlier dashboard results into this attempt's artifact upload.
         # Exact paths are restricted to the performance JSON tree; never restore
         # executable files or download artifacts from another step/build.
+        seen = set()
         for path in previous.get("results", []):
             if (
                 not isinstance(path, str)
@@ -128,18 +133,55 @@ class _RetrySession:
                 or not path.startswith(self.results_prefix)
                 or not path.endswith(".json")
                 or "\\" in path
+                or path in seen
             ):
                 raise ValueError("invalid performance result path")
-            self._agent(
-                "download",
-                path,
-                ".",
-                "--step",
-                previous["job_id"],
-                "--build",
-                self.identity["BUILDKITE_BUILD_ID"],
-                "--include-retried-jobs",
-            )
+            seen.add(path)
+        with tempfile.TemporaryDirectory(prefix="router-perf-results-") as temporary:
+            staged = Path(temporary)
+            for path in previous["results"]:
+                self._agent(
+                    "download",
+                    path,
+                    temporary,
+                    "--step",
+                    previous["job_id"],
+                    "--build",
+                    self.identity["BUILDKITE_BUILD_ID"],
+                    "--include-retried-jobs",
+                )
+                source = staged / path
+                if (
+                    not source.is_file()
+                    or source.is_symlink()
+                    or not source.resolve().is_relative_to(staged.resolve())
+                ):
+                    raise ValueError("missing or unsafe restored performance result")
+                if not isinstance(json.loads(source.read_text(encoding="utf-8")), dict):
+                    raise ValueError("invalid restored performance result")
+            # Publish only after every download succeeds. Roll back publication
+            # errors as well, preserving any results already present in this job.
+            originals = {}
+            try:
+                for path in previous["results"]:
+                    destination = self.root / path
+                    originals[destination] = (
+                        destination.read_bytes() if destination.exists() else None
+                    )
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(staged / path, destination)
+            except OSError:
+                try:
+                    for destination, content in originals.items():
+                        if content is None:
+                            destination.unlink(missing_ok=True)
+                        else:
+                            destination.write_bytes(content)
+                except OSError as rollback:
+                    raise RuntimeError(
+                        "performance result restoration could not be rolled back"
+                    ) from rollback
+                raise
         return previous
 
     @pytest.hookimpl(trylast=True)
@@ -199,7 +241,14 @@ class _RetrySession:
         elif "skipped" in phases.values():
             # A prior failure must actually pass; a readiness skip or xfail on
             # the next allocation cannot turn a regression into a green job.
-            outcome = "failed" if self.previous else "skipped"
+            previous = (
+                self.previous["outcomes"].get(report.nodeid) if self.previous else None
+            )
+            outcome = (
+                "failed"
+                if previous in {"failed", "regression", "pending"}
+                else "skipped"
+            )
         elif phases.get("call") == "passed":
             outcome = "passed"
         else:

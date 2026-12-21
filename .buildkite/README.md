@@ -302,6 +302,10 @@ Buildkite's normal retry status represents all original scenarios.
 
 If a manifest or required result artifact is unavailable or incompatible, the
 invocation runs its complete selection instead of trusting partial state. A
+validated manifest's outcome history still prevents a previously failed or
+unfinished scenario from becoming green through a skip during that fallback.
+Result downloads are staged and checked before the live results tree changes;
+failed restoration leaves no partial old result copies in the fallback upload. A
 manifest upload error fails the job without requesting an automatic threshold
 retry. Original attempt logs and diagnostics remain on the retried job; artifact
 downloads across attempts need `--include-retried-jobs`. Earlier dashboard JSON
