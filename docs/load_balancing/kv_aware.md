@@ -208,7 +208,9 @@ Rust and Python use the same flags. Omit `--pd-bypass-policy` to keep bypass off
 
 Use a D that reports its own KV sources and `nixl_pull_local_prefill: true`.
 Leave D out of `--pd-kv-events` and `--kv-hybrid-layout`. EPD and IGW are unsupported.
-Bypass probes send `--api-key` only to configured worker URLs. Use static URLs if probes require authentication.
+Bypass probes send `--api-key` only to configured worker URLs. For `grpc://`
+workers, also set [`--allow-plaintext-grpc-worker-auth`](../backend/grpc.md#worker-authentication).
+Use static URLs if probes require authentication.
 
 ## Mooncake Store events
 
