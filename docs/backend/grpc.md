@@ -265,7 +265,9 @@ When D needs P's `FinishInfo.kv_transfer_params` or routing can change D
 after prefill, the router waits for P. With a final D placement, NIXL push
 can overlap both stages using P's cached identity. Static Mooncake V1 pools
 can do the same using P's bootstrap metadata and the shared transfer ID.
-Static MoRI-IO pools use one mapping per worker. Match the mode on
+Mooncake V2 still requires P's handoff.
+
+Static MoRI-IO pools use one mapping per worker base URL. Match the mode on
 both workers and the router. For example, with `read_mode=true`:
 
 ```bash
@@ -282,9 +284,10 @@ use `WRITE` in both mappings. WRITE can overlap P and D using their shared
 transfer ID. Static WRITE requires the router-generated request ID and
 rejects HTTP `/v1/responses`, which generates its own ID. Static workers
 must use the same DP size on both stages. The TP field does not set DP
-size and a rank suffix only selects a rank within that size.
-
-Mooncake V2 still requires P's handoff.
+size and a rank suffix only selects a rank within that size. Specify the
+full URL including its scheme and omit the rank suffix in the mapping.
+Use a distinct handshake and notify port on each IP. Static peers cannot
+be combined with IGW, service discovery or MiniLB.
 
 **P/D workers must run vLLM ≥ 0.30.0.** v0.29.x passes integer connector
 fields such as ports to the engine as floats, so every decode finishes

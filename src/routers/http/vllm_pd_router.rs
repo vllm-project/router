@@ -694,11 +694,7 @@ impl VllmPDRouter {
                     let remote_tp_size = decode_base
                         .map(|base| {
                             self.service_registry
-                                .get_tp_dp_size(
-                                    base.trim_start_matches("http://")
-                                        .trim_start_matches("https://"),
-                                    ServiceType::Decode,
-                                )
+                                .get_tp_dp_size(self.registry_address(base), ServiceType::Decode)
                                 .0
                         })
                         .unwrap_or(1);
@@ -789,9 +785,7 @@ impl VllmPDRouter {
                     .max(1);
                 if matches!(self.moriio_transfer_mode(), Some(MoriIOTransferMode::Write)) {
                     // WRITE mode: build decode params directly; decode does not need the prefill response.
-                    let prefill_base = prefill_url
-                        .trim_start_matches("http://")
-                        .trim_start_matches("https://");
+                    let prefill_base = self.registry_address(prefill_url);
                     let (tp_size, _) = self
                         .service_registry
                         .get_tp_dp_size(prefill_base, ServiceType::Prefill);
@@ -1124,16 +1118,21 @@ impl VllmPDRouter {
         )
     }
 
+    // Discovery registers host:port. Static peers use the complete base URL
+    // so http://host and https://host can have different TP and ZMQ metadata.
+    fn registry_address<'a>(&self, url: &'a str) -> &'a str {
+        if self.kv_connector == KvConnector::MoriIO && !self.use_discovery {
+            url
+        } else {
+            url.trim_start_matches("http://")
+                .trim_start_matches("https://")
+        }
+    }
+
     /// Preserve rank-pinned registrations, with aggregate-server fallback.
     fn get_zmq_address(&self, worker: &dyn Worker, service_type: ServiceType) -> String {
-        let address = worker
-            .url()
-            .trim_start_matches("http://")
-            .trim_start_matches("https://");
-        let base = worker
-            .base_url()
-            .trim_start_matches("http://")
-            .trim_start_matches("https://");
+        let address = self.registry_address(worker.url());
+        let base = self.registry_address(worker.base_url());
         self.service_registry
             .get_zmq_address(address, service_type.clone())
             .or_else(|| self.service_registry.get_zmq_address(base, service_type))
@@ -3473,12 +3472,20 @@ impl VllmPDRouter {
             let base = prefill_base_url.clone();
             let prefill_attempt = attempt.clone();
             let stop = self.stop_profiling(&base, prefill_profile);
+            // D may fail first and leave P draining in the background. Only
+            // P can confirm consumption of the encoder's published transfers.
+            let mut prefill_ec = ec_transfers.take();
             let mut prefill_fut = Box::pin(async move {
                 let _permit = prefill_permit;
                 let result =
                     Self::consume_prefill_response(prefill.send().await, &base, &prefill_attempt)
                         .await;
                 drop(_permit);
+                if let (Some(guard), Ok((status, _, _))) = (prefill_ec.as_mut(), &result) {
+                    if status.is_success() {
+                        guard.disarm();
+                    }
+                }
                 stop.await;
                 result
             });
@@ -3749,14 +3756,11 @@ impl VllmPDRouter {
                     let peer = peers
                         .get(url)
                         .ok_or_else(|| format!("No MoRI-IO peer for {url}"))?;
-                    let key = url
-                        .trim_start_matches("http://")
-                        .trim_start_matches("https://");
                     service_registry
                         .moriio_transfer_mode
                         .get_or_init(|| peer.mode);
                     service_registry.register_static_instance(
-                        key.to_owned(),
+                        url.to_owned(),
                         peer.zmq.clone(),
                         role,
                         peer.tp,
@@ -3855,13 +3859,32 @@ impl VllmPDRouter {
         }
     }
 
+    fn require_static_moriio_peer(
+        &self,
+        url: &str,
+        role: ServiceType,
+    ) -> Result<(), PDRouterError> {
+        if self.kv_connector == KvConnector::MoriIO
+            && !self.use_discovery
+            && self
+                .service_registry
+                .get_zmq_address(crate::backend::strip_dp_suffix(url), role)
+                .is_none()
+        {
+            return Err(PDRouterError::InvalidConfiguration {
+                reason: format!("No static MoRI-IO peer for {url} in this worker pool"),
+            });
+        }
+        Ok(())
+    }
+
     /// Add a prefill server to the router
-    /// Delegates to the underlying PdRouterBase
     pub async fn add_prefill_server(
         &self,
         url: String,
         bootstrap_port: Option<u16>,
     ) -> Result<String, PDRouterError> {
+        self.require_static_moriio_peer(&url, ServiceType::Prefill)?;
         self.evict_nixl_info(&url);
         self.pd_router.add_prefill_server(url, bootstrap_port).await
     }
@@ -3869,6 +3892,7 @@ impl VllmPDRouter {
     /// Add a decode server to the router
     /// Delegates to the underlying PdRouterBase
     pub async fn add_decode_server(&self, url: String) -> Result<String, PDRouterError> {
+        self.require_static_moriio_peer(&url, ServiceType::Decode)?;
         self.pd_router.add_decode_server(url).await
     }
 
@@ -8480,6 +8504,79 @@ mod tests {
                     .unwrap_err();
                 assert!(error.contains(&format!("worker:8000@{rank}")), "{error}");
                 assert!(error.contains("outside DP size 2"), "{error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn static_moriio_rejects_new_workers_without_a_matching_peer() {
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::MoriIO;
+        router.service_registry.register_static_instance(
+            "http://p".into(),
+            "peer".into(),
+            ServiceType::Prefill,
+            1,
+            None,
+        );
+        router
+            .require_static_moriio_peer("http://p@1", ServiceType::Prefill)
+            .unwrap();
+        for result in [
+            router.add_prefill_server("http://new".into(), None).await,
+            router.add_decode_server("http://p".into()).await,
+        ] {
+            assert!(matches!(
+                result,
+                Err(PDRouterError::InvalidConfiguration { .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn static_moriio_write_uses_each_scheme_and_shares_peers_across_ranks() {
+        let mut router = test_vllm_pd_router().await;
+        router.kv_connector = KvConnector::MoriIO;
+        router
+            .service_registry
+            .moriio_transfer_mode
+            .set(MoriIOTransferMode::Write)
+            .unwrap();
+        for (base, tp) in [("http://host", 2), ("https://host", 4)] {
+            for role in [ServiceType::Prefill, ServiceType::Decode] {
+                router.service_registry.register_static_instance(
+                    base.into(),
+                    format!("peer-{tp}"),
+                    role,
+                    tp,
+                    None,
+                );
+            }
+        }
+        for (base, tp) in [("http://host", 2), ("https://host", 4)] {
+            for rank in [0, 1] {
+                let worker = DPAwareWorker::new(
+                    base.to_owned(),
+                    rank,
+                    2,
+                    WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                );
+                assert_eq!(
+                    router.get_zmq_address(&worker, ServiceType::Prefill),
+                    format!("peer-{tp}")
+                );
+                let p = router
+                    .build_prefill_kv_transfer_params(Some("tx"), Some(base), Some(2), Some(rank))
+                    .unwrap();
+                let d = router
+                    .build_decode_kv_transfer_params(&worker, None, Some("tx"), None)
+                    .unwrap();
+                for params in [p, d] {
+                    assert_eq!(params["remote_tp_size"], tp);
+                    assert_eq!(params["remote_dp_rank"], rank);
+                }
             }
         }
     }

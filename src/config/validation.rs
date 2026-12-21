@@ -824,6 +824,12 @@ impl ConfigValidator {
         }
         // IGW mode is independent - skip other compatibility checks when enabled
         if config.enable_igw {
+            if !config.moriio_peers.is_empty() {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "--moriio-peer requires static vLLM P/D and cannot be used with IGW"
+                        .into(),
+                });
+            }
             return Ok(());
         }
 
@@ -1789,6 +1795,21 @@ mod tests {
             assert!(e
                 .to_string()
                 .contains("MoRI-IO KV connector requires service discovery"));
+        }
+    }
+
+    #[test]
+    fn static_moriio_peers_are_rejected_in_igw_mode() {
+        let mut cfg = RouterConfig {
+            enable_igw: true,
+            ..RouterConfig::default()
+        };
+        ConfigValidator::validate(&cfg).unwrap();
+        cfg.moriio_peers = vec!["http://p:8000=WRITE,127.0.0.1,9300,9500,1".into()];
+        for connector in [KvConnector::Nixl, KvConnector::MoriIO] {
+            cfg.kv_connector = connector;
+            let error = ConfigValidator::validate(&cfg).unwrap_err();
+            assert!(error.to_string().contains("--moriio-peer"));
         }
     }
 

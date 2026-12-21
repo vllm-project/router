@@ -257,6 +257,31 @@ mod decode_disconnect {
     }
 
     #[tokio::test]
+    async fn moriio_write_keeps_ec_guard_with_draining_prefill() {
+        for mode in [Mode::StallBody, Mode::BreakBody] {
+            let mut rig = Rig::with(Path::MoriioWrite, raw_last_stage()).await;
+            rig.consumer.set_mode(mode);
+            rig.decode.set_mode(Mode::HangUp);
+            let client = rig.send(two_images_stream());
+            rig.consumer.wait_stalls(1).await;
+            rig.decode.wait_requests(1).await;
+            rig.decode.release();
+            let response = answer(client).await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(text(response).await.contains("Decode request failed"));
+            rig.consumer.expect_open(1);
+            rig.expect_no_cancel().await;
+            rig.consumer.release();
+            rig.consumer.expect_completed().await;
+            if mode == Mode::BreakBody {
+                rig.expect_cancel().await;
+            } else {
+                rig.expect_no_cancel().await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn concurrent_nixl() {
         // Before the first byte, while P is still working.
         {

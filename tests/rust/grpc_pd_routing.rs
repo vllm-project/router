@@ -134,6 +134,15 @@ async fn pd_router_with_kv_sources(
 }
 
 async fn moriio_router(p: &MockVllmRsServer, d: &MockVllmRsServer, mode: &str) -> VllmPDRouter {
+    moriio_router_with_config(p, d, mode, RouterConfig::default()).await
+}
+
+async fn moriio_router_with_config(
+    p: &MockVllmRsServer,
+    d: &MockVllmRsServer,
+    mode: &str,
+    config: RouterConfig,
+) -> VllmPDRouter {
     metrics();
     let prefill_urls = vec![(p.grpc_url.clone(), None)];
     let config = RouterConfig {
@@ -150,7 +159,7 @@ async fn moriio_router(p: &MockVllmRsServer, d: &MockVllmRsServer, mode: &str) -
             format!("{}={mode},127.0.0.1,9301,9501,4", d.grpc_url),
         ],
         policy: PolicyConfig::RoundRobin,
-        ..RouterConfig::default()
+        ..config
     };
     let router = start_pd(config, prefill_urls, d, PolicyConfig::RoundRobin).await;
     router.pin_test_token_ids(vec![1, 2, 3]);
@@ -661,6 +670,51 @@ async fn grpc_pd_static_moriio_write_shares_transfer_id_and_cancels_both_legs() 
     assert_eq!(pkv["do_remote_decode"], true);
     assert_eq!(dkv["do_remote_prefill"], true);
     send_chat_ok(&router).await;
+}
+
+#[tokio::test]
+async fn grpc_pd_static_moriio_write_decode_timeout_after_headers() {
+    use std::time::Duration;
+    let p = MockVllmRsServer::spawn().await;
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let d = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        reply_delay: Duration::from_secs(30),
+        abort_gate: Some(gate.clone()),
+        ..Default::default()
+    })
+    .await;
+    let router = moriio_router_with_config(
+        &p,
+        &d,
+        "WRITE",
+        RouterConfig {
+            request_timeout_secs: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+    let response = router.route_chat(None, &chat(false), None).await;
+    assert_eq!(response.status(), 504);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(bytes, "gRPC stream exceeded request timeout");
+    let id = d.captured()[0].request_id.clone();
+    wait_for_abort(&d, &id).await;
+    let registry = router.worker_registry();
+    let worker = registry.get_by_url(&d.grpc_url).unwrap();
+    assert_eq!(registry.get_by_url(&p.grpc_url).unwrap().load(), 0);
+    assert_eq!(worker.load(), 1);
+    gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while worker.load() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Decode load must clear after one post-header Abort");
+    assert_eq!(d.aborts(), vec![id]);
+    assert!(p.aborts().is_empty());
 }
 
 #[tokio::test]
