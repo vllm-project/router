@@ -295,7 +295,7 @@ Each pytest invocation has a separate `--perf-job-retry-suite` ID; the two gRPC
 backends retain independent outcomes. Any ordinary assertion, invalid metric,
 setup/teardown error, or mixed failure keeps the ordinary failure status.
 
-Before finishing, each invocation uploads its scenario manifest under
+After history recovery, pytest uploads a manifest at session exit under
 `target/perf-job-retry/<step-key>/<retry-count>/<suite>.json`. On retry, the
 plugin downloads the immediately preceding attempt's manifest from the same
 build and step, including retried jobs. It validates the commit, invocation
@@ -304,11 +304,14 @@ by retained passed scenarios, and deselects passed/skipped scenarios before
 fixtures start. Version 2 manifests associate each JSON with its pytest node ID.
 Only files created or changed during that invocation's scenarios are claimed,
 so sequential HTTP and gRPC commands do not collect each other's existing files.
-A report from a scenario that later failed teardown is not restored; only the
-replacement from its rerun joins the retained passes. Failed
-or unfinished scenarios run on the new allocation; a previously failing scenario
-that now skips still fails the job. An unresolved regression also requires a
-successful comparison against the original metric baselines, directions,
+If the final result snapshot fails after teardown, the error propagates and
+the affected scenario stays pending. Its next retry regenerates the missing
+results while retaining other successful scenarios. A report from a scenario
+that failed teardown also stays on the original job.
+
+Failed or unfinished scenarios run on the new allocation. A previously failing
+scenario that now skips still fails the job. An unresolved regression requires
+a successful comparison against the original metric baselines, directions,
 improvement thresholds and equality rules. Diagnostic-only runs or changed
 baselines cannot clear it, including across subsequent manual retries. Failed
 comparisons are remembered when observed, before in-call cleanup can replace the
@@ -322,6 +325,10 @@ invocation runs its complete selection instead of trusting partial state. A
 compatible manifest's outcome and baseline history are validated separately
 from result ownership. Invalid ownership forces full selection with no restored
 results, but cannot erase a known failure or let a diagnostic/skip clear it.
+If pytest exits during history recovery, it skips the manifest upload so an
+empty record cannot hide an earlier regression. If a test is interrupted after
+recovery, pytest still records completed scenarios and pending baseline checks.
+
 If the immediately preceding allocation has no compatible history, the plugin
 searches earlier attempts newest first and keeps the latest compatible history
 only to enforce unresolved failures. It does not restore those older results or

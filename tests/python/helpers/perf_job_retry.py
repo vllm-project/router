@@ -82,6 +82,7 @@ class _RetrySession:
             "tests/python/e2e/results/perf/" + _RESULT_SUITES[identity["suite"]] + "/"
         )
         self.previous = None
+        self.history_ready = False
         self.collected = []
         self.outcomes = {}
         self.phases = {}
@@ -290,9 +291,15 @@ class _RetrySession:
         try:
             return (yield)
         finally:
-            for path, fingerprint in self._result_snapshot().items():
-                if before.get(path) != fingerprint:
-                    self.result_owners[path] = item.nodeid
+            try:
+                for path, fingerprint in self._result_snapshot().items():
+                    if before.get(path) != fingerprint:
+                        self.result_owners[path] = item.nodeid
+            except BaseException:
+                # Teardown may already have reported a pass. Without its final
+                # snapshot we cannot safely retain this scenario's results.
+                self.outcomes[item.nodeid] = "pending"
+                raise
 
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_call(self, item):
@@ -308,8 +315,11 @@ class _RetrySession:
     def pytest_collection_modifyitems(self, session, config, items):
         self.collected = [item.nodeid for item in items]
         self.outcomes = dict.fromkeys(self.collected, "pending")
-        if not self.attempt or not self.collected:
-            return
+        if self.attempt and self.collected:
+            self._resume(config, items)
+        self.history_ready = True
+
+    def _resume(self, config, items):
         try:
             self.previous = self._restore()
         except (OSError, ValueError, TypeError, subprocess.CalledProcessError) as exc:
@@ -423,6 +433,10 @@ class _RetrySession:
             and self.retained == len(self.collected)
         ):
             session.exitstatus = pytest.ExitCode.OK
+        if not self.history_ready:
+            # An empty checkpoint would hide earlier unresolved regressions.
+            print("[perf-retry] History recovery incomplete, skipping retry manifest.")
+            return
         results = sorted(
             path
             for path in self.result_owners

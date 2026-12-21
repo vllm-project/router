@@ -33,6 +33,7 @@ def jobs(tmp_path):
         reuse_workspace=False,
         backend_results=False,
         write_candidate=False,
+        write_last=False,
         native_grpc=False,
         warmup=True,
         native_ttft=3000,
@@ -64,6 +65,14 @@ def jobs(tmp_path):
                     return original_copy(source, destination, *args, **kwargs)
                 shutil.copyfile = copyfile
 
+                original_read = Path.read_bytes
+                def read_bytes(path):
+                    if os.environ["MODE"] == "snapshot-error" and path.name == "last-0.json":
+                        Path.read_bytes = original_read
+                        raise OSError("final snapshot read failed")
+                    return original_read(path)
+                Path.read_bytes = read_bytes
+
                 def artifact(self, operation, pattern, *args):
                     store = Path(os.environ["ARTIFACT_STORE"])
                     if operation == "upload":
@@ -77,6 +86,8 @@ def jobs(tmp_path):
                             target.parent.mkdir(parents=True, exist_ok=True)
                             shutil.copyfile(path, target)
                     else:
+                        if os.environ["MODE"] == "interrupt-recovery" and pattern.endswith(self.filename):
+                            raise KeyboardInterrupt("interrupted manifest download")
                         assert "--include-retried-jobs" in args
                         assert args[args.index("--build") + 1] == "build-test"
                         assert args[args.index("--step") + 1] in ("grpc-perf-e2e", "job-test")
@@ -164,6 +175,8 @@ def jobs(tmp_path):
                         legacy = {"run_idx": 1} if "run_idx" in inspect.signature(entrypoint).parameters else {}
                         entrypoint(bench, stack, settings, case, wave=wave, **legacy)
                         return
+                    if mode == "interrupt-call":
+                        raise KeyboardInterrupt("interrupted measurement")
                     if mode == "skip":
                         pytest.skip("worker unavailable")
                     if mode == "ordinary":
@@ -187,6 +200,8 @@ def jobs(tmp_path):
                     record("last")
                     if os.environ["MODE"] == "mixed":
                         raise AssertionError("another test failed")
+                    if os.environ["WRITE_LAST"] == "1":
+                        result_path("last-" + os.environ["BUILDKITE_RETRY_COUNT"] + ".json").write_text('{"ok": true}')
                 """
             )
             + ("\ndef test_added(): pass\n" if collection_change else ""),
@@ -215,6 +230,7 @@ def jobs(tmp_path):
             RETRY_SUITE=suite,
             BACKEND_RESULTS=str(int(backend_results)),
             WRITE_CANDIDATE=str(int(write_candidate)),
+            WRITE_LAST=str(int(write_last)),
             NATIVE_GRPC=str(int(native_grpc)),
             PERF_WARMUP=str(int(warmup)),
             NATIVE_TTFT=str(native_ttft),
@@ -246,7 +262,12 @@ def jobs(tmp_path):
             / str(attempt)
             / f"{suite}.json"
         )
-        return result, json.loads(manifest.read_text(encoding="utf-8")), work
+        state = (
+            json.loads(manifest.read_text(encoding="utf-8"))
+            if manifest.exists()
+            else None
+        )
+        return result, state, work
 
     return run, store, log
 
@@ -395,6 +416,69 @@ def test_missing_result_fallback_preserves_validated_failure_history(
     assert manifest["outcomes"]["test_probe.py::test_candidate"] == (
         "failed" if initial_mode == "threshold" else "skipped"
     )
+
+
+def test_final_snapshot_error_reruns_only_the_affected_scenario(jobs):
+    run, store, log = jobs
+    options = dict(timestamped_results=True, write_candidate=True, write_last=True)
+    first, initial, _ = run(0, "snapshot-error", **options)
+    assert first.returncode == 3, first.stdout + first.stderr
+    assert "final snapshot read failed" in first.stdout + first.stderr
+    root = Path("tests/python/e2e/results/perf/grpc")
+    assert (store / root / "last-0.json").is_file()
+    assert len(initial["results"]) == 3
+    second, resumed, work = run(1, **options)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert initial["outcomes"]["test_probe.py::test_last"] == "pending"
+    assert resumed["retained"] == 2
+    assert log.read_text().splitlines() == [
+        "passed",
+        "candidate",
+        "measurement",
+        "last",
+        "last",
+    ]
+    assert set(resumed["results"]) == {
+        *initial["results"],
+        (root / "last-1.json").as_posix(),
+    }
+    assert all((work / path).is_file() for path in resumed["results"])
+    assert not (work / root / "last-0.json").exists()
+
+
+def test_interrupted_history_recovery_does_not_hide_the_original_regression(jobs):
+    run, store, _ = jobs
+    first, initial, _ = run(0, native_grpc=True)
+    assert first.returncode == 42, first.stdout + first.stderr
+    interrupted, state, _ = run(1, "interrupt-recovery", native_grpc=True)
+    assert interrupted.returncode == 2, interrupted.stdout + interrupted.stderr
+    assert "interrupted manifest download" in interrupted.stdout + interrupted.stderr
+    diagnostic, resumed, _ = run(2, native_grpc=True, warmup=False)
+    assert diagnostic.returncode == 1, diagnostic.stdout + diagnostic.stderr
+    assert "Keeping failure history from attempt 0" in diagnostic.stdout
+    assert "original baseline comparison has not passed" in diagnostic.stdout
+    assert state is None
+    assert not (
+        store / "target/perf-job-retry/grpc-perf-e2e/1/grpc-python-http.json"
+    ).exists()
+    assert resumed["retained"] == 0
+    assert resumed["required_baselines"] == initial["required_baselines"]
+
+
+def test_interrupted_measurement_after_recovery_keeps_partial_checkpoint(jobs):
+    run, _, log = jobs
+    first, initial, _ = run(0, "threshold")
+    assert first.returncode == 42
+    interrupted, partial, _ = run(1, "interrupt-call")
+    assert interrupted.returncode == 2, interrupted.stdout + interrupted.stderr
+    assert partial["retained"] == 2
+    assert partial["outcomes"]["test_probe.py::test_candidate"] == "pending"
+    assert partial["required_baselines"] == initial["required_baselines"]
+    diagnostic, resumed, _ = run(2, "diagnostic")
+    assert diagnostic.returncode == 1, diagnostic.stdout + diagnostic.stderr
+    assert "original baseline comparison has not passed" in diagnostic.stdout
+    assert resumed["retained"] == 2
+    assert log.read_text().splitlines().count("passed") == 1
 
 
 def test_partial_result_restore_does_not_publish_stale_json(jobs):
