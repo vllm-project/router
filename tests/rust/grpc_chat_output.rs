@@ -144,6 +144,45 @@ async fn collected_tools_reasoning_reuse_cache_and_fresh_attempt_state() {
 }
 
 #[tokio::test]
+async fn parsed_decode_only_exposes_refusal_before_the_first_worker_message() {
+    let model = model();
+    let worker = MockVllmRsServer::spawn().await;
+    let frontend = EngineFrontend::new();
+    for after_prompt in [false, true] {
+        let mut refusal = tonic::Status::failed_precondition("prefix evicted");
+        refusal.metadata_mut().insert(
+            "x-vllm-error-code",
+            "local_prefill_limit_exceeded".parse().unwrap(),
+        );
+        let mut frames = Vec::new();
+        if after_prompt {
+            frames.push(Ok(vllm_router_rs::backend::pb::GenerateResponse {
+                prompt_info: Some(Default::default()),
+                ..Default::default()
+            }));
+        }
+        frames.push(Err(refusal));
+        *worker.state.next_generate.lock().unwrap() = Some(Ok(frames));
+        let prepared = frontend.prepare(request(&model, false)).await.unwrap();
+        let response = frontend
+            .dispatch_decode(&worker.grpc_url, prepared, "bypass".into(), None)
+            .await;
+        assert!(!response.status().is_success());
+        let status = response.extensions().get::<tonic::Status>();
+        if after_prompt {
+            assert!(status.is_none());
+        } else {
+            let status = status.expect("missing pre-output refusal for the split retry");
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+            assert_eq!(
+                status.metadata().get("x-vllm-error-code").unwrap(),
+                "local_prefill_limit_exceeded"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn reasoning_visibility_preserves_tool_calls_and_usage() {
     let model = model();
     let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {

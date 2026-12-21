@@ -17,7 +17,7 @@ use super::usage_merge;
 use super::usage_stream;
 use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, ServiceType};
 use crate::backend::preprocess::{ADAPTER_FIELDS, NAMED_LORA_FIELD};
-use crate::config::KvConnector;
+use crate::config::{KvConnector, RoutingMode};
 use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerType};
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
 use crate::metrics::RouterMetrics;
@@ -43,6 +43,8 @@ use std::time::Instant;
 use tokio::sync::{Mutex, OwnedSemaphorePermit};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
+
+mod prefill_bypass;
 
 type ProgramPrefillCandidate = (String, Arc<dyn Worker>);
 type MooncakePrefillTable = HashMap<u16, HashMap<String, MooncakePrefillInfo>>;
@@ -120,6 +122,7 @@ pub struct VllmPDRouter {
     intra_node_data_parallel_size: usize,
     /// KV connector type
     kv_connector: KvConnector,
+    prefill_bypass: std::sync::OnceLock<Arc<prefill_bypass::PrefillBypass>>,
     /// Startup-only bootstrap table keyed by port and transport base URL.
     /// Ranks sharing both keys use the engine IDs reported by that bootstrap.
     /// Runtime registration and per-request snapshots are tracked in #209.
@@ -1179,29 +1182,39 @@ impl VllmPDRouter {
         }
     }
 
+    fn discovered_base_url(address: &str) -> String {
+        let (base, _) = dp_utils::parse_worker_url(address);
+        if base.starts_with("http://") || base.starts_with("https://") {
+            base
+        } else {
+            format!("http://{base}")
+        }
+    }
+
     fn discovery_candidates(
         &self,
         instances: Vec<(String, String, Option<usize>)>,
         service_type: ServiceType,
     ) -> Result<Vec<Arc<dyn Worker>>, String> {
+        // Keep the single-rank MoRI-IO default when no DP size is advertised.
+        let min_dp = match self.kv_connector {
+            KvConnector::MoriIO => 1,
+            _ => self.intra_node_data_parallel_size,
+        };
+        Self::expand_discovery_candidates(instances, service_type, min_dp, |_, _| {})
+    }
+
+    fn expand_discovery_candidates<T>(
+        instances: Vec<(String, T, Option<usize>)>,
+        service_type: ServiceType,
+        min_dp: usize,
+        mut register: impl FnMut(&str, &T),
+    ) -> Result<Vec<Arc<dyn Worker>>, String> {
         let mut workers: Vec<Arc<dyn Worker>> = Vec::new();
-        for (address, _, registered_dp_size) in instances {
-            let (base, _) = dp_utils::parse_worker_url(&address);
-            let dp_size = match self.kv_connector {
-                // Respect an explicit registration, including an explicit
-                // single-rank size. Preserve the legacy single-rank MoRI-IO default.
-                KvConnector::MoriIO => registered_dp_size.unwrap_or(1).max(1),
-                _ => registered_dp_size
-                    .unwrap_or(1)
-                    .max(self.intra_node_data_parallel_size)
-                    .max(1),
-            };
+        for (address, owner, registered_dp_size) in instances {
+            let dp_size = registered_dp_size.unwrap_or(1).max(min_dp).max(1);
             let ranks = dp_utils::expand_dp_ranks(&address, dp_size)?;
-            let url = if base.starts_with("http://") || base.starts_with("https://") {
-                base.clone()
-            } else {
-                format!("http://{base}")
-            };
+            let url = Self::discovered_base_url(&address);
             let role = match service_type {
                 ServiceType::Prefill => WorkerType::Prefill {
                     bootstrap_port: None,
@@ -1217,6 +1230,7 @@ impl VllmPDRouter {
                         Arc::new(BasicWorker::new(url.clone(), role.clone()).with_dp_size(dp_size))
                     }
                 };
+                register(worker.url(), &owner);
                 workers.push(worker);
             }
         }
@@ -1603,6 +1617,25 @@ impl VllmPDRouter {
         // worker cannot be committed and a new one has no stale price.
         candidates = self.live_decode_candidates(input.pool);
         Self::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
+        let pricing = (&decode_policy, decode_cache, decode_prices);
+        self.commit_decode(attempt, input, request, &candidates, pricing, |_, _| true)
+            .inspect_err(|_| RouterMetrics::record_pd_decode_commit("empty"))
+    }
+
+    fn commit_decode(
+        &self,
+        attempt: &PdAttempt,
+        input: &DecodeCommitInput,
+        request: &Value,
+        candidates: &[Arc<dyn Worker>],
+        pricing: (
+            &Arc<dyn LoadBalancingPolicy>,
+            Option<crate::policies::PreparedCacheSelection>,
+            Option<crate::policies::PdWorkPrices>,
+        ),
+        allow: impl FnOnce(&super::pd_types::Loads, &PdRequestContext<'_>) -> bool,
+    ) -> Result<Arc<dyn Worker>, (StatusCode, String)> {
+        let (decode_policy, decode_cache, decode_prices) = pricing;
         let context = PdRequestContext {
             worker_pairs: None,
             prefill_inputs: None,
@@ -1623,22 +1656,24 @@ impl VllmPDRouter {
             // Keep the source guards until the deferred Decode commit finishes.
             let mut validated = None;
             self.pd_router.pd_load.commit_decode(attempt, |loads| {
+                if !allow(loads, &context) {
+                    return None;
+                }
                 let context = PdRequestContext {
                     decode_pricing: context
                         .decode_pricing
-                        .map(|prices| prices.validate(&candidates, &mut validated)),
+                        .map(|prices| prices.validate(candidates, &mut validated)),
                     ..context
                 };
                 super::pd_router::select_decode_stage(
                     loads,
-                    &candidates,
+                    candidates,
                     decode_policy.as_ref(),
                     &context,
                 )
             })
         };
         let Some(decision) = committed else {
-            RouterMetrics::record_pd_decode_commit("empty");
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 "No eligible decode worker at dispatch".to_owned(),
@@ -2413,9 +2448,16 @@ impl VllmPDRouter {
                 affinity_key,
                 &request_json,
                 path,
-                Some(router_prompts),
+                Some(router_prompts.clone()),
             )
         });
+        let request = (&request_json, path, headers);
+        let workers = (&prefill_worker, &decode_worker);
+        let grpc = Some((&prepared, &router_prompts));
+        let bypass = self.try_prefill_bypass(request, workers, &attempt, commit.as_ref(), grpc);
+        if let Some(response) = bypass.await {
+            return attempt.track_response(response);
+        }
         let response = self
             .process_grpc_two_stage(
                 prepared,
@@ -2448,6 +2490,14 @@ impl VllmPDRouter {
         prefill_permit: Option<OwnedSemaphorePermit>,
         commit: Option<&DecodeCommitInput>,
     ) -> Result<Response, PDRouterError> {
+        if prefill_permit.is_none() {
+            let request = (&original_request, path, headers);
+            let workers = (&prefill_worker, &decode_worker);
+            let bypass = self.try_prefill_bypass(request, workers, &attempt, commit, None);
+            if let Some(response) = bypass.await {
+                return Ok(response);
+            }
+        }
         let observation = attempt.kv_observation().cloned();
         let result = self
             .dispatch_http_pair(
@@ -2839,37 +2889,10 @@ impl VllmPDRouter {
         // Start profiling on decode server
         self.start_profiling(&decode_base_url).await;
 
-        let mut decode_request_builder = self
-            .pd_router
-            .client
-            .post(&decode_url)
-            .header("Content-Type", "application/json")
-            .header(
-                "Authorization",
-                format!(
-                    "Bearer {}",
-                    std::env::var("OPENAI_API_KEY").unwrap_or_default()
-                ),
-            )
-            .header("X-Request-Id", &request_id);
-
-        // Add X-data-parallel-rank header using shared utilities
-        decode_request_builder =
-            dp_utils::add_dp_rank_header(decode_request_builder, decode_dp_rank);
-
         attempt.begin_decode();
-        let decode_response = match otel_http::send_client_request(
-            decode_request_builder.json(&decode_request),
-            headers,
-            ClientRequestOptions {
-                method: "POST",
-                url: &decode_url,
-                route: Some(path),
-                request_phase: Some("decode"),
-            },
-        )
-        .await
-        {
+        let target = (decode_url.as_str(), decode_dp_rank);
+        let sent = self.send_http_decode(target, &request_id, (&decode_request, path, headers));
+        let decode_response = match sent.await {
             Ok(resp) => resp,
             Err(e) => {
                 attempt.finish_decode();
@@ -3424,6 +3447,19 @@ impl VllmPDRouter {
         // request and its concurrency permit indefinitely.
         let http_client = ctx.client.clone();
 
+        // Rust callers may supply a discovery address independently of the config.
+        let mut base_ctx = ctx.clone();
+        let configured = super::pd_kv_state::PdKvState::uses_zmq(&ctx.router_config.mode);
+        if configured != discovery_address.is_some() {
+            Arc::make_mut(&mut base_ctx).router_config.mode = RoutingMode::VllmPrefillDecode {
+                prefill_urls: Vec::new(),
+                decode_urls: Vec::new(),
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: discovery_address.clone(),
+            };
+        }
+
         if let Some(ref addr) = discovery_address {
             // Discovery mode
             info!(
@@ -3432,7 +3468,7 @@ impl VllmPDRouter {
             );
 
             // Create underlying PD router with empty worker lists (they'll be discovered dynamically)
-            let pd_router = PdRouterBase::new(vec![], vec![], ctx).await?;
+            let pd_router = PdRouterBase::new(vec![], vec![], &base_ctx).await?;
 
             // Initialize service discovery
             let mut service_registry = ServiceRegistry::new();
@@ -3469,6 +3505,7 @@ impl VllmPDRouter {
                 profiling_tasks: Arc::new(Mutex::new(HashMap::new())),
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                 kv_connector,
+                prefill_bypass: Default::default(),
                 // No static prefills in discovery mode; this stays empty.
                 // Runtime Mooncake registration is tracked in #209.
                 mooncake_prefill_info: Arc::new(HashMap::new()),
@@ -3502,7 +3539,7 @@ impl VllmPDRouter {
                 .chain(decode_urls.iter().cloned())
                 .filter(|url| crate::backend::is_grpc_url(url))
                 .collect();
-            let pd_router = PdRouterBase::new(prefill_urls.clone(), decode_urls, ctx).await?;
+            let pd_router = PdRouterBase::new(prefill_urls.clone(), decode_urls, &base_ctx).await?;
 
             // No service discovery in direct URL mode
             let service_registry = Arc::new(ServiceRegistry::new());
@@ -3588,6 +3625,7 @@ impl VllmPDRouter {
                 profiling_tasks: Arc::new(Mutex::new(HashMap::new())),
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                 kv_connector,
+                prefill_bypass: Default::default(),
                 mooncake_prefill_info: Arc::new(mooncake_prefill_info),
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend,
@@ -4995,6 +5033,7 @@ mod tests {
             super::super::pd_kv_state::PdKvState::start(
                 reqwest::Client::new(),
                 None,
+                false,
                 std::time::Duration::from_millis(
                     crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
                 ),

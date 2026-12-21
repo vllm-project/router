@@ -3,7 +3,7 @@
 
 use super::*;
 use futures_util::{stream::BoxStream, StreamExt};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::OnceLock;
 use vllm_chat::{AssistantBlockKind, AssistantMessageExt, ChatEvent, DynChatOutputProcessor};
 use vllm_text::output::{DecodedText, DecodedTextEvent, Finished, SampledDelta};
 
@@ -34,13 +34,17 @@ fn worker_visible_prefix(
     }
 }
 
+// Carry transport errors through the chat parser. Prefill bypass can retry a
+// tagged refusal only before any worker message, including prompt info.
+type ReadFailure = Arc<OnceLock<(StatusCode, Option<tonic::Status>)>>;
+
 fn decoded_events(
     mut stream: impl futures_util::Stream<Item = Result<super::super::pb::GenerateResponse, tonic::Status>>
         + Send
         + Unpin
         + 'static,
     reply: &ChatReply,
-    error_status: Arc<AtomicU16>,
+    error_status: ReadFailure,
 ) -> BoxStream<'static, vllm_chat::Result<DecodedTextEvent>> {
     let tok = reply.tok.clone();
     let prompt_ids = reply.prompt_ids.clone();
@@ -55,20 +59,23 @@ fn decoded_events(
         let mut engine_prompt_tokens = None;
         let mut output_tokens = 0;
         let mut first = false;
+        let mut first_message = true;
         let mut pending_decoded = DecodedText::default();
         let mut pending_visible = String::new();
         yield DecodedTextEvent::Start { prompt_token_ids: prompt_ids.clone(), prompt_logprobs: None, prompt_token_id_logprobs: None, prompt_cache_usage: Default::default() };
         loop {
             let msg = tokio::time::timeout(timeout, stream.next()).await
                 .map_err(|_| {
-                    error_status.store(StatusCode::GATEWAY_TIMEOUT.as_u16(), Ordering::Relaxed);
+                    let _ = error_status.set((StatusCode::GATEWAY_TIMEOUT, None));
                     parser_error("gRPC stream exceeded request timeout")
                 })?
                 .ok_or_else(|| parser_error("gRPC stream closed before finish_info"))?
                 .map_err(|e| {
-                    error_status.store(grpc_status_code(&e).as_u16(), Ordering::Relaxed);
-                    parser_error(format!("gRPC stream: {}", e.message()))
+                    let error = parser_error(format!("gRPC stream: {}", e.message()));
+                    let _ = error_status.set((grpc_status_code(&e), first_message.then_some(e)));
+                    error
                 })?;
+            first_message = false;
             if let Some(info) = &msg.prompt_info {
                 prompt_tokens = info.num_prompt_tokens as usize;
                 engine_prompt_tokens = Some(prompt_tokens);
@@ -155,7 +162,7 @@ pub(super) async fn respond(
     if streaming {
         reply.on_first_output = None;
     }
-    let error_status = Arc::new(AtomicU16::new(StatusCode::BAD_GATEWAY.as_u16()));
+    let error_status = ReadFailure::default();
     let events = match processor.process(decoded_events(stream, &reply, error_status.clone())) {
         Ok(events) => events,
         Err(error) => {
@@ -179,7 +186,7 @@ pub(super) async fn respond(
 async fn collect_events(
     mut events: BoxStream<'static, vllm_chat::Result<ChatEvent>>,
     reply: ChatReply,
-    error_status: Arc<AtomicU16>,
+    error_status: ReadFailure,
 ) -> Response {
     while let Some(event) = events.next().await {
         match event {
@@ -239,9 +246,16 @@ async fn collect_events(
                 if let Some(observer) = &reply.observer {
                     observer.record_error();
                 }
-                let status = StatusCode::from_u16(error_status.load(Ordering::Relaxed))
-                    .unwrap_or(StatusCode::BAD_GATEWAY);
-                return (status, format!("chat output stream: {error}")).into_response();
+                let (status, early) = error_status
+                    .get()
+                    .cloned()
+                    .unwrap_or((StatusCode::BAD_GATEWAY, None));
+                return (
+                    status,
+                    early.map(axum::Extension),
+                    format!("chat output stream: {error}"),
+                )
+                    .into_response();
             }
             _ => {}
         }
@@ -616,7 +630,7 @@ mod tests {
             let mut events = decoded_events(
                 futures_util::stream::iter([Ok(response)]),
                 &reply,
-                Arc::new(AtomicU16::new(StatusCode::BAD_GATEWAY.as_u16())),
+                ReadFailure::default(),
             );
             assert!(matches!(
                 events.next().await.unwrap().unwrap(),
@@ -669,7 +683,7 @@ mod tests {
             let mut events = decoded_events(
                 futures_util::stream::iter([Ok(response)]),
                 &reply,
-                Arc::new(AtomicU16::new(StatusCode::BAD_GATEWAY.as_u16())),
+                ReadFailure::default(),
             );
             let mut client_usage = None;
             while let Some(event) = events.next().await {
