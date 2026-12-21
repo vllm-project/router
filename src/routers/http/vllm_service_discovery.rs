@@ -571,6 +571,7 @@ impl ServiceRegistry {
     /// Drop one registration the way expiry cleanup does, so the next
     /// register of the same address is a new generation.
     #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn drop_registration_for_test(&self, http_address: &str, service_type: ServiceType) {
         let instances = match service_type {
             ServiceType::Prefill => &self.prefill_instances,
