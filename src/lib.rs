@@ -126,6 +126,7 @@ struct Router {
     health_check_timeout_secs: u64,
     health_check_interval_secs: u64,
     health_check_endpoint: String,
+    worker_canary_interval_secs: u64,
     // IGW (Inference Gateway) configuration
     enable_igw: bool,
     queue_size: usize,
@@ -433,6 +434,7 @@ impl Router {
         listen_backlog = server::DEFAULT_LISTEN_BACKLOG,
         mooncake_store_events = None,
         sse_forward_stall_timeout_secs = config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
+        worker_canary_interval_secs = 0,
         prefill_session_affinity = None,
         decode_session_affinity = None,
         prefill_session_affinity_ttl_secs = None,
@@ -524,6 +526,7 @@ impl Router {
         listen_backlog: u32,
         mooncake_store_events: Option<String>,
         sse_forward_stall_timeout_secs: u64,
+        worker_canary_interval_secs: u64,
         prefill_session_affinity: Option<String>,
         decode_session_affinity: Option<String>,
         prefill_session_affinity_ttl_secs: Option<u64>,
@@ -639,6 +642,7 @@ impl Router {
             health_check_timeout_secs,
             health_check_interval_secs,
             health_check_endpoint,
+            worker_canary_interval_secs,
             enable_igw,
             queue_size,
             queue_timeout_secs,
@@ -697,7 +701,7 @@ impl Router {
 
         // Block on the async startup function
         runtime.block_on(async move {
-            server::startup(server::ServerConfig {
+            let config = server::ServerConfig {
                 host: self.host.clone(),
                 port: self.port,
                 router_config,
@@ -721,9 +725,11 @@ impl Router {
                 } else {
                     None
                 },
-            })
-            .await
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+            };
+            let interval = std::time::Duration::from_secs(self.worker_canary_interval_secs);
+            server::startup_with_worker_canary(config, interval)
+                .await
+                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
         })
     }
 }
