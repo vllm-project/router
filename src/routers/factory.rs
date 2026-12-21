@@ -56,6 +56,23 @@ impl RouterFactory {
         Ok(Box::new(router))
     }
 
+    /// IGW registers workers later and stores stage policies outside the placeholder mode.
+    pub(crate) async fn create_igw_pd_router(
+        ctx: &Arc<AppContext>,
+    ) -> Result<Box<dyn RouterTrait>, String> {
+        let config = &ctx.router_config;
+        Self::create_vllm_pd_router(
+            &[],
+            &[],
+            None,
+            config.prefill_policy.as_ref(),
+            config.decode_policy.as_ref(),
+            &config.policy,
+            ctx,
+        )
+        .await
+    }
+
     /// Create a vLLM PD router with service discovery and/or static URLs
     pub async fn create_vllm_pd_router(
         prefill_urls: &[(String, Option<u16>)],
@@ -189,5 +206,38 @@ mod tests {
                 "{name} policy must inherit the registry affinity TTL"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn igw_stage_policy_overrides_reach_pd_router() {
+        let config = RouterConfig {
+            enable_igw: true,
+            policy: PolicyConfig::RoundRobin,
+            prefill_policy: Some(PolicyConfig::CacheAware {
+                cache_threshold: 0.3,
+                balance_abs_threshold: 18,
+                balance_rel_threshold: 1.5,
+                eviction_interval_secs: 120,
+                max_tree_size: 1_000_000,
+            }),
+            decode_policy: Some(PolicyConfig::ConsistentHash { virtual_nodes: 160 }),
+            ..RouterConfig::default()
+        };
+        let ctx = Arc::new(
+            AppContext::new(config, reqwest::Client::new(), 8, None, vec![])
+                .expect("test app context"),
+        );
+        RouterFactory::create_igw_pd_router(&ctx)
+            .await
+            .expect("PD router creation");
+
+        assert_eq!(
+            ctx.policy_registry.get_prefill_policy().name(),
+            "cache_aware"
+        );
+        assert_eq!(
+            ctx.policy_registry.get_decode_policy().name(),
+            "consistent_hash"
+        );
     }
 }

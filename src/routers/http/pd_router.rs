@@ -942,7 +942,7 @@ impl PdRouterBase {
     }
 
     /// Start profiling on a backend server
-    pub async fn start_profiling(&self, worker_url: &str) {
+    pub async fn start_profiling(&self, worker_url: &str) -> bool {
         // Extract base URL if worker_url is in DP-aware format (e.g., http://127.0.0.1:8081@2)
         let (base_url, _) = super::dp_utils::parse_worker_url(worker_url);
 
@@ -950,6 +950,7 @@ impl PdRouterBase {
         match self.client.post(&url).send().await {
             Ok(res) if res.status().is_success() => {
                 info!("Started profiling on {}", base_url);
+                return true;
             }
             Ok(res) => {
                 warn!(
@@ -962,6 +963,7 @@ impl PdRouterBase {
                 warn!("Error starting profiling on {}: {}", base_url, e);
             }
         }
+        false
     }
 
     /// Stop profiling on a backend server
@@ -1330,6 +1332,16 @@ impl PdRouterBase {
         decode_urls: Vec<String>,
         ctx: &Arc<crate::server::AppContext>,
     ) -> Result<Self, String> {
+        let key = ctx.router_config.api_key.as_deref();
+        Self::new_with_kv_probe_key(prefill_urls, decode_urls, ctx, key).await
+    }
+
+    pub(super) async fn new_with_kv_probe_key(
+        prefill_urls: Vec<(String, Option<u16>)>,
+        decode_urls: Vec<String>,
+        ctx: &Arc<crate::server::AppContext>,
+        kv_probe_key: Option<&str>,
+    ) -> Result<Self, String> {
         let admin_auth = PdAdminAuth::new(
             ctx.router_config.api_key.as_deref(),
             prefill_urls
@@ -1464,7 +1476,7 @@ impl PdRouterBase {
                 PdKvState::start(
                     ctx.client.clone(),
                     ctx.router_config.api_key.clone(),
-                    PdKvState::uses_zmq(&ctx.router_config.mode),
+                    kv_probe_key.map(str::to_owned),
                     ctx.router_config.prefix_preparation_timeout(),
                     ctx.router_config.pd_kv_event_sources.clone(),
                     ctx.router_config.mooncake_store_events.clone(),
@@ -2073,6 +2085,31 @@ mod tests {
         let worker = BasicWorker::new(url, worker_type);
         worker.set_healthy(healthy);
         Box::new(worker)
+    }
+
+    #[tokio::test]
+    async fn static_kv_probe_keeps_key_with_discovery_in_shared_config() {
+        let (url, server, requests) = start_admin_auth_mock_server(Some("worker-key")).await;
+        let config = crate::config::RouterConfig {
+            mode: crate::config::RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: Some("127.0.0.1:0".into()),
+            },
+            api_key: Some("worker-key".into()),
+            policy: serde_json::from_value(json!({"type": "kv_aware"})).unwrap(),
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
+        );
+        let _router = PdRouterBase::new(vec![], vec![url], &ctx).await.unwrap();
+        let log = requests.borrow();
+        let probe = log.iter().find(|(path, _)| path == "/kv_event_sources");
+        assert_eq!(probe.map(|(_, status)| *status), Some(StatusCode::OK));
+        server.abort();
     }
 
     #[tokio::test]
@@ -4806,6 +4843,37 @@ mod admission_tests {
         );
         assert_eq!(first.prefill.new_prefill_tokens, None);
         drop((a, b));
+        assert!(manager.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn releasing_response_does_not_release_either_pending_abort() {
+        let manager = Arc::new(PdLoadManager::default());
+        let (selection, attempt) = admit(&manager, &pool("p", 1), &pool("d", 1));
+        attempt.begin_decode();
+        let (p, prefill_done) = tokio::sync::oneshot::channel::<()>();
+        let (d, decode_done) = tokio::sync::oneshot::channel::<()>();
+        attempt.drain_leg(Stage::Prefill, prefill_done);
+        attempt.drain_leg(Stage::Decode, decode_done);
+        attempt.release();
+        let prefill =
+            || sample(&manager, Stage::Prefill, &selection.prefill.endpoint).prefill_requests;
+        let decode =
+            || sample(&manager, Stage::Decode, &selection.decode.endpoint).active_decode_requests;
+        assert_eq!((prefill(), decode()), (1, 1));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            drop(p);
+            while prefill() != 0 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(decode(), 1);
+            drop(d);
+            while decode() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(manager.snapshot().is_empty());
     }
 
