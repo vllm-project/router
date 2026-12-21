@@ -38,6 +38,8 @@ def jobs(tmp_path):
         warmup=True,
         native_ttft=3000,
         scan_error="",
+        result_fault="",
+        fault_phase="snapshot",
     ):
         work = tmp_path / f"job-{attempt}"
         work.mkdir(exist_ok=reuse_workspace)
@@ -56,6 +58,7 @@ def jobs(tmp_path):
                 import os
                 import shutil
                 from pathlib import Path
+                import pytest
                 from tests.python.helpers import perf_job_retry
 
                 original_copy = shutil.copyfile
@@ -74,6 +77,25 @@ def jobs(tmp_path):
                     return original_read(path)
                 Path.read_bytes = read_bytes
 
+                def lose_results(root):
+                    # Keep the filesystem fault active through manifest upload.
+                    if os.environ["RESULT_FAULT"] == "linux-permission":
+                        root.chmod(0)
+                        return
+                    root.rename(Path.cwd() / "displaced-results")
+                    if os.environ["RESULT_FAULT"] == "permission":
+                        original_is_file = Path.is_file
+                        def is_file(path):
+                            if path.is_relative_to(root):
+                                raise PermissionError("results remain inaccessible at session finish")
+                            return original_is_file(path)
+                        Path.is_file = is_file
+
+                @pytest.hookimpl(tryfirst=True)
+                def pytest_sessionfinish(session, exitstatus):
+                    if os.environ["RESULT_FAULT"] and os.environ["FAULT_PHASE"] == "finish":
+                        lose_results(Path.cwd() / "tests/python/e2e/results/perf/grpc")
+
                 original_snapshot = perf_job_retry._RetrySession._result_snapshot
                 def snapshot(self):
                     blocked = self.root / self.results_prefix
@@ -81,11 +103,17 @@ def jobs(tmp_path):
                         blocked /= os.environ["RETRY_SUITE"]
                         blocked /= "run-" + os.environ["BUILDKITE_RETRY_COUNT"]
                     failure = os.environ["SCAN_ERROR"]
-                    if not failure or not (blocked / "last-0.json").exists():
+                    persistent = os.environ["RESULT_FAULT"] if os.environ["FAULT_PHASE"] == "snapshot" else ""
+                    if not (failure or persistent) or not (blocked / "last-0.json").exists():
                         return original_snapshot(self)
                     original_scandir = os.scandir
                     def scandir(path):
                         if Path(path) == blocked:
+                            if persistent:
+                                lose_results(self.root / self.results_prefix)
+                                if persistent == "permission":
+                                    raise PermissionError("final snapshot directory scan failed")
+                                return original_scandir(path)
                             error = FileNotFoundError if failure == "missing" else PermissionError
                             raise error("final snapshot directory scan failed")
                         return original_scandir(path)
@@ -258,6 +286,8 @@ def jobs(tmp_path):
             PERF_WARMUP=str(int(warmup)),
             NATIVE_TTFT=str(native_ttft),
             SCAN_ERROR=scan_error,
+            RESULT_FAULT=result_fault,
+            FAULT_PHASE=fault_phase,
         )
         result = subprocess.run(
             [
@@ -499,6 +529,89 @@ def test_final_directory_scan_error_reruns_the_affected_scenario(jobs, nested, f
     assert all((work / path).is_file() for path in resumed["results"])
     assert len(list((work / root).rglob("*.json"))) == 4
     assert not list((work / root).rglob("last-0.json"))
+
+
+@pytest.mark.parametrize("phase", ["snapshot", "finish"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "permission",
+        pytest.param(
+            "linux-permission",
+            marks=pytest.mark.skipif(
+                os.name != "posix" or os.geteuid() == 0,
+                reason="real directory permissions require a non-root POSIX user",
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("retry_mode", ["pass", "diagnostic", "skip"])
+def test_persistent_result_fault_keeps_checkpoint_history(
+    jobs, phase, fault, retry_mode
+):
+    run, store, log = jobs
+    options = dict(
+        timestamped_results=True,
+        write_candidate=True,
+        write_last=True,
+        suite="grpc-rust-grpc",
+    )
+    first, initial, broken = run(
+        0, "threshold", result_fault=fault, fault_phase=phase, **options
+    )
+    root = Path("tests/python/e2e/results/perf/grpc")
+    if fault == "linux-permission":
+        # Restore access only after the child has exited and saved its checkpoint.
+        (broken / root).chmod(0o755)
+    assert initial is not None, first.stdout + first.stderr
+    expected_results = 2 if phase == "snapshot" else 3
+    assert len(initial["results"]) == expected_results
+    assert initial["required_baselines"]
+    assert first.returncode == (3 if phase == "snapshot" else 42)
+    if fault != "linux-permission":
+        assert not (broken / root).exists()
+    saved = broken / (root if fault == "linux-permission" else "displaced-results")
+    assert len(list(saved.rglob("*.json"))) == 3
+    assert not list((store / root).rglob("*.json"))
+
+    recovered, resumed, work = run(1, retry_mode, **options)
+    assert recovered.returncode == (0 if retry_mode == "pass" else 1), (
+        recovered.stdout + recovered.stderr
+    )
+    assert resumed["retained"] == 0
+    assert log.read_text().splitlines().count("passed") == 2
+    assert len(list((work / root).rglob("*.json"))) == (
+        3 if retry_mode == "skip" else 4
+    )
+    if retry_mode == "pass":
+        assert resumed["required_baselines"] == {}
+    else:
+        assert resumed["required_baselines"] == initial["required_baselines"]
+        repeated, checkpoint, _ = run(2, retry_mode, **options)
+        assert repeated.returncode == 1, repeated.stdout + repeated.stderr
+        assert checkpoint["required_baselines"] == initial["required_baselines"]
+        passed, final, final_work = run(3, **options)
+        assert passed.returncode == 0, passed.stdout + passed.stderr
+        assert final["required_baselines"] == {}
+        assert len(final["results"]) == 4
+        assert len(list((final_work / root).rglob("*.json"))) == 4
+
+
+@pytest.mark.parametrize("phase", ["snapshot", "finish"])
+def test_native_missing_results_keeps_the_original_comparison(jobs, phase):
+    run, _, _ = jobs
+    options = dict(native_grpc=True, timestamped_results=True, write_last=True)
+    first, initial, _ = run(0, result_fault="missing", fault_phase=phase, **options)
+    assert first.returncode == (3 if phase == "snapshot" else 42)
+    assert initial["required_baselines"]
+    diagnostic, resumed, _ = run(1, warmup=False, **options)
+    assert diagnostic.returncode == 1, diagnostic.stdout + diagnostic.stderr
+    assert resumed["retained"] == 0
+    assert resumed["required_baselines"] == initial["required_baselines"]
+    passed, final, _ = run(2, native_ttft=100, **options)
+    assert passed.returncode == 0, passed.stdout + passed.stderr
+    assert final["required_baselines"] == {}
 
 
 def test_interrupted_history_recovery_does_not_hide_the_original_regression(jobs):

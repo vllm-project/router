@@ -450,11 +450,9 @@ class _RetrySession:
             # An empty checkpoint would hide earlier unresolved regressions.
             print("[perf-retry] History recovery incomplete, skipping retry manifest.")
             return
-        results = sorted(
-            path
-            for path in self.result_owners
-            if (self.root / path).is_file() and not (self.root / path).is_symlink()
-        )
+        # Ownership is recorded when the scenario runs. Keep that ledger even
+        # when results later disappear; restore validates artifact availability.
+        results = sorted(self.result_owners)
         manifest = {
             "version": 2,
             "identity": self.identity,

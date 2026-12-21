@@ -306,9 +306,16 @@ Only files created or changed during that invocation's scenarios are claimed,
 so sequential HTTP and gRPC commands do not collect each other's existing files.
 If the final result snapshot fails after teardown, the error propagates and
 the affected scenario stays pending. Its next retry regenerates the missing
-results while retaining other successful scenarios. Directory scan errors also
-propagate; an initially absent result directory is allowed. A report from a
-scenario that failed teardown also stays on the original job.
+results. Other successful scenarios are retained only when their required
+artifacts restore successfully. Directory scan errors also propagate; an
+initially absent result directory is allowed. A report from a scenario that
+failed teardown also stays on the original job.
+
+The manifest preserves every report path already recorded in the ownership
+ledger. Session finish does not probe the result tree again: missing files or
+permission errors must not erase passed reports or prevent baseline history
+from being saved. Artifact validation belongs to restoration. A missing retained
+artifact forces the complete selection while preserving compatible failures.
 
 Failed or unfinished scenarios run on the new allocation. A previously failing
 scenario that now skips still fails the job. An unresolved regression requires
@@ -353,6 +360,27 @@ passed measurements. Manual retries use the same resume policy, including when
 all scenarios have already passed. A retry allocates a new job/pod; it does not
 guarantee a different physical node. Local runs without the plugin keep their
 existing case-level retries. The plugin supports serial pytest only.
+
+#### Retry checkpoint review and fault coverage
+
+Changes to retry recovery need checks across phase boundaries and repeated
+allocations. Passing the existing suite or obtaining a review score alone does
+not establish these invariants:
+
+- Recorded report ownership, outcomes and unresolved baselines survive later
+  result-tree failures. Report-free diagnostics and the ready probe remain valid.
+- Missing retained artifacts force complete selection without losing compatible
+  failure history. A diagnostic or skipped retry cannot clear that history.
+- Genuine recovery produces the expected report inventory without stale copies.
+
+Keep filesystem faults active through manifest publication, then inspect the
+next allocation's selection, history and artifact inventory. The persistent-fault
+matrix in `test_perf_job_retry.py` moves the real shared directory during the
+final snapshot or immediately before session finish. It covers missing results,
+permission failures, repeated diagnostic/skip retries and eventual baseline
+success. Non-root POSIX runs additionally remove real directory permissions;
+those cases skip on Windows and when running as root. Native gRPC cases keep the
+same failed TTFT comparison while disabling warmup on the diagnostic retry.
 
 The `x-hardware-retry` block in
 [`ci_mirror_hardwares.yml`](ci_mirror_hardwares.yml) controls all six CUDA and
