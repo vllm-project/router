@@ -84,7 +84,11 @@ impl WorkerAuth {
 
 fn bearer_metadata(key: &str) -> Result<AsciiMetadataValue, &'static str> {
     const INVALID: &str = "worker API key is invalid for ASCII gRPC authorization metadata";
-    if !key.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+    // HTTP/2 field values cannot end in whitespace. An empty key gives "Bearer ".
+    if key.is_empty()
+        || key.ends_with(' ')
+        || !key.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+    {
         return Err(INVALID);
     }
     let mut value: AsciiMetadataValue = format!("Bearer {key}").parse().map_err(|_| INVALID)?;
@@ -126,6 +130,10 @@ mod tests {
             Some("test-key")
         );
 
+        let anonymous = WorkerAuth::new(None, [url].into_iter(), true).unwrap();
+        assert!(anonymous.key_for(url).is_none());
+        assert!(anonymous.grpc_bearer_for(url).is_none());
+
         let auth = WorkerAuth::new(Some("test-key"), [url].into_iter(), true).unwrap();
         let mut request = tonic::Request::new(());
         set_bearer_auth(
@@ -139,8 +147,11 @@ mod tests {
             .unwrap()
             .is_sensitive());
         assert!(auth.key_for("grpc://worker:50052").is_none());
-        for key in ["invalid\nkey", "non-ascii-ü", "bad\tkey"] {
-            assert!(WorkerAuth::new(Some(key), [url].into_iter(), true).is_err());
+        for key in ["", "key ", "invalid\nkey", "non-ascii-ü", "bad\tkey"] {
+            assert!(
+                WorkerAuth::new(Some(key), [url].into_iter(), true).is_err(),
+                "accepted invalid test key {key:?}"
+            );
         }
     }
 }

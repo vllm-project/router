@@ -186,9 +186,8 @@ impl Default for MockVllmRs {
     }
 }
 
-/// `grpc.health.v1` that applies the mock's [`AuthorizationCheck`] and
-/// always answers `SERVING`; the router probes with `check` only, so `watch`
-/// is unimplemented.
+/// `grpc.health.v1` applies the mock's [`AuthorizationCheck`] and reports
+/// `SERVING` for the empty service name. The router uses only `check`.
 struct AuthHealth(MockVllmRs);
 
 #[tonic::async_trait]
@@ -201,6 +200,9 @@ impl tonic_health::pb::health_server::Health for AuthHealth {
         request: Request<tonic_health::pb::HealthCheckRequest>,
     ) -> Result<Response<tonic_health::pb::HealthCheckResponse>, Status> {
         self.0.authorization.verify(&request)?;
+        if !request.get_ref().service.is_empty() {
+            return Err(Status::not_found("unknown health service"));
+        }
         Ok(Response::new(tonic_health::pb::HealthCheckResponse {
             status: tonic_health::pb::health_check_response::ServingStatus::Serving as i32,
         }))
