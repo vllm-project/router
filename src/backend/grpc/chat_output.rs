@@ -51,6 +51,7 @@ fn decoded_events(
     let skip_special = reply.skip_special;
     let prefer_worker_text = reply.prefer_worker_text;
     let timeout = reply.request_timeout;
+    let deadline = reply.deadline;
     let on_first_output = reply.on_first_output.clone();
     let observer = reply.observer.clone();
     async_stream::try_stream! {
@@ -64,17 +65,14 @@ fn decoded_events(
         let mut pending_visible = String::new();
         yield DecodedTextEvent::Start { prompt_token_ids: prompt_ids.clone(), prompt_logprobs: None, prompt_token_id_logprobs: None, prompt_cache_usage: Default::default() };
         loop {
-            let msg = tokio::time::timeout(timeout, stream.next()).await
-                .map_err(|_| {
-                    let _ = error_status.set((StatusCode::GATEWAY_TIMEOUT, None));
-                    parser_error("gRPC stream exceeded request timeout")
-                })?
-                .ok_or_else(|| parser_error("gRPC stream closed before finish_info"))?
+            let msg = read_generation(&mut stream, timeout, deadline).await
                 .map_err(|e| {
                     let error = parser_error(format!("gRPC stream: {}", e.message()));
-                    let _ = error_status.set((grpc_status_code(&e), first_message.then_some(e)));
+                    let early = first_message && e.code() != tonic::Code::DeadlineExceeded;
+                    let _ = error_status.set((grpc_status_code(&e), early.then_some(e)));
                     error
-                })?;
+                })?
+                .ok_or_else(|| parser_error("gRPC stream closed before finish_info"))?;
             first_message = false;
             if let Some(info) = &msg.prompt_info {
                 prompt_tokens = info.num_prompt_tokens as usize;
@@ -454,6 +452,7 @@ mod tests {
             shape: ResponseShape::Chat,
             emit_token_ids: false,
             request_timeout: Duration::from_secs(1),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(1),
             stages: serde_json::json!({}),
             t_req: Instant::now(),
             on_first_output: None,
@@ -471,6 +470,34 @@ mod tests {
         reply.abort.answered();
         reply.abort.abort_probe = Some(probe);
         rx
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parsed_cancellation_uses_the_rpc_deadline_even_after_prompt_info() {
+        for (late, expected) in [
+            (false, StatusCode::BAD_GATEWAY),
+            (true, StatusCode::GATEWAY_TIMEOUT),
+        ] {
+            let reply = test_reply(None);
+            let deadline = reply.deadline;
+            let stream = async_stream::stream! {
+                tokio::time::sleep_until(deadline - Duration::from_millis(500)).await;
+                yield Ok(GenerateResponse {
+                    prompt_info: Some(PromptInfo::default()),
+                    ..Default::default()
+                });
+                if late {
+                    tokio::time::sleep_until(deadline).await;
+                }
+                yield Err(tonic::Status::cancelled("stream reset"));
+            };
+            let failure = ReadFailure::default();
+            let mut events = decoded_events(stream.boxed(), &reply, failure.clone());
+            while let Some(Ok(_)) = events.next().await {}
+            let (status, early) = failure.get().unwrap();
+            assert_eq!(*status, expected);
+            assert!(early.is_none());
+        }
     }
 
     #[tokio::test]

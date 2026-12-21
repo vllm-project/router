@@ -255,13 +255,22 @@ tekken tokenizers, boundaries inside long messages, and HTTP worker pools.
 - Send `documents` as objects with string values in an array. Non-string
   values and multimodal content return 400.
 
+**Capability checks.** For requests with an engine reasoning gate, the router
+calls `GetServerInfo` on each selected worker and also `GetModelInfo` when
+reasoning may still be active. P/D can reuse those checks within the request.
+A cached gRPC channel can reconnect to a different worker at the same address,
+so the router repeats the checks on subsequent requests.
+
 ## P/D Disaggregation
 
 `--vllm-pd-disaggregation` accepts all-`grpc://` prefill and decode pools.
 The router sends P a unary one-token `Generate` and D a `GenerateStream`, both
 carrying the connector's JSON in `GenerateRequest.kv.kv_transfer_params`.
-P's `FinishInfo.kv_transfer_params` is handed to D. NIXL push mode runs both
-legs concurrently once P's push identity is cached.
+When D needs P's `FinishInfo.kv_transfer_params` or routing can change D
+after prefill, the router waits for P. With a final D placement, NIXL push
+can overlap both stages using P's cached identity. Static Mooncake V1 pools
+can do the same using P's bootstrap metadata and the shared transfer ID.
+Mooncake V2 still requires P's handoff.
 
 **P/D workers must run vLLM ≥ 0.30.0.** v0.29.x passes integer connector
 fields such as ports to the engine as floats, so every decode finishes
@@ -275,6 +284,12 @@ dropped before it finishes, for example on client disconnect or a failed
 sibling leg, the router sends that worker `Control.Abort` for the engine
 request id, and repeats it once shortly after if the worker had not yet
 answered the RPC.
+
+**Parsed SSE backpressure.** During concurrent P/D, the router holds the
+Decode body while Prefill is pending. If the 16-frame queue fills and the
+parser blocks on another data frame, it cannot read a later Decode error.
+Prefill can run to completion or timeout in that case. Once the parser
+observes a failure it signals the router before queuing the error frame.
 
 The info endpoints behave as in colocated gRPC mode: `/v1/models`,
 `/get_model_info`, and `/get_server_info` are answered from the first prefill

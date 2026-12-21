@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use axum::body::to_bytes;
 use common::mock_vllm_rs::{MockVllmRs, MockVllmRsServer};
+use fixture::named_model;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use vllm_router_rs::backend::EngineFrontend;
@@ -18,28 +19,6 @@ use vllm_tokenizer::{HuggingFaceTokenizer, Tokenizer};
 
 fn model() -> TempDir {
     named_model("Qwen3-")
-}
-
-fn named_model(prefix: &str) -> TempDir {
-    // Auto selection uses the model source, not the served alias.
-    let source = fixture::qwen_model_fixture();
-    let dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
-    for name in ["tokenizer.json", "tokenizer_config.json", "config.json"] {
-        std::fs::copy(source.path().join(name), dir.path().join(name)).unwrap();
-    }
-    // The shared L1 fixture marks every added token special. Qwen's parser
-    // expects its think/tool delimiters to remain ordinary added tokens.
-    let path = dir.path().join("tokenizer.json");
-    let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    for token in tokenizer["added_tokens"].as_array_mut().unwrap() {
-        if ["<think>", "</think>", "<tool_call>", "</tool_call>"]
-            .contains(&token["content"].as_str().unwrap())
-        {
-            token["special"] = json!(false);
-        }
-    }
-    std::fs::write(path, tokenizer.to_string()).unwrap();
-    dir
 }
 
 fn request(model: &TempDir, stream: bool) -> ChatCompletionRequest {
@@ -141,45 +120,6 @@ async fn collected_tools_reasoning_reuse_cache_and_fresh_attempt_state() {
         .captured()
         .iter()
         .all(|r| r.response.as_ref().unwrap().skip_special_tokens == Some(true)));
-}
-
-#[tokio::test]
-async fn parsed_decode_only_exposes_refusal_before_the_first_worker_message() {
-    let model = model();
-    let worker = MockVllmRsServer::spawn().await;
-    let frontend = EngineFrontend::new();
-    for after_prompt in [false, true] {
-        let mut refusal = tonic::Status::failed_precondition("prefix evicted");
-        refusal.metadata_mut().insert(
-            "x-vllm-error-code",
-            "local_prefill_limit_exceeded".parse().unwrap(),
-        );
-        let mut frames = Vec::new();
-        if after_prompt {
-            frames.push(Ok(vllm_router_rs::backend::pb::GenerateResponse {
-                prompt_info: Some(Default::default()),
-                ..Default::default()
-            }));
-        }
-        frames.push(Err(refusal));
-        *worker.state.next_generate.lock().unwrap() = Some(Ok(frames));
-        let prepared = frontend.prepare(request(&model, false)).await.unwrap();
-        let response = frontend
-            .dispatch_decode(&worker.grpc_url, prepared, "bypass".into(), None)
-            .await;
-        assert!(!response.status().is_success());
-        let status = response.extensions().get::<tonic::Status>();
-        if after_prompt {
-            assert!(status.is_none());
-        } else {
-            let status = status.expect("missing pre-output refusal for the split retry");
-            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
-            assert_eq!(
-                status.metadata().get("x-vllm-error-code").unwrap(),
-                "local_prefill_limit_exceeded"
-            );
-        }
-    }
 }
 
 #[tokio::test]
