@@ -336,6 +336,7 @@ impl WorkerLifecycle {
                 SourceAction::Keep
             }
             Some(probe) => {
+                self.active.store(false, Ordering::Release);
                 state.info = None;
                 // Keep the aliases available if replacement admission fails.
                 state.base_models = probe.worker.base_models.clone().unwrap_or_default();
@@ -670,6 +671,13 @@ impl KvIndexSupervisor {
                 // A probe may cross the deadline while it is in flight.
                 if provider.lifecycle.expire_if_needed() {
                     invalidate(&handles);
+                }
+                let (observed_layout, local_prefill) = observed_layout.unzip();
+                if let Some(enabled) = local_prefill {
+                    if let Some(descriptor) = provider.lifecycle.state.lock().descriptor.as_mut() {
+                        descriptor.server_info.nixl_pull_local_prefill =
+                            enabled && provider.lifecycle.active.load(Ordering::Acquire);
+                    }
                 }
                 if let (Some(mooncake), Some(observed)) = (&mooncake, observed_layout) {
                     if let Some(installed) = installed.upgrade() {

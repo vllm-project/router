@@ -38,6 +38,55 @@ fn worker_http_auth(
     }
 }
 
+/// Flush the cache at one HTTP worker endpoint.
+pub(crate) async fn flush_worker_cache(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<(), String> {
+    let request = client.post(format!("{base_url}/flush_cache"));
+    let response = worker_http_auth(request, api_key)
+        .send()
+        .await
+        .map_err(|error| format!("error: {error}"))?;
+    let status = response.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(format!("returned status: {status}"))
+    }
+}
+
+/// Read the load reported by an HTTP worker after the caller resolves its DP URL.
+pub(crate) async fn fetch_worker_load(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Option<isize> {
+    // Normalize like the cache flush path so a configured trailing slash
+    // does not produce `//get_load`.
+    let base_url = base_url.trim_end_matches('/');
+    let url = format!("{base_url}/get_load");
+    let response = match worker_get(client, &url, api_key).send().await {
+        Ok(response) if response.status().is_success() => response,
+        Ok(response) => {
+            tracing::debug!(%base_url, status = %response.status(), "Worker load request failed");
+            return None;
+        }
+        Err(error) => {
+            tracing::debug!(%base_url, %error, "Failed to request worker load");
+            return None;
+        }
+    };
+    match response.json::<serde_json::Value>().await {
+        Ok(body) => body.get("load")?.as_i64().map(|load| load as isize),
+        Err(error) => {
+            tracing::debug!(%base_url, %error, "Failed to read worker load");
+            None
+        }
+    }
+}
+
 /// Core worker abstraction that represents a backend service
 #[async_trait]
 pub trait Worker: Send + Sync + fmt::Debug {
