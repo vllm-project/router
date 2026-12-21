@@ -22,8 +22,34 @@
 //!
 //! Requests without any session identifier are still load-balanced to the
 //! least-loaded replica, but are *not* recorded as active sessions.
+//!
+//! P/D prefill token mode (`VLLM_ROUTER_SLL_PREFILL_LOAD=tokens`, off by
+//! default): on a P/D prefill stage, a new session goes to the replica with
+//! the least in-flight prefill work the stage reports, then the fewest active
+//! sessions. The policy sizes each prefill request from its body (4 bytes a
+//! token): a placement is charged its whole prompt, and a sticky hit only what
+//! the prompt grew by since the session's previous request, which the
+//! replica's prefix cache does not hold yet. P/D admission keeps these charges
+//! until the prefill leg ends. Sessions differ hugely in size, so the number
+//! of sessions a prefill replica holds says little about the prefill queued
+//! on it. Other stages and the regular router keep the session-count rule.
+//!
+//! Staying on the same replica does not make the previous prompt a prefix-cache
+//! hit: a session may replace its context, for example when it compacts it.
+//! A sticky hit is therefore charged only its growth when its body verifiably
+//! keeps the previous body: the session records block hashes of the previous
+//! body taken from its start and from its end, and the new body must match
+//! them up to a single insertion point (new turns are added inside the message
+//! list, before the fields that follow it). Up to two partial blocks around
+//! that point go unchecked. Any other change is charged the whole prompt.
+//!
+//! The size estimate is the whole request body, so inline images or audio,
+//! tool schemas and sampling fields count as prompt. A session's recorded
+//! prompt advances when it is placed, so a turn that is sent again after a
+//! failed or cancelled prefill counts as a hit with no growth.
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,6 +57,7 @@ use tracing::{debug, info, warn};
 
 use super::get_healthy_worker_indices;
 use super::LoadBalancingPolicy;
+use super::PrefillCharge;
 use super::RequestHeaders;
 use crate::core::Worker;
 use crate::routing_key;
@@ -41,14 +68,132 @@ pub const DEFAULT_SESSION_EXPIRATION_SECS: u64 = 7200;
 /// Environment variable to override the session expiration (in seconds).
 pub const SESSION_EXPIRATION_ENV: &str = "VLLM_ROUTER_SLL_SESSION_EXPIRATION_IN_S";
 
+/// Environment variable selecting what a P/D prefill stage places new
+/// sessions by: `sessions` (default) or `tokens`.
+pub const PREFILL_LOAD_ENV: &str = "VLLM_ROUTER_SLL_PREFILL_LOAD";
+
+/// Request body bytes per estimated prompt token, the router's default
+/// tokens-per-byte ratio (0.25) when it does not tokenize.
+const BYTES_PER_TOKEN: u64 = 4;
+
 /// Minimum interval between full expiration sweeps to bound per-request cost.
 const SWEEP_INTERVAL_SECS: u64 = 60;
+
+/// Block size of a session's body fingerprint.
+const FINGERPRINT_BLOCK_BYTES: usize = 1024;
+
+/// What a P/D prefill stage places new sessions by.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PrefillLoad {
+    /// Fewest active sessions, as on every other stage.
+    #[default]
+    Sessions,
+    /// Least load the stage reports, then fewest active sessions; the policy
+    /// sizes each prefill request (see the module docs).
+    Tokens,
+}
 
 /// Bookkeeping for a single active session.
 #[derive(Debug)]
 struct SessionEntry {
     worker_url: String,
     last_access: Instant,
+    /// The session's last prefill request, in prefill token mode.
+    prompt: Option<SizedPrompt>,
+}
+
+/// A healthy replica a request may go to. `load` is set only when the
+/// placement ranks by load.
+#[derive(Debug)]
+struct Candidate {
+    index: usize,
+    url: String,
+    load: Option<usize>,
+}
+
+/// Estimated prompt tokens of a request body.
+fn estimate_prompt_tokens(request_text: &str) -> u64 {
+    (request_text.len() as u64).div_ceil(BYTES_PER_TOKEN)
+}
+
+/// Block hashes of a request body, taken from its start and from its end, to
+/// tell whether a later body keeps it (see the module docs). They cost 16 bytes
+/// per KiB of body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BodyFingerprint {
+    len: usize,
+    /// `head[i]` hashes the first `i + 1` whole blocks.
+    head: Vec<u64>,
+    /// `tail[i]` hashes the last `i + 1` whole blocks.
+    tail: Vec<u64>,
+}
+
+impl BodyFingerprint {
+    fn of(text: &str) -> Self {
+        let bytes = text.as_bytes();
+        let chain = |blocks: &mut dyn Iterator<Item = &[u8]>| {
+            let mut hasher = DefaultHasher::new();
+            blocks
+                .map(|block| {
+                    hasher.write(block);
+                    hasher.finish()
+                })
+                .collect()
+        };
+        Self {
+            len: bytes.len(),
+            head: chain(&mut bytes.chunks_exact(FINGERPRINT_BLOCK_BYTES)),
+            tail: chain(&mut bytes.rchunks_exact(FINGERPRINT_BLOCK_BYTES)),
+        }
+    }
+
+    /// Whether `next` keeps this body around a single insertion point: every
+    /// whole block but at most two partial ones matches from the start or
+    /// from the end.
+    fn continued_by(&self, next: &Self) -> bool {
+        if next.len < self.len {
+            return false;
+        }
+        let matching = |ours: &[u64], theirs: &[u64]| {
+            ours.iter()
+                .zip(theirs)
+                .take_while(|(ours, theirs)| ours == theirs)
+                .count()
+        };
+        let verified = (matching(&self.head, &next.head) + matching(&self.tail, &next.tail))
+            * FINGERPRINT_BLOCK_BYTES;
+        verified + 2 * FINGERPRINT_BLOCK_BYTES > self.len
+    }
+}
+
+/// A prefill request body as the policy sizes it.
+#[derive(Debug, Clone)]
+struct SizedPrompt {
+    tokens: u64,
+    fingerprint: BodyFingerprint,
+}
+
+impl SizedPrompt {
+    fn of(request_text: &str) -> Self {
+        Self {
+            tokens: estimate_prompt_tokens(request_text),
+            fingerprint: BodyFingerprint::of(request_text),
+        }
+    }
+}
+
+/// Work of a sticky hit: what the prompt grew by since the session's previous
+/// request when the new body keeps the previous one. Otherwise, or for a
+/// session without a recorded prompt, the prompt is charged whole: the
+/// replica's cache may not hold it.
+fn hit_charge(prompt: &SizedPrompt, previous: Option<&SizedPrompt>) -> PrefillCharge {
+    match previous {
+        Some(previous) if previous.fingerprint.continued_by(&prompt.fingerprint) => PrefillCharge {
+            new_tokens: prompt.tokens.saturating_sub(previous.tokens),
+            cached_tokens: previous.tokens,
+        },
+        _ => PrefillCharge::whole(prompt.tokens),
+    }
 }
 
 /// Internal mutable state guarded by a single mutex so that "find least-loaded
@@ -68,13 +213,16 @@ struct SllState {
 pub struct StickyLeastLoadedPolicy {
     state: Mutex<SllState>,
     session_expiration: Duration,
+    prefill_load: PrefillLoad,
 }
 
 impl StickyLeastLoadedPolicy {
     /// Create a new policy, reading the session expiration from the environment
-    /// (falling back to [`DEFAULT_SESSION_EXPIRATION_SECS`]).
+    /// (falling back to [`DEFAULT_SESSION_EXPIRATION_SECS`]) and the P/D
+    /// prefill placement from `VLLM_ROUTER_SLL_PREFILL_LOAD`.
     pub fn new() -> Self {
         Self::with_expiration_secs(Self::expiration_secs_from_env())
+            .with_prefill_load(Self::prefill_load_from_env())
     }
 
     /// Create a new policy with an explicit session expiration (in seconds).
@@ -86,6 +234,34 @@ impl StickyLeastLoadedPolicy {
                 last_sweep: Instant::now(),
             }),
             session_expiration: Duration::from_secs(secs),
+            prefill_load: PrefillLoad::default(),
+        }
+    }
+
+    /// Set what a P/D prefill stage places new sessions by.
+    pub fn with_prefill_load(mut self, prefill_load: PrefillLoad) -> Self {
+        self.prefill_load = prefill_load;
+        self
+    }
+
+    fn prefill_load_from_env() -> PrefillLoad {
+        Self::parse_prefill_load(std::env::var(PREFILL_LOAD_ENV).ok().as_deref())
+    }
+
+    fn parse_prefill_load(value: Option<&str>) -> PrefillLoad {
+        match value
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("") | Some("sessions") => PrefillLoad::Sessions,
+            Some("tokens") => PrefillLoad::Tokens,
+            Some(other) => {
+                warn!(
+                    "Invalid {} value '{}', using 'sessions' (valid: sessions, tokens)",
+                    PREFILL_LOAD_ENV, other
+                );
+                PrefillLoad::Sessions
+            }
         }
     }
 
@@ -143,37 +319,39 @@ impl StickyLeastLoadedPolicy {
     /// Pick the least-loaded replica among `candidates`, breaking ties with
     /// consistent (rendezvous) hashing of `tie_break_key`.
     ///
-    /// `candidates` is a slice of `(worker_index, worker_url)` for healthy
-    /// replicas. Returns the chosen `worker_index`.
+    /// `candidates` are the healthy replicas. A replica is ranked by its load
+    /// when the candidate carries one, then by its active sessions. Returns the
+    /// chosen worker index.
     fn select_least_loaded(
         counts: &HashMap<String, usize>,
-        candidates: &[(usize, String)],
+        candidates: &[Candidate],
         tie_break_key: &str,
     ) -> usize {
-        let min_count = candidates
-            .iter()
-            .map(|(_, url)| counts.get(url).copied().unwrap_or(0))
-            .min()
-            .unwrap_or(0);
+        let rank = |candidate: &Candidate| {
+            (
+                candidate.load.unwrap_or(0),
+                counts.get(&candidate.url).copied().unwrap_or(0),
+            )
+        };
+        let min_rank = candidates.iter().map(rank).min().unwrap_or_default();
 
         // Among replicas at the minimum load, deterministically pick one using
         // rendezvous hashing (highest hash wins).
         let mut best: Option<(usize, u64)> = None;
-        for (idx, url) in candidates {
-            let count = counts.get(url).copied().unwrap_or(0);
-            if count != min_count {
+        for candidate in candidates {
+            if rank(candidate) != min_rank {
                 continue;
             }
-            let weight = routing_key::fbi_hash(&format!("{}:{}", tie_break_key, url));
+            let weight = routing_key::fbi_hash(&format!("{}:{}", tie_break_key, candidate.url));
             match best {
                 Some((_, best_weight)) if best_weight >= weight => {}
-                _ => best = Some((*idx, weight)),
+                _ => best = Some((candidate.index, weight)),
             }
         }
 
         // `candidates` is non-empty (callers ensure healthy workers exist), so
         // `best` is always populated.
-        best.map(|(idx, _)| idx).unwrap_or(candidates[0].0)
+        best.map(|(idx, _)| idx).unwrap_or(candidates[0].index)
     }
 
     fn record_selection(&self, worker: &Arc<dyn Worker>) {
@@ -198,22 +376,32 @@ impl StickyLeastLoadedPolicy {
     }
 }
 
-impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
-    fn select_worker_with_headers(
+impl StickyLeastLoadedPolicy {
+    /// Route one request. With `size_prefill` (a P/D prefill stage in token
+    /// mode) a new session is placed by the load the stage reports before
+    /// session counts, and the pick comes with the prompt work it adds: a
+    /// placement its whole estimated prompt, a sticky hit its growth.
+    fn route(
         &self,
         workers: &[Arc<dyn Worker>],
         request_text: Option<&str>,
         headers: Option<&RequestHeaders>,
-    ) -> Option<usize> {
+        size_prefill: bool,
+    ) -> Option<(usize, Option<PrefillCharge>)> {
         let healthy_indices = get_healthy_worker_indices(workers);
         if healthy_indices.is_empty() {
             return None;
         }
 
-        let candidates: Vec<(usize, String)> = healthy_indices
+        let candidates: Vec<Candidate> = healthy_indices
             .iter()
-            .map(|&idx| (idx, workers[idx].url().to_string()))
+            .map(|&idx| Candidate {
+                index: idx,
+                url: workers[idx].url().to_string(),
+                load: size_prefill.then(|| workers[idx].load()),
+            })
             .collect();
+        let prompt = request_text.filter(|_| size_prefill).map(SizedPrompt::of);
 
         let session_id = routing_key::extract_session_id(request_text, headers);
         let now = Instant::now();
@@ -230,7 +418,10 @@ impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
                 drop(state);
                 self.record_selection(&workers[idx]);
                 debug!("SLL: stateless request routed to '{}'", workers[idx].url());
-                return Some(idx);
+                return Some((
+                    idx,
+                    prompt.map(|prompt| PrefillCharge::whole(prompt.tokens)),
+                ));
             }
         };
 
@@ -246,11 +437,18 @@ impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
             let assigned = if expired {
                 None
             } else {
-                candidates.iter().find(|(_, url)| *url == worker_url)
+                candidates
+                    .iter()
+                    .find(|candidate| candidate.url == worker_url)
             };
-            if let Some(&(idx, _)) = assigned {
+            if let Some(idx) = assigned.map(|candidate| candidate.index) {
+                let mut charge = None;
                 if let Some(entry) = state.sessions.get_mut(&session_id) {
                     entry.last_access = now;
+                    if let Some(prompt) = prompt {
+                        charge = Some(hit_charge(&prompt, entry.prompt.as_ref()));
+                        entry.prompt = Some(prompt);
+                    }
                 }
                 drop(state);
                 self.record_selection(&workers[idx]);
@@ -258,7 +456,7 @@ impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
                     "SLL: session '{}' -> existing replica '{}'",
                     session_id, worker_url
                 );
-                return Some(idx);
+                return Some((idx, charge));
             }
 
             // Session expired, or its replica is gone/unhealthy: drop the stale
@@ -276,11 +474,15 @@ impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
         // New session: assign to least-loaded replica (tie-broken by hashing).
         let idx = Self::select_least_loaded(&state.active_counts, &candidates, &session_id);
         let worker_url = workers[idx].url().to_string();
+        let charge = prompt
+            .as_ref()
+            .map(|prompt| PrefillCharge::whole(prompt.tokens));
         state.sessions.insert(
             session_id.clone(),
             SessionEntry {
                 worker_url: worker_url.clone(),
                 last_access: now,
+                prompt,
             },
         );
         *state.active_counts.entry(worker_url.clone()).or_insert(0) += 1;
@@ -292,7 +494,37 @@ impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
             "SLL: new session '{}' -> replica '{}' (active sessions on replica: {})",
             session_id, worker_url, new_count
         );
-        Some(idx)
+        Some((idx, charge))
+    }
+}
+
+impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
+    fn select_worker_with_headers(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        request_text: Option<&str>,
+        headers: Option<&RequestHeaders>,
+    ) -> Option<usize> {
+        self.route(workers, request_text, headers, false)
+            .map(|(idx, _)| idx)
+    }
+
+    fn ranks_prefill_by_tokens(&self) -> bool {
+        self.prefill_load == PrefillLoad::Tokens
+    }
+
+    fn select_prefill(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        request_text: Option<&str>,
+        headers: Option<&RequestHeaders>,
+    ) -> Option<(usize, Option<PrefillCharge>)> {
+        self.route(
+            workers,
+            request_text,
+            headers,
+            self.prefill_load == PrefillLoad::Tokens,
+        )
     }
 
     fn finish_session(&self, session_id: &str) {
@@ -577,5 +809,246 @@ mod tests {
         assert_eq!(policy.active_count_for(&original), 1);
         assert_eq!(policy.active_count_for(&other), 1);
         assert_eq!(policy.active_session_count(), 2);
+    }
+
+    fn token_policy() -> StickyLeastLoadedPolicy {
+        StickyLeastLoadedPolicy::with_expiration_secs(DEFAULT_SESSION_EXPIRATION_SECS)
+            .with_prefill_load(PrefillLoad::Tokens)
+    }
+
+    /// A request body of `tokens` estimated prompt tokens.
+    fn body_of(tokens: usize) -> String {
+        "x".repeat(tokens * BYTES_PER_TOKEN as usize)
+    }
+
+    #[test]
+    fn test_prefill_load_parsing() {
+        for (value, expected) in [
+            (None, PrefillLoad::Sessions),
+            (Some(""), PrefillLoad::Sessions),
+            (Some("sessions"), PrefillLoad::Sessions),
+            (Some(" tokens "), PrefillLoad::Tokens),
+            (Some("Tokens"), PrefillLoad::Tokens),
+            (Some("bogus"), PrefillLoad::Sessions),
+        ] {
+            assert_eq!(
+                StickyLeastLoadedPolicy::parse_prefill_load(value),
+                expected,
+                "{value:?}"
+            );
+        }
+        assert!(!StickyLeastLoadedPolicy::with_expiration_secs(1).ranks_prefill_by_tokens());
+        assert!(token_policy().ranks_prefill_by_tokens());
+    }
+
+    #[test]
+    fn test_token_mode_places_new_prefill_sessions_by_load_then_sessions() {
+        let policy = token_policy();
+        let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+        let body = body_of(10);
+
+        // Equal loads: the session counts decide, so the first two sessions
+        // spread over both replicas.
+        let first = policy
+            .select_prefill(&workers, Some(&body), Some(&header_with_session("s0")))
+            .unwrap()
+            .0;
+        let second = policy
+            .select_prefill(&workers, Some(&body), Some(&header_with_session("s1")))
+            .unwrap()
+            .0;
+        assert_ne!(first, second);
+
+        // New sessions follow the load even when that piles sessions up on
+        // one replica: the session-count rule would alternate.
+        workers[second].increment_load();
+        workers[second].increment_load();
+        for i in 2..6 {
+            let (idx, _) = policy
+                .select_prefill(
+                    &workers,
+                    Some(&body),
+                    Some(&header_with_session(&format!("s{i}"))),
+                )
+                .unwrap();
+            assert_eq!(idx, first, "s{i} must go to the less loaded replica");
+        }
+        assert_eq!(policy.active_count_for(workers[first].url()), 5);
+        assert_eq!(policy.active_count_for(workers[second].url()), 1);
+
+        // Sticky hits stay put whatever the load.
+        let (idx, _) = policy
+            .select_prefill(&workers, Some(&body), Some(&header_with_session("s1")))
+            .unwrap();
+        assert_eq!(idx, second);
+    }
+
+    #[test]
+    fn test_token_mode_charges_whole_prompt_then_growth() {
+        let policy = token_policy();
+        let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+        let headers = header_with_session("sess");
+        let charge = |tokens: usize| {
+            policy
+                .select_prefill(&workers, Some(&body_of(tokens)), Some(&headers))
+                .unwrap()
+                .1
+        };
+
+        assert_eq!(charge(100), Some(PrefillCharge::whole(100)));
+        // A later turn is charged only what its prompt grew by.
+        assert_eq!(
+            charge(130),
+            Some(PrefillCharge {
+                new_tokens: 30,
+                cached_tokens: 100
+            })
+        );
+        assert_eq!(
+            charge(130),
+            Some(PrefillCharge {
+                new_tokens: 0,
+                cached_tokens: 130
+            })
+        );
+        // A prompt that shrank may not be cached: charged whole.
+        assert_eq!(charge(40), Some(PrefillCharge::whole(40)));
+
+        // A session that moves is placed again and charged whole.
+        let (idx, _) = policy
+            .select_prefill(&workers, Some(&body_of(40)), Some(&headers))
+            .unwrap();
+        workers[idx].set_healthy(false);
+        let (moved, charge) = policy
+            .select_prefill(&workers, Some(&body_of(50)), Some(&headers))
+            .unwrap();
+        assert_ne!(moved, idx);
+        assert_eq!(charge, Some(PrefillCharge::whole(50)));
+
+        // Without a session the request is charged whole and not recorded.
+        let (_, charge) = policy
+            .select_prefill(&workers, Some(&body_of(7)), None)
+            .unwrap();
+        assert_eq!(charge, Some(PrefillCharge::whole(7)));
+        assert_eq!(policy.active_session_count(), 1);
+    }
+
+    /// A chat request body with fields after the message list, as clients
+    /// commonly send it (the router keeps the request's key order).
+    fn chat_body(system: &str, turns: &[String]) -> String {
+        let messages: Vec<String> =
+            std::iter::once(format!(r#"{{"content":"{system}","role":"system"}}"#))
+                .chain(
+                    turns
+                        .iter()
+                        .map(|turn| format!(r#"{{"content":"{turn}","role":"user"}}"#)),
+                )
+                .collect();
+        format!(
+            r#"{{"max_tokens":512,"messages":[{}],"model":"m","tools":[{{"name":"{}"}}]}}"#,
+            messages.join(","),
+            "t".repeat(3000)
+        )
+    }
+
+    fn turn(fill: char, bytes: usize) -> String {
+        fill.to_string().repeat(bytes)
+    }
+
+    #[test]
+    fn test_token_mode_charges_growth_only_when_the_body_continues() {
+        let policy = token_policy();
+        let workers = make_workers(&["http://w1:8000"]);
+        let headers = header_with_session("sess");
+        let charge = |body: &str| {
+            policy
+                .select_prefill(&workers, Some(body), Some(&headers))
+                .unwrap()
+                .1
+                .unwrap()
+        };
+        let tokens = estimate_prompt_tokens;
+        let growth = |from: &str, to: &str| PrefillCharge {
+            new_tokens: tokens(to) - tokens(from),
+            cached_tokens: tokens(from),
+        };
+        let system = "s".repeat(3000);
+
+        let first = chat_body(&system, &[turn('a', 8000)]);
+        assert_eq!(charge(&first), PrefillCharge::whole(tokens(&first)));
+
+        // A turn added to the message list keeps the previous body: only the
+        // growth is charged.
+        let second = chat_body(&system, &[turn('a', 8000), turn('b', 2000)]);
+        assert_eq!(charge(&second), growth(&first, &second));
+
+        // Compaction: the same system prompt and tools around a summary that
+        // replaces the conversation, at the same byte length. The replica
+        // may recompute the whole context, so the whole prompt is charged.
+        let summary = second.len() - chat_body(&system, &[String::new()]).len();
+        let compacted = chat_body(&system, &[turn('c', summary)]);
+        assert_eq!(compacted.len(), second.len());
+        assert_eq!(charge(&compacted), PrefillCharge::whole(tokens(&compacted)));
+
+        // A longer body that replaces the context is charged whole too.
+        let replaced = chat_body(&system, &[turn('d', 14000)]);
+        assert!(replaced.len() > compacted.len());
+        assert_eq!(charge(&replaced), PrefillCharge::whole(tokens(&replaced)));
+
+        // The session's record follows its latest body: the next turn on top
+        // of the replaced context is charged its growth again.
+        let next = chat_body(&system, &[turn('d', 14000), turn('e', 500)]);
+        assert_eq!(charge(&next), growth(&replaced, &next));
+        // Sent again, as after a failed prefill: nothing new.
+        assert_eq!(charge(&next), growth(&next, &next));
+    }
+
+    #[test]
+    fn test_body_fingerprint_needs_the_previous_body_kept() {
+        let body = |middle: &str| format!("{}{middle}{}", "h".repeat(5000), "t".repeat(5000));
+        let previous = BodyFingerprint::of(&body("m"));
+        // An insertion anywhere keeps the body.
+        assert!(previous.continued_by(&BodyFingerprint::of(&body("m plus a new turn"))));
+        assert!(previous.continued_by(&BodyFingerprint::of(&format!("x{}", body("m")))));
+        assert!(previous.continued_by(&BodyFingerprint::of(&format!("{}x", body("m")))));
+        // A change beyond two blocks around one point does not, whatever the
+        // length.
+        let changed_head = format!("{}m{}", "H".repeat(5000), "t".repeat(5000));
+        assert!(!previous.continued_by(&BodyFingerprint::of(&changed_head)));
+        let changed_tail = format!("{}m{}", "h".repeat(5000), "T".repeat(6000));
+        assert!(!previous.continued_by(&BodyFingerprint::of(&changed_tail)));
+        // A shorter body never does.
+        assert!(!previous.continued_by(&BodyFingerprint::of(&body(""))));
+    }
+
+    #[test]
+    fn test_token_mode_leaves_other_selections_unchanged() {
+        // Regular and decode selection keep the session-count rule and size
+        // nothing; so does the default mode on the prefill stage.
+        let token = token_policy();
+        let default =
+            StickyLeastLoadedPolicy::with_expiration_secs(DEFAULT_SESSION_EXPIRATION_SECS);
+        let body = body_of(10);
+        for (policy, prefill) in [(&token, false), (&default, true)] {
+            let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+            let pick = |session: &str| {
+                let headers = header_with_session(session);
+                if prefill {
+                    let (idx, charge) = policy
+                        .select_prefill(&workers, Some(&body), Some(&headers))
+                        .unwrap();
+                    assert_eq!(charge, None);
+                    idx
+                } else {
+                    policy
+                        .select_worker_with_headers(&workers, Some(&body), Some(&headers))
+                        .unwrap()
+                }
+            };
+            let first = pick("a");
+            // Load on the other replica does not matter: the fewest sessions do.
+            workers[1 - first].increment_load();
+            assert_eq!(pick("b"), 1 - first);
+        }
     }
 }
