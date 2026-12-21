@@ -1401,6 +1401,59 @@ def test_zero_prefill_counters_are_preserved(prefill_run):
 
 
 @pytest.mark.parametrize(
+    "bad_row,replay_rc,valid_tail",
+    [
+        (b'{"request_id":', 42, False),
+        (b'{"request_id":"\xe4\xb8', 0, False),
+        (b"not json", 0, True),
+        (b"null", 0, True),
+    ],
+    ids=["truncated", "split-utf8", "middle", "non-object"],
+)
+def test_bad_request_row_retains_complete_measurements(
+    prefill_run, bad_row, replay_rc, valid_tail, capsys
+):
+    run = prefill_run
+    requests = run.out / "result/requests.jsonl"
+    valid = requests.read_bytes()
+    tail = b"\n" + valid.replace(b"request-0-0", b"request-0-1") if valid_tail else b""
+    requests.write_bytes(valid + b"\n\n" + bad_row + tail)
+    observed = []
+
+    def validate(result_dir, rows, *, task_num):
+        observed.extend(r["request_id"] for r in rows)
+        return {"errors": ["incomplete replay"] if replay_rc else []}
+
+    with pytest.raises(SystemExit) as failure:
+        log_summary.write_calibration(
+            run,
+            replay_validator=validate,
+            result_dir=requests.parent,
+            replay_rc=replay_rc,
+            wall_seconds=1,
+            stalled=False,
+        )
+    assert failure.value.code == 1
+    assert observed == (
+        ["request-0-0", "request-0-1"] if valid_tail else ["request-0-0"]
+    )
+    _assert_failed_result(run)
+    output = capsys.readouterr().out
+    stats = _summary_stats(output)
+    assert stats["ok"] is False
+    assert (
+        stats["requests"] == stats["success"] == stats["ttft_s"]["n"] == len(observed)
+    )
+    errors = stats["replay_validation"]["errors"]
+    assert any("requests.jsonl line 3" in error for error in errors)
+    assert "DIAGNOSTIC replay completeness: requests.jsonl line 3" in output
+    if replay_rc:
+        assert "incomplete replay" in errors
+        assert "DIAGNOSTIC replay failed (exit 42)" in output
+
+
+@pytest.mark.parametrize("blocked", ["results", "calibration", "both"])
+@pytest.mark.parametrize(
     "replay_rc,snapshot_errors,diagnostic",
     [
         (42, [], "replay failed (exit 42)"),
@@ -1408,18 +1461,31 @@ def test_zero_prefill_counters_are_preserved(prefill_run):
     ],
     ids=["replay", "snapshot"],
 )
-def test_results_copy_error_preserves_failure_summary(
-    prefill_run, replay_rc, snapshot_errors, diagnostic, capsys
+def test_archive_error_preserves_failure_summary(
+    prefill_run, replay_rc, snapshot_errors, diagnostic, blocked, monkeypatch, capsys
 ):
     run = prefill_run
-    (run.out / "published").write_text("blocks results directory", encoding="utf-8")
+    published = run.out / "published"
+    calibration = run.out / "calibration.json"
+    if blocked in {"results", "both"}:
+        published.write_text("blocks results directory", encoding="utf-8")
+    if blocked in {"calibration", "both"}:
+        calibration.write_text('{"ok": true, "stale": true}', encoding="utf-8")
+        replace = type(calibration).replace
+
+        def fail_calibration(path, target):
+            if target == calibration:
+                raise OSError("calibration unavailable")
+            return replace(path, target)
+
+        monkeypatch.setattr(type(calibration), "replace", fail_calibration)
     with pytest.raises(SystemExit) as failure:
         log_summary.write_calibration(
             run,
             replay_validator=accepted_replay,
             result_dir=run.out / "result",
             replay_rc=replay_rc,
-            wall_seconds=1,
+            wall_seconds=float("inf"),
             stalled=False,
             snapshot_errors=snapshot_errors,
         )
@@ -1428,17 +1494,57 @@ def test_results_copy_error_preserves_failure_summary(
     assert "Could not save performance result" in captured.err
     assert f"DIAGNOSTIC {diagnostic}" in captured.out
     assert f"cell_dir: {run.out.resolve()}" in captured.out
-    assert "results_json:" not in captured.out
-    stats = json.loads((run.out / "calibration.json").read_text(encoding="utf-8"))
+    stats = _summary_stats(captured.out)
     assert stats["ok"] is False
-    assert _summary_stats(captured.out) == stats
+    assert stats["wall_seconds"] is None
+    assert stats["returncode"] == replay_rc
+    assert stats["snapshot_errors"] == snapshot_errors
+    if blocked == "results":
+        assert json.loads(calibration.read_text(encoding="utf-8")) == stats
+    else:
+        assert "calibration unavailable" in captured.err
+        assert json.loads(calibration.read_text(encoding="utf-8"))["stale"] is True
+    if blocked == "calibration":
+        (report,) = published.rglob("*.json")
+        assert json.loads(report.read_text(encoding="utf-8")) == stats
+        assert f"results_json: {report.resolve()}" in captured.out
+    else:
+        assert "results_json:" not in captured.out
 
 
+def test_archive_error_preserves_diagnostics_for_unserializable_stats(
+    prefill_run, capsys
+):
+    run = prefill_run
+    with pytest.raises(SystemExit) as failure:
+        log_summary.write_calibration(
+            run,
+            replay_validator=lambda *args, **kw: {"errors": [], "detail": object()},
+            result_dir=run.out / "result",
+            replay_rc=42,
+            wall_seconds=1,
+            stalled=False,
+        )
+    assert failure.value.code == 1
+    captured = capsys.readouterr()
+    assert "Could not save performance result" in captured.err
+    assert "DIAGNOSTIC replay failed (exit 42)" in captured.out
+    assert _summary_stats(captured.out)["replay_validation"]["detail"] is None
+    assert "results_json:" not in captured.out
+
+
+@pytest.mark.parametrize("blocked", ["results", "calibration"])
 @pytest.mark.parametrize("passes", [False, True])
-def test_results_copy_error_preserves_threshold_retries(prefill_run, passes, capsys):
+def test_archive_error_preserves_threshold_retries(
+    prefill_run, passes, blocked, capsys
+):
     run = prefill_run
     root = run.out / "published"
-    root.write_text("blocks results directory", encoding="utf-8")
+    calibration = run.out / "calibration.json"
+    if blocked == "results":
+        root.write_text("blocks results directory", encoding="utf-8")
+    else:
+        calibration.mkdir()
     config = BaselineConfig.from_case(
         {
             "retry": 2,
@@ -1469,12 +1575,20 @@ def test_results_copy_error_preserves_threshold_retries(prefill_run, passes, cap
     with pytest.raises(OSError if passes else BaselineRegression):
         run_with_baseline(config, measure)
     assert attempts == ([1] if passes else [1, 2, 3])
-    stats = json.loads((run.out / "calibration.json").read_text(encoding="utf-8"))
-    assert stats["ok"] is passes
+    if blocked == "results":
+        assert json.loads(calibration.read_text(encoding="utf-8"))["ok"] is passes
+    else:
+        reports = [
+            json.loads(p.read_text(encoding="utf-8")) for p in root.rglob("*.json")
+        ]
+        assert sorted(r["attempt"] for r in reports) == ([] if passes else attempts)
+        assert all(r["ok"] is False for r in reports)
     if not passes:
         captured = capsys.readouterr()
         assert "Could not save performance result" in captured.err
-        assert "results_json:" not in captured.out
+        assert captured.out.count("results_json:") == (
+            len(attempts) if blocked == "calibration" else 0
+        )
         assert captured.out.count("STATS ") == len(attempts)
 
 

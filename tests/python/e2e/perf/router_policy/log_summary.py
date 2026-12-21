@@ -20,7 +20,7 @@ from tests.python.e2e.perf.router_policy.case_loader import (
     router_policy_result_path,
 )
 from tests.python.e2e.perf.result_metadata import add_missing_metadata
-from tests.python.e2e.perf.result_json import write_result_json
+from tests.python.e2e.perf.result_json import finite_json, write_result_json
 
 if TYPE_CHECKING:
     from tests.python.e2e.perf.router_policy.stack_launcher import RouterPolicyStack
@@ -50,7 +50,7 @@ def print_artifacts(
     *,
     extras: list[tuple[str, Path]] | None = None,
 ) -> None:
-    """Print the run directory and the results copy. Other files stay on disk."""
+    """Print the run directory and the published result path."""
 
     entries: list[tuple[str, Path]] = [("cell_dir", out)]
     if extras:
@@ -60,20 +60,10 @@ def print_artifacts(
         print(f"  {name}: {path.resolve()}", flush=True)
 
 
-def _write_results_summary_from_calibration(
-    out: Path, *, run_suffix: str | None = None
+def _write_results_summary(
+    stats: dict[str, Any], *, run_suffix: str | None = None
 ) -> list[tuple[str, Path]]:
-    """Copy each measured calibration to results, including failed attempts."""
-
-    cal = out / "calibration.json"
-    if not cal.is_file():
-        return []
-    try:
-        stats = json.loads(cal.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return []
-    if not isinstance(stats, dict):
-        return []
+    """Publish the current attempt even if its local calibration could not be saved."""
     required = ("scenario", "router_policy", "concurrency", "task_num")
     if any(key not in stats for key in required):
         return []
@@ -134,8 +124,8 @@ def emit_run_summary(
     try:
         if error := getattr(run.case, "result_dir_error", None):
             raise OSError(error)
-        summary_extra = _write_results_summary_from_calibration(
-            out, run_suffix=getattr(run, "env", {}).get(RUN_SUFFIX_ENV)
+        summary_extra = _write_results_summary(
+            stats, run_suffix=getattr(run, "env", {}).get(RUN_SUFFIX_ENV)
         )
     except (OSError, TypeError, ValueError) as exc:
         if not failed:
@@ -145,7 +135,8 @@ def emit_run_summary(
     buf = io.StringIO()
     with redirect_stdout(buf):
         print("\n--- cell summary ---", flush=True)
-        print("STATS " + json.dumps(stats), flush=True)
+        # A failed archive may contain a value that cannot be serialized.
+        print("STATS " + json.dumps(stats, default=lambda _: None), flush=True)
         print_artifacts(out, workers, extras=summary_extra)
         if failed:
             diagnostics = []
@@ -524,6 +515,29 @@ def _jct_quantiles(
     }
 
 
+def _read_request_rows(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Keep complete replay records even if a write stopped mid-line or mid-character."""
+    rows: list[dict[str, Any]] = []
+    errors: list[str] = []
+    try:
+        with path.open("rb") as source:
+            for number, line in enumerate(source, 1):
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line.decode("utf-8"))
+                except ValueError:
+                    errors.append(f"{path.name} line {number}: invalid UTF-8 or JSON")
+                    continue
+                if not isinstance(row, dict):
+                    errors.append(f"{path.name} line {number}: expected a JSON object")
+                    continue
+                rows.append(row)
+    except OSError as exc:
+        errors.append(f"could not read {path.name}: {exc}")
+    return rows, errors
+
+
 def write_calibration(
     run: RouterPolicyStack,
     *,
@@ -539,16 +553,7 @@ def write_calibration(
     """Write calibration.json from the replay rows, then print the summary."""
 
     case = run.case
-    req_path = result_dir / "requests.jsonl"
-    rows = (
-        [
-            json.loads(line)
-            for line in req_path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-        if req_path.is_file()
-        else []
-    )
+    rows, row_errors = _read_request_rows(result_dir / "requests.jsonl")
     ok = [r for r in rows if r.get("status") == "success"]
     ttft: list[float] = []
     lat: list[float] = []
@@ -652,6 +657,12 @@ def write_calibration(
         stats["incomplete_latency_metrics"] = incomplete_metrics
     if stats["router_policy_checks"]["errors"]:
         stats["ok"] = False
+    if row_errors:
+        validation = stats["replay_validation"]
+        stats["replay_validation"] = {
+            **validation,
+            "errors": [*validation["errors"], *row_errors],
+        }
     if stats["replay_validation"]["errors"]:
         stats["ok"] = False
     if stats["snapshot_errors"]:
@@ -682,11 +693,10 @@ def write_calibration(
     try:
         stats = write_result_json(calibration, stats)
     except (OSError, TypeError, ValueError) as exc:
-        if regression is None:
+        if stats["ok"]:
             raise
-        _warn_result_error(run.out, exc)
-        print_failure_diagnostics(run, hint=str(regression))
-        raise regression
+        _warn_result_error(calibration, exc)
+        stats = finite_json(stats)
     emit_run_summary(
         run,
         stats,

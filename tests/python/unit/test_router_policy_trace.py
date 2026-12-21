@@ -102,7 +102,7 @@ def test_retries_share_a_trace_and_reruns_get_separate_artifacts(tmp_path, monke
             (run.out / "calibration.json").write_text(
                 json.dumps(stats), encoding="utf-8"
             )
-            log_summary._write_results_summary_from_calibration(run.out)
+            log_summary._write_results_summary(stats)
 
     monkeypatch.setattr(case_loader, "urlopen", download)
     monkeypatch.setattr(stack_launcher, "prepare_model", lambda _: tmp_path / "model")
@@ -213,7 +213,8 @@ def test_ungated_cells_reserve_independent_run_directories(
     second = scenarios._run_cell(case_file, concurrency=8)
     # Both calibrations must survive until the first execution publishes.
     for directory in (second, first):
-        log_summary._write_results_summary_from_calibration(directory)
+        stats = json.loads((directory / "calibration.json").read_text(encoding="utf-8"))
+        log_summary._write_results_summary(stats)
     reports = sorted((tmp_path / "results").rglob("*.json"))
     assert [json.loads(p.read_text(encoding="utf-8"))["sample"] for p in reports] == [
         1,

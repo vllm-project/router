@@ -8,13 +8,14 @@ from pathlib import Path
 from typing import Any
 
 
-def _finite_json(value: Any) -> Any:
+def finite_json(value: Any) -> Any:
+    """Use JSON null for non-finite measurements in artifacts and console stats."""
     if isinstance(value, float) and not math.isfinite(value):
         return None
     if isinstance(value, dict):
-        return {key: _finite_json(item) for key, item in value.items()}
+        return {key: finite_json(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_finite_json(item) for item in value]
+        return [finite_json(item) for item in value]
     return value
 
 
@@ -24,7 +25,7 @@ def write_result_json(path: Path, report: dict[str, Any]) -> dict[str, Any]:
     Non-finite measurements become null; validation status remains the caller's
     responsibility. Temporary files do not match the CI summary JSON globs.
     """
-    report = _finite_json(report)
+    report = finite_json(report)
     contents = json.dumps(report, indent=2, allow_nan=False)
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(

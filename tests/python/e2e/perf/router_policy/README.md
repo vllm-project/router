@@ -111,15 +111,16 @@ also applies to both Prefill and Decode in PD cells. The newer `instance_topic`
 option is not used because vLLM 0.30.0 does not support it. The effective flags
 and topic are retained in `engine*.log.command.json`.
 
-After replay and stack cleanup, [`log_summary.py`](log_summary.py) writes
-`calibration.json` and copies the report to the results directory described
-above. Each measured attempt, including a missed baseline target, prints
+After replay and stack cleanup, [`log_summary.py`](log_summary.py) writes the
+current measurement to `calibration.json` and the results directory from the
+same in-memory statistics. Each measured attempt, including a missed baseline target, prints
 `STATS` and `ARTIFACTS` under `--- cell summary ---`. The artifacts list includes
-`cell_dir` and, when the copy succeeds, `results_json` for that attempt.
+`cell_dir` and, when publication succeeds, `results_json` for that attempt.
 
-If the copy fails after a measurement has already failed, the runner warns on
-stderr and still prints the stats and original diagnostics. A baseline miss
-remains eligible for retry. A copy error after a passing measurement fails the test.
+For a failed measurement, the runner still attempts to publish the current
+report if the local calibration write fails. If either or both writes fail,
+it warns on stderr and prints the stats and original diagnostics. A baseline
+miss remains eligible for retry. A write error on a passing measurement fails the test.
 
 Quantile blocks (`ttft_s`, `tpot_ms`, `jct_s`) include `n`, the actual number of samples used for that metric, which can differ from `success`. TTFT excludes missing timings; TPOT also excludes missing latency and outputs with at most one token. JCT counts the duration samples used; precomputed JCT preserves `n` or `count`, or reports `n: null` when unknown. Empty sample sets report `n: 0`. Cell-level request counts remain in `requests` and `success`.
 
@@ -195,6 +196,12 @@ Calibration uses only final metrics successfully collected and saved in this
 execution. Even if a caller supplies an existing output directory, older
 files in `after/` cannot supply missing values. Worker counters and
 cache ratios are `null` when required metrics are unavailable.
+
+The runner reads `requests.jsonl` one line at a time. It keeps complete request
+objects on either side of an invalid record, including when the last line ends
+inside a UTF-8 character. Invalid lines set `ok=false` and their line numbers
+appear in `replay_validation.errors` and the console diagnostics. Request
+counts and timings use only the records that could be parsed.
 
 Before publication, `replay_validation` checks the persisted requests against
 AgentInfer's `result/replay-source-analysis.json` and `result/replay-plan.json`,
