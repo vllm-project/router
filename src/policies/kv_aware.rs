@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -527,11 +527,16 @@ pub(crate) fn kv_aware_policy(policy: &dyn LoadBalancingPolicy) -> Option<&KvAwa
 pub struct KvRequestSlot {
     manager: Arc<dyn SlotManager>,
     target: RoutableTarget,
-    prefill_tokens: u64,
     /// Affinity binding reference acquired with this reservation, if any.
     affinity: Option<Arc<AffinityRecord>>,
-    // 0 = prefill, 1 = decode, 2 = freed.
-    state: Arc<AtomicU8>,
+    state: Arc<Mutex<SlotState>>,
+}
+
+#[derive(Debug)]
+enum SlotState {
+    Prefill(u64),
+    Decode(u64),
+    Released,
 }
 
 impl KvRequestSlot {
@@ -544,34 +549,52 @@ impl KvRequestSlot {
         Self {
             manager,
             target,
-            prefill_tokens,
             affinity,
-            state: Arc::new(AtomicU8::new(0)),
+            state: Arc::new(Mutex::new(SlotState::Prefill(prefill_tokens))),
+        }
+    }
+
+    pub(crate) fn apply_prefill_progress(&self, remaining: u64) {
+        // Serialize the ledger update with first output and final release.
+        let mut state = self.state.lock();
+        let charge = match &mut *state {
+            SlotState::Prefill(tokens) | SlotState::Decode(tokens) => tokens,
+            SlotState::Released => return,
+        };
+        if *charge != remaining
+            && self
+                .manager
+                .update_prefill(&self.target, *charge, remaining)
+        {
+            *charge = remaining;
         }
     }
 
     pub fn begin_decode(&self) {
-        if self
-            .state
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+        let mut state = self.state.lock();
+        if let SlotState::Prefill(tokens) = *state {
             self.manager
-                .begin_decode(&self.target, &self.target, self.prefill_tokens);
+                .begin_decode(&self.target, &self.target, tokens);
+            *state = SlotState::Decode(0);
         }
     }
 
     pub fn release(&self) {
-        self.begin_decode();
-        if self
-            .state
-            .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            self.manager.free(&self.target);
-            if let Some(record) = &self.affinity {
-                record.release_ref();
+        let prior = std::mem::replace(&mut *self.state.lock(), SlotState::Released);
+        match prior {
+            SlotState::Prefill(tokens) => {
+                self.manager
+                    .begin_decode(&self.target, &self.target, tokens)
             }
+            SlotState::Decode(0) => {}
+            SlotState::Decode(tokens) => {
+                self.manager.update_prefill(&self.target, tokens, 0);
+            }
+            SlotState::Released => return,
+        }
+        self.manager.free(&self.target);
+        if let Some(record) = &self.affinity {
+            record.release_ref();
         }
     }
 }
@@ -581,8 +604,7 @@ impl std::fmt::Debug for KvRequestSlot {
         formatter
             .debug_struct("KvRequestSlot")
             .field("target", &self.target)
-            .field("prefill_tokens", &self.prefill_tokens)
-            .field("state", &self.state.load(Ordering::Relaxed))
+            .field("state", &*self.state.lock())
             .finish()
     }
 }
@@ -599,6 +621,12 @@ pub trait LoadProvider: Send + Sync {
 
 pub trait SlotManager: LoadProvider {
     fn begin_prefill(&self, target: &RoutableTarget, prefill_tokens: u64);
+    /// Replace one request's charge without changing occupancy. Return true
+    /// when applied. Managers without progress support retain the original charge.
+    fn update_prefill(&self, _target: &RoutableTarget, _previous: u64, _remaining: u64) -> bool {
+        false
+    }
+
     fn begin_decode(
         &self,
         prefill_target: &RoutableTarget,
@@ -678,6 +706,17 @@ impl LoadProvider for InMemorySlotManager {
 }
 
 impl SlotManager for InMemorySlotManager {
+    fn update_prefill(&self, target: &RoutableTarget, previous: u64, remaining: u64) -> bool {
+        let Some(slot) = self.slots.get(target) else {
+            return false;
+        };
+        slot.active_prefill_tokens
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |total| {
+                total.checked_sub(previous)?.checked_add(remaining)
+            })
+            .is_ok()
+    }
+
     fn begin_prefill(&self, target: &RoutableTarget, prefill_tokens: u64) {
         self.update_or_insert(target, |slot| {
             slot.active_prefill_tokens
@@ -4086,6 +4125,55 @@ mod tests {
         slots.begin_decode(&active, &active, 32);
         slots.free(&active);
         assert!(!slots.slots.contains_key(&active));
+    }
+
+    #[test]
+    fn prefill_reports_replace_only_the_live_requests_charge() {
+        let slots = Arc::new(InMemorySlotManager::new());
+        let t = target("progress", 0);
+        slots.begin_prefill(&t, 7); // A different request on the same worker.
+        slots.begin_prefill(&t, 100);
+        let slot = KvRequestSlot::new(slots.clone(), t.clone(), 100, None);
+        let tokens = || slots.sample(&t).active_prefill_tokens;
+
+        slot.apply_prefill_progress(30);
+        assert_eq!(tokens(), 37);
+        slot.begin_decode();
+        assert_eq!(tokens(), 7);
+        // A later report can put work back. Repeated output must not clear it.
+        slot.apply_prefill_progress(80);
+        slot.begin_decode();
+        assert_eq!(tokens(), 87);
+        slot.release();
+        slot.apply_prefill_progress(300);
+        slot.release();
+        assert_eq!(tokens(), 7);
+        assert_eq!(slots.sample(&t).active_requests, 1);
+    }
+
+    #[test]
+    fn cancel_waits_for_a_report_in_the_ledger() {
+        let slots = Arc::new(InMemorySlotManager::new());
+        let t = target("race", 0);
+        slots.begin_prefill(&t, 100);
+        let slot = KvRequestSlot::new(slots.clone(), t.clone(), 100, None);
+
+        // Hold the target so the report cannot finish updating its charge.
+        let entry = slots.slots.get_mut(&t).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| slot.apply_prefill_progress(300));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while slot.state.try_lock().is_some() {
+                if Instant::now() >= deadline {
+                    drop(entry);
+                    panic!("the report did not lock the slot");
+                }
+                std::thread::yield_now();
+            }
+            scope.spawn(|| slot.release());
+            drop(entry);
+        });
+        assert_eq!(slots.sample(&t), LoadSample::default());
     }
 
     #[test]

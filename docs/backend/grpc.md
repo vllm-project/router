@@ -1,7 +1,7 @@
 # gRPC Worker Backend
 
 `grpc://` workers speak vLLM's Rust `Inference.GenerateStream` API through
-the crates.io [`vllm-proto`](https://crates.io/crates/vllm-proto) bindings.
+the `vllm-proto` bindings.
 HTTP `http://` workers stay a transparent reverse proxy of OpenAI requests.
 
 The current gRPC wire sends router-produced `token_ids`:
