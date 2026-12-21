@@ -131,6 +131,10 @@ async fn serve_decode(app: Router, flushed: Arc<Notify>) -> Server {
 pub struct Controls {
     pub profile_stop_wait: std::sync::atomic::AtomicBool,
     pub profile_stop_release: Notify,
+    /// Hold Decode's `/start_profile` until released, then reject it with 409.
+    pub d_profile_start_reject: std::sync::atomic::AtomicBool,
+    pub d_profile_start_seen: Notify,
+    pub d_profile_start_release: Notify,
     pub p_profile_stops: AtomicUsize,
     pub d_profile_stops: AtomicUsize,
     pub p_profile_stopped: Notify,
@@ -173,6 +177,12 @@ async fn stage(State(stage): State<Stage>, request: Request) -> Response {
         return Json(json!({})).into_response();
     }
     if request.uri().path() == "/start_profile" {
+        let control = &stage.control;
+        if !stage.prefill && control.d_profile_start_reject.load(Ordering::SeqCst) {
+            control.d_profile_start_seen.notify_one();
+            control.d_profile_start_release.notified().await;
+            return http::StatusCode::CONFLICT.into_response();
+        }
         return "ok".into_response();
     }
     if request.uri().path() == "/stop_profile" {
@@ -431,6 +441,7 @@ pub struct Fixture {
     pub router: Arc<dyn RouterTrait>,
     pub control: Arc<Controls>,
     pub d_calls: Arc<AtomicUsize>,
+    profiled: bool,
 }
 impl Fixture {
     pub async fn direct(timeout: Duration) -> Self {
@@ -567,6 +578,7 @@ impl Fixture {
             router,
             control,
             d_calls,
+            profiled: enable_profiling,
         }
     }
     pub async fn request(&self, path: &str, model: &str, logprobs: bool) -> reqwest::Response {
@@ -629,6 +641,25 @@ impl Fixture {
         // Consume warmup notifications, making subsequent barriers unambiguous.
         self.control.p_seen.notified().await;
         self.control.d_seen.notified().await;
+        if self.profiled {
+            let p = self.control.p_profile_stops.load(Ordering::SeqCst).max(1);
+            let d = self.control.d_profile_stops.load(Ordering::SeqCst).max(1);
+            self.wait_profile_stops(p, d).await;
+        }
+    }
+    /// Successful responses stop profiling in the background; wait for it.
+    pub async fn wait_profile_stops(&self, p: usize, d: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while self.control.p_profile_stops.load(Ordering::SeqCst) < p
+                || self.control.d_profile_stops.load(Ordering::SeqCst) < d
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected {p} Prefill and {d} Decode profiling stops"));
+        assert_eq!(self.control.p_profile_stops.load(Ordering::SeqCst), p);
+        assert_eq!(self.control.d_profile_stops.load(Ordering::SeqCst), d);
     }
     pub fn assert_no_load(&self) {
         for worker in self.context.worker_registry.get_all() {

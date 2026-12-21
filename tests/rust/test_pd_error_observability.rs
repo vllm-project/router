@@ -98,6 +98,18 @@ async fn logs_and_otel_use_safe_diagnostics_at_info_and_debug() {
             "prefill",
         )
         .await;
+        // Worker bodies that pass HTTP but fail validation, and cookies on
+        // successful responses, must stay out of DEBUG logs as well.
+        let invalid = f
+            .request("/v1/chat/completions", "p-invalid-json", false)
+            .await;
+        assert_eq!(invalid.status(), 500);
+        assert!(!invalid.text().await.unwrap().contains("secret-marker"));
+        let cookies = f
+            .request("/v1/chat/completions", "compat-headers", false)
+            .await;
+        assert_eq!(cookies.status(), 200);
+        cookies.bytes().await.unwrap();
         let success = f
             .request("/v1/chat/completions", "success-logprobs", true)
             .await;
@@ -168,9 +180,13 @@ async fn logs_and_otel_use_safe_diagnostics_at_info_and_debug() {
             logs.contains("📥 Decode response status:"),
             level == tracing::Level::DEBUG
         );
+        assert!(!logs.contains("Prefill response body content"));
+        assert!(!logs.to_ascii_lowercase().contains("set-cookie"));
+        assert!(!logs.contains("x-backend"));
         for restored in [
             "📤 Prefill request payload:",
-            "📥 Prefill response body content:",
+            "📥 Prefill response headers",
+            "📥 Decode response headers",
             "📤 Decode request payload:",
             "Successfully merged logprobs",
         ] {

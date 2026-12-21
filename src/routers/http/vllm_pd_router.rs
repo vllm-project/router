@@ -439,6 +439,19 @@ fn finalize_decode_stream(
     response_with_body(status, &headers, body)
 }
 
+/// Worker response headers that are safe to log; cookies and other values stay out.
+fn debug_headers(headers: &HeaderMap) -> Vec<(&'static str, &str)> {
+    [
+        "content-type",
+        "content-length",
+        "content-encoding",
+        "transfer-encoding",
+    ]
+    .into_iter()
+    .filter_map(|name| Some((name, headers.get(name)?.to_str().ok()?)))
+    .collect()
+}
+
 fn response_is_encoded(headers: &HeaderMap) -> bool {
     headers
         .get_all(http::header::CONTENT_ENCODING)
@@ -2110,32 +2123,26 @@ impl VllmPDRouter {
                 }
                 return Err(PdDispatchError::http(PdPhase::Prefill, response));
             }
-            debug!("📥 Prefill response headers: {:?}", response.headers());
+            debug!(
+                header_count = response.headers().len(),
+                headers = ?debug_headers(response.headers()),
+                "📥 Prefill response headers"
+            );
             let bytes = read_prefill_body(response, base).await.inspect_err(|_| {
                 if let Some(observation) = attempt.kv_observation() {
                     observe_unavailable(observation, status, UnavailableReason::ResponseError);
                 }
             })?;
             debug!("📥 Prefill response body size: {} bytes", bytes.len());
-            if bytes.len() < 1024 {
-                debug!(
-                    "📥 Prefill response body content: {}",
-                    String::from_utf8_lossy(&bytes)
-                );
-            }
             Ok(bytes)
         }
         .await;
         attempt.finish_prefill();
         // Failures must reach the race before any slow profiling I/O. On
-        // success the owned stop is awaited so it is ordered before the next
-        // start on this worker: concurrent dispatch holds the Decode response
-        // behind it, and sequential dispatch sends Decode after it. The delay
-        // is one stop bounded by PROFILING_HTTP_TIMEOUT plus waiting for this
-        // worker's profiling lock, whose holders are each bounded the same
-        // way. It is zero when profiling is off or no generation is owned.
+        // success the stop runs detached: concurrent dispatch gates the Decode
+        // response on this call while Decode's upstream timeout keeps running.
         if result.is_ok() {
-            self.profiler.stop(base, profiling).await;
+            self.profiler.stop_detached(base, profiling);
         }
         result
     }
@@ -2171,12 +2178,13 @@ impl VllmPDRouter {
             return Err(PdDispatchError::http(PdPhase::Decode, decode_response));
         }
         debug!(
-            "📥 Decode response headers: {:?}",
-            decode_response.headers()
+            header_count = decode_response.headers().len(),
+            headers = ?debug_headers(decode_response.headers()),
+            "📥 Decode response headers"
         );
-        // Same ordering and bound as the Prefill stop; this delays the Decode
-        // response headers only when this attempt owns a profiling generation.
-        self.profiler.stop(decode_base_url, profiling).await;
+        // Detached so the upstream timeout cannot expire while the body waits
+        // for this worker's profiling lock.
+        self.profiler.stop_detached(decode_base_url, profiling);
         let is_streaming = request
             .get("stream")
             .and_then(Value::as_bool)

@@ -316,18 +316,7 @@ async fn concurrent_profiling_finishes_prefill_at_body_boundary() {
         axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();
-        assert_eq!(
-            f.control
-                .p_profile_stops
-                .load(std::sync::atomic::Ordering::SeqCst),
-            2
-        );
-        assert_eq!(
-            f.control
-                .d_profile_stops
-                .load(std::sync::atomic::Ordering::SeqCst),
-            2
-        );
+        f.wait_profile_stops(2, 2).await;
         f.assert_no_load();
     }
 }
@@ -445,19 +434,63 @@ async fn successful_profiling_stops_each_worker_once() {
         let response = f.request("/v1/chat/completions", "test", false).await;
         assert_eq!(response.status(), 200);
         response.bytes().await.unwrap();
-        assert_eq!(
-            f.control
-                .p_profile_stops
-                .load(std::sync::atomic::Ordering::SeqCst),
-            expected
-        );
-        assert_eq!(
-            f.control
-                .d_profile_stops
-                .load(std::sync::atomic::Ordering::SeqCst),
-            expected
-        );
+        f.wait_profile_stops(expected, expected).await;
     }
+}
+
+#[tokio::test]
+async fn competing_profiling_start_does_not_time_out_successful_decode() {
+    use std::sync::atomic::Ordering;
+    // The upstream client timeout covers the Decode body, so profiling cleanup
+    // must not hold the body behind another request's slow /start_profile.
+    let f = Fixture::profiled(Duration::from_secs(1)).await;
+    f.control.prefill_pull.store(true, Ordering::SeqCst);
+    f.control.d_wait.store(true, Ordering::SeqCst);
+    let chat = |url: String| {
+        tokio::spawn(async move {
+            let response = reqwest::Client::new()
+                .post(format!("{url}/v1/chat/completions"))
+                .json(&json!({"model":"test", "messages":[{"role":"user","content":"test"}]}))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            (status, response.bytes().await.unwrap())
+        })
+    };
+    let a = chat(f.gateway.url.clone());
+    tokio::time::timeout(Duration::from_secs(2), f.control.d_seen.notified())
+        .await
+        .expect("A must reach Decode");
+    let decode_seen = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    f.control
+        .d_profile_start_reject
+        .store(true, Ordering::SeqCst);
+    let b = chat(f.gateway.url.clone());
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        f.control.d_profile_start_seen.notified(),
+    )
+    .await
+    .expect("B must enter Decode /start_profile");
+    f.control.d_wait.store(false, Ordering::SeqCst);
+    f.control.d_release.notify_one();
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    f.control.d_profile_start_release.notify_one();
+    let (status, body) = a.await.unwrap();
+    assert_eq!(status, 200, "A: {}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        json!({"choices":[]})
+    );
+    assert!(decode_seen.elapsed() < Duration::from_secs(2));
+    let (status, _) = b.await.unwrap();
+    assert_eq!(status, 200);
+    // A's stop still runs once B's rejected start releases the worker lock;
+    // B owns only its Prefill generation.
+    f.wait_profile_stops(2, 1).await;
+    f.assert_no_load();
 }
 
 #[tokio::test]

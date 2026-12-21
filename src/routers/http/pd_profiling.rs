@@ -53,23 +53,12 @@ impl PdProfiler {
         }
     }
 
-    async fn worker(&self, worker_url: &str) -> ProfilingWorker {
-        let mut workers = self.workers.lock().await;
-        // A live operation or timeout owns another Arc. Reclaim completed
-        // workers lazily without splitting concurrent callers across locks.
-        workers.retain(|_, worker| Arc::strong_count(worker) > 1);
-        workers
-            .entry(worker_url.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(None)))
-            .clone()
-    }
-
     /// Start a new session while fencing the previous timeout with the worker lock.
     pub(super) async fn start(&self, worker_url: &str) -> Option<Uuid> {
         if !self.enabled {
             return None;
         }
-        let worker = self.worker(worker_url).await;
+        let worker = worker(&self.workers, worker_url).await;
         let mut session = worker.lock().await;
         let initial_start = if session.is_none() {
             // Arm cleanup before the worker can receive the first start. The
@@ -151,20 +140,63 @@ impl PdProfiler {
         let Some(generation) = generation else {
             return;
         };
-        let worker = self.worker(worker_url).await;
-        let mut session = worker.lock().await;
-        if session
-            .as_ref()
-            .is_none_or(|current| current.generation != generation)
-        {
+        stop_generation(&self.workers, &self.client, worker_url, generation).await;
+    }
+
+    /// Like `stop`, without making the caller wait for the worker lock or the
+    /// worker call. Successful responses use this because their upstream
+    /// timeout keeps running while the body is unread. A later start may now
+    /// reach the worker first: if it is accepted, this stale stop is skipped;
+    /// if it is rejected, this stop still ends the current generation.
+    pub(super) fn stop_detached(&self, worker_url: &str, generation: Option<Uuid>) {
+        if !self.enabled {
             return;
         }
-        if !stop_profile(&self.client, worker_url).await {
+        let Some(generation) = generation else {
             return;
-        }
-        if let Some(finished) = session.take() {
-            finished.timeout.abort();
-        }
+        };
+        let workers = self.workers.clone();
+        let client = self.client.clone();
+        let worker_url = worker_url.to_owned();
+        tokio::spawn(async move {
+            stop_generation(&workers, &client, &worker_url, generation).await;
+        });
+    }
+}
+
+async fn worker(
+    workers: &Mutex<HashMap<String, ProfilingWorker>>,
+    worker_url: &str,
+) -> ProfilingWorker {
+    let mut workers = workers.lock().await;
+    // A live operation or timeout owns another Arc. Reclaim completed
+    // workers lazily without splitting concurrent callers across locks.
+    workers.retain(|_, worker| Arc::strong_count(worker) > 1);
+    workers
+        .entry(worker_url.to_owned())
+        .or_insert_with(|| Arc::new(Mutex::new(None)))
+        .clone()
+}
+
+async fn stop_generation(
+    workers: &Mutex<HashMap<String, ProfilingWorker>>,
+    client: &reqwest::Client,
+    worker_url: &str,
+    generation: Uuid,
+) {
+    let worker = worker(workers, worker_url).await;
+    let mut session = worker.lock().await;
+    if session
+        .as_ref()
+        .is_none_or(|current| current.generation != generation)
+    {
+        return;
+    }
+    if !stop_profile(client, worker_url).await {
+        return;
+    }
+    if let Some(finished) = session.take() {
+        finished.timeout.abort();
     }
 }
 
@@ -535,6 +567,50 @@ mod tests {
         assert_eq!(profiler.start(&url).await, None);
         tokio::time::sleep(Duration::from_secs(OUTCOME_FALLBACK_SECS + 1)).await;
         assert_eq!(backend.stops.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn detached_stop_does_not_wait_for_worker() {
+        let (profiler, url, backend) = fixture_with_timeout(60).await;
+        let generation = profiler.start(&url).await;
+        // The first stop blocks in the backend; the caller must not.
+        tokio::time::timeout(Duration::from_millis(100), async {
+            profiler.stop_detached(&url, generation);
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), backend.stop_entered.notified())
+            .await
+            .expect("detached stop must reach the backend");
+        backend.release_stop.add_permits(1);
+        // Waits for the detached stop's lock; the session is already gone.
+        profiler.stop(&url, generation).await;
+        assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn detached_stale_stop_skips_accepted_replacement() {
+        let (profiler, url, backend) = fixture_with_timeout(60).await;
+        backend.release_stop.add_permits(1);
+        let stale = profiler.start(&url).await;
+        let current = profiler.start(&url).await;
+        profiler.stop_detached(&url, stale);
+        profiler.stop_detached(&url, None);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(backend.stops.load(Ordering::SeqCst), 0);
+        profiler.stop(&url, current).await;
+        assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn detached_stop_after_rejected_replacement_stops_owner() {
+        let (profiler, url, backend) = fixture_with_timeout(60).await;
+        backend.release_stop.add_permits(1);
+        let owner = profiler.start(&url).await;
+        backend.start_status.store(409, Ordering::SeqCst);
+        assert_eq!(profiler.start(&url).await, None);
+        profiler.stop_detached(&url, owner);
+        wait_for_stops(&backend, 1).await;
     }
 
     #[tokio::test]
