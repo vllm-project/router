@@ -367,6 +367,10 @@ struct CliArgs {
     #[arg(long, default_value_t = vllm_router_rs::config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS)]
     sse_forward_stall_timeout_secs: u64,
 
+    /// End OpenAI-compatible SSE responses when an upstream data frame is malformed.
+    #[arg(long)]
+    strict_sse: bool,
+
     /// Idle timeout in seconds for pooled backend HTTP connections. Should be
     /// lower than the backend's keep-alive timeout (vLLM defaults to 5s); 0
     /// disables connection reuse entirely
@@ -701,6 +705,7 @@ impl CliArgs {
             max_payload_size: self.max_payload_size,
             request_timeout_secs: self.request_timeout_secs,
             sse_forward_stall_timeout_secs: self.sse_forward_stall_timeout_secs,
+            strict_sse: self.strict_sse,
             worker_startup_timeout_secs: self.worker_startup_timeout_secs,
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,

@@ -926,6 +926,12 @@ pub fn build_app_with_wasm_middleware(
             get(v1_responses_list_input_items),
         );
 
+    if app_state.context.router_config.strict_sse {
+        protected_routes = protected_routes.route_layer(axum::middleware::from_fn(
+            crate::routers::http::strict_sse::validate_response,
+        ));
+    }
+
     if let Some(runtime) = wasm_runtime {
         protected_routes = protected_routes.route_layer(axum::middleware::from_fn_with_state(
             crate::wasm_middleware::WasmRouteMiddlewareState {

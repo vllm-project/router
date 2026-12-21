@@ -259,6 +259,7 @@ mod dp_e2e_tests {
             port: 0,
             max_payload_size: 256 * 1024 * 1024,
             request_timeout_secs: 10,
+            strict_sse: false,
             sse_forward_stall_timeout_secs:
                 vllm_router_rs::config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 5,
@@ -319,6 +320,7 @@ mod dp_e2e_tests {
             port: 0,
             max_payload_size: 256 * 1024 * 1024,
             request_timeout_secs: 10,
+            strict_sse: false,
             sse_forward_stall_timeout_secs:
                 vllm_router_rs::config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 5,
