@@ -1,8 +1,20 @@
 # Handling HTTP P/D errors
 
-For `/v1/chat/completions`, `/v1/completions`, and `/v1/responses`, the router
-preserves the worker's HTTP error status. Check `error.message` for the failing
-stage (`prefill` or `decode`) when available.
+The router preserves the original HTTP status returned by the Prefill
+or Decode worker. For example, an upstream 400, 429, or 503 is returned
+to the client with the same HTTP status, even if the error body cannot
+be read.
+
+The router returns a normalized JSON error response. `error.code`
+defaults to the HTTP status as a string. For 4xx responses, the router
+may preserve the worker's original error code and message details.
+
+If no upstream HTTP status is received, the router returns 504 for
+timeouts and 502 for other transport failures.
+
+This behavior applies to `/v1/chat/completions`, `/v1/completions`,
+and `/v1/responses`. Check `error.message` for the failing stage
+(`prefill` or `decode`) when available.
 
 This applies to direct and service-discovery HTTP P/D routing and to cold HTTP
 Program chat and completion requests. Program warm-remote, gRPC P/D, and
