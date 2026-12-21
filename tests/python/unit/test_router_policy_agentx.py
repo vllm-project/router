@@ -529,6 +529,7 @@ def test_final_snapshot_failure_retains_failed_calibration(
         status="success",
         ttft_seconds=0.1,
         latency_seconds=0.5,
+        input_tokens=12,
         output_tokens=3,
         duration_seconds=1.0,
     )

@@ -149,6 +149,55 @@ def test_sessions_at_the_same_instant_retain_both_reports(
     ] == [False, True]
 
 
+@pytest.mark.parametrize("suite", ["grpc", "l1_encode"])
+@pytest.mark.parametrize("metric", ["ttft_ms", "e2e_ms", "frontend_ms"])
+def test_nonfinite_wave_fails_without_active_baseline(suite, metric):
+    payload = _wave_result(8)
+    payload["wave"]["summary"][metric]["avg"] = float("inf")
+    attempt = BaselineAttempt(1, 1, ())
+    with pytest.raises(AssertionError, match=metric):
+        with attempt.archive_wave(
+            payload,
+            suite=suite,
+            results_dir=path.get_perf_results_dir(suite),
+            wave_id="wave",
+        ) as report:
+            bench.assert_wave_summary(payload["wave"], 8)
+            attempt.check(payload)
+    saved = json.loads(report.read_bytes())
+    assert saved["ok"] is False
+    assert saved["wave"]["summary"][metric]["avg"] is None
+    assert saved["nonfinite_metrics"] == [f"wave.summary.{metric}.avg"]
+
+
+def test_nonfinite_wave_preserves_primary_failure():
+    payload = _wave_result(8)
+    payload["wave"]["requests_detail"] = [{"tpot_ms": None}, {"tpot_ms": float("nan")}]
+    attempt = BaselineAttempt(1, 1, ())
+    with pytest.raises(BaselineRegression, match="missed performance targets"):
+        with attempt.archive_wave(
+            payload,
+            suite="grpc",
+            results_dir=path.get_perf_results_dir("grpc"),
+            wave_id="wave",
+        ) as report:
+            raise BaselineRegression(1, 1, ["missed target"])
+    saved = json.loads(report.read_bytes())
+    assert saved["ok"] is False
+    assert saved["nonfinite_metrics"] == ["wave.requests_detail[1].tpot_ms"]
+    assert saved["wave"]["requests_detail"] == [{"tpot_ms": None}, {"tpot_ms": None}]
+
+
+@pytest.mark.parametrize(
+    "value", [True, "10", pytest.param(10**400, id="huge"), float("inf"), float("nan")]
+)
+def test_wave_requires_finite_positive_means(value):
+    wave = _wave_result(8)["wave"]
+    wave["summary"]["ttft_ms"]["avg"] = value
+    with pytest.raises(AssertionError, match="ttft_ms"):
+        bench.assert_wave_summary(wave, 8)
+
+
 @pytest.mark.parametrize("runs", [None, "1", "3"])
 def test_grpc_collection_rejects_obsolete_repeats(pytestconfig, monkeypatch, runs):
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")

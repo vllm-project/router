@@ -3,6 +3,7 @@
 import json
 import shutil
 import sys
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -203,7 +204,9 @@ def test_calibration_counts_filtered_samples(tmp_path, monkeypatch):
     result = tmp_path / "result"
     result.mkdir()
     for i, row in enumerate(rows):
-        row.update(request_id=f"request-{i}-0", session_id=f"session-{i}")
+        row.update(
+            request_id=f"request-{i}-0", session_id=f"session-{i}", input_tokens=12
+        )
     (result / "requests.jsonl").write_text(
         "\n".join(json.dumps(row) for row in rows), encoding="utf-8"
     )
@@ -380,6 +383,7 @@ def test_baseline_retry_retains_each_calibration_without_overwriting(
                     status="success",
                     ttft_seconds=ttft,
                     latency_seconds=2,
+                    input_tokens=12,
                     output_tokens=3,
                 )
             )
@@ -458,6 +462,7 @@ def test_non_threshold_retry_failure_retains_the_initial_report(calibration_run,
             status="success",
             ttft_seconds=0.9 if attempt.number == 1 else 0.1,
             latency_seconds=2,
+            input_tokens=12,
             output_tokens=3,
         )
         if attempt.number == 2 and fault == "coverage":
@@ -516,6 +521,7 @@ def test_invalid_measurements_fail_before_publication(
         status="success",
         ttft_seconds=0.1,
         latency_seconds=0.5,
+        input_tokens=12,
         output_tokens=3,
         duration_seconds=1.0,
     )
@@ -626,6 +632,7 @@ def test_incomplete_timing_coverage_blocks_publication(
             status="success",
             ttft_seconds=0.1,
             latency_seconds=0.5,
+            input_tokens=12,
             output_tokens=3,
             duration_seconds=1.0,
         )
@@ -649,12 +656,11 @@ def test_incomplete_timing_coverage_blocks_publication(
     stats = json.loads((run.out / "calibration.json").read_text(encoding="utf-8"))
     assert stats["ok"] is False
     assert stats["requests"] == stats["success"] == request_count
-    expected_ttft = 1 if missing_field == "ttft_seconds" else request_count
     assert stats["latency_coverage"] == {
-        "ttft_s": {"expected": request_count, "actual": expected_ttft},
+        "ttft_s": {"expected": request_count, "actual": 1},
         "tpot_ms": {"expected": request_count, "actual": 1},
     }
-    assert stats["ttft_s"]["n"] == expected_ttft
+    assert stats["ttft_s"]["n"] == 1
     assert stats["tpot_ms"]["n"] == 1
     assert "tpot_ms" in stats["incomplete_latency_metrics"]
     assert "missing_latency_metrics" not in stats
@@ -690,6 +696,7 @@ def test_invalid_timing_samples_cannot_satisfy_coverage(
             status="success",
             ttft_seconds=0.1,
             latency_seconds=0.5,
+            input_tokens=12,
             output_tokens=3,
             duration_seconds=1.0,
         )
@@ -734,6 +741,7 @@ def test_coverage_counts_eligible_successes_and_publishes_complete_metrics(
             status="success",
             ttft_seconds=0.0,
             latency_seconds=None if output <= 1 else 0.0,
+            input_tokens=0,
             output_tokens=output,
             duration_seconds=1.0,
         )
@@ -846,6 +854,7 @@ def test_publication_schema_and_precomputed_jct(
         status="success",
         ttft_seconds=0.1,
         latency_seconds=0.5,
+        input_tokens=12,
         output_tokens=3,
     )
     (result / "requests.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
@@ -910,6 +919,7 @@ def test_session_jct_precedes_request_and_setup_durations(
             status="success",
             ttft_seconds=0.1,
             latency_seconds=1.0,
+            input_tokens=12,
             output_tokens=10,
             duration_seconds=1.0,
         )
@@ -1027,6 +1037,7 @@ def prefill_run(calibration_run):
         status="success",
         ttft_seconds=0.1,
         latency_seconds=0.5,
+        input_tokens=12,
         output_tokens=3,
         duration_seconds=1.0,
     )
@@ -1452,6 +1463,91 @@ def test_bad_request_row_retains_complete_measurements(
         assert "DIAGNOSTIC replay failed (exit 42)" in output
 
 
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("input_tokens", "12"),
+        ("output_tokens", "3"),
+        ("input_tokens", -1),
+        ("output_tokens", -1),
+        ("input_tokens", True),
+        ("output_tokens", 1.5),
+        pytest.param("input_tokens", 10**400, id="huge-input"),
+        pytest.param("output_tokens", 10**400, id="huge-output"),
+        ("output_tokens", float("inf")),
+        ("input_tokens", None),
+        ("output_tokens", None),
+        pytest.param("ttft_seconds", 10**400, id="huge-ttft"),
+        ("latency_seconds", float("inf")),
+        ("latency_seconds", 1e308),
+        ("duration_seconds", float("nan")),
+        ("finished_at", "invalid"),
+    ],
+)
+def test_invalid_success_fields_keep_other_measurements(
+    prefill_run, field, value, capsys
+):
+    run = prefill_run
+    result = run.out / "result"
+    requests = result / "requests.jsonl"
+    valid = json.loads(requests.read_bytes())
+    valid.update(started_at="2026-01-01T00:00:00Z", finished_at="2026-01-01T00:00:01Z")
+    ids = _write_replay_artifacts(result, {"session": ["a", "b", "c"]}, ["session"])
+    rows = [{**valid, **identity} for identity in ids]
+    rows[1].update(ttft_seconds=0.4, finished_at="2026-01-01T00:01:00Z")
+    if value is None:
+        del rows[1][field]
+    else:
+        rows[1][field] = value
+    lines = [json.dumps(row).replace("Infinity", "1e400") for row in rows]
+    requests.write_text("\n" + "\n".join(lines), encoding="utf-8")
+
+    with pytest.raises(SystemExit, match="1"):
+        log_summary.write_calibration(
+            run,
+            replay_validator=partial(validate_replay, expected_inventory=(1, 3)),
+            result_dir=result,
+            replay_rc=0,
+            wall_seconds=1,
+            stalled=False,
+        )
+    _assert_failed_result(run)
+    output = capsys.readouterr().out
+    stats = _summary_stats(output)
+    assert stats["success"] == stats["requests"] == 3
+    assert stats["replay_validation"]["observed_requests"] == 3
+    (error,) = stats["replay_validation"]["errors"]
+    assert "requests.jsonl line 3" in error and field in error
+    assert f"DIAGNOSTIC replay completeness: {error}" in output
+    assert stats["input_tokens"] == 24 and stats["output_tokens"] == 6
+    assert stats["throughput_tok_s"] == 6
+    assert stats["ttft_s"]["n"] == stats["tpot_ms"]["n"] == 2
+    assert stats["ttft_s"]["mean"] == pytest.approx(0.1)
+    assert stats["tpot_ms"]["mean"] == pytest.approx(200)
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_nonfinite_wall_time_fails_calibration(prefill_run, blocked, capsys):
+    if blocked:
+        (prefill_run.out / "calibration.json").mkdir()
+    with pytest.raises(SystemExit, match="1"):
+        log_summary.write_calibration(
+            prefill_run,
+            replay_validator=accepted_replay,
+            result_dir=prefill_run.out / "result",
+            replay_rc=0,
+            wall_seconds=float("inf"),
+            stalled=False,
+        )
+    captured = capsys.readouterr()
+    (report,) = (prefill_run.out / "published").rglob("*.json")
+    stats = _summary_stats(captured.out)
+    assert json.loads(report.read_bytes()) == stats
+    assert stats["ok"] is False and stats["wall_seconds"] is None
+    assert "DIAGNOSTIC non-finite measurements: wall_seconds" in captured.out
+    assert ("Could not save performance result" in captured.err) is blocked
+
+
 @pytest.mark.parametrize("blocked", ["results", "calibration", "both"])
 @pytest.mark.parametrize(
     "replay_rc,snapshot_errors,diagnostic",
@@ -1592,11 +1688,16 @@ def test_archive_error_preserves_threshold_retries(
         assert captured.out.count("STATS ") == len(attempts)
 
 
-def test_nonfinite_calibration_is_strict_json(prefill_run):
+@pytest.mark.parametrize("metric", ["mean", "p50"])
+def test_nonfinite_calibration_is_strict_json(prefill_run, metric):
     run = prefill_run
     summary = run.out / "result/summary.json"
+    duration = dict(n=1, mean=1, p50=1, median=1, p95=1, p99=1)
+    duration[metric] = float("inf")
     summary.write_text(
-        '{"tasks":{"duration_seconds":{"n":1,"mean":1e400,"p50":1,"p95":1,"p99":1}}}',
+        json.dumps({"tasks": {"duration_seconds": duration}}).replace(
+            "Infinity", "1e400"
+        ),
         encoding="utf-8",
     )
     with pytest.raises(SystemExit, match="1"):
@@ -1612,7 +1713,8 @@ def test_nonfinite_calibration_is_strict_json(prefill_run):
             path.read_text(encoding="utf-8"), parse_constant=reject_constant
         )
         assert stats["ok"] is False
-        assert stats["jct_s"]["mean"] is None
+        assert stats["jct_s"][metric] is None
+        assert stats["nonfinite_metrics"] == [f"jct_s.{metric}"]
         assert stats["missing_latency_metrics"] == ["jct_s"]
 
 

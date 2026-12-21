@@ -20,7 +20,11 @@ from tests.python.e2e.perf.router_policy.case_loader import (
     router_policy_result_path,
 )
 from tests.python.e2e.perf.result_metadata import add_missing_metadata
-from tests.python.e2e.perf.result_json import finite_json, write_result_json
+from tests.python.e2e.perf.result_json import (
+    finite_json,
+    is_finite_number,
+    write_result_json,
+)
 
 if TYPE_CHECKING:
     from tests.python.e2e.perf.router_policy.stack_launcher import RouterPolicyStack
@@ -144,6 +148,10 @@ def emit_run_summary(
                 diagnostics.append(str(regression))
             if replay_rc not in (0, None):
                 diagnostics.append(f"replay failed (exit {replay_rc})")
+            if stats.get("nonfinite_metrics"):
+                diagnostics.append(
+                    "non-finite measurements: " + ", ".join(stats["nonfinite_metrics"])
+                )
             if stats.get("missing_latency_metrics"):
                 diagnostics.append(
                     "missing latency measurements: "
@@ -386,47 +394,16 @@ def pct(values, p):
     return ordered[lo] + (ordered[hi] - ordered[lo]) * (rank - lo)
 
 
-def _makespan_seconds(ok_rows: list[dict[str, Any]]) -> float | None:
-    """Replay window: max(finished_at) - min(started_at) over successful requests."""
-
-    starts: list[datetime] = []
-    ends: list[datetime] = []
-    for row in ok_rows:
-        started = row.get("started_at")
-        finished = row.get("finished_at")
-        if not started or not finished:
-            continue
-        try:
-            starts.append(datetime.fromisoformat(str(started)))
-            ends.append(datetime.fromisoformat(str(finished)))
-        except ValueError:
-            continue
-    if not starts:
-        return None
-    span = (max(ends) - min(starts)).total_seconds()
-    if span <= 0:
-        return None
-    return span
-
-
 def _quantiles(values: list[float]) -> dict[str, Any]:
     """Quantiles and the actual sample count, same as the orig128 report."""
 
     return {
         "n": len(values),
-        "mean": statistics.fmean(values) if values else None,
+        "mean": statistics.mean(values) if values else None,
         "p50": pct(values, 50),
         "p95": pct(values, 95),
         "p99": pct(values, 99),
     }
-
-
-def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
-def _valid_latency(value: Any) -> bool:
-    return _is_number(value) and math.isfinite(value) and value >= 0
 
 
 def _collect_duration_samples(node: Any, found: list[float]) -> None:
@@ -439,10 +416,10 @@ def _collect_duration_samples(node: Any, found: list[float]) -> None:
     if not isinstance(node, dict):
         return
     duration = node.get("duration_seconds")
-    if _is_number(duration):
+    if type(duration) in (int, float):
         status = str(node.get("status") or "success").lower()
         if status in {"success", "completed", "ok"}:
-            found.append(float(duration))
+            found.append(float(duration) if is_finite_number(duration) else math.nan)
     for key, child in node.items():
         if key == "duration_seconds":
             continue
@@ -479,7 +456,7 @@ def _jct_quantiles(
     if summary_path.is_file():
         try:
             summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             pass
     tasks = summary.get("tasks") if isinstance(summary, dict) else None
     precomputed = tasks.get("duration_seconds") if isinstance(tasks, dict) else None
@@ -494,20 +471,22 @@ def _jct_quantiles(
             samples = [
                 float(row["duration_seconds"])
                 for row in ok_rows
-                if _is_number(row.get("duration_seconds"))
+                if is_finite_number(row.get("duration_seconds"))
             ]
         return _quantiles(samples)
 
     def pick(*keys: str) -> float | None:
         for key in keys:
             value = precomputed.get(key)
-            if _is_number(value):
-                return float(value)
+            if type(value) in (int, float):
+                return float(value) if is_finite_number(value) else math.nan
         return None
 
     count = precomputed.get("n", precomputed.get("count"))
+    if count is not None:
+        count = int(count) if is_finite_number(count) and count == int(count) else 0
     return {
-        "n": int(count) if _is_number(count) else None,
+        "n": count,
         "mean": pick("mean"),
         "p50": pick("p50", "median"),
         "p95": pick("p95"),
@@ -515,9 +494,66 @@ def _jct_quantiles(
     }
 
 
-def _read_request_rows(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
+def _validate_success(row: dict[str, Any]) -> float | None:
+    """Validate a success record and return TPOT for multi-token outputs."""
+    for field in ("input_tokens", "output_tokens"):
+        count = row.get(field)
+        # Token counts must also be exact in double-precision calculations.
+        if type(count) is not int or not 0 <= count < 2**53:
+            raise ValueError(f"invalid or missing {field}")
+    multi_token = row["output_tokens"] > 1
+    for field in ("ttft_seconds", "latency_seconds", "duration_seconds"):
+        value = row.get(field)
+        if value is None and (
+            field == "duration_seconds"
+            or (field == "latency_seconds" and not multi_token)
+        ):
+            continue
+        if not is_finite_number(value) or value < 0:
+            raise ValueError(f"invalid or missing {field}")
+    latency = row.get("latency_seconds")
+    if latency is not None and latency < row["ttft_seconds"]:
+        raise ValueError("latency_seconds precedes ttft_seconds")
+    if not multi_token:
+        return None
+    tpot = (
+        (float(latency) - float(row["ttft_seconds"]))
+        / (row["output_tokens"] - 1)
+        * 1000.0
+    )
+    if not math.isfinite(tpot):
+        raise ValueError("latency_seconds produced non-finite TPOT")
+    return tpot
+
+
+def _request_interval(row: dict[str, Any]) -> tuple[datetime, datetime] | None:
+    if row.get("started_at") is None and row.get("finished_at") is None:
+        return None
+
+    def parse(key: str) -> datetime:
+        value = row.get(key)
+        if not isinstance(value, str):
+            raise ValueError(f"invalid {key}")
+        # Python 3.10 requires an explicit UTC offset.
+        if value.endswith("Z"):
+            value = value[:-1] + "+00:00"
+        return datetime.fromisoformat(value)
+
+    try:
+        start = parse("started_at")
+        end = parse("finished_at")
+        if end >= start:
+            return start, end
+    except (TypeError, ValueError):
+        pass
+    raise ValueError("invalid started_at or finished_at")
+
+
+def _read_request_rows(
+    path: Path,
+) -> tuple[list[tuple[int, dict[str, Any]]], list[str]]:
     """Keep complete replay records even if a write stopped mid-line or mid-character."""
-    rows: list[dict[str, Any]] = []
+    rows = []
     errors: list[str] = []
     try:
         with path.open("rb") as source:
@@ -532,7 +568,7 @@ def _read_request_rows(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
                 if not isinstance(row, dict):
                     errors.append(f"{path.name} line {number}: expected a JSON object")
                     continue
-                rows.append(row)
+                rows.append((number, row))
     except OSError as exc:
         errors.append(f"could not read {path.name}: {exc}")
     return rows, errors
@@ -553,31 +589,47 @@ def write_calibration(
     """Write calibration.json from the replay rows, then print the summary."""
 
     case = run.case
-    rows, row_errors = _read_request_rows(result_dir / "requests.jsonl")
-    ok = [r for r in rows if r.get("status") == "success"]
+    numbered, row_errors = _read_request_rows(result_dir / "requests.jsonl")
+    rows = [row for _, row in numbered]
+    success = 0
+    measured = []
+    starts: list[datetime] = []
+    ends: list[datetime] = []
     ttft: list[float] = []
     lat: list[float] = []
     tpot_ms: list[float] = []
     expected_tpot = 0
-    for row in ok:
-        first_token, latency = row.get("ttft_seconds"), row.get("latency_seconds")
-        valid_ttft, valid_latency = _valid_latency(first_token), _valid_latency(latency)
-        if valid_ttft:
-            ttft.append(float(first_token))
-        if valid_latency:
-            lat.append(float(latency))
-        output = row.get("output_tokens") or 0
-        if output <= 1:
+    for number, row in numbered:
+        if row.get("status") != "success":
             continue
-        # The denominator includes every successful multi-token request,
-        # even when its timing fields are absent or invalid.
-        expected_tpot += 1
-        if valid_ttft and valid_latency and latency >= first_token:
-            sample = 1000.0 * (float(latency) - float(first_token)) / (output - 1)
-            if math.isfinite(sample):
-                tpot_ms.append(sample)
-    output_tokens = sum(r.get("output_tokens") or 0 for r in ok)
-    makespan = _makespan_seconds(ok)
+        # Preserve replay identities and coverage denominators even for bad samples.
+        success += 1
+        output = row.get("output_tokens")
+        if type(output) is int and output > 1:
+            expected_tpot += 1
+        try:
+            tpot = _validate_success(row)
+            interval = _request_interval(row)
+            if (
+                interval
+                and starts
+                and (interval[0].tzinfo is None) != (starts[0].tzinfo is None)
+            ):
+                raise ValueError("inconsistent time zones in started_at or finished_at")
+        except ValueError as exc:
+            row_errors.append(f"requests.jsonl line {number}: {exc}")
+            continue
+        measured.append(row)
+        if interval:
+            starts.append(interval[0])
+            ends.append(interval[1])
+        ttft.append(float(row["ttft_seconds"]))
+        if row.get("latency_seconds") is not None:
+            lat.append(float(row["latency_seconds"]))
+        if tpot is not None:
+            tpot_ms.append(tpot)
+    output_tokens = sum(r["output_tokens"] for r in measured)
+    makespan = (max(ends) - min(starts)).total_seconds() if starts else None
     worker_requests = []
     cache_hits, cache_queries = [], []
     for i in range(case.worker_count):
@@ -598,17 +650,17 @@ def write_calibration(
         "arm": case.policy,
         "returncode": replay_rc,
         "wall_seconds": wall_seconds,
-        "makespan_seconds": makespan,
+        "makespan_seconds": makespan or None,
         "throughput_tok_s": (output_tokens / makespan) if makespan else None,
         "ok": replay_rc in (0, None)
         and not stalled
         and bool(rows)
-        and len(ok) == len(rows),
+        and success == len(rows),
         "stalled": stalled,
         "requests": len(rows),
-        "success": len(ok),
-        "input_tokens": sum(r.get("input_tokens") or 0 for r in ok),
-        "output_tokens": sum(r.get("output_tokens") or 0 for r in ok),
+        "success": success,
+        "input_tokens": sum(r["input_tokens"] for r in measured),
+        "output_tokens": output_tokens,
         "ttft_s": {
             **_quantiles(ttft),
             "p90": pct(ttft, 90),
@@ -616,10 +668,12 @@ def write_calibration(
         },
         "tpot_ms": _quantiles(tpot_ms),
         "latency_coverage": {
-            "ttft_s": {"expected": len(ok), "actual": len(ttft)},
+            "ttft_s": {"expected": success, "actual": len(ttft)},
             "tpot_ms": {"expected": expected_tpot, "actual": len(tpot_ms)},
         },
-        "jct_s": _jct_quantiles(result_dir, ok, require_session=case.prefill_count > 0),
+        "jct_s": _jct_quantiles(
+            result_dir, measured, require_session=case.prefill_count > 0
+        ),
         "latency_s": {
             "mean": statistics.mean(lat) if lat else None,
             "p50": pct(lat, 50),
@@ -638,9 +692,7 @@ def write_calibration(
         for metric in ("ttft_s", "tpot_ms", "jct_s")
         if (stats[metric]["n"] is not None and stats[metric]["n"] <= 0)
         or not all(
-            _is_number(stats[metric][quantile])
-            and math.isfinite(stats[metric][quantile])
-            and stats[metric][quantile] >= 0
+            is_finite_number(stats[metric][quantile]) and stats[metric][quantile] >= 0
             for quantile in ("mean", "p50", "p95", "p99")
         )
     ]
@@ -681,6 +733,8 @@ def write_calibration(
     )
     if getattr(case, "result_timestamp", None) is not None:
         stats["timestamp"] = case.result_timestamp
+    # Reject invalid derived metrics before a baseline comparison or a failed write.
+    stats = finite_json(stats)
     calibration = run.out / "calibration.json"
     regression = None
     if stats["ok"] and baseline is not None:
@@ -696,7 +750,6 @@ def write_calibration(
         if stats["ok"]:
             raise
         _warn_result_error(calibration, exc)
-        stats = finite_json(stats)
     emit_run_summary(
         run,
         stats,

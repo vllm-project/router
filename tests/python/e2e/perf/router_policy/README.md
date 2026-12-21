@@ -122,7 +122,10 @@ report if the local calibration write fails. If either or both writes fail,
 it warns on stderr and prints the stats and original diagnostics. A baseline
 miss remains eligible for retry. A write error on a passing measurement fails the test.
 
-Quantile blocks (`ttft_s`, `tpot_ms`, `jct_s`) include `n`, the actual number of samples used for that metric, which can differ from `success`. TTFT excludes missing timings; TPOT also excludes missing latency and outputs with at most one token. JCT counts the duration samples used; precomputed JCT preserves `n` or `count`, or reports `n: null` when unknown. Empty sample sets report `n: 0`. Cell-level request counts remain in `requests` and `success`.
+Quantile blocks (`ttft_s`, `tpot_ms`, `jct_s`) include `n`, the number of samples
+used for each metric. This can differ from `success`. TPOT excludes outputs
+with at most one token. Precomputed JCT preserves `n` or `count`, or reports
+`n: null` when unknown. Empty sample sets report `n: 0`.
 
 Layout matches **`perf/grpc`**: case JSON + [`case_loader.py`](case_loader.py) + [`stack_launcher.py`](stack_launcher.py). [`log_summary.py`](log_summary.py) writes the stats and prints the cell summary.
 
@@ -200,8 +203,20 @@ cache ratios are `null` when required metrics are unavailable.
 The runner reads `requests.jsonl` one line at a time. It keeps complete request
 objects on either side of an invalid record, including when the last line ends
 inside a UTF-8 character. Invalid lines set `ok=false` and their line numbers
-appear in `replay_validation.errors` and the console diagnostics. Request
-counts and timings use only the records that could be parsed.
+appear in `replay_validation.errors` and the console diagnostics.
+
+Each successful record needs nonnegative integer `input_tokens` and
+`output_tokens` below 2^53 so that token arithmetic remains exact for each
+count. TTFT, latency and duration must be finite and nonnegative. Duration
+is optional and latency may be absent for outputs of at most one token.
+When present, latency must be at least TTFT. Start and finish timestamps
+must form a valid interval if provided.
+
+All parsed objects contribute to replay identity checks and request counts.
+An invalid success record still counts toward `success` and expected timing
+coverage. Its measurements are excluded from token totals, timing samples
+and the throughput calculation. The report identifies the line and invalid
+field and sets `ok=false`.
 
 Before publication, `replay_validation` checks the persisted requests against
 AgentInfer's `result/replay-source-analysis.json` and `result/replay-plan.json`,

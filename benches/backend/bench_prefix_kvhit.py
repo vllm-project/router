@@ -51,6 +51,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -552,7 +553,10 @@ def assert_wave_summary(wave: dict[str, Any], expected_requests: int) -> dict[st
     for key in ("ttft_ms", "e2e_ms"):
         block = summary.get(key)
         assert isinstance(block, dict), f"missing {key} in {json.dumps(summary)}"
-        assert block.get("avg", 0) > 0
+        avg = block.get("avg")
+        assert type(avg) in (int, float) and 0 < avg <= sys.float_info.max, (
+            f"{key}.avg must be a finite positive number"
+        )
     return summary
 
 
@@ -576,8 +580,6 @@ def print_wave_summary(
     requests: int | None = None,
 ) -> None:
     """Human-readable wave summary for pytest -sv / bench CLI (stderr)."""
-    import sys
-
     if os.environ.get("PERF_QUIET", "").lower() in ("1", "true", "yes"):
         return
     summary = wave.get("summary") or {}

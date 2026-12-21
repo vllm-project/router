@@ -91,8 +91,11 @@ files remain under `tests/python/e2e/run/perf/`. Router-policy reserves a fresh
 cell directory for each execution, including reruns with a fixed label. Its
 default suffix uses UTC microseconds with the same collision handling as results.
 Only active baselines add `execution-<id>/attempt-<number>/` inside that directory.
-Reports replace non-finite measurements with JSON `null`, retaining validation
-failures, and publish a final `.json` only after a complete temporary write.
+gRPC and L1 require finite, positive TTFT and end-to-end latency means even
+without an active baseline. Across all three suites, replacing a non-finite
+measurement with JSON `null` sets `ok=false` and records the affected paths
+in `nonfinite_metrics`. Optional fields already set to `null` remain valid.
+The final `.json` appears only after a complete temporary write.
 A report write error cannot replace a performance-threshold failure or stop its
 configured retries; report write errors on passing measurements still fail.
 

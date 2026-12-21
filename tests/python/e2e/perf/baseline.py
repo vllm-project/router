@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -12,13 +11,9 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from tests.python.e2e.perf.path import get_perf_results_dir, retry_result_path
-from tests.python.e2e.perf.result_json import write_result_json
+from tests.python.e2e.perf.result_json import is_finite_number, write_result_json
 
 T = TypeVar("T")
-
-
-def _is_finite_number(value: Any) -> bool:
-    return type(value) in (int, float) and math.isfinite(value)
 
 
 @dataclass(frozen=True)
@@ -56,11 +51,11 @@ class BaselineConfig:
             baseline = config.get("baseline")
             if "baseline" not in config or (
                 baseline is not None
-                and (not _is_finite_number(baseline) or baseline <= 0)
+                and (not is_finite_number(baseline) or baseline <= 0)
             ):
                 raise ValueError(f"{label}.baseline must be a positive number or null")
             improvement = config.get("improvement_pct")
-            if not _is_finite_number(improvement):
+            if not is_finite_number(improvement):
                 raise ValueError(f"{label}.improvement_pct must be a finite number")
             if direction == "lower" and improvement >= 100:
                 raise ValueError(
@@ -105,7 +100,7 @@ def _metric_value(result: dict[str, Any], path: str) -> float | None:
         if not isinstance(value, dict):
             return None
         value = value.get(key)
-    return value if _is_finite_number(value) and value >= 0 else None
+    return value if is_finite_number(value) and value >= 0 else None
 
 
 class BaselineRegression(AssertionError):
@@ -193,8 +188,13 @@ class BaselineAttempt:
         finally:
             try:
                 report = {**result, "ok": passed, "diagnostic_only": diagnostic_only}
-                write_result_json(path, report)
+                saved = write_result_json(path, report)
                 print(f"[perf] wrote result: {path}", file=sys.stderr, flush=True)
+                if passed and not saved["ok"]:
+                    raise AssertionError(
+                        "non-finite measurements: "
+                        + ", ".join(saved["nonfinite_metrics"])
+                    )
             except (OSError, TypeError, ValueError) as exc:
                 if passed:
                     raise
