@@ -1464,6 +1464,7 @@ impl PdRouterBase {
                 PdKvState::start(
                     ctx.client.clone(),
                     ctx.router_config.api_key.clone(),
+                    PdKvState::uses_zmq(&ctx.router_config.mode),
                     ctx.router_config.prefix_preparation_timeout(),
                     ctx.router_config.pd_kv_event_sources.clone(),
                     ctx.router_config.mooncake_store_events.clone(),

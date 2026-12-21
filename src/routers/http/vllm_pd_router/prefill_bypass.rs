@@ -137,7 +137,7 @@ async fn prefill_budget(client: &reqwest::Client, base: &str, key: Option<&str>)
         let info = get_grpc_server_info(base, CONTROL_TIMEOUT).await.ok()?;
         return (info.max_batched_tokens > 0).then_some(info.max_batched_tokens);
     }
-    let fetch = async |path: &str| {
+    let fetch = |path: &'static str| async move {
         let url = format!("{}/{path}", base.trim_end_matches('/'));
         let resp = worker_get(client, &url, key).send().await.ok()?;
         let resp = resp.status().is_success().then_some(resp)?;
@@ -154,13 +154,10 @@ async fn prefill_budget(client: &reqwest::Client, base: &str, key: Option<&str>)
         };
         budget.filter(|&n| n > 0)
     };
-    let probe = async {
-        match fetch("get_server_info").await {
-            Some(n) => Some(n),
-            None => fetch("server_info?config_format=json").await,
-        }
-    };
-    tokio::time::timeout(CONTROL_TIMEOUT, probe).await.ok()?
+    let endpoints = ["get_server_info", "server_info?config_format=json"];
+    let mut hits = std::pin::pin!(stream::iter(endpoints).filter_map(fetch));
+    let result = tokio::time::timeout(CONTROL_TIMEOUT, hits.next()).await;
+    result.ok()?
 }
 
 tokio::task_local! {
@@ -182,13 +179,12 @@ impl PrefillBypass {
         let services = pd.use_discovery.then(|| pd.service_registry.clone());
         if let Some(registry) = services.clone() {
             use ServiceType::Decode;
-            let dp_size = pd.intra_node_data_parallel_size;
+            let dp = pd.intra_node_data_parallel_size;
             state.track_zmq_decodes(Box::new(move |registrations| {
                 let instances = registry.registrations(Decode);
-                let bind = |url: &str, owner: &Weak<[u8]>| {
+                VllmPDRouter::expand_discovery_candidates(instances, Decode, dp, |url, owner| {
                     registrations.insert(url.to_owned(), owner.clone());
-                };
-                VllmPDRouter::expand_discovery_candidates(instances, Decode, dp_size, bind)
+                })
             }));
         }
         let feature = Arc::new(self);
@@ -318,9 +314,8 @@ impl VllmPDRouter {
             return skip_bypass("unverified_kv");
         }
         let auth = (None, self.pd_router.probe_key(base));
-        let inputs = state
-            .tokenize(bases, request, path, auth, grpc.map(|(_, p)| p))
-            .await;
+        let tokens = grpc.map(|(_, prompts)| prompts);
+        let inputs = state.tokenize(bases, request, path, auth, tokens).await;
         let prompts = &inputs.get(base)?.as_ref().ok()?.prompts;
         let [prompt] = prompts.as_ref() else {
             return skip_bypass("ineligible");

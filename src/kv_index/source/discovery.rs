@@ -2,7 +2,7 @@
 //! control route, then spawn one subscriber per (worker, rank).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -239,23 +239,10 @@ struct InstalledWorkers {
     workers: Mutex<HashMap<String, WorkerSubs>>,
 }
 
-#[derive(Clone, Default)]
-struct ProbeKey {
-    value: Option<String>,
-    disabled: Arc<AtomicBool>,
-}
-
-impl ProbeKey {
-    fn as_deref(&self) -> Option<&str> {
-        let key = self.value.as_deref();
-        key.filter(|_| !self.disabled.load(Ordering::Acquire))
-    }
-}
-
 /// Discovers workers and keeps one shared index per cache identity.
 pub struct KvIndexSupervisor {
     client: reqwest::Client,
-    api_key: ProbeKey,
+    api_key: Option<String>,
     full_attention_http: bool,
     http_pd: bool,
     pd_connector: Option<KvConnector>,
@@ -326,7 +313,7 @@ impl KvIndexSupervisor {
         let (signal_tx, signal_rx) = mpsc::channel::<IngestionSignal>(256);
         let supervisor = KvIndexSupervisor {
             client,
-            api_key: ProbeKey::default(),
+            api_key: None,
             full_attention_http: false,
             http_pd: false,
             pd_connector: None,
@@ -390,11 +377,7 @@ impl KvIndexSupervisor {
     }
 
     pub(crate) fn set_api_key(&mut self, api_key: Option<String>) {
-        self.api_key.value = api_key;
-    }
-
-    pub(crate) fn disable_probe_auth(&self) {
-        self.api_key.disabled.store(true, Ordering::Release);
+        self.api_key = api_key;
     }
 
     pub(crate) fn set_pd_connector(&mut self, connector: KvConnector) {

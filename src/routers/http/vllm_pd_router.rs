@@ -17,7 +17,7 @@ use super::usage_merge;
 use super::usage_stream;
 use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, ServiceType};
 use crate::backend::preprocess::{ADAPTER_FIELDS, NAMED_LORA_FIELD};
-use crate::config::KvConnector;
+use crate::config::{KvConnector, RoutingMode};
 use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerType};
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
 use crate::metrics::RouterMetrics;
@@ -3433,6 +3433,19 @@ impl VllmPDRouter {
         // request and its concurrency permit indefinitely.
         let http_client = ctx.client.clone();
 
+        // Rust callers may supply a discovery address independently of the config.
+        let mut base_ctx = ctx.clone();
+        let configured = super::pd_kv_state::PdKvState::uses_zmq(&ctx.router_config.mode);
+        if configured != discovery_address.is_some() {
+            Arc::make_mut(&mut base_ctx).router_config.mode = RoutingMode::VllmPrefillDecode {
+                prefill_urls: Vec::new(),
+                decode_urls: Vec::new(),
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: discovery_address.clone(),
+            };
+        }
+
         if let Some(ref addr) = discovery_address {
             // Discovery mode
             info!(
@@ -3441,7 +3454,7 @@ impl VllmPDRouter {
             );
 
             // Create underlying PD router with empty worker lists (they'll be discovered dynamically)
-            let pd_router = PdRouterBase::new(vec![], vec![], ctx).await?;
+            let pd_router = PdRouterBase::new(vec![], vec![], &base_ctx).await?;
 
             // Initialize service discovery
             let mut service_registry = ServiceRegistry::new();
@@ -3512,7 +3525,7 @@ impl VllmPDRouter {
                 .chain(decode_urls.iter().cloned())
                 .filter(|url| crate::backend::is_grpc_url(url))
                 .collect();
-            let pd_router = PdRouterBase::new(prefill_urls.clone(), decode_urls, ctx).await?;
+            let pd_router = PdRouterBase::new(prefill_urls.clone(), decode_urls, &base_ctx).await?;
 
             // No service discovery in direct URL mode
             let service_registry = Arc::new(ServiceRegistry::new());
@@ -5006,6 +5019,7 @@ mod tests {
             super::super::pd_kv_state::PdKvState::start(
                 reqwest::Client::new(),
                 None,
+                false,
                 std::time::Duration::from_millis(
                     crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
                 ),

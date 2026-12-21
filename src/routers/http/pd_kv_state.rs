@@ -5,7 +5,7 @@ use crate::backend::preprocess::{
     http_cache_read_fallback, http_input_requires_render, prepare_http_token_inputs,
     router_token_inputs,
 };
-use crate::config::KvConnector;
+use crate::config::{KvConnector, RoutingMode};
 use crate::core::{Worker, WorkerRegistry};
 use crate::kv_index::discovery::{split_worker_rank, CONTROL_TIMEOUT};
 use crate::kv_index::KvIndexSupervisor;
@@ -61,10 +61,15 @@ impl std::fmt::Debug for PdKvState {
 }
 
 impl PdKvState {
+    pub(super) fn uses_zmq(mode: &RoutingMode) -> bool {
+        matches!(mode, RoutingMode::VllmPrefillDecode { discovery_address, .. } if discovery_address.is_some())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn start(
         client: reqwest::Client,
         api_key: Option<String>,
+        zmq_discovery: bool,
         prefix_preparation_timeout: Duration,
         sources: HashMap<String, crate::config::types::PdKvEventSources>,
         mooncake_endpoint: Option<String>,
@@ -89,7 +94,9 @@ impl PdKvState {
         state.allow_hybrid_layouts = allow_hybrid_layouts;
         state.render_images = render_images;
         state.nixl_decode_replay = connector == KvConnector::Nixl;
-        state.supervisor.set_api_key(state.api_key.clone());
+        if !zmq_discovery {
+            state.supervisor.set_api_key(state.api_key.clone());
+        }
         state.supervisor.set_strict_recovery(strict_recovery);
         state.supervisor.set_mooncake_endpoint(mooncake_endpoint);
         state.supervisor.set_pd_connector(connector);
@@ -194,8 +201,6 @@ impl PdKvState {
     }
 
     pub(super) fn track_zmq_decodes(&self, source: Box<DiscoveredDecodes>) {
-        // ZMQ addresses are untrusted. Disable credentials before publishing the source.
-        self.supervisor.disable_probe_auth();
         self.discovered_decodes.get_or_init(|| source);
     }
 
@@ -1331,6 +1336,7 @@ mod kv_input_tests {
         let state = PdKvState::start(
             reqwest::Client::new(),
             None,
+            false,
             Duration::from_millis(crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS),
             HashMap::from([
                 (p_base.clone(), prefill_publisher.static_source("m")),
