@@ -289,7 +289,7 @@ impl StreamState {
         if self.phase == StreamPhase::Live {
             // A successful catch-up can still be waiting for the first
             // root-proving Store. The previous recovery reason is stale.
-            if !self.visible() || self.next_seq.is_none_or(|seq| seq == 0) {
+            if !self.visible() {
                 return "cold";
             }
             return if self.observed_only {

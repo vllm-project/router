@@ -698,6 +698,19 @@ fn incremental_replay_keeps_the_origin_of_visible_worker_history() {
 }
 
 #[test]
+fn source_state_after_empty_replay_depends_on_root_proof() {
+    let declared = full_binding(target("declared"), BLOCK_SIZE);
+    let inferred = full_binding(target("inferred"), BLOCK_SIZE).require_root_proof();
+    for (index, expected) in [(declared, "exact"), (inferred, "cold")] {
+        let stream = EventStream::new(Arc::new(index));
+        let lease = stream.begin_replay().unwrap();
+        assert_eq!(stream.metric_state(lease), Some("cold"));
+        stream.finish_replay(lease, 0).unwrap();
+        assert_eq!(stream.metric_state(lease), Some(expected));
+    }
+}
+
+#[test]
 fn source_state_waits_for_root_proof_after_live_and_replay_recovery() {
     use crate::kv_index::source::test_support::event_batch;
     let index = full_binding(target("hash-proof"), BLOCK_SIZE).require_root_proof();
