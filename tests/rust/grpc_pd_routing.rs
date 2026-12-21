@@ -310,6 +310,16 @@ async fn mooncake_router_with_config(
     decode: &MockVllmRsServer,
     config: RouterConfig,
 ) -> (VllmPDRouter, std::net::SocketAddr) {
+    let (router, addr) = mooncake_native(prefill, decode, config).await;
+    router.pin_test_token_ids(vec![1, 2, 3]);
+    (router, addr)
+}
+
+async fn mooncake_native(
+    prefill: &MockVllmRsServer,
+    decode: &MockVllmRsServer,
+    config: RouterConfig,
+) -> (VllmPDRouter, std::net::SocketAddr) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = axum::Router::new().route(
@@ -331,9 +341,91 @@ async fn mooncake_router_with_config(
     )
     .await;
     bootstrap.abort();
-    router.pin_test_token_ids(vec![1, 2, 3]);
-
     (router, addr)
+}
+
+#[tokio::test]
+async fn parsed_decode_failure_cancels_prefill_behind_a_full_sse_queue() {
+    use vllm_tokenizer::{HuggingFaceTokenizer, Tokenizer};
+    let model = fixture::named_model("Qwen3-");
+    let tokenizer = HuggingFaceTokenizer::new(&model.path().join("tokenizer.json")).unwrap();
+    let ids = tokenizer.encode("hello ", false).unwrap();
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model":model.path().to_str().unwrap(),"messages":[{"role":"user","content":"Call weather"}],
+        "tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object"}}}],
+        "tool_choice":"auto","stream":true,"max_tokens":8192
+    })).unwrap();
+    for (count, fail_decode, hold_prefill) in
+        [(64, true, true), (64, false, false), (1800, false, true)]
+    {
+        let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            reply_delay: if hold_prefill {
+                std::time::Duration::from_secs(30)
+            } else {
+                std::time::Duration::from_millis(250)
+            },
+            ..Default::default()
+        })
+        .await;
+        let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            frames: Some(vec![("ignored".into(), ids.clone()); count]),
+            aborted_finishes_remaining: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
+                usize::from(fail_decode),
+            )),
+            ..Default::default()
+        })
+        .await;
+        let (router, _) = mooncake_native(
+            &prefill,
+            &decode,
+            RouterConfig {
+                sse_forward_stall_timeout_secs: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+        // Nobody reads the body before route_chat returns. A failed D must
+        // cancel P even when the parser has filled its ordinary 16-frame queue.
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            router.route_chat(None, &request, None),
+        )
+        .await
+        .expect("Decode failure hidden behind SSE backpressure");
+        let status = response.status();
+        let id = decode.captured()[0].request_id.clone();
+        if hold_prefill {
+            wait_for_abort(&prefill, &id).await;
+            wait_for_abort(&decode, &id).await;
+        }
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        if fail_decode {
+            assert_eq!(status, 200);
+            assert!(body.matches("data: ").count() > 17);
+            assert!(body.contains("abort") && !body.contains("[DONE]"));
+        } else if hold_prefill {
+            assert_eq!(status, 504);
+            assert!(body.contains("stalled waiting for Prefill"));
+        } else {
+            assert_eq!(status, 200);
+            let content: String = body
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter_map(|chunk| {
+                    chunk["choices"][0]["delta"]["content"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .collect();
+            assert_eq!(content, "hello ".repeat(count));
+            assert_eq!(body.matches("[DONE]").count(), 1);
+            assert!(prefill.aborts().is_empty() && decode.aborts().is_empty());
+        }
+    }
 }
 
 #[tokio::test]

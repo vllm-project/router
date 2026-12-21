@@ -956,6 +956,98 @@ async fn auto_tools_compose_the_answer_in_one_wire_constraint() {
 }
 
 #[tokio::test]
+async fn gated_requests_share_connection_probes_and_recheck_after_eviction() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let model = model();
+    let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        frames: Some(frames(&model, "<think>ok</think>{}")),
+        ..Default::default()
+    })
+    .await;
+    let frontend = EngineFrontend::new();
+    let mut req = request(&model, false);
+    req.response_format = Some(serde_json::from_value(json!({"type":"json_object"})).unwrap());
+    let from_start = frontend.prepare(req.clone()).await.unwrap();
+    let send = |prepared| frontend.dispatch(&worker.grpc_url, prepared);
+    let counts = || {
+        (
+            worker.state.server_info_calls.load(Relaxed),
+            worker.state.model_info_calls.load(Relaxed),
+        )
+    };
+    assert_eq!(send(from_start).await.status(), 200);
+    assert_eq!(counts(), (1, 0));
+    req.tools = None;
+    req.tool_choice = None;
+    req.reasoning_effort = Some(vllm_router_rs::protocols::spec::ReasoningEffort::High);
+    let gated = frontend.prepare(req).await.unwrap();
+    let (a, b) = tokio::join!(send(gated.clone()), send(gated.clone()));
+    assert_eq!((a.status().as_u16(), b.status().as_u16()), (200, 200));
+    assert_eq!(counts(), (1, 1));
+    frontend.remove_worker(&worker.grpc_url);
+    assert_eq!(send(gated).await.status(), 200);
+    assert_eq!(counts(), (2, 2));
+}
+
+#[tokio::test]
+async fn constrained_chat_does_not_trust_a_replacement_on_the_same_address() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use tokio::net::{TcpListener, TcpStream};
+
+    let model = model();
+    let frontend = EngineFrontend::new();
+    let mut req = request(&model, false);
+    req.response_format = Some(serde_json::from_value(json!({"type":"json_object"})).unwrap());
+    let prepared = frontend.prepare(req).await.unwrap();
+    let first = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        frames: Some(frames(&model, OUTPUT)),
+        ..Default::default()
+    })
+    .await;
+    let legacy = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        proto_version: String::new(),
+        ..Default::default()
+    })
+    .await;
+    // Close the actual transport and change the upstream without evicting
+    // the URI. A reconnecting channel must never reuse the earlier approval.
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let url = format!("grpc://{}", listener.local_addr().unwrap());
+    let forward = |address: String| {
+        let listener = listener.clone();
+        tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut worker = TcpStream::connect(address).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut worker).await;
+        })
+    };
+    let connection = forward(first.addr.clone());
+    assert_eq!(
+        frontend.dispatch(&url, prepared.clone()).await.status(),
+        200
+    );
+    connection.abort();
+    let _ = connection.await;
+    let replacement = forward(legacy.addr.clone());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let response = frontend.dispatch(&url, prepared.clone()).await;
+            assert!(!response.status().is_success());
+            assert!(legacy.captured().is_empty());
+            if legacy.state.server_info_calls.load(Relaxed) > 0 {
+                let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+                assert!(String::from_utf8_lossy(&bytes).contains("worker schema"));
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("failed to recheck replacement");
+    replacement.abort();
+}
+
+#[tokio::test]
 async fn after_reasoning_constraints_require_a_matching_worker_parser() {
     let model = model();
     let frontend = EngineFrontend::new();

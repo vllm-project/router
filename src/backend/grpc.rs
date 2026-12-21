@@ -37,6 +37,7 @@ use super::stream_output::{output_frame_tracking, OutputFrameConsumer, OutputFra
 use super::vllm_frontend::{decode_stream, emit_detok, DynTokenizer, IncrementalDecoderTrait};
 use crate::protocols::spec::Usage;
 
+mod capabilities;
 mod chat_output;
 
 const DP_RANK_METADATA: &str = "x-data-parallel-rank";
@@ -137,76 +138,6 @@ impl Drop for EngineAbortGuard {
 /// The regular pool may still use the worker for unconstrained traffic.
 #[derive(Clone, Copy)]
 pub(crate) struct ChatCapabilityMismatch;
-
-// Schema 0.6 first advertises its version; older peers silently ignore unknown fields.
-async fn require_reasoning_gate_support(
-    channel: &Channel,
-    request: &PreparedRequest,
-    timeout: Duration,
-) -> Result<(), Response> {
-    let Some(gate) = &request.engine_reasoning_gate else {
-        return Ok(());
-    };
-    let info = tokio::time::timeout(
-        timeout,
-        ControlClient::new(channel.clone()).get_server_info(super::pb::GetServerInfoRequest {}),
-    )
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::GATEWAY_TIMEOUT,
-            "gRPC GetServerInfo timed out while checking constrained chat support",
-        )
-            .into_response()
-    })?
-    .map_err(|e| (grpc_status_code(&e), format!("gRPC GetServerInfo: {e}")).into_response())?
-    .into_inner();
-    if !semver::Version::parse(&info.proto_version)
-        .is_ok_and(|version| version >= semver::Version::new(0, 6, 0))
-    {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            axum::Extension(ChatCapabilityMismatch),
-            format!(
-                "constrained gRPC chat requires worker schema >=0.6.0; GetServerInfo reports {:?}",
-                info.proto_version
-            ),
-        )
-            .into_response());
-    }
-    if gate.reasoning_ended != Some(true) {
-        // Control exposes the worker's selected chat parser, not a separate
-        // engine configuration. Only accept an explicit matching declaration.
-        let Some(expected) = request.handle.reasoning_parser_name() else {
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                axum::Extension(ChatCapabilityMismatch),
-                "no local reasoning parser for constrained chat",
-            )
-                .into_response());
-        };
-        let model = tokio::time::timeout(
-            timeout,
-            ControlClient::new(channel.clone()).get_model_info(super::pb::GetModelInfoRequest {}),
-        )
-        .await
-        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "gRPC GetModelInfo timed out").into_response())?
-        .map_err(|e| (grpc_status_code(&e), format!("gRPC GetModelInfo: {e}")).into_response())?
-        .into_inner();
-        if model.reasoning_parser != expected {
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                axum::Extension(ChatCapabilityMismatch),
-                format!(
-                    "constrained gRPC chat requires reasoning parser {expected:?}, worker reports {:?}",
-                    model.reasoning_parser
-                ),
-            )
-                .into_response());
-        }
-    }
-    Ok(())
-}
 
 async fn send_engine_abort(channel: &Channel, request_id: &str, timeout: Duration) {
     let request = AbortRequest {
@@ -322,6 +253,7 @@ fn grpc_status_code(status: &tonic::Status) -> StatusCode {
 #[derive(Clone)]
 pub struct GrpcEngineBackend {
     clients: Arc<DashMap<String, Channel>>,
+    gated: Arc<capabilities::GatedChannels>,
     connect_timeout: Duration,
     request_timeout: Duration,
 }
@@ -352,6 +284,7 @@ impl GrpcEngineBackend {
     pub fn with_timeouts(connect_timeout: Duration, request_timeout: Duration) -> Self {
         Self {
             clients: Arc::new(DashMap::new()),
+            gated: Arc::default(),
             connect_timeout,
             request_timeout,
         }
@@ -382,17 +315,23 @@ impl GrpcEngineBackend {
                 return Ok(channel.clone());
             }
         }
-        let channel = self
-            .channel_for(url)
+        if prepared.engine_reasoning_gate.is_some() {
+            let uri =
+                grpc_connect_uri(url).map_err(|e| (StatusCode::BAD_GATEWAY, e).into_response())?;
+            return self
+                .gated
+                .checked(uri, prepared, self.connect_timeout)
+                .await;
+        }
+        self.channel_for(url)
             .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, e).into_response())?;
-        require_reasoning_gate_support(&channel, prepared, self.connect_timeout).await?;
-        Ok(channel)
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e).into_response())
     }
 
     pub fn remove_client(&self, worker_url: &str) {
         if let Ok(uri) = grpc_connect_uri(worker_url) {
             self.clients.remove(&uri);
+            self.gated.remove(&uri);
         }
     }
 

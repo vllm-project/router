@@ -78,6 +78,8 @@ pub struct MockVllmRs {
     pub hold: Option<HoldGate>,
     pub kv_block_size: u32,
     pub served_model_name: String,
+    pub server_info_calls: Arc<AtomicUsize>,
+    pub model_info_calls: Arc<AtomicUsize>,
     pub proto_version: String,
     pub reasoning_parser: String,
     pub next_generate: Arc<Mutex<Option<GenerateReply>>>,
@@ -146,6 +148,8 @@ impl Default for MockVllmRs {
             hold: None,
             kv_block_size: 0,
             served_model_name: String::new(),
+            server_info_calls: Default::default(),
+            model_info_calls: Default::default(),
             proto_version: "0.6.0".into(),
             reasoning_parser: "qwen3".into(),
             next_generate: Default::default(),
@@ -455,6 +459,7 @@ macro_rules! mock_control {
                 &self,
                 _request: Request<pb::GetModelInfoRequest>,
             ) -> Result<Response<pb::ModelInfo>, Status> {
+                self.model_info_calls.fetch_add(1, Ordering::Relaxed);
                 Ok(Response::new(pb::ModelInfo {
                     model_id: "mock-model".into(),
                     served_model_name: self.served_model_name.clone(),
@@ -468,6 +473,7 @@ macro_rules! mock_control {
                 &self,
                 _request: Request<pb::GetServerInfoRequest>,
             ) -> Result<Response<pb::ServerInfo>, Status> {
+                self.server_info_calls.fetch_add(1, Ordering::Relaxed);
                 Ok(Response::new(pb::ServerInfo {
                     engine_version: "mock".into(),
                     proto_version: self.proto_version.clone(),

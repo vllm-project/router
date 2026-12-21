@@ -255,13 +255,16 @@ tekken tokenizers, boundaries inside long messages, and HTTP worker pools.
 - Send `documents` as objects with string values in an array. Non-string
   values and multimodal content return 400.
 
-**Capability checks.** For requests with an engine reasoning gate, the router
-calls `GetServerInfo` on each selected worker and also `GetModelInfo` when
-reasoning may still be active. P/D can reuse those checks within the request.
-A cached gRPC channel can reconnect to a different worker at the same address,
-so the router repeats the checks on subsequent requests. A schema or parser
-mismatch returns 502 for that attempt and leaves the regular pool's circuit
-breaker unchanged. Control RPC failures still follow the normal error path.
+**Capability checks.** Requests with an engine reasoning gate use a dedicated
+gRPC connection to each selected worker. On that connection the router checks
+the schema with `GetServerInfo` once and fetches `GetModelInfo` the first time
+reasoning may still be active. It compares the declared parser on every such
+request. This assumes stable capabilities on one connection. Failed RPCs are
+retried on later requests. Eviction or a new connection requires fresh checks.
+A request holding a disconnected channel can fail, including between Prefill
+and Decode. It cannot silently reconnect and send a checked request to a
+different worker. A schema or parser mismatch returns 502 for that attempt
+and leaves the regular pool's circuit breaker unchanged.
 
 ## P/D Disaggregation
 
@@ -287,12 +290,15 @@ sibling leg, the router sends that worker `Control.Abort` for the engine
 request id, and repeats it once shortly after if the worker had not yet
 answered the RPC.
 
-**Parsed SSE backpressure.** During concurrent P/D, the router holds the
-Decode body while Prefill is pending. If the 16-frame queue fills and the
-parser blocks on another data frame, it cannot read a later Decode error.
-Prefill can run to completion or timeout in that case. Once the parser
-observes a failure it drops the Decode stream, starts cancellation for an
-unfinished P/D request and signals the router before queuing the error frame.
+**Parsed SSE backpressure.** During concurrent P/D, the router reads ahead
+while Prefill is pending so a full 16-frame queue does not immediately hide
+a Decode failure. It replays the buffered frames in order when Prefill
+succeeds. An observed Decode failure cancels pending Prefill and the client
+receives the stream error. At 256 KiB of staged data per request, including
+the complete frame that crosses the limit, the router pauses reads. A later
+error may remain unread. If Prefill remains pending for another
+`--sse-forward-stall-timeout-secs` (default 120 seconds), the router drops
+both legs and returns 504 before sending headers.
 
 The info endpoints behave as in colocated gRPC mode: `/v1/models`,
 `/get_model_info`, and `/get_server_info` are answered from the first prefill

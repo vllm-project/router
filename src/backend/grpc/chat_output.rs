@@ -530,7 +530,7 @@ mod tests {
                 .failure();
             tokio::pin!(failure);
             if extra > 0 {
-                // While Prefill holds the body, the parser error is behind a blocked data send.
+                // Without a reader the parser error is behind a blocked data send.
                 tokio::time::timeout(Duration::from_secs(2), rx.recv())
                     .await
                     .unwrap()

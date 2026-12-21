@@ -120,6 +120,7 @@ pub struct VllmPDRouter {
     enable_profiling: bool,
     /// Profiling timeout in seconds
     profile_timeout_secs: u64,
+    sse_forward_stall_timeout: std::time::Duration,
     /// Active profiling timeout tasks keyed by worker URL
     profiling_tasks: Arc<Mutex<HashMap<String, std::sync::Weak<ProfileSlot>>>>,
     /// Intra-node data parallel size for DP-aware routing (automatically enabled when > 1)
@@ -366,6 +367,30 @@ fn own_grpc_decode(response: Response, attempt: &PdAttempt) -> Response {
         attempt.finish_decode();
         response
     }
+}
+
+/// While Prefill owns the response, drain enough of the bounded parsed SSE
+/// queue to observe a trailing Decode failure. The caller replays the prefix
+/// when either leg resolves. A full buffer starts the stall timer. EOF and
+/// unparsed responses leave the ordinary Prefill deadline in control.
+async fn stage_parsed_decode(
+    stream: Option<&mut futures_util::stream::Fuse<axum::body::BodyDataStream>>,
+    prefix: &mut Vec<Result<Bytes, axum::Error>>,
+    stall_timeout: std::time::Duration,
+) {
+    let Some(stream) = stream else {
+        return std::future::pending().await;
+    };
+    // Bound staging by bytes plus at most one indivisible frame.
+    let mut remaining = 256 * 1024usize;
+    while remaining > 0 {
+        let Some(frame) = stream.next().await else {
+            return std::future::pending().await;
+        };
+        remaining = remaining.saturating_sub(frame.as_ref().map_or(0, |b| b.len()));
+        prefix.push(frame);
+    }
+    tokio::time::sleep(stall_timeout).await;
 }
 
 /// Read before the response body moves on, which takes the stream task.
@@ -3265,7 +3290,7 @@ impl VllmPDRouter {
                     Err(response) => return fail(response, true),
                 }
             }
-            (response, decode_failed, decode_outcome) = &mut decode => {
+            (mut response, decode_failed, decode_outcome) = &mut decode => {
                 if !response.status().is_success() {
                     return fail(response, false);
                 }
@@ -3278,9 +3303,23 @@ impl VllmPDRouter {
                         None => std::future::pending().await,
                     }
                 };
-                let prefill_result = tokio::select! {
-                    prefill_result = &mut prefill => prefill_result,
-                    () = decode_failed => return fail(response, false),
+                let parsed_sse = prepared.output_chat.is_some() && prepared.request.stream;
+                let mut stream = parsed_sse.then(|| {
+                    std::mem::take(response.body_mut()).into_data_stream().fuse()
+                });
+                let mut prefix = Vec::new();
+                let result = tokio::select! {
+                    prefill_result = &mut prefill => Some(prefill_result),
+                    () = decode_failed => None,
+                    () = stage_parsed_decode(stream.as_mut(), &mut prefix, self.sse_forward_stall_timeout) => return fail((
+                        StatusCode::GATEWAY_TIMEOUT, "gRPC Decode stalled waiting for Prefill",
+                    ).into_response(), false),
+                };
+                if let Some(rest) = stream {
+                    *response.body_mut() = Body::from_stream(futures_util::stream::iter(prefix).chain(rest));
+                }
+                let Some(prefill_result) = result else {
+                    return fail(response, false);
                 };
                 match prefill_result {
                     Ok(kv) => { attempt.finish_prefill(); (kv, response, decode_outcome) },
@@ -3656,6 +3695,9 @@ impl VllmPDRouter {
                 use_discovery: true,
                 enable_profiling: ctx.router_config.enable_profiling,
                 profile_timeout_secs: ctx.router_config.profile_timeout_secs,
+                sse_forward_stall_timeout: std::time::Duration::from_secs(
+                    ctx.router_config.sse_forward_stall_timeout_secs,
+                ),
                 profiling_tasks: Arc::new(Mutex::new(HashMap::new())),
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                 kv_connector,
@@ -3776,6 +3818,9 @@ impl VllmPDRouter {
                 use_discovery: false,
                 enable_profiling: ctx.router_config.enable_profiling,
                 profile_timeout_secs: ctx.router_config.profile_timeout_secs,
+                sse_forward_stall_timeout: std::time::Duration::from_secs(
+                    ctx.router_config.sse_forward_stall_timeout_secs,
+                ),
                 profiling_tasks: Arc::new(Mutex::new(HashMap::new())),
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                 kv_connector,
