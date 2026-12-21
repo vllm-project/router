@@ -18,6 +18,7 @@ pub mod program_scheduling;
 pub mod protocols;
 pub mod request_identity;
 pub mod routers;
+mod routing_key;
 pub mod server;
 pub mod service_discovery;
 pub mod session_affinity;

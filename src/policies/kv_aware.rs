@@ -5356,10 +5356,14 @@ mod tests {
         first.release_ref();
         assert!(!second.is_expired(Instant::now() + ttl * 2));
 
-        let released_at = Instant::now();
+        let before_release = Instant::now();
         second.release_ref();
-        assert!(!second.is_expired(released_at + ttl));
+        let after_release = Instant::now();
         let deadline = second.state.lock().idle_deadline.unwrap();
+        // Successive clock reads can be equal. Use the recorded deadline
+        // for the strict boundary and independently verify the TTL interval.
+        assert!((before_release + ttl..=after_release + ttl).contains(&deadline));
+        assert!(!second.is_expired(deadline - Duration::from_nanos(1)));
         assert!(second.is_expired(deadline));
         second.state.lock().idle_deadline = Some(Instant::now() - ttl);
         assert!(table.acquire(&digest).is_none());
