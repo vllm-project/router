@@ -100,6 +100,7 @@ async fn failed_prefill_headers_release_decode_before_error_body_eof() {
         f.warmup().await;
         f.control.p_wait.store(true, Ordering::SeqCst);
         f.control.d_wait.store(true, Ordering::SeqCst);
+        let before_requests = transparent_requests(&handle);
         let path = format!("/compat/error-headers/{discovery}");
         let request = f.router.route_transparent(
             None,
@@ -123,7 +124,7 @@ async fn failed_prefill_headers_release_decode_before_error_body_eof() {
                     .all(|w| w.load() == 0);
                 if loads_released
                     && f.control.d_profile_stops.load(Ordering::SeqCst) == 2
-                    && counter(&handle, "vllm_router_pd_requests_total", "route", &path) == 1
+                    && transparent_requests(&handle) == before_requests + 1
                 {
                     break;
                 }
@@ -138,10 +139,7 @@ async fn failed_prefill_headers_release_decode_before_error_body_eof() {
         f.assert_no_load();
         f.control.p_body_release.notify_one();
         assert_eq!(request.await.status(), 422);
-        assert_eq!(
-            counter(&handle, "vllm_router_pd_requests_total", "route", &path),
-            1
-        );
+        assert_eq!(transparent_requests(&handle), before_requests + 1);
         f.control.d_release.notify_one();
     }
 }
@@ -153,6 +151,7 @@ async fn discovery_error_metrics_precede_body_capture_and_survive_cancellation()
     let _guard = metrics::set_default_local_recorder(&recorder);
     for cancel in [false, true] {
         let f = Fixture::new(Duration::from_secs(5), true).await;
+        let before_requests = transparent_requests(&handle);
         let path = format!("/compat/error-capture/{cancel}");
         {
             let request = f.router.route_transparent(
@@ -164,7 +163,7 @@ async fn discovery_error_metrics_precede_body_capture_and_survive_cancellation()
             tokio::pin!(request);
             tokio::time::timeout(Duration::from_secs(1), async {
                 loop {
-                    if counter(&handle, "vllm_router_pd_requests_total", "route", &path) == 1 {
+                    if transparent_requests(&handle) == before_requests + 1 {
                         break;
                     }
                     tokio::select! {
@@ -180,7 +179,7 @@ async fn discovery_error_metrics_precede_body_capture_and_survive_cancellation()
                 .lines()
                 .find(|line| {
                     line.starts_with("vllm_router_pd_request_duration_seconds_sum{")
-                        && line.contains(&format!("route=\"{path}\""))
+                        && line.contains("route=\"unmatched\"")
                 })
                 .expect("duration must be observed before body EOF")
                 .to_owned();
@@ -199,10 +198,7 @@ async fn discovery_error_metrics_precede_body_capture_and_survive_cancellation()
                 assert!(handle.render().lines().any(|line| line == duration));
             }
         }
-        assert_eq!(
-            counter(&handle, "vllm_router_pd_requests_total", "route", &path),
-            1
-        );
+        assert_eq!(transparent_requests(&handle), before_requests + 1);
         f.control.p_body_release.notify_one();
     }
 }
@@ -214,6 +210,7 @@ async fn prefill_json_failure_uses_shared_stage_counters() {
     let _guard = metrics::set_default_local_recorder(&recorder);
     for discovery in [true, false] {
         let f = Fixture::new(Duration::from_secs(2), discovery).await;
+        let before_requests = transparent_requests(&handle);
         let path = format!("/compat/prefill-json/{discovery}");
         let response = f
             .router
@@ -225,10 +222,7 @@ async fn prefill_json_failure_uses_shared_stage_counters() {
             )
             .await;
         assert_eq!(response.status(), 500);
-        assert_eq!(
-            counter(&handle, "vllm_router_pd_requests_total", "route", &path),
-            1
-        );
+        assert_eq!(transparent_requests(&handle), before_requests + 1);
         assert_eq!(
             counter(
                 &handle,
@@ -368,16 +362,14 @@ async fn configuration_errors_do_not_change_legacy_request_counters() {
     let handle = recorder.handle();
     let _guard = metrics::set_default_local_recorder(&recorder);
     let f = Fixture::moriio_without_mode(Duration::from_secs(2)).await;
+    let before_requests = transparent_requests(&handle);
     let path = "/compat/missing-transfer-mode";
     let response = f
         .router
         .route_transparent(None, path, &Method::POST, json!({"model":"test"}))
         .await;
     assert_eq!(response.status(), 500);
-    assert_eq!(
-        counter(&handle, "vllm_router_pd_requests_total", "route", path),
-        0
-    );
+    assert_eq!(transparent_requests(&handle), before_requests);
     assert_eq!(
         counter(
             &handle,
@@ -585,6 +577,16 @@ async fn direct_sequential_gzip_sse_keeps_encoding_and_bytes() {
     );
 }
 
+// Transparent paths outside the known API routes share one bounded label.
+fn transparent_requests(handle: &PrometheusHandle) -> u64 {
+    counter(
+        handle,
+        "vllm_router_pd_requests_total",
+        "route",
+        "unmatched",
+    )
+}
+
 fn counter(handle: &PrometheusHandle, name: &str, label: &str, value: &str) -> u64 {
     let prefix = format!("{name}{{{label}=\"{value}\"}}");
     handle
@@ -614,6 +616,7 @@ async fn existing_phase_counters_and_request_timing_are_preserved() {
                 if concurrent {
                     f.warmup().await;
                 }
+                let before_requests = transparent_requests(&handle);
                 let path = format!("/compat/{discovery}/{concurrent}/{model}");
                 let p = &f._p.url;
                 let d = &f._d.url;
@@ -657,10 +660,7 @@ async fn existing_phase_counters_and_request_timing_are_preserved() {
                     )
                     .await;
                 assert_eq!(response.status(), status);
-                assert_eq!(
-                    counter(&handle, "vllm_router_pd_requests_total", "route", &path),
-                    1
-                );
+                assert_eq!(transparent_requests(&handle), before_requests + 1);
                 if matches!(model, "test" | "d-503") {
                     assert_eq!(
                         counter(
@@ -705,6 +705,7 @@ async fn existing_phase_counters_and_request_timing_are_preserved() {
     }
 
     let f = Fixture::direct(Duration::from_secs(2)).await;
+    let before_requests = transparent_requests(&handle);
     let path = "/compat/body-wait";
     let request = f.router.route_transparent(
         None,
@@ -715,7 +716,7 @@ async fn existing_phase_counters_and_request_timing_are_preserved() {
     tokio::pin!(request);
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if counter(&handle, "vllm_router_pd_requests_total", "route", path) == 1 {
+            if transparent_requests(&handle) == before_requests + 1 {
                 break;
             }
             tokio::select! {
@@ -731,10 +732,7 @@ async fn existing_phase_counters_and_request_timing_are_preserved() {
             .await
             .is_err()
     );
-    assert_eq!(
-        counter(&handle, "vllm_router_pd_requests_total", "route", path),
-        1
-    );
+    assert_eq!(transparent_requests(&handle), before_requests + 1);
     f.control.stream_release.notify_one();
     let response = request.await;
     assert_eq!(response.status(), 200);
@@ -743,6 +741,7 @@ async fn existing_phase_counters_and_request_timing_are_preserved() {
         .unwrap();
     f.assert_no_load();
 
+    let before_requests = transparent_requests(&handle);
     let invalid_path = "/compat/invalid-input";
     assert_eq!(
         f.router
@@ -751,15 +750,7 @@ async fn existing_phase_counters_and_request_timing_are_preserved() {
             .status(),
         400
     );
-    assert_eq!(
-        counter(
-            &handle,
-            "vllm_router_pd_requests_total",
-            "route",
-            invalid_path
-        ),
-        0
-    );
+    assert_eq!(transparent_requests(&handle), before_requests);
 
     for concurrent in [false, true] {
         let f = Fixture::direct(Duration::from_secs(2)).await;
@@ -769,6 +760,7 @@ async fn existing_phase_counters_and_request_timing_are_preserved() {
         f.control
             .p_wait
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        let before_requests = transparent_requests(&handle);
         let path = format!("/compat/cancel/{concurrent}");
         {
             let request = f.router.route_transparent(
@@ -783,10 +775,7 @@ async fn existing_phase_counters_and_request_timing_are_preserved() {
                 _ = &mut request => panic!("P must remain blocked until the request is dropped"),
             }
         }
-        assert_eq!(
-            counter(&handle, "vllm_router_pd_requests_total", "route", &path),
-            0
-        );
+        assert_eq!(transparent_requests(&handle), before_requests);
         f.assert_no_load();
         f.control.p_release.notify_one();
     }

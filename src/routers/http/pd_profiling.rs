@@ -34,7 +34,7 @@ enum ProfilingStartOutcome {
 }
 
 /// Per-worker profiling sessions, their timeout fallbacks, and the worker calls.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct PdProfiler {
     enabled: bool,
     timeout_secs: u64,
@@ -58,12 +58,11 @@ impl PdProfiler {
         if !self.enabled {
             return None;
         }
-        // Include queueing behind other starts/stops in the same per-worker budget.
+        // Profiling is optional. Never queue inference behind a worker's
+        // in-flight start or stop, and bound the remaining HTTP budget.
         let deadline = tokio::time::Instant::now() + PROFILING_HTTP_TIMEOUT;
         let worker = worker(&self.workers, worker_url).await;
-        let mut session = tokio::time::timeout_at(deadline, worker.lock())
-            .await
-            .ok()?;
+        let mut session = worker.try_lock().ok()?;
         let remaining = deadline.checked_duration_since(tokio::time::Instant::now())?;
         if remaining.is_zero() {
             return None;
@@ -621,31 +620,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_starts_share_one_budget_for_lock_and_http() {
+    async fn concurrent_starts_skip_a_busy_worker() {
         let (profiler, url, backend) = fixture_with_timeout(60).await;
         backend.block_start.store(true, Ordering::SeqCst);
-        let worker = worker(&profiler.workers, &url).await;
-        let lock = worker.lock().await;
-        let starts = async {
-            let (a, b, c, d) = tokio::join!(
-                profiler.start(&url),
-                profiler.start(&url),
-                profiler.start(&url),
-                profiler.start(&url)
-            );
-            assert_eq!((a, b, c, d), (None, None, None, None));
+        let first = profiler.start(&url);
+        let concurrent = async {
+            backend.start_entered.notified().await;
+            let starts = async {
+                tokio::join!(
+                    profiler.start(&url),
+                    profiler.start(&url),
+                    profiler.start(&url)
+                )
+            };
+            let skipped = tokio::time::timeout(Duration::from_millis(200), starts)
+                .await
+                .expect("profiling must not queue behind the first start");
+            assert_eq!(skipped, (None, None, None));
+            backend.release_start.add_permits(1);
         };
-        let release = async {
-            tokio::time::sleep(Duration::from_millis(600)).await;
-            drop(lock);
-        };
-        tokio::time::timeout(Duration::from_millis(1400), async {
-            tokio::join!(starts, release);
+        let (owner, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(first, concurrent)
         })
         .await
-        .expect("queueing must not restart the HTTP budget");
+        .unwrap();
+        assert!(owner.is_some());
         assert_eq!(backend.starts.load(Ordering::SeqCst), 1);
-        backend.release_start.add_permits(1);
+        backend.release_stop.add_permits(1);
+        profiler.stop(&url, owner).await;
+        assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -661,10 +664,10 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), backend.stop_entered.notified())
             .await
             .unwrap();
-        let mut start = Box::pin(profiler.start(&url));
-        assert!(tokio::time::timeout(Duration::from_millis(40), &mut start)
+        let skipped = tokio::time::timeout(Duration::from_millis(200), profiler.start(&url))
             .await
-            .is_err());
+            .expect("inference must not wait on a profiling stop");
+        assert!(skipped.is_none());
         assert_eq!(backend.starts.load(Ordering::SeqCst), 1);
         let other = spawn_server(axum::Router::new().fallback(|| async { "ok" })).await;
         let other_generation = tokio::time::timeout(Duration::from_secs(1), profiler.start(&other))
@@ -673,7 +676,7 @@ mod tests {
         profiler.stop(&other, other_generation).await;
         backend.release_stop.add_permits(1);
         stop.await.unwrap();
-        let generation = start.await;
+        let generation = profiler.start(&url).await;
         assert_eq!(backend.starts.load(Ordering::SeqCst), 2);
         profiler.stop(&url, generation).await;
         assert_eq!(backend.stops.load(Ordering::SeqCst), 2);

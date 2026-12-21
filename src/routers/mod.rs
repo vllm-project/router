@@ -40,6 +40,11 @@ pub trait WorkerManagement: Send + Sync {
 
     /// Get all worker URLs
     fn get_worker_urls(&self) -> Vec<String>;
+
+    /// Registry-backed routers override this to snapshot both fields atomically.
+    fn list_workers_with_slots(&self) -> (Vec<String>, std::collections::HashMap<String, usize>) {
+        (self.get_worker_urls(), Default::default())
+    }
 }
 
 /// Core trait for all router implementations
