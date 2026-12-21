@@ -24,8 +24,9 @@ class RouterArgs:
 
     # Routing policy
     policy: str = "cache_aware"
-    prefill_policy: Optional[str] = None  # Specific policy for prefill nodes in PD mode
-    decode_policy: Optional[str] = None  # Specific policy for decode nodes in PD mode
+    # PD stage overrides also apply to workers registered through IGW.
+    prefill_policy: Optional[str] = None
+    decode_policy: Optional[str] = None
     router_temperature: float = 0.0
     kv_penalty_host: float = 0.8
     kv_penalty_external: float = 0.6
@@ -211,7 +212,7 @@ class RouterArgs:
                 "sticky_least_loaded",
                 "least_load",
             ],
-            help="Specific policy for prefill nodes in PD mode. If not specified, uses the main policy",
+            help="Prefill policy for the PD router, including IGW mode. Defaults to --policy",
         )
         parser.add_argument(
             f"--{prefix}decode-policy",
@@ -227,7 +228,7 @@ class RouterArgs:
                 "sticky_least_loaded",
                 "least_load",
             ],
-            help="Specific policy for decode nodes in PD mode. Defaults to --policy",
+            help="Decode policy for the PD router, including IGW mode. Defaults to --policy",
         )
 
         parser.add_argument(
@@ -805,8 +806,10 @@ class RouterArgs:
 
         # Validate configuration based on mode
         if self.vllm_pd_disaggregation:
-            # Validate PD configuration - skip URL requirements if using service discovery
-            if not self.service_discovery and not self.vllm_discovery_address:
+            # IGW can register workers through POST /workers after startup.
+            if not (
+                self.enable_igw or self.service_discovery or self.vllm_discovery_address
+            ):
                 if not self.prefill_urls:
                     raise ValueError("PD disaggregation mode requires --prefill")
                 if not self.decode_urls:
@@ -815,8 +818,8 @@ class RouterArgs:
             # Warn about policy usage in PD mode
             if self.prefill_policy and self.decode_policy and self.policy:
                 logger.warning(
-                    "Both --prefill-policy and --decode-policy are specified. "
-                    "The main --policy flag will be ignored for PD mode."
+                    "--prefill-policy and --decode-policy override --policy "
+                    "for both stages of the PD router."
                 )
             elif self.prefill_policy and not self.decode_policy and self.policy:
                 logger.info(
