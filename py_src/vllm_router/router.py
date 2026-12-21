@@ -75,9 +75,9 @@ class Router:
         vllm_pd_disaggregation: Enable vLLM PD (Prefill-Decode) disaggregated mode. Default: False
         prefill_urls: List of (url, bootstrap_port) tuples for prefill servers (PD mode only)
         decode_urls: List of URLs for decode servers (PD mode only)
-        prefill_policy: Specific load balancing policy for prefill nodes (PD mode only).
+        prefill_policy: Prefill policy for the PD router, including IGW mode.
             If not specified, uses the main policy. Default: None
-        decode_policy: Specific load balancing policy for decode nodes (PD mode only).
+        decode_policy: Decode policy for the PD router, including IGW mode.
             If not specified, uses the main policy. Default: None
         router_temperature: Softmax temperature for kv_aware. Default: 0.0
         kv_penalty_host: Host-tier transfer credit for kv_aware. Default: 0.8
@@ -114,6 +114,7 @@ class Router:
         health_check_timeout_secs: Timeout in seconds for health check requests. Default: 5
         health_check_interval_secs: Interval in seconds between runtime health checks. Default: 60
         health_check_endpoint: Health check endpoint path. Default: '/health'
+        worker_canary_interval_secs: Idle worker generation probe interval. Default: 0 (disabled)
         enable_program_scheduling: Enable Program-level scheduling with verified exact counts and estimation fallback. Default: False
         program_scheduling_config_json: Optional JSON object overriding Program-level scheduling defaults.
             Requires enable_program_scheduling. Use {"token_count_mode":"estimated"}

@@ -6,7 +6,7 @@ use super::logprobs_merge;
 use super::pd_program_adapter::{self, PdProgramRuntime};
 use super::pd_router::PdRouterBase;
 use super::pd_types::{
-    error_chain, PDRouterError, PdAttempt, PdEndpoint, PdPrefillInput, PdRequestContext,
+    error_chain, PDRouterError, PdAttempt, PdEndpoint, PdPrefillInput, PdRequestContext, Stage,
     StagePricing,
 };
 use super::response_usage::{
@@ -45,6 +45,8 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit};
 use tracing::{debug, error, info, warn, Instrument};
 use uuid::Uuid;
 
+mod prefill_bypass;
+
 type ProgramPrefillCandidate = (String, Arc<dyn Worker>);
 type MooncakePrefillTable = HashMap<u16, HashMap<String, MooncakePrefillInfo>>;
 
@@ -70,7 +72,7 @@ struct DecodeResponseContext<'a> {
     request: &'a Value,
 }
 
-/// A concurrent (NIXL-push / MoRI-IO WRITE) dispatch plan: the prepared stage
+/// A concurrent dispatch plan: the prepared stage
 /// requests, their target workers, and the vLLM coordination request ID.
 struct ConcurrentDispatch {
     prefill_request: Value,
@@ -95,6 +97,10 @@ fn program_unavailable(
     (StatusCode::SERVICE_UNAVAILABLE, message.to_string()).into_response()
 }
 
+// Serialize profiling operations per worker without holding the registry
+// lock across HTTP I/O. The timer keeps its slot alive until stop or expiry.
+type ProfileSlot = Mutex<Option<tokio::task::AbortHandle>>;
+
 /// vLLM PD Router that extends PdRouterBase with vLLM-specific request handling
 #[derive(Debug)]
 pub struct VllmPDRouter {
@@ -116,11 +122,12 @@ pub struct VllmPDRouter {
     /// Profiling timeout in seconds
     profile_timeout_secs: u64,
     /// Active profiling timeout tasks keyed by worker URL
-    profiling_tasks: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    profiling_tasks: Arc<Mutex<HashMap<String, std::sync::Weak<ProfileSlot>>>>,
     /// Intra-node data parallel size for DP-aware routing (automatically enabled when > 1)
     intra_node_data_parallel_size: usize,
     /// KV connector type
     kv_connector: KvConnector,
+    prefill_bypass: std::sync::OnceLock<Arc<prefill_bypass::PrefillBypass>>,
     /// Startup-only bootstrap table keyed by port and transport base URL.
     /// Ranks sharing both keys use the engine IDs reported by that bootstrap.
     /// Runtime registration and per-request snapshots are tracked in #209.
@@ -327,6 +334,22 @@ async fn read_response_body(
         buffered.extend_from_slice(&chunk);
     }
     Ok(ResponseBody::Buffered(Bytes::from(buffered)))
+}
+
+/// While both legs are owned here, cancellation skips the normal error
+/// branches. Keep each charge through its own bounded Abort in either case.
+struct PendingGrpcLegs<'a> {
+    attempt: &'a PdAttempt,
+    pending: Option<[tokio::sync::oneshot::Receiver<()>; 2]>,
+}
+
+impl Drop for PendingGrpcLegs<'_> {
+    fn drop(&mut self) {
+        if let Some([prefill, decode]) = self.pending.take() {
+            self.attempt.drain_leg(Stage::Prefill, prefill);
+            self.attempt.drain_leg(Stage::Decode, decode);
+        }
+    }
 }
 
 /// D stays admitted while a gRPC decode stream is open, and dropping that
@@ -1066,60 +1089,84 @@ impl VllmPDRouter {
             .unwrap_or_else(|| base.to_owned())
     }
 
-    /// Helper: Start profiling on a backend server with timeout
-    async fn start_profiling(&self, worker_url: &str) {
-        // Only profile if enabled
+    // Both completion and timeout must still own the active profile. A peer
+    // drain may finish after another request has started on the same worker.
+    async fn start_profiling(&self, worker_url: &str) -> Option<tokio::task::Id> {
         if !self.enable_profiling {
-            return;
+            return None;
         }
-
-        // Start profiling on the worker
-        self.pd_router.start_profiling(worker_url).await;
-
-        // Spawn a timeout task that will call stop_profiling if timeout is reached
-        let timeout_secs = self.profile_timeout_secs;
-        let worker_url_owned = worker_url.to_string();
-        let pd_router_clone = self.pd_router.clone();
-        let profiling_tasks_clone = self.profiling_tasks.clone();
-
-        let task_handle = tokio::spawn(async move {
-            tokio::time::sleep(tokio::time::Duration::from_secs(timeout_secs)).await;
-
-            info!(
-                "Profiling timeout reached for {}, stopping profiling",
-                worker_url_owned
-            );
-            pd_router_clone.stop_profiling(&worker_url_owned).await;
-
-            // Remove ourselves from the tasks map
-            let mut tasks = profiling_tasks_clone.lock().await;
-            tasks.remove(&worker_url_owned);
+        let slot = {
+            let mut tasks = self.profiling_tasks.lock().await;
+            tasks.retain(|_, entry| entry.strong_count() > 0);
+            tasks
+                .get(worker_url)
+                .and_then(std::sync::Weak::upgrade)
+                .unwrap_or_else(|| {
+                    let slot = Arc::new(ProfileSlot::default());
+                    tasks.insert(worker_url.to_owned(), Arc::downgrade(&slot));
+                    slot
+                })
+        };
+        // Profiling is optional. Do not queue inference behind a slow start/stop.
+        let mut active = slot.try_lock().ok()?;
+        if let Some(previous) = active.take() {
+            previous.abort();
+        } else if !self.pd_router.start_profiling(worker_url).await {
+            return None;
+        }
+        let timeout = tokio::time::Duration::from_secs(self.profile_timeout_secs);
+        let url = worker_url.to_owned();
+        let router = self.pd_router.clone();
+        let timer_slot = slot.clone();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(timeout).await;
+            let mut active = timer_slot.lock().await;
+            if active
+                .as_ref()
+                .is_some_and(|task| task.id() == tokio::task::id())
+            {
+                info!("Profiling timeout reached for {}", url);
+                router.stop_profiling(&url).await;
+                *active = None;
+            }
         });
-
-        // Store the abort handle
-        let mut tasks = self.profiling_tasks.lock().await;
-        if let Some(old_handle) = tasks.insert(worker_url.to_string(), task_handle.abort_handle()) {
-            // Cancel any existing timeout task for this worker
-            old_handle.abort();
-        }
+        *active = Some(timer.abort_handle());
+        Some(timer.id())
     }
 
-    /// Helper: Stop profiling on a backend server and cancel timeout task
-    async fn stop_profiling(&self, worker_url: &str) {
-        // Only stop profiling if it was enabled
-        if !self.enable_profiling {
-            return;
+    fn stop_profiling(
+        &self,
+        worker_url: &str,
+        owner: Option<tokio::task::Id>,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let profile = owner.map(|id| {
+            (
+                id,
+                self.profiling_tasks.clone(),
+                self.pd_router.clone(),
+                worker_url.to_owned(),
+            )
+        });
+        async move {
+            let Some((id, profiles, router, url)) = profile else {
+                return;
+            };
+            let Some(slot) = profiles
+                .lock()
+                .await
+                .get(&url)
+                .and_then(std::sync::Weak::upgrade)
+            else {
+                return;
+            };
+            let mut active = slot.lock().await;
+            if let Some(task) = active.as_ref().filter(|task| task.id() == id) {
+                // Keep the timer armed if this future is cancelled during the POST.
+                router.stop_profiling(&url).await;
+                task.abort();
+                *active = None;
+            }
         }
-
-        // Cancel the timeout task if it exists
-        let mut tasks = self.profiling_tasks.lock().await;
-        if let Some(handle) = tasks.remove(worker_url) {
-            handle.abort();
-            info!("Cancelled profiling timeout task for {}", worker_url);
-        }
-
-        // Stop profiling on the worker
-        self.pd_router.stop_profiling(worker_url).await;
     }
 
     /// Modify request for prefill stage (limit output to 1 token)
@@ -1180,29 +1227,39 @@ impl VllmPDRouter {
         }
     }
 
+    fn discovered_base_url(address: &str) -> String {
+        let (base, _) = dp_utils::parse_worker_url(address);
+        if base.starts_with("http://") || base.starts_with("https://") {
+            base
+        } else {
+            format!("http://{base}")
+        }
+    }
+
     fn discovery_candidates(
         &self,
         instances: Vec<(String, String, Option<usize>)>,
         service_type: ServiceType,
     ) -> Result<Vec<Arc<dyn Worker>>, String> {
+        // Keep the single-rank MoRI-IO default when no DP size is advertised.
+        let min_dp = match self.kv_connector {
+            KvConnector::MoriIO => 1,
+            _ => self.intra_node_data_parallel_size,
+        };
+        Self::expand_discovery_candidates(instances, service_type, min_dp, |_, _| {})
+    }
+
+    fn expand_discovery_candidates<T>(
+        instances: Vec<(String, T, Option<usize>)>,
+        service_type: ServiceType,
+        min_dp: usize,
+        mut register: impl FnMut(&str, &T),
+    ) -> Result<Vec<Arc<dyn Worker>>, String> {
         let mut workers: Vec<Arc<dyn Worker>> = Vec::new();
-        for (address, _, registered_dp_size) in instances {
-            let (base, _) = dp_utils::parse_worker_url(&address);
-            let dp_size = match self.kv_connector {
-                // Respect an explicit registration, including an explicit
-                // single-rank size. Preserve the legacy single-rank MoRI-IO default.
-                KvConnector::MoriIO => registered_dp_size.unwrap_or(1).max(1),
-                _ => registered_dp_size
-                    .unwrap_or(1)
-                    .max(self.intra_node_data_parallel_size)
-                    .max(1),
-            };
+        for (address, owner, registered_dp_size) in instances {
+            let dp_size = registered_dp_size.unwrap_or(1).max(min_dp).max(1);
             let ranks = dp_utils::expand_dp_ranks(&address, dp_size)?;
-            let url = if base.starts_with("http://") || base.starts_with("https://") {
-                base.clone()
-            } else {
-                format!("http://{base}")
-            };
+            let url = Self::discovered_base_url(&address);
             let role = match service_type {
                 ServiceType::Prefill => WorkerType::Prefill {
                     bootstrap_port: None,
@@ -1218,6 +1275,7 @@ impl VllmPDRouter {
                         Arc::new(BasicWorker::new(url.clone(), role.clone()).with_dp_size(dp_size))
                     }
                 };
+                register(worker.url(), &owner);
                 workers.push(worker);
             }
         }
@@ -1604,6 +1662,25 @@ impl VllmPDRouter {
         // worker cannot be committed and a new one has no stale price.
         candidates = self.live_decode_candidates(input.pool);
         Self::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
+        let pricing = (&decode_policy, decode_cache, decode_prices);
+        self.commit_decode(attempt, input, request, &candidates, pricing, |_, _| true)
+            .inspect_err(|_| RouterMetrics::record_pd_decode_commit("empty"))
+    }
+
+    fn commit_decode(
+        &self,
+        attempt: &PdAttempt,
+        input: &DecodeCommitInput,
+        request: &Value,
+        candidates: &[Arc<dyn Worker>],
+        pricing: (
+            &Arc<dyn LoadBalancingPolicy>,
+            Option<crate::policies::PreparedCacheSelection>,
+            Option<crate::policies::PdWorkPrices>,
+        ),
+        allow: impl FnOnce(&super::pd_types::Loads, &PdRequestContext<'_>) -> bool,
+    ) -> Result<Arc<dyn Worker>, (StatusCode, String)> {
+        let (decode_policy, decode_cache, decode_prices) = pricing;
         let context = PdRequestContext {
             worker_pairs: None,
             prefill_inputs: None,
@@ -1624,22 +1701,24 @@ impl VllmPDRouter {
             // Keep the source guards until the deferred Decode commit finishes.
             let mut validated = None;
             self.pd_router.pd_load.commit_decode(attempt, |loads| {
+                if !allow(loads, &context) {
+                    return None;
+                }
                 let context = PdRequestContext {
                     decode_pricing: context
                         .decode_pricing
-                        .map(|prices| prices.validate(&candidates, &mut validated)),
+                        .map(|prices| prices.validate(candidates, &mut validated)),
                     ..context
                 };
                 super::pd_router::select_decode_stage(
                     loads,
-                    &candidates,
+                    candidates,
                     decode_policy.as_ref(),
                     &context,
                 )
             })
         };
         let Some(decision) = committed else {
-            RouterMetrics::record_pd_decode_commit("empty");
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 "No eligible decode worker at dispatch".to_owned(),
@@ -2145,6 +2224,17 @@ impl VllmPDRouter {
         &self,
         response: Result<reqwest::Response, reqwest::Error>,
         base: &str,
+        prefill_profile: Option<tokio::task::Id>,
+        attempt: &PdAttempt,
+    ) -> Result<(StatusCode, Option<http::HeaderValue>, Bytes), PDRouterError> {
+        let result = Self::consume_prefill_response(response, base, attempt).await;
+        self.stop_profiling(base, prefill_profile).await;
+        result
+    }
+
+    async fn consume_prefill_response(
+        response: Result<reqwest::Response, reqwest::Error>,
+        base: &str,
         attempt: &PdAttempt,
     ) -> Result<(StatusCode, Option<http::HeaderValue>, Bytes), PDRouterError> {
         let result = async {
@@ -2176,12 +2266,11 @@ impl VllmPDRouter {
         }
         .await;
         attempt.finish_prefill();
-        self.stop_profiling(base).await;
         result
     }
 
     /// Handle the decode response shared by both sequential and concurrent dispatch paths.
-    /// Stops decode profiling, records metrics, then routes to streaming, logprobs-merge,
+    /// Records metrics, then routes to streaming, logprobs-merge,
     /// or plain full-body response depending on the original request.
     async fn handle_decode_response(
         &self,
@@ -2198,7 +2287,6 @@ impl VllmPDRouter {
             start_time,
             request,
         } = context;
-        self.stop_profiling(decode_base_url).await;
         RouterMetrics::record_pd_request(path);
         RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
         RouterMetrics::record_pd_prefill_request(prefill_http);
@@ -2426,9 +2514,16 @@ impl VllmPDRouter {
                 affinity_key,
                 &request_json,
                 path,
-                Some(router_prompts),
+                Some(router_prompts.clone()),
             )
         });
+        let request = (&request_json, path, headers);
+        let workers = (&prefill_worker, &decode_worker);
+        let grpc = Some((&prepared, &router_prompts));
+        let bypass = self.try_prefill_bypass(request, workers, &attempt, commit.as_ref(), grpc);
+        if let Some(response) = bypass.await {
+            return attempt.track_response(response);
+        }
         let response = self
             .process_grpc_two_stage(
                 prepared,
@@ -2461,6 +2556,14 @@ impl VllmPDRouter {
         prefill_permit: Option<OwnedSemaphorePermit>,
         commit: Option<&DecodeCommitInput>,
     ) -> Result<Response, PDRouterError> {
+        if prefill_permit.is_none() {
+            let request = (&original_request, path, headers);
+            let workers = (&prefill_worker, &decode_worker);
+            let bypass = self.try_prefill_bypass(request, workers, &attempt, commit, None);
+            if let Some(response) = bypass.await {
+                return Ok(response);
+            }
+        }
         let observation = attempt.kv_observation().cloned();
         let result = self
             .dispatch_http_pair(
@@ -2662,7 +2765,7 @@ impl VllmPDRouter {
         );
 
         // Start profiling on prefill server
-        self.start_profiling(&prefill_base_url).await;
+        let prefill_profile = self.start_profiling(&prefill_base_url).await;
 
         let mut prefill_request_builder = self
             .pd_router
@@ -2695,7 +2798,12 @@ impl VllmPDRouter {
         .instrument(attempt.dispatch_span(KvDecisionStage::Prefill))
         .await;
         let finished_prefill = self
-            .finish_prefill_response(prefill_response, &prefill_base_url, &attempt)
+            .finish_prefill_response(
+                prefill_response,
+                &prefill_base_url,
+                prefill_profile,
+                &attempt,
+            )
             .await
             .inspect_err(|_| {
                 RouterMetrics::record_pd_prefill_error(&prefill_base_url);
@@ -2851,43 +2959,19 @@ impl VllmPDRouter {
         );
 
         // Start profiling on decode server
-        self.start_profiling(&decode_base_url).await;
-
-        let mut decode_request_builder = self
-            .pd_router
-            .client
-            .post(&decode_url)
-            .header("Content-Type", "application/json")
-            .header(
-                "Authorization",
-                format!(
-                    "Bearer {}",
-                    std::env::var("OPENAI_API_KEY").unwrap_or_default()
-                ),
-            )
-            .header("X-Request-Id", &request_id);
-
-        // Add X-data-parallel-rank header using shared utilities
-        decode_request_builder =
-            dp_utils::add_dp_rank_header(decode_request_builder, decode_dp_rank);
+        let decode_profile = self.start_profiling(&decode_base_url).await;
 
         attempt.begin_decode();
-        let decode_response = match otel_http::send_client_request(
-            decode_request_builder.json(&decode_request),
-            headers,
-            ClientRequestOptions {
-                method: "POST",
-                url: &decode_url,
-                route: Some(path),
-                request_phase: Some("decode"),
-            },
-        )
-        .instrument(attempt.dispatch_span(KvDecisionStage::Decode))
-        .await
+        let target = (decode_url.as_str(), decode_dp_rank);
+        let sent = self.send_http_decode(target, &request_id, (&decode_request, path, headers));
+        let decode_response = match sent
+            .instrument(attempt.dispatch_span(KvDecisionStage::Decode))
+            .await
         {
             Ok(resp) => resp,
             Err(e) => {
                 attempt.finish_decode();
+                self.stop_profiling(&decode_base_url, decode_profile).await;
                 let full_error = error_chain(&e);
                 let duration = start_time.elapsed();
                 RouterMetrics::record_pd_decode_error(&decode_base_url);
@@ -2900,6 +2984,7 @@ impl VllmPDRouter {
             }
         };
 
+        self.stop_profiling(&decode_base_url, decode_profile).await;
         self.handle_decode_response(
             decode_response,
             Some(&prefill_response_json),
@@ -2919,10 +3004,9 @@ impl VllmPDRouter {
 
     /// P/D dispatch on `grpc://` pools for chat and token-id completions. The connector JSON is the same as on the
     /// HTTP path; it travels in `GenerateRequest.kv.kv_transfer_params` and
-    /// comes back in `FinishInfo.kv_transfer_params`. P finishes before D
-    /// starts, except in NIXL push mode once P's push identity is cached.
-    /// Admission already reserved both legs in `attempt`; a deferred
-    /// commitment replaces the decode target once Prefill returns.
+    /// comes back in `FinishInfo.kv_transfer_params`. A final Decode placement
+    /// can overlap Prefill when the connector has the handoff information
+    /// at admission. A deferred placement always waits for the Prefill reply.
     #[allow(clippy::too_many_arguments)]
     async fn process_grpc_two_stage(
         &self,
@@ -2957,14 +3041,27 @@ impl VllmPDRouter {
             }
         };
 
-        if commit.is_none() && matches!(self.kv_connector, KvConnector::Nixl) {
-            if let Some(identity) = self.get_nixl_push_identity(&prefill_base_url, prefill_dp_rank)
-            {
-                let decode_params = Self::build_nixl_push_decode_params(
-                    &identity,
-                    &request_id,
-                    transfer_id.as_deref().unwrap_or(""),
-                );
+        if commit.is_none() {
+            let concurrent_params = match self.kv_connector {
+                KvConnector::Nixl => self
+                    .get_nixl_push_identity(&prefill_base_url, prefill_dp_rank)
+                    .map(|identity| {
+                        Self::build_nixl_push_decode_params(
+                            &identity,
+                            &request_id,
+                            transfer_id.as_deref().unwrap_or(""),
+                        )
+                    }),
+                KvConnector::Mooncake if self.mooncake_can_overlap(path) => self
+                    .build_decode_kv_transfer_params(
+                        prefill_worker.as_ref(),
+                        None,
+                        transfer_id.as_deref(),
+                        Some(&request_id),
+                    ),
+                _ => None,
+            };
+            if let Some(decode_params) = concurrent_params {
                 return self
                     .process_grpc_concurrent(
                         prepared,
@@ -3074,9 +3171,15 @@ impl VllmPDRouter {
         response
     }
 
-    /// NIXL push over gRPC: P and D start together, and P writes KV into the
-    /// blocks D allocates for `request_id`. A failed leg cancels the other,
-    /// so neither worker waits for a transfer that never comes.
+    // A static V1 bootstrap and the shared transfer ID are sufficient to
+    // start Decode once its placement is final. V2 still needs the P reply.
+    fn mooncake_can_overlap(&self, path: &str) -> bool {
+        !self.use_discovery
+            && self.epd.is_none()
+            && matches!(path, "/v1/chat/completions" | "/v1/completions")
+    }
+
+    /// Both legs can start together. A failed leg cancels its peer.
     #[allow(clippy::too_many_arguments)]
     async fn process_grpc_concurrent(
         &self,
@@ -3092,31 +3195,22 @@ impl VllmPDRouter {
     ) -> Response {
         let prefill_base_url = prefill_worker.base_url().to_string();
         let decode_base_url = decode_worker.base_url().to_string();
-        let fail = |response: Response, prefill_failed: bool| {
-            attempt.release();
-            if prefill_failed {
-                RouterMetrics::record_pd_prefill_error(&prefill_base_url);
-            } else {
-                RouterMetrics::record_pd_decode_error(&decode_base_url);
-            }
-            RouterMetrics::record_pd_request(path);
-            RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
-            response
-        };
-
         attempt.begin_decode();
-        let prefill = self
-            .grpc_frontend
-            .prefill(
-                prefill_worker.url(),
-                &prepared,
-                request_id.clone(),
-                &prefill_params,
-            )
-            .instrument(attempt.dispatch_span(KvDecisionStage::Prefill));
+        // Count each dispatched leg on first poll, including non-success
+        // responses and cancellation, independently of completion order.
+        let prefill_span = attempt.dispatch_span(KvDecisionStage::Prefill);
+        let prefill_id = request_id.clone();
+        let prefill = async {
+            RouterMetrics::record_pd_prefill_request(&prefill_base_url);
+            self.grpc_frontend
+                .prefill(prefill_worker.url(), &prepared, prefill_id, &prefill_params)
+                .instrument(prefill_span)
+                .await
+        };
         // Dropping a held response, e.g. when P fails after D's stream opened,
         // aborts D's stream.
         let decode = async {
+            RouterMetrics::record_pd_decode_request(&decode_base_url);
             let response = self
                 .grpc_frontend
                 .dispatch_decode(
@@ -3133,19 +3227,47 @@ impl VllmPDRouter {
                 .map(crate::backend::grpc::GrpcStreamTask::failure);
             let decode_outcome = grpc_decode_outcome(&response);
             (
-                own_grpc_decode(response, attempt),
+                if response.status().is_success() {
+                    own_grpc_decode(response, attempt)
+                } else {
+                    response
+                },
                 decode_failed,
                 decode_outcome,
             )
         };
+        let (prefill, prefill_done) = crate::backend::grpc::track_leg(prefill);
+        let (decode, decode_done) = crate::backend::grpc::track_leg(decode);
+        let mut cleanup = PendingGrpcLegs {
+            attempt,
+            pending: (self.kv_connector == KvConnector::Mooncake)
+                .then_some([prefill_done, decode_done]),
+        };
+        let fail = |response: Response, prefill_failed: bool| {
+            if cleanup.pending.is_none() {
+                attempt.release();
+            }
+            if prefill_failed {
+                RouterMetrics::record_pd_prefill_error(&prefill_base_url);
+            } else {
+                RouterMetrics::record_pd_decode_error(&decode_base_url);
+            }
+            RouterMetrics::record_pd_request(path);
+            RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
+            response
+        };
+
         tokio::pin!(prefill, decode);
 
         let (prefill_kv, response, decode_outcome) = tokio::select! {
             prefill_result = &mut prefill => {
-                attempt.finish_prefill();
                 match prefill_result {
                     Ok(kv) => {
+                        attempt.finish_prefill();
                         let (response, _, decode_outcome) = decode.await;
+                        if !response.status().is_success() {
+                            return fail(response, false);
+                        }
                         (kv, response, decode_outcome)
                     }
                     Err(response) => return fail(response, true),
@@ -3167,13 +3289,14 @@ impl VllmPDRouter {
                     prefill_result = &mut prefill => prefill_result,
                     () = decode_failed => return fail(response, false),
                 };
-                attempt.finish_prefill();
                 match prefill_result {
-                    Ok(kv) => (kv, response, decode_outcome),
+                    Ok(kv) => { attempt.finish_prefill(); (kv, response, decode_outcome) },
                     Err(prefill_response) => return fail(prefill_response, true),
                 }
             }
         };
+        // Prefill is finished. Normal response ownership now covers Decode.
+        cleanup.pending = None;
         if let Some(kv) = prefill_kv {
             self.maybe_cache_nixl_push_identity(
                 &prefill_base_url,
@@ -3183,13 +3306,7 @@ impl VllmPDRouter {
         }
         RouterMetrics::record_pd_request(path);
         RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
-        RouterMetrics::record_pd_prefill_request(&prefill_base_url);
-        RouterMetrics::record_pd_decode_request(&decode_base_url);
-        if response.status().is_success() {
-            record_grpc_decode_stream_failure(decode_outcome, &decode_base_url);
-        } else {
-            RouterMetrics::record_pd_decode_error(&decode_base_url);
-        }
+        record_grpc_decode_stream_failure(decode_outcome, &decode_base_url);
         response
     }
 
@@ -3205,7 +3322,10 @@ impl VllmPDRouter {
                 .get_nixl_push_identity(prefill_worker.base_url(), prefill_worker.dp_rank())
                 .is_some(),
             KvConnector::MoriIO => self.moriio_transfer_mode() == Some(MoriIOTransferMode::Write),
-            KvConnector::Mooncake | KvConnector::MooncakeV2 => false,
+            // V1 has the transfer ID and bootstrap metadata at admission.
+            // The caller only gets here when Decode is already committed.
+            KvConnector::Mooncake => self.mooncake_can_overlap(path),
+            KvConnector::MooncakeV2 => false,
         };
         if !concurrent {
             return None;
@@ -3284,57 +3404,127 @@ impl VllmPDRouter {
             )
         };
 
-        self.start_profiling(&prefill_base_url).await;
-        self.start_profiling(&decode_base_url).await;
+        let prefill_profile = self.start_profiling(&prefill_base_url).await;
+        let decode_profile = self.start_profiling(&decode_base_url).await;
 
-        let prefill_fut = async {
-            // Hold the P admission slot until the prefill body is consumed, then
-            // release it even if D is still running.
-            let prefill_permit = prefill_permit;
-            let response = otel_http::send_client_request(
-                stage_builder(&prefill_url, prefill_dp_rank).json(&prefill_request),
-                headers,
-                ClientRequestOptions {
-                    method: "POST",
-                    url: &prefill_url,
-                    route: Some(path),
-                    request_phase: Some("prefill"),
-                },
-            )
-            .instrument(attempt.dispatch_span(KvDecisionStage::Prefill))
-            .await;
-            let finished = self
-                .finish_prefill_response(response, &prefill_base_url, &attempt)
-                .await;
-            drop(prefill_permit);
-            finished
-        };
+        let prefill = attempt
+            .dispatch_span(KvDecisionStage::Prefill)
+            .in_scope(|| {
+                otel_http::prepare_client_request(
+                    stage_builder(&prefill_url, prefill_dp_rank).json(&prefill_request),
+                    headers,
+                    ClientRequestOptions {
+                        method: "POST",
+                        url: &prefill_url,
+                        route: Some(path),
+                        request_phase: Some("prefill"),
+                    },
+                )
+            });
         attempt.begin_decode();
-        let (prefill_result, decode_result) = tokio::join!(
-            prefill_fut,
-            otel_http::send_client_request(
-                stage_builder(&decode_url, decode_dp_rank).json(&decode_request),
-                headers,
-                ClientRequestOptions {
-                    method: "POST",
-                    url: &decode_url,
-                    route: Some(path),
-                    request_phase: Some("decode"),
-                },
-            )
-            .instrument(attempt.dispatch_span(KvDecisionStage::Decode)),
-        );
-
-        let prefill_response_json = match prefill_result {
-            Ok((status, _, bytes)) if status.is_success() => {
-                serde_json::from_slice::<Value>(&bytes).ok()
+        let decode_fut = attempt
+            .dispatch_span(KvDecisionStage::Decode)
+            .in_scope(|| {
+                otel_http::prepare_client_request(
+                    stage_builder(&decode_url, decode_dp_rank).json(&decode_request),
+                    headers,
+                    ClientRequestOptions {
+                        method: "POST",
+                        url: &decode_url,
+                        route: Some(path),
+                        request_phase: Some("decode"),
+                    },
+                )
+            })
+            .send();
+        // Only a failed leg can return early. Keep the unfinished client future
+        // and its charge together, even after the caller drops the error body.
+        let mut decode_fut = Box::pin(decode_fut);
+        let (prefill_result, early_decode) = if self.kv_connector == KvConnector::Mooncake {
+            let base = prefill_base_url.clone();
+            let prefill_attempt = attempt.clone();
+            let stop = self.stop_profiling(&base, prefill_profile);
+            let mut prefill_fut = Box::pin(async move {
+                let _permit = prefill_permit;
+                let result =
+                    Self::consume_prefill_response(prefill.send().await, &base, &prefill_attempt)
+                        .await;
+                drop(_permit);
+                stop.await;
+                result
+            });
+            tokio::select! {
+                result = &mut prefill_fut => (Some(result), None),
+                result = &mut decode_fut => {
+                    let prefill = if result.as_ref().is_ok_and(|r| r.status().is_success()) {
+                        Some(prefill_fut.await)
+                    } else {
+                        attempt.drain_leg(Stage::Prefill, prefill_fut);
+                        None
+                    };
+                    (prefill, Some(result))
+                }
             }
-            Ok((status, content_type, bytes)) => {
+        } else {
+            let prefill_fut = async {
+                let _permit = prefill_permit;
+                self.finish_prefill_response(
+                    prefill.send().await,
+                    &prefill_base_url,
+                    prefill_profile,
+                    &attempt,
+                )
+                .await
+            };
+            let (prefill, decode) = tokio::join!(prefill_fut, &mut decode_fut);
+            (Some(prefill), Some(decode))
+        };
+
+        let decode_result = async move {
+            match early_decode {
+                Some(result) => result,
+                None => decode_fut.await,
+            }
+        };
+        let fail_prefill = async |decode| {
+            if self.kv_connector == KvConnector::Mooncake {
+                // Headers do not end a streaming Decode. Drain without buffering
+                // under the HTTP client's existing whole-request timeout.
+                let stop = self.stop_profiling(&decode_base_url, decode_profile);
+                let draining = attempt.clone();
+                attempt.drain_leg(Stage::Decode, async move {
+                    let result: reqwest::Result<reqwest::Response> = decode.await;
+                    if let Ok(mut response) = result {
+                        while let Ok(Some(_)) = response.chunk().await {}
+                    }
+                    draining.finish_decode();
+                    stop.await;
+                });
+            } else {
+                // join! already completed both sends for the other connectors.
                 attempt.finish_decode();
-                self.stop_profiling(&decode_base_url).await;
-                RouterMetrics::record_pd_prefill_error(&prefill_base_url);
-                RouterMetrics::record_pd_request(path);
-                RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
+                self.stop_profiling(&decode_base_url, decode_profile).await;
+            }
+            RouterMetrics::record_pd_prefill_error(&prefill_base_url);
+            RouterMetrics::record_pd_request(path);
+            RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
+        };
+        let prefill_response_json = match prefill_result.transpose() {
+            Ok(None) => None,
+            Ok(Some((status, _, bytes))) if status.is_success() => {
+                match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(json) => Some(json),
+                    Err(e) if self.kv_connector == KvConnector::Mooncake => {
+                        fail_prefill(decode_result).await;
+                        return Err(PDRouterError::NetworkError {
+                            message: format!("Failed to parse prefill response as JSON: {e}"),
+                        });
+                    }
+                    Err(_) => None,
+                }
+            }
+            Ok(Some((status, content_type, bytes))) => {
+                fail_prefill(decode_result).await;
                 if status.is_client_error() {
                     let mut response = (status, bytes).into_response();
                     if let Some(content_type) = content_type {
@@ -3352,11 +3542,7 @@ impl VllmPDRouter {
                 });
             }
             Err(e) => {
-                attempt.finish_decode();
-                self.stop_profiling(&decode_base_url).await;
-                RouterMetrics::record_pd_prefill_error(&prefill_base_url);
-                RouterMetrics::record_pd_request(path);
-                RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
+                fail_prefill(decode_result).await;
                 return Err(PDRouterError::NetworkError {
                     message: format!(
                         "Prefill request failed to {}: {}",
@@ -3376,11 +3562,11 @@ impl VllmPDRouter {
             transfers.disarm();
         }
 
-        let decode_response = match decode_result {
+        let decode_response = match decode_result.await {
             Ok(resp) => resp,
             Err(e) => {
                 attempt.finish_decode();
-                self.stop_profiling(&decode_base_url).await;
+                self.stop_profiling(&decode_base_url, decode_profile).await;
                 RouterMetrics::record_pd_decode_error(&decode_base_url);
                 RouterMetrics::record_pd_request(path);
                 RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
@@ -3395,13 +3581,21 @@ impl VllmPDRouter {
             }
         };
 
-        let prefill_http = prefill_base_url
-            .strip_prefix("http://")
-            .unwrap_or(&prefill_base_url);
-        let decode_http = decode_base_url
-            .strip_prefix("http://")
-            .unwrap_or(&decode_base_url);
+        // Mooncake previously used the sequential path's full URL labels.
+        let (prefill_http, decode_http) = if self.kv_connector == KvConnector::Mooncake {
+            (prefill_base_url.as_str(), decode_base_url.as_str())
+        } else {
+            (
+                prefill_base_url
+                    .strip_prefix("http://")
+                    .unwrap_or(&prefill_base_url),
+                decode_base_url
+                    .strip_prefix("http://")
+                    .unwrap_or(&decode_base_url),
+            )
+        };
 
+        self.stop_profiling(&decode_base_url, decode_profile).await;
         self.handle_decode_response(
             decode_response,
             prefill_response_json.as_ref(),
@@ -3442,8 +3636,8 @@ impl VllmPDRouter {
                 addr
             );
 
-            // Create underlying PD router with empty worker lists (they'll be discovered dynamically)
-            let pd_router = PdRouterBase::new(vec![], vec![], ctx).await?;
+            // ZMQ advertisements are untrusted destinations for KV probe credentials.
+            let pd_router = PdRouterBase::new_with_kv_probe_key(vec![], vec![], ctx, None).await?;
 
             // Initialize service discovery
             let mut service_registry = ServiceRegistry::new();
@@ -3480,6 +3674,7 @@ impl VllmPDRouter {
                 profiling_tasks: Arc::new(Mutex::new(HashMap::new())),
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                 kv_connector,
+                prefill_bypass: Default::default(),
                 // No static prefills in discovery mode; this stays empty.
                 // Runtime Mooncake registration is tracked in #209.
                 mooncake_prefill_info: Arc::new(HashMap::new()),
@@ -3599,6 +3794,7 @@ impl VllmPDRouter {
                 profiling_tasks: Arc::new(Mutex::new(HashMap::new())),
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                 kv_connector,
+                prefill_bypass: Default::default(),
                 mooncake_prefill_info: Arc::new(mooncake_prefill_info),
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend,
@@ -5005,6 +5201,7 @@ mod tests {
         router.pd_router.kv_state = Some(
             super::super::pd_kv_state::PdKvState::start(
                 reqwest::Client::new(),
+                None,
                 None,
                 std::time::Duration::from_millis(
                     crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
@@ -6698,7 +6895,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_pd_admission_lifecycle_across_sequential_and_concurrent_http() {
-        use super::super::pd_types::Stage;
         use crate::config::{PolicyConfig, RouterConfig, RoutingMode};
         use axum::{
             extract::State,
@@ -6713,6 +6909,7 @@ mod tests {
             d: Arc<Semaphore>,
             entered: mpsc::UnboundedSender<&'static str>,
             discovered: bool,
+            mooncake_overlap: bool,
         }
         async fn prefill(
             State(gates): State<Gates>,
@@ -6725,6 +6922,9 @@ mod tests {
             }
             gates.entered.send("P").unwrap();
             gates.p.acquire().await.unwrap().forget();
+            if body["prompt"] == "malformed-prefill" {
+                return "<html>".into_response();
+            }
             if body["prompt"] == "prefill-client-error" {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -6740,11 +6940,35 @@ mod tests {
                 .get("stream")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let broken = body["prompt"] == "broken-stream";
+            if gates.mooncake_overlap && (body["prompt"] == "prefill-client-error" || broken) {
+                // Emit headers and a frame before P fails. Keep the rest open.
+                use futures_util::StreamExt;
+                let first = futures_util::stream::once(async {
+                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"data: first\n\n"))
+                });
+                let last = futures_util::stream::once(async move {
+                    gates.entered.send("D").unwrap();
+                    gates.d.acquire().await.unwrap().forget();
+                    if broken {
+                        gates.entered.send("broken").unwrap();
+                        return Err(std::io::Error::other("decode body failed"));
+                    }
+                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"data: [DONE]\n\n"))
+                });
+                return Response::new(Body::from_stream(first.chain(last)));
+            }
+            // Only Mooncake returns a failed leg while its peer is blocked.
+            if streaming || gates.mooncake_overlap {
+                gates.entered.send("D").unwrap();
+                gates.d.acquire().await.unwrap().forget();
+            }
+            if body["prompt"] == "decode-client-error" {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
             if !streaming {
                 return Json(json!({"choices":[]})).into_response();
             }
-            gates.entered.send("D").unwrap();
-            gates.d.acquire().await.unwrap().forget();
             let stream = futures_util::stream::once(async {
                 Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"data: chunk\n\n"))
             });
@@ -6757,6 +6981,8 @@ mod tests {
         // Exercise static/discovered pools and cold sequential/warm NIXL push
         // dispatch. No real engine, ZMQ listener or remote KV is required.
         for (discovered, concurrent, connector) in [
+            (false, false, KvConnector::Mooncake),
+            (false, true, KvConnector::Mooncake),
             (false, false, KvConnector::Nixl),
             (false, true, KvConnector::Nixl),
             (true, false, KvConnector::Nixl),
@@ -6765,29 +6991,37 @@ mod tests {
             (true, true, KvConnector::MoriIO),
         ] {
             let (entered, mut events) = mpsc::unbounded_channel();
+            let mooncake_overlap = concurrent && connector == KvConnector::Mooncake;
             let gates = Gates {
                 p: Arc::new(Semaphore::new(0)),
                 d: Arc::new(Semaphore::new(0)),
                 entered,
                 discovered,
+                mooncake_overlap,
             };
             let app = Router::new()
+                .route(
+                    "/query",
+                    get(|| async { Json(json!({"0":{"engine_id":"P"}})) }),
+                )
                 .route("/p/health", get(|| async { "ok" }))
                 .route("/d/health", get(|| async { "ok" }))
                 .route("/p/v1/completions", post(prefill))
                 .route("/d/v1/completions", post(decode))
                 .with_state(gates.clone());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener_port = listener.local_addr().unwrap().port();
             let base = format!("http://{}", listener.local_addr().unwrap());
             let server = tokio::spawn(async move {
                 axum::serve(listener, app).await.unwrap();
             });
             let p = format!("{base}/p");
             let d = format!("{base}/d");
+            let bootstrap = (connector == KvConnector::Mooncake).then_some(listener_port);
             let config = RouterConfig {
                 kv_connector: connector,
                 mode: RoutingMode::VllmPrefillDecode {
-                    prefill_urls: vec![(p.clone(), None)],
+                    prefill_urls: vec![(p.clone(), bootstrap)],
                     decode_urls: vec![d.clone()],
                     prefill_policy: None,
                     decode_policy: None,
@@ -6807,8 +7041,12 @@ mod tests {
                 crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
                     .unwrap(),
             );
+            if mooncake_overlap {
+                ctx.policy_registry
+                    .set_decode_policy(Arc::new(crate::policies::RoundRobinPolicy::new()));
+            }
             let mut router =
-                VllmPDRouter::new(vec![(p.clone(), None)], vec![d.clone()], None, &ctx)
+                VllmPDRouter::new(vec![(p.clone(), bootstrap)], vec![d.clone()], None, &ctx)
                     .await
                     .unwrap();
             if discovered {
@@ -6846,6 +7084,8 @@ mod tests {
                     }),
                 );
             }
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let _guard = metrics::set_default_local_recorder(&recorder);
             let request_router = router.clone();
             let request = tokio::spawn(async move {
                 request_router
@@ -6873,8 +7113,9 @@ mod tests {
             let snapshot = router.pd_router.pd_load.snapshot();
             // A deployment whose handshake allows a late Decode choice holds
             // nothing on the Decode pool until Prefill returns.
-            let deferred = router
-                .decode_commit_can_defer(&router.pd_router.worker_registry.get_prefill_workers());
+            let deferred = !discovered
+                && !concurrent
+                && matches!(connector, KvConnector::Nixl | KvConnector::Mooncake);
             if deferred {
                 assert!(
                     snapshot.keys().all(|(stage, _)| *stage != Stage::Decode),
@@ -6939,21 +7180,111 @@ mod tests {
                     .active_decode_requests,
                 1
             );
+            if !discovered && connector == KvConnector::Mooncake {
+                let metrics = recorder.handle().render();
+                for (stage, url) in [("prefill", &p), ("decode", &d)] {
+                    let counter =
+                        format!("vllm_router_pd_{stage}_requests_total{{worker=\"{url}\"}} 1");
+                    assert!(metrics.lines().any(|line| line == counter), "{counter}");
+                }
+            }
             drop(response); // Covers the never-polled response-body path.
             assert!(router.pd_router.pd_load.snapshot().is_empty());
 
-            gates.p.add_permits(1);
-            let response = router
-                .route_transparent(
+            if mooncake_overlap {
+                // HTTP gates the response on P without buffering the D stream.
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    let request = router.route_transparent(
+                        None,
+                        "/v1/completions",
+                        &Method::POST,
+                        json!({"model":"test","prompt":"broken-stream","stream":true}),
+                    );
+                    tokio::pin!(request);
+                    let break_body = async {
+                        assert_ne!(events.recv().await.unwrap(), events.recv().await.unwrap());
+                        gates.d.add_permits(1);
+                        assert_eq!(events.recv().await.unwrap(), "broken");
+                    };
+                    tokio::select! {
+                        _ = &mut request => panic!("D body escaped before P completed"),
+                        () = break_body => {}
+                    }
+                    assert_eq!(router.pd_router.pd_load.snapshot().len(), 2);
+                    gates.p.add_permits(1);
+                    let response = request.await;
+                    assert_eq!(response.status(), StatusCode::OK);
+                    assert!(axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .is_err());
+                    assert!(router.pd_router.pd_load.snapshot().is_empty());
+                })
+                .await
+                .unwrap();
+            }
+            for (prompt, failed, status) in [
+                (
+                    "prefill-client-error",
+                    Stage::Prefill,
+                    StatusCode::BAD_REQUEST,
+                ),
+                (
+                    "malformed-prefill",
+                    Stage::Prefill,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                ),
+                (
+                    "decode-client-error",
+                    Stage::Decode,
+                    StatusCode::BAD_REQUEST,
+                ),
+            ] {
+                if !mooncake_overlap && prompt != "prefill-client-error" {
+                    continue;
+                }
+                let request = router.route_transparent(
                     None,
                     "/v1/completions",
                     &Method::POST,
-                    json!({"model":"test", "prompt":"prefill-client-error", "stream":false}),
-                )
-                .await;
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            assert_eq!(events.recv().await, Some("P"));
-            assert!(router.pd_router.pd_load.snapshot().is_empty());
+                    json!({"model":"test", "prompt":prompt, "stream":false}),
+                );
+                let (reject, peer, remaining) = match failed {
+                    Stage::Prefill => (&gates.p, &gates.d, Stage::Decode),
+                    Stage::Decode => (&gates.d, &gates.p, Stage::Prefill),
+                };
+                let release_failed = async {
+                    let first = events.recv().await.unwrap();
+                    if mooncake_overlap {
+                        assert_ne!(first, events.recv().await.unwrap());
+                    } else {
+                        assert_eq!(first, "P");
+                    }
+                    reject.add_permits(1);
+                };
+                let (response, ()) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        tokio::join!(request, release_failed)
+                    })
+                    .await
+                    .expect("a failed stage must not wait on its peer");
+                assert_eq!(response.status(), status);
+                drop(response);
+                if mooncake_overlap {
+                    let snapshot = router.pd_router.pd_load.snapshot();
+                    assert_eq!(snapshot.len(), 1, "{prompt}: {snapshot:?}");
+                    assert_eq!(snapshot.keys().next().unwrap().0, remaining);
+                    peer.add_permits(1);
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        while !router.pd_router.pd_load.snapshot().is_empty() {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("the peer must release its charge on completion");
+                } else {
+                    assert!(router.pd_router.pd_load.snapshot().is_empty());
+                }
+            }
 
             // Aborting an admitted attempt during HTTP work releases both
             // reservations, without needing to receive any response headers.
@@ -8793,6 +9124,56 @@ mod tests {
         assert_eq!(prefill.load(), 0);
     }
 
+    #[tokio::test]
+    async fn late_drain_cannot_stop_a_newer_profile() {
+        let mut router = test_vllm_pd_router().await;
+        router.enable_profiling = true;
+        router.profile_timeout_secs = 60;
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let url = spawn_test_server(
+            axum::Router::new()
+                .route(
+                    "/start_profile",
+                    axum::routing::post(move || {
+                        let first = starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                        async move {
+                            if first {
+                                StatusCode::SERVICE_UNAVAILABLE
+                            } else {
+                                StatusCode::OK
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/stop_profile",
+                    axum::routing::post(|| async { StatusCode::OK }),
+                ),
+        )
+        .await;
+        let url = url.as_str();
+        assert!(router.start_profiling(url).await.is_none());
+        let first = router.start_profiling(url).await;
+        assert!(first.is_some());
+        let late = router.stop_profiling(url, first);
+        let second = router.start_profiling(url).await;
+        assert_ne!(first, second);
+        late.await;
+        let slot = router.profiling_tasks.lock().await[url].upgrade().unwrap();
+        let active = slot.lock().await;
+        assert_eq!(active.as_ref().map(|task| task.id()), second);
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            router.start_profiling(url)
+        )
+        .await
+        .unwrap()
+        .is_none());
+        drop(active);
+        router.stop_profiling(url, second).await;
+        assert!(slot.lock().await.is_none());
+    }
+
     /// Poll the shared sequential/concurrent prefill body consumer after HTTP
     /// headers have arrived, so cancellation is exercised inside body reading.
     #[tokio::test]
@@ -8837,7 +9218,7 @@ mod tests {
             .await
             .unwrap();
         let mut stage =
-            Box::pin(router.finish_prefill_response(Ok(response), &prefill_url, &attempt));
+            Box::pin(router.finish_prefill_response(Ok(response), &prefill_url, None, &attempt));
         assert!(matches!(
             futures_util::poll!(&mut stage),
             std::task::Poll::Pending

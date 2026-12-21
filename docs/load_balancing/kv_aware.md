@@ -2,6 +2,32 @@
 
 The `kv_aware` policy routes requests using estimated KV prefix reuse and worker load. It supports full and hybrid attention in colocated and prefill/decode disaggregated (P/D) deployments with HTTP or native gRPC vLLM workers.
 
+## HTTP external DP
+
+Use plain HTTP URLs at the default DP size. With
+`--intra-node-data-parallel-size 2`, pin an endpoint serving only local
+rank 0 to `@0` so the router does not also route requests to rank 1.
+The IGW management API adds basic workers without rank expansion. Use a
+plain HTTP URL there.
+
+For regular (non-P/D) HTTP workers with automatic discovery, a transient
+failure of the initial event-source probe leaves the worker on load-only
+scoring. The router retries on the next refresh, then at intervals of at
+least 30 seconds. HTTP 404 and 405 stop this initial discovery retry.
+
+With automatic layout and publisher discovery, a single nonzero publisher
+can supply KV credit to local slot 0 when the sole engine in `/metrics`
+agrees. Other slots then receive no KV credit. Forwarding, load and session
+affinity use local ranks. Multiple publishers, manual layouts
+(`--kv-hybrid-layout`) and static event sources are excluded from remapping.
+
+External rank and hash checks use `/metrics`. A hash change reported only
+by `/server_info` does not revoke the mapping. A missing scrape preserves
+an otherwise valid descriptor. If metrics are the only metadata source,
+three consecutive failed probes retire the registration. Rebuilding it
+requires fresh evidence. Unverified publishers get one early retry before
+regular refresh resumes while the descriptor remains available.
+
 ## Versions
 
 | vLLM | KV event discovery | Speculation support | vLLM-Ascend |
@@ -166,6 +192,24 @@ When one Router serves multiple transfer-compatible groups, add one `--pd-pair P
 --pd-pair 'http://p2:8000=http://d3:8000'
 ```
 
+#### Prefill bypass
+
+For NIXL pull, use `--decode-policy kv_aware` and choose **one** option below.
+Rust and Python use the same flags. Omit `--pd-bypass-policy` to keep bypass off.
+
+| Add to your Router command | Skip Prefill (P) when |
+| --- | --- |
+| `--pd-bypass-policy short_suffix` | Decode (D) needs to compute less than 70% of the prompt. |
+| `--pd-bypass-policy busy_prefill --pd-bypass-p-busy-ratio 0.8` | P uses more than 80% of its batch token budget. |
+| `--pd-bypass-policy short_suffix_or_busy_prefill --pd-bypass-p-busy-ratio 0.8` | Either condition holds. |
+
+- **D** must be idle and have a cached prefix for a single text request (`n=1`). All policies require fewer than `2048` uncached tokens (`--pd-bypass-d-max-tokens`). Set `--pd-bypass-d-max-ratio` to change the short-suffix threshold (default `0.7`).
+- **P** must report its batch token budget for load checks. Both load-based policies require `--pd-bypass-p-busy-ratio` (`0.8` is an example).
+
+Use a D that reports its own KV sources and `nixl_pull_local_prefill: true`.
+Leave D out of `--pd-kv-events` and `--kv-hybrid-layout`. EPD and IGW are unsupported.
+Bypass probes send `--api-key` only to configured worker URLs. Use static URLs if probes require authentication.
+
 ## Mooncake Store events
 
 Add `--mooncake-store-events tcp://mooncake-master:5557` to your `kv_aware`
@@ -266,6 +310,20 @@ In P/D, use `--pd-kv-events` for the live address. List publishers, replay addre
 
 Router placement metrics estimate reuse from KV events. Worker metrics report actual cache hits.
 
+The Router serves Prometheus metrics on a dedicated listener at `http://127.0.0.1:29000/metrics` by default. Configure its address with `--prometheus-host` and `--prometheus-port`. The following metrics help diagnose a publisher whose cache view stops advancing.
+
+| Metric | What it tells you |
+| --- | --- |
+| `vllm_router_kv_source_last_event_age_seconds{source}` | Time since Router last read a matching live frame from the socket, or since the subscriber started. A rejected live frame still refreshes it. |
+| `vllm_router_kv_batch_rejections_total{reason}` | `invalid_envelope` counts matching live messages with the wrong frame count or an invalid sequence once per receipt. `decode_failed` and `rank_mismatch` track payload decoding errors and wrong ranks. |
+| `vllm_router_kv_events_total{event_type,status}` | Admitted store, remove, and clear events, including replay. An event that rejects a batch is counted once per attempt. For a rejected store, `root_hash_mismatch` means the first block failed the inferred root check. Check the publisher and Router hash settings. Malformed blocks still report `invalid_block`. |
+| `vllm_router_kv_event_warnings_total{kind}` | Alert on duplicate non-device stores, unknown removals, capacity rejections, or stale sequences. A capacity rejection also appears in `kv_events_total` by event type. Do not add the two counts. |
+| `vllm_router_kv_placement_lookups_total{result}` | Inspect routing outcomes for candidate bindings, including skipped lookups. A shared miss can affect several candidates. |
+| `vllm_router_kv_index_requests_total{result}` | Measure index work. A shared lookup that rules out all candidates counts as one miss. Reusing a memoized result adds no lookup. |
+| `vllm_router_kv_index_request_duration_seconds{op}` | Duration of index lookups and shared prefix probes that fall back to per-rank lookups. |
+
+The event and batch counters are totals per Router instance. Mooncake Store events have their own counter, `vllm_router_mooncake_events_total{result}`. A lookup combining worker and Store hits counts once. For an age series such as `source="3"`, find the latest `assigned KV source age metric` message with `metric_slot=3` in that instance's info log. It contains the worker instance ID, DP rank, and publisher endpoint. Slots can be reused, and an inactive slot reports `NaN`.
+
 Use an idle pool with one scored worker and a fresh token-ID prompt. Set `SERVED_MODEL` to the ID returned by `/v1/models`. Set `WORKER_HTTP_URL` to the worker's HTTP metrics address, using Prefill for P/D. The example uses a 129-token prompt for a full-attention worker with 16-token blocks. Choose `PROMPT_TOKENS` above the cache-hit alignment for your layout and leave room for one output token.
 
 Start Router with `RUST_LOG=info,vllm_router_rs::kv_index=debug`. After the warm-up, wait for `kv_index live sequence advanced` or `kv_index replay sequence advanced` in the Router log before pressing Enter.
@@ -349,71 +407,23 @@ With [OpenTelemetry enabled](../cli_reference.md), each supported inference
 | `credited_tokens` | Estimated Prefill work avoided, after commit validation; not worker-reported cache reuse. |
 | `new_prefill_tokens` | Remaining Prefill work when known; unavailable for Decode. |
 | `limiting_group` | Unavailable until the provider exposes the limiting cache group. |
-| `target_index` | Selected index in the candidate slice supplied to this decision. |
+| `target_index` | Zero-based index in the full stage worker pool for native P/D, or in the candidate slice for Program and regular routing. Filtering can change the coordinates. |
 | `source_state` | `unavailable` until the provider exposes authoritative recovery state. |
 | `overhead_micros` | Local selection-call time; excludes earlier preparation and network rendering. |
 
-An unavailable numeric field is JSON `null` in `KvDecisionReceipt` and
-`unavailable` in the span. Known zero remains numeric zero, with an outcome
-such as `no_reusable_prefix`. Replaying or untrusted sources, custom providers
-without availability reporting, and shared-domain misses without a source
-snapshot report unavailable credit. Availability-enabled providers must forward
-hit and miss evidence from the same query for every target in its domain,
-including targets with no matching prefix. Partial target or evidence coverage
-reports unavailable credit. A hit does not establish an exact source recovery
-state. OTel integers above `i64::MAX` use exact decimal strings.
+A numeric field with insufficient evidence is JSON `null` in
+`KvDecisionReceipt` and `unavailable` in the span. A verified miss has
+numeric zero credit. For a batch, every prompt must have usable evidence.
+If Store access expires, a local hit for one prompt cannot establish credit
+for the whole batch. Integers above `i64::MAX` appear as decimal strings in OTel.
 
-The existing routing counters retain their vocabulary. For example,
-`vllm_router_prefix_routing_decisions_total{outcome="prefix_cost"}` describes the scoring
-path, while a receipt can report `placement_unavailable` when that path had no
-usable placement evidence. Likewise, `vllm_router_pd_prefill_decisions_total{fallback=...}`
-retains its existing candidate fallback reason; a receipt can report
-`pool_estimate_unavailable` when an incomplete pool estimate forced load routing.
-The receipt explains the decision's evidence rather than renaming old metrics.
-
-Receipts are serialize-only in Rust. Health probes skip decision spans.
-For Mooncake workers, Prefill prices local and Store pages together. A trusted
-Store hit can supply credit while the local stream is cold. A known zero needs
-both local and Store coverage. If the Store grant expires, a validated local
-fallback reports only its local credit. Decode occupancy counts device pages.
-
-The native HTTP P/D path emits the following spans.
-
-```text
-request
-  kv_route {stage=prefill, outcome=prefix_cost, credited_tokens=32, new_prefill_tokens=1}
-    prefill_dispatch
-      HTTP client
-  kv_route {stage=decode, outcome=context_tokens, credited_tokens=unavailable}
-    decode_dispatch
-      HTTP client
-```
-
-A deferred Decode placeholder has no receipt; its final commitment does.
-Reselection creates a new decision. Colocated requests use `prefill_dispatch` for
-the combined worker call. Program-bound Decode has no KV policy receipt;
-Program Prefill uses one pure selection and reports unavailable token credit.
-In the direct warm-remote path, each scheduler attempt has its own
-`program_pd_attempt` under that decision. A failed warm read and its cold retry
-each own one `prefill_dispatch`. A rejected local append owns no Prefill send.
-Only its remote retry owns a `prefill_dispatch`. The `retry` flag distinguishes
-the replacement attempt without exposing scheduler IDs.
-Program requests using the native
-HTTP pair path retain its client spans. Direct warm-remote sends omit the
-HTTP client span. Only policies exposing the concrete KV policy via
-`as_any()` support Program receipts. These observations leave routing counters unchanged.
-HTTP and gRPC dispatches share the same receipt contract. Receipt fields contain
-no prompt, token IDs, request identity, or worker URL.
-
-With OTel on, gRPC connection tasks and owned HTTP send tasks retain the
-subscriber without inheriting a request span. The instrumented sends for routing,
-preparation, EPD encode and warm remote use one cancellable Tokio task per
-send under an active span. Sends without a current span and OTel-off sends
-remain direct. Probes and background scrapes are outside this guarantee.
-Task overhead is unmeasured.
-Turning OTel off creates no decision/dispatch spans and preserves passive trace
-header forwarding. Use `overhead_micros`, not the parent span's duration, for
-local selection time.
+In native P/D, each stage has its own `kv_route` span. Look for
+`prefill_dispatch` under the Prefill decision and `decode_dispatch` under
+the Decode decision. A failed Prefill can end the request before Decode.
+An accepted Prefill bypass sends only a Decode request, so no
+`prefill_dispatch` is expected for that attempt.
+A transport span alone does not imply a routing decision. For example,
+some health checks use the same HTTP client without selecting a KV target.
 
 ## Troubleshooting
 

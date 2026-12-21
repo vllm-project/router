@@ -105,6 +105,16 @@ fn filtering_store_matches_keeps_the_local_prefix_boundary() {
 
 #[test]
 fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
+    check_store_revocation(false);
+}
+
+#[test]
+fn store_revocation_with_a_store_only_prompt_requires_complete_local_evidence() {
+    check_store_revocation(true);
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn check_store_revocation(mixed: bool) {
     struct StoreMatches {
         local: SourceBinding,
         pool: SourceBinding,
@@ -137,9 +147,13 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
             rank: u32,
             cache: &mut RequestHashCache<'a>,
         ) -> MatchLookup {
-            let mut hits = self
-                .local
-                .matches_with_cache(tokens, block_size, lora, rank, cache);
+            // The last token marks an unavailable local view.
+            let mut hits = if tokens.last() == Some(&8) {
+                Vec::new()
+            } else {
+                self.local
+                    .matches_with_cache(tokens, block_size, lora, rank, cache)
+            };
             if !cache.allow_pool {
                 return hits.into();
             }
@@ -191,7 +205,10 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     source.pool.begin_empty(0);
     warm_full(&source.pool, 0, &prompt[..32]);
 
-    let batch = [prompt.clone(), prompt];
+    let mut batch = [prompt.clone(), prompt];
+    if mixed {
+        batch[1][32] = 8;
+    }
     let worker = &workers[0];
     let token_inputs = [(worker.base_url().to_owned(), Arc::from(batch.clone()))]
         .into_iter()
@@ -202,8 +219,11 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
         cache_read_fallback: None,
     };
     let mut plan = policy
-        .prepare_selection(&workers, input, None, None, true, false)
+        .prepare_selection(&workers, input, None, None, true, true)
         .unwrap();
+    // The worker and Store hits come from one index lookup for this prompt.
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let guard = metrics::set_default_local_recorder(&recorder);
     let mut single_plan = policy
         .prepare_selection(
             &workers,
@@ -218,6 +238,14 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
             true,
         )
         .unwrap();
+    drop(guard);
+    let metrics = recorder.handle().render();
+    for sample in [
+        r#"vllm_router_kv_index_requests_total{result="hit"} 1"#,
+        r#"vllm_router_kv_index_request_duration_seconds_count{op="lookup"} 1"#,
+    ] {
+        assert!(metrics.lines().any(|line| line == sample), "{metrics}");
+    }
     let all_workers = &workers;
     let workers = std::slice::from_ref(worker);
     let stage_inputs = [(worker.as_ref(), batch.as_slice(), true)];
@@ -226,6 +254,27 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     let prefill = policy
         .prepare_prefill_prices(&stage_inputs, &mut hashes)
         .unwrap();
+    assert!(
+        prefill
+            .validate(workers)
+            .prefill_work(worker.url())
+            .unwrap()
+            .lookup_available
+    );
+    if mixed {
+        assert!(plan.lookup_available[0]);
+        source.pool.begin_empty(1);
+        plan.discard_revoked_credit();
+        let validated = prefill.validate(workers);
+        let work = validated.prefill_work(worker.url()).unwrap();
+        assert_eq!(plan.prefill_tokens[0], Some(50));
+        assert_eq!(work.new_prefill_tokens, 50);
+        assert_eq!(
+            (plan.lookup_available[0], work.lookup_available),
+            (false, false)
+        );
+        return;
+    }
     let observed = policy
         .prepare_prefill_prices(&single_input, &mut hashes)
         .unwrap();
@@ -241,13 +290,6 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
         assert!(priced.decode_pool_credits().is_none());
     }
     assert!(single_plan.lookup_available[0]);
-    assert!(
-        prefill
-            .validate(workers)
-            .prefill_work(worker.url())
-            .unwrap()
-            .lookup_available
-    );
     assert_eq!(plan.prefill_tokens[0], Some(26));
     assert_eq!(
         policy.candidate_views(all_workers, &single_plan)[0].prefill_tokens,

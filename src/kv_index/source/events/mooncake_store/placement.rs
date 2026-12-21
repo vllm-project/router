@@ -43,6 +43,13 @@ impl StoreDiskContinuation {
     }
 }
 
+#[derive(Default)]
+pub(in crate::kv_index) struct PoolObservation {
+    pub matches: MatchLookup,
+    pub proofs: Vec<PlacementEvidence>,
+    pub complete: bool,
+}
+
 impl SourceBinding {
     /// A Store chunk must align to this rank's verified hash and group layout.
     pub(crate) fn accepts_pool(&self, access: &PoolAccess) -> bool {
@@ -122,7 +129,8 @@ impl SourceBinding {
         namespace: Option<&str>,
         cache: &mut RequestHashCache<'a>,
     ) -> (MatchLookup, Vec<PlacementEvidence>) {
-        self.query_pool(tokens, block_size, namespace, cache).0
+        let pool = self.query_pool(tokens, block_size, namespace, cache);
+        (pool.matches, pool.proofs)
     }
 
     pub(in crate::kv_index) fn query_pool<'a>(
@@ -131,26 +139,26 @@ impl SourceBinding {
         block_size: u32,
         namespace: Option<&str>,
         cache: &mut RequestHashCache<'a>,
-    ) -> ((MatchLookup, Vec<PlacementEvidence>), bool) {
+    ) -> PoolObservation {
         let Some(pool_access) = self.pool_access.as_ref().filter(|_| cache.allow_pool) else {
-            return (Default::default(), false);
+            return PoolObservation::default();
         };
         let cap = self.reusable_prompt_cap(tokens.len());
         let unit = self.keys.block_size();
         if block_size == 0 || unit == 0 || cap < block_size as usize {
-            return (Default::default(), false);
+            return PoolObservation::default();
         }
         if self
             .binding
             .as_ref()
             .is_some_and(|lease| !lease.is_active())
         {
-            return (Default::default(), false);
+            return PoolObservation::default();
         }
         let Some(adapter) = namespace.map_or(Some(None), |name| {
             self.adapter_path(name).map(|path| Some((name, path)))
         }) else {
-            return (Default::default(), false);
+            return PoolObservation::default();
         };
         let mut matches = MatchLookup::default();
         let mut proofs = Vec::new();
@@ -298,7 +306,11 @@ impl SourceBinding {
                 }
             }
         }
-        ((matches, proofs), complete && queried)
+        PoolObservation {
+            matches,
+            proofs,
+            complete: complete && queried,
+        }
     }
 
     /// Dense attention reads every chunk inside the verified prefix. A score

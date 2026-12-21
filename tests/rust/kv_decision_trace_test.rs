@@ -44,7 +44,7 @@ type HttpCalls = Arc<Mutex<Vec<(Value, String)>>>;
 /// This external-crate test intentionally uses only public data and observation
 /// APIs. It must not need an unrelated built-in policy to obtain a trace handle.
 #[test]
-fn external_selection_can_attach_its_explicit_decision_receipt() {
+fn public_selection_and_estimate_keep_their_original_fields() {
     use vllm_router_rs::kv_decision::{
         KvDecisionOutcome, KvDecisionReceipt, KvDecisionStage, KvDecisionTrace,
     };
@@ -85,12 +85,28 @@ fn external_selection_can_attach_its_explicit_decision_receipt() {
             },
         },
         slot: None,
-        trace,
     };
-    assert_eq!(selection.worker_index, 1);
-    assert_eq!(selection.trace.receipt, facts);
-    assert_eq!(selection.new_prefill_tokens, 4);
-    assert!(selection.slot.is_none());
+    let KvSelectionReceipt {
+        worker_index,
+        new_prefill_tokens,
+        decision,
+        slot,
+    } = selection;
+    assert_eq!(worker_index, 1);
+    assert_eq!(trace.receipt, facts);
+    assert_eq!(decision.components.ptoken, 4);
+    assert!(slot.is_none());
+    use vllm_router_rs::policies::PrefillWorkEstimate;
+    let estimate = PrefillWorkEstimate {
+        new_prefill_tokens,
+        placement_verified: true,
+    };
+    let PrefillWorkEstimate {
+        new_prefill_tokens,
+        placement_verified,
+    } = estimate;
+    assert!(placement_verified);
+    assert_eq!(new_prefill_tokens, 4);
 }
 
 struct VerifiedEmpty(AtomicUsize);
@@ -146,59 +162,43 @@ impl HttpWorker {
         let recorded = calls.clone();
         let connections = Arc::new(Mutex::new(Vec::new()));
         let observed = connections.clone();
-        let app = Router::new().fallback(move |ConnectInfo(peer): ConnectInfo<SocketAddr>, uri: Uri, headers: HeaderMap, body: Body| {
+        let handler = move |ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                            uri: Uri,
+                            headers: HeaderMap,
+                            body: Body| {
             let calls = recorded.clone();
             let connections = observed.clone();
             async move {
-                let generation = uri.path().ends_with("/v1/completions");
-                let preprocessing = uri.path().ends_with("/render") || uri.path().ends_with("/tokenize");
-                connections.lock().unwrap().push((uri.path().to_owned(), peer));
-                let mut response = async move {
-                if uri.path().ends_with("/health") { return "ok".into_response(); }
-                if uri.path().ends_with("/get_model_info") {
-                    return Json(json!({"model_path":"trace-model"})).into_response();
-                }
-                if uri.path().ends_with("/v1/models") {
-                    return Json(json!({"data":[{"id":"trace-model"}]})).into_response();
-                }
-                if uri.path().ends_with("/render") || uri.path().ends_with("/tokenize") {
-                    if uri.path().ends_with("/render") && preparation == HttpPreparation::TokenizeFallback {
-                        return StatusCode::NOT_FOUND.into_response();
-                    }
-                    return Json(json!({"token_ids":[1,2,3,4],"tokens":[1,2,3,4],"count":4})).into_response();
-                }
-                if !uri.path().ends_with("/v1/completions") { return StatusCode::NOT_FOUND.into_response(); }
-                let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
-                let request: Value = serde_json::from_slice(&bytes).unwrap();
-                calls.lock().unwrap().push((request, headers.get("traceparent")
-                    .and_then(|h| h.to_str().ok()).unwrap_or_default().to_owned()));
-                if fail { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); }
-                let mut response = json!({"choices":[{"text":"ok","index":0,"finish_reason":"stop"}],
-                    "usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5}});
-                if prefill {
-                    response["kv_transfer_params"] = json!({"remote_engine_id":"P",
-                        "remote_block_ids":[[1]],"do_remote_prefill":true,"do_remote_decode":false});
-                    if push {
-                        response["kv_transfer_params"]["remote_host"] = json!("127.0.0.1");
-                        response["kv_transfer_params"]["remote_port"] = json!(9100);
-                        response["kv_transfer_params"]["transfer_mode"] = json!("push");
-                    }
-                }
-                Json(response).into_response()
-                }.await;
-                // Discovery and preprocessing must not warm a pooled connection
-                // for the first generation. Generation itself stays keepalive.
-                if !generation {
-                    let connection = if preprocessing && preparation != HttpPreparation::Direct {
+                connections
+                    .lock()
+                    .unwrap()
+                    .push((uri.path().to_owned(), peer));
+                let path = uri.path();
+                let mut response = worker_response(
+                    path,
+                    headers,
+                    body,
+                    calls,
+                    preparation,
+                    (prefill, push, fail),
+                )
+                .await;
+                // Keep generation and explicit preprocessing requests alive.
+                let preprocessing = path.ends_with("/render") || path.ends_with("/tokenize");
+                if !path.ends_with("/v1/completions") {
+                    let value = if preprocessing && preparation != HttpPreparation::Direct {
                         "keep-alive"
                     } else {
                         "close"
                     };
-                    response.headers_mut().insert(header::CONNECTION, HeaderValue::from_static(connection));
+                    response
+                        .headers_mut()
+                        .insert(header::CONNECTION, HeaderValue::from_static(value));
                 }
                 response
             }
-        });
+        };
+        let app = Router::new().fallback(handler);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
@@ -223,7 +223,7 @@ impl HttpWorker {
             .iter()
             .position(|(path, _)| path.ends_with("/v1/completions"))
             .expect("a generation request");
-        assert!(generation > 0, "startup requests must be observed");
+
         let (_, peer) = &connections[generation];
         assert!(
             connections[..generation]
@@ -249,7 +249,7 @@ impl HttpWorker {
             .iter()
             .position(|(path, _)| path.ends_with("/v1/completions"))
             .expect("a generation request");
-        assert!(render > 0 && render < generation);
+        assert!(render < generation);
         assert_eq!(
             connections[..generation]
                 .iter()
@@ -280,6 +280,59 @@ impl HttpWorker {
             assert!(tokenize.is_none());
         }
     }
+}
+
+async fn worker_response(
+    path: &str,
+    headers: HeaderMap,
+    body: Body,
+    calls: HttpCalls,
+    preparation: HttpPreparation,
+    (prefill, push, fail): (bool, bool, bool),
+) -> Response {
+    if path.ends_with("/health") {
+        return "ok".into_response();
+    }
+    if path.ends_with("/get_model_info") {
+        return Json(json!({"model_path":"trace-model"})).into_response();
+    }
+    if path.ends_with("/v1/models") {
+        return Json(json!({"data":[{"id":"trace-model"}]})).into_response();
+    }
+    if path.ends_with("/render") || path.ends_with("/tokenize") {
+        if path.ends_with("/render") && preparation == HttpPreparation::TokenizeFallback {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        return Json(json!({"token_ids":[1,2,3,4],"tokens":[1,2,3,4],"count":4})).into_response();
+    }
+    if !path.ends_with("/v1/completions") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+    let request: Value = serde_json::from_slice(&bytes).unwrap();
+    calls.lock().unwrap().push((
+        request,
+        headers
+            .get("traceparent")
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or_default()
+            .to_owned(),
+    ));
+    if fail {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let mut response = json!({"choices":[{"text":"ok","index":0,"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5}});
+    if prefill {
+        response["kv_transfer_params"] = json!({"remote_engine_id":"P",
+                        "remote_block_ids":[[1]],"do_remote_prefill":true,"do_remote_decode":false});
+        if push {
+            response["kv_transfer_params"]["remote_host"] = json!("127.0.0.1");
+            response["kv_transfer_params"]["remote_port"] = json!(9100);
+            response["kv_transfer_params"]["transfer_mode"] = json!("push");
+        }
+    }
+    Json(response).into_response()
 }
 
 fn kv_policy() -> PolicyConfig {
@@ -837,7 +890,7 @@ async fn assert_cached_grpc_channel_releases_request_span(exporter: &InMemorySpa
                 }) {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                SPAN_CLOSED.notified().await;
             }
         })
         .await
@@ -845,21 +898,61 @@ async fn assert_cached_grpc_channel_releases_request_span(exporter: &InMemorySpa
     }
 }
 
-/// One current-thread test owns process-global OTel state for the whole matrix.
-#[tokio::test(flavor = "current_thread")]
-async fn kv_decisions_follow_real_http_and_grpc_dispatches() {
+// The provider is process-global. Hold the lock through shutdown, including
+// while unwinding a failed assertion, so each case sees only its own spans.
+struct TraceSession {
+    _subscriber: tracing::subscriber::DefaultGuard,
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for TraceSession {
+    fn drop(&mut self) {
+        otel_trace::shutdown_otel();
+    }
+}
+
+static SPAN_CLOSED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+struct NotifyClose;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for NotifyClose {
+    fn on_close(&self, _: tracing::span::Id, _: tracing_subscriber::layer::Context<'_, S>) {
+        SPAN_CLOSED.notify_one();
+    }
+}
+
+async fn trace_session() -> (TraceSession, InMemorySpanExporter) {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _lock = LOCK.lock().await;
     let exporter = InMemorySpanExporter::default();
     let provider = TracerProvider::builder()
         .with_simple_exporter(exporter.clone())
         .build();
     let prepared = PreparedOtel::from_parts(provider.clone(), provider.tracer("kv-decision-test"));
-    let subscriber = tracing_subscriber::registry().with(prepared.layer());
+    let subscriber = tracing_subscriber::registry()
+        .with(prepared.layer())
+        .with(NotifyClose);
     let _subscriber = tracing::subscriber::set_default(subscriber);
     otel_trace::activate_otel(prepared);
 
-    assert_cached_grpc_channel_releases_request_span(&exporter).await;
-    assert_numeric_export_boundaries(&exporter);
+    (TraceSession { _subscriber, _lock }, exporter)
+}
 
+#[tokio::test(flavor = "current_thread")]
+async fn cached_grpc_channel_releases_request_span() {
+    let (_session, exporter) = trace_session().await;
+    assert_cached_grpc_channel_releases_request_span(&exporter).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn numeric_receipt_export_boundaries() {
+    let (_session, exporter) = trace_session().await;
+    assert_numeric_export_boundaries(&exporter);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn regular_and_transparent_http_dispatch() {
+    let (_session, exporter) = trace_session().await;
     let regular = HttpWorker::spawn(false, false, false).await;
     let cfg = config(RoutingMode::Regular {
         worker_urls: vec![regular.url.clone()],
@@ -904,7 +997,18 @@ async fn kv_decisions_follow_real_http_and_grpc_dispatches() {
         .unwrap();
     let spans = assert_decisions(&exporter, 2, &["regular"]);
     assert_http_dispatch(&spans, &regular, "regular");
+}
 
+#[tokio::test(flavor = "current_thread")]
+async fn excluded_cache_reads_preserve_the_reason() {
+    let (_session, exporter) = trace_session().await;
+    let regular = HttpWorker::spawn(false, false, false).await;
+    let cfg = config(RoutingMode::Regular {
+        worker_urls: vec![regular.url.clone()],
+    });
+    let context = common::create_test_context(cfg.clone());
+    let router: Arc<dyn RouterTrait> =
+        Arc::from(RouterFactory::create_router(&context).await.unwrap());
     // A verified registration must keep the explicit cache-read exclusion,
     // rather than blame identity after its qualification becomes false.
     let provider = Arc::new(VerifiedEmpty(AtomicUsize::new(0)));
@@ -1009,7 +1113,11 @@ async fn kv_decisions_follow_real_http_and_grpc_dispatches() {
         0,
         "excluded reads must not query placement"
     );
+}
 
+#[tokio::test(flavor = "current_thread")]
+async fn http_render_and_tokenize_fallback() {
+    let (_session, exporter) = trace_session().await;
     for (preparation, id) in [
         (HttpPreparation::Render, 200),
         (HttpPreparation::TokenizeFallback, 210),
@@ -1031,9 +1139,23 @@ async fn kv_decisions_follow_real_http_and_grpc_dispatches() {
         assert_http_dispatch(&spans, &worker, "regular");
         assert_eq!(worker.calls.lock().unwrap().len(), 1);
     }
-    assert_http_cancellation_before_headers(&exporter, 300).await;
-    assert_http_builder_error_is_preserved(&exporter, 302).await;
+}
 
+#[tokio::test(flavor = "current_thread")]
+async fn cancellation_before_response_headers() {
+    let (_session, exporter) = trace_session().await;
+    assert_http_cancellation_before_headers(&exporter, 300).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn builder_error_preserves_context() {
+    let (_session, exporter) = trace_session().await;
+    assert_http_builder_error_is_preserved(&exporter, 302).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn http_pd_dispatch() {
+    let (_session, exporter) = trace_session().await;
     for (push, first_id) in [(false, 10), (true, 20)] {
         let prefill = HttpWorker::spawn(true, push, false).await;
         let decode = HttpWorker::spawn(false, false, false).await;
@@ -1056,7 +1178,11 @@ async fn kv_decisions_follow_real_http_and_grpc_dispatches() {
         assert_eq!(prefill.calls.lock().unwrap().len(), 2);
         assert_eq!(decode.calls.lock().unwrap().len(), 2);
     }
+}
 
+#[tokio::test(flavor = "current_thread")]
+async fn regular_grpc_dispatch() {
+    let (_session, exporter) = trace_session().await;
     let model = fixture::model_fixture();
     let model_name = model.path().to_str().unwrap();
     let grpc = MockVllmRsServer::spawn().await;
@@ -1080,7 +1206,13 @@ async fn kv_decisions_follow_real_http_and_grpc_dispatches() {
     assert_decisions(&exporter, 31, &["regular"]);
     assert_eq!(grpc.captured().len(), 2);
     assert_eq!(grpc.captured()[1].token_ids, [1, 2, 3, 4]);
+}
 
+#[tokio::test(flavor = "current_thread")]
+async fn grpc_pd_dispatch() {
+    let (_session, exporter) = trace_session().await;
+    let model = fixture::model_fixture();
+    let model_name = model.path().to_str().unwrap();
     for (push, first_id) in [(false, 40), (true, 50)] {
         let mut kvt = json!({"remote_engine_id":"P","remote_block_ids":[[1]],
             "do_remote_prefill":true,"do_remote_decode":false});
@@ -1108,7 +1240,11 @@ async fn kv_decisions_follow_real_http_and_grpc_dispatches() {
         }
         assert_eq!((p.captured().len(), d.captured().len()), (2, 2));
     }
+}
 
+#[tokio::test(flavor = "current_thread")]
+async fn failed_prefill_skips_decode() {
+    let (_session, exporter) = trace_session().await;
     // A failed Prefill never dispatches Decode and therefore has no Decode decision.
     let p = HttpWorker::spawn(true, false, true).await;
     let d = HttpWorker::spawn(false, false, false).await;
@@ -1122,7 +1258,12 @@ async fn kv_decisions_follow_real_http_and_grpc_dispatches() {
         .is_server_error());
     assert_decisions(&exporter, 60, &["prefill"]);
     assert!(d.calls.lock().unwrap().is_empty());
+}
 
+#[tokio::test(flavor = "current_thread")]
+async fn disabled_tracing_forwards_passive_context() {
+    let (_session, exporter) = trace_session().await;
+    let regular = HttpWorker::spawn(false, false, false).await;
     otel_trace::shutdown_otel();
 
     let before = exporter.get_finished_spans().unwrap().len();

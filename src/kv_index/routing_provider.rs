@@ -60,6 +60,11 @@ pub trait TieredMatchProvider: Send + Sync {
             available: false,
         }
     }
+    /// Resolve the index rank without changing the rank forwarded to the worker.
+    fn index_rank(&self, local: u32) -> Option<u32> {
+        Some(local)
+    }
+
     /// Match the prompt using the provider's complete restore rules.
     fn matches(
         &self,
@@ -382,13 +387,29 @@ impl crate::policies::TieredMatchProvider for SourceBinding {
         dp_rank: u32,
         cache: &mut RequestHashCache<'a>,
     ) -> ObservedMatches {
-        let (hit, available) =
-            self.lookup_observed_placement(tokens, block_size, lora_name, dp_rank, cache);
+        self.lookup_observed_placement(tokens, block_size, lora_name, dp_rank, cache)
+            .publish_local(self, cache)
+    }
+}
+
+#[derive(Default)]
+pub(in crate::kv_index) struct LocalObservation {
+    pub hit: Option<PlacementMatch>,
+    pub available: bool,
+}
+
+impl LocalObservation {
+    pub(in crate::kv_index) fn publish_local(
+        self,
+        index: &SourceBinding,
+        cache: &mut RequestHashCache<'_>,
+    ) -> ObservedMatches {
         ObservedMatches {
-            matches: hit
-                .map_or_else(Vec::new, |hit| hit.publish(self, cache))
+            matches: self
+                .hit
+                .map_or_else(Vec::new, |hit| hit.publish(index, cache))
                 .into(),
-            available: available && self.pool_access.is_none(),
+            available: self.available && index.pool_access.is_none(),
         }
     }
 }
@@ -403,7 +424,7 @@ impl SourceBinding {
         cache: &mut RequestHashCache<'a>,
     ) -> Option<PlacementMatch> {
         self.lookup_observed_placement(tokens, block_size, lora_name, dp_rank, cache)
-            .0
+            .hit
     }
 
     pub(in crate::kv_index) fn lookup_observed_placement<'a>(
@@ -413,37 +434,39 @@ impl SourceBinding {
         lora_name: Option<&str>,
         dp_rank: u32,
         cache: &mut RequestHashCache<'a>,
-    ) -> (Option<PlacementMatch>, bool) {
+    ) -> LocalObservation {
         // Events, ownership and history are bound to one rank. A hit computed
         // from another rank's stream is never evidence for this one.
         let prompt_cap = self.reusable_prompt_cap(tokens.len());
         if block_size == 0 || dp_rank != self.target.dp_rank {
-            return (None, false);
+            return LocalObservation::default();
         }
         let track_misses = cache.track_misses;
         if prompt_cap < block_size as usize {
             if !track_misses {
-                return (None, false);
+                return LocalObservation::default();
             }
             let (view, available) =
                 self.observed_page_snapshot(lora_name, tokens, cache.stop_at_gap, cache);
-            return (
-                view.filter(|_| track_misses)
-                    .map(|(_, snapshot)| PlacementMatch {
-                        hits: Vec::new(),
-                        snapshot,
-                    }),
+            return LocalObservation {
+                hit: view.map(|(_, snapshot)| PlacementMatch {
+                    hits: Vec::new(),
+                    snapshot,
+                }),
                 available,
-            );
+            };
         }
         if self.plain_attention_match() {
             let (view, available) =
                 self.observed_page_snapshot(lora_name, tokens, cache.stop_at_gap, cache);
             let Some((mut claims, snapshot)) = view else {
-                return (None, available);
+                return LocalObservation {
+                    hit: None,
+                    available,
+                };
             };
             let Some(group_claims) = claims.pop() else {
-                return (None, false);
+                return LocalObservation::default();
             };
             let hits = crate::kv_index::layout::full_attention_matches(
                 &self.target,
@@ -454,49 +477,50 @@ impl SourceBinding {
                 prompt_cap as u64,
             );
             if !self.snapshot_is_current(&snapshot) {
-                return (None, false);
+                return LocalObservation::default();
             }
-            return (
-                (track_misses || !hits.is_empty()).then_some(PlacementMatch { hits, snapshot }),
-                true,
-            );
+            return LocalObservation {
+                hit: (track_misses || !hits.is_empty())
+                    .then_some(PlacementMatch { hits, snapshot }),
+                available: true,
+            };
         }
         // The policy's page size can be coarser than the hash granularity: the
         // engine restores the aligned prefix, so round down instead of dropping
         // a recoverable hit.
         let (credit, available) = self.observed_credit_parts(lora_name, tokens, usize::MAX, cache);
         let Some((tokens, tier, snapshot)) = credit else {
-            return (None, available);
+            return LocalObservation {
+                hit: None,
+                available,
+            };
         };
         let tokens = align_down(tokens, block_size);
-        if tokens == 0 {
-            return (
-                track_misses.then_some(PlacementMatch {
+        let Some(tier) = tier.filter(|_| tokens != 0) else {
+            return LocalObservation {
+                hit: track_misses.then_some(PlacementMatch {
                     hits: Vec::new(),
                     snapshot,
                 }),
-                true,
-            );
-        }
+                available: true,
+            };
+        };
         let Ok(blocks) = u32::try_from(tokens / u64::from(block_size)) else {
-            return (None, false);
+            return LocalObservation::default();
         };
         // The engine restores at the tier that completes the boundary; the policy
         // weighs that tier by its transfer credit.
-        (
-            Some(PlacementMatch {
+        LocalObservation {
+            hit: Some(PlacementMatch {
                 hits: vec![TierMatch {
                     target: self.target.clone(),
-                    tier: match tier {
-                        Some(tier) => tier,
-                        None => return (None, true),
-                    },
+                    tier,
                     segments: vec![(0, blocks)],
                 }],
                 snapshot,
             }),
-            true,
-        )
+            available: true,
+        }
     }
 }
 

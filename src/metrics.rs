@@ -104,6 +104,14 @@ pub fn init_metrics() {
         "Total number of circuit breaker outcomes by worker and outcome type (success/failure)"
     );
 
+    describe_counter!(
+        "vllm_router_worker_canary_total",
+        "One-token generation checks of idle HTTP workers by result"
+    );
+    describe_gauge!(
+        "vllm_router_worker_idle_seconds",
+        "Longest Router-observed idle duration among workers eligible for generation checks, in seconds"
+    );
     // Worker metrics
     describe_gauge!(
         "vllm_router_active_workers",
@@ -128,6 +136,27 @@ pub fn init_metrics() {
         "vllm_router_kv_placement_lookups_total",
         "KV-aware placement lookups and reasons for skipping them"
     );
+    describe_counter!(
+        "vllm_router_kv_events_total",
+        "Indexed KV events by event type and admission outcome"
+    );
+    describe_counter!(
+        "vllm_router_kv_batch_rejections_total",
+        "KV batches rejected before event admission by reason"
+    );
+    describe_counter!(
+        "vllm_router_kv_index_requests_total",
+        "Completed index lookups by result, counting a shared miss once"
+    );
+    describe_histogram!(
+        "vllm_router_kv_index_request_duration_seconds",
+        "Time spent on completed placement lookups or shared prefix probes that require per-rank lookups, in seconds"
+    );
+    describe_counter!(
+        "vllm_router_kv_event_warnings_total",
+        "KV event ingestion warnings by bounded kind"
+    );
+    describe_gauge!("vllm_router_kv_source_last_event_age_seconds", "Seconds since Router read the last matching live KV frame, or since the subscriber started; NaN for inactive slots");
     describe_counter!(
         "vllm_router_kv_source_recovery_events_total",
         "KV event source recovery events by mode and reason"
@@ -696,6 +725,26 @@ fn kv_placement_lookup_counter(result: &'static str) -> metrics::Counter {
 
 pub struct RouterMetrics;
 
+// Transparent proxy paths can contain request-specific IDs. Only publish the
+// inference route names used by the regular and P/D routers.
+fn metric_route(path: &str) -> &'static str {
+    const ROUTES: &[&str] = &[
+        "/generate",
+        "/inference/v1/generate",
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/embeddings",
+        "/v1/responses",
+        "/rerank",
+        "/v1/rerank",
+    ];
+    ROUTES
+        .iter()
+        .copied()
+        .find(|&route| route == path)
+        .unwrap_or("unmatched")
+}
+
 pub struct TokenizerMetrics;
 
 // Transparent routing passes through raw paths. Keep this metric's label set
@@ -725,6 +774,32 @@ impl RouterMetrics {
 
     pub fn record_kv_placement_lookup(result: &'static str) {
         kv_placement_lookup_counter(result).increment(1);
+    }
+
+    /// Record one executed index lookup. Request-local memo hits reuse its result.
+    /// A shared probe that settles a miss counts once, regardless of rank count.
+    pub(crate) fn record_kv_index_lookup(hit: bool, duration: Duration) {
+        let result = if hit { "hit" } else { "miss" };
+        counter!("vllm_router_kv_index_requests_total", "result" => result).increment(1);
+        Self::record_kv_index_duration("lookup", duration);
+    }
+
+    pub(crate) fn record_kv_index_duration(op: &'static str, duration: Duration) {
+        histogram!("vllm_router_kv_index_request_duration_seconds", "op" => op)
+            .record(duration.as_secs_f64());
+    }
+
+    pub(crate) fn record_kv_event_warning(kind: &'static str, count: u64) {
+        counter!("vllm_router_kv_event_warnings_total", "kind" => kind).increment(count);
+    }
+
+    pub(crate) fn record_kv_batch_rejection(reason: &'static str) {
+        counter!("vllm_router_kv_batch_rejections_total", "reason" => reason).increment(1);
+    }
+
+    pub(crate) fn record_kv_events(event_type: &'static str, status: &'static str, count: u64) {
+        counter!("vllm_router_kv_events_total", "event_type" => event_type, "status" => status)
+            .increment(count);
     }
 
     pub(crate) fn record_kv_source_recovery(strict: bool, reason: &'static str) {
@@ -775,21 +850,21 @@ impl RouterMetrics {
     // Request metrics
     pub fn record_request(route: &str) {
         counter!("vllm_router_requests_total",
-            "route" => route.to_string()
+            "route" => metric_route(route)
         )
         .increment(1);
     }
 
     pub fn record_request_duration(route: &str, duration: Duration) {
         histogram!("vllm_router_request_duration_seconds",
-            "route" => route.to_string()
+            "route" => metric_route(route)
         )
         .record(duration.as_secs_f64());
     }
 
     pub fn record_request_error(route: &str, error_type: &str) {
         counter!("vllm_router_request_errors_total",
-            "route" => route.to_string(),
+            "route" => metric_route(route),
             "error_type" => error_type.to_string()
         )
         .increment(1);
@@ -805,7 +880,7 @@ impl RouterMetrics {
 
     pub fn record_retry(route: &str) {
         counter!("vllm_router_retries_total",
-            "route" => route.to_string()
+            "route" => metric_route(route)
         )
         .increment(1);
     }
@@ -819,7 +894,7 @@ impl RouterMetrics {
 
     pub fn record_retries_exhausted(route: &str) {
         counter!("vllm_router_retries_exhausted_total",
-            "route" => route.to_string()
+            "route" => metric_route(route)
         )
         .increment(1);
     }
@@ -1337,14 +1412,14 @@ impl RouterMetrics {
     // PD-specific metrics
     pub fn record_pd_request(route: &str) {
         counter!("vllm_router_pd_requests_total",
-            "route" => route.to_string()
+            "route" => metric_route(route)
         )
         .increment(1);
     }
 
     pub fn record_pd_request_duration(route: &str, duration: Duration) {
         histogram!("vllm_router_pd_request_duration_seconds",
-            "route" => route.to_string()
+            "route" => metric_route(route)
         )
         .record(duration.as_secs_f64());
     }
@@ -1643,6 +1718,61 @@ impl TokenizerMetrics {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn metric_route_matches_only_exact_builtin_paths() {
+        for path in [
+            "/generate",
+            "/inference/v1/generate",
+            "/v1/chat/completions",
+            "/v1/completions",
+            "/v1/embeddings",
+            "/v1/responses",
+            "/rerank",
+            "/v1/rerank",
+        ] {
+            assert_eq!(metric_route(path), path);
+        }
+        assert_eq!(metric_route("/v1/completions/123"), "unmatched");
+    }
+
+    #[test]
+    fn transparent_route_labels_do_not_grow_with_custom_paths() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            for path in ["/jobs/first", "/jobs/second", "/v1/completions"] {
+                RouterMetrics::record_request(path);
+                RouterMetrics::record_request_error(path, "backend_error");
+                RouterMetrics::record_request_duration(path, Duration::ZERO);
+                RouterMetrics::record_retry(path);
+                RouterMetrics::record_retries_exhausted(path);
+                RouterMetrics::record_pd_request(path);
+                RouterMetrics::record_pd_request_duration(path, Duration::ZERO);
+            }
+        });
+        let scrape = recorder.handle().render();
+        assert!(!scrape.contains("/jobs/"), "{scrape}");
+        for family in [
+            "vllm_router_requests_total",
+            "vllm_router_request_errors_total",
+            "vllm_router_request_duration_seconds_count",
+            "vllm_router_retries_total",
+            "vllm_router_retries_exhausted_total",
+            "vllm_router_pd_requests_total",
+            "vllm_router_pd_request_duration_seconds_count",
+        ] {
+            for (route, count) in [("unmatched", 2), ("/v1/completions", 1)] {
+                assert!(
+                    scrape
+                        .lines()
+                        .any(|line| line.starts_with(&format!("{family}{{"))
+                            && line.contains(&format!("route=\"{route}\""))
+                            && line.ends_with(&format!(" {count}"))),
+                    "{family}: {scrape}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn publishes_routing_metric_descriptions_and_buckets() {

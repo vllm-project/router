@@ -205,28 +205,32 @@ impl KvDecisionTrace {
         Self { receipt, span }
     }
 
+    fn can_dispatch(parent: &Span) -> bool {
+        !parent.is_disabled() && crate::otel_trace::is_otel_enabled()
+    }
+
+    // Local append may finish an attempt without sending Prefill. A flag
+    // on the send alone would lose that attempt and its retry relationship.
     pub(crate) fn program_attempt_span(&self, retry: bool) -> Span {
-        if self.span.is_disabled() || !crate::otel_trace::is_otel_enabled() {
+        if !Self::can_dispatch(&self.span) {
             return Span::none();
         }
         info_span!(target: "otel_trace", parent: &self.span, "program_pd_attempt", retry)
     }
 
     pub(crate) fn prefill_dispatch_span(parent: &Span) -> Span {
-        if parent.is_disabled() {
+        if !Self::can_dispatch(parent) {
             return Span::none();
         }
         info_span!(target: "otel_trace", parent: parent, "prefill_dispatch")
     }
 
     pub(crate) fn dispatch_span(&self, stage: KvDecisionStage) -> Span {
-        if self.span.is_none() || !crate::otel_trace::is_otel_enabled() {
-            return Span::none();
-        }
         match stage {
             KvDecisionStage::Regular | KvDecisionStage::Prefill => {
                 Self::prefill_dispatch_span(&self.span)
             }
+            KvDecisionStage::Decode if !Self::can_dispatch(&self.span) => Span::none(),
             KvDecisionStage::Decode => {
                 info_span!(target: "otel_trace", parent: &self.span, "decode_dispatch")
             }
