@@ -394,16 +394,14 @@ fn pressure_candidates(
     }
     let mut idle = Vec::new();
     for &i in eligible {
-        let peer = snapshot
-            .samples
-            .get(i)
-            .ok_or("missing_sample")?
-            .queue
-            .map_err(|e| e.as_str())?;
+        let sample = snapshot.samples.get(i).ok_or("missing_sample")?;
+        let peer = sample.queue.map_err(|e| e.as_str())?;
         if i != picked
             && peer.running == 0
             && peer.waiting == 0
-            && local_state(i).is_some_and(|(load, _)| load == 0)
+            && local_state(i).is_some_and(|(load, dispatch)| {
+                load == 0 && dispatch.is_none_or(|at| sample.scrape_started_at > at)
+            })
         {
             idle.push(i);
         }
@@ -5040,6 +5038,50 @@ mod admission_tests {
                 waiting,
                 capacity_waiting,
             })
+        }
+
+        #[test]
+        fn idle_peer_requires_scrape_after_cancelled_decode_dispatch() {
+            let config = StagePressureConfig {
+                queue_routing: true,
+                ..Default::default()
+            };
+            let dispatched = Instant::now();
+            let snapshot = StageSnapshot {
+                samples: vec![
+                    sample(4, queue(3, 1, 1), 0.9),
+                    sample_at(
+                        8,
+                        queue(0, 0, 0),
+                        0.1,
+                        dispatched - Duration::from_millis(1),
+                    ),
+                ],
+            };
+            let request = DecodeFitRequest {
+                prompt_tokens: Some(1280),
+                single_sequence: true,
+            };
+            let state = |i| Some((0, (i == 1).then_some(dispatched)));
+            assert_eq!(
+                pressure_candidates(&config, &snapshot, 0, &[0, 1], request, state),
+                Err("no_idle_peer")
+            );
+            let fresh = StageSnapshot {
+                samples: vec![
+                    sample(4, queue(3, 1, 1), 0.9),
+                    sample_at(
+                        8,
+                        queue(0, 0, 0),
+                        0.1,
+                        dispatched + Duration::from_millis(1),
+                    ),
+                ],
+            };
+            assert_eq!(
+                pressure_candidates(&config, &fresh, 0, &[0, 1], request, state),
+                Ok(vec![1])
+            );
         }
 
         #[test]
