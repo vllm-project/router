@@ -22,6 +22,8 @@ use tokio::sync::Mutex;
 // The supervisor owns the refresh and recovery deadlines for each source.
 const REFRESH_TICK: Duration = Duration::from_secs(1);
 
+tokio::task_local! { pub(super) static ZMQ_DISCOVERY: (); }
+
 type StagePool<'a> = (&'a [Arc<dyn Worker>], Option<&'a dyn KvAwareOps>);
 type DiscoveryHandles = HashMap<String, Weak<[u8]>>;
 type DiscoveredDecodes =
@@ -65,7 +67,6 @@ impl PdKvState {
     pub(super) async fn start(
         client: reqwest::Client,
         api_key: Option<String>,
-        kv_probe_key: Option<String>,
         prefix_preparation_timeout: Duration,
         sources: HashMap<String, crate::config::types::PdKvEventSources>,
         mooncake_endpoint: Option<String>,
@@ -90,7 +91,9 @@ impl PdKvState {
         state.allow_hybrid_layouts = allow_hybrid_layouts;
         state.render_images = render_images;
         state.nixl_decode_replay = connector == KvConnector::Nixl;
-        state.supervisor.set_api_key(kv_probe_key);
+        if ZMQ_DISCOVERY.try_with(|_| ()).is_err() {
+            state.supervisor.set_api_key(state.api_key.clone());
+        }
         state.supervisor.set_strict_recovery(strict_recovery);
         state.supervisor.set_mooncake_endpoint(mooncake_endpoint);
         state.supervisor.set_pd_connector(connector);
@@ -196,6 +199,11 @@ impl PdKvState {
 
     pub(super) fn track_zmq_decodes(&self, source: Box<DiscoveredDecodes>) {
         self.discovered_decodes.get_or_init(|| source);
+    }
+
+    pub(super) fn probe_key(&self, base: &str, urls: &HashSet<String>) -> Option<&str> {
+        let base = base.trim_end_matches('/');
+        self.api_key.as_deref().filter(|_| urls.contains(base))
     }
 
     async fn bind_refresh(&self) {
@@ -1330,7 +1338,6 @@ mod kv_input_tests {
         }
         let state = PdKvState::start(
             reqwest::Client::new(),
-            None,
             None,
             Duration::from_millis(crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS),
             HashMap::from([

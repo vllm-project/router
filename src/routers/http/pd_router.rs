@@ -575,7 +575,7 @@ impl Worker for PolicyWorker {
 /// Administrative probes may send the shared key only to configured transports.
 /// Registry membership and dynamic registration do not extend that trust set.
 #[derive(Clone, Default)]
-pub(super) struct PdAdminAuth {
+struct PdAdminAuth {
     api_key: Option<Arc<str>>,
     configured_urls: Arc<HashSet<String>>,
 }
@@ -601,7 +601,7 @@ impl PdAdminAuth {
         }
     }
 
-    pub(super) fn key_for(&self, url: &str) -> Option<&str> {
+    fn key_for(&self, url: &str) -> Option<&str> {
         self.api_key.as_deref().filter(|_| {
             self.configured_urls
                 .contains(crate::backend::strip_dp_suffix(url).trim_end_matches('/'))
@@ -621,7 +621,7 @@ pub struct PdRouterBase {
     pub load_monitor_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     pub client: Client,
     api_key: Option<String>,
-    pub(super) admin_auth: PdAdminAuth,
+    admin_auth: PdAdminAuth,
     prefix_preparation_timeout: Duration,
     pub circuit_breaker_config: CircuitBreakerConfig,
     // Fallback DP size for servers that report no engine metrics
@@ -1326,16 +1326,6 @@ impl PdRouterBase {
         decode_urls: Vec<String>,
         ctx: &Arc<crate::server::AppContext>,
     ) -> Result<Self, String> {
-        let key = ctx.router_config.api_key.clone();
-        Self::new_with_kv_probe_key(prefill_urls, decode_urls, ctx, key).await
-    }
-
-    pub(super) async fn new_with_kv_probe_key(
-        prefill_urls: Vec<(String, Option<u16>)>,
-        decode_urls: Vec<String>,
-        ctx: &Arc<crate::server::AppContext>,
-        kv_probe_key: Option<String>,
-    ) -> Result<Self, String> {
         let admin_auth = PdAdminAuth::new(
             ctx.router_config.api_key.as_deref(),
             prefill_urls
@@ -1470,7 +1460,6 @@ impl PdRouterBase {
                 PdKvState::start(
                     ctx.client.clone(),
                     ctx.router_config.api_key.clone(),
-                    kv_probe_key,
                     ctx.router_config.prefix_preparation_timeout(),
                     ctx.router_config.pd_kv_event_sources.clone(),
                     ctx.router_config.mooncake_store_events.clone(),

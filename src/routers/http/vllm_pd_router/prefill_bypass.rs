@@ -203,7 +203,8 @@ impl PrefillBypass {
             let weak = Arc::downgrade(&feature);
             let registry = pd.pd_router.worker_registry.clone();
             let client = pd.pd_router.client.clone();
-            let auth = pd.pd_router.admin_auth.clone();
+            let state = state.clone();
+            let urls = pd.probe_urls.clone();
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(REFRESH);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -222,10 +223,10 @@ impl PrefillBypass {
                             targets.entry(worker.base_url().to_owned()).or_default();
                         }
                     }
-                    let (client, auth, budgets) = (&client, &auth, &feature.budgets);
+                    let (client, state, urls, budgets) = (&client, &state, &urls, &feature.budgets);
                     budgets.write().retain(|url, _| targets.contains_key(url));
                     stream::iter(targets).for_each_concurrent(8, |(base, owners)| async move {
-                        let tokens = prefill_budget(client, &base, auth.key_for(&base)).await;
+                        let tokens = prefill_budget(client, &base, state.probe_key(&base, urls)).await;
                         let sample = Capacity { tokens, revision, owners, observed: Instant::now() };
                         let previous = budgets.write().insert(base.clone(), sample);
                         if tokens.is_none() && previous.is_none_or(|s| s.tokens.is_some()) {
@@ -321,7 +322,7 @@ impl VllmPDRouter {
         {
             return skip_bypass("unverified_kv");
         }
-        let auth = (None, self.pd_router.admin_auth.key_for(base));
+        let auth = (None, state.probe_key(base, &self.probe_urls));
         let inputs = state
             .tokenize(bases, request, path, auth, grpc.map(|(_, p)| p))
             .await;
