@@ -37,6 +37,7 @@ def jobs(tmp_path):
         native_grpc=False,
         warmup=True,
         native_ttft=3000,
+        scan_error="",
     ):
         work = tmp_path / f"job-{attempt}"
         work.mkdir(exist_ok=reuse_workspace)
@@ -72,6 +73,28 @@ def jobs(tmp_path):
                         raise OSError("final snapshot read failed")
                     return original_read(path)
                 Path.read_bytes = read_bytes
+
+                original_snapshot = perf_job_retry._RetrySession._result_snapshot
+                def snapshot(self):
+                    blocked = self.root / self.results_prefix
+                    if os.environ["BACKEND_RESULTS"] == "1":
+                        blocked /= os.environ["RETRY_SUITE"]
+                        blocked /= "run-" + os.environ["BUILDKITE_RETRY_COUNT"]
+                    failure = os.environ["SCAN_ERROR"]
+                    if not failure or not (blocked / "last-0.json").exists():
+                        return original_snapshot(self)
+                    original_scandir = os.scandir
+                    def scandir(path):
+                        if Path(path) == blocked:
+                            error = FileNotFoundError if failure == "missing" else PermissionError
+                            raise error("final snapshot directory scan failed")
+                        return original_scandir(path)
+                    os.scandir = scandir
+                    try:
+                        return original_snapshot(self)
+                    finally:
+                        os.scandir = original_scandir
+                perf_job_retry._RetrySession._result_snapshot = snapshot
 
                 def artifact(self, operation, pattern, *args):
                     store = Path(os.environ["ARTIFACT_STORE"])
@@ -234,6 +257,7 @@ def jobs(tmp_path):
             NATIVE_GRPC=str(int(native_grpc)),
             PERF_WARMUP=str(int(warmup)),
             NATIVE_TTFT=str(native_ttft),
+            SCAN_ERROR=scan_error,
         )
         result = subprocess.run(
             [
@@ -444,6 +468,37 @@ def test_final_snapshot_error_reruns_only_the_affected_scenario(jobs):
     }
     assert all((work / path).is_file() for path in resumed["results"])
     assert not (work / root / "last-0.json").exists()
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("failure", ["permission", "missing"])
+def test_final_directory_scan_error_reruns_the_affected_scenario(jobs, nested, failure):
+    run, store, log = jobs
+    options = dict(
+        timestamped_results=True,
+        write_candidate=True,
+        write_last=True,
+        suite="grpc-rust-grpc",
+        backend_results=nested,
+    )
+    first, initial, _ = run(0, "threshold", scan_error=failure, **options)
+    second, resumed, work = run(1, **options)
+    assert second.returncode == 0, second.stdout + second.stderr
+    # The failed scan must not leave a retained pass with a missing report.
+    assert len(resumed["results"]) == 4
+    assert first.returncode == 3, first.stdout + first.stderr
+    assert "final snapshot directory scan failed" in first.stdout + first.stderr
+    assert initial["outcomes"]["test_probe.py::test_last"] == "pending"
+    assert initial["outcomes"]["test_probe.py::test_candidate"] == "regression"
+    assert len(initial["results"]) == 2
+    root = Path("tests/python/e2e/results/perf/grpc")
+    assert len(list((store / root).rglob("*.json"))) == 5
+    assert resumed["retained"] == 1
+    assert log.read_text().splitlines().count("passed") == 1
+    assert log.read_text().splitlines().count("last") == 2
+    assert all((work / path).is_file() for path in resumed["results"])
+    assert len(list((work / root).rglob("*.json"))) == 4
+    assert not list((work / root).rglob("last-0.json"))
 
 
 def test_interrupted_history_recovery_does_not_hide_the_original_regression(jobs):

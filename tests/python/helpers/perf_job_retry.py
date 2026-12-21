@@ -255,15 +255,28 @@ class _RetrySession:
 
     def _result_snapshot(self):
         result_root = self.root / self.results_prefix
-        return {
-            path.relative_to(self.root).as_posix(): (
-                path.stat().st_mtime_ns,
-                path.stat().st_ino,
-                path.read_bytes(),
-            )
-            for path in result_root.rglob("*.json")
-            if path.is_file() and not path.is_symlink()
-        }
+        try:
+            result_root.stat()
+        except FileNotFoundError:
+            # The first scenario may not have created any results yet.
+            return {}
+
+        def scan_error(error):
+            # A partial scan cannot establish which results this scenario owns.
+            raise error
+
+        snapshot = {}
+        for directory, _, filenames in os.walk(result_root, onerror=scan_error):
+            for filename in filenames:
+                path = Path(directory) / filename
+                if path.match("*.json") and path.is_file() and not path.is_symlink():
+                    status = path.stat()
+                    snapshot[path.relative_to(self.root).as_posix()] = (
+                        status.st_mtime_ns,
+                        status.st_ino,
+                        path.read_bytes(),
+                    )
+        return snapshot
 
     def _record_comparison(self, nodeid, comparison):
         signature = {

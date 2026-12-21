@@ -306,8 +306,9 @@ Only files created or changed during that invocation's scenarios are claimed,
 so sequential HTTP and gRPC commands do not collect each other's existing files.
 If the final result snapshot fails after teardown, the error propagates and
 the affected scenario stays pending. Its next retry regenerates the missing
-results while retaining other successful scenarios. A report from a scenario
-that failed teardown also stays on the original job.
+results while retaining other successful scenarios. Directory scan errors also
+propagate; an initially absent result directory is allowed. A report from a
+scenario that failed teardown also stays on the original job.
 
 Failed or unfinished scenarios run on the new allocation. A previously failing
 scenario that now skips still fails the job. An unresolved regression requires
