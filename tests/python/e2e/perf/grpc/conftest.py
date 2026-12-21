@@ -148,7 +148,7 @@ def perf_stack(perf_case, request):
 
 
 @pytest.fixture(scope="function")
-def perf_settings(perf_case, bench_mod, perf_output_dir, run_idx):
+def perf_settings(perf_case, bench_mod, perf_output_dir):
     settings = bench_mod.read_perf_settings(
         backend_label=perf_case.backend,
         bench_tokens=perf_case.bench_tokens,
@@ -156,23 +156,11 @@ def perf_settings(perf_case, bench_mod, perf_output_dir, run_idx):
         bench_timeout=perf_case.bench_timeout,
         router_url="",
     )
-    settings["output_dir"] = (
-        str(Path(perf_output_dir) / f"run{run_idx}")
-        if _repeat_count() > 1
-        else perf_output_dir
-    )
+    settings["output_dir"] = perf_output_dir
     return settings
 
 
-def _repeat_count() -> int:
-    return max(1, int(os.environ.get("RUNS", "1")))
-
-
 def pytest_generate_tests(metafunc):
-    if "run_idx" in metafunc.fixturenames:
-        runs = _repeat_count()
-        metafunc.parametrize("run_idx", range(1, runs + 1))
-
     if "wave" not in metafunc.fixturenames:
         return
     if metafunc.definition.name != "test_prefix_kvhit_waves":

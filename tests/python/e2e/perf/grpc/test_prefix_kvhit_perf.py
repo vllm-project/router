@@ -43,7 +43,6 @@ def test_prefix_kvhit_waves(
     perf_stack,
     perf_settings,
     perf_case,
-    run_idx: int,
     wave: WaveSpec,
 ) -> None:
     hit_rate, concurrency, requests = wave.hit_rate, wave.concurrency, wave.requests
@@ -81,7 +80,6 @@ def test_prefix_kvhit_waves(
         bench_mod.print_wave_summary(
             payload["wave"],
             backend=perf_case.backend,
-            run_idx=run_idx,
             hit_rate=hit_rate,
             concurrency=concurrency,
             requests=requests,

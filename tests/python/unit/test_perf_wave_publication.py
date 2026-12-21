@@ -146,7 +146,7 @@ def test_grpc_fixed_baseline_and_publication_require_matching_workload(
 
     monkeypatch.setattr(bench, "run_prefix_kvhit_wave", measure)
     grpc_test.test_prefix_kvhit_waves(
-        bench, lambda: nullcontext(ROUTER_URL), settings, case, 1, wave
+        bench, lambda: nullcontext(ROUTER_URL), settings, case, wave
     )
 
     assert calls == [ROUTER_URL]
@@ -187,7 +187,7 @@ def test_grpc_only_retries_when_it_can_start_a_fresh_stack(
         return result
 
     monkeypatch.setattr(bench, "run_prefix_kvhit_wave", measure)
-    args = (bench, lambda: nullcontext(ROUTER_URL), settings, case, 1, wave)
+    args = (bench, lambda: nullcontext(ROUTER_URL), settings, case, wave)
     expected_attempts = 1 if external else 3
     accepted = passes_on_third and not external
     if accepted:

@@ -66,15 +66,17 @@ def _assert_perf_artifacts(steps, tmp_path):
         suite = match[1]
         patterns = step.get("artifact_paths", [])
         suites.add(suite)
-        summary = (
-            tmp_path / f"tests/python/e2e/results/perf/{suite}/case/wave-retry-1.json"
-        )
-        summary.parent.mkdir(parents=True, exist_ok=True)
-        summary.write_text('{"ok": false}', encoding="utf-8")
+        summaries = [
+            tmp_path / f"tests/python/e2e/results/perf/{suite}/case" / name
+            for name in ("wave.json", "wave-retry-1.json")
+        ]
+        for summary in summaries:
+            summary.parent.mkdir(parents=True, exist_ok=True)
+            summary.write_text('{"ok": false}', encoding="utf-8")
         matched = {
             p for pattern in patterns for p in tmp_path.glob(pattern) if p.is_file()
         }
-        assert summary in matched
+        assert set(summaries) <= matched
         assert all(
             pattern.endswith(".json") for pattern in patterns if "/results/" in pattern
         )
@@ -90,7 +92,8 @@ def _assert_perf_artifacts(steps, tmp_path):
 
 
 @pytest.mark.parametrize("without_grpc_job", [False, True])
-def test_missing_artifact_rules_are_rejected(tmp_path, without_grpc_job):
+@pytest.mark.parametrize("problem", ["missing", "retry-only"])
+def test_incomplete_artifact_rules_are_rejected(tmp_path, without_grpc_job, problem):
     root = Path(__file__).resolve().parents[3]
     pipeline = yaml.safe_load(
         (root / ".buildkite/test-nightly.yml").read_text(encoding="utf-8")
@@ -109,6 +112,15 @@ def test_missing_artifact_rules_are_rejected(tmp_path, without_grpc_job):
     assert jobs
     for job in jobs:
         broken = copy.deepcopy(steps)
-        next(s for s in broken if s.get("key") == job["key"]).pop("artifact_paths")
+        step = next(s for s in broken if s.get("key") == job["key"])
+        if problem == "missing":
+            step.pop("artifact_paths")
+        else:
+            step["artifact_paths"] = [
+                pattern.replace("**/*.json", "**/*-retry-*.json")
+                if "/results/" in pattern
+                else pattern
+                for pattern in step["artifact_paths"]
+            ]
         with pytest.raises(AssertionError):
             _assert_perf_artifacts(broken, tmp_path / job["key"])

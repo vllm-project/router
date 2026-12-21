@@ -40,7 +40,7 @@ Model path or HF id: set `"model"` in `cases/<name>.json`, or `export MODEL=...`
 export MODEL=/path/to/model   # required unless case JSON defines model
 export VLLM_RS=/path/to/vllm-rs          # rust_grpc
 export ROUTER_BIN=$PWD/target/release/vllm-router   # optional
-# results JSON (default RUNS=1): tests/python/e2e/results/perf/grpc/<backend>_<YYYYMMDD_HHMMSS>/hit<rate>_c<concurrency>_r<requests>.json
+# results JSON: tests/python/e2e/results/perf/grpc/<backend>_<YYYYMMDD_HHMMSS>/hit<rate>_c<concurrency>_r<requests>.json
 
 pytest tests/python/e2e/perf/grpc --perf-case=rust_grpc
 pytest tests/python/e2e/perf/grpc --perf-case=rust_http
@@ -136,16 +136,9 @@ failures and workload overrides. The first attempt keeps the wave filename;
 later attempts append `-retry-N` before `.json`. Reports record `ok` and
 `diagnostic_only`. Component diagnostics remain separate from these summaries.
 
-`RUNS` repeats every hit-rate/concurrency/request-count combination (default: 1).
-For example, `RUNS=3 pytest tests/python/e2e/perf/grpc --perf-case=rust_grpc -sv`
-collects three samples per combination, each with the usual cold stack start
-unless using an external router. Results are saved under
-`<backend>_<YYYYMMDD_HHMMSS>/run1/`, `run2/`, and `run3/` only when `RUNS>1`.
-When `RUNS` is unset or `RUNS=1`, files are written directly under
-`<backend>_<YYYYMMDD_HHMMSS>/`, preserving the default nightly layout.
-Each run uses the same wave names and retry suffixes; summaries include the run index. For multiple runs,
-the dashboard must read the per-run subdirectories; nightly's `**/*.json` glob
-already includes them.
+Each hit-rate/concurrency/request-count combination is collected once.
+Results are written directly under `<backend>_<YYYYMMDD_HHMMSS>/`; failed
+measurements use the existing retry policy and `-retry-N` JSON suffixes.
 
 One wave equals:
 
