@@ -137,8 +137,11 @@ later attempts append `-retry-N` before `.json`. Reports record `ok` and
 `diagnostic_only`. Component diagnostics remain separate from these summaries.
 
 Each hit-rate/concurrency/request-count combination is collected once.
-Results are written directly under `<backend>_<YYYYMMDD_HHMMSS>/`; failed
-measurements use the existing retry policy and `-retry-N` JSON suffixes.
+For independent samples, unset `RUNS` and run the same pytest command once per
+sample. With `RUNS>1`, pytest exits with a usage error before collecting waves.
+Leaving `RUNS` unset or setting `RUNS=1` keeps the single-run behavior.
+Results are written directly under `<backend>_<YYYYMMDD_HHMMSS>/`. Only missed
+baseline targets trigger retries, which use the `-retry-N` JSON suffix.
 
 One wave equals:
 

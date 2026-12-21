@@ -1,6 +1,8 @@
 """Exercise the perf pytest entry points without starting model workers."""
 
 import json
+import subprocess
+import sys
 from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
@@ -99,6 +101,42 @@ def test_case_loader_rejects_duplicate_wave_artifacts(
     with pytest.raises(ValueError, match="duplicate wave artifact ID") as error:
         load(duplicate_case)
     assert artifact_id in str(error.value)
+
+
+@pytest.mark.parametrize("runs", [None, "1", "3"])
+def test_grpc_collection_rejects_obsolete_repeats(pytestconfig, monkeypatch, runs):
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    if runs is None:
+        monkeypatch.delenv("RUNS", raising=False)
+    else:
+        monkeypatch.setenv("RUNS", runs)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--collect-only",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "tests/python/e2e/perf/grpc",
+            "--perf-case=python_http",
+            "-k",
+            "hit99-c16-r32",
+        ],
+        cwd=pytestconfig.rootpath,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if runs == "3":
+        assert result.returncode == pytest.ExitCode.USAGE_ERROR, result.stdout
+        assert "RUNS=3" in result.stderr
+        assert "once per sample" in result.stderr
+    else:
+        assert result.returncode == pytest.ExitCode.OK, result.stderr
+        assert result.stdout.count("test_prefix_kvhit_waves[hit99-c16-r32]") == 1
 
 
 @pytest.mark.parametrize(

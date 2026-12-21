@@ -62,6 +62,17 @@ def pytest_configure(config):
         os.environ["PERF_CASE"] = str(opt).strip()
     if perf_case_selected():
         try:
+            runs = int(os.environ.get("RUNS", "1"))
+        except ValueError as exc:
+            raise pytest.UsageError(
+                "Invalid RUNS value. Unset RUNS or set RUNS=1."
+            ) from exc
+        if runs > 1:
+            raise pytest.UsageError(
+                f"RUNS={runs} is no longer supported. Unset RUNS and invoke pytest "
+                "once per sample to collect independent measurements."
+            )
+        try:
             apply_case_env(resolve_perf_case())
         except (OSError, ValueError, RuntimeError, FileNotFoundError) as exc:
             raise _perf_case_error(exc) from exc
