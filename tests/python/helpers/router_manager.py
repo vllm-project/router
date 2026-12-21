@@ -189,6 +189,7 @@ class RouterManager:
                 "api_key": "--api-key",
                 "allow_plaintext_grpc_worker_auth": "--allow-plaintext-grpc-worker-auth",
                 # Health/monitoring
+                "worker_metric_label": "--worker-metric-label",
                 "worker_startup_check_interval": "--worker-startup-check-interval",
                 "worker_startup_timeout_secs": "--worker-startup-timeout-secs",
                 # Cache-aware tuning

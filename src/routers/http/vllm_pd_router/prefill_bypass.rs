@@ -401,12 +401,12 @@ impl VllmPDRouter {
         } else {
             let mut body = request.clone();
             body["kv_transfer_params"] = params;
-            self.start_profiling(base).await;
+            let decode_profile = self.start_profiling(base).await;
             let url = decode.endpoint_url(path);
             let target = (url.as_str(), decode.dp_rank());
             let sent = self.send_http_decode(target, &id, (&body, path, headers));
             let response = sent.await;
-            self.stop_profiling(base).await;
+            self.stop_profiling(base, decode_profile).await;
             duration = start.elapsed();
             match local_http_response(response, request["stream"] == true, attempt, base).await {
                 Ok(response) => response,

@@ -49,6 +49,7 @@ class TestListenBacklogArg:
         assert backlog > names.index("prefix_preparation_timeout_ms")
         assert (
             names.index("allow_plaintext_grpc_worker_auth")
+            > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
             > names.index("pd_bypass_policy")
             > names.index("pd_bypass_d_max_ratio")
@@ -63,6 +64,22 @@ class TestListenBacklogArg:
     def test_rejects_out_of_range_backlog(self, value):
         with pytest.raises(ValueError, match="listen_backlog"):
             RouterArgs(listen_backlog=value)._validate_router_args()
+
+
+def test_worker_metric_label():
+    assert parse_router_args([]).worker_metric_label == "slot"
+    assert (
+        parse_router_args(["--worker-metric-label", "url"]).worker_metric_label == "url"
+    )
+    with pytest.raises(SystemExit):
+        parse_router_args(["--worker-metric-label", "unknown"])
+
+
+def test_worker_metric_label_for_direct_callers():
+    for label in ("slot", "url"):
+        RouterArgs(worker_metric_label=label)._validate_router_args()
+    with pytest.raises(ValueError, match="worker_metric_label"):
+        RouterArgs(worker_metric_label="unknown")._validate_router_args()
 
 
 class TestKvLauncherArgs:
@@ -236,18 +253,16 @@ class TestSessionAffinityArgs:
         # New options are appended, so existing positional callers keep working.
         assert names.index("listen_backlog") > events_at
         assert (
-            names.index("worker_canary_interval_secs")
-            > names.index("sse_forward_stall_timeout_secs")
-            > names.index("mooncake_store_events")
-            > names.index("listen_backlog")
-        )
-        assert (
             names.index("allow_plaintext_grpc_worker_auth")
+            > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
             > names.index("pd_bypass_policy")
             > names.index("pd_bypass_d_max_ratio")
             > names.index("pd_bypass_d_max_tokens")
             > names.index("worker_canary_interval_secs")
+            > names.index("sse_forward_stall_timeout_secs")
+            > names.index("mooncake_store_events")
+            > names.index("listen_backlog")
         )
         assert signature.parameters["allow_plaintext_grpc_worker_auth"].default is False
 

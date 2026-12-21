@@ -51,10 +51,6 @@ impl WorkerAuth {
         }))))
     }
 
-    pub(crate) fn http_key(&self) -> Option<&str> {
-        self.0.as_ref().map(|credential| credential.key.as_ref())
-    }
-
     pub(crate) fn key_for(&self, url: &str) -> Option<Arc<str>> {
         let credential = if is_grpc_url(url) {
             self.configured_grpc_credential(url)?

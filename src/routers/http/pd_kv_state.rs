@@ -6,7 +6,7 @@ use crate::backend::preprocess::{
     router_token_inputs,
 };
 use crate::backend::WorkerAuth;
-use crate::config::{KvConnector, RoutingMode};
+use crate::config::KvConnector;
 use crate::core::{Worker, WorkerRegistry};
 use crate::kv_index::discovery::{split_worker_rank, CONTROL_TIMEOUT};
 use crate::kv_index::KvIndexSupervisor;
@@ -36,7 +36,7 @@ struct TargetRegistration {
 
 pub(super) struct PdKvState {
     client: reqwest::Client,
-    worker_auth: WorkerAuth,
+    api_key: Option<String>,
     prefix_preparation_timeout: Duration,
     supervisor: KvIndexSupervisor,
     registry: Option<Arc<WorkerRegistry>>,
@@ -62,15 +62,11 @@ impl std::fmt::Debug for PdKvState {
 }
 
 impl PdKvState {
-    pub(super) fn uses_zmq(mode: &RoutingMode) -> bool {
-        matches!(mode, RoutingMode::VllmPrefillDecode { discovery_address, .. } if discovery_address.is_some())
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn start(
         client: reqwest::Client,
-        worker_auth: WorkerAuth,
-        zmq_discovery: bool,
+        api_key: Option<String>,
+        kv_probe_auth: WorkerAuth,
         prefix_preparation_timeout: Duration,
         sources: HashMap<String, crate::config::types::PdKvEventSources>,
         mooncake_endpoint: Option<String>,
@@ -83,17 +79,19 @@ impl PdKvState {
         allow_hybrid_layouts: bool,
         render_images: bool,
     ) -> Arc<Self> {
-        let mut state = Self::new_with_statics(client, sources, worker_auth, zmq_discovery);
+        let mut state = Self::new_with_statics(client, sources);
         state.worker_pairs = (!pairs.is_empty()).then(|| {
             pairs
                 .into_iter()
                 .map(|(prefill, decodes)| (prefill, decodes.into_iter().collect()))
                 .collect()
         });
+        state.api_key = api_key;
         state.prefix_preparation_timeout = prefix_preparation_timeout;
         state.allow_hybrid_layouts = allow_hybrid_layouts;
         state.render_images = render_images;
         state.nixl_decode_replay = connector == KvConnector::Nixl;
+        state.supervisor.set_worker_auth(kv_probe_auth);
         state.supervisor.set_strict_recovery(strict_recovery);
         state.supervisor.set_mooncake_endpoint(mooncake_endpoint);
         state.supervisor.set_pd_connector(connector);
@@ -116,7 +114,7 @@ impl PdKvState {
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn new(client: reqwest::Client) -> Self {
-        Self::new_with_statics(client, HashMap::new(), WorkerAuth::default(), false)
+        Self::new_with_statics(client, HashMap::new())
     }
 
     /// Pause credit preparation so a commit test can remove a Decode worker.
@@ -135,17 +133,12 @@ impl PdKvState {
     fn new_with_statics(
         client: reqwest::Client,
         static_sources: HashMap<String, crate::config::types::PdKvEventSources>,
-        worker_auth: WorkerAuth,
-        zmq_discovery: bool,
     ) -> Self {
-        let (mut supervisor, signals) = KvIndexSupervisor::new_pd(client.clone(), static_sources);
-        if !zmq_discovery {
-            supervisor.set_worker_auth(worker_auth.clone());
-        }
+        let (supervisor, signals) = KvIndexSupervisor::new_pd(client.clone(), static_sources);
         drop(signals);
         Self {
             client,
-            worker_auth,
+            api_key: None,
             prefix_preparation_timeout: Duration::from_millis(
                 crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             ),
@@ -442,7 +435,7 @@ impl PdKvState {
         let decode_priced_here = decode_expected
             && !decode_requires_render
             && self.all_priceable(decode_workers, request, &allow_credit);
-        let auth = (headers, self.worker_auth.http_key());
+        let auth = (headers, self.api_key.as_deref());
         let (prefill_results, decode_results) = tokio::join!(
             self.tokenize(prefill_bases, request, route, auth, router_prompts),
             async {
@@ -647,7 +640,7 @@ impl PdKvState {
             crate::metrics::RouterMetrics::record_kv_placement_lookup("decode_unbound");
             return None;
         }
-        let auth = (headers, self.worker_auth.http_key());
+        let auth = (headers, self.api_key.as_deref());
         let results = self
             .tokenize(bases, request, route, auth, router_prompts)
             .await;
@@ -930,13 +923,8 @@ mod kv_input_tests {
             let task = tokio::spawn(async move {
                 axum::serve(listener, app).await.unwrap();
             });
-            let worker_auth = WorkerAuth::new(configured_key, std::iter::empty(), false).unwrap();
-            let state = PdKvState::new_with_statics(
-                reqwest::Client::new(),
-                HashMap::new(),
-                worker_auth,
-                false,
-            );
+            let mut state = PdKvState::new(reqwest::Client::new());
+            state.api_key = configured_key.map(str::to_owned);
             let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(KvAwarePolicy::default());
             let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(BasicWorker::new(
                 base.clone(),
@@ -1153,10 +1141,11 @@ mod kv_input_tests {
             } else {
                 HashMap::new()
             };
-            let worker_auth =
-                WorkerAuth::new(Some("pd-test-key"), std::iter::empty(), false).unwrap();
-            let state =
-                PdKvState::new_with_statics(reqwest::Client::new(), sources, worker_auth, false);
+            let mut state = PdKvState::new_with_statics(reqwest::Client::new(), sources);
+            state.api_key = Some("pd-test-key".to_owned());
+            state.supervisor.set_worker_auth(
+                WorkerAuth::new(state.api_key.as_deref(), std::iter::empty(), false).unwrap(),
+            );
             let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(KvAwarePolicy::default());
             let ops = kv_aware_ops(policy.as_ref()).unwrap();
             let workers: Vec<Arc<dyn Worker>> = if rank == 0 {
@@ -1343,8 +1332,8 @@ mod kv_input_tests {
         }
         let state = PdKvState::start(
             reqwest::Client::new(),
+            None,
             WorkerAuth::default(),
-            false,
             Duration::from_millis(crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS),
             HashMap::from([
                 (p_base.clone(), prefill_publisher.static_source("m")),
