@@ -2954,24 +2954,20 @@ impl Router {
                 )
                     .into_response();
             };
-            // A stream opening or prompt-info message is not an observation.
-            // Streaming load still changes phase at its existing output-frame
-            // boundary; the optional history hook owns no load receipt.
-            let history = history.map(HistoryAttempt::grpc_callback);
-            // The callback is dropped at first output, before dispatch completes.
-            // Only the outer guard may release the request.
+            // Streaming load changes phase on the output frame. The one-shot
+            // callback must not release the outer guard before dispatch ends.
             let decode_slot = if is_stream {
                 None
             } else {
                 load.state.kv_slot.clone()
             };
             let on_first_output = (decode_slot.is_some() || history.is_some()).then(|| {
-                Arc::new(move || {
-                    if let Some(slot) = &decode_slot {
+                Box::new(move || {
+                    if let Some(slot) = decode_slot {
                         slot.begin_decode();
                     }
-                    if let Some(observe) = &history {
-                        observe();
+                    if let Some(attempt) = history {
+                        attempt.commit();
                     }
                 }) as crate::backend::grpc::FirstOutputCallback
             });

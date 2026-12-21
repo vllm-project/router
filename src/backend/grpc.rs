@@ -40,7 +40,7 @@ use crate::protocols::spec::Usage;
 const DP_RANK_METADATA: &str = "x-data-parallel-rank";
 const ENGINE_ABORT_RETRY_DELAY: Duration = Duration::from_millis(500);
 
-pub(crate) type FirstOutputCallback = Arc<dyn Fn() + Send + Sync + 'static>;
+pub(crate) type FirstOutputCallback = Box<dyn FnOnce() + Send + Sync + 'static>;
 
 /// P/D fields layered on a prepared chat. Default is a colocated request.
 #[derive(Clone, Debug, Default)]
@@ -1060,7 +1060,7 @@ mod tests {
 
         let decode_started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let decode_started_callback = decode_started.clone();
-        let callback: FirstOutputCallback = Arc::new(move || {
+        let callback: FirstOutputCallback = Box::new(move || {
             decode_started_callback.fetch_add(1, Ordering::Relaxed);
         });
         let mut pending = Some(callback);
@@ -1101,7 +1101,7 @@ mod tests {
         };
         let decode_started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let decode_started_callback = decode_started.clone();
-        let callback: FirstOutputCallback = Arc::new(move || {
+        let callback: FirstOutputCallback = Box::new(move || {
             decode_started_callback.fetch_add(1, Ordering::Relaxed);
         });
         let mut pending = Some(callback);

@@ -3,7 +3,6 @@
 use std::{ops::ControlFlow, sync::Arc};
 
 use http::{header::CONTENT_ENCODING, HeaderMap, StatusCode};
-use parking_lot::Mutex;
 use serde_json::Value;
 
 use super::completion_output::{
@@ -146,17 +145,7 @@ impl HistoryAttempt {
         })
     }
 
-    pub(super) fn grpc_callback(self) -> impl Fn() + Send + Sync + 'static {
-        let pending = Mutex::new(Some(self));
-        move || {
-            let attempt = pending.lock().take();
-            if let Some(attempt) = attempt {
-                attempt.commit();
-            }
-        }
-    }
-
-    fn commit(self) {
+    pub(super) fn commit(self) {
         // The worker at output time can differ from the one selected earlier.
         if let Some(worker) = self.registry.get_by_url(&self.worker_url) {
             self.observation
