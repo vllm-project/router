@@ -44,7 +44,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Once, RwLock};
+use std::sync::{Arc, Once, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, error, info, warn, Instrument};
@@ -697,18 +697,25 @@ fn finalize_decode_body(
 }
 
 impl VllmPDRouter {
+    /// Host (bracketed for IPv6) and optional port of a worker URL, parsed
+    /// with `url::Url` for bootstrap targets and discovered-endpoint matching.
+    fn worker_host_port(url: &str) -> Option<(String, Option<u16>)> {
+        let parsed = url::Url::parse(url).ok()?;
+        Some((parsed.host()?.to_string(), parsed.port()))
+    }
+
     /// Match the worker's base URL, stripping only the routing @rank suffix.
     fn mooncake_prefill_target(
         prefill_url: &str,
         bootstrap_port: u16,
     ) -> Result<(String, String), String> {
         let (base_url, _) = dp_utils::parse_worker_url(prefill_url);
-        let parsed = url::Url::parse(&base_url)
-            .map_err(|e| format!("Invalid prefill URL '{}': {}", prefill_url, e))?;
-        let host = parsed
-            .host()
-            .ok_or_else(|| format!("Prefill URL '{}' has no host", prefill_url))?
-            .to_string();
+        let (host, _) = Self::worker_host_port(&base_url).ok_or_else(|| {
+            format!(
+                "Invalid prefill URL '{}': missing or invalid URL/host",
+                prefill_url
+            )
+        })?;
         let bootstrap_addr = format!("http://{host}:{bootstrap_port}");
         Ok((base_url, bootstrap_addr))
     }
@@ -1141,10 +1148,7 @@ impl PdRuntime {
         dp_rank: Option<usize>,
     ) -> Option<(String, String)> {
         let bootstrap_port = bootstrap_port.unwrap_or(MOONCAKE_DEFAULT_BOOTSTRAP_PORT);
-        let table = self
-            .mooncake_prefill_info
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let table = self.read_mooncake_table();
         let prefill_info = table.get(&bootstrap_port)?.get(prefill_url)?;
         let rank = dp_rank.unwrap_or(0);
         if let Some(engine_id) = prefill_info.dp_engine_ids.get(&rank) {
@@ -1327,6 +1331,31 @@ impl PdRuntime {
         })
     }
 
+    /// Read the Mooncake metadata table, recovering a poisoned lock: every
+    /// decode request reads it, so one panicking writer must not break all
+    /// Mooncake lookups.
+    fn read_mooncake_table(&self) -> RwLockReadGuard<'_, MooncakePrefillTable> {
+        self.mooncake_prefill_info
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Write lock for the Mooncake metadata table (the publication lifecycle
+    /// guard), recovering a poisoned lock like `read_mooncake_table`.
+    fn write_mooncake_table(&self) -> RwLockWriteGuard<'_, MooncakePrefillTable> {
+        self.mooncake_prefill_info
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Drop empty `(port, base_url)` entries and empty port buckets.
+    fn drop_empty_mooncake_buckets(table: &mut MooncakePrefillTable) {
+        table.retain(|_, per_url| {
+            per_url.retain(|_, info| !info.dp_engine_ids.is_empty());
+            !per_url.is_empty()
+        });
+    }
+
     /// Install a queried registration into the metadata table. The caller
     /// must hold the table's write lock, which is the registration
     /// lifecycle guard shared with `evict_mooncake_info`.
@@ -1369,10 +1398,11 @@ impl PdRuntime {
     /// state and cannot race a concurrent replacement's install + publish.
     fn evict_mooncake_info(&self, worker_url: &str) {
         let (base_url, _) = dp_utils::parse_worker_url(worker_url);
-        let mut table = self
-            .mooncake_prefill_info
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.discovery_bootstrap_port_warned
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&Self::normalized_worker_endpoint(&base_url));
+        let mut table = self.write_mooncake_table();
         self.retain_live_mooncake_registrations(&mut table, &base_url);
     }
 
@@ -1385,10 +1415,7 @@ impl PdRuntime {
                 info.dp_engine_ids.remove(&dp_rank);
             }
         }
-        table.retain(|_, per_url| {
-            per_url.retain(|_, info| !info.dp_engine_ids.is_empty());
-            !per_url.is_empty()
-        });
+        Self::drop_empty_mooncake_buckets(table);
     }
 
     /// Retain only the bootstrap IDs that live registered prefill workers
@@ -1433,10 +1460,7 @@ impl PdRuntime {
             info.dp_engine_ids
                 .retain(|rank, _| live_ranks.contains(rank));
         }
-        table.retain(|_, per_url| {
-            per_url.retain(|_, info| !info.dp_engine_ids.is_empty());
-            !per_url.is_empty()
-        });
+        Self::drop_empty_mooncake_buckets(table);
     }
 
     /// Generate vLLM-specific request ID with prefill/decode addressing
@@ -1547,24 +1571,19 @@ impl PdRuntime {
     /// path or trailing slash) with the `http://{ip}:{port}` worker URLs the
     /// Kubernetes watcher registers.
     fn normalized_worker_endpoint(url: &str) -> String {
-        let trimmed = url.trim_end_matches('/');
-        let without_scheme = trimmed
-            .strip_prefix("http://")
-            .or_else(|| trimmed.strip_prefix("https://"))
-            .unwrap_or(trimmed);
-        without_scheme
-            .split('/')
-            .next()
-            .unwrap_or(without_scheme)
-            .to_string()
+        match VllmPDRouter::worker_host_port(url) {
+            Some((host, Some(port))) => format!("{host}:{port}"),
+            Some((host, None)) => host,
+            None => url.trim_end_matches('/').to_string(),
+        }
     }
 
     /// Bootstrap port registered for a discovered prefill candidate: the
     /// dynamic add path records the pod's annotated port on its worker, so
     /// candidates look up the `http://{ip}:{port}` (optionally `@rank`)
     /// worker registered by the Kubernetes watcher. Returns `None` when no
-    /// matching prefill worker is registered (warning once per endpoint) or
-    /// when the registered worker carries no annotated port.
+    /// matching prefill worker is registered (warning until resolved once
+    /// per endpoint) or when the registered worker carries no annotated port.
     fn discovered_prefill_bootstrap_port(&self, url: &str, rank: Option<usize>) -> Option<u16> {
         let endpoint = Self::normalized_worker_endpoint(url);
         let unpinned = format!("http://{endpoint}");
@@ -1573,7 +1592,9 @@ impl PdRuntime {
             Some(rank) => registry
                 .get_by_url(&format!("http://{endpoint}@{rank}"))
                 .or_else(|| registry.get_by_url(&unpinned)),
-            None => registry.get_by_url(&unpinned),
+            None => registry
+                .get_by_url(&unpinned)
+                .or_else(|| registry.get_by_url(&format!("http://{endpoint}@0"))),
         };
         let Some(worker) = worker else {
             if self
@@ -1589,6 +1610,10 @@ impl PdRuntime {
             }
             return None;
         };
+        self.discovery_bootstrap_port_warned
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&endpoint);
         match worker.worker_type() {
             WorkerType::Prefill { bootstrap_port } => bootstrap_port,
             _ => None,
@@ -2395,7 +2420,8 @@ impl VllmPDRouter {
         // The bootstrap response must cover every rank this server will
         // publish; a partial response is retried, not installed.
         let expected_dp_ranks = PdRouterBase::prepared_dp_ranks(&prepared);
-        let registration = if matches!(self.runtime.kv_connector, KvConnector::Mooncake) {
+        let is_mooncake = matches!(self.runtime.kv_connector, KvConnector::Mooncake);
+        let registration = if is_mooncake {
             // Query without holding the table lock: the retried bootstrap
             // query is slow and must not block metadata readers.
             match self
@@ -2423,17 +2449,13 @@ impl VllmPDRouter {
         // duplicate recheck runs under it because `prepare_server`'s check
         // races a concurrent add of the same URL — without the recheck, the
         // slower add would replace the live worker and its metadata.
-        let mut table = self
-            .runtime
-            .mooncake_prefill_info
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut table = self.runtime.write_mooncake_table();
         if self.runtime.pd_router.already_published(&prepared) {
             return Err(PDRouterError::WorkerAlreadyExists { url });
         }
         match registration {
             Some(registration) => PdRuntime::install_mooncake_prefill(&mut table, registration),
-            None if matches!(self.runtime.kv_connector, KvConnector::Mooncake) => {
+            None if is_mooncake => {
                 // A failed bootstrap query must not inherit the retired
                 // worker's entry: publishing between the old worker's
                 // registry removal and its eviction would otherwise let the
@@ -2443,12 +2465,17 @@ impl VllmPDRouter {
                 // replacement's own rank so a live sibling's bucket cannot
                 // serve the retired rank's engine ID; the worker still
                 // joins fail-open.
-                for (base, rank) in PdRouterBase::prepared_worker_targets(&prepared) {
-                    if let Some(rank) = rank {
-                        PdRuntime::remove_mooncake_ranks(&mut table, &base, rank);
+                let targets = PdRouterBase::prepared_worker_targets(&prepared);
+                for (base, rank) in &targets {
+                    if let Some(rank) = *rank {
+                        PdRuntime::remove_mooncake_ranks(&mut table, base, rank);
                     }
+                }
+                let mut bases: Vec<&str> = targets.iter().map(|(base, _)| base.as_str()).collect();
+                bases.dedup();
+                for base in bases {
                     self.runtime
-                        .retain_live_mooncake_registrations(&mut table, &base);
+                        .retain_live_mooncake_registrations(&mut table, base);
                 }
             }
             None => {}
@@ -3473,19 +3500,59 @@ mod tests {
         .await
     }
 
-    async fn spawn_mock_mooncake_bootstrap() -> (String, u16) {
+    const MOONCAKE_TWO_RANKS_REPLY: &str =
+        r#"{"0": {"engine_id": "engine-0"}, "1": {"engine_id": "engine-1"}}"#;
+
+    fn mooncake_rank_reply(rank: usize, engine_id: &str) -> String {
+        format!(r#"{{"{rank}": {{"engine_id": "{engine_id}"}}}}"#)
+    }
+
+    /// Spawn a Mooncake bootstrap mock whose `/query` replies come from
+    /// `plan(served_count)`, returning its URL, port, and served counter.
+    async fn spawn_mooncake_bootstrap_with<F, Fut>(
+        plan: F,
+    ) -> (String, u16, Arc<std::sync::atomic::AtomicUsize>)
+    where
+        F: Fn(usize) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = (axum::http::StatusCode, String)> + Send + 'static,
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let served = Arc::new(AtomicUsize::new(0));
+        let counter = served.clone();
+        let plan = Arc::new(plan);
         let url = spawn_test_server(axum::Router::new().route(
             "/query",
-            axum::routing::get(|| async {
-                axum::Json(serde_json::json!({
-                    "0": {"engine_id": "engine-0"},
-                    "1": {"engine_id": "engine-1"},
-                }))
+            axum::routing::get(move || {
+                let counter = counter.clone();
+                let plan = plan.clone();
+                async move {
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    plan(n).await
+                }
             }),
         ))
         .await;
         let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        (url, port, served)
+    }
+
+    async fn spawn_mock_mooncake_bootstrap() -> (String, u16) {
+        let (url, port, _) = spawn_mooncake_bootstrap_with(|_| {
+            std::future::ready((
+                axum::http::StatusCode::OK,
+                MOONCAKE_TWO_RANKS_REPLY.to_string(),
+            ))
+        })
+        .await;
         (url, port)
+    }
+
+    async fn spawn_mock_mooncake_bootstrap_nondefault_port() -> (String, u16) {
+        let mut bootstrap = spawn_mock_mooncake_bootstrap().await;
+        while bootstrap.1 == MOONCAKE_DEFAULT_BOOTSTRAP_PORT {
+            bootstrap = spawn_mock_mooncake_bootstrap().await;
+        }
+        bootstrap
     }
 
     /// A bootstrap server whose `/query` starts failing once the flag is set,
@@ -3506,28 +3573,22 @@ mod tests {
         let failing = Arc::new(AtomicBool::new(false));
         let flag = failing.clone();
         let engine_id = engine_id.to_string();
-        let url = spawn_test_server(axum::Router::new().route(
-            "/query",
-            axum::routing::get(move || {
-                let flag = flag.clone();
-                let engine_id = engine_id.clone();
-                async move {
-                    if flag.load(Ordering::SeqCst) {
-                        (
-                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                            "down".to_string(),
-                        )
-                    } else {
-                        (
-                            axum::http::StatusCode::OK,
-                            format!(r#"{{"{rank}": {{"engine_id": "{engine_id}"}}}}"#),
-                        )
-                    }
-                }
-            }),
-        ))
+        let (_, port, _) = spawn_mooncake_bootstrap_with(move |_| {
+            let flag = flag.clone();
+            let reply = if flag.load(Ordering::SeqCst) {
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "down".to_string(),
+                )
+            } else {
+                (
+                    axum::http::StatusCode::OK,
+                    mooncake_rank_reply(rank, &engine_id),
+                )
+            };
+            std::future::ready(reply)
+        })
         .await;
-        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
         (port, failing)
     }
 
@@ -3539,22 +3600,11 @@ mod tests {
         partial_count: usize,
         complete: &'static str,
     ) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let served = Arc::new(AtomicUsize::new(0));
-        let counter = served.clone();
-        let url = spawn_test_server(axum::Router::new().route(
-            "/query",
-            axum::routing::get(move || {
-                let counter = counter.clone();
-                async move {
-                    let n = counter.fetch_add(1, Ordering::SeqCst);
-                    let body = if n < partial_count { partial } else { complete };
-                    (axum::http::StatusCode::OK, body.to_string())
-                }
-            }),
-        ))
+        let (_, port, served) = spawn_mooncake_bootstrap_with(move |n| {
+            let body = if n < partial_count { partial } else { complete };
+            std::future::ready((axum::http::StatusCode::OK, body.to_string()))
+        })
         .await;
-        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
         (port, served)
     }
 
@@ -3566,22 +3616,16 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let fresh = Arc::new(AtomicBool::new(false));
         let flag = fresh.clone();
-        let url = spawn_test_server(axum::Router::new().route(
-            "/query",
-            axum::routing::get(move || {
-                let flag = flag.clone();
-                async move {
-                    let body = if flag.load(Ordering::SeqCst) {
-                        r#"{"0": {"engine_id": "fresh-0"}, "1": {"engine_id": "fresh-1"}}"#
-                    } else {
-                        r#"{"0": {"engine_id": "engine-0"}, "1": {"engine_id": "engine-1"}}"#
-                    };
-                    (axum::http::StatusCode::OK, body.to_string())
-                }
-            }),
-        ))
+        let (_, port, _) = spawn_mooncake_bootstrap_with(move |_| {
+            let flag = flag.clone();
+            let body = if flag.load(Ordering::SeqCst) {
+                r#"{"0": {"engine_id": "fresh-0"}, "1": {"engine_id": "fresh-1"}}"#
+            } else {
+                MOONCAKE_TWO_RANKS_REPLY
+            };
+            std::future::ready((axum::http::StatusCode::OK, body.to_string()))
+        })
         .await;
-        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
         (port, fresh)
     }
 
@@ -3591,28 +3635,22 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let failing = Arc::new(AtomicBool::new(false));
         let flag = failing.clone();
-        let url = spawn_test_server(axum::Router::new().route(
-            "/query",
-            axum::routing::get(move || {
-                let flag = flag.clone();
-                async move {
-                    if flag.load(Ordering::SeqCst) {
-                        (
-                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                            "down".to_string(),
-                        )
-                    } else {
-                        (
-                            axum::http::StatusCode::OK,
-                            r#"{"0": {"engine_id": "engine-0"}, "1": {"engine_id": "engine-1"}}"#
-                                .to_string(),
-                        )
-                    }
-                }
-            }),
-        ))
+        let (_, port, _) = spawn_mooncake_bootstrap_with(move |_| {
+            let flag = flag.clone();
+            let reply = if flag.load(Ordering::SeqCst) {
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "down".to_string(),
+                )
+            } else {
+                (
+                    axum::http::StatusCode::OK,
+                    MOONCAKE_TWO_RANKS_REPLY.to_string(),
+                )
+            };
+            std::future::ready(reply)
+        })
         .await;
-        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
         (port, failing)
     }
 
@@ -3621,26 +3659,21 @@ mod tests {
     /// metadata install.
     async fn spawn_gated_mooncake_bootstrap() -> (u16, tokio::sync::watch::Sender<bool>) {
         let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
-        let url = spawn_test_server(axum::Router::new().route(
-            "/query",
-            axum::routing::get(move || {
-                let mut gate = gate_rx.clone();
-                async move {
-                    while !*gate.borrow() {
-                        if gate.changed().await.is_err() {
-                            break;
-                        }
+        let (_, port, _) = spawn_mooncake_bootstrap_with(move |_| {
+            let mut gate = gate_rx.clone();
+            async move {
+                while !*gate.borrow() {
+                    if gate.changed().await.is_err() {
+                        break;
                     }
-                    (
-                        axum::http::StatusCode::OK,
-                        r#"{"0": {"engine_id": "engine-0"}, "1": {"engine_id": "engine-1"}}"#
-                            .to_string(),
-                    )
                 }
-            }),
-        ))
+                (
+                    axum::http::StatusCode::OK,
+                    MOONCAKE_TWO_RANKS_REPLY.to_string(),
+                )
+            }
+        })
         .await;
-        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
         (port, gate_tx)
     }
 
@@ -3649,32 +3682,24 @@ mod tests {
     /// overlapping adds between its health checks and its publication.
     async fn spawn_first_request_gated_mooncake_bootstrap(
     ) -> (u16, tokio::sync::watch::Sender<bool>) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
-        let served = Arc::new(AtomicUsize::new(0));
-        let url = spawn_test_server(axum::Router::new().route(
-            "/query",
-            axum::routing::get(move || {
-                let mut gate = gate_rx.clone();
-                let served = served.clone();
-                async move {
-                    if served.fetch_add(1, Ordering::SeqCst) == 0 {
-                        while !*gate.borrow() {
-                            if gate.changed().await.is_err() {
-                                break;
-                            }
+        let (_, port, _) = spawn_mooncake_bootstrap_with(move |n| {
+            let mut gate = gate_rx.clone();
+            async move {
+                if n == 0 {
+                    while !*gate.borrow() {
+                        if gate.changed().await.is_err() {
+                            break;
                         }
                     }
-                    (
-                        axum::http::StatusCode::OK,
-                        r#"{"0": {"engine_id": "engine-0"}, "1": {"engine_id": "engine-1"}}"#
-                            .to_string(),
-                    )
                 }
-            }),
-        ))
+                (
+                    axum::http::StatusCode::OK,
+                    MOONCAKE_TWO_RANKS_REPLY.to_string(),
+                )
+            }
+        })
         .await;
-        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
         (port, gate_tx)
     }
 
@@ -4432,11 +4457,7 @@ mod tests {
         // looked up the 8998 bucket and missed the metadata registered under
         // its annotated port.
         let worker_url = spawn_mock_prefill_worker().await;
-        let mut bootstrap = spawn_mock_mooncake_bootstrap().await;
-        while bootstrap.1 == MOONCAKE_DEFAULT_BOOTSTRAP_PORT {
-            bootstrap = spawn_mock_mooncake_bootstrap().await;
-        }
-        let (bootstrap_url, bootstrap_port) = bootstrap;
+        let (bootstrap_url, bootstrap_port) = spawn_mock_mooncake_bootstrap_nondefault_port().await;
 
         let mut router = test_vllm_pd_router().await;
         router.runtime.kv_connector = KvConnector::Mooncake;
@@ -4488,11 +4509,8 @@ mod tests {
         // worker URL are produced independently; the port lookup normalizes
         // both to host:port before matching.
         let worker_url = spawn_mock_prefill_worker().await;
-        let mut bootstrap = spawn_mock_mooncake_bootstrap().await;
-        while bootstrap.1 == MOONCAKE_DEFAULT_BOOTSTRAP_PORT {
-            bootstrap = spawn_mock_mooncake_bootstrap().await;
-        }
-        let (_bootstrap_url, bootstrap_port) = bootstrap;
+        let (_bootstrap_url, bootstrap_port) =
+            spawn_mock_mooncake_bootstrap_nondefault_port().await;
 
         let mut router = test_vllm_pd_router().await;
         router.runtime.kv_connector = KvConnector::Mooncake;
@@ -4523,6 +4541,38 @@ mod tests {
                 "address '{address}' must resolve the registered port"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn mooncake_unpinned_discovered_candidate_falls_back_to_rank_zero_port() {
+        // Review follow-up: a candidate with no ZMQ dp_size and min_dp 1 is
+        // unpinned while the add path may have registered rank-pinned workers
+        // (base@0/base@1); the unpinned lookup must fall back to @0.
+        let worker_url = spawn_mock_prefill_worker_dp2().await;
+        let (bootstrap_port, _failing) = spawn_flippable_mooncake_bootstrap_dp2().await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.runtime.kv_connector = KvConnector::Mooncake;
+        router.runtime.intra_node_data_parallel_size = 1;
+        router
+            .add_prefill_server(worker_url.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+
+        let candidates = router
+            .runtime
+            .discovery_candidates(
+                vec![(worker_url.clone(), String::new(), None)],
+                ServiceType::Prefill,
+            )
+            .unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].dp_rank(), None);
+        let params = router
+            .runtime
+            .build_decode_kv_transfer_params(candidates[0].as_ref(), None, Some("xfer-1"), None)
+            .expect("unpinned candidate must resolve rank 0 metadata");
+        assert_eq!(params["remote_engine_id"], "engine-0");
     }
 
     #[tokio::test]

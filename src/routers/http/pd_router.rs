@@ -69,7 +69,7 @@ impl PdAdminAuth {
 
 /// A server that passed its fallible add checks but is not yet registered;
 /// publication makes it selectable for routing.
-pub(crate) struct PreparedServer {
+pub(super) struct PreparedServer {
     role: String,
     url: String,
     workers: Vec<Arc<dyn Worker>>,
@@ -566,7 +566,7 @@ impl PdRouterBase {
     /// Run a server's fallible add checks — health, DP discovery, duplicate
     /// detection — without registering anything, so callers can stage state
     /// between the checks and publication.
-    pub(crate) async fn prepare_server(
+    pub(super) async fn prepare_server(
         &self,
         url: &str,
         role: &str,
@@ -587,25 +587,22 @@ impl PdRouterBase {
         )
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
 
-        if workers
-            .iter()
-            .any(|worker| self.worker_registry.get_by_url(worker.url()).is_some())
-        {
+        let prepared = PreparedServer {
+            role: role.to_string(),
+            url: url.to_string(),
+            workers,
+        };
+        if self.already_published(&prepared) {
             return Err(PDRouterError::WorkerAlreadyExists {
                 url: url.to_string(),
             });
         }
-
-        Ok(PreparedServer {
-            role: role.to_string(),
-            url: url.to_string(),
-            workers,
-        })
+        Ok(prepared)
     }
 
     /// Register prepared workers and notify policies; the server becomes
     /// selectable only here.
-    pub(crate) fn publish_server(&self, prepared: PreparedServer) -> String {
+    pub(super) fn publish_server(&self, prepared: PreparedServer) -> String {
         info!(
             "Added {} server {} as {} worker(s)",
             prepared.role,
@@ -626,7 +623,7 @@ impl PdRouterBase {
     /// `prepare_server`'s duplicate check races concurrent publications, so
     /// the authoritative recheck must run under the publication lifecycle
     /// guard in the caller.
-    pub(crate) fn already_published(&self, prepared: &PreparedServer) -> bool {
+    pub(super) fn already_published(&self, prepared: &PreparedServer) -> bool {
         prepared
             .workers
             .iter()
@@ -635,13 +632,13 @@ impl PdRouterBase {
 
     /// Distinct (rank-stripped base URL, rank) targets of a prepared
     /// server's workers.
-    pub(crate) fn prepared_worker_targets(
+    pub(super) fn prepared_worker_targets(
         prepared: &PreparedServer,
     ) -> Vec<(String, Option<usize>)> {
         let mut targets: Vec<(String, Option<usize>)> = prepared
             .workers
             .iter()
-            .map(|worker| dp_utils::parse_worker_url(worker.url()))
+            .map(|worker| (worker.base_url().to_string(), worker.dp_rank()))
             .collect();
         targets.sort();
         targets.dedup();
@@ -650,11 +647,10 @@ impl PdRouterBase {
 
     /// DP ranks a prepared server's workers will serve: rank-pinned workers
     /// contribute their own rank, bare workers rank 0.
-    pub(crate) fn prepared_dp_ranks(prepared: &PreparedServer) -> Vec<usize> {
-        let mut ranks: Vec<usize> = prepared
-            .workers
+    pub(super) fn prepared_dp_ranks(prepared: &PreparedServer) -> Vec<usize> {
+        let mut ranks: Vec<usize> = Self::prepared_worker_targets(prepared)
             .iter()
-            .map(|worker| dp_utils::parse_worker_url(worker.url()).1.unwrap_or(0))
+            .map(|(_, rank)| rank.unwrap_or(0))
             .collect();
         ranks.sort_unstable();
         ranks.dedup();
