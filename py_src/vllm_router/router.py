@@ -86,9 +86,18 @@ class Router:
         kv_aware_session_affinity_ttl_secs: Idle TTL in seconds for kv_aware session
             affinity (1-31536000). None disables affinity. Default: None
         session_affinity: 'off' or 'hard'. 'hard' pins a session to the worker that
-            served it, in front of a stateless policy. Default: 'off'
+            served it, in front of a stateless policy. In P/D it sets both stage
+            pins. Default: 'off'
         session_affinity_ttl_secs: Idle seconds before a hard session pin is
             forgotten (1-31536000). Default: 7200
+        prefill_session_affinity: P/D prefill pin, 'off' or 'hard'. None inherits
+            session_affinity. Ignored with a warning outside P/D. Default: None
+        decode_session_affinity: P/D decode pin, 'off' or 'hard'. None inherits
+            session_affinity. Ignored with a warning outside P/D. Default: None
+        prefill_session_affinity_ttl_secs: Idle seconds for the P/D prefill pin
+            (1-31536000). None inherits session_affinity_ttl_secs. Default: None
+        decode_session_affinity_ttl_secs: Idle seconds for the P/D decode pin
+            (1-31536000). None inherits session_affinity_ttl_secs. Default: None
         prefix_preparation_timeout_ms: Milliseconds to wait for HTTP workers to
             prepare token IDs for cache_aware and kv_aware (1-60000). Default: 1000
         pd_kv_events: Static prefill KV sources as URL=ENDPOINT[,ENDPOINT...],
@@ -114,6 +123,7 @@ class Router:
         health_check_timeout_secs: Timeout in seconds for health check requests. Default: 5
         health_check_interval_secs: Interval in seconds between runtime health checks. Default: 60
         health_check_endpoint: Health check endpoint path. Default: '/health'
+        worker_canary_interval_secs: Idle worker generation probe interval. Default: 0 (disabled)
         enable_program_scheduling: Enable Program-level scheduling with verified exact counts and estimation fallback. Default: False
         program_scheduling_config_json: Optional JSON object overriding Program-level scheduling defaults.
             Requires enable_program_scheduling. Use {"token_count_mode":"estimated"}

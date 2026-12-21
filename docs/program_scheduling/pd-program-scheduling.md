@@ -14,7 +14,7 @@ Design: [RFC #376](https://github.com/vllm-project/router/issues/376). Implement
 | Warm remote KV reuse | A returning turn may read retained KV from the same D source (`WarmRemote`); every mismatch, expiry or read failure falls back to cold. | off (`pd.warm_remote=false`) |
 | Automatic Acting TTL | The Program keeps its logical seat across tool gaps; the TTL is fitted online or from a calibration table. | off (`pd.automatic_ttl=false`) |
 
-There is no second master switch: HTTP PD mode plus a `program_scheduling` block is the single source of truth. Without a Program identity, requests follow the native Router policy and the native request-level PD path.
+There is no second master switch: HTTP PD mode plus a `program_scheduling` block is the single source of truth. Without a Program identity, requests follow the native Router policy and the native request-level PD path. A request with a Program identity stays on Program scheduling and is never held by `--session-affinity`. Ordinary requests in the same process still use the session pin plus the stage policy.
 
 What this feature does **not** claim:
 

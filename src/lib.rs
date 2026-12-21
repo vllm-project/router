@@ -26,6 +26,7 @@ pub mod tokenizer;
 pub mod tree;
 pub mod wasm_middleware;
 use crate::metrics::PrometheusConfig;
+use crate::server::PdPrefillBypassConfig;
 
 #[pyclass(eq)]
 #[derive(Clone, PartialEq, Debug)]
@@ -54,7 +55,12 @@ struct Router {
     kv_aware_session_affinity_ttl_secs: Option<u64>,
     session_affinity: config::SessionAffinityMode,
     session_affinity_ttl_secs: u64,
+    prefill_session_affinity: Option<config::SessionAffinityMode>,
+    decode_session_affinity: Option<config::SessionAffinityMode>,
+    prefill_session_affinity_ttl_secs: Option<u64>,
+    decode_session_affinity_ttl_secs: Option<u64>,
     prefix_preparation_timeout_ms: u64,
+    pd_prefill_bypass: PdPrefillBypassConfig,
     pd_kv_events: Vec<String>,
     kv_event_source: Vec<String>,
     kv_event_replay_source: Vec<String>,
@@ -122,6 +128,7 @@ struct Router {
     health_check_timeout_secs: u64,
     health_check_interval_secs: u64,
     health_check_endpoint: String,
+    worker_canary_interval_secs: u64,
     // IGW (Inference Gateway) configuration
     enable_igw: bool,
     queue_size: usize,
@@ -290,10 +297,10 @@ impl Router {
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
             session_affinity: self.session_affinity,
             session_affinity_ttl_secs: self.session_affinity_ttl_secs,
-            prefill_session_affinity: None,
-            decode_session_affinity: None,
-            prefill_session_affinity_ttl_secs: None,
-            decode_session_affinity_ttl_secs: None,
+            prefill_session_affinity: self.prefill_session_affinity,
+            decode_session_affinity: self.decode_session_affinity,
+            prefill_session_affinity_ttl_secs: self.prefill_session_affinity_ttl_secs,
+            decode_session_affinity_ttl_secs: self.decode_session_affinity_ttl_secs,
             prefix_preparation_timeout_ms: self.prefix_preparation_timeout_ms,
             health_check: config::HealthCheckConfig {
                 failure_threshold: self.health_failure_threshold,
@@ -428,7 +435,16 @@ impl Router {
         prefix_preparation_timeout_ms = 1000,
         listen_backlog = server::DEFAULT_LISTEN_BACKLOG,
         mooncake_store_events = None,
-        sse_forward_stall_timeout_secs = config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS
+        sse_forward_stall_timeout_secs = config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
+        worker_canary_interval_secs = 0,
+        pd_bypass_d_max_tokens = 2048,
+        pd_bypass_d_max_ratio = 0.7,
+        pd_bypass_policy = None,
+        pd_bypass_p_busy_ratio = None,
+        prefill_session_affinity = None,
+        decode_session_affinity = None,
+        prefill_session_affinity_ttl_secs = None,
+        decode_session_affinity_ttl_secs = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -516,16 +532,30 @@ impl Router {
         listen_backlog: u32,
         mooncake_store_events: Option<String>,
         sse_forward_stall_timeout_secs: u64,
+        worker_canary_interval_secs: u64,
+        pd_bypass_d_max_tokens: Option<usize>,
+        pd_bypass_d_max_ratio: f64,
+        pd_bypass_policy: Option<&str>,
+        pd_bypass_p_busy_ratio: Option<f64>,
+        prefill_session_affinity: Option<String>,
+        decode_session_affinity: Option<String>,
+        prefill_session_affinity_ttl_secs: Option<u64>,
+        decode_session_affinity_ttl_secs: Option<u64>,
     ) -> PyResult<Self> {
-        let session_affinity = match session_affinity.as_str() {
-            "off" => config::SessionAffinityMode::Off,
-            "hard" => config::SessionAffinityMode::Hard,
-            other => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "session_affinity must be 'off' or 'hard', got {other:?}"
-                )))
-            }
+        let parse_session_affinity = |field: &str, value: &str| match value {
+            "off" => Ok(config::SessionAffinityMode::Off),
+            "hard" => Ok(config::SessionAffinityMode::Hard),
+            other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{field} must be 'off' or 'hard', got {other:?}"
+            ))),
         };
+        let session_affinity = parse_session_affinity("session_affinity", &session_affinity)?;
+        let prefill_session_affinity = prefill_session_affinity
+            .map(|value| parse_session_affinity("prefill_session_affinity", &value))
+            .transpose()?;
+        let decode_session_affinity = decode_session_affinity
+            .map(|value| parse_session_affinity("decode_session_affinity", &value))
+            .transpose()?;
         if wasm_middleware_sha256
             .as_deref()
             .map(str::trim)
@@ -553,7 +583,21 @@ impl Router {
             kv_aware_session_affinity_ttl_secs,
             session_affinity,
             session_affinity_ttl_secs,
+            prefill_session_affinity,
+            decode_session_affinity,
+            prefill_session_affinity_ttl_secs,
+            decode_session_affinity_ttl_secs,
             prefix_preparation_timeout_ms,
+            pd_prefill_bypass: PdPrefillBypassConfig {
+                max_tokens: pd_bypass_d_max_tokens
+                    .unwrap_or(PdPrefillBypassConfig::default().max_tokens),
+                max_ratio: pd_bypass_d_max_ratio,
+                policy: pd_bypass_policy
+                    .map(|policy| clap::ValueEnum::from_str(policy, false))
+                    .transpose()
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?,
+                p_busy_token_ratio: pd_bypass_p_busy_ratio,
+            },
             pd_kv_events,
             kv_event_source,
             kv_event_replay_source,
@@ -618,6 +662,7 @@ impl Router {
             health_check_timeout_secs,
             health_check_interval_secs,
             health_check_endpoint,
+            worker_canary_interval_secs,
             enable_igw,
             queue_size,
             queue_timeout_secs,
@@ -676,7 +721,7 @@ impl Router {
 
         // Block on the async startup function
         runtime.block_on(async move {
-            server::startup(server::ServerConfig {
+            let config = server::ServerConfig {
                 host: self.host.clone(),
                 port: self.port,
                 router_config,
@@ -700,9 +745,11 @@ impl Router {
                 } else {
                     None
                 },
-            })
-            .await
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+            };
+            let interval = std::time::Duration::from_secs(self.worker_canary_interval_secs);
+            server::startup_with_prefill_bypass(config, interval, self.pd_prefill_bypass)
+                .await
+                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
         })
     }
 }

@@ -109,7 +109,8 @@ normal placement applies. The child has its own pin and never refreshes the
 parent's idle timer.
 
 Native vLLM P/D admission checks the hint independently for each stage
-with static HTTP or gRPC worker pools.
+with static HTTP or gRPC pools and registered discovery workers.
+A replacement registration at the same address does not inherit an old pin.
 Program-scheduled chat and completion requests bypass native admission and
 neither read nor create these stage pins. Use
 `--prefill-session-affinity hard --prefill-policy least_load` for prefill and
@@ -121,11 +122,6 @@ Decode worker at admission. This keeps an in-flight request from recreating
 a pin after `/finish_session`. Without a session key, the policy can still
 defer its decision until Prefill completes.
 
-vLLM ZMQ discovery rejects hard session pins on either stage at startup.
-If you previously used `--session-affinity hard` with discovery, remove it
-or set `--decode-session-affinity off` to override the inherited decode pin.
-Use static workers for hard pins or `sticky_least_loaded` for policy-level affinity with discovery.
-
 | Option | Rust value | Rust default | Python value | Python default | Description |
 | --- | --- | --- | --- | --- | --- |
 | `--policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load, rendezvous_hash` | `cache_aware` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load` | `cache_aware` | Request-level routing policy; also the fallback for both PD stages. |
@@ -136,12 +132,12 @@ Use static workers for hard pins or `sticky_least_loaded` for policy-level affin
 | `--kv-penalty-external` | `f64` | `0.6` | `float` | `0.6` | Transfer credit for an authorized external KV source. Worker events alone cannot establish shared-pool residency. |
 | `--kv-penalty-disk` | `f64` | `0.3` | `float` | `0.3` | Disk-tier KV transfer credit for kv_aware. |
 | `--kv-aware-session-affinity-ttl-secs` | `u64` | `unset` | `integer` | `unset` | Idle affinity TTL in seconds (1–31536000); unset disables affinity. In PD mode, applies only to decode. |
-| `--session-affinity` | `off, hard` | `off` | `off, hard` | `off` | Hard pin in front of a stateless policy. `off` leaves current launch lines unchanged. OpenAI mode logs a warning and leaves the regular pin off. On P/D, decode inherits this unless `--decode-session-affinity` is set. |
-| `--session-affinity-ttl-secs` | `u64` | `7200` | `integer` | `7200` | Idle seconds before a hard session pin is forgotten. Must be 1–31536000 for global hard pins or any hard stage inheriting this TTL. |
-| `--prefill-session-affinity` | `off, hard` | `unset` | — | — | Prefill session pin. Unset is off and never inherits `--session-affinity`. |
-| `--decode-session-affinity` | `off, hard` | `unset` | — | — | Decode session pin. Unset inherits `--session-affinity`. |
-| `--prefill-session-affinity-ttl-secs` | `u64` | `unset` | — | — | Idle seconds for the prefill pin (1–31536000). Unset inherits `--session-affinity-ttl-secs`. |
-| `--decode-session-affinity-ttl-secs` | `u64` | `unset` | — | — | Idle seconds for the decode pin (1–31536000). Unset inherits `--session-affinity-ttl-secs`. |
+| `--session-affinity` | `off, hard` | `off` | `off, hard` | `off` | Hard pin in front of a stateless policy. `off` leaves current launch lines unchanged. A request with no session id is placed by the policy and does not create a pin. `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and `rendezvous_hash` keep their own placement and log a warning. OpenAI mode logs a warning and leaves the pin off. On P/D it sets both the prefill and the decode pin, and a stage flag overrides one stage. A `cache_aware` sticky hit records that prompt and does not rerank. A decode sticky hit increments `vllm_router_pd_affinity_decisions_total{stage="decode",outcome="sticky_hit"}`. Program-scheduled turns and encoder requests are never pinned. |
+| `--session-affinity-ttl-secs` | `u64` | `7200` | `integer` | `7200` | Idle seconds before a hard session pin is forgotten. Must be 1–31536000 with `--session-affinity hard`; ignored while `off`. |
+| `--prefill-session-affinity` | `off, hard` | `unset` | `off, hard` | `unset` | P/D prefill session pin; unset inherits `--session-affinity`. Ignored with a warning without `--vllm-pd-disaggregation`. |
+| `--decode-session-affinity` | `off, hard` | `unset` | `off, hard` | `unset` | P/D decode session pin; unset inherits `--session-affinity`. Ignored with a warning without `--vllm-pd-disaggregation`. |
+| `--prefill-session-affinity-ttl-secs` | `u64` | `unset` | `integer` | `unset` | Idle seconds for the P/D prefill pin (1–31536000); unset inherits `--session-affinity-ttl-secs`. Ignored with a warning while that pin is off. |
+| `--decode-session-affinity-ttl-secs` | `u64` | `unset` | `integer` | `unset` | Idle seconds for the P/D decode pin (1–31536000); unset inherits `--session-affinity-ttl-secs`. Ignored with a warning while that pin is off. |
 | `--prefix-preparation-timeout-ms` | `u64` | `1000` | `integer` | `1000` | Deadline in milliseconds (1–60000) shared by one request's candidate HTTP workers to prepare token IDs through `/render` or `/tokenize`, used by `cache_aware` and `kv_aware`. A worker that has not answered by then has no prepared tokens for that request. |
 | `--cache-threshold` | `f32` | `0.3` | `float` | `0.3` | Cache-match threshold from 0.0 to 1.0 for cache-aware routing. |
 | `--balance-abs-threshold` | `usize` | `64` | `integer` | `64` | Cache-aware load balancing absolute threshold; used together with the relative threshold. |
@@ -174,6 +170,10 @@ PD stage using an explicit power-of-two policy needs two workers for that stage.
 | `--kv-connector` | `nixl, mooncake, mooncake-v2, moriio` | `nixl` | `nixl, mooncake, mooncake-v2, moriio` | `nixl` | PD KV transfer connector: NIXL, Mooncake or MoRI-IO. MoRI-IO requires vLLM ZMQ discovery. Use `mooncake-v2` with vLLM-Ascend `MooncakeConnectorV2` in pull mode. |
 | `--pd-kv-events` | `string (repeatable)` | `[]` | `string (repeatable)` | `[]` | Static prefill or decode KV publishers as URL=ENDPOINT[,ENDPOINT...]; a source belongs to a stage whose policy is kv_aware. Endpoints follow DP-rank order; block size is 16. |
 | `--pd-pair` | `string (repeatable)` | `[]` | `string (repeatable)` | `[]` | Restrict a mixed P/D pool to transfer-compatible pairs as `PREFILL=DECODE[,DECODE...]`. |
+| `--pd-bypass-policy` | `PdPrefillBypassPolicy` | unset | `short_suffix, busy_prefill, short_suffix_or_busy_prefill` | unset | [Prefill bypass](load_balancing/kv_aware.md#prefill-bypass) is off by default. Both CLIs accept all three policies. |
+| `--pd-bypass-d-max-tokens` | `usize` | `2048` | `integer` | `2048` | D must have a cached prefix and fewer uncached tokens than this limit (minimum `2`). |
+| `--pd-bypass-d-max-ratio` | `f64` | `0.7` | `float` | `0.7` | D must compute less than this fraction of the prompt for `short_suffix`. Range `(0, 1]`. |
+| `--pd-bypass-p-busy-ratio` | `f64` | unset | `float` | unset | P is busy above this fraction of its batch token budget. Required for `busy_prefill` and `short_suffix_or_busy_prefill`. |
 
 PD workers can come from static URLs, vLLM ZMQ discovery, or Kubernetes
 discovery. When `--api-key` is set, initial and periodic HTTP health probes
@@ -271,6 +271,7 @@ The bootstrap port annotation is fixed to `vllm.ai/bootstrap-port`.
 | `--health-check-timeout-secs` | `u64` | `5` | `integer` | `5` | Health check request timeout in seconds. |
 | `--health-check-interval-secs` | `u64` | `60` | `integer` | `60` | Seconds between runtime health checks. |
 | `--health-check-endpoint` | `string` | `/health` | `string` | `/health` | Worker health endpoint path. |
+| `--worker-canary-interval-secs` | `u64` | `0` | `integer` | `0` | Idle worker generation check interval, or 0 to disable. See [worker canary](worker_canary.md). |
 
 ## Logging and metrics
 
@@ -309,10 +310,10 @@ has tracing support.
 | `--api-key` | `string` | `unset` | `string` | `unset` | Authorization key for the router's own requests to workers, including HTTP health checks. |
 | `--api-key-validation-urls` | `string [0..] (repeatable)` | `[]` | — | — | Validation URLs; an empty list falls back to comma-separated `API_KEY_VALIDATION_URLS` from the environment or `.env`. |
 
-The key is the bearer token the router sends on its own requests to HTTP
-workers, including health checks; clients authenticate to the router
-separately with `--api-key-validation-urls`. It is not sent yet on
-`/flush_cache`, `/get_load`, gRPC requests, or `--enable-igw` health checks.
+When `--api-key` is set, the router sends it as a Bearer token on its own HTTP
+requests to workers, including health checks, cache flushes, and load queries.
+For P/D, flush and load probes send it only to workers configured at startup.
+Clients authenticate to the router separately with `--api-key-validation-urls`.
 
 The startup wait and `add_worker` always probe `/health`, regardless of
 `--health-check-endpoint`.

@@ -117,6 +117,18 @@ class RouterArgs:
     mooncake_store_events: Optional[str] = None
     # Maximum wait for a frame to enter the Rust router's downstream SSE queue.
     sse_forward_stall_timeout_secs: int = 120
+    # Idle worker generation probe interval; appended last to preserve positional slots.
+    worker_canary_interval_secs: int = 0
+    pd_bypass_d_max_tokens: Optional[int] = 2048
+    pd_bypass_d_max_ratio: float = 0.7
+    pd_bypass_policy: Optional[str] = None
+    pd_bypass_p_busy_ratio: Optional[float] = None
+    # P/D stage pins. Unset inherits session_affinity and its TTL.
+    # Appended for the same positional-binding reason as above.
+    prefill_session_affinity: Optional[str] = None
+    decode_session_affinity: Optional[str] = None
+    prefill_session_affinity_ttl_secs: Optional[int] = None
+    decode_session_affinity_ttl_secs: Optional[int] = None
 
     @staticmethod
     def add_cli_args(
@@ -249,6 +261,28 @@ class RouterArgs:
             help="Disk-tier KV transfer credit for kv_aware (0.0-1.0)",
         )
         parser.add_argument(
+            f"--{prefix}pd-bypass-d-max-tokens",
+            type=int,
+            default=RouterArgs.pd_bypass_d_max_tokens,
+            help="Exclusive D-side uncached token limit (minimum 2). Requires a cached prefix.",
+        )
+        parser.add_argument(
+            f"--{prefix}pd-bypass-d-max-ratio",
+            type=float,
+            default=RouterArgs.pd_bypass_d_max_ratio,
+            help="D-side uncached prompt fraction limit for short-suffix checks (exclusive)",
+        )
+        parser.add_argument(
+            f"--{prefix}pd-bypass-policy",
+            choices=("short_suffix", "busy_prefill", "short_suffix_or_busy_prefill"),
+            help="Router bypass policy. Unset leaves bypass off.",
+        )
+        parser.add_argument(
+            f"--{prefix}pd-bypass-p-busy-ratio",
+            type=float,
+            help="P batch-budget ratio required by busy_prefill and short_suffix_or_busy_prefill.",
+        )
+        parser.add_argument(
             f"--{prefix}kv-aware-session-affinity-ttl-secs",
             type=int,
             default=RouterArgs.kv_aware_session_affinity_ttl_secs,
@@ -265,7 +299,8 @@ class RouterArgs:
             help="Pin a session to the worker that served it. 'off' leaves "
             "current launch lines unchanged. 'hard' never moves a pin because "
             "of load. kv_aware, sticky_least_loaded, consistent_hash, and "
-            "rendezvous_hash keep their own placement.",
+            "rendezvous_hash keep their own placement. In P/D it sets both the "
+            "prefill and the decode pin; a stage flag overrides one stage.",
         )
         parser.add_argument(
             f"--{prefix}session-affinity-ttl-secs",
@@ -273,6 +308,22 @@ class RouterArgs:
             default=RouterArgs.session_affinity_ttl_secs,
             help="Idle seconds before a hard session pin is forgotten (1-31536000).",
         )
+        for stage in ("prefill", "decode"):
+            parser.add_argument(
+                f"--{prefix}{stage}-session-affinity",
+                type=str,
+                default=None,
+                choices=["off", "hard"],
+                help=f"P/D {stage} session pin. Unset inherits --session-affinity. "
+                "Ignored with a warning without --vllm-pd-disaggregation.",
+            )
+            parser.add_argument(
+                f"--{prefix}{stage}-session-affinity-ttl-secs",
+                type=int,
+                default=None,
+                help=f"Idle seconds for the P/D {stage} pin (1-31536000). Unset "
+                "inherits --session-affinity-ttl-secs.",
+            )
         parser.add_argument(
             f"--{prefix}prefix-preparation-timeout-ms",
             type=int,
@@ -657,6 +708,12 @@ class RouterArgs:
             help="Health check endpoint path",
         )
         parser.add_argument(
+            f"--{prefix}worker-canary-interval-secs",
+            type=int,
+            default=RouterArgs.worker_canary_interval_secs,
+            help="Probe idle standalone HTTP workers every N seconds (0 disables canaries)",
+        )
+        parser.add_argument(
             f"--{prefix}max-concurrent-requests",
             type=int,
             default=RouterArgs.max_concurrent_requests,
@@ -733,6 +790,18 @@ class RouterArgs:
         return cls(**args_dict)
 
     def _validate_router_args(self):
+        if self.pd_bypass_policy is not None:
+            limit = self.pd_bypass_d_max_tokens
+            if limit is not None and limit < 2:
+                raise ValueError("--pd-bypass-d-max-tokens must be at least 2")
+            if not 0 < self.pd_bypass_d_max_ratio <= 1:
+                raise ValueError("--pd-bypass-d-max-ratio must be in (0, 1]")
+            ratio = self.pd_bypass_p_busy_ratio
+            if ratio is None and self.pd_bypass_policy != "short_suffix":
+                raise ValueError("Load-based bypass requires --pd-bypass-p-busy-ratio")
+            if ratio is not None and not 0 <= ratio < float("inf"):
+                raise ValueError("--pd-bypass-p-busy-ratio must be finite and >= 0")
+
         if not 1 <= self.listen_backlog <= 2**31 - 1:
             raise ValueError("listen_backlog must be between 1 and 2147483647")
         if self.sse_forward_stall_timeout_secs <= 0:
@@ -748,6 +817,13 @@ class RouterArgs:
             1 <= self.session_affinity_ttl_secs <= 31_536_000
         ):
             raise ValueError("session_affinity_ttl_secs must be between 1 and 31536000")
+        for field in (
+            "prefill_session_affinity_ttl_secs",
+            "decode_session_affinity_ttl_secs",
+        ):
+            ttl = getattr(self, field)
+            if ttl is not None and not 1 <= ttl <= 31_536_000:
+                raise ValueError(f"{field} must be between 1 and 31536000")
 
         if not 1 <= self.prefix_preparation_timeout_ms <= 60_000:
             raise ValueError(

@@ -47,6 +47,13 @@ class TestListenBacklogArg:
         backlog = names.index("listen_backlog")
         assert backlog > names.index("max_concurrent_requests")
         assert backlog > names.index("prefix_preparation_timeout_ms")
+        assert (
+            names.index("pd_bypass_d_max_tokens")
+            > names.index("worker_canary_interval_secs")
+            > names.index("sse_forward_stall_timeout_secs")
+            > names.index("mooncake_store_events")
+            > backlog
+        )
 
     @pytest.mark.parametrize("value", [0, -1, 2**31])
     def test_rejects_out_of_range_backlog(self, value):
@@ -79,6 +86,9 @@ class TestKvLauncherArgs:
         args = parse_router_args([])
         assert args.kv_aware_session_affinity_ttl_secs is None
         assert args.pd_kv_events == []
+        assert args.pd_bypass_policy is None
+        assert args.pd_bypass_d_max_tokens == 2048
+        assert args.pd_bypass_d_max_ratio == 0.7
         args.pd_kv_events.append("http://p:8000=tcp://p:5557")
         assert RouterArgs().pd_kv_events == []
 
@@ -101,11 +111,15 @@ class TestKvLauncherArgs:
                 sources[0],
                 f"--{prefix}pd-kv-events",
                 sources[1],
+                f"--{prefix}pd-bypass-policy=busy_prefill",
+                f"--{prefix}pd-bypass-p-busy-ratio=0.8",
             ]
         )
         args = RouterArgs.from_cli_args(namespace, use_router_prefix=use_prefix)
         assert args.kv_aware_session_affinity_ttl_secs == 1800
         assert args.pd_kv_events == sources
+        assert args.pd_bypass_policy == "busy_prefill"
+        assert args.pd_bypass_p_busy_ratio == 0.8
 
     def test_native_constructor_forwarding(self):
         sources = ["http://p:8000=tcp://p:5557,tcp://p:5559"]
@@ -116,6 +130,10 @@ class TestKvLauncherArgs:
             decode_urls=["http://d:8000"],
             kv_aware_session_affinity_ttl_secs=1800,
             pd_kv_events=sources,
+            pd_bypass_policy="short_suffix_or_busy_prefill",
+            pd_bypass_p_busy_ratio=0.8,
+            pd_bypass_d_max_tokens=512,
+            pd_bypass_d_max_ratio=0.25,
         )
         with patch("vllm_router.router._Router") as native_router:
             router = Router.from_args(args)
@@ -123,8 +141,30 @@ class TestKvLauncherArgs:
         kwargs = native_router.call_args.kwargs
         assert kwargs["kv_aware_session_affinity_ttl_secs"] == 1800
         assert kwargs["pd_kv_events"] == sources
+        assert kwargs["pd_bypass_policy"] == "short_suffix_or_busy_prefill"
+        assert kwargs["pd_bypass_p_busy_ratio"] == 0.8
+        assert kwargs["pd_bypass_d_max_tokens"] == 512
+        assert kwargs["pd_bypass_d_max_ratio"] == 0.25
         assert kwargs["policy"] == policy_from_str("kv_aware")
         assert router._router is native_router.return_value
+
+
+@pytest.mark.parametrize("use_prefix", [False, True])
+def test_worker_canary_launcher_args(use_prefix):
+    parser = argparse.ArgumentParser()
+    RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+    assert (
+        RouterArgs.from_cli_args(
+            parser.parse_args([]), use_router_prefix=use_prefix
+        ).worker_canary_interval_secs
+        == 0
+    )
+    prefix = "router-" if use_prefix else ""
+    namespace = parser.parse_args([f"--{prefix}worker-canary-interval-secs", "7"])
+    args = RouterArgs.from_cli_args(namespace, use_router_prefix=use_prefix)
+    with patch("vllm_router.router._Router") as native_router:
+        Router.from_args(args)
+    assert native_router.call_args.kwargs["worker_canary_interval_secs"] == 7
 
 
 class TestSessionAffinityArgs:
@@ -156,6 +196,99 @@ class TestSessionAffinityArgs:
         assert kwargs["session_affinity"] == "hard"
         assert kwargs["session_affinity_ttl_secs"] == 600
 
+    def test_stage_pins_default_to_inherit(self):
+        args = parse_router_args([])
+        assert args.prefill_session_affinity is None
+        assert args.decode_session_affinity is None
+        assert args.prefill_session_affinity_ttl_secs is None
+        assert args.decode_session_affinity_ttl_secs is None
+
+    @pytest.mark.parametrize("use_prefix", [False, True])
+    def test_stage_options_reach_the_native_router(self, use_prefix):
+        prefix = "router-" if use_prefix else ""
+        parser = argparse.ArgumentParser()
+        RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+        namespace = parser.parse_args(
+            [
+                f"--{prefix}vllm-pd-disaggregation",
+                f"--{prefix}prefill",
+                "http://p:8000",
+                f"--{prefix}decode",
+                "http://d:8000",
+                f"--{prefix}policy",
+                "round_robin",
+                f"--{prefix}prefill-session-affinity",
+                "hard",
+                f"--{prefix}prefill-session-affinity-ttl-secs",
+                "300",
+                f"--{prefix}decode-session-affinity",
+                "off",
+                f"--{prefix}decode-session-affinity-ttl-secs",
+                "900",
+            ]
+        )
+        args = RouterArgs.from_cli_args(namespace, use_router_prefix=use_prefix)
+        args._validate_router_args()
+        with patch("vllm_router.router._Router") as native_router:
+            Router.from_args(args)
+        kwargs = native_router.call_args.kwargs
+        assert kwargs["prefill_session_affinity"] == "hard"
+        assert kwargs["prefill_session_affinity_ttl_secs"] == 300
+        assert kwargs["decode_session_affinity"] == "off"
+        assert kwargs["decode_session_affinity_ttl_secs"] == 900
+
+    def test_stage_fields_are_appended_for_positional_callers(self):
+        import dataclasses
+
+        names = [field.name for field in dataclasses.fields(RouterArgs)]
+        last_existing = names.index("pd_bypass_p_busy_ratio")
+        for name in (
+            "prefill_session_affinity",
+            "decode_session_affinity",
+            "prefill_session_affinity_ttl_secs",
+            "decode_session_affinity_ttl_secs",
+        ):
+            assert names.index(name) > last_existing, name
+
+    @pytest.mark.parametrize("stage", ["prefill", "decode"])
+    def test_unknown_stage_mode_is_rejected(self, stage):
+        with pytest.raises(SystemExit):
+            parse_router_args([f"--{stage}-session-affinity", "soft"])
+
+    @pytest.mark.parametrize("stage", ["prefill", "decode"])
+    @pytest.mark.parametrize("ttl", [0, 31_536_001])
+    def test_stage_ttl_is_bounded(self, stage, ttl):
+        field = f"{stage}_session_affinity_ttl_secs"
+        with pytest.raises(ValueError, match=field):
+            RouterArgs(**{field: ttl})._validate_router_args()
+
+    def test_stage_mode_reaches_native_config(self):
+        # A subprocess times out if losing the option lets the server start.
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from vllm_router_rs import Router\n"
+                "Router([], vllm_pd_disaggregation=True, "
+                "prefill_urls=[('http://p:8000', None)], decode_urls=['http://d:8000'], "
+                "session_affinity_ttl_secs=0, prefill_session_affinity='hard').start()",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert result.returncode != 0
+        assert "Configuration validation failed" in result.stderr
+        assert "prefill_session_affinity_ttl_secs" in result.stderr
+
+    def test_native_router_parses_stage_modes(self):
+        from vllm_router_rs import Router as NativeRouter
+
+        NativeRouter([], prefill_session_affinity="hard", decode_session_affinity="off")
+        with pytest.raises(ValueError, match="decode_session_affinity"):
+            NativeRouter([], decode_session_affinity="soft")
+
     def test_pd_kv_events_keeps_its_positional_slot(self):
         """A list in the historical pd_kv_events position must not land on session_affinity.
 
@@ -173,6 +306,23 @@ class TestSessionAffinityArgs:
         assert names.index("session_affinity_ttl_secs") > events_at
         # New options are appended, so existing positional callers keep working.
         assert names.index("listen_backlog") > events_at
+        assert (
+            names.index("worker_canary_interval_secs")
+            > names.index("sse_forward_stall_timeout_secs")
+            > names.index("mooncake_store_events")
+            > names.index("listen_backlog")
+        )
+        canary_at = names.index("worker_canary_interval_secs")
+        assert names[canary_at + 1 :] == [
+            "pd_bypass_d_max_tokens",
+            "pd_bypass_d_max_ratio",
+            "pd_bypass_policy",
+            "pd_bypass_p_busy_ratio",
+            "prefill_session_affinity",
+            "decode_session_affinity",
+            "prefill_session_affinity_ttl_secs",
+            "decode_session_affinity_ttl_secs",
+        ]
 
         from vllm_router_rs import PolicyType
 

@@ -114,21 +114,26 @@ pub struct RouterConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_aware_session_affinity_ttl_secs: Option<u64>,
     /// Hard pin in front of a stateless `--policy`. Off leaves current launch lines unchanged.
+    /// In P/D it is the default for both stage pins.
     #[serde(default)]
     pub session_affinity: SessionAffinityMode,
     /// Idle seconds for [`SessionAffinityMode::Hard`]. Ignored while the mode is off.
     #[serde(default = "default_session_affinity_ttl_secs")]
     pub session_affinity_ttl_secs: u64,
-    /// Prefill session pin. Unset is off and never inherits [`Self::session_affinity`].
+    /// P/D prefill session pin. Unset inherits [`Self::session_affinity`].
+    /// Ignored with a warning outside P/D.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill_session_affinity: Option<SessionAffinityMode>,
-    /// Decode session pin. Unset inherits [`Self::session_affinity`].
+    /// P/D decode session pin. Unset inherits [`Self::session_affinity`].
+    /// Ignored with a warning outside P/D.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_session_affinity: Option<SessionAffinityMode>,
-    /// Idle seconds for the prefill pin. Unset inherits [`Self::session_affinity_ttl_secs`].
+    /// Idle seconds for the P/D prefill pin. Unset inherits
+    /// [`Self::session_affinity_ttl_secs`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill_session_affinity_ttl_secs: Option<u64>,
-    /// Idle seconds for the decode pin. Unset inherits [`Self::session_affinity_ttl_secs`].
+    /// Idle seconds for the P/D decode pin. Unset inherits
+    /// [`Self::session_affinity_ttl_secs`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_session_affinity_ttl_secs: Option<u64>,
     /// Deadline, in milliseconds (1-60000), shared by one request's candidate

@@ -45,24 +45,28 @@ impl ConfigValidator {
             config.session_affinity_ttl_secs,
             "session_affinity_ttl_secs",
         )?;
-        require_pin_ttl(
-            config
-                .prefill_session_affinity
-                .unwrap_or(SessionAffinityMode::Off),
-            config
-                .prefill_session_affinity_ttl_secs
-                .unwrap_or(config.session_affinity_ttl_secs),
-            "prefill_session_affinity_ttl_secs",
-        )?;
-        require_pin_ttl(
-            config
-                .decode_session_affinity
-                .unwrap_or(config.session_affinity),
-            config
-                .decode_session_affinity_ttl_secs
-                .unwrap_or(config.session_affinity_ttl_secs),
-            "decode_session_affinity_ttl_secs",
-        )?;
+        // Stage pins exist only in P/D. Elsewhere the server warns and
+        // ignores the stage flags, so they have nothing to validate.
+        if config.mode.is_pd_mode() {
+            require_pin_ttl(
+                config
+                    .prefill_session_affinity
+                    .unwrap_or(config.session_affinity),
+                config
+                    .prefill_session_affinity_ttl_secs
+                    .unwrap_or(config.session_affinity_ttl_secs),
+                "prefill_session_affinity_ttl_secs",
+            )?;
+            require_pin_ttl(
+                config
+                    .decode_session_affinity
+                    .unwrap_or(config.session_affinity),
+                config
+                    .decode_session_affinity_ttl_secs
+                    .unwrap_or(config.session_affinity_ttl_secs),
+                "decode_session_affinity_ttl_secs",
+            )?;
+        }
         if !(1..=60_000).contains(&config.prefix_preparation_timeout_ms) {
             return Err(ConfigError::InvalidValue {
                 field: "prefix_preparation_timeout_ms".to_string(),
@@ -1091,16 +1095,48 @@ mod tests {
         config.session_affinity = SessionAffinityMode::Off;
         config.session_affinity_ttl_secs = 0;
         assert!(ConfigValidator::validate(&config).is_ok());
+        // Outside P/D the stage flags are ignored, so they are not checked.
+        config.prefill_session_affinity = Some(SessionAffinityMode::Hard);
+        config.decode_session_affinity = Some(SessionAffinityMode::Hard);
+        assert!(ConfigValidator::validate(&config).is_ok());
+    }
+
+    #[test]
+    fn stage_session_affinity_ttl_inherits_and_is_bounded() {
+        let mut config = RouterConfig::new(
+            RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![("http://prefill:8000".to_string(), None)],
+                decode_urls: vec!["http://decode:8000".to_string()],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            PolicyConfig::Random,
+        );
+        config.session_affinity_ttl_secs = 0;
+        assert!(ConfigValidator::validate(&config).is_ok());
+
         config.prefill_session_affinity = Some(SessionAffinityMode::Hard);
         assert!(ConfigValidator::validate(&config).is_err());
         config.prefill_session_affinity_ttl_secs = Some(60);
         assert!(ConfigValidator::validate(&config).is_ok());
-        config.decode_session_affinity = Some(SessionAffinityMode::Off);
-        config.decode_session_affinity_ttl_secs = Some(0);
+        config.decode_session_affinity = Some(SessionAffinityMode::Hard);
+        assert!(ConfigValidator::validate(&config).is_err());
+        config.decode_session_affinity_ttl_secs = Some(60);
         assert!(ConfigValidator::validate(&config).is_ok());
-        config.session_affinity = SessionAffinityMode::Hard;
-        config.session_affinity_ttl_secs = 7200;
+        config.prefill_session_affinity = None;
         config.decode_session_affinity = None;
+        config.prefill_session_affinity_ttl_secs = None;
+        config.decode_session_affinity_ttl_secs = None;
+
+        // Both stages inherit `session_affinity` and its TTL.
+        config.session_affinity = SessionAffinityMode::Hard;
+        assert!(ConfigValidator::validate(&config).is_err());
+        config.session_affinity_ttl_secs = 7200;
+        assert!(ConfigValidator::validate(&config).is_ok());
+        config.prefill_session_affinity_ttl_secs = Some(0);
+        assert!(ConfigValidator::validate(&config).is_err());
+        config.prefill_session_affinity_ttl_secs = None;
         config.decode_session_affinity_ttl_secs = Some(0);
         assert!(ConfigValidator::validate(&config).is_err());
     }

@@ -11,7 +11,7 @@ use vllm_router_rs::config::{
     ProgramSchedulingConfig, RetryConfig, RouterConfig, RoutingMode, TraceConfig,
 };
 use vllm_router_rs::metrics::PrometheusConfig;
-use vllm_router_rs::server::{self, ServerConfig};
+use vllm_router_rs::server::{self, PdPrefillBypassConfig, PdPrefillBypassPolicy, ServerConfig};
 use vllm_router_rs::service_discovery::ServiceDiscoveryConfig;
 
 type PrefillArgs = (String, Option<u16>);
@@ -216,7 +216,8 @@ struct CliArgs {
     /// Pin a session to the worker that served it. `off` leaves every current
     /// launch line unchanged. `hard` never moves a pin because of load.
     /// `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and
-    /// `rendezvous_hash` keep their own placement.
+    /// `rendezvous_hash` keep their own placement. In P/D it sets both the
+    /// prefill and the decode pin; a stage flag overrides one stage.
     #[arg(long, default_value = "off", value_parser = ["off", "hard"])]
     session_affinity: String,
 
@@ -225,19 +226,23 @@ struct CliArgs {
     #[arg(long, default_value_t = 7200)]
     session_affinity_ttl_secs: u64,
 
-    /// Prefill session pin. Unset is off and never inherits `--session-affinity`.
+    /// P/D prefill session pin. Unset inherits `--session-affinity`.
+    /// Ignored with a warning without `--vllm-pd-disaggregation`.
     #[arg(long, value_parser = ["off", "hard"])]
     prefill_session_affinity: Option<String>,
 
-    /// Decode session pin. Unset inherits `--session-affinity`.
+    /// P/D decode session pin. Unset inherits `--session-affinity`.
+    /// Ignored with a warning without `--vllm-pd-disaggregation`.
     #[arg(long, value_parser = ["off", "hard"])]
     decode_session_affinity: Option<String>,
 
-    /// Idle seconds for the prefill pin. Unset inherits `--session-affinity-ttl-secs`.
+    /// Idle seconds for the P/D prefill pin. Unset inherits
+    /// `--session-affinity-ttl-secs`.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=31_536_000))]
     prefill_session_affinity_ttl_secs: Option<u64>,
 
-    /// Idle seconds for the decode pin. Unset inherits `--session-affinity-ttl-secs`.
+    /// Idle seconds for the P/D decode pin. Unset inherits
+    /// `--session-affinity-ttl-secs`.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=31_536_000))]
     decode_session_affinity_ttl_secs: Option<u64>,
     /// Deadline in milliseconds (1-60000) shared by one request's candidate
@@ -246,6 +251,18 @@ struct CliArgs {
     /// prepared tokens for that request.
     #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=60_000))]
     prefix_preparation_timeout_ms: u64,
+    /// Exclusive D-side uncached token limit (minimum 2). Requires a cached prefix.
+    #[arg(long, default_value_t = 2048)]
+    pd_bypass_d_max_tokens: usize,
+    /// D-side uncached prompt fraction limit for short-suffix checks (exclusive).
+    #[arg(long, default_value_t = 0.7)]
+    pd_bypass_d_max_ratio: f64,
+    /// Router bypass policy. Unset leaves bypass off.
+    #[arg(long, value_enum)]
+    pd_bypass_policy: Option<PdPrefillBypassPolicy>,
+    /// P batch-budget ratio required by busy_prefill and short_suffix_or_busy_prefill.
+    #[arg(long)]
+    pd_bypass_p_busy_ratio: Option<f64>,
     /// Static KV event publishers for regular kv_aware workers.
     #[arg(long = "kv-event-source", action = ArgAction::Append, value_name = "WORKER_URL=ENDPOINT[,ENDPOINT...]")]
     kv_event_source: Vec<String>,
@@ -469,6 +486,10 @@ struct CliArgs {
     /// Health check endpoint path
     #[arg(long, default_value = "/health")]
     health_check_endpoint: String,
+
+    /// Probe idle standalone HTTP workers every N seconds (0 disables generation canaries)
+    #[arg(long, default_value_t = 0)]
+    worker_canary_interval_secs: u64,
 
     // IGW (Inference Gateway) configuration
     /// Enable Inference Gateway mode
@@ -922,6 +943,12 @@ Provide --worker-urls or PD flags as usual.",
         cli_args.host, cli_args.port
     );
     let server_config = cli_args.to_server_config(router_config);
+    let bypass = PdPrefillBypassConfig {
+        max_tokens: cli_args.pd_bypass_d_max_tokens,
+        max_ratio: cli_args.pd_bypass_d_max_ratio,
+        policy: cli_args.pd_bypass_policy,
+        p_busy_token_ratio: cli_args.pd_bypass_p_busy_ratio,
+    };
     println!(
         "DEBUG: ServerConfig created successfully - host: {}, port: {}",
         server_config.host, server_config.port
@@ -935,7 +962,8 @@ Provide --worker-urls or PD flags as usual.",
     // Block on the async startup function
     println!("DEBUG: Starting server startup function");
     runtime.block_on(async move {
-        let result = server::startup(server_config).await;
+        let interval = std::time::Duration::from_secs(cli_args.worker_canary_interval_secs);
+        let result = server::startup_with_prefill_bypass(server_config, interval, bypass).await;
         // Shut down OTel while the Tokio runtime is still alive so the
         // BatchSpanProcessor can flush its final batch.
         if vllm_router_rs::otel_trace::is_otel_enabled() {
@@ -951,6 +979,14 @@ Provide --worker-urls or PD flags as usual.",
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_canary_cli_defaults_off() {
+        assert_eq!(
+            CliArgs::parse_from(["vllm-router"]).worker_canary_interval_secs,
+            0
+        );
+    }
 
     #[test]
     fn cli_listen_backlog_default_and_range() {

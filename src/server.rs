@@ -1,5 +1,5 @@
 use crate::{
-    config::{HistoryBackend, RouterConfig, TraceConfig},
+    config::{HistoryBackend, RouterConfig, SessionAffinityMode, TraceConfig},
     core::{WorkerRegistry, WorkerType},
     data_connector::{MemoryResponseStorage, NoOpResponseStorage, SharedResponseStorage},
     logging::{self, LoggingConfig},
@@ -85,22 +85,9 @@ impl AppContext {
                 .kv_aware_session_affinity_ttl_secs
                 .map(std::time::Duration::from_secs),
         );
-        let session_module = |mode: crate::config::SessionAffinityMode, ttl_secs: u64| match mode {
-            crate::config::SessionAffinityMode::Off => {
-                Arc::new(crate::session_affinity::SessionAffinity::off())
-            }
-            crate::config::SessionAffinityMode::Hard => {
-                Arc::new(crate::session_affinity::SessionAffinity::hard(ttl_secs))
-            }
-        };
-        let prefill_mode = router_config
-            .prefill_session_affinity
-            .unwrap_or(crate::config::SessionAffinityMode::Off);
-        let decode_mode = router_config
-            .decode_session_affinity
-            .unwrap_or(router_config.session_affinity);
+        let pd_mode = router_config.mode.is_pd_mode();
         let policy_registry = match router_config.session_affinity {
-            crate::config::SessionAffinityMode::Hard
+            SessionAffinityMode::Hard
                 if matches!(
                     router_config.mode,
                     crate::config::RoutingMode::OpenAI { .. }
@@ -109,41 +96,20 @@ impl AppContext {
                 warn!("session affinity is not used by the OpenAI router");
                 policy_registry
             }
-            crate::config::SessionAffinityMode::Hard => {
-                policy_registry.with_session_affinity(session_module(
-                    router_config.session_affinity,
-                    router_config.session_affinity_ttl_secs,
-                ))
-            }
-            crate::config::SessionAffinityMode::Off => policy_registry,
+            // P/D pins each stage on its own and never reads the regular store.
+            SessionAffinityMode::Hard if pd_mode => policy_registry,
+            SessionAffinityMode::Hard => policy_registry.with_session_affinity(session_module(
+                router_config.session_affinity,
+                router_config.session_affinity_ttl_secs,
+            )),
+            SessionAffinityMode::Off => policy_registry,
         };
-        let policy_registry = Arc::new(
+        let policy_registry = Arc::new(if pd_mode {
+            with_stage_session_affinity(policy_registry, &router_config)
+        } else {
+            warn_ignored_stage_session_flags(&router_config);
             policy_registry
-                .with_prefill_session_affinity(
-                    session_module(
-                        prefill_mode,
-                        router_config
-                            .prefill_session_affinity_ttl_secs
-                            .unwrap_or(router_config.session_affinity_ttl_secs),
-                    ),
-                    router_config
-                        .mode
-                        .get_prefill_policy(&router_config.policy)
-                        .name(),
-                )
-                .with_decode_session_affinity(
-                    session_module(
-                        decode_mode,
-                        router_config
-                            .decode_session_affinity_ttl_secs
-                            .unwrap_or(router_config.session_affinity_ttl_secs),
-                    ),
-                    router_config
-                        .mode
-                        .get_decode_policy(&router_config.policy)
-                        .name(),
-                ),
-        );
+        });
 
         let router_manager = None;
 
@@ -164,6 +130,117 @@ impl AppContext {
             api_key_cache: Arc::new(RwLock::new(HashMap::new())),
             api_key_validation_urls: Arc::new(api_key_validation_urls),
         })
+    }
+}
+
+fn session_module(
+    mode: SessionAffinityMode,
+    ttl_secs: u64,
+) -> Arc<crate::session_affinity::SessionAffinity> {
+    match mode {
+        SessionAffinityMode::Off => Arc::new(crate::session_affinity::SessionAffinity::off()),
+        SessionAffinityMode::Hard => {
+            Arc::new(crate::session_affinity::SessionAffinity::hard(ttl_secs))
+        }
+    }
+}
+
+/// Both P/D stages inherit `--session-affinity` and its TTL. SMG's
+/// `--sticky-sessions` pins every worker role the same way, and Dynamo's
+/// prefill hop takes the decode router's session settings unless the prefill
+/// workers set their own. A stage flag overrides its own stage only, so a
+/// deployment can still pin one stage and leave the other on its policy.
+fn with_stage_session_affinity(registry: PolicyRegistry, config: &RouterConfig) -> PolicyRegistry {
+    let resolve = |stage: &'static str,
+                   mode: Option<SessionAffinityMode>,
+                   ttl_secs: Option<u64>,
+                   ttl_flag: &'static str| {
+        let resolved = mode.unwrap_or(config.session_affinity);
+        if resolved == SessionAffinityMode::Off && ttl_secs.is_some() {
+            warn!(
+                stage,
+                flag = ttl_flag,
+                "ignoring a stage pin TTL while that pin is off"
+            );
+        }
+        (
+            resolved,
+            ttl_secs.unwrap_or(config.session_affinity_ttl_secs),
+        )
+    };
+    let (prefill_mode, prefill_ttl_secs) = resolve(
+        "prefill",
+        config.prefill_session_affinity,
+        config.prefill_session_affinity_ttl_secs,
+        "--prefill-session-affinity-ttl-secs",
+    );
+    let (decode_mode, decode_ttl_secs) = resolve(
+        "decode",
+        config.decode_session_affinity,
+        config.decode_session_affinity_ttl_secs,
+        "--decode-session-affinity-ttl-secs",
+    );
+    // A stage whose policy keeps its own placement turns its pin off and warns.
+    let registry = registry
+        .with_prefill_session_affinity(
+            session_module(prefill_mode, prefill_ttl_secs),
+            config.mode.get_prefill_policy(&config.policy).name(),
+        )
+        .with_decode_session_affinity(
+            session_module(decode_mode, decode_ttl_secs),
+            config.mode.get_decode_policy(&config.policy).name(),
+        );
+
+    let mode_name = |enabled: bool| if enabled { "hard" } else { "off" };
+    let prefill = mode_name(registry.prefill_session_affinity().is_enabled());
+    let decode = mode_name(registry.decode_session_affinity().is_enabled());
+    if config.session_affinity == SessionAffinityMode::Hard
+        && config.prefill_session_affinity.is_none()
+        && config.decode_session_affinity.is_none()
+    {
+        info!(
+            prefill,
+            prefill_ttl_secs,
+            decode,
+            decode_ttl_secs,
+            "--session-affinity hard applies to both P/D stages; \
+             --prefill-session-affinity or --decode-session-affinity overrides one stage"
+        );
+    } else if prefill == "hard" || decode == "hard" {
+        info!(
+            prefill,
+            prefill_ttl_secs, decode, decode_ttl_secs, "P/D session affinity"
+        );
+    }
+    registry
+}
+
+/// Stage pins exist only in P/D. Elsewhere `--session-affinity` alone decides.
+fn warn_ignored_stage_session_flags(config: &RouterConfig) {
+    for (flag, set) in [
+        (
+            "--prefill-session-affinity",
+            config.prefill_session_affinity.is_some(),
+        ),
+        (
+            "--decode-session-affinity",
+            config.decode_session_affinity.is_some(),
+        ),
+        (
+            "--prefill-session-affinity-ttl-secs",
+            config.prefill_session_affinity_ttl_secs.is_some(),
+        ),
+        (
+            "--decode-session-affinity-ttl-secs",
+            config.decode_session_affinity_ttl_secs.is_some(),
+        ),
+    ] {
+        if set {
+            warn!(
+                flag,
+                "ignoring a stage session flag without --vllm-pd-disaggregation"
+            );
+        }
     }
 }
 
@@ -861,6 +938,33 @@ pub const DEFAULT_POOL_IDLE_TIMEOUT_SECS: u64 = 2;
 /// at `net.core.somaxconn`.
 pub const DEFAULT_LISTEN_BACKLOG: u32 = 128;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum PdPrefillBypassPolicy {
+    ShortSuffix,
+    BusyPrefill,
+    ShortSuffixOrBusyPrefill,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PdPrefillBypassConfig {
+    pub max_tokens: usize,
+    pub max_ratio: f64,
+    pub policy: Option<PdPrefillBypassPolicy>,
+    pub p_busy_token_ratio: Option<f64>,
+}
+
+impl Default for PdPrefillBypassConfig {
+    fn default() -> Self {
+        Self {
+            max_tokens: 2048,
+            max_ratio: 0.7,
+            policy: None,
+            p_busy_token_ratio: None,
+        }
+    }
+}
+
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
@@ -1036,7 +1140,28 @@ pub fn build_app_with_wasm_middleware(
         .with_state(app_state)
 }
 
+/// Start the server with worker generation canaries disabled.
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    startup_with_worker_canary(config, Duration::ZERO).await
+}
+
+/// Start the server with idle worker probes at the given interval. Zero disables probes.
+pub async fn startup_with_worker_canary(
+    config: ServerConfig,
+    canary_interval: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    startup_with_prefill_bypass(config, canary_interval, Default::default()).await
+}
+
+/// Start the server with an explicit P/D prefill bypass configuration.
+pub async fn startup_with_prefill_bypass(
+    config: ServerConfig,
+    canary_interval: Duration,
+    bypass: PdPrefillBypassConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Fail before starting services. WorkerCanary::start also checks direct callers.
+    crate::core::worker_canary::WorkerCanary::validate_interval(canary_interval)?;
+
     println!("DEBUG: Server startup function called");
 
     // Only initialize logging if not already done (for Python bindings support)
@@ -1075,6 +1200,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         None
     };
     println!("DEBUG: Logging initialized");
+    let prefill_bypass = bypass.prepare(&config.router_config)?;
 
     // Initialize prometheus metrics exporter
     println!("DEBUG: Initializing Prometheus metrics");
@@ -1194,6 +1320,9 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
                 None,
             )
         };
+    if let Some(feature) = prefill_bypass {
+        feature.install(router.as_ref())?;
+    }
 
     // Start health checker for all workers in the registry
     let _health_checker = app_context
@@ -1203,6 +1332,20 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         "Started health checker for workers with {}s interval",
         config.router_config.health_check.check_interval_secs
     );
+
+    let worker_canary = if matches!(
+        config.router_config.mode,
+        crate::config::RoutingMode::Regular { .. }
+    ) && config.router_config.epd.is_none()
+    {
+        crate::core::worker_canary::WorkerCanary::start(
+            app_context.worker_registry.clone(),
+            canary_interval,
+            &config.router_config.health_check,
+        )?
+    } else {
+        None
+    };
 
     // Set up concurrency limiter with queue if configured
     let (limiter, processor) = middleware::ConcurrencyLimiter::new(
@@ -1329,12 +1472,13 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     let addr = format!("{}:{}", config.host, config.port);
     let listener = bind_listener(&addr, config.listen_backlog).await?;
     info!("Starting server on {}", addr);
-    serve(listener, app)
+    let result = serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
-
-    Ok(())
+        .await;
+    if let Some(canary) = worker_canary {
+        canary.shutdown().await;
+    }
+    result.map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
 }
 
 /// Bind the client-facing listener with `TCP_NODELAY` on every accepted connection.
