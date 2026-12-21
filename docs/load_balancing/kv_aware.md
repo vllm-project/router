@@ -192,6 +192,24 @@ When one Router serves multiple transfer-compatible groups, add one `--pd-pair P
 --pd-pair 'http://p2:8000=http://d3:8000'
 ```
 
+#### Prefill bypass
+
+For NIXL pull, use `--decode-policy kv_aware` and choose **one** option below.
+Rust and Python use the same flags. Omit `--pd-bypass-policy` to keep bypass off.
+
+| Add to your Router command | Skip Prefill (P) when |
+| --- | --- |
+| `--pd-bypass-policy short_suffix` | Decode (D) needs to compute less than 70% of the prompt. |
+| `--pd-bypass-policy busy_prefill --pd-bypass-p-busy-ratio 0.8` | P uses more than 80% of its batch token budget. |
+| `--pd-bypass-policy short_suffix_or_busy_prefill --pd-bypass-p-busy-ratio 0.8` | Either condition holds. |
+
+- **D** must be idle and have a cached prefix for a single text request (`n=1`). All policies require fewer than `2048` uncached tokens (`--pd-bypass-d-max-tokens`). Set `--pd-bypass-d-max-ratio` to change the short-suffix threshold (default `0.7`).
+- **P** must report its batch token budget for load checks. Both load-based policies require `--pd-bypass-p-busy-ratio` (`0.8` is an example).
+
+Use a D that reports its own KV sources and `nixl_pull_local_prefill: true`.
+Leave D out of `--pd-kv-events` and `--kv-hybrid-layout`. EPD and IGW are unsupported.
+Bypass probes send `--api-key` only to configured worker URLs. Use static URLs if probes require authentication.
+
 ## Mooncake Store events
 
 Add `--mooncake-store-events tcp://mooncake-master:5557` to your `kv_aware`
@@ -380,7 +398,7 @@ Use `vllm_router_kv_route_outcomes_total` to see which attempts contributed to t
 
 `--kv-aware-completion-history` is off by default and experimental. With Regular `--policy kv_aware --router-temperature 0`, history can prefer a longer previously observed token prefix only at the same minimum cost and identical cost components as the ordinary pick, with no higher active prefill token load.
 
-Every feasible worker must have a registered, usable KV event source and confirmed zero credit. If even one lacks a source, the entire decision stays ordinary, including when another worker has a matching history prefix.
+Every feasible worker must have a usable, registered event source and zero KV credit in the scoring snapshot. A later Store can affect the next lookup; it does not reprice this attempt. Before overriding the ordinary pick, the Router rechecks source validity and layout freshness.
 
 HTTP workers support single-prompt Completion and qualified Chat through existing input preparation; gRPC workers support token-ID Completion. Other requests keep ordinary routing. Hints expire 60 seconds after the latest qualifying generated-output observation and do not guarantee KV residency. APC, TTFT and throughput benefits have not been measured.
 

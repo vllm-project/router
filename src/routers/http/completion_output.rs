@@ -19,6 +19,7 @@ pub(super) struct CompletionOutputObserver {
     event: Vec<u8>,
     scanner: FrameScanner,
     first_event: bool,
+    pending_cr_at_limit: bool,
     stopped: bool,
 }
 
@@ -28,6 +29,7 @@ impl CompletionOutputObserver {
             event: Vec::new(),
             scanner: FrameScanner::default(),
             first_event: true,
+            pending_cr_at_limit: false,
             stopped: disabled,
         }
     }
@@ -56,11 +58,22 @@ impl CompletionOutputObserver {
         if self.stopped {
             return false;
         }
+        // A split LF belongs to the completed event, not the next one's budget.
+        if self.event.is_empty() && self.scanner.skip_lf && chunk.starts_with(b"\n") {
+            self.scanner.skip_lf = false;
+            chunk = &chunk[1..];
+        }
         while !chunk.is_empty() {
-            let scan_len = chunk.len().min(MAX_OBSERVABLE_BYTES - self.event.len() + 1);
-            let end = self.scanner.frame_end(&chunk[..scan_len]);
+            let remaining = MAX_OBSERVABLE_BYTES - self.event.len();
+            let scan_len = chunk.len().min(remaining + 1);
+            let end = if std::mem::take(&mut self.pending_cr_at_limit) {
+                self.scanner.skip_lf = false;
+                Some(usize::from(chunk[0] == b'\n'))
+            } else {
+                self.scanner.frame_end(&chunk[..scan_len])
+            };
             let consumed = end.unwrap_or(scan_len);
-            if consumed > MAX_OBSERVABLE_BYTES - self.event.len() {
+            if consumed > remaining {
                 self.event.clear();
                 self.stopped = true;
                 return false;
@@ -68,6 +81,12 @@ impl CompletionOutputObserver {
             self.event.extend_from_slice(&chunk[..consumed]);
             chunk = &chunk[consumed..];
             if end.is_some() {
+                // Only a CR in the last available byte needs lookahead: an
+                // optional LF would make this event too large to observe.
+                if consumed == remaining && chunk.is_empty() && self.scanner.skip_lf {
+                    self.pending_cr_at_limit = true;
+                    return false;
+                }
                 let event = if std::mem::take(&mut self.first_event) {
                     self.event
                         .strip_prefix(b"\xef\xbb\xbf")

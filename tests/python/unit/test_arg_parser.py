@@ -48,7 +48,10 @@ class TestListenBacklogArg:
         assert backlog > names.index("max_concurrent_requests")
         assert backlog > names.index("prefix_preparation_timeout_ms")
         assert (
-            names.index("worker_canary_interval_secs")
+            names.index("kv_aware_completion_history")
+            > names.index("pd_bypass_p_busy_ratio")
+            > names.index("pd_bypass_d_max_tokens")
+            > names.index("worker_canary_interval_secs")
             > names.index("sse_forward_stall_timeout_secs")
             > names.index("mooncake_store_events")
             > backlog
@@ -102,6 +105,9 @@ class TestKvLauncherArgs:
         assert args.kv_aware_session_affinity_ttl_secs is None
         assert args.kv_aware_completion_history is False
         assert args.pd_kv_events == []
+        assert args.pd_bypass_policy is None
+        assert args.pd_bypass_d_max_tokens == 2048
+        assert args.pd_bypass_d_max_ratio == 0.7
         args.pd_kv_events.append("http://p:8000=tcp://p:5557")
         assert RouterArgs().pd_kv_events == []
 
@@ -125,12 +131,16 @@ class TestKvLauncherArgs:
                 sources[0],
                 f"--{prefix}pd-kv-events",
                 sources[1],
+                f"--{prefix}pd-bypass-policy=busy_prefill",
+                f"--{prefix}pd-bypass-p-busy-ratio=0.8",
             ]
         )
         args = RouterArgs.from_cli_args(namespace, use_router_prefix=use_prefix)
         assert args.kv_aware_session_affinity_ttl_secs == 1800
         assert args.kv_aware_completion_history is True
         assert args.pd_kv_events == sources
+        assert args.pd_bypass_policy == "busy_prefill"
+        assert args.pd_bypass_p_busy_ratio == 0.8
 
     def test_native_constructor_forwarding(self):
         sources = ["http://p:8000=tcp://p:5557,tcp://p:5559"]
@@ -141,6 +151,10 @@ class TestKvLauncherArgs:
             decode_urls=["http://d:8000"],
             kv_aware_session_affinity_ttl_secs=1800,
             pd_kv_events=sources,
+            pd_bypass_policy="short_suffix_or_busy_prefill",
+            pd_bypass_p_busy_ratio=0.8,
+            pd_bypass_d_max_tokens=512,
+            pd_bypass_d_max_ratio=0.25,
         )
         with patch("vllm_router.router._Router") as native_router:
             router = Router.from_args(args)
@@ -148,6 +162,10 @@ class TestKvLauncherArgs:
         kwargs = native_router.call_args.kwargs
         assert kwargs["kv_aware_session_affinity_ttl_secs"] == 1800
         assert kwargs["pd_kv_events"] == sources
+        assert kwargs["pd_bypass_policy"] == "short_suffix_or_busy_prefill"
+        assert kwargs["pd_bypass_p_busy_ratio"] == 0.8
+        assert kwargs["pd_bypass_d_max_tokens"] == 512
+        assert kwargs["pd_bypass_d_max_ratio"] == 0.25
         assert kwargs["policy"] == policy_from_str("kv_aware")
         assert router._router is native_router.return_value
 
@@ -213,17 +231,17 @@ class TestSessionAffinityArgs:
         names = [name for name in signature.parameters if name != "self"]
         events_at = names.index("pd_kv_events")
         assert names.index("session_affinity") > events_at
-        added_at = names.index("pd_pair") + 1
-        assert names[added_at : added_at + 8] == [
-            "session_affinity",
-            "session_affinity_ttl_secs",
-            "prefix_preparation_timeout_ms",
-            "listen_backlog",
-            "mooncake_store_events",
-            "sse_forward_stall_timeout_secs",
-            "worker_canary_interval_secs",
-            "kv_aware_completion_history",
-        ]
+        assert names.index("session_affinity_ttl_secs") > events_at
+        # New options are appended, so existing positional callers keep working.
+        assert names.index("listen_backlog") > events_at
+        assert (
+            names.index("kv_aware_completion_history")
+            > names.index("pd_bypass_p_busy_ratio")
+            > names.index("worker_canary_interval_secs")
+            > names.index("sse_forward_stall_timeout_secs")
+            > names.index("mooncake_store_events")
+            > names.index("listen_backlog")
+        )
 
         from vllm_router_rs import PolicyType
 

@@ -1494,7 +1494,10 @@ impl Default for RouterConfig {
 
 impl RouterConfig {
     /// Configuration-only gates. An enabled flag does not qualify a request or registration.
-    pub(crate) fn history_policy_support(&self, policy: &PolicyConfig) -> Result<(), &'static str> {
+    pub(crate) fn regular_history_support(&self) -> Result<(), &'static str> {
+        if !matches!(self.mode, RoutingMode::Regular { .. }) {
+            return Err("not_regular");
+        }
         if self.enable_igw {
             return Err("inference_gateway");
         }
@@ -1504,20 +1507,13 @@ impl RouterConfig {
         if self.intra_node_data_parallel_size != 1 {
             return Err("multi_rank");
         }
-        match policy {
+        match &self.policy {
             PolicyConfig::KvAware {
                 router_temperature, ..
             } if *router_temperature == 0.0 => Ok(()),
             PolicyConfig::KvAware { .. } => Err("nonzero_router_temperature"),
             _ => Err("not_kv_aware"),
         }
-    }
-
-    pub(crate) fn regular_history_support(&self) -> Result<(), &'static str> {
-        if !matches!(self.mode, RoutingMode::Regular { .. }) {
-            return Err("not_regular");
-        }
-        self.history_policy_support(&self.policy)
     }
 
     /// Create a new configuration with mode and policy

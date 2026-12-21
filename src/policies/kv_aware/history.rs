@@ -1,8 +1,73 @@
 //! Advisory history tie-breaking for KV-aware selection.
 
+use std::time::Instant;
+
+use super::{
+    CandidateView, CostComponents, HistoryCandidate, PlacementEvidence, SelectionPlan,
+    SourceReadGuard,
+};
+
+type Refinement<'a> = (
+    usize,
+    &'static str,
+    Option<smallvec::SmallVec<[SourceReadGuard<'a>; 1]>>,
+);
+
+/// Refine the ordinary unbound pick. The caller keeps the guards through
+/// reservation, including those for feasible workers outside the tie.
+pub(super) fn refine<'a>(
+    base: usize,
+    eligible: Option<&[usize]>,
+    (costs, components): (&[f64], &[CostComponents]),
+    candidates: &[CandidateView<'_>],
+    plan: &'a SelectionPlan,
+    inputs: &[Option<HistoryCandidate<'_>>],
+    current: impl Fn(usize) -> bool,
+) -> Refinement<'a> {
+    let feasible = (0..eligible.map_or(costs.len(), <[usize]>::len))
+        .map(|i| eligible.map_or(i, |indices| indices[i]));
+    let minimum = feasible
+        .clone()
+        .map(|i| costs[i])
+        .fold(f64::INFINITY, f64::min);
+    let now = Instant::now();
+    let credit =
+        feasible.clone().map(|i| {
+            // A source can retire without replacing the policy snapshot.
+            plan.history_credit.get(i).copied().flatten().filter(|_| {
+                current(i) && !plan.history_placement(i).any(PlacementEvidence::is_revoked)
+            })
+        });
+    let tied = feasible.clone().filter(|&i| {
+        costs[base] == minimum
+            && costs[i] == costs[base]
+            && components[i] == components[base]
+            && candidates[i].load.active_prefill_tokens
+                <= candidates[base].load.active_prefill_tokens
+    });
+    let (position, reason) = prefer(
+        base,
+        credit,
+        tied.map(|i| {
+            let length = inputs[i]
+                .as_ref()
+                .and_then(|(_, _, hit)| hit.as_ref())
+                .map_or(0, |hit| hit.len_at(now));
+            (i, length)
+        }),
+    );
+    if position == base {
+        return (base, reason, None);
+    }
+    match PlacementEvidence::try_pin_history(feasible.flat_map(|i| plan.history_placement(i))) {
+        Ok(pins) => (position, reason, Some(pins)),
+        Err(_) => (base, "missing_evidence", None),
+    }
+}
+
 /// Refine only the scorer's exact tie. Credit is from the same placement
 /// estimate used for charging; missing evidence never becomes a measured zero.
-pub(super) fn prefer(
+fn prefer(
     ordinary: usize,
     credit: impl Iterator<Item = Option<bool>>,
     candidates: impl Iterator<Item = (usize, usize)>,
@@ -129,7 +194,7 @@ mod tests {
         use crate::core::{BasicWorker, Worker, WorkerType};
         use crate::kv_index::source::test_support::{current_registration, full_binding};
         use crate::kv_index::{CacheKey, RoutableTarget, WorkerKvInfo};
-        use crate::policies::{KvAwareOps, KvAwarePolicy};
+        use crate::policies::KvAwarePolicy;
         let kv = KvAwarePolicy::default();
         let worker: Arc<dyn Worker> =
             Arc::new(BasicWorker::new("http://w".into(), WorkerType::Regular));
@@ -185,9 +250,7 @@ mod tests {
                 Some(provider.clone()),
                 current,
             );
-            let captured = kv
-                .capture_completion_history(std::slice::from_ref(&worker), model)
-                .unwrap();
+            let captured = kv.capture_history_registrations(std::slice::from_ref(&worker), model);
             assert_eq!(
                 captured
                     .registration_id(worker.as_ref(), &kv.binding_for_worker(worker.as_ref()))

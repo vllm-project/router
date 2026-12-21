@@ -330,7 +330,7 @@ pub(super) async fn native_sources_match(
     api_key: Option<&str>,
     expected: Option<&CacheCapabilities>,
     bound: &BoundSources,
-) -> (StaticHybridMatch, Option<CacheCapabilities>) {
+) -> (StaticHybridMatch, Option<super::probe::NativeLayout>) {
     let timeout = Duration::from_secs(2);
     let observed = tokio::time::timeout(
         timeout,
@@ -345,7 +345,7 @@ pub(super) async fn native_sources_match(
     };
     if layout
         .as_ref()
-        .map(CacheCapabilities::local_layout)
+        .map(|(cache, _)| cache.local_layout())
         .as_ref()
         == expected
         && bound_sources_match(&host, bound, &sources)

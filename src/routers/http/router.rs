@@ -1,5 +1,5 @@
 use super::completion_route::{prepare_completion_route, reject_full_report, CompletionRoute};
-use super::kv_aware_history::{HistoryAttempt, HistoryCapture, KvAwareHistoryHook};
+use super::kv_aware_history::{HistoryAttempt, HistoryCapture};
 use super::program_adapter::{
     prepare_stream_usage_body, settle_grpc_response, ProgramCompletion, SseUsageStripper, StreamEnd,
 };
@@ -32,9 +32,9 @@ use crate::kv_index::{
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::{
-    kv_aware_ops, select_with_kv_observation, select_with_kv_observation_and_history, AffinityKey,
-    KvRequestSlot, KvRequestTokens, LoadBalancingPolicy, ObservedKvSelection, PolicyRegistry,
-    QualifiedKvInput, SelectionIdentity,
+    kv_aware_ops, register_kv_target_for_policy, select_with_kv_observation,
+    select_with_kv_observation_and_history, AffinityKey, KvRequestSlot, KvRequestTokens,
+    LoadBalancingPolicy, ObservedKvSelection, PolicyRegistry, QualifiedKvInput, SelectionIdentity,
 };
 use crate::program_scheduling::{
     ArrivalTokenFacts, BackendObservationProvider, ProgramIdentity, ProgramScheduler,
@@ -311,28 +311,6 @@ fn verified_kv_registration(
     supervisor?.worker_registration_for_worker(worker_url)
 }
 
-fn register_kv_target_for_policy(
-    policy: &dyn LoadBalancingPolicy,
-    worker: &Arc<dyn Worker>,
-    registration: Option<&WorkerRegistration>,
-    fallback_info: Option<&WorkerKvInfo>,
-    history_enabled: bool,
-) {
-    let Some(kv_aware) = kv_aware_ops(policy) else {
-        return;
-    };
-    let (info, provider) = match registration {
-        Some(registration) => (registration.info.as_ref(), registration.provider.clone()),
-        None => (fallback_info, None),
-    };
-    if history_enabled {
-        let current = registration.and_then(|registration| registration.current.clone());
-        kv_aware.register_history_worker(worker, info, provider, current);
-    } else {
-        kv_aware.register_worker(worker.as_ref(), info, provider);
-    }
-}
-
 fn insert_router_stages(headers: &mut HeaderMap, stages: &serde_json::Value) {
     if let Ok(value) = HeaderValue::from_str(&stages.to_string()) {
         headers.insert("x-router-stages", value);
@@ -579,9 +557,11 @@ struct TypedDispatch<'a> {
     traffic: Option<UserTraffic>,
 }
 
-struct SelectedWorker {
+// Typed KV dispatch binds history to this attempt. Raw dispatch carries
+// only the original receipt and prediction.
+struct SelectedWorker<Kv = (ObservedKvSelection, Option<HistoryAttempt>)> {
     worker: Arc<dyn Worker>,
-    kv_receipt: Option<ObservedKvSelection>,
+    kv_receipt: Option<Kv>,
 }
 
 /// Regular router that uses injected load balancing policies
@@ -887,7 +867,6 @@ impl Router {
             };
             ctx.worker_registry.register(worker_arc.clone());
 
-            // Notify PolicyRegistry before attaching the same registration to both policies.
             let model_id = worker_arc.model_id();
             let policy = ctx.policy_registry.on_worker_added(model_id, None);
             let info = kv_worker_info
@@ -1226,6 +1205,7 @@ impl Router {
         );
     }
 
+    // Register the model first so its policy, not just the default, receives the binding.
     fn attach_kv_provider(
         policies: &PolicyRegistry,
         worker: &Arc<dyn Worker>,
@@ -2188,7 +2168,7 @@ impl Router {
         affinity_key: Option<&AffinityKey>,
         excluded_workers: &[String],
         session_key: Option<&str>,
-    ) -> Option<(SelectedWorker, Option<HistoryAttempt>)> {
+    ) -> Option<SelectedWorker> {
         if available.is_empty() {
             return None;
         }
@@ -2218,13 +2198,10 @@ impl Router {
                     worker.url(),
                 )
             });
-            return Some((
-                SelectedWorker {
-                    worker,
-                    kv_receipt: Some((receipt, prediction)),
-                },
-                attempt,
-            ));
+            return Some(SelectedWorker {
+                worker,
+                kv_receipt: Some(((receipt, prediction), attempt)),
+            });
         }
 
         // Convert headers for policies that need them (e.g., consistent_hash)
@@ -2246,13 +2223,10 @@ impl Router {
                 lora_name,
                 cache_salt,
             )?;
-            return Some((
-                SelectedWorker {
-                    worker,
-                    kv_receipt: None,
-                },
-                None,
-            ));
+            return Some(SelectedWorker {
+                worker,
+                kv_receipt: None,
+            });
         }
 
         let idx = if let Some(cache) = policy
@@ -2270,13 +2244,10 @@ impl Router {
         } else {
             policy.select_worker_with_headers(available, text, request_headers.as_ref())?
         };
-        Some((
-            SelectedWorker {
-                worker: available.get(idx)?.clone(),
-                kv_receipt: None,
-            },
-            None,
-        ))
+        Some(SelectedWorker {
+            worker: available.get(idx)?.clone(),
+            kv_receipt: None,
+        })
     }
 
     pub async fn route_typed_request<T: GenerationRequest + serde::Serialize + Clone>(
@@ -2349,7 +2320,7 @@ impl Router {
                 .into_response();
         }
 
-        let history = KvAwareHistoryHook::capture(
+        let history = HistoryCapture::capture(
             self.kv_aware_completion_history,
             pool,
             typed_req,
@@ -2703,7 +2674,10 @@ impl Router {
                             &[],
                         )
                     });
-                    Some((SelectedWorker { worker, kv_receipt }, None))
+                    Some(SelectedWorker {
+                        worker,
+                        kv_receipt: kv_receipt.map(|selection| (selection, None)),
+                    })
                 } else {
                     let eligibility = kv_ops.and_then(|_| self.kv_placement_eligibility(
                         &workers,
@@ -2729,7 +2703,7 @@ impl Router {
                         session_key.as_deref(),
                     )
                 };
-                let (SelectedWorker { worker, kv_receipt }, history) = match selected_worker {
+                let SelectedWorker { worker, kv_receipt } = match selected_worker {
                     Some(selection) => selection,
                     None => {
                         RouterMetrics::record_request_error(route, "no_available_workers");
@@ -2741,6 +2715,8 @@ impl Router {
                     }
                 };
 
+                let (kv_receipt, history) = kv_receipt
+                    .map_or((None, None), |(receipt, history)| (Some(receipt), history));
                 if let Some((receipt, _)) = &kv_receipt {
                     let input_tokens = match request_tokens {
                         KvRequestTokens::Shared(ids) => ids.map(<[u32]>::len),
@@ -3653,7 +3629,6 @@ impl Router {
 
                         let worker_arc: Arc<dyn Worker> = Arc::new(new_worker);
                         self.worker_registry.register(worker_arc.clone());
-                        // Notify PolicyRegistry before attaching the registration to both policies.
                         let model_id = worker_arc.model_id();
                         let policy = self.policy_registry.on_worker_added(model_id, None);
                         self.register_kv_target(
@@ -4808,7 +4783,7 @@ mod tests {
     use super::*;
     use crate::backend::outcome::EngineUsage;
     use crate::kv_index::KvRoutePrediction;
-    use crate::policies::{kv_aware_policy, KvAwareOps, KvAwarePolicy};
+    use crate::policies::{kv_aware_policy, KvAwarePolicy};
     use crate::routers::http::program_adapter::MAX_SSE_LINE_BYTES;
     use crate::routers::test_support::start_admin_auth_mock_server;
     use std::collections::HashMap;
@@ -5763,7 +5738,7 @@ mod tests {
                 router.register_kv_target(&grpc, discovery);
                 assert_eq!(Arc::weak_count(&grpc), 0, "{target}");
                 let candidates = std::slice::from_ref(&grpc);
-                let history = kv.capture_completion_history(candidates, "future-model");
+                let history = kv.capture_history_registrations(candidates, "future-model");
                 let (receipt, _, observation) = select_with_kv_observation_and_history(
                     kv,
                     candidates,
@@ -5773,7 +5748,7 @@ mod tests {
                     },
                     SelectionIdentity::default(),
                     &[],
-                    history.as_ref(),
+                    Some(&history),
                 )
                 .unwrap();
                 assert!(observation.is_none(), "{target}");
@@ -10952,7 +10927,7 @@ mod tests {
         // Make multiple selections with the same headers - should all pick the same worker
         let mut selected_urls: Vec<String> = Vec::new();
         for _ in 0..10 {
-            let (worker, _) = router
+            let worker = router
                 .select_worker_for_model(
                     None,
                     &router.available_workers(None),
@@ -10994,7 +10969,7 @@ mod tests {
             }
         }
 
-        let (worker, _) = router
+        let worker = router
             .select_worker_for_model(
                 None,
                 &router.available_workers(None),
@@ -11066,7 +11041,6 @@ mod tests {
                     None,
                 )
                 .expect("Should select a worker")
-                .0
                 .worker
                 .url()
                 .to_string()
@@ -11086,7 +11060,7 @@ mod tests {
             let session_id = format!("session-{}", i);
             header_map.insert("x-session-id", HeaderValue::from_str(&session_id).unwrap());
 
-            if let Some((worker, _)) = router.select_worker_for_model(
+            if let Some(worker) = router.select_worker_for_model(
                 None,
                 &router.available_workers(None),
                 Some(r#"{"prompt": "test"}"#),

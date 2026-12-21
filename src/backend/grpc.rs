@@ -419,10 +419,8 @@ impl GrpcEngineBackend {
                 Ok(Err(status)) => {
                     abort.disarm();
                     warn!(code = ?status.code(), msg = %status.message(), "GenerateStream failed");
-                    return (
-                        grpc_status_code(&status),
-                        format!("grpc GenerateStream: {}", status.message()),
-                    )
+                    let message = format!("grpc GenerateStream: {}", status.message());
+                    return (grpc_status_code(&status), axum::Extension(status), message)
                         .into_response();
                 }
                 Err(_) => {
@@ -779,7 +777,7 @@ async fn stream_openai(
 }
 
 async fn collect_openai(
-    mut stream: tonic::Streaming<super::pb::GenerateResponse>,
+    stream: tonic::Streaming<super::pb::GenerateResponse>,
     reply: ChatReply,
 ) -> Response {
     let ChatReply {
@@ -811,8 +809,9 @@ async fn collect_openai(
     let mut engine_prompt_tokens: Option<u32> = None;
     let mut completion_tokens = 0u32;
     let mut first_output_seen = false;
+    let mut stream = stream.enumerate();
     loop {
-        let item = match tokio::time::timeout(request_timeout, stream.next()).await {
+        let (index, item) = match tokio::time::timeout(request_timeout, stream.next()).await {
             Ok(Some(item)) => item,
             Ok(None) => break,
             Err(_) => {
@@ -828,7 +827,7 @@ async fn collect_openai(
         };
         match item {
             Ok(msg) => {
-                if stages.get("first_grpc_msg_ms").is_none() {
+                if index == 0 {
                     stages["first_grpc_msg_ms"] =
                         serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
                 }
@@ -873,9 +872,12 @@ async fn collect_openai(
                 if let Some(observer) = &observer {
                     observer.record_error();
                 }
+                let message = format!("grpc stream: {}", status.message());
+                // Only a refusal before the first worker message is safe to retry.
                 return (
                     StatusCode::BAD_GATEWAY,
-                    format!("grpc stream: {}", status.message()),
+                    (index == 0).then_some(axum::Extension(status)),
+                    message,
                 )
                     .into_response();
             }

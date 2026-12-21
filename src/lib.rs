@@ -26,6 +26,7 @@ pub mod tokenizer;
 pub mod tree;
 pub mod wasm_middleware;
 use crate::metrics::PrometheusConfig;
+use crate::server::PdPrefillBypassConfig;
 
 #[pyclass(eq)]
 #[derive(Clone, PartialEq, Debug)]
@@ -56,6 +57,7 @@ struct Router {
     session_affinity: config::SessionAffinityMode,
     session_affinity_ttl_secs: u64,
     prefix_preparation_timeout_ms: u64,
+    pd_prefill_bypass: PdPrefillBypassConfig,
     pd_kv_events: Vec<String>,
     kv_event_source: Vec<String>,
     kv_event_replay_source: Vec<String>,
@@ -429,6 +431,10 @@ impl Router {
         mooncake_store_events = None,
         sse_forward_stall_timeout_secs = config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
         worker_canary_interval_secs = 0,
+        pd_bypass_d_max_tokens = 2048,
+        pd_bypass_d_max_ratio = 0.7,
+        pd_bypass_policy = None,
+        pd_bypass_p_busy_ratio = None,
         kv_aware_completion_history = false
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -518,6 +524,10 @@ impl Router {
         mooncake_store_events: Option<String>,
         sse_forward_stall_timeout_secs: u64,
         worker_canary_interval_secs: u64,
+        pd_bypass_d_max_tokens: Option<usize>,
+        pd_bypass_d_max_ratio: f64,
+        pd_bypass_policy: Option<&str>,
+        pd_bypass_p_busy_ratio: Option<f64>,
         kv_aware_completion_history: bool,
     ) -> PyResult<Self> {
         let session_affinity = match session_affinity.as_str() {
@@ -558,6 +568,16 @@ impl Router {
             session_affinity,
             session_affinity_ttl_secs,
             prefix_preparation_timeout_ms,
+            pd_prefill_bypass: PdPrefillBypassConfig {
+                max_tokens: pd_bypass_d_max_tokens
+                    .unwrap_or(PdPrefillBypassConfig::default().max_tokens),
+                max_ratio: pd_bypass_d_max_ratio,
+                policy: pd_bypass_policy
+                    .map(|policy| clap::ValueEnum::from_str(policy, false))
+                    .transpose()
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?,
+                p_busy_token_ratio: pd_bypass_p_busy_ratio,
+            },
             pd_kv_events,
             kv_event_source,
             kv_event_replay_source,
@@ -707,7 +727,7 @@ impl Router {
                 },
             };
             let interval = std::time::Duration::from_secs(self.worker_canary_interval_secs);
-            server::startup_with_worker_canary(config, interval)
+            server::startup_with_prefill_bypass(config, interval, self.pd_prefill_bypass)
                 .await
                 .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
         })

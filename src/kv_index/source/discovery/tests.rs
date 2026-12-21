@@ -2247,8 +2247,8 @@ async fn completion_history_does_not_infer_single_rank_from_filtered_subscribers
 fn assert_history_prefix(worker: &HashAdmissionWorker, info: &WorkerKvInfo, expected: usize) {
     use crate::core::{BasicWorker, Worker, WorkerType};
     use crate::policies::{
-        select_with_kv_observation_and_history, KvAwareOps, KvAwarePolicy, KvRequestTokens,
-        QualifiedKvInput, SelectionIdentity,
+        select_with_kv_observation_and_history, KvAwarePolicy, KvRequestTokens, QualifiedKvInput,
+        SelectionIdentity,
     };
 
     let registration = worker
@@ -2267,7 +2267,7 @@ fn assert_history_prefix(worker: &HashAdmissionWorker, info: &WorkerKvInfo, expe
     let workers = std::slice::from_ref(&handle);
     let prompt = [1; 33];
     let model = info.cache_key.as_ref().unwrap().model.as_ref();
-    let capture = policy.capture_completion_history(workers, model);
+    let capture = policy.capture_history_registrations(workers, model);
     let (mut receipt, _, observation) = select_with_kv_observation_and_history(
         &policy,
         workers,
@@ -2277,7 +2277,7 @@ fn assert_history_prefix(worker: &HashAdmissionWorker, info: &WorkerKvInfo, expe
         },
         SelectionIdentity::default(),
         &[],
-        capture.as_ref(),
+        Some(&capture),
     )
     .unwrap();
     assert_eq!(receipt.new_prefill_tokens, 33);
@@ -2465,8 +2465,8 @@ async fn load_only_registration_replaces_binding_and_preserves_model_aliases() {
 async fn failed_reregistration_revokes_only_the_incompatible_rank() {
     use crate::core::{BasicWorker, Worker, WorkerType};
     use crate::policies::{
-        select_with_kv_observation_and_history, KvAwareOps, KvAwarePolicy, KvRequestTokens,
-        QualifiedKvInput, SelectionIdentity,
+        select_with_kv_observation_and_history, KvAwarePolicy, KvRequestTokens, QualifiedKvInput,
+        SelectionIdentity,
     };
 
     let worker = HashAdmissionWorker::start(2, METRICS_ONLY).await;
@@ -2517,7 +2517,7 @@ async fn failed_reregistration_revokes_only_the_incompatible_rank() {
         Some(current.clone()),
     );
     let model = info.cache_key.as_ref().unwrap().model.as_ref();
-    let captured = policy.capture_completion_history(workers, model).unwrap();
+    let captured = policy.capture_history_registrations(workers, model);
     let select = |capture| {
         let (mut receipt, _, observation) = select_with_kv_observation_and_history(
             &policy,
@@ -2548,7 +2548,7 @@ async fn failed_reregistration_revokes_only_the_incompatible_rank() {
     assert!(!current.current(0));
     assert!(current.current(1));
     assert!(select(&captured).is_none());
-    assert!(select(&policy.capture_completion_history(workers, model).unwrap()).is_none());
+    assert!(select(&policy.capture_history_registrations(workers, model)).is_none());
     policy.observe_completion_milestone(worker_handle.as_ref(), late_observation);
     assert_eq!(
         policy.observed_completion_prefix(worker_handle.as_ref(), &prompt),

@@ -15,11 +15,9 @@ use crate::{
         WorkerPoolKind,
     },
     core::{Worker, WorkerRegistry},
-    policies::{kv_aware_ops, CompletionHistoryRequest, HistoryObservation, LoadBalancingPolicy},
+    policies::{CompletionHistoryRequest, HistoryObservation, LoadBalancingPolicy},
     protocols::spec::{CompletionRequest, GenerationRequest, GrpcRequestRef, PromptInput},
 };
-
-pub(super) struct KvAwareHistoryHook;
 
 pub(super) struct HistoryCapture {
     pub(super) request: CompletionHistoryRequest,
@@ -34,7 +32,7 @@ pub(super) struct HistoryAttempt {
     echo: bool,
 }
 
-impl KvAwareHistoryHook {
+impl HistoryCapture {
     // Freeze the registrations before the first input-preparation await.
     pub(super) fn capture(
         enabled: bool,
@@ -43,7 +41,7 @@ impl KvAwareHistoryHook {
         model_id: Option<&str>,
         policy: impl FnOnce() -> Arc<dyn LoadBalancingPolicy>,
         workers: impl FnOnce() -> Vec<Arc<dyn Worker>>,
-    ) -> Option<HistoryCapture> {
+    ) -> Option<Self> {
         if !enabled {
             return None;
         }
@@ -74,32 +72,11 @@ impl KvAwareHistoryHook {
             .get_model()
             .filter(|m| !m.is_empty() && model_id.is_none_or(|id| id == *m))?;
         let policy = policy();
-        let mut request =
-            kv_aware_ops(policy.as_ref())?.capture_completion_history(&workers(), model)?;
+        let mut request = CompletionHistoryRequest::capture(policy.as_ref(), workers, model)?;
         request.direct_ids = direct_ids;
-        Some(HistoryCapture { request, echo })
+        Some(Self { request, echo })
     }
-}
 
-fn completion_history_input(request: &CompletionRequest) -> bool {
-    // Deliberate cache-read subset: history admits one prompt and only these extensions.
-    matches!(
-        request.prompt,
-        PromptInput::String(_) | PromptInput::IntArray(_)
-    ) && request.lora_path.is_none()
-        && completion_cache_read_fallback(request).is_none()
-        && request
-            .other
-            .iter()
-            .all(|(field, value)| match field.as_str() {
-                "add_special_tokens" | "return_token_ids" => value.is_boolean(),
-                "priority" => value.is_i64() || value.is_u64(),
-                "truncate_prompt_tokens" => true,
-                _ => false,
-            })
-}
-
-impl HistoryCapture {
     // Only the actual policy selection can mint the observation for an attempt.
     pub(super) fn bind(
         &self,
@@ -116,6 +93,24 @@ impl HistoryCapture {
             echo: self.echo,
         }
     }
+}
+
+fn completion_history_input(request: &CompletionRequest) -> bool {
+    // Deliberate cache-read subset: history admits one prompt and only these extensions.
+    matches!(
+        request.prompt,
+        PromptInput::String(_) | PromptInput::IntArray(_)
+    ) && request.lora_path.is_none()
+        && completion_cache_read_fallback(request).is_none()
+        && request
+            .other
+            .iter()
+            .all(|(field, value)| match field.as_str() {
+                "add_special_tokens" | "return_token_ids" => value.is_boolean(),
+                "priority" => value.is_i64() || value.is_u64(),
+                "truncate_prompt_tokens" | "session_id" => true,
+                _ => false,
+            })
 }
 
 impl HistoryAttempt {
@@ -163,11 +158,9 @@ impl HistoryAttempt {
 
     fn commit(self) {
         // The worker at output time can differ from the one selected earlier.
-        if let (Some(kv), Some(worker)) = (
-            kv_aware_ops(self.policy.as_ref()),
-            self.registry.get_by_url(&self.worker_url),
-        ) {
-            kv.observe_completion_milestone(worker.as_ref(), self.observation);
+        if let Some(worker) = self.registry.get_by_url(&self.worker_url) {
+            self.observation
+                .commit(self.policy.as_ref(), worker.as_ref());
         }
     }
 }
@@ -305,6 +298,27 @@ mod tests {
                 Some(("suffix", json!("tail"))),
                 Some(false),
             ),
+            (
+                "nested session",
+                Http,
+                json!(vec![7; 33]),
+                Some(("session_params", json!({"session_id": "s"}))),
+                Some(true),
+            ),
+            (
+                "invalid session",
+                Http,
+                json!(vec![7; 33]),
+                Some(("session_id", json!(7))),
+                None,
+            ),
+            (
+                "flat session",
+                Http,
+                json!(vec![7; 33]),
+                Some(("session_id", json!("s"))),
+                Some(true),
+            ),
             ("gRPC IDs", Grpc, json!([1, 2]), None, Some(true)),
             ("gRPC text", Grpc, json!("prompt"), None, None),
         ] {
@@ -313,7 +327,7 @@ mod tests {
                 body[field] = value;
             }
             let request: CompletionRequest = serde_json::from_value(body).unwrap();
-            let capture = KvAwareHistoryHook::capture(
+            let capture = HistoryCapture::capture(
                 true,
                 Some(pool),
                 &request,
@@ -323,6 +337,44 @@ mod tests {
             );
             assert_eq!(capture.map(|c| c.request.direct_ids), direct, "{case}");
         }
+    }
+
+    fn completion_observer() -> HttpHistoryAttempt {
+        HttpHistoryAttempt {
+            attempt: None,
+            history_pending: Some(HistoryOutput::Completion),
+            load_pending: true,
+            observer: CompletionOutputObserver::new(false),
+        }
+    }
+
+    #[test]
+    fn completion_crlf_limit_is_independent_of_chunk_boundaries() {
+        let mut event = br#"data: {"choices":[{"text":"output"}]}"#.to_vec();
+        event.resize(1024 * 1024 - 4, b' ');
+        event.extend_from_slice(b"\r\n\r\n");
+        let mut exact = completion_observer();
+        assert_eq!(exact.observe(b": ping\r\n\r"), (false, false));
+        assert_eq!(
+            exact.observe(&[b"\n", event.as_slice()].concat()),
+            (true, true),
+            "exact after ping"
+        );
+
+        event.insert(6, b' ');
+        let mut split = completion_observer();
+        let (prefix, lf) = event.split_at(event.len() - 1);
+        assert_eq!(
+            completion_observer().observe(&event),
+            (false, false),
+            "oversized CRLF"
+        );
+        assert_eq!(split.observe(prefix), (false, false), "pending last CR");
+        assert_eq!(split.observe(lf), (false, false), "oversized split CRLF");
+
+        let mut bare = completion_observer();
+        assert_eq!(bare.observe(prefix), (false, false));
+        assert_eq!(bare.observe(b":"), (true, true), "bare CR at the limit");
     }
 
     #[test]
@@ -381,18 +433,12 @@ mod tests {
                 [(true, false), (false, false)],
             ),
         ] {
-            let observer = || HttpHistoryAttempt {
-                attempt: None,
-                history_pending: Some(HistoryOutput::Completion),
-                load_pending: true,
-                observer: CompletionOutputObserver::new(false),
-            };
-            let mut split = observer();
+            let mut split = completion_observer();
             assert_eq!(split.observe(first), expected[0], "{case}: first chunk");
             assert_eq!(split.observe(second), expected[1], "{case}: second chunk");
             assert_eq!(split.observe(TEXT), (false, false), "{case}: no repeat");
             assert_eq!(
-                observer().observe(&[first, second].concat()),
+                completion_observer().observe(&[first, second].concat()),
                 (
                     expected[0].0 || expected[1].0,
                     expected[0].1 || expected[1].1
@@ -413,57 +459,56 @@ mod tests {
             (
                 "final completion text",
                 r#"{"error":null,"choices":[{"text":" ","finish_reason":"stop"}]}"#,
-                [true, true, false, false],
+                [true, false, false],
             ),
             (
                 "chat delta",
                 r#"{"choices":[{"delta":{"content":"generated"}}]}"#,
-                [false, false, true, false],
+                [false, true, false],
             ),
             (
                 "chat message",
                 r#"{"choices":[{"message":{"content":"generated"},"finish_reason":"length"}]}"#,
-                [false, false, false, true],
+                [false, false, true],
             ),
             (
                 "wrong types and empty text",
                 r#"{"choices":[{"text":"","delta":{"content":42},"message":{"content":[]}}]}"#,
-                [false; 4],
+                [false; 3],
             ),
             (
                 "role, reasoning, tools and prompt metadata",
                 r#"{"choices":[{"prompt_token_ids":[1],"delta":{"role":"assistant","reasoning":"hidden","tool_calls":[{}]},"message":{"role":"assistant","reasoning_content":"hidden","tool_calls":[{}]}}]}"#,
-                [false; 4],
+                [false; 3],
             ),
             (
                 "usage only",
                 r#"{"choices":[],"usage":{"completion_tokens":1}}"#,
-                [false; 4],
+                [false; 3],
             ),
             (
                 "incomplete JSON",
                 r#"{"choices":[{"text":"partial"}"#,
-                [false; 4],
+                [false; 3],
             ),
             (
                 "abort takes precedence over text in any choice",
                 r#"{"choices":[{"text":"not output","delta":{"content":"not output"},"message":{"content":"not output"}},{"finish_reason":"abort"}]}"#,
-                [false; 4],
+                [false; 3],
             ),
             (
                 "error object takes precedence over text",
                 r#"{"object":"error","choices":[{"text":"not output","delta":{"content":"not output"},"message":{"content":"not output"}}]}"#,
-                [false; 4],
+                [false; 3],
             ),
             (
                 "non-null error field takes precedence over text",
                 r#"{"error":{},"choices":[{"text":"not output","delta":{"content":"not output"},"message":{"content":"not output"}}]}"#,
-                [false; 4],
+                [false; 3],
             ),
         ] {
             for ((output, mode), expected) in [
-                (HistoryOutput::Completion, "completion stream"),
-                (HistoryOutput::Completion, "completion body"),
+                (HistoryOutput::Completion, "completion"),
                 (HistoryOutput::ChatDelta, "chat stream"),
                 (HistoryOutput::ChatMessage, "chat body"),
             ]
