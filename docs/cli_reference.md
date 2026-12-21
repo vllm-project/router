@@ -55,6 +55,7 @@ width. `f32` and `f64` are floating-point values. Python's `integer` and
 | `--max-payload-size` | `usize` | `536870912` | `integer` | `536870912` | Maximum request body size in bytes; the default is 512 MiB. |
 | `--request-timeout-secs` | `u64` | `1800` | `integer` | `1800` | Request timeout in seconds. |
 | `--listen-backlog` | `u32` | `128` | `integer` | `128` | `listen(2)` backlog of the client-facing socket: how many completed connections can wait to be accepted. The kernel caps it at `net.core.somaxconn`. Raise it for clients that open many connections at once. Accepted range: 1 to 2147483647 in both CLIs. |
+| `--sse-forward-stall-timeout-secs` | `u64` | `120` | `integer` | `120` | Maximum wait for downstream queue capacity on each bounded HTTP SSE hand-off. Defaults to 120 seconds. Must be greater than 0. Independent of the upstream request timeout. |
 | `--pool-idle-timeout-secs` | `u64` | `2` | — | — | Idle lifetime for pooled backend HTTP connections in seconds; 0 disables reuse. |
 | `--max-concurrent-requests` | `usize` | `32768` | `integer` | `32768` | Token bucket capacity for request admission; does not enforce a hard limit on in-flight requests. |
 | `--queue-size` | — | — | `integer` | `100` | Pending request queue capacity; `0` disables queuing and returns 429 when full. |
@@ -241,6 +242,7 @@ The bootstrap port annotation is fixed to `vllm.ai/bootstrap-port`.
 | `--health-check-timeout-secs` | `u64` | `5` | `integer` | `5` | Health check request timeout in seconds. |
 | `--health-check-interval-secs` | `u64` | `60` | `integer` | `60` | Seconds between runtime health checks. |
 | `--health-check-endpoint` | `string` | `/health` | `string` | `/health` | Worker health endpoint path. |
+| `--worker-canary-interval-secs` | `u64` | `0` | `integer` | `0` | Idle worker generation check interval, or 0 to disable. See [worker canary](worker_canary.md). |
 
 ## Logging and metrics
 
@@ -279,10 +281,10 @@ has tracing support.
 | `--api-key` | `string` | `unset` | `string` | `unset` | Authorization key for the router's own requests to workers, including HTTP health checks. |
 | `--api-key-validation-urls` | `string [0..] (repeatable)` | `[]` | — | — | Validation URLs; an empty list falls back to comma-separated `API_KEY_VALIDATION_URLS` from the environment or `.env`. |
 
-The key is the bearer token the router sends on its own requests to HTTP
-workers, including health checks; clients authenticate to the router
-separately with `--api-key-validation-urls`. It is not sent yet on
-`/flush_cache`, `/get_load`, gRPC requests, or `--enable-igw` health checks.
+When `--api-key` is set, the router sends it as a Bearer token on its own HTTP
+requests to workers, including health checks, cache flushes, and load queries.
+For P/D, flush and load probes send it only to workers configured at startup.
+Clients authenticate to the router separately with `--api-key-validation-urls`.
 
 The startup wait and `add_worker` always probe `/health`, regardless of
 `--health-check-endpoint`.
