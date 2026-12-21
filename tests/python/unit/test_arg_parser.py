@@ -6,7 +6,8 @@ without starting actual router instances.
 """
 
 import argparse
-import dataclasses
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -17,50 +18,69 @@ from vllm_router.router import Router, policy_from_str
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
 
-class TestPdPressureLauncherArgs:
-    def test_existing_positional_arguments_keep_their_bindings(self):
-        fields = dataclasses.fields(RouterArgs)
-        assert fields[-1].name == "pd_pressure_config"
-        args = RouterArgs(*range(len(fields) - 1))
-        assert [getattr(args, f.name) for f in fields[:-1]] == list(
-            range(len(fields) - 1)
-        )
-        assert args.pd_pressure_config is None
-
-    def test_default_is_absent(self):
-        assert RouterArgs().pd_pressure_config is None
-        assert parse_router_args([]).pd_pressure_config is None
+class TestListenBacklogArg:
+    def test_default_keeps_existing_backlog(self):
+        assert RouterArgs().listen_backlog == 128
+        assert parse_router_args([]).listen_backlog == 128
 
     @pytest.mark.parametrize("use_prefix", [False, True])
-    @pytest.mark.parametrize("mode", ["shadow", "on"])
-    def test_json_passes_through_cli_and_native_constructor(self, use_prefix, mode):
-        value = '{"prefill":{"mode":"' + mode + '"},"decode":{"mode":"off"}}'
-        prefix = "router-" if use_prefix else ""
+    def test_cli_option(self, use_prefix):
+        flag = "--router-listen-backlog" if use_prefix else "--listen-backlog"
         parser = argparse.ArgumentParser()
         RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
-        namespace = parser.parse_args([f"--{prefix}pd-pressure-config", value])
-        args = RouterArgs.from_cli_args(namespace, use_router_prefix=use_prefix)
-        assert args.pd_pressure_config == value
-        with patch("vllm_router.router._Router") as native_router:
-            Router.from_args(args)
-        assert native_router.call_args.kwargs["pd_pressure_config"] == value
+        namespace = parser.parse_args([flag, "4096"])
+        router_args = RouterArgs.from_cli_args(namespace, use_router_prefix=use_prefix)
+        assert router_args.listen_backlog == 4096
 
-    @pytest.mark.parametrize("value", ["{}", '{"prefill":{"mode":"shadow"}}'])
-    def test_mini_lb_rejects_explicit_pressure_configuration(self, value):
-        args = RouterArgs(mini_lb=True, pd_pressure_config=value)
-        with patch("vllm_router.launch_router.MiniLoadBalancer") as mini:
-            with pytest.raises(ValueError, match="unsupported with mini_lb"):
-                launch_router(args)
-        mini.assert_not_called()
+    def test_is_appended_after_existing_fields_so_positional_callers_keep_their_slots(
+        self,
+    ):
+        """Existing positional RouterArgs(...) calls must not bind to listen_backlog.
 
-    def test_mini_lb_without_pressure_keeps_existing_path(self):
-        with patch("vllm_router.launch_router.MiniLoadBalancer") as mini:
-            launch_router(RouterArgs(mini_lb=True))
-        mini.assert_called_once()
-        mini.return_value.start.assert_called_once()
+        RouterArgs is a dataclass, so a field inserted in the middle shifts every
+        later positional slot. Anchor on fields that existed before listen_backlog,
+        so appending newer fields after it later does not break this test.
+        """
+        import dataclasses
+
+        names = [field.name for field in dataclasses.fields(RouterArgs)]
+        backlog = names.index("listen_backlog")
+        assert backlog > names.index("max_concurrent_requests")
+        assert backlog > names.index("prefix_preparation_timeout_ms")
+        assert (
+            names.index("worker_canary_interval_secs")
+            > names.index("sse_forward_stall_timeout_secs")
+            > names.index("mooncake_store_events")
+            > backlog
+        )
+
+    @pytest.mark.parametrize("value", [0, -1, 2**31])
+    def test_rejects_out_of_range_backlog(self, value):
+        with pytest.raises(ValueError, match="listen_backlog"):
+            RouterArgs(listen_backlog=value)._validate_router_args()
 
 
 class TestKvLauncherArgs:
+    def test_mooncake_store_events_reaches_native_config(self):
+        # A subprocess times out if losing the option lets the server start.
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from vllm_router.launch_router import parse_router_args\n"
+                "from vllm_router.router import Router\n"
+                "args = parse_router_args(['--mooncake-store-events', 'invalid-endpoint'])\n"
+                "Router.from_args(args).start()",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert result.returncode != 0
+        assert "ValueError: Configuration validation failed" in result.stderr
+        assert "--mooncake-store-events" in result.stderr
+
     def test_defaults(self):
         args = parse_router_args([])
         assert args.kv_aware_session_affinity_ttl_secs is None
@@ -113,6 +133,24 @@ class TestKvLauncherArgs:
         assert router._router is native_router.return_value
 
 
+@pytest.mark.parametrize("use_prefix", [False, True])
+def test_worker_canary_launcher_args(use_prefix):
+    parser = argparse.ArgumentParser()
+    RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+    assert (
+        RouterArgs.from_cli_args(
+            parser.parse_args([]), use_router_prefix=use_prefix
+        ).worker_canary_interval_secs
+        == 0
+    )
+    prefix = "router-" if use_prefix else ""
+    namespace = parser.parse_args([f"--{prefix}worker-canary-interval-secs", "7"])
+    args = RouterArgs.from_cli_args(namespace, use_router_prefix=use_prefix)
+    with patch("vllm_router.router._Router") as native_router:
+        Router.from_args(args)
+    assert native_router.call_args.kwargs["worker_canary_interval_secs"] == 7
+
+
 class TestSessionAffinityArgs:
     def test_defaults_leave_it_off(self):
         args = parse_router_args([])
@@ -157,6 +195,14 @@ class TestSessionAffinityArgs:
         events_at = names.index("pd_kv_events")
         assert names.index("session_affinity") > events_at
         assert names.index("session_affinity_ttl_secs") > events_at
+        # New options are appended, so existing positional callers keep working.
+        assert names.index("listen_backlog") > events_at
+        assert (
+            names.index("worker_canary_interval_secs")
+            > names.index("sse_forward_stall_timeout_secs")
+            > names.index("mooncake_store_events")
+            > names.index("listen_backlog")
+        )
 
         from vllm_router_rs import PolicyType
 

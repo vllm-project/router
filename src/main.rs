@@ -255,6 +255,9 @@ struct CliArgs {
     /// KV cache layouts for colocated or P/D workers, keyed by worker URL.
     #[arg(long)]
     kv_hybrid_layout: Option<std::path::PathBuf>,
+    /// Mooncake Store event publisher for KV-aware routing.
+    #[arg(long)]
+    mooncake_store_events: Option<String>,
     /// Transfer credit for host-resident KV blocks.
     #[arg(long, default_value_t = 0.8)]
     kv_penalty_host: f64,
@@ -364,11 +367,21 @@ struct CliArgs {
     #[arg(long, default_value_t = 1800)]
     request_timeout_secs: u64,
 
+    /// Maximum time in seconds for an SSE frame to wait for downstream queue capacity
+    #[arg(long, default_value_t = vllm_router_rs::config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS)]
+    sse_forward_stall_timeout_secs: u64,
+
     /// Idle timeout in seconds for pooled backend HTTP connections. Should be
     /// lower than the backend's keep-alive timeout (vLLM defaults to 5s); 0
     /// disables connection reuse entirely
     #[arg(long, default_value_t = vllm_router_rs::server::DEFAULT_POOL_IDLE_TIMEOUT_SECS)]
     pool_idle_timeout_secs: u64,
+
+    /// `listen(2)` backlog of the client-facing socket: how many completed
+    /// connections can wait to be accepted. The kernel caps it at
+    /// net.core.somaxconn. Raise it for clients that open many connections at once
+    #[arg(long, default_value_t = vllm_router_rs::server::DEFAULT_LISTEN_BACKLOG, value_parser = clap::value_parser!(u32).range(1..=2_147_483_647))]
+    listen_backlog: u32,
 
     /// Maximum number of concurrent requests allowed
     #[arg(long, default_value_t = 32768)]
@@ -444,6 +457,10 @@ struct CliArgs {
     /// Health check endpoint path
     #[arg(long, default_value = "/health")]
     health_check_endpoint: String,
+
+    /// Probe idle standalone HTTP workers every N seconds (0 disables generation canaries)
+    #[arg(long, default_value_t = 0)]
+    worker_canary_interval_secs: u64,
 
     // IGW (Inference Gateway) configuration
     /// Enable Inference Gateway mode
@@ -683,12 +700,14 @@ impl CliArgs {
             pd_kv_event_sources: kv_sources.pd,
             pd_worker_pairs: vllm_router_rs::config::parse_pd_worker_pairs(&self.pd_pair)?,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
+            mooncake_store_events: self.mooncake_store_events.clone(),
             policy,
             connection_mode,
             host: self.host.clone(),
             port: self.port,
             max_payload_size: self.max_payload_size,
             request_timeout_secs: self.request_timeout_secs,
+            sse_forward_stall_timeout_secs: self.sse_forward_stall_timeout_secs,
             worker_startup_timeout_secs: self.worker_startup_timeout_secs,
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
@@ -789,6 +808,7 @@ impl CliArgs {
             prometheus_config,
             request_timeout_secs: self.request_timeout_secs,
             pool_idle_timeout_secs: self.pool_idle_timeout_secs,
+            listen_backlog: self.listen_backlog,
             request_id_headers: if self.request_id_headers.is_empty() {
                 None
             } else {
@@ -896,7 +916,8 @@ Provide --worker-urls or PD flags as usual.",
     // Block on the async startup function
     println!("DEBUG: Starting server startup function");
     runtime.block_on(async move {
-        let result = server::startup(server_config).await;
+        let interval = std::time::Duration::from_secs(cli_args.worker_canary_interval_secs);
+        let result = server::startup_with_worker_canary(server_config, interval).await;
         // Shut down OTel while the Tokio runtime is still alive so the
         // BatchSpanProcessor can flush its final batch.
         if vllm_router_rs::otel_trace::is_otel_enabled() {
@@ -912,6 +933,41 @@ Provide --worker-urls or PD flags as usual.",
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_canary_cli_defaults_off() {
+        assert_eq!(
+            CliArgs::parse_from(["vllm-router"]).worker_canary_interval_secs,
+            0
+        );
+    }
+
+    #[test]
+    fn cli_listen_backlog_default_and_range() {
+        let parse = |extra: &[&str]| {
+            let mut cli = vec!["vllm-router"];
+            cli.extend_from_slice(extra);
+            CliArgs::try_parse_from(cli)
+        };
+        assert_eq!(
+            parse(&[]).unwrap().listen_backlog,
+            vllm_router_rs::server::DEFAULT_LISTEN_BACKLOG
+        );
+        assert_eq!(
+            parse(&["--listen-backlog", "4096"]).unwrap().listen_backlog,
+            4096
+        );
+        // Same bounds as the Python launcher; the upper bound is i32::MAX because
+        // tokio casts the backlog to i32 before calling listen(2).
+        assert_eq!(
+            parse(&["--listen-backlog", "2147483647"])
+                .unwrap()
+                .listen_backlog,
+            2_147_483_647
+        );
+        assert!(parse(&["--listen-backlog", "0"]).is_err());
+        assert!(parse(&["--listen-backlog", "2147483648"]).is_err());
+    }
 
     #[test]
     fn cli_accepts_mooncake_v2() {
@@ -988,6 +1044,7 @@ mod tests {
     #[test]
     fn static_event_options_admit_plain_attention_without_layout() {
         let worker = "http://127.0.0.1:8000";
+        let store_endpoint = "tcp://127.0.0.1:5556";
         for pd in [false, true] {
             let mut cli = vec![
                 "vllm-router",
@@ -999,6 +1056,8 @@ mod tests {
                 "http://127.0.0.1:8000=tcp://127.0.0.1:5558",
                 "--kv-event-model",
                 "qwen3",
+                "--mooncake-store-events",
+                store_endpoint,
             ];
             let prefill = if pd {
                 cli.extend([
@@ -1018,6 +1077,10 @@ mod tests {
                 .to_router_config(prefill)
                 .unwrap();
             config.validate().unwrap();
+            assert_eq!(
+                config.mooncake_store_events.as_deref(),
+                Some(store_endpoint)
+            );
             let layout = if pd {
                 config.pd_kv_event_sources[worker].hybrid.as_ref().unwrap()
             } else {
@@ -1036,38 +1099,30 @@ mod tests {
     }
 
     #[test]
-    fn parses_optional_pd_pressure_json_and_rejects_invalid_config() {
-        let args = CliArgs::try_parse_from(["vllm-router", "--worker-urls", "http://worker:8000"])
-            .unwrap();
-        assert!(args.to_router_config(vec![]).unwrap().pd_pressure.is_none());
+    fn sse_stall_timeout_can_be_tuned_independently() {
         let args = CliArgs::try_parse_from([
             "vllm-router",
-            "--vllm-pd-disaggregation",
-            "--decode",
-            "http://d:8000",
-            "--pd-pressure-config",
-            r#"{"prefill":{"mode":"on"},"decode":{"mode":"on"}}"#,
+            "--worker-urls",
+            "http://127.0.0.1:8000",
+            "--request-timeout-secs",
+            "900",
+            "--sse-forward-stall-timeout-secs",
+            "75",
         ])
         .unwrap();
-        let config = args
-            .to_router_config(vec![("http://p:8000".into(), None)])
-            .unwrap();
-        assert!(config.pd_pressure.as_ref().unwrap().prefill.enabled());
+        let config = args.to_router_config(Vec::new()).unwrap();
+        assert_eq!(config.request_timeout_secs, 900);
+        assert_eq!(config.sse_forward_stall_timeout_secs, 75);
         assert!(config.validate().is_ok());
-        for value in [
-            "bad JSON",
-            r#"{"decode":{"mode":"on","low":0.9,"high":0.8}}"#,
-        ] {
-            let args = CliArgs::try_parse_from([
-                "vllm-router",
-                "--worker-urls",
-                "http://worker:8000",
-                "--pd-pressure-config",
-                value,
-            ])
-            .unwrap();
-            assert!(args.to_router_config(vec![]).is_err());
-        }
+        let zero_budget = RouterConfig {
+            sse_forward_stall_timeout_secs: 0,
+            ..config
+        };
+        assert!(matches!(
+            zero_budget.validate(),
+            Err(ConfigError::InvalidValue { field, .. })
+                if field == "sse_forward_stall_timeout_secs"
+        ));
     }
 
     #[test]

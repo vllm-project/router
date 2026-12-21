@@ -109,10 +109,16 @@ class RouterArgs:
     cb_timeout_duration_secs: int = 60
     cb_window_duration_secs: int = 120
     disable_circuit_breaker: bool = False
-    # Append new fields here so existing positional RouterArgs(...) calls keep their binding;
-    # dataclass kw_only needs Python 3.10 and this package supports 3.8.
+    # Preserve the upstream positional binding for the prefix preparation timeout.
     prefix_preparation_timeout_ms: int = 1000
-    pd_pressure_config: Optional[str] = None
+    # listen(2) backlog of the client-facing socket (kernel caps it at net.core.somaxconn).
+    # Appended for the same positional-binding reason as above.
+    listen_backlog: int = 128
+    mooncake_store_events: Optional[str] = None
+    # Maximum wait for a frame to enter the Rust router's downstream SSE queue.
+    sse_forward_stall_timeout_secs: int = 120
+    # Idle worker generation probe interval; appended last to preserve positional slots.
+    worker_canary_interval_secs: int = 0
 
     @staticmethod
     def add_cli_args(
@@ -315,6 +321,11 @@ class RouterArgs:
             f"--{prefix}kv-hybrid-layout",
             type=str,
             help="KV cache layout JSON keyed by worker URL.",
+        )
+        parser.add_argument(
+            f"--{prefix}mooncake-store-events",
+            type=str,
+            help="Mooncake Store event publisher for KV-aware routing.",
         )
         parser.add_argument(
             f"--{prefix}kv-event-topic",
@@ -554,6 +565,18 @@ class RouterArgs:
             default=RouterArgs.request_timeout_secs,
             help="Request timeout in seconds",
         )
+        parser.add_argument(
+            f"--{prefix}listen-backlog",
+            type=int,
+            default=RouterArgs.listen_backlog,
+            help="listen(2) backlog of the client-facing socket: how many completed connections can wait to be accepted. The kernel caps it at net.core.somaxconn. Raise it for clients that open many connections at once",
+        )
+        parser.add_argument(
+            f"--{prefix}sse-forward-stall-timeout-secs",
+            type=int,
+            default=RouterArgs.sse_forward_stall_timeout_secs,
+            help="Maximum time in seconds for an SSE frame to wait for downstream queue capacity",
+        )
         # Retry configuration
         parser.add_argument(
             f"--{prefix}retry-max-retries",
@@ -643,6 +666,12 @@ class RouterArgs:
             help="Health check endpoint path",
         )
         parser.add_argument(
+            f"--{prefix}worker-canary-interval-secs",
+            type=int,
+            default=RouterArgs.worker_canary_interval_secs,
+            help="Probe idle standalone HTTP workers every N seconds (0 disables canaries)",
+        )
+        parser.add_argument(
             f"--{prefix}max-concurrent-requests",
             type=int,
             default=RouterArgs.max_concurrent_requests,
@@ -719,6 +748,11 @@ class RouterArgs:
         return cls(**args_dict)
 
     def _validate_router_args(self):
+        if not 1 <= self.listen_backlog <= 2**31 - 1:
+            raise ValueError("listen_backlog must be between 1 and 2147483647")
+        if self.sse_forward_stall_timeout_secs <= 0:
+            raise ValueError("sse_forward_stall_timeout_secs must be > 0")
+
         if self.kv_aware_session_affinity_ttl_secs is not None and not (
             1 <= self.kv_aware_session_affinity_ttl_secs <= 31_536_000
         ):

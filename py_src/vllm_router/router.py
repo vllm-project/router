@@ -99,7 +99,11 @@ class Router:
             Example: ['x-my-request-id', 'x-custom-trace-id']. Default: None
         bootstrap_port_annotation: Kubernetes annotation name for bootstrap port (PD mode).
             Default: 'vllm.ai/bootstrap-port'
-        request_timeout_secs: Request timeout in seconds. Default: 600
+        request_timeout_secs: Request timeout in seconds. Default: 1800
+        listen_backlog: listen(2) backlog of the client-facing socket; the kernel caps it
+            at net.core.somaxconn. Default: 128
+        sse_forward_stall_timeout_secs: Maximum wait in seconds for downstream SSE
+            queue capacity in the Rust router. Default: 120
         max_concurrent_requests: Maximum number of concurrent requests allowed for rate limiting. Default: 256
         queue_size: Queue size for pending requests when max concurrent limit reached (0 = no queue, return 429 immediately). Default: 100
         queue_timeout_secs: Maximum time (in seconds) a request can wait in queue before timing out. Default: 60
@@ -110,6 +114,7 @@ class Router:
         health_check_timeout_secs: Timeout in seconds for health check requests. Default: 5
         health_check_interval_secs: Interval in seconds between runtime health checks. Default: 60
         health_check_endpoint: Health check endpoint path. Default: '/health'
+        worker_canary_interval_secs: Idle worker generation probe interval. Default: 0 (disabled)
         enable_program_scheduling: Enable Program-level scheduling with verified exact counts and estimation fallback. Default: False
         pd_pressure_config: Optional JSON string configuring native P/D pressure observation.
             Each enabled stage requires cache_aware; off/shadow/on, default off. Program scheduling,

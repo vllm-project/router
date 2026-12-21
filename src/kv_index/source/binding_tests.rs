@@ -140,6 +140,8 @@ fn inferred_full_revokes_credit_on_an_incompatible_root_or_event_shape() {
         ("missing cache kind", SourceError::InvalidBatch),
         ("lookahead", SourceError::InvalidBatch),
     ] {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
         let index = full_binding(target(), 16).require_root_proof();
         index.begin_empty(0);
         index
@@ -168,6 +170,17 @@ fn inferred_full_revokes_credit_on_an_incompatible_root_or_event_shape() {
             "{case}"
         );
         assert_eq!(index.reusable_tokens(&tokens, usize::MAX), 0, "{case}");
+        let scrape = recorder.handle().render();
+        let mismatch =
+            r#"vllm_router_kv_events_total{event_type="stored",status="root_hash_mismatch"} 1"#;
+        assert_eq!(
+            scrape.lines().any(|line| line == mismatch),
+            case == "root",
+            "{case}: {scrape}"
+        );
+        if case == "root" {
+            assert!(!scrape.contains(r#"status="invalid_block""#), "{scrape}");
+        }
     }
 }
 
