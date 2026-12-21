@@ -65,7 +65,6 @@ impl PdKvState {
     pub(super) async fn start(
         client: reqwest::Client,
         api_key: Option<String>,
-        kv_probe_key: Option<String>,
         prefix_preparation_timeout: Duration,
         sources: HashMap<String, crate::config::types::PdKvEventSources>,
         mooncake_endpoint: Option<String>,
@@ -90,7 +89,7 @@ impl PdKvState {
         state.allow_hybrid_layouts = allow_hybrid_layouts;
         state.render_images = render_images;
         state.nixl_decode_replay = connector == KvConnector::Nixl;
-        state.supervisor.set_api_key(kv_probe_key);
+        state.supervisor.set_api_key(state.api_key.clone());
         state.supervisor.set_strict_recovery(strict_recovery);
         state.supervisor.set_mooncake_endpoint(mooncake_endpoint);
         state.supervisor.set_pd_connector(connector);
@@ -195,6 +194,8 @@ impl PdKvState {
     }
 
     pub(super) fn track_zmq_decodes(&self, source: Box<DiscoveredDecodes>) {
+        // ZMQ addresses are untrusted. Disable credentials before publishing the source.
+        self.supervisor.disable_probe_auth();
         self.discovered_decodes.get_or_init(|| source);
     }
 
@@ -596,9 +597,8 @@ impl PdKvState {
 
     pub(super) fn local_prefill_revision(&self, worker: &dyn Worker) -> Option<u64> {
         let rank = u32::try_from(worker.dp_rank().unwrap_or(0)).ok()?;
-        let revision = self
-            .supervisor
-            .local_prefill_revision(worker.base_url(), rank)?;
+        let base = worker.base_url();
+        let revision = self.supervisor.local_prefill_revision(base, rank)?;
         if self.discovered_decodes.get().is_none() {
             return Some(revision);
         }
@@ -1330,7 +1330,6 @@ mod kv_input_tests {
         }
         let state = PdKvState::start(
             reqwest::Client::new(),
-            None,
             None,
             Duration::from_millis(crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS),
             HashMap::from([

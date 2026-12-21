@@ -3440,8 +3440,8 @@ impl VllmPDRouter {
                 addr
             );
 
-            // ZMQ advertisements are not trusted destinations for KV probe credentials.
-            let pd_router = PdRouterBase::new_with_kv_probe_key(vec![], vec![], ctx, None).await?;
+            // Create underlying PD router with empty worker lists (they'll be discovered dynamically)
+            let pd_router = PdRouterBase::new(vec![], vec![], ctx).await?;
 
             // Initialize service discovery
             let mut service_registry = ServiceRegistry::new();
@@ -5005,7 +5005,6 @@ mod tests {
         router.pd_router.kv_state = Some(
             super::super::pd_kv_state::PdKvState::start(
                 reqwest::Client::new(),
-                None,
                 None,
                 std::time::Duration::from_millis(
                     crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,

@@ -116,9 +116,7 @@ fn eligible_request(path: &str, request: &Value) -> bool {
         return false;
     }
     fn nonempty(items: &Value, valid: fn(&Value) -> bool) -> bool {
-        items
-            .as_array()
-            .is_some_and(|xs| !xs.is_empty() && xs.iter().all(valid))
+        matches!(items.as_array(), Some(xs) if !xs.is_empty() && xs.iter().all(valid))
     }
     let prompt = &request["prompt"];
     match path {
