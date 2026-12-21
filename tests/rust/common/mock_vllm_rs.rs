@@ -73,7 +73,7 @@ pub struct MockVllmRs {
     pub abort_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// After `hold_after` recorded requests, wait until [`HoldGate::release`].
     pub hold: Option<HoldGate>,
-    /// Hold only generated output; prompt info and stream headers are sent first.
+    /// Gate each generated frame after prompt info and stream headers.
     pub output_gate: Option<HoldGate>,
     pub kv_block_size: u32,
     pub served_model_name: String,
@@ -395,19 +395,19 @@ impl Inference for MockVllmRs {
                 let _ = tx.send(Err(Status::internal("decode failed"))).await;
                 return;
             }
-            if let Some(gate) = output_gate {
-                tokio::select! {
-                    _ = gate.wait() => {}
-                    _ = tx.closed() => {
-                        cancelled.fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                }
-            }
             let last = frames.len().saturating_sub(1);
             let total: u32 = frames.iter().map(|(_, ids)| ids.len() as u32).sum();
             let mut finish_kv = finish_kv;
             for (index, (text, token_ids)) in frames.into_iter().enumerate() {
+                if let Some(gate) = &output_gate {
+                    tokio::select! {
+                        _ = gate.wait() => {}
+                        _ = tx.closed() => {
+                            cancelled.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
                 let finish_info = (index == last).then(|| FinishInfo {
                     num_output_tokens: total,
                     finish_reason: finish_reason as i32,

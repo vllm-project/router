@@ -2959,11 +2959,17 @@ impl Router {
             // Streaming load still changes phase at its existing output-frame
             // boundary; the optional history hook owns no load receipt.
             let history = history.map(HistoryAttempt::grpc_callback);
-            let decode_load = (!is_stream).then(|| load.clone());
-            let on_first_output = (decode_load.is_some() || history.is_some()).then(|| {
+            // The callback is dropped at first output, before dispatch completes.
+            // Only the outer guard may release the request.
+            let decode_slot = if is_stream {
+                None
+            } else {
+                load.state.kv_slot.clone()
+            };
+            let on_first_output = (decode_slot.is_some() || history.is_some()).then(|| {
                 Arc::new(move || {
-                    if let Some(load) = &decode_load {
-                        load.begin_decode();
+                    if let Some(slot) = &decode_slot {
+                        slot.begin_decode();
                     }
                     if let Some(observe) = &history {
                         observe();

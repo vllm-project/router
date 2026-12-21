@@ -116,11 +116,20 @@ async fn grpc_history_observes_valid_output_for_completion() {
     {
         let case = format!("stream={stream}, return_token_ids={return_token_ids:?}");
         let gate = HoldGate::hold_all();
-        let (workers, ctx, app, _publishers) = history_app(MockVllmRs {
+        let finish = HoldGate::new(1);
+        let mut worker = MockVllmRs {
             output_gate: Some(gate.clone()),
             ..Default::default()
-        })
-        .await;
+        };
+        if !stream {
+            // Hold admission first, then let one output through before the final frame.
+            worker.hold = worker.output_gate.replace(finish.clone());
+            worker.frames = Some(vec![
+                ("hello".into(), vec![7]),
+                (" world".into(), vec![8, 9]),
+            ]);
+        }
+        let (workers, ctx, app, _publishers) = history_app(worker).await;
         let policy = ctx.policy_registry.get_default_policy();
         let slots = policy
             .as_any()
@@ -147,6 +156,10 @@ async fn grpc_history_observes_valid_output_for_completion() {
             dp_rank: 0,
         };
         let before = slots.sample(&target);
+        let admitted = ctx
+            .worker_registry
+            .get_by_url(&workers[selected].grpc_url)
+            .unwrap();
         assert_eq!(
             (before.active_prefill_tokens, before.active_requests),
             (33, 1),
@@ -154,18 +167,24 @@ async fn grpc_history_observes_valid_output_for_completion() {
         );
         let eligible = history_reason_count(&handle, &["eligible_ordinary", "override"]);
         gate.release();
+        if !stream {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while slots.sample(&target).active_prefill_tokens != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("first output must switch to decode");
+            assert_eq!(slots.sample(&target).active_requests, 1, "{case}");
+            assert_eq!(admitted.load(), 1, "{case}");
+            finish.release();
+        }
         let response = first.await.unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let response = body_text(response).await;
         assert!(response.contains(if stream { "[DONE]" } else { "text_completion" }));
         assert_eq!(slots.sample(&target), Default::default());
-        assert_eq!(
-            ctx.worker_registry
-                .get_by_url(&workers[selected].grpc_url)
-                .unwrap()
-                .load(),
-            0
-        );
+        assert_eq!(admitted.load(), 0, "{case}");
         let second = history_request(app, stream, return_token_ids).await;
         assert_eq!(second.status(), axum::http::StatusCode::OK);
         body_text(second).await;
