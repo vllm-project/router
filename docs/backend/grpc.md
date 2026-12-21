@@ -259,7 +259,9 @@ tekken tokenizers, boundaries inside long messages, and HTTP worker pools.
 calls `GetServerInfo` on each selected worker and also `GetModelInfo` when
 reasoning may still be active. P/D can reuse those checks within the request.
 A cached gRPC channel can reconnect to a different worker at the same address,
-so the router repeats the checks on subsequent requests.
+so the router repeats the checks on subsequent requests. A schema or parser
+mismatch returns 502 for that attempt and leaves the regular pool's circuit
+breaker unchanged. Control RPC failures still follow the normal error path.
 
 ## P/D Disaggregation
 
@@ -289,7 +291,8 @@ answered the RPC.
 Decode body while Prefill is pending. If the 16-frame queue fills and the
 parser blocks on another data frame, it cannot read a later Decode error.
 Prefill can run to completion or timeout in that case. Once the parser
-observes a failure it signals the router before queuing the error frame.
+observes a failure it drops the Decode stream, starts cancellation for an
+unfinished P/D request and signals the router before queuing the error frame.
 
 The info endpoints behave as in colocated gRPC mode: `/v1/models`,
 `/get_model_info`, and `/get_server_info` are answered from the first prefill

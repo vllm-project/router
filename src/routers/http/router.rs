@@ -2673,13 +2673,19 @@ impl Router {
                     )
                     .await;
 
-                // Client errors (4xx) are not worker failures - only server errors (5xx)
-                // should count against the circuit breaker.
                 let status = response.status();
-                let was_available = worker.is_available();
-                worker.record_outcome(status.is_success() || status.is_client_error());
-                if was_available != worker.is_available() {
-                    self.worker_registry.notify_worker_state_change();
+                // A schema or parser mismatch is specific to this request. Leave
+                // the circuit unchanged, including any prior transport failures.
+                let mismatch = status == StatusCode::BAD_GATEWAY
+                    && response.extensions()
+                        .get::<crate::backend::grpc::ChatCapabilityMismatch>()
+                        .is_some();
+                if !mismatch {
+                    let was_available = worker.is_available();
+                    worker.record_outcome(status.is_success() || status.is_client_error());
+                    if was_available != worker.is_available() {
+                        self.worker_registry.notify_worker_state_change();
+                    }
                 }
                 if is_retryable_status(status)
                     && (kv_ops.is_some()

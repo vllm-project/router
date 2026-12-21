@@ -133,6 +133,11 @@ impl Drop for EngineAbortGuard {
     }
 }
 
+/// A schema or parser mismatch prevents this request from using the worker.
+/// The regular pool may still use the worker for unconstrained traffic.
+#[derive(Clone, Copy)]
+pub(crate) struct ChatCapabilityMismatch;
+
 // Schema 0.6 first advertises its version; older peers silently ignore unknown fields.
 async fn require_reasoning_gate_support(
     channel: &Channel,
@@ -161,6 +166,7 @@ async fn require_reasoning_gate_support(
     {
         return Err((
             StatusCode::BAD_GATEWAY,
+            axum::Extension(ChatCapabilityMismatch),
             format!(
                 "constrained gRPC chat requires worker schema >=0.6.0; GetServerInfo reports {:?}",
                 info.proto_version
@@ -174,6 +180,7 @@ async fn require_reasoning_gate_support(
         let Some(expected) = request.handle.reasoning_parser_name() else {
             return Err((
                 StatusCode::BAD_GATEWAY,
+                axum::Extension(ChatCapabilityMismatch),
                 "no local reasoning parser for constrained chat",
             )
                 .into_response());
@@ -187,7 +194,15 @@ async fn require_reasoning_gate_support(
         .map_err(|e| (grpc_status_code(&e), format!("gRPC GetModelInfo: {e}")).into_response())?
         .into_inner();
         if model.reasoning_parser != expected {
-            return Err((StatusCode::BAD_GATEWAY, format!("constrained gRPC chat requires reasoning parser {expected:?}, worker reports {:?}", model.reasoning_parser)).into_response());
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                axum::Extension(ChatCapabilityMismatch),
+                format!(
+                    "constrained gRPC chat requires reasoning parser {expected:?}, worker reports {:?}",
+                    model.reasoning_parser
+                ),
+            )
+                .into_response());
         }
     }
     Ok(())

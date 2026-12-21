@@ -407,7 +407,9 @@ async fn stream_events(
         if let Some(observer) = &reply.observer {
             observer.record_error();
         }
-        // Concurrent P/D holds the body until Prefill settles or Decode fails.
+        // A full client queue must not hold the failed RPC or delay Decode Abort.
+        drop(events);
+        drop(reply.abort);
         failed_tx.send_replace(true);
         let _ = producer_output_frame
             .send_bounded(&tx, Ok(line), false)
@@ -518,7 +520,9 @@ mod tests {
             let events = events.chain(futures_util::stream::once(async {
                 Err(parser_error("injected failure"))
             }));
-            let mut response = stream_events(events.boxed(), test_reply(None)).await;
+            let mut reply = test_reply(None);
+            let mut abort = arm_abort(&mut reply);
+            let mut response = stream_events(events.boxed(), reply).await;
             let failure = response
                 .extensions()
                 .get::<GrpcStreamTask>()
@@ -541,6 +545,8 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), failure)
                 .await
                 .unwrap();
+            // The body is still full, but engine cleanup must already have started.
+            assert_eq!(abort.try_recv(), Ok(()));
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap();

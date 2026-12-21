@@ -762,6 +762,53 @@ async fn deepseek_v41_streams_arguments_and_preserves_collected_output() {
 }
 
 #[tokio::test]
+async fn capability_mismatch_does_not_trip_the_worker_circuit_breaker() {
+    use vllm_router_rs::config::{ConnectionMode, RouterConfig, RoutingMode};
+    use vllm_router_rs::routers::{http::router::Router, RouterTrait};
+
+    let model = model();
+    let mut gated = request(&model, false);
+    gated.tools = None;
+    gated.tool_choice = None;
+    gated.reasoning_effort = Some(vllm_router_rs::protocols::spec::ReasoningEffort::High);
+    gated.response_format = Some(serde_json::from_value(json!({"type":"json_object"})).unwrap());
+    let plain = fixture::chat_request(&model, "Hello", false);
+    for (version, reason) in [("", "worker schema"), ("0.6.0", "reasoning parser")] {
+        let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            proto_version: version.into(),
+            reasoning_parser: String::new(),
+            ..Default::default()
+        })
+        .await;
+        let urls = vec![worker.grpc_url.clone()];
+        let mut config = RouterConfig {
+            mode: RoutingMode::Regular {
+                worker_urls: urls.clone(),
+            },
+            connection_mode: ConnectionMode::Grpc,
+            disable_retries: true,
+            ..Default::default()
+        };
+        config.circuit_breaker.failure_threshold = 1;
+        let router = Router::new(urls, &common::create_test_context(config))
+            .await
+            .unwrap();
+        let response = router.route_chat(None, &gated, None).await;
+        assert_eq!(response.status(), 502);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains(reason), "{body:?}");
+        assert!(worker.captured().is_empty());
+        assert_eq!(router.route_chat(None, &plain, None).await.status(), 200);
+
+        // A real generation failure must still open the circuit.
+        *worker.state.next_generate.lock().unwrap() = Some(Err(tonic::Status::internal("failed")));
+        assert_eq!(router.route_chat(None, &plain, None).await.status(), 502);
+        assert_eq!(router.route_chat(None, &plain, None).await.status(), 503);
+        assert_eq!(worker.captured().len(), 2);
+    }
+}
+
+#[tokio::test]
 async fn constrained_chat_rejects_unversioned_worker_before_generation() {
     let model = model();
     let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
