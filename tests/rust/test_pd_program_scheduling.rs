@@ -18,12 +18,14 @@ use vllm_router_rs::{
 struct MockState {
     prefill: bool,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
+    next_error: Arc<Mutex<Option<axum::http::StatusCode>>>,
     body_gate: Option<Arc<tokio::sync::Semaphore>>,
     push: bool,
 }
 struct Mock {
     url: String,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
+    next_error: Arc<Mutex<Option<axum::http::StatusCode>>>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Mock {
@@ -44,7 +46,9 @@ async fn mock_with_options(
 ) -> Mock {
     let dp_size = if body_gate.is_some() { 1 } else { 2 };
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let next_error = Arc::default();
     let state = MockState {
+        next_error: Arc::clone(&next_error),
         prefill,
         calls: calls.clone(),
         body_gate,
@@ -63,7 +67,12 @@ async fn mock_with_options(
     let task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    Mock { url, calls, task }
+    Mock {
+        url,
+        calls,
+        task,
+        next_error,
+    }
 }
 async fn generate(
     State(state): State<MockState>,
@@ -90,6 +99,25 @@ async fn generate(
         params["transfer_mode"] = json!("push");
         params["remote_host"] = json!("127.0.0.1");
         params["remote_port"] = json!(49999);
+    }
+    let failure = state.next_error.lock().unwrap().take();
+    if let Some(status) = failure {
+        if let Some(gate) = state.body_gate {
+            gate.acquire().await.unwrap().forget();
+            if state.prefill && state.push {
+                // Let the test release the failure headers and error body separately.
+                let stream = futures_util::stream::once(async move {
+                    gate.acquire().await.unwrap().forget();
+                    Ok::<_, std::convert::Infallible>("stage failed")
+                });
+                return axum::http::Response::builder()
+                    .status(status)
+                    .header("content-type", "text/plain")
+                    .body(axum::body::Body::from_stream(stream))
+                    .unwrap();
+            }
+        }
+        return (status, "stage failed").into_response();
     }
     if let Some(gate) = state.body_gate {
         // P sends headers immediately, then stalls its body. D stalls before headers.
@@ -478,4 +506,72 @@ async fn chat_program_turns_use_the_same_decode_rank() {
     let calls = d.calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].0, calls[1].0);
+}
+
+#[tokio::test]
+async fn program_push_cancels_the_blocked_peer_on_either_stage_failure() {
+    use axum::http::StatusCode;
+    use std::time::Duration;
+    for fail_p in [true, false] {
+        let p_gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let d_gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let p = mock_with_options(true, Some(p_gate.clone()), true).await;
+        let d = controlled_mock(false, Some(d_gate.clone())).await;
+        let router = Arc::new(router_with_dp(&p, &d, true, 1).await);
+        let start = || {
+            let router = router.clone();
+            tokio::spawn(async move {
+                let response = router
+                    .route_completion(None, &request(true), Some("test"))
+                    .await;
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, body)
+            })
+        };
+        // Prime push mode using the identity supplied by the first P.
+        assert_eq!(start().await.unwrap().0, StatusCode::OK);
+        let (failed, release, status) = if fail_p {
+            (&p, &p_gate, StatusCode::BAD_REQUEST)
+        } else {
+            (&d, &d_gate, StatusCode::BAD_GATEWAY)
+        };
+        *failed.next_error.lock().unwrap() = Some(status);
+        let failing = start();
+        wait_calls(&p, 2).await;
+        wait_calls(&d, 2).await;
+        let decode = &router.worker_registry().get_decode_workers()[0];
+        assert_eq!(decode.load(), 1);
+        release.add_permits(1);
+        if fail_p {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while decode.load() != 0 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("Prefill failure headers must cancel Decode before the error body arrives");
+            assert!(!failing.is_finished(), "the error body is still pending");
+            assert_eq!(router.worker_registry().get_prefill_workers()[0].load(), 1);
+            p_gate.add_permits(1);
+        }
+        let (result, body) = tokio::time::timeout(Duration::from_secs(1), failing)
+            .await
+            .expect("the failed leg must not wait for its blocked peer")
+            .unwrap();
+        assert_eq!(result, status);
+        assert_eq!(body.as_ref(), b"stage failed");
+        // The same Program can dispatch again using the only P slot.
+        p_gate.add_permits(2);
+        d_gate.add_permits(2);
+        let next = tokio::time::timeout(Duration::from_secs(1), start())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.0, StatusCode::OK);
+        assert_eq!(p.calls.lock().unwrap().len(), 3);
+        assert_eq!(d.calls.lock().unwrap().len(), 3);
+    }
 }

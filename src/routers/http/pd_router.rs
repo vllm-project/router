@@ -255,7 +255,7 @@ impl PdRouterBase {
     /// Admission with a deferred decode commitment.
     ///
     /// `defer_decode` says the deployment can defer (see
-    /// `VllmPDRouter::decode_commit_can_defer`); the policy then decides whether
+    /// `PdRuntime::decode_commit_can_defer`); the policy then decides whether
     /// a dispatch-time re-selection is still meaningful. kv_aware reads live
     /// occupancy and affinity, and cache_aware re-runs from the prepared prefix
     /// selection, so both can decide at dispatch without re-rendering token

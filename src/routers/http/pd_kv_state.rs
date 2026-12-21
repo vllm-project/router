@@ -221,10 +221,9 @@ impl PdKvState {
     }
 
     pub(super) fn is_current_worker(&self, worker: &Arc<dyn Worker>) -> bool {
-        self.registry.as_ref().is_none_or(|registry| {
-            let current = registry.get_by_url(worker.url());
-            current.is_some_and(|registered| Arc::ptr_eq(worker, &registered))
-        })
+        self.registry
+            .as_ref()
+            .is_none_or(|registry| registry.is_current(worker))
     }
 
     async fn bind_pools(&self, pools: [StagePool<'_>; 2]) {
