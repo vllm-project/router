@@ -133,6 +133,7 @@ def jobs(tmp_path):
                     record("candidate")
                     mode = os.environ["MODE"]
                     if os.environ["NATIVE_GRPC"] == "1":
+                        import inspect
                         from contextlib import contextmanager
                         from benches.backend import bench_prefix_kvhit as bench
                         from tests.python.e2e.perf import path
@@ -158,9 +159,10 @@ def jobs(tmp_path):
                             finally:
                                 if mode == "cleanup":
                                     raise AssertionError("in-call stack.stop failed")
-                        test_prefix_kvhit_perf.test_prefix_kvhit_waves(
-                            bench, stack, settings, case, 1, wave,
-                        )
+                        entrypoint = test_prefix_kvhit_perf.test_prefix_kvhit_waves
+                        # Support the entrypoint before and after #734 removes RUNS.
+                        legacy = {"run_idx": 1} if "run_idx" in inspect.signature(entrypoint).parameters else {}
+                        entrypoint(bench, stack, settings, case, wave=wave, **legacy)
                         return
                     if mode == "skip":
                         pytest.skip("worker unavailable")
