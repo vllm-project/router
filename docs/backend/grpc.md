@@ -257,10 +257,12 @@ tekken tokenizers, boundaries inside long messages, and HTTP worker pools.
 
 **Capability checks.** Requests with an engine reasoning gate use a dedicated
 gRPC connection to each selected worker. On that connection the router checks
-the schema with `GetServerInfo` once and fetches `GetModelInfo` the first time
-reasoning may still be active. It compares the declared parser on every such
-request. This assumes stable capabilities on one connection. Failed RPCs are
-retried on later requests. Eviction or a new connection requires fresh checks.
+the schema with `GetServerInfo` once. A successful RPC also caches a missing,
+malformed or older schema as incompatible. Timeouts and failed control RPCs
+leave the check open for retry. The first request where reasoning may still
+be active fetches `GetModelInfo`. Each such request compares the declared
+parser. This assumes stable capabilities on one connection. Eviction or a
+new connection requires fresh checks.
 A request holding a disconnected channel can fail, including between Prefill
 and Decode. It cannot silently reconnect and send a checked request to a
 different worker. A schema or parser mismatch returns 502 for that attempt

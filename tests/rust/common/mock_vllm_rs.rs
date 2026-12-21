@@ -79,6 +79,7 @@ pub struct MockVllmRs {
     pub kv_block_size: u32,
     pub served_model_name: String,
     pub server_info_calls: Arc<AtomicUsize>,
+    pub fail_next_server_info: Arc<std::sync::atomic::AtomicBool>,
     pub model_info_calls: Arc<AtomicUsize>,
     pub proto_version: String,
     pub reasoning_parser: String,
@@ -149,6 +150,7 @@ impl Default for MockVllmRs {
             kv_block_size: 0,
             served_model_name: String::new(),
             server_info_calls: Default::default(),
+            fail_next_server_info: Default::default(),
             model_info_calls: Default::default(),
             proto_version: "0.6.0".into(),
             reasoning_parser: "qwen3".into(),
@@ -474,6 +476,9 @@ macro_rules! mock_control {
                 _request: Request<pb::GetServerInfoRequest>,
             ) -> Result<Response<pb::ServerInfo>, Status> {
                 self.server_info_calls.fetch_add(1, Ordering::Relaxed);
+                if self.fail_next_server_info.swap(false, Ordering::Relaxed) {
+                    return Err(Status::unavailable("control busy"));
+                }
                 Ok(Response::new(pb::ServerInfo {
                     engine_version: "mock".into(),
                     proto_version: self.proto_version.clone(),

@@ -67,10 +67,17 @@ impl GatedChannels {
     }
 }
 
+// A worker declaration is stable for the socket, including a missing or
+// incompatible version. A failed RPC tells us nothing about that declaration.
+enum SchemaSupport {
+    Supported,
+    Incompatible(String),
+}
+
 struct Connection {
     channel: Channel,
     socket: Weak<()>,
-    schema: OnceCell<()>,
+    schema: OnceCell<SchemaSupport>,
     parser: OnceCell<String>,
 }
 
@@ -119,9 +126,14 @@ impl Connection {
         let Some(gate) = &request.engine_reasoning_gate else {
             return Ok(());
         };
-        timeout(limit, self.schema.get_or_try_init(|| self.check_schema()))
+        let schema = timeout(limit, self.schema.get_or_try_init(|| self.schema_support()))
             .await
             .map_err(|_| timed_out("GetServerInfo"))??;
+        if let SchemaSupport::Incompatible(version) = schema {
+            return Err(mismatch(format!(
+                "constrained gRPC chat requires worker schema >=0.6.0; GetServerInfo reports {version:?}"
+            )));
+        }
         if gate.reasoning_ended == Some(true) {
             return Ok(());
         }
@@ -142,7 +154,7 @@ impl Connection {
         Ok(())
     }
 
-    async fn check_schema(&self) -> Result<(), Response> {
+    async fn schema_support(&self) -> Result<SchemaSupport, Response> {
         let info = ControlClient::new(self.channel.clone())
             .get_server_info(GetServerInfoRequest {})
             .await
@@ -150,15 +162,13 @@ impl Connection {
                 (grpc_status_code(&e), format!("gRPC GetServerInfo: {e}")).into_response()
             })?
             .into_inner();
-        if !semver::Version::parse(&info.proto_version)
+        if semver::Version::parse(&info.proto_version)
             .is_ok_and(|version| version >= semver::Version::new(0, 6, 0))
         {
-            return Err(mismatch(format!(
-                "constrained gRPC chat requires worker schema >=0.6.0; GetServerInfo reports {:?}",
-                info.proto_version
-            )));
+            Ok(SchemaSupport::Supported)
+        } else {
+            Ok(SchemaSupport::Incompatible(info.proto_version))
         }
-        Ok(())
     }
 
     async fn parser_name(&self) -> Result<String, Response> {

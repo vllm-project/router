@@ -860,6 +860,13 @@ async fn constrained_chat_rejects_unversioned_worker_before_generation() {
             .contains("worker schema >=0.6.0"));
         assert!(worker.captured().is_empty());
     }
+    assert_eq!(
+        worker
+            .state
+            .server_info_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
     // Auto tools without a grammar still work with the old wire contract.
     let prepared = frontend.prepare(request(&model, false)).await.unwrap();
     let response = frontend.dispatch(&worker.grpc_url, prepared).await;
@@ -987,6 +994,36 @@ async fn gated_requests_share_connection_probes_and_recheck_after_eviction() {
     frontend.remove_worker(&worker.grpc_url);
     assert_eq!(send(gated).await.status(), 200);
     assert_eq!(counts(), (2, 2));
+}
+
+#[tokio::test]
+async fn gated_chat_retries_transient_probes_but_remembers_incompatible_schema() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let model = model();
+    let frontend = EngineFrontend::new();
+    let mut req = request(&model, false);
+    req.response_format = Some(serde_json::from_value(json!({"type":"json_object"})).unwrap());
+    let prepared = frontend.prepare(req).await.unwrap();
+    for (version, status) in [("0.6.0", 200u16), ("0.5.9", 502), ("malformed", 502)] {
+        let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            proto_version: version.into(),
+            frames: Some(frames(&model, OUTPUT)),
+            ..Default::default()
+        })
+        .await;
+        worker.state.fail_next_server_info.store(true, Relaxed);
+        let send = || frontend.dispatch(&worker.grpc_url, prepared.clone());
+        assert_eq!(send().await.status(), 503);
+        assert!(worker.captured().is_empty());
+        let (first, second) = tokio::join!(send(), send());
+        assert_eq!(first.status(), status);
+        assert_eq!(second.status(), status);
+        assert_eq!(worker.state.server_info_calls.load(Relaxed), 2, "{version}");
+        frontend.remove_worker(&worker.grpc_url);
+        assert_eq!(send().await.status(), status);
+        assert_eq!(worker.state.server_info_calls.load(Relaxed), 3);
+        assert_eq!(worker.captured().len(), if status == 200 { 3 } else { 0 });
+    }
 }
 
 #[tokio::test]
