@@ -299,6 +299,34 @@ impl SessionAffinity {
     where
         F: FnOnce(FirstPick<'_>) -> Option<usize>,
     {
+        self.route_with_load(
+            key,
+            workers,
+            excluded,
+            wants_session_counts,
+            None,
+            first_pick,
+        )
+    }
+
+    /// Same as [`Self::route_first_pick`], with an optional load sample.
+    ///
+    /// Regular routing leaves `stage_load` unset and reads `Worker::load()`.
+    /// A P/D stage passes that stage's occupancy, one value per worker, so
+    /// the fair share uses the same sample `select_stage` already built.
+    /// The pin still matches the registered worker, not the occupancy view.
+    pub fn route_with_load<F>(
+        &self,
+        key: Option<&str>,
+        workers: &[Arc<dyn Worker>],
+        excluded: &[String],
+        wants_session_counts: bool,
+        stage_load: Option<&[usize]>,
+        first_pick: F,
+    ) -> Option<(usize, AffinityOutcome)>
+    where
+        F: FnOnce(FirstPick<'_>) -> Option<usize>,
+    {
         if self.mode == Mode::Off {
             let idx = first_pick(FirstPick {
                 counts: None,
@@ -363,7 +391,7 @@ impl SessionAffinity {
                 // Fair share reads every worker. Do that outside the map
                 // lock, then touch only if this pin is still the one we saw.
                 drop(store);
-                let holds = holds_under_fair_share(workers, idx);
+                let holds = holds_under_fair_share(workers, idx, stage_load);
                 let mut store = self.store.lock().unwrap();
                 // finish_session can retire this binder during the scan. A new
                 // binder on the same worker must not be touched by the old request.
@@ -471,17 +499,26 @@ fn has_alternative(workers: &[Arc<dyn Worker>], pinned: usize, excluded: &[Strin
         .any(|index| index != pinned && !excluded.iter().any(|item| item == workers[index].url()))
 }
 
-fn holds_under_fair_share(workers: &[Arc<dyn Worker>], pinned: usize) -> bool {
+fn sampled_load(workers: &[Arc<dyn Worker>], index: usize, stage_load: Option<&[usize]>) -> usize {
+    stage_load
+        .and_then(|loads| loads.get(index).copied())
+        .unwrap_or_else(|| workers[index].load())
+}
+
+fn holds_under_fair_share(
+    workers: &[Arc<dyn Worker>],
+    pinned: usize,
+    stage_load: Option<&[usize]>,
+) -> bool {
     let width = workers.len() as u128;
     if width == 0 {
         return false;
     }
-    let sum = workers
-        .iter()
-        .map(|worker| worker.load() as u128)
+    let sum = (0..workers.len())
+        .map(|index| sampled_load(workers, index, stage_load) as u128)
         .sum::<u128>();
     let fair_share = (sum + 1).div_ceil(width);
-    (workers[pinned].load() as u128) < fair_share
+    (sampled_load(workers, pinned, stage_load) as u128) < fair_share
 }
 
 /// Index of the pinned registration among the candidates, if it is usable.
@@ -735,6 +772,35 @@ mod tests {
             .unwrap();
         assert_eq!((again, outcome), (0, AffinityOutcome::Kept));
         assert_eq!(affinity.active_sessions(workers[0].as_ref()), 1);
+    }
+
+    #[test]
+    fn soft_stage_load_overrides_in_flight_load() {
+        // Occupancy, not Worker::load(), decides the P/D fair share. These
+        // workers stay at in-flight 0, so a pin that read Worker::load()
+        // would stay. Occupancy [1, 0] is at the share and must move.
+        let affinity = SessionAffinity::soft(7200);
+        let workers = pool(&["http://w0:8000", "http://w1:8000"]);
+        affinity
+            .route_with_load(Some("chat"), &workers, &[], false, Some(&[0, 0]), |_| {
+                Some(0)
+            })
+            .unwrap();
+        let (stayed, outcome) = affinity
+            .route_with_load(Some("chat"), &workers, &[], false, Some(&[0, 0]), |_| {
+                panic!("soft pin moved under fair share")
+            })
+            .unwrap();
+        assert_eq!((stayed, outcome), (0, AffinityOutcome::StickyHit));
+        let (moved, outcome) = affinity
+            .route_with_load(Some("chat"), &workers, &[], false, Some(&[1, 0]), |pick| {
+                assert_eq!(pick.avoid, Some(0));
+                Some(1)
+            })
+            .unwrap();
+        assert_eq!((moved, outcome), (1, AffinityOutcome::Rebind));
+        assert_eq!(affinity.active_sessions(workers[0].as_ref()), 0);
+        assert_eq!(affinity.active_sessions(workers[1].as_ref()), 1);
     }
 
     #[test]

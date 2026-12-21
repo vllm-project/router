@@ -9948,6 +9948,25 @@ mod tests {
         };
         let ctx = crate::server::AppContext::new(pd, Client::new(), 10, None, vec![]).unwrap();
         assert!(!ctx.policy_registry.session_affinity().is_enabled());
+        assert!(ctx.policy_registry.prefill_session_affinity().is_enabled());
+        assert!(ctx.policy_registry.decode_session_affinity().is_enabled());
+
+        let pd_soft = RouterConfig {
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![("http://prefill:8000".to_string(), None)],
+                decode_urls: vec!["http://decode:8000".to_string()],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            policy: PolicyConfig::RoundRobin,
+            session_affinity: SessionAffinityMode::Soft,
+            ..RouterConfig::default()
+        };
+        let ctx = crate::server::AppContext::new(pd_soft, Client::new(), 10, None, vec![]).unwrap();
+        assert!(!ctx.policy_registry.session_affinity().is_enabled());
+        assert!(ctx.policy_registry.prefill_session_affinity().is_enabled());
+        assert!(ctx.policy_registry.decode_session_affinity().is_enabled());
     }
 
     #[tokio::test]

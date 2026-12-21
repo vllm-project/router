@@ -1196,7 +1196,7 @@ mod tests {
     }
 
     #[test]
-    fn session_affinity_ttl_is_bounded_only_in_hard_mode() {
+    fn session_affinity_ttl_is_bounded_when_the_pin_is_on() {
         let config = |mode: &str, ttl: &str| {
             CliArgs::try_parse_from([
                 "vllm-router",
