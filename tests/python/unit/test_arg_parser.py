@@ -279,8 +279,21 @@ class TestSessionAffinityArgs:
     @pytest.mark.parametrize("ttl", [0, 31_536_001])
     def test_stage_ttl_is_bounded(self, stage, ttl):
         field = f"{stage}_session_affinity_ttl_secs"
+        options = {field: ttl}
+        RouterArgs(**options)._validate_router_args()
+        pd = RouterArgs(vllm_pd_disaggregation=True, enable_igw=True, **options)
+        pd._validate_router_args()
+        pd.session_affinity = "hard"
         with pytest.raises(ValueError, match=field):
-            RouterArgs(**{field: ttl})._validate_router_args()
+            pd._validate_router_args()
+        setattr(pd, f"{stage}_session_affinity", "off")
+        pd._validate_router_args()
+        pd.session_affinity = "off"
+        setattr(pd, f"{stage}_session_affinity", "hard")
+        setattr(pd, field, None)
+        pd.session_affinity_ttl_secs = ttl
+        with pytest.raises(ValueError, match=field):
+            pd._validate_router_args()
 
     def test_stage_mode_reaches_native_config(self):
         # A subprocess times out if losing the option lets the server start.

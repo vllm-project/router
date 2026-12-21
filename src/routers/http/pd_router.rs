@@ -1058,7 +1058,7 @@ impl PdRouterBase {
             }
             // A deferred decode decision is provisional, so its affinity
             // outcome is recorded by the commit, not here.
-            if !deferred && kv_aware_ops(decode_policy.as_ref()).is_some() {
+            if !deferred {
                 if let Some(outcome) = selection.decode.affinity_outcome {
                     crate::metrics::RouterMetrics::record_pd_affinity_decision("decode", outcome);
                 }

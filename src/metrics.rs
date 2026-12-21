@@ -838,8 +838,7 @@ impl RouterMetrics {
         }
     }
 
-    /// Per-stage kv_aware session-affinity outcome: bind / sticky_hit / rebind /
-    /// no_session / capacity_bypass.
+    /// Per-stage kv_aware affinity outcomes and hard Decode pin hits.
     pub fn record_pd_affinity_decision(stage: &str, outcome: &str) {
         counter!("vllm_router_pd_affinity_decisions_total",
             "stage" => stage.to_owned(),

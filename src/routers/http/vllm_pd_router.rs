@@ -1278,11 +1278,7 @@ impl VllmPDRouter {
         match source {
             DecodePoolSource::Registry => self.pd_router.worker_registry.get_decode_workers(),
             DecodePoolSource::Discovery => self
-                .discovery_candidates(
-                    self.service_registry
-                        .get_instance_snapshots(ServiceType::Decode),
-                    ServiceType::Decode,
-                )
+                .discovery_candidates(ServiceType::Decode)
                 .unwrap_or_else(|error| {
                     // A malformed registration is a configuration error that
                     // admission already reported; at commit it can only mean
@@ -1340,21 +1336,31 @@ impl VllmPDRouter {
         }
     }
 
-    /// Native P/D candidates. The cache drops a registration that is absent
-    /// from `instances`, so every caller passes the whole snapshot.
+    /// Serialize the registry snapshot with cache reconciliation. Otherwise
+    /// an older snapshot could evict a newer, still-live worker and break its pin.
     fn discovery_candidates(
         &self,
-        instances: Vec<DiscoveredInstance>,
         service_type: ServiceType,
     ) -> Result<Vec<Arc<dyn Worker>>, String> {
         let prefill = matches!(service_type, ServiceType::Prefill);
-        let keys = self.discovery_worker_keys(instances, service_type)?;
         let mut cache = self.discovery_workers.workers.lock().unwrap();
+        let instances = self
+            .service_registry
+            .get_instance_snapshots(service_type.clone());
+        let keys = self.discovery_worker_keys(instances, service_type)?;
+        let live: std::collections::HashSet<_> = keys.iter().collect();
+        cache.retain(|key, _| key.prefill != prefill || live.contains(key));
         let workers = keys
-            .iter()
-            .map(|key| Arc::clone(cache.entry(key.clone()).or_insert_with(|| key.build())))
+            .into_iter()
+            .map(|key| {
+                Arc::clone(
+                    cache
+                        .entry(key)
+                        .or_insert_with_key(DiscoveryWorkerKey::build),
+                )
+            })
             .collect();
-        cache.retain(|key, _| key.prefill != prefill || keys.contains(key));
+        drop(cache);
         Ok(Self::sorted_by_endpoint(workers))
     }
 
@@ -2318,16 +2324,8 @@ impl VllmPDRouter {
         path: &str,
         headers: Option<&HeaderMap>,
     ) -> Result<AdmittedPair, String> {
-        let prefill_workers = self.discovery_candidates(
-            self.service_registry
-                .get_instance_snapshots(ServiceType::Prefill),
-            ServiceType::Prefill,
-        )?;
-        let decode_workers = self.discovery_candidates(
-            self.service_registry
-                .get_instance_snapshots(ServiceType::Decode),
-            ServiceType::Decode,
-        )?;
+        let prefill_workers = self.discovery_candidates(ServiceType::Prefill)?;
+        let decode_workers = self.discovery_candidates(ServiceType::Decode)?;
         let admission = self
             .admit_pair(
                 &prefill_workers,
@@ -4080,19 +4078,11 @@ impl RouterTrait for VllmPDRouter {
             // pair from the discovered instances and run it through the same
             // admission path as real traffic, so health checks cannot select
             // by different rules (or fail outright on the empty registry).
-            let prefill_workers = match self.discovery_candidates(
-                self.service_registry
-                    .get_instance_snapshots(ServiceType::Prefill),
-                ServiceType::Prefill,
-            ) {
+            let prefill_workers = match self.discovery_candidates(ServiceType::Prefill) {
                 Ok(workers) => workers,
                 Err(error) => return (StatusCode::SERVICE_UNAVAILABLE, error).into_response(),
             };
-            let decode_workers = match self.discovery_candidates(
-                self.service_registry
-                    .get_instance_snapshots(ServiceType::Decode),
-                ServiceType::Decode,
-            ) {
+            let decode_workers = match self.discovery_candidates(ServiceType::Decode) {
                 Ok(workers) => workers,
                 Err(error) => return (StatusCode::SERVICE_UNAVAILABLE, error).into_response(),
             };
@@ -4642,6 +4632,8 @@ mod tests {
             turns.push(selection);
         }
         let scrape = handle.render();
+        assert!(scrape.lines().any(|line| line == r#"vllm_router_pd_affinity_decisions_total{stage="decode",outcome="sticky_hit"} 1"#));
+
         for metric in [
             "vllm_router_processed_requests_total",
             "vllm_router_policy_decisions_total",
@@ -4697,14 +4689,7 @@ mod tests {
                 .service_registry
                 .register_service(address.into(), String::new(), role);
         }
-        let pool = |role: ServiceType| {
-            router
-                .discovery_candidates(
-                    router.service_registry.get_instance_snapshots(role.clone()),
-                    role,
-                )
-                .unwrap()
-        };
+        let pool = |role: ServiceType| router.discovery_candidates(role).unwrap();
         let admit = async |id: &'static str| {
             let mut headers = HeaderMap::new();
             headers.insert("x-session-id", id.parse().unwrap());
@@ -4738,13 +4723,19 @@ mod tests {
         assert!(Arc::ptr_eq(&p, &cp) && Arc::ptr_eq(&d, &cd));
         let (sp, sd, _) = admit("sibling").await;
         assert!(!Arc::ptr_eq(&p, &sp) && !Arc::ptr_eq(&d, &sd));
+        // Churn on another registration must not change a live pin.
+        router.service_registry.register_service(
+            sd.url().trim_start_matches("http://").into(),
+            "sibling-control-endpoint".into(),
+            ServiceType::Decode,
+        );
+        assert!(router
+            .check_pinned_decode(&pending, &d, "/v1/completions", Instant::now())
+            .is_none());
         let address = d.url().trim_start_matches("http://");
-        router
-            .service_registry
-            .drop_registration_for_test(address, ServiceType::Decode);
         router.service_registry.register_service(
             address.into(),
-            String::new(),
+            "new-control-endpoint".into(),
             ServiceType::Decode,
         );
         let program = router.pd_router.pd_load.admit_bound(p.clone(), d.clone());
@@ -4789,16 +4780,8 @@ mod tests {
                 ServiceType::Prefill,
             );
         }
-        let native = |router: &VllmPDRouter| {
-            router
-                .discovery_candidates(
-                    router
-                        .service_registry
-                        .get_instance_snapshots(ServiceType::Prefill),
-                    ServiceType::Prefill,
-                )
-                .unwrap()
-        };
+        let native =
+            |router: &VllmPDRouter| router.discovery_candidates(ServiceType::Prefill).unwrap();
         let before = native(&router);
         assert_eq!(before.len(), 3);
         let program = router.program_prefill_candidates().unwrap();
@@ -4846,22 +4829,8 @@ mod tests {
         }
         let lookup = |router: &VllmPDRouter| {
             (
-                router
-                    .discovery_candidates(
-                        router
-                            .service_registry
-                            .get_instance_snapshots(ServiceType::Prefill),
-                        ServiceType::Prefill,
-                    )
-                    .unwrap(),
-                router
-                    .discovery_candidates(
-                        router
-                            .service_registry
-                            .get_instance_snapshots(ServiceType::Decode),
-                        ServiceType::Decode,
-                    )
-                    .unwrap(),
+                router.discovery_candidates(ServiceType::Prefill).unwrap(),
+                router.discovery_candidates(ServiceType::Decode).unwrap(),
             )
         };
         let context = PdRequestContext {
@@ -4989,22 +4958,8 @@ mod tests {
         }
         let generation = |router: &VllmPDRouter| {
             (
-                router
-                    .discovery_candidates(
-                        router
-                            .service_registry
-                            .get_instance_snapshots(ServiceType::Prefill),
-                        ServiceType::Prefill,
-                    )
-                    .unwrap(),
-                router
-                    .discovery_candidates(
-                        router
-                            .service_registry
-                            .get_instance_snapshots(ServiceType::Decode),
-                        ServiceType::Decode,
-                    )
-                    .unwrap(),
+                router.discovery_candidates(ServiceType::Prefill).unwrap(),
+                router.discovery_candidates(ServiceType::Decode).unwrap(),
             )
         };
         let (first_prefill, first_decode) = generation(&router);
@@ -9155,17 +9110,14 @@ mod tests {
     #[tokio::test]
     async fn engine_discovered_workers_keep_url_labelled_metrics() {
         let router = test_vllm_pd_router().await;
-        let workers = router
-            .discovery_candidates(
-                vec![DiscoveredInstance {
-                    http_address: "worker:8000@1".into(),
-                    zmq_address: String::new(),
-                    dp_size: Some(2),
-                    generation: 1,
-                }],
-                ServiceType::Prefill,
-            )
-            .unwrap();
+        router.service_registry.register_test_instance(
+            "worker:8000@1".into(),
+            String::new(),
+            ServiceType::Prefill,
+            1,
+            Some(2),
+        );
+        let workers = router.discovery_candidates(ServiceType::Prefill).unwrap();
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
@@ -9202,7 +9154,7 @@ mod tests {
                     })
                     .collect();
                 let error = router
-                    .discovery_candidates(instances, service.clone())
+                    .fresh_discovery_candidates(instances, service.clone())
                     .unwrap_err();
                 assert!(error.contains(&format!("worker:8000@{rank}")), "{error}");
                 assert!(error.contains("outside DP size 2"), "{error}");

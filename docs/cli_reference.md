@@ -103,7 +103,7 @@ and the Rust OpenAI backend use different configuration paths. See
 
 With `--session-affinity hard --policy least_load` on the regular HTTP router,
 send a new `X-Session-ID` and the parent's ID in `X-Dynamo-Parent-Session-ID`.
-The child can reuse the parent's live worker in the same pool if it has at most
+The child can reuse the parent's live worker in the same resolved pool if it has at most
 one more active session than the least loaded available worker. Otherwise,
 normal placement applies. The child has its own pin and never refreshes the
 parent's idle timer.
@@ -133,7 +133,7 @@ defer its decision until Prefill completes.
 | `--kv-penalty-disk` | `f64` | `0.3` | `float` | `0.3` | Disk-tier KV transfer credit for kv_aware. |
 | `--kv-aware-session-affinity-ttl-secs` | `u64` | `unset` | `integer` | `unset` | Idle affinity TTL in seconds (1–31536000); unset disables affinity. In PD mode, applies only to decode. |
 | `--session-affinity` | `off, hard` | `off` | `off, hard` | `off` | Hard pin in front of a stateless policy. `off` leaves current launch lines unchanged. A request with no session id is placed by the policy and does not create a pin. `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and `rendezvous_hash` keep their own placement and log a warning. OpenAI mode logs a warning and leaves the pin off. On P/D it sets both the prefill and the decode pin, and a stage flag overrides one stage. A `cache_aware` sticky hit records that prompt and does not rerank. A decode sticky hit increments `vllm_router_pd_affinity_decisions_total{stage="decode",outcome="sticky_hit"}`. Program-scheduled turns and encoder requests are never pinned. |
-| `--session-affinity-ttl-secs` | `u64` | `7200` | `integer` | `7200` | Idle seconds before a hard session pin is forgotten. Must be 1–31536000 with `--session-affinity hard`; ignored while `off`. |
+| `--session-affinity-ttl-secs` | `u64` | `7200` | `integer` | `7200` | Idle seconds before a hard session pin is forgotten. Must be 1–31536000 with `--session-affinity hard` or when inherited by a hard P/D stage, even if the global pin is off. |
 | `--prefill-session-affinity` | `off, hard` | `unset` | `off, hard` | `unset` | P/D prefill session pin; unset inherits `--session-affinity`. Ignored with a warning without `--vllm-pd-disaggregation`. |
 | `--decode-session-affinity` | `off, hard` | `unset` | `off, hard` | `unset` | P/D decode session pin; unset inherits `--session-affinity`. Ignored with a warning without `--vllm-pd-disaggregation`. |
 | `--prefill-session-affinity-ttl-secs` | `u64` | `unset` | `integer` | `unset` | Idle seconds for the P/D prefill pin (1–31536000); unset inherits `--session-affinity-ttl-secs`. Ignored with a warning while that pin is off. |

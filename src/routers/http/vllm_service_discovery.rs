@@ -79,7 +79,7 @@ pub struct ServiceInstance {
     pub expires_at: u64, // Unix timestamp
     pub tp_size: usize,
     pub dp_size: Option<usize>,
-    /// Changes when this address leaves the registry and registers again.
+    /// Changes on replacement, even if HTTP address and DP rank stay the same.
     /// A heartbeat updates the same entry and keeps this value.
     pub generation: u64,
 }
@@ -190,23 +190,36 @@ impl ServiceRegistry {
         next_generation.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Insert or refresh one registration. A heartbeat keeps the generation.
-    /// An address that is absent gets a new one.
+    /// Only a heartbeat for the same live registration keeps its sender
+    /// handle and generation. Native pins and the bypass must agree about
+    /// replacements, even before the periodic expiry cleanup runs.
     fn upsert_instance(
         instances: &Instances,
         next_generation: &AtomicU64,
         http_address: String,
         mut instance: ServiceInstance,
-        sender: Arc<[u8]>,
+        sender: &[u8],
     ) -> bool {
         let mut guard = instances.lock().unwrap();
-        let is_new = !guard.contains_key(&http_address);
-        instance.generation = match guard.get(&http_address) {
-            Some((existing, _)) => existing.generation,
-            None => Self::issue_generation(next_generation),
-        };
-        guard.insert(http_address, (instance, sender));
-        is_new
+        if let Some((old, owner)) = guard.get_mut(&http_address) {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            if old.expires_at > now
+                && owner.as_ref() == sender
+                && old.zmq_address == instance.zmq_address
+                && old.tp_size == instance.tp_size
+                && old.dp_size == instance.dp_size
+            {
+                old.expires_at = instance.expires_at;
+                return false;
+            }
+        }
+        instance.generation = Self::issue_generation(next_generation);
+        guard
+            .insert(http_address, (instance, Arc::from(sender)))
+            .is_none()
     }
 
     /// Start the ZMQ service discovery listener
@@ -336,29 +349,13 @@ impl ServiceRegistry {
         }
 
         let register = |instances: &Instances| {
-            let mut instances = instances.lock().unwrap();
-            if let Some((old, sender)) = instances.get_mut(&data.http_address) {
-                if old.expires_at > current_time
-                    && sender.as_ref() == remote_address
-                    && old.zmq_address == instance.zmq_address
-                    && old.tp_size == tp_size
-                    && old.dp_size == dp_size
-                {
-                    old.expires_at = instance.expires_at;
-                    return false;
-                }
-            }
-            let mut instance = instance.clone();
-            instance.generation = match instances.get(&data.http_address) {
-                Some((existing, _)) => existing.generation,
-                None => Self::issue_generation(next_generation),
-            };
-            instances
-                .insert(
-                    data.http_address.clone(),
-                    (instance, Arc::from(remote_address)),
-                )
-                .is_none()
+            Self::upsert_instance(
+                instances,
+                next_generation,
+                data.http_address.clone(),
+                instance,
+                remote_address,
+            )
         };
         match data.service_type.as_str() {
             "P" => {
@@ -471,7 +468,7 @@ impl ServiceRegistry {
                     &self.next_generation,
                     http_address.clone(),
                     instance.clone(),
-                    Arc::<[u8]>::from([]),
+                    &[],
                 );
                 info!(
                     "🔵Manual register Prefill [HTTP:{}, ZMQ:{}]",
@@ -484,7 +481,7 @@ impl ServiceRegistry {
                     &self.next_generation,
                     http_address.clone(),
                     instance.clone(),
-                    Arc::<[u8]>::from([]),
+                    &[],
                 );
                 info!(
                     "🔵Manual register Decode [HTTP:{}, ZMQ:{}]",
@@ -515,8 +512,13 @@ impl ServiceRegistry {
             ServiceType::Decode => &self.decode_instances,
         };
         let guard = instances.lock().unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         guard
             .iter()
+            .filter(|(_, (instance, _))| instance.expires_at > now)
             .map(|(http, (instance, _))| DiscoveredInstance {
                 http_address: http.clone(),
                 zmq_address: instance.zmq_address.clone(),
@@ -609,7 +611,7 @@ impl ServiceRegistry {
             &self.next_generation,
             http_address,
             instance,
-            Arc::<[u8]>::from([]),
+            &[],
         );
     }
 
@@ -740,6 +742,57 @@ mod tests {
         let bytes = rmp_serde::to_vec_named(&payload).unwrap();
         let reg: MoriIOServiceRegistration = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(reg.dp_size, Some(4));
+    }
+
+    #[tokio::test]
+    async fn live_registration_keeps_only_true_heartbeats_in_the_same_generation() {
+        let registry = ServiceRegistry::new();
+        let addr = "worker:8001";
+        let register = async |sender: u8, port: u16, tp: u32, dp: u32| {
+            let data = rmp_serde::to_vec_named(&serde_json::json!({
+                "type":"D", "http_address":addr,
+                "zmq_address":format!("worker:{port}"),
+                "transfer_mode":"WRITE", "tp_size":tp, "dp_size":dp
+            }))
+            .unwrap();
+            ServiceRegistry::handle_registration_message(
+                &data,
+                &[sender],
+                &registry.prefill_instances,
+                &registry.decode_instances,
+                KvConnector::MoriIO,
+                &registry.moriio_transfer_mode,
+                &registry.next_generation,
+            )
+            .await;
+            registry.get_instance_snapshots(ServiceType::Decode)[0].generation
+        };
+        let first = register(1, 9000, 1, 1).await;
+        let owner = registry.registrations(ServiceType::Decode)[0].1.clone();
+        assert_eq!(register(1, 9000, 1, 1).await, first);
+        assert!(owner.upgrade().is_some());
+        let sender = register(2, 9000, 1, 1).await;
+        assert_ne!(sender, first);
+        assert!(owner.upgrade().is_none());
+        let address = register(2, 9001, 1, 1).await;
+        assert_ne!(address, sender);
+        let tp = register(2, 9001, 2, 1).await;
+        assert_ne!(tp, address);
+        let dp = register(2, 9001, 2, 2).await;
+        assert_ne!(dp, tp);
+        // Expiry before the next cleanup pass must invalidate the pin too.
+        registry
+            .decode_instances
+            .lock()
+            .unwrap()
+            .get_mut(addr)
+            .unwrap()
+            .0
+            .expires_at = 0;
+        assert!(registry
+            .get_instance_snapshots(ServiceType::Decode)
+            .is_empty());
+        assert_ne!(register(2, 9001, 2, 2).await, dp);
     }
 
     #[test]
