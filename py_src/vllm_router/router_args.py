@@ -123,6 +123,12 @@ class RouterArgs:
     pd_bypass_d_max_ratio: float = 0.7
     pd_bypass_policy: Optional[str] = None
     pd_bypass_p_busy_ratio: Optional[float] = None
+    # P/D stage pins. Unset inherits session_affinity and its TTL.
+    # Appended for the same positional-binding reason as above.
+    prefill_session_affinity: Optional[str] = None
+    decode_session_affinity: Optional[str] = None
+    prefill_session_affinity_ttl_secs: Optional[int] = None
+    decode_session_affinity_ttl_secs: Optional[int] = None
 
     @staticmethod
     def add_cli_args(
@@ -292,17 +298,33 @@ class RouterArgs:
             choices=["off", "hard", "soft"],
             help="Pin a session to the worker that served it. 'off' leaves "
             "current launch lines unchanged. 'hard' never moves a pin because "
-            "of load. 'soft' moves the pin once that worker is above fair "
+            "of load. 'soft' moves the pin once that worker is at or above fair "
             "share. kv_aware, sticky_least_loaded, consistent_hash, and "
-            "rendezvous_hash keep their own placement. Soft applies to the "
-            "regular HTTP router; prefill/decode leave it off.",
+            "rendezvous_hash keep their own placement. In P/D it sets both the "
+            "prefill and the decode pin; a stage flag overrides one stage.",
         )
         parser.add_argument(
             f"--{prefix}session-affinity-ttl-secs",
             type=int,
             default=RouterArgs.session_affinity_ttl_secs,
-            help="Idle seconds before a hard session pin is forgotten (1-31536000).",
+            help="Idle seconds before a hard or soft session pin is forgotten (1-31536000).",
         )
+        for stage in ("prefill", "decode"):
+            parser.add_argument(
+                f"--{prefix}{stage}-session-affinity",
+                type=str,
+                default=None,
+                choices=["off", "hard", "soft"],
+                help=f"P/D {stage} session pin. Unset inherits --session-affinity. "
+                "Ignored with a warning without --vllm-pd-disaggregation.",
+            )
+            parser.add_argument(
+                f"--{prefix}{stage}-session-affinity-ttl-secs",
+                type=int,
+                default=None,
+                help=f"Idle seconds for the P/D {stage} pin (1-31536000). Unset "
+                "inherits --session-affinity-ttl-secs.",
+            )
         parser.add_argument(
             f"--{prefix}prefix-preparation-timeout-ms",
             type=int,
@@ -792,10 +814,17 @@ class RouterArgs:
             raise ValueError(
                 "kv_aware_session_affinity_ttl_secs must be between 1 and 31536000"
             )
-        if self.session_affinity == "hard" and not (
+        if self.session_affinity in ("hard", "soft") and not (
             1 <= self.session_affinity_ttl_secs <= 31_536_000
         ):
             raise ValueError("session_affinity_ttl_secs must be between 1 and 31536000")
+        for field in (
+            "prefill_session_affinity_ttl_secs",
+            "decode_session_affinity_ttl_secs",
+        ):
+            ttl = getattr(self, field)
+            if ttl is not None and not 1 <= ttl <= 31_536_000:
+                raise ValueError(f"{field} must be between 1 and 31536000")
 
         if not 1 <= self.prefix_preparation_timeout_ms <= 60_000:
             raise ValueError(
