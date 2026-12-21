@@ -117,6 +117,23 @@ class TestPlacement:
 
 
 class TestCompleteness:
+    @pytest.mark.parametrize(
+        "request_tokens", [23, 32], ids=["incomplete-block", "full-block"]
+    )
+    def test_request_length_respects_store_block_boundary(
+        self, store_case, request_tokens
+    ):
+        case = store_case()
+        seed = case.new_prompt(33)
+        # Publish both complete chunks explicitly, including the chunk that
+        # must not be credited when the shorter request ends inside it or
+        # exactly at its boundary and needs its final token recomputed.
+        events = case.objects(seed, count=32)
+        assert len(events) == 2
+        case.barrier(events)
+        case.expect(seed, 19, worker=0)
+        case.expect(seed[:request_tokens], 9, worker=0)
+
     def test_all_required_shards_must_arrive(self, store_case):
         case = store_case(access=pool(shards=2))
         prompt = case.new_prompt(65)

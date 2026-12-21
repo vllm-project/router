@@ -47,12 +47,21 @@ are fixed from GPU / RAM / disk weights of 1 / 0.6 / 0.3.
 | --- | --- | --- |
 | Discovery | Reported access; subscription disabled; missing or invalid layout; operator precedence; access removal and return | Manual pool binding overrides a different automatic report. A Store report disappearing leaves A's 16-token GPU credit intact. |
 | Placement | Cold GPU; GPU versus Store; overlap; active load | A's 64-token RAM prefix credits 38 versus B's 32-token GPU prefix. Downgrade A to disk and B wins. GPU 32 plus overlapping RAM 64 credits 51, without double counting. |
-| Completeness | Missing shards; early/middle/late gaps; hybrid checkpoint; block-interior restore | A chunk with two required objects gives no complete credit until both arrive. A hybrid attention prefix cannot restore without its exact checkpoint. |
+| Completeness | Incomplete/full block request boundaries; missing shards; early/middle/late gaps; hybrid checkpoint; block-interior restore | A chunk with two required objects gives no complete credit until both arrive. A hybrid attention prefix cannot restore without its exact checkpoint. |
 | Media | RAM; disk; mixed shards with capability on/off; RAM after disk | Four chunks `[disk, RAM, RAM, RAM]` credit 33, while `[RAM, disk, disk, disk]` credit 24. |
 | Isolation | Backend; tenant; model object prefix; real two-rank DP; LoRA namespace | Only rank 0 has the target Store binding. On Store removal, rank 1's shorter GPU prefix wins. Adapter objects must not credit base-model requests. |
 | Invalidation | Object removal; tenant clear; unrelated clear; local fallback | Delete Store coverage through token 64 and preserve the valid 16-token local prefix. Clearing another tenant changes neither. |
 | Recovery | Sequence gap; malformed/trailing bytes; disconnect/reconnect; Router restart; worker idle TTL | After losing event history, old objects get zero credit. New writes restore credit without a tenant clear. A pool survives a brief detach but expires after 60 seconds idle. |
 | P/D | Prefill choice; Decode Store tie-break; GPU reservation and release | Store credit changes the selected Prefill. A cold Decode restoring Store KV still reserves the full logical context on GPU and releases it after completion. |
+
+The request-boundary checks use two classes: **incomplete block** (23 tokens)
+and **full blocks** (32 tokens), with a 16-token chunk size. Both start with
+the same two complete Store chunks. A 33-token control request first proves
+that both chunks earn 19 weighted tokens of credit. A 23-token request can
+reuse only the first 16-token chunk; a 32-token request must recompute its
+final token and also credits only the first chunk. Both boundary requests
+therefore earn 9 weighted tokens, without rounding up or counting the final
+block in full.
 
 ## Synchronization and limits
 
