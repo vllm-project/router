@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from vllm_router.launch_router import RouterArgs, launch_router, parse_router_args
+from vllm_router.launch_router import RouterArgs, parse_router_args
 from vllm_router.router import Router, policy_from_str
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]

@@ -759,8 +759,8 @@ fn select_stage<'a>(
                 Stage::Decode => {
                     let additional = if decode_prices_used {
                         context
-                            .marginal_decode_context()
-                            .and_then(|prices| prices.get(worker.url()))
+                            .validated_decode_prices()
+                            .and_then(|prices| prices.tokens().get(worker.url()))
                             .copied()
                             .unwrap_or(0)
                     } else {
@@ -773,29 +773,8 @@ fn select_stage<'a>(
             affinity_outcome,
             affinity: affinity_binding,
         },
-        credited_prefix_tokens: selected_tokens.map(|_| 0),
-        worker_index,
-        endpoint: endpoints[worker_index].clone(),
-        // Unknown P token work falls back to occupancy; Decode records the
-        // occupancy plus the same marginal context the selector compared.
-        score: kv_aware.then_some(match stage {
-            Stage::Prefill => worker.load() as f64,
-            Stage::Decode => {
-                let additional = if decode_prices_used {
-                    context
-                        .validated_decode_prices()
-                        .and_then(|prices| prices.tokens().get(worker.url()))
-                        .copied()
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
-                (worker.load() as u64).saturating_add(additional) as f64
-            }
-        }),
-        new_prefill_tokens: selected_tokens,
-        affinity_outcome,
-        affinity: affinity_binding,
+        cache_commit,
+        pressure_observation,
     })
 }
 

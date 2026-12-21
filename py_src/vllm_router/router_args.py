@@ -119,6 +119,7 @@ class RouterArgs:
     sse_forward_stall_timeout_secs: int = 120
     # Idle worker generation probe interval; appended last to preserve positional slots.
     worker_canary_interval_secs: int = 0
+    pd_pressure_config: Optional[str] = None
 
     @staticmethod
     def add_cli_args(

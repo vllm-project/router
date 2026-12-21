@@ -430,7 +430,8 @@ impl Router {
         listen_backlog = server::DEFAULT_LISTEN_BACKLOG,
         mooncake_store_events = None,
         sse_forward_stall_timeout_secs = config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
-        worker_canary_interval_secs = 0
+        worker_canary_interval_secs = 0,
+        pd_pressure_config = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -519,6 +520,7 @@ impl Router {
         mooncake_store_events: Option<String>,
         sse_forward_stall_timeout_secs: u64,
         worker_canary_interval_secs: u64,
+        pd_pressure_config: Option<String>,
     ) -> PyResult<Self> {
         let session_affinity = match session_affinity.as_str() {
             "off" => config::SessionAffinityMode::Off,
