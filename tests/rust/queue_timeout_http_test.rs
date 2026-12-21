@@ -1,5 +1,7 @@
 //! Exercise the production queue and admission middleware over loopback HTTP.
 
+#![cfg(all(feature = "cpu", feature = "ready"))]
+
 use axum::{middleware::from_fn_with_state, routing::post, Router};
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::mpsc, task::JoinHandle};

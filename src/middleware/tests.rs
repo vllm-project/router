@@ -89,3 +89,47 @@ async fn time_already_spent_in_queue_is_not_granted_again() {
         [Err(StatusCode::REQUEST_TIMEOUT); 2],
     );
 }
+
+#[tokio::test]
+async fn cancelled_queued_request_stops_waiting_for_a_token() {
+    let bucket = Arc::new(TokenBucket::new(1, 1));
+    bucket.try_acquire(1.0).await.unwrap();
+    let (tx, rx) = mpsc::channel(1);
+    let (permit_tx, permit_rx) = oneshot::channel();
+    tx.send(QueuedRequest {
+        queued_at: Instant::now(),
+        permit_tx,
+    })
+    .await
+    .unwrap();
+    drop(tx);
+
+    QueueProcessor::new(bucket.clone(), rx, Duration::from_secs(4))
+        .run()
+        .await;
+    // The processor has dequeued the request and spawned the token waiter.
+    assert_eq!(Arc::strong_count(&bucket), 2);
+    drop(permit_rx);
+
+    // The waiter must exit without a token refill or reaching its deadline.
+    tokio::time::timeout(Duration::from_millis(250), async {
+        while Arc::strong_count(&bucket) != 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("dropping the receiver must stop the queued waiter");
+    bucket.return_tokens(1.0).await;
+    assert!(bucket.try_acquire(1.0).await.is_ok());
+}
+
+#[tokio::test]
+async fn failed_permit_delivery_returns_the_acquired_token() {
+    let bucket = TokenBucket::new(1, 1);
+    bucket.try_acquire(1.0).await.unwrap();
+    let (permit_tx, permit_rx) = oneshot::channel();
+    drop(permit_rx);
+
+    QueueProcessor::deliver_permit(&bucket, permit_tx).await;
+    assert!(bucket.try_acquire(1.0).await.is_ok());
+}
