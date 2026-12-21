@@ -2,7 +2,7 @@
 //! Transport, P/D handoff and cancellation remain owned by the gRPC backend.
 
 use super::*;
-use futures_util::stream::BoxStream;
+use futures_util::{stream::BoxStream, StreamExt};
 use std::sync::atomic::{AtomicU16, Ordering};
 use vllm_chat::{AssistantBlockKind, AssistantMessageExt, ChatEvent, DynChatOutputProcessor};
 use vllm_text::output::{DecodedText, DecodedTextEvent, Finished, SampledDelta};
@@ -461,7 +461,7 @@ mod tests {
 
     #[tokio::test]
     async fn decode_failure_is_signalled_as_soon_as_backpressure_allows_reading_it() {
-        for extra in [0, 1] {
+        for extra in [0, 4] {
             let (tx, mut rx) = mpsc::channel(1);
             let events = futures_util::stream::iter((0..FRAME_CAPACITY + extra).map(move |i| {
                 if i == FRAME_CAPACITY {
@@ -474,6 +474,9 @@ mod tests {
                     token_count: Some(1),
                 })
             }));
+            let events = events.chain(futures_util::stream::once(async {
+                Err(parser_error("injected failure"))
+            }));
             let mut response = stream_events(events.boxed(), test_reply(None)).await;
             let failure = response
                 .extensions()
@@ -481,20 +484,26 @@ mod tests {
                 .unwrap()
                 .failure();
             tokio::pin!(failure);
-            if extra == 1 {
-                // Pending prefill holds the body unread. EOF is still behind the blocked send.
+            if extra > 0 {
+                // While Prefill holds the body, the parser error is behind a blocked data send.
                 tokio::time::timeout(Duration::from_secs(2), rx.recv())
                     .await
                     .unwrap()
                     .unwrap();
                 assert!(futures_util::poll!(&mut failure).is_pending());
-                // The last data frame needs a slot before the producer can read EOF.
                 use http_body_util::BodyExt;
-                response.body_mut().frame().await.unwrap().unwrap();
+                for _ in 0..extra {
+                    response.body_mut().frame().await.unwrap().unwrap();
+                }
             }
+            // The queue is full again. Signalling must precede sending the error frame.
             tokio::time::timeout(Duration::from_secs(2), failure)
                 .await
                 .unwrap();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("injected failure"));
         }
     }
 

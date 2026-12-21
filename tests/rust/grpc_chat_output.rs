@@ -144,7 +144,7 @@ async fn collected_tools_reasoning_reuse_cache_and_fresh_attempt_state() {
 }
 
 #[tokio::test]
-async fn hidden_reasoning_keeps_tool_calls_and_usage() {
+async fn reasoning_visibility_preserves_tool_calls_and_usage() {
     let model = model();
     let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
         frames: Some(frames(&model, OUTPUT)),
@@ -152,10 +152,11 @@ async fn hidden_reasoning_keeps_tool_calls_and_usage() {
     })
     .await;
     let frontend = EngineFrontend::new();
-    for (stream, include_reasoning, stream_reasoning) in [
-        (false, false, true),
-        (true, false, true),
-        (true, true, false),
+    for (stream, include_reasoning, stream_reasoning, expected) in [
+        (false, false, true, None),
+        (false, true, false, Some("Check weather.")),
+        (true, false, true, None),
+        (true, true, false, None),
     ] {
         let mut req = request(&model, stream);
         req.include_reasoning = include_reasoning;
@@ -174,7 +175,7 @@ async fn hidden_reasoning_keeps_tool_calls_and_usage() {
             let event: Value =
                 serde_json::from_str(line.strip_prefix("data: ").unwrap_or(line)).unwrap();
             let msg = &event["choices"][0][if stream { "delta" } else { "message" }];
-            assert!(msg["reasoning"].is_null(), "{msg}");
+            assert_eq!(msg["reasoning"], json!(expected), "{msg}");
             if let Some(tools) = msg["tool_calls"].as_array() {
                 calls += tools
                     .iter()

@@ -238,17 +238,19 @@ tekken tokenizers, boundaries inside long messages, and HTTP worker pools.
 
 - Use `tools` or `reasoning_effort` for parsed `tool_calls` and `reasoning` in
   JSON and SSE. The router selects parsers from the model source name, not the
-  served alias. Unknown parsers return 400. Harmony reasoning is unsupported.
-- Set `include_reasoning=false` to hide reasoning in both formats, or
+  served alias. Unknown parsers return 400. Harmony models do not support
+  parsed tools or reasoning on this path.
+- For parsed output, set `include_reasoning=false` to hide reasoning in both formats or
   `stream_reasoning=false` for SSE only. Tool calls and usage counts are preserved.
-- Use `tool_choice: "auto"` to allow a constrained answer or a tool call.
+- To combine tools with `response_format` or `structured_outputs`, use
+  `tool_choice: "auto"` for a constrained answer or a tool call.
   Required, named and strict tools need a compatible parser. Required or named
   tools with an answer constraint, custom structural tags with tools, and
   unsupported combinations return 400.
 - For parser-generated structural tags, use workers with
   [vLLM #61892](https://github.com/vllm-project/vllm/pull/61892). Constraints
   covering the first token or combined with reasoning require schema 0.6.0+
-  on both P/D workers. For constraints applied after reasoning, configure a
+  on each gRPC worker. For constraints applied after reasoning, configure a
   matching reasoning parser on the worker.
 - Send `documents` as objects with string values in an array. Non-string
   values and multimodal content return 400.
