@@ -3,15 +3,15 @@
 //! changes or teach the policy about an actual dispatch.
 
 mod api;
+mod composition;
 
 use crate::admission::{Admission, WaitingTurn};
-use crate::program_scheduling::binding::{initial_policy, BindingSelector};
+use crate::program_scheduling::binding::BindingSelector;
 
-#[cfg(all(test, feature = "cpu", feature = "ready"))]
-use crate::program_scheduling::ProgramBindingPolicy;
 use crate::program_scheduling::{
-    ContextTokens, ProgramBindingCandidate, ProgramBindingStrategy, ProgramDispatch,
-    ProgramIdentity, ProgramRequestHandle, ProgramSchedulerConfig, ProgramTarget, ScheduleError,
+    ContextTokens, ProgramBindingCandidate, ProgramBindingPolicy, ProgramBindingStrategy,
+    ProgramDispatch, ProgramIdentity, ProgramRequestHandle, ProgramSchedulerConfig, ProgramTarget,
+    ScheduleError,
 };
 use std::sync::Arc;
 
@@ -26,9 +26,10 @@ pub struct ProgramScheduler {
 }
 
 impl ProgramScheduler {
-    /// Construct an opt-in scheduler without changing native Router policy.
-    pub fn new(mut config: ProgramSchedulerConfig) -> Self {
-        let selector = initial_policy(config.binding_strategy, config.hash_virtual_nodes);
+    pub(super) fn with_policy(
+        mut config: ProgramSchedulerConfig,
+        selector: Box<dyn ProgramBindingPolicy>,
+    ) -> Self {
         Self {
             strategy: config.binding_strategy,
             metrics_base_urls: std::mem::take(&mut config.metrics_base_urls),

@@ -339,7 +339,7 @@ pub(super) struct ProgramSchedulerState {
     pub(super) observations: HashMap<String, RankObservationState>,
     pub(super) rank_factors: HashMap<String, ProgressTtlFactors>,
     pub(super) prediction_profiles: PredictionProfileStore,
-    pub(super) next_prediction_snapshot_at: Instant,
+    pub(super) last_prediction_snapshot_check: Instant,
     pub(super) lineage: ProgramLineage,
     /// Fingerprints whose prepared counts disagreed with Engine usage.
     ///
@@ -409,8 +409,7 @@ impl ProgramSchedulerState {
                 config.prediction_profile.max_keys,
                 config.prediction_profile.stability_window_size,
             ),
-            next_prediction_snapshot_at: Instant::now()
-                + Duration::from_secs_f64(config.prediction_profile.snapshot_interval_seconds),
+            last_prediction_snapshot_check: Instant::now(),
             lineage: ProgramLineage::default(),
             revoked_token_fingerprints: BTreeMap::new(),
             token_fingerprint_saturated_pools: BTreeSet::new(),

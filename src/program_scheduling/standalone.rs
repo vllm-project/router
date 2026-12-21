@@ -1,10 +1,8 @@
 //! Compatibility interface for standalone binding users.
 
+use super::{ProgramBindingCandidate, ProgramBindingPolicy, ProgramIdentity};
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
-use super::ProgramRef;
-use super::{
-    ProgramBindingCandidate, ProgramBindingPolicy, ProgramBindingStrategy, ProgramIdentity,
-};
+use super::{ProgramBindingStrategy, ProgramRef};
 mod table;
 use table::BindingTable;
 
@@ -19,10 +17,7 @@ pub struct ProgramBindings {
 }
 
 impl ProgramBindings {
-    /// Construct a standalone binding table with the requested initial policy.
-    pub fn new(strategy: ProgramBindingStrategy, hash_virtual_nodes: u32) -> Self {
-        let policy = super::binding::initial_policy(strategy, hash_virtual_nodes);
-
+    pub(crate) fn with_policy(policy: Box<dyn ProgramBindingPolicy>) -> Self {
         Self {
             policy,
             table: BindingTable::default(),

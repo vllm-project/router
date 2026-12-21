@@ -160,13 +160,17 @@ impl Admission {
         if self.config.prediction_profile.mode == PredictionMode::Off {
             return None;
         }
+        // An interval that fits the clock at startup may no longer fit
+        // when we rearm it. Compare elapsed time without forming a deadline.
+        let interval =
+            Duration::try_from_secs_f64(self.config.prediction_profile.snapshot_interval_seconds)
+                .ok()?;
         let now = Instant::now();
         let mut state = self.state.lock();
-        if now < state.next_prediction_snapshot_at {
+        if now.saturating_duration_since(state.last_prediction_snapshot_check) < interval {
             return None;
         }
-        state.next_prediction_snapshot_at =
-            now + Duration::from_secs_f64(self.config.prediction_profile.snapshot_interval_seconds);
+        state.last_prediction_snapshot_check = now;
         state
             .prediction_profiles
             .snapshot()

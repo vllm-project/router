@@ -1140,26 +1140,69 @@ impl RoutingMode {
         }
     }
 
-    /// Get the effective prefill policy for PD mode
-    /// Falls back to the main policy if no specific prefill policy is set
+    /// Compatibility accessors for callers that only have the mode and a
+    /// default policy. The same fallback rules are used during startup.
     pub fn get_prefill_policy<'a>(&'a self, main_policy: &'a PolicyConfig) -> &'a PolicyConfig {
-        match self {
-            RoutingMode::VllmPrefillDecode { prefill_policy, .. } => {
-                prefill_policy.as_ref().unwrap_or(main_policy)
-            }
-            _ => main_policy,
-        }
+        self.policy_roles(main_policy, None).prefill
     }
 
-    /// Get the effective decode policy for PD mode
-    /// Falls back to the main policy if no specific decode policy is set.
     pub fn get_decode_policy<'a>(&'a self, main_policy: &'a PolicyConfig) -> &'a PolicyConfig {
-        match self {
-            RoutingMode::VllmPrefillDecode { decode_policy, .. } => {
-                decode_policy.as_ref().unwrap_or(main_policy)
-            }
-            _ => main_policy,
+        self.policy_roles(main_policy, None).native_decode
+    }
+
+    fn policy_roles<'a>(
+        &'a self,
+        default: &'a PolicyConfig,
+        program: Option<ProgramBindingStrategy>,
+    ) -> PolicyRoles<'a> {
+        let (prefill, decode) = match self {
+            Self::VllmPrefillDecode {
+                prefill_policy,
+                decode_policy,
+                ..
+            } => (prefill_policy.as_ref(), decode_policy.as_ref()),
+            _ => (None, None),
+        };
+        PolicyRoles::resolve(default, prefill, decode, program)
+    }
+}
+
+/// Effective placement policies after parsing a launcher or JSON config.
+/// The borrowed view does not duplicate large static KV source maps.
+/// Program selection is disabled when absent and retains its own default
+/// (consistent hash) when enabled, independent of native policy overrides.
+#[derive(Clone, Copy, Debug)]
+pub struct PolicyRoles<'a> {
+    pub default: &'a PolicyConfig,
+    pub prefill: &'a PolicyConfig,
+    pub native_decode: &'a PolicyConfig,
+    pub program: Option<ProgramBindingStrategy>,
+}
+
+impl<'a> PolicyRoles<'a> {
+    pub(crate) fn resolve(
+        default: &'a PolicyConfig,
+        prefill: Option<&'a PolicyConfig>,
+        native_decode: Option<&'a PolicyConfig>,
+        program: Option<ProgramBindingStrategy>,
+    ) -> Self {
+        Self {
+            default,
+            prefill: prefill.unwrap_or(default),
+            native_decode: native_decode.unwrap_or(default),
+            program,
         }
+    }
+}
+
+impl RouterConfig {
+    pub fn policy_roles(&self) -> PolicyRoles<'_> {
+        self.mode.policy_roles(
+            &self.policy,
+            self.program_scheduling
+                .as_ref()
+                .map(|program| program.binding_strategy),
+        )
     }
 }
 

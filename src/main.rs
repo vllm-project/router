@@ -1146,6 +1146,75 @@ mod tests {
     }
 
     #[test]
+    fn legacy_pd_overrides_and_program_binding_resolve_independently() {
+        use vllm_router_rs::program_scheduling::ProgramBindingStrategy;
+
+        for (extra, prefill, decode) in [
+            (vec![], "least_load", "least_load"),
+            (
+                vec!["--prefill-policy", "round_robin"],
+                "round_robin",
+                "least_load",
+            ),
+            (vec!["--decode-policy", "random"], "least_load", "random"),
+            (
+                vec![
+                    "--prefill-policy",
+                    "least_load",
+                    "--decode-policy",
+                    "round_robin",
+                ],
+                "least_load",
+                "round_robin",
+            ),
+        ] {
+            let mut cli = vec![
+                "vllm-router",
+                "--policy",
+                "least_load",
+                "--vllm-pd-disaggregation",
+                "--decode",
+                "http://127.0.0.1:8001",
+                "--enable-program-scheduling",
+            ];
+            cli.extend(extra);
+            for explicit in [false, true] {
+                let mut args = cli.clone();
+                args.extend([
+                    "--program-scheduling-config-json",
+                    if explicit {
+                        r#"{"token_capacity_per_dp_rank":100000,"enable_batch_gain_admission":false,"binding_strategy":"least_program_count"}"#
+                    } else {
+                        r#"{"token_capacity_per_dp_rank":100000,"enable_batch_gain_admission":false}"#
+                    },
+                ]);
+                let parsed = CliArgs::try_parse_from(args)
+                    .unwrap()
+                    .to_router_config(vec![("http://127.0.0.1:8000".into(), None)])
+                    .unwrap();
+                let roundtrip: RouterConfig =
+                    serde_json::from_value(serde_json::to_value(&parsed).unwrap()).unwrap();
+                for config in [&parsed, &roundtrip] {
+                    config.validate().unwrap();
+                    let roles = config.policy_roles();
+                    assert_eq!(roles.default.name(), "least_load");
+                    assert_eq!(roles.prefill.name(), prefill);
+                    assert_eq!(roles.native_decode.name(), decode);
+                    assert_eq!(
+                        roles.program,
+                        Some(if explicit {
+                            ProgramBindingStrategy::LeastProgramCount
+                        } else {
+                            ProgramBindingStrategy::ConsistentHash
+                        })
+                    );
+                    assert_eq!(config.sse_forward_stall_timeout_secs, 120);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn parses_pd_kv_aware_with_affinity_ttl() {
         let args = CliArgs::try_parse_from([
             "vllm-router",

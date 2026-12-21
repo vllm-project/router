@@ -343,8 +343,11 @@ impl Admission {
                             explicitly_observed_cache_tokens
                         };
                         decision.budget.shared_prefix_observed = true;
-                        decision.budget.shared_prefix_fresh_until =
-                            Some(decision.budget.shared_prefix_freshness_anchor_at + freshness);
+                        // Without a representable deadline, resample next segment.
+                        decision.budget.shared_prefix_fresh_until = decision
+                            .budget
+                            .shared_prefix_freshness_anchor_at
+                            .checked_add(freshness);
                         if usage.cached_prompt_tokens.is_some() {
                             RouterMetrics::record_agent_aware_shared_prefix_observation(
                                 &target_id,
@@ -749,11 +752,8 @@ impl Admission {
             self.config.shared_prefix_freshness_kv_turnovers * capacity as f64 * average_latency
                 / active_reasoning as f64
                 / average_uncached;
-        if seconds.is_finite() && seconds >= 0.0 {
-            std::time::Duration::from_secs_f64(seconds)
-        } else {
-            self.config.shared_prefix_freshness_warmup
-        }
+        std::time::Duration::try_from_secs_f64(seconds)
+            .unwrap_or(self.config.shared_prefix_freshness_warmup)
     }
 
     fn repair_capacity(&self, state: &mut ProgramSchedulerState, now: Instant) -> bool {
@@ -1602,6 +1602,72 @@ mod tests {
         let decision = state.runtime.scheduled(second.program());
         assert_eq!(decision.segment_served_rounds, 2);
         assert_eq!(decision.budget.shared_prefix_tokens, 20);
+    }
+
+    #[tokio::test]
+    async fn prefix_freshness_overflow_uses_the_warmup_when_the_estimate_exceeds_duration() {
+        let mut config = ProgramSchedulerConfig {
+            shared_prefix_freshness_kv_turnovers: 1e60,
+            ..Default::default()
+        };
+        config.progress_ttl.token_capacity = Some(100_000);
+        config.progress_ttl.stats_window_size = 1;
+        let scheduler = ProgramScheduler::new(config);
+        let targets = [ProgramTarget {
+            id: "rank-0".into(),
+            base_url: "http://rank-0".into(),
+            dp_rank: Some(0),
+        }];
+        // Complete a real sample before evaluating the next segment.
+        for id in ["sample", "next"] {
+            let turn = scheduler
+                .acquire(identity(id), 100, &targets, None)
+                .await
+                .unwrap();
+            scheduler.complete(
+                &turn,
+                true,
+                false,
+                ProgramUsageObservation {
+                    prompt_tokens: Some(100),
+                    completion_tokens: Some(10),
+                    cached_prompt_tokens: Some(20),
+                },
+                None,
+            );
+            let ledger = scheduler.test_ledger();
+            let state = ledger.state.lock();
+            let budget = &state.runtime.scheduled(turn.program()).budget;
+            assert_eq!(
+                budget.shared_prefix_fresh_until,
+                budget
+                    .shared_prefix_freshness_anchor_at
+                    .checked_add(ledger.config.shared_prefix_freshness_warmup)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prefix_freshness_overflow_leaves_no_unreachable_deadline() {
+        let config = ProgramSchedulerConfig {
+            shared_prefix_freshness_warmup: Duration::MAX,
+            ..Default::default()
+        };
+        let scheduler = ProgramScheduler::new(config);
+        let targets = [ProgramTarget {
+            id: "rank-0".into(),
+            base_url: "http://rank-0".into(),
+            dp_rank: Some(0),
+        }];
+        let turn = scheduler
+            .acquire(identity("overflow"), 100, &targets, None)
+            .await
+            .unwrap();
+        scheduler.complete(&turn, true, false, None, None);
+        let state = scheduler.test_ledger().state.lock();
+        let decision = state.runtime.scheduled(turn.program());
+        assert!(decision.budget.shared_prefix_observed);
+        assert!(decision.budget.shared_prefix_fresh_until.is_none());
     }
 
     #[tokio::test]

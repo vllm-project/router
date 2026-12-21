@@ -4,8 +4,7 @@ use super::{
     http::{openai_router::OpenAIRouter, router::Router, vllm_pd_router::VllmPDRouter},
     RouterTrait,
 };
-use crate::config::{PolicyConfig, RoutingMode};
-use crate::policies::PolicyFactory;
+use crate::config::{PolicyConfig, PolicyRoles, RoutingMode};
 use crate::server::AppContext;
 use std::sync::Arc;
 
@@ -22,19 +21,16 @@ impl RouterFactory {
             RoutingMode::VllmPrefillDecode {
                 prefill_urls,
                 decode_urls,
-                prefill_policy,
-                decode_policy,
                 discovery_address,
+                ..
             } => {
                 tracing::info!("Creating VllmPDRouter with prefill_urls: {:?}, decode_urls: {:?}, discovery: {:?}",
                               prefill_urls, decode_urls, discovery_address);
-                Self::create_vllm_pd_router(
+                Self::create_pd_with_roles(
                     prefill_urls,
                     decode_urls,
                     discovery_address.clone(),
-                    prefill_policy.as_ref(),
-                    decode_policy.as_ref(),
-                    &ctx.router_config.policy,
+                    ctx.router_config.policy_roles(),
                     ctx,
                 )
                 .await
@@ -83,22 +79,25 @@ impl RouterFactory {
         main_policy_config: &PolicyConfig,
         ctx: &Arc<AppContext>,
     ) -> Result<Box<dyn RouterTrait>, String> {
-        // Both stages inherit the main policy unless they have a stage override.
-        // Build both policies against the registry-owned affinity table so the
-        // router-level kv_aware session-affinity TTL applies to the PD path too.
-        let kv_affinity_table = ctx.policy_registry.kv_affinity_table();
-        let prefill_policy = PolicyFactory::create_from_config(
-            prefill_policy_config.unwrap_or(main_policy_config),
-            Some(&kv_affinity_table),
+        // This public entry point accepts overrides independently of the
+        // context. Preserve those arguments for downstream Rust callers.
+        let roles = PolicyRoles::resolve(
+            main_policy_config,
+            prefill_policy_config,
+            decode_policy_config,
+            ctx.router_config.policy_roles().program,
         );
-        let decode_policy = PolicyFactory::create_from_config(
-            decode_policy_config.unwrap_or(main_policy_config),
-            Some(&kv_affinity_table),
-        );
+        Self::create_pd_with_roles(prefill_urls, decode_urls, discovery_address, roles, ctx).await
+    }
 
-        // Set the prefill and decode policies in the registry
-        ctx.policy_registry.set_prefill_policy(prefill_policy);
-        ctx.policy_registry.set_decode_policy(decode_policy);
+    async fn create_pd_with_roles(
+        prefill_urls: &[(String, Option<u16>)],
+        decode_urls: &[String],
+        discovery_address: Option<String>,
+        roles: PolicyRoles<'_>,
+        ctx: &Arc<AppContext>,
+    ) -> Result<Box<dyn RouterTrait>, String> {
+        ctx.policy_registry.configure_pd(roles);
 
         // Create vLLM PD router with both static URLs and service discovery support
         if discovery_address.is_some() {
@@ -155,6 +154,87 @@ mod tests {
     use super::*;
     use crate::config::{PolicyConfig, RouterConfig, RoutingMode};
     use crate::policies::kv_aware_ops;
+
+    #[tokio::test]
+    async fn direct_rust_construction_rejects_invalid_program_timers() {
+        use crate::config::ProgramSchedulingConfig;
+
+        async fn build(config: RouterConfig) -> Result<(), String> {
+            // Rust callers can skip RouterConfig::validate() entirely.
+            let ctx = AppContext::new(config, reqwest::Client::new(), 8, None, vec![])?;
+            RouterFactory::create_router(&Arc::new(ctx)).await.map(drop)
+        }
+
+        let regular = RoutingMode::Regular {
+            worker_urls: vec![],
+        };
+        let pd = RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: None,
+        };
+        for mode in [regular, pd] {
+            let config = |program| RouterConfig {
+                mode: mode.clone(),
+                program_scheduling: Some(program),
+                ..RouterConfig::default()
+            };
+            for seconds in [f64::MAX, 1e-30, f64::NAN] {
+                let program = ProgramSchedulingConfig {
+                    queue_timeout_seconds: seconds,
+                    ..Default::default()
+                };
+                let error = build(config(program)).await.unwrap_err();
+                assert!(error.contains("queue_timeout_seconds"), "{error}");
+            }
+            let mut program = ProgramSchedulingConfig::default();
+            program.pd.prefill_kv_window_seconds = f64::MAX;
+            let error = build(config(program)).await.unwrap_err();
+            assert!(error.contains("pd.prefill_kv_window_seconds"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn inherited_pd_policies_have_independent_cursors() {
+        use crate::core::{BasicWorker, Worker, WorkerType};
+
+        let config = RouterConfig {
+            policy: PolicyConfig::RoundRobin,
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            ..RouterConfig::default()
+        };
+        let ctx =
+            Arc::new(AppContext::new(config, reqwest::Client::new(), 8, None, vec![]).unwrap());
+        RouterFactory::create_router(&ctx).await.unwrap();
+        let workers: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://w{i}:8000"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let prefill = ctx.policy_registry.get_prefill_policy();
+        let decode = ctx.policy_registry.get_decode_policy();
+        assert_eq!(prefill.select_worker(&workers, None), Some(0));
+        assert_eq!(decode.select_worker(&workers, None), Some(0));
+        assert_eq!(prefill.select_worker(&workers, None), Some(1));
+        assert_eq!(decode.select_worker(&workers, None), Some(1));
+        assert_eq!(
+            ctx.policy_registry
+                .get_default_policy()
+                .select_worker(&workers, None),
+            Some(0)
+        );
+    }
 
     /// The PD path builds its prefill/decode policies through PolicyFactory,
     /// bypassing the registry default policy. If the factory-built policies

@@ -5,9 +5,9 @@
 /// All subsequent workers of the same model use the established policy.
 /// When the last worker of a model is removed, the policy mapping is cleaned up.
 use super::{
-    CacheAwareConfig, CacheAwarePolicy, ConsistentHashPolicy, CostParams, KvAffinityTable,
-    KvAwarePolicy, LeastLoadPolicy, LoadBalancingPolicy, PowerOfTwoPolicy, RandomPolicy,
-    RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
+    CacheAwarePolicy, ConsistentHashPolicy, KvAffinityTable, KvAwarePolicy, LeastLoadPolicy,
+    LoadBalancingPolicy, PolicyFactory, PowerOfTwoPolicy, RandomPolicy, RendezvousHashPolicy,
+    RoundRobinPolicy, StickyLeastLoadedPolicy,
 };
 use crate::config::types::PolicyConfig;
 use std::collections::HashMap;
@@ -54,7 +54,7 @@ impl PolicyRegistry {
     ) -> Self {
         let kv_affinity_table = Arc::new(KvAffinityTable::with_ttl(affinity_ttl));
         let default_policy =
-            Self::create_policy_from_config(&default_policy_config, &kv_affinity_table);
+            PolicyFactory::create_from_config(&default_policy_config, Some(&kv_affinity_table));
 
         Self {
             model_policies: Arc::new(RwLock::new(HashMap::new())),
@@ -237,55 +237,13 @@ impl PolicyRegistry {
         }
     }
 
-    /// Create a policy from a PolicyConfig
-    fn create_policy_from_config(
-        config: &PolicyConfig,
-        kv_affinity_table: &Arc<KvAffinityTable>,
-    ) -> Arc<dyn LoadBalancingPolicy> {
-        match config {
-            PolicyConfig::RoundRobin => Arc::new(RoundRobinPolicy::new()),
-            PolicyConfig::Random => Arc::new(RandomPolicy::new()),
-            PolicyConfig::CacheAware {
-                cache_threshold,
-                balance_abs_threshold,
-                balance_rel_threshold,
-                eviction_interval_secs,
-                max_tree_size,
-            } => {
-                let cache_config = CacheAwareConfig {
-                    cache_threshold: *cache_threshold,
-                    balance_abs_threshold: *balance_abs_threshold,
-                    balance_rel_threshold: *balance_rel_threshold,
-                    eviction_interval_secs: *eviction_interval_secs,
-                    max_tree_size: *max_tree_size,
-                };
-                Arc::new(CacheAwarePolicy::with_config(cache_config))
-            }
-            PolicyConfig::KvAware {
-                router_temperature,
-                kv_penalty_host,
-                kv_penalty_external,
-                kv_penalty_disk,
-                ..
-            } => Arc::new(
-                KvAwarePolicy::new(CostParams {
-                    router_temperature: *router_temperature,
-                    transfer_credits: TransferCredits {
-                        device: 1.0,
-                        host_pinned: *kv_penalty_host,
-                        external: *kv_penalty_external,
-                        disk: *kv_penalty_disk,
-                    },
-                    ..CostParams::default()
-                })
-                .with_shared_affinity(Arc::clone(kv_affinity_table)),
-            ),
-            PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
-            PolicyConfig::ConsistentHash { .. } => Arc::new(ConsistentHashPolicy::new()),
-            PolicyConfig::StickyLeastLoaded => Arc::new(StickyLeastLoadedPolicy::new()),
-            PolicyConfig::LeastLoad => Arc::new(LeastLoadPolicy::new()),
-            PolicyConfig::RendezvousHash => Arc::new(RendezvousHashPolicy::new()),
-        }
+    /// Build independent stage policies even when both inherit the same
+    /// algorithm. Only the registry's KV affinity table is shared.
+    pub(crate) fn configure_pd(&self, roles: crate::config::PolicyRoles<'_>) {
+        let build =
+            |config| PolicyFactory::create_from_config(config, Some(&self.kv_affinity_table));
+        self.set_prefill_policy(build(roles.prefill));
+        self.set_decode_policy(build(roles.native_decode));
     }
 
     /// Get current model->policy mappings (for debugging/monitoring)

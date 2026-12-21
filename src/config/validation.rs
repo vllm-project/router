@@ -1,5 +1,6 @@
 use super::*;
 use crate::program_scheduling::ProgramBindingStrategy;
+use std::time::{Duration, Instant};
 
 /// Configuration validator
 pub struct ConfigValidator;
@@ -96,37 +97,17 @@ impl ConfigValidator {
                 reason: "reasoning_token_balance requires token_capacity_per_dp_rank".to_string(),
             });
         }
-        let positive_finite = [
-            ("metrics_interval_seconds", config.metrics_interval_seconds),
-            ("queue_timeout_seconds", config.queue_timeout_seconds),
-            (
-                "force_resume_timeout_seconds",
-                config.force_resume_timeout_seconds,
-            ),
-            (
-                "paused_retention_ttl_seconds",
-                config.paused_retention_ttl_seconds,
-            ),
-            (
-                "shared_prefix_freshness_kv_turnovers",
-                config.shared_prefix_freshness_kv_turnovers,
-            ),
-        ];
-        for (field, value) in positive_finite {
-            if !value.is_finite() || value <= 0.0 {
-                return Err(ConfigError::InvalidValue {
-                    field: field.to_string(),
-                    value: value.to_string(),
-                    reason: "Must be finite and > 0".to_string(),
-                });
-            }
+        Self::validate_program_timers(config)?;
+        if !config.shared_prefix_freshness_kv_turnovers.is_finite()
+            || config.shared_prefix_freshness_kv_turnovers <= 0.0
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "shared_prefix_freshness_kv_turnovers".into(),
+                value: config.shared_prefix_freshness_kv_turnovers.to_string(),
+                reason: "Must be finite and > 0".into(),
+            });
         }
         let nonnegative_finite = [
-            ("max_acting_ttl_seconds", config.max_acting_ttl_seconds),
-            (
-                "shared_prefix_freshness_warmup_seconds",
-                config.shared_prefix_freshness_warmup_seconds,
-            ),
             (
                 "prefill_cost_model.intercept_seconds",
                 config.prefill_cost_model.intercept_seconds,
@@ -226,9 +207,7 @@ impl ConfigValidator {
             });
         }
         let prediction = &config.prediction_profile;
-        if !prediction.snapshot_interval_seconds.is_finite()
-            || prediction.snapshot_interval_seconds <= 0.0
-            || !prediction.prior_weight.is_finite()
+        if !prediction.prior_weight.is_finite()
             || prediction.prior_weight < 0.0
             || prediction.max_keys == 0
             || prediction.return_time_min_support == 0
@@ -278,6 +257,63 @@ impl ConfigValidator {
                 .map_err(|error| ConfigError::ValidationFailed {
                     reason: format!("Invalid prediction profile '{path}': {error}"),
                 })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the conversion used by the scheduler before it builds any timers.
+    /// A finite number can overflow Duration, exceed the clock range or round
+    /// to zero at nanosecond precision.
+    pub(crate) fn validate_program_timers(config: &ProgramSchedulingConfig) -> ConfigResult<()> {
+        let now = Instant::now();
+        let positive = [
+            ("metrics_interval_seconds", config.metrics_interval_seconds),
+            ("queue_timeout_seconds", config.queue_timeout_seconds),
+            (
+                "force_resume_timeout_seconds",
+                config.force_resume_timeout_seconds,
+            ),
+            (
+                "paused_retention_ttl_seconds",
+                config.paused_retention_ttl_seconds,
+            ),
+            (
+                "prediction_profile.snapshot_interval_seconds",
+                config.prediction_profile.snapshot_interval_seconds,
+            ),
+        ];
+        let nonnegative = [
+            ("max_acting_ttl_seconds", config.max_acting_ttl_seconds),
+            (
+                "shared_prefix_freshness_warmup_seconds",
+                config.shared_prefix_freshness_warmup_seconds,
+            ),
+            // Both modes construct this duration. PD additionally requires
+            // a positive window in validate_compatibility.
+            (
+                "pd.prefill_kv_window_seconds",
+                config.pd.prefill_kv_window_seconds,
+            ),
+        ];
+        for (timers, allow_zero) in [(positive.as_slice(), false), (nonnegative.as_slice(), true)] {
+            for &(field, seconds) in timers {
+                let valid = Duration::try_from_secs_f64(seconds).is_ok_and(|duration| {
+                    (!duration.is_zero() || (allow_zero && seconds == 0.0))
+                        && now.checked_add(duration).is_some()
+                });
+                if !valid {
+                    return Err(ConfigError::InvalidValue {
+                        field: field.into(),
+                        value: seconds.to_string(),
+                        reason: if allow_zero {
+                            "Must be a nonnegative duration within the clock range"
+                        } else {
+                            "Must be a positive duration within the clock range"
+                        }
+                        .into(),
+                    });
+                }
             }
         }
         Ok(())
@@ -991,10 +1027,7 @@ fn validate_pd_worker_pairs(config: &RouterConfig) -> ConfigResult<()> {
         return Err(invalid("--pd-pair requires P/D disaggregation".into()));
     };
     if config.program_scheduling.is_some()
-        || !matches!(
-            config.mode.get_prefill_policy(&config.policy),
-            PolicyConfig::KvAware { .. }
-        )
+        || !matches!(config.policy_roles().prefill, PolicyConfig::KvAware { .. })
     {
         return Err(invalid(
             "--pd-pair requires a KV-aware Prefill policy with Program scheduling disabled".into(),
@@ -1089,6 +1122,77 @@ mod tests {
         for ms in [0, 60_001] {
             config.prefix_preparation_timeout_ms = ms;
             assert!(ConfigValidator::validate(&config).is_err(), "{ms}");
+        }
+    }
+
+    #[test]
+    fn program_timers_are_checked_after_cli_json_and_serde_roundtrip() {
+        use serde_json::json;
+        let mut config = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker:8000".into()],
+            },
+            PolicyConfig::Random,
+        );
+        for field in [
+            "metrics_interval_seconds",
+            "queue_timeout_seconds",
+            "force_resume_timeout_seconds",
+            "paused_retention_ttl_seconds",
+            "prediction_profile.snapshot_interval_seconds",
+            "max_acting_ttl_seconds",
+            "shared_prefix_freshness_warmup_seconds",
+            "pd.prefill_kv_window_seconds",
+        ] {
+            for seconds in [1e19, 1e20] {
+                let raw = match field.split_once('.') {
+                    Some((parent, key)) => json!({(parent): {(key): seconds}}),
+                    None => json!({(field): seconds}),
+                };
+                config.program_scheduling =
+                    ProgramSchedulingConfig::resolve(true, Some(&raw.to_string())).unwrap();
+                let restored: RouterConfig = serde_json::from_value(json!(config)).unwrap();
+                for input in [&config, &restored] {
+                    assert!(
+                        matches!(
+                            input.validate(),
+                            Err(ConfigError::InvalidValue { field: invalid, .. }) if invalid == field
+                        ),
+                        "{field}={seconds}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn program_timers_preserve_zero_semantics_and_reject_empty_intervals() {
+        let mut program = ProgramSchedulingConfig {
+            max_acting_ttl_seconds: 0.0,
+            shared_prefix_freshness_warmup_seconds: 0.0,
+            metrics_interval_seconds: 0.001,
+            ..Default::default()
+        };
+        let mut router = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker:8000".into()],
+            },
+            PolicyConfig::Random,
+        );
+        router.program_scheduling = Some(program.clone());
+        router.validate().unwrap();
+        program.pd.prefill_kv_window_seconds = 1e-30;
+        router.program_scheduling = Some(program.clone());
+        assert!(matches!(router.validate(),
+            Err(ConfigError::InvalidValue { field, .. }) if field == "pd.prefill_kv_window_seconds"
+        ));
+        program.pd.prefill_kv_window_seconds = 1.0;
+        for seconds in [0.0, 1e-30, f64::INFINITY, f64::NAN] {
+            program.metrics_interval_seconds = seconds;
+            router.program_scheduling = Some(program.clone());
+            assert!(matches!(router.validate(),
+                Err(ConfigError::InvalidValue { field, .. }) if field == "metrics_interval_seconds"
+            ));
         }
     }
 

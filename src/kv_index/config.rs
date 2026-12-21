@@ -437,6 +437,7 @@ pub(crate) fn validate_pd_sources(config: &RouterConfig) -> ConfigResult<()> {
             ..
         } = &config.mode
         {
+            let roles = config.policy_roles();
             for (url, sources) in &config.pd_kv_event_sources {
                 // Sources are keyed by base URL; any KV-aware stage serving
                 // a base with disjoint P/D ranks consumes its events.
@@ -454,16 +455,10 @@ pub(crate) fn validate_pd_sources(config: &RouterConfig) -> ConfigResult<()> {
                         ),
                     });
                 }
-                let prefill_kv = prefill_keyed
-                    && matches!(
-                        config.mode.get_prefill_policy(&config.policy),
-                        PolicyConfig::KvAware { .. }
-                    );
-                let decode_kv = decode_keyed
-                    && matches!(
-                        config.mode.get_decode_policy(&config.policy),
-                        PolicyConfig::KvAware { .. }
-                    );
+                let prefill_kv =
+                    prefill_keyed && matches!(roles.prefill, PolicyConfig::KvAware { .. });
+                let decode_kv =
+                    decode_keyed && matches!(roles.native_decode, PolicyConfig::KvAware { .. });
                 if !prefill_kv && !decode_kv {
                     let stage = match (prefill_keyed, decode_keyed) {
                         (true, true) => "prefill and decode",

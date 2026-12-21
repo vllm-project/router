@@ -421,3 +421,80 @@ class TestRouterConfigValidation:
         assert args.selector == {}
         assert args.prefill_selector == {}
         assert args.decode_selector == {}
+
+
+@pytest.mark.parametrize("prefill", [None, "round_robin"])
+@pytest.mark.parametrize("decode", [None, "least_load"])
+def test_legacy_pd_cli_reaches_the_native_constructor(prefill, decode):
+    import argparse
+
+    from vllm_router.router import Router
+
+    parser = argparse.ArgumentParser()
+    RouterArgs.add_cli_args(parser)
+    config = (
+        '{"token_capacity_per_dp_rank":100000,"enable_batch_gain_admission":false,'
+        '"binding_strategy":"least_program_count"}'
+    )
+    cli = [
+        "--vllm-pd-disaggregation",
+        "--prefill",
+        "http://127.0.0.1:8000",
+        "--decode",
+        "http://127.0.0.1:8001",
+        "--policy",
+        "least_load",
+        "--enable-program-scheduling",
+        "--program-scheduling-config-json",
+        config,
+        "--request-timeout-secs",
+        "600",
+    ]
+    if prefill:
+        cli.extend(["--prefill-policy", prefill])
+    if decode:
+        cli.extend(["--decode-policy", decode])
+    args = RouterArgs.from_cli_args(parser.parse_args(cli))
+    args._validate_router_args()
+    assert (args.policy, args.prefill_policy, args.decode_policy) == (
+        "least_load",
+        prefill,
+        decode,
+    )
+    assert args.program_scheduling_config_json == config
+    assert args.sse_forward_stall_timeout_secs == 120
+    assert policy_from_str(args.policy) == PolicyType.LeastLoad
+    assert isinstance(Router.from_args(args), Router)
+
+    cli.extend(["--sse-forward-stall-timeout-secs", "75"])
+    args = RouterArgs.from_cli_args(parser.parse_args(cli))
+    assert args.sse_forward_stall_timeout_secs == 75
+    assert args.request_timeout_secs == 600
+    for timeout in (0, -1):
+        args.sse_forward_stall_timeout_secs = timeout
+        with pytest.raises(ValueError, match="sse_forward_stall_timeout_secs"):
+            args._validate_router_args()
+
+
+def test_pyo3_legacy_positional_arguments_keep_their_slots():
+    from inspect import signature
+
+    from vllm_router_rs import Router
+
+    names = list(signature(Router).parameters)
+    assert names[30:34] == [
+        "prefill_urls",
+        "decode_urls",
+        "prefill_policy",
+        "decode_policy",
+    ]
+    assert names[78:84] == [
+        "session_affinity",
+        "session_affinity_ttl_secs",
+        "prefix_preparation_timeout_ms",
+        "listen_backlog",
+        "mooncake_store_events",
+        "sse_forward_stall_timeout_secs",
+    ]
+    # Exercise the original positional API without starting a server.
+    assert isinstance(Router([], PolicyType.LeastLoad, "127.0.0.1", 3001), Router)

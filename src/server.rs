@@ -66,10 +66,17 @@ impl AppContext {
         rate_limit_tokens_per_second: Option<usize>,
         api_key_validation_urls: Vec<String>,
     ) -> Result<Self, String> {
+        // Rust embedders can bypass RouterConfig::validate(). Check the
+        // timers before either router converts seconds or starts workers.
+        if let Some(program) = &router_config.program_scheduling {
+            crate::config::ConfigValidator::validate_program_timers(program)
+                .map_err(|error| error.to_string())?;
+        }
+        let roles = router_config.policy_roles();
         if let crate::config::PolicyConfig::KvAware {
             static_kv_event_sources,
             ..
-        } = &router_config.policy
+        } = roles.default
         {
             for (worker, source) in static_kv_event_sources.iter() {
                 source.validate(worker).map_err(|error| error.to_string())?;
@@ -86,7 +93,7 @@ impl AppContext {
                 .unwrap_or_default(),
         ));
         let policy_registry = PolicyRegistry::new_with_affinity_ttl(
-            router_config.policy.clone(),
+            roles.default.clone(),
             router_config
                 .kv_aware_session_affinity_ttl_secs
                 .map(std::time::Duration::from_secs),

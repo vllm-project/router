@@ -599,9 +599,8 @@ impl Admission {
             deadline.saturating_duration_since(decision.budget.shared_prefix_freshness_anchor_at)
         });
         decision.budget.shared_prefix_freshness_anchor_at = pause_at;
-        if let Some(duration) = duration {
-            decision.budget.shared_prefix_fresh_until = Some(pause_at + duration);
-        }
+        decision.budget.shared_prefix_fresh_until =
+            duration.and_then(|window| pause_at.checked_add(window));
     }
 }
 
