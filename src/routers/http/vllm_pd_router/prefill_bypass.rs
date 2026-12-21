@@ -201,10 +201,7 @@ impl PrefillBypass {
         tracing::info!(config = ?feature.config, "Prefill bypass enabled");
         if load_aware {
             let weak = Arc::downgrade(&feature);
-            let registry = pd.pd_router.worker_registry.clone();
-            let client = pd.pd_router.client.clone();
-            let state = state.clone();
-            let urls = pd.probe_urls.clone();
+            let router = pd.pd_router.clone();
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(REFRESH);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -212,21 +209,21 @@ impl PrefillBypass {
                     interval.tick().await;
                     let Some(feature) = weak.upgrade() else { break };
                     let mut targets = HashMap::<_, Vec<_>>::new();
-                    let revision = registry.revision();
+                    let revision = router.worker_registry.revision();
                     if let Some(services) = &services {
                         for (url, owner, _) in services.registrations(ServiceType::Prefill) {
                             let base = VllmPDRouter::discovered_base_url(&url);
                             targets.entry(base).or_default().push(owner);
                         }
                     } else {
-                        for worker in registry.get_prefill_workers() {
+                        for worker in router.worker_registry.get_prefill_workers() {
                             targets.entry(worker.base_url().to_owned()).or_default();
                         }
                     }
-                    let (client, state, urls, budgets) = (&client, &state, &urls, &feature.budgets);
+                    let (router, budgets) = (&router, &feature.budgets);
                     budgets.write().retain(|url, _| targets.contains_key(url));
                     stream::iter(targets).for_each_concurrent(8, |(base, owners)| async move {
-                        let tokens = prefill_budget(client, &base, state.probe_key(&base, urls)).await;
+                        let tokens = prefill_budget(&router.client, &base, router.probe_key(&base)).await;
                         let sample = Capacity { tokens, revision, owners, observed: Instant::now() };
                         let previous = budgets.write().insert(base.clone(), sample);
                         if tokens.is_none() && previous.is_none_or(|s| s.tokens.is_some()) {
@@ -322,7 +319,7 @@ impl VllmPDRouter {
         {
             return skip_bypass("unverified_kv");
         }
-        let auth = (None, state.probe_key(base, &self.probe_urls));
+        let auth = (None, self.pd_router.probe_key(base));
         let inputs = state
             .tokenize(bases, request, path, auth, grpc.map(|(_, p)| p))
             .await;

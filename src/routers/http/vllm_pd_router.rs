@@ -17,7 +17,6 @@ use super::usage_merge;
 use super::usage_stream;
 use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, ServiceType};
 use crate::backend::preprocess::{ADAPTER_FIELDS, NAMED_LORA_FIELD};
-use crate::backend::strip_dp_suffix;
 use crate::config::KvConnector;
 use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerType};
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
@@ -124,7 +123,6 @@ pub struct VllmPDRouter {
     /// KV connector type
     kv_connector: KvConnector,
     prefill_bypass: std::sync::OnceLock<Arc<prefill_bypass::PrefillBypass>>,
-    probe_urls: Arc<std::collections::HashSet<String>>,
     /// Startup-only bootstrap table keyed by port and transport base URL.
     /// Ranks sharing both keys use the engine IDs reported by that bootstrap.
     /// Runtime registration and per-request snapshots are tracked in #209.
@@ -3442,8 +3440,8 @@ impl VllmPDRouter {
                 addr
             );
 
-            let base = PdRouterBase::new(vec![], vec![], ctx);
-            let pd_router = super::pd_kv_state::ZMQ_DISCOVERY.scope((), base).await?;
+            // ZMQ advertisements are not trusted destinations for KV probe credentials.
+            let pd_router = PdRouterBase::new_with_kv_probe_key(vec![], vec![], ctx, None).await?;
 
             // Initialize service discovery
             let mut service_registry = ServiceRegistry::new();
@@ -3481,7 +3479,6 @@ impl VllmPDRouter {
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                 kv_connector,
                 prefill_bypass: Default::default(),
-                probe_urls: Default::default(),
                 // No static prefills in discovery mode; this stays empty.
                 // Runtime Mooncake registration is tracked in #209.
                 mooncake_prefill_info: Arc::new(HashMap::new()),
@@ -3509,12 +3506,12 @@ impl VllmPDRouter {
             };
 
             // Create underlying PD router with provided worker lists
-            let (grpc_workers, http_workers): (Vec<String>, _) = prefill_urls
+            let grpc_workers: Vec<String> = prefill_urls
                 .iter()
                 .map(|(url, _)| url.clone())
                 .chain(decode_urls.iter().cloned())
-                .partition(|url| crate::backend::is_grpc_url(url));
-            let base = |url: String| strip_dp_suffix(&url).trim_end_matches('/').to_owned();
+                .filter(|url| crate::backend::is_grpc_url(url))
+                .collect();
             let pd_router = PdRouterBase::new(prefill_urls.clone(), decode_urls, ctx).await?;
 
             // No service discovery in direct URL mode
@@ -3602,7 +3599,6 @@ impl VllmPDRouter {
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                 kv_connector,
                 prefill_bypass: Default::default(),
-                probe_urls: Arc::new(http_workers.into_iter().map(base).collect()),
                 mooncake_prefill_info: Arc::new(mooncake_prefill_info),
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend,
@@ -5009,6 +5005,7 @@ mod tests {
         router.pd_router.kv_state = Some(
             super::super::pd_kv_state::PdKvState::start(
                 reqwest::Client::new(),
+                None,
                 None,
                 std::time::Duration::from_millis(
                     crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,

@@ -673,6 +673,10 @@ fn build_dp_workers(
 }
 
 impl PdRouterBase {
+    pub(super) fn probe_key(&self, url: &str) -> Option<&str> {
+        self.admin_auth.key_for(url)
+    }
+
     /// Prepare Prefill inputs for the cache_aware/no-KV path. KV-aware pools use
     /// `PdKvState::prepare_stages`, which shares one hash cache across stages.
     pub(super) async fn prepare_prefill_inputs(
@@ -1326,6 +1330,16 @@ impl PdRouterBase {
         decode_urls: Vec<String>,
         ctx: &Arc<crate::server::AppContext>,
     ) -> Result<Self, String> {
+        let key = ctx.router_config.api_key.clone();
+        Self::new_with_kv_probe_key(prefill_urls, decode_urls, ctx, key).await
+    }
+
+    pub(super) async fn new_with_kv_probe_key(
+        prefill_urls: Vec<(String, Option<u16>)>,
+        decode_urls: Vec<String>,
+        ctx: &Arc<crate::server::AppContext>,
+        kv_probe_key: Option<String>,
+    ) -> Result<Self, String> {
         let admin_auth = PdAdminAuth::new(
             ctx.router_config.api_key.as_deref(),
             prefill_urls
@@ -1460,6 +1474,7 @@ impl PdRouterBase {
                 PdKvState::start(
                     ctx.client.clone(),
                     ctx.router_config.api_key.clone(),
+                    kv_probe_key,
                     ctx.router_config.prefix_preparation_timeout(),
                     ctx.router_config.pd_kv_event_sources.clone(),
                     ctx.router_config.mooncake_store_events.clone(),
