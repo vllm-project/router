@@ -42,10 +42,17 @@ fn decode_policy_can_defer(
 ) -> bool {
     context.worker_pairs.is_none()
         && policy.can_redecide_at_dispatch(context.decode_cache.is_some())
-        && !(context.session_keys.is_some()
-            && context.decode_session_affinity.is_some_and(|pin| {
-                pin.is_enabled() && crate::session_affinity::SessionAffinity::applies(policy.name())
-            }))
+        && !uses_decode_session_pin(policy, context)
+}
+
+fn uses_decode_session_pin(
+    policy: &dyn LoadBalancingPolicy,
+    context: &PdRequestContext<'_>,
+) -> bool {
+    context.session_keys.is_some()
+        && context.decode_session_affinity.is_some_and(|pin| {
+            pin.is_enabled() && crate::session_affinity::SessionAffinity::applies(policy.name())
+        })
 }
 
 /// Stage eligibility shared by admission and the deferred commitment.
@@ -286,8 +293,7 @@ fn stage_session_pin(
     };
     if outcome == crate::session_affinity::AffinityOutcome::StickyHit {
         let worker = &persistent[picked];
-        crate::metrics::RouterMetrics::record_processed_request(worker.url());
-        crate::metrics::RouterMetrics::record_policy_decision(policy.name(), worker.url());
+        worker.record_processed_policy_decision(policy.name());
         // A pinned turn still has to leave its prompt in the tree. Later
         // unpinned sessions then see that prefix. The pin already chose the
         // worker, so this does not rerank.
@@ -1039,6 +1045,9 @@ impl PdRouterBase {
             self.pd_load.admit_with(select, !defer && !context.probe)
         };
         if let Some((selection, attempt)) = &admitted {
+            if uses_decode_session_pin(decode_policy.as_ref(), &context) {
+                attempt.mark_decode_session_pin();
+            }
             let deferred = attempt.decode_pending_commit();
             if kv_aware_ops(prefill_policy.as_ref()).is_some() {
                 crate::metrics::RouterMetrics::record_pd_kv_decision(

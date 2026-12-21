@@ -395,6 +395,7 @@ impl PdLoadManager {
             state: Mutex::new(AttemptState {
                 draining_prefill: false,
                 draining_decode: false,
+                decode_session_pin: false,
                 prefill: true,
                 decode: decode_state,
                 decode_endpoint,
@@ -496,6 +497,7 @@ impl PdLoadManager {
             state: Mutex::new(AttemptState {
                 draining_prefill: false,
                 draining_decode: false,
+                decode_session_pin: false,
                 prefill: true,
                 decode: DecodeState::Pending,
                 decode_endpoint: Some(decode),
@@ -521,6 +523,7 @@ enum DecodeState {
 struct AttemptState {
     draining_prefill: bool,
     draining_decode: bool,
+    decode_session_pin: bool,
     prefill: bool,
     decode: DecodeState,
     /// Committed decode endpoint; `None` while the commitment is deferred.
@@ -734,6 +737,16 @@ impl PdAttempt {
     pub(super) fn attach_decode_worker(&self, decode_worker: Arc<dyn Worker>) {
         decode_worker.increment_load();
         *self.0.decode_worker.lock() = Some(decode_worker);
+    }
+
+    // Capture native admission's decision. Program-scheduled turns use
+    // fresh worker objects and must never be checked against native pins.
+    pub(super) fn mark_decode_session_pin(&self) {
+        self.0.state.lock().decode_session_pin = true;
+    }
+
+    pub(super) fn has_decode_session_pin(&self) -> bool {
+        self.0.state.lock().decode_session_pin
     }
 
     /// True until the decode stage is charged, i.e. for a deferred commitment.

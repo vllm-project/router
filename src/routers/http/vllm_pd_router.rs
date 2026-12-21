@@ -74,13 +74,15 @@ impl DiscoveryWorkerKey {
             WorkerType::Decode
         };
         match self.rank {
-            Some(rank) => Arc::new(DPAwareWorker::new(
-                self.url.clone(),
-                rank,
-                self.dp_size,
-                role,
-            )),
-            None => Arc::new(BasicWorker::new(self.url.clone(), role).with_dp_size(self.dp_size)),
+            Some(rank) => Arc::new(
+                DPAwareWorker::new(self.url.clone(), rank, self.dp_size, role)
+                    .with_discovery_metrics(),
+            ),
+            None => Arc::new(
+                BasicWorker::new(self.url.clone(), role)
+                    .with_dp_size(self.dp_size)
+                    .with_discovery_metrics(),
+            ),
         }
     }
 }
@@ -1291,8 +1293,44 @@ impl VllmPDRouter {
         }
     }
 
-    /// Native P/D candidates. The cache drops a registration that is absent
-    /// from `instances`, so every caller passes the whole snapshot.
+    // A hard Decode pin can commit cache-aware placement at admission.
+    // While P ran, the worker might have left or been replaced at the same
+    // address. Recheck the instance without recreating a finished session.
+    fn check_pinned_decode(
+        &self,
+        attempt: &PdAttempt,
+        worker: &Arc<dyn Worker>,
+        path: &str,
+        started: Instant,
+    ) -> Option<Response> {
+        if !attempt.has_decode_session_pin() {
+            return None;
+        }
+        let registered = if self.use_discovery {
+            self.live_decode_candidates(DecodePoolSource::Discovery)
+                .iter()
+                .any(|current| Arc::ptr_eq(current, worker))
+        } else {
+            self.pd_router
+                .worker_registry
+                .get_by_url(worker.url())
+                .is_some_and(|current| Arc::ptr_eq(&current, worker))
+        };
+        if registered && worker.is_available() {
+            return None;
+        }
+        RouterMetrics::record_pd_error("server_selection");
+        RouterMetrics::record_pd_request(path);
+        RouterMetrics::record_pd_request_duration(path, started.elapsed());
+        Some(
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Pinned Decode worker is no longer available",
+            )
+                .into_response(),
+        )
+    }
+
     fn discovered_base_url(address: &str) -> String {
         let (base, _) = dp_utils::parse_worker_url(address);
         if base.starts_with("http://") || base.starts_with("https://") {
@@ -1302,6 +1340,8 @@ impl VllmPDRouter {
         }
     }
 
+    /// Native P/D candidates. The cache drops a registration that is absent
+    /// from `instances`, so every caller passes the whole snapshot.
     fn discovery_candidates(
         &self,
         instances: Vec<DiscoveredInstance>,
@@ -1400,13 +1440,7 @@ impl VllmPDRouter {
                 workers.push(worker);
             }
         }
-        // Instances live in a HashMap. Endpoint order keeps a round-robin
-        // cursor stable when the map rehashes. Static pools do not come
-        // through here; admission leaves their registration order alone.
-        workers.sort_by(|left, right| {
-            PdEndpoint::for_worker(left.as_ref()).cmp(&PdEndpoint::for_worker(right.as_ref()))
-        });
-        Ok(workers)
+        Ok(Self::sorted_by_endpoint(workers))
     }
 
     fn sorted_by_endpoint(mut workers: Vec<Arc<dyn Worker>>) -> Vec<Arc<dyn Worker>> {
@@ -1823,25 +1857,15 @@ impl VllmPDRouter {
         candidates = self.live_decode_candidates(input.pool);
         Self::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
         let pricing = (&decode_policy, decode_cache, decode_prices);
-        self.commit_decode(
-            attempt,
-            input,
-            request,
-            headers,
-            &candidates,
-            pricing,
-            |_, _| true,
-        )
-        .inspect_err(|_| RouterMetrics::record_pd_decode_commit("empty"))
+        self.commit_decode(attempt, input, request, &candidates, pricing, |_, _| true)
+            .inspect_err(|_| RouterMetrics::record_pd_decode_commit("empty"))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn commit_decode(
         &self,
         attempt: &PdAttempt,
         input: &DecodeCommitInput,
         request: &Value,
-        headers: Option<&HeaderMap>,
         candidates: &[Arc<dyn Worker>],
         pricing: (
             &Arc<dyn LoadBalancingPolicy>,
@@ -3069,6 +3093,14 @@ impl VllmPDRouter {
             transfers.disarm();
         }
 
+        if commit.is_none() {
+            if let Some(error) =
+                self.check_pinned_decode(&attempt, &decode_worker, path, start_time)
+            {
+                return Ok(error);
+            }
+        }
+
         // Stop profiling on prefill server after its work is done
 
         // P work is complete. D remains pending until its HTTP dispatch.
@@ -3291,7 +3323,15 @@ impl VllmPDRouter {
                     }
                 }
             }
-            None => decode_worker,
+            None => {
+                if let Some(error) =
+                    self.check_pinned_decode(attempt, &decode_worker, path, start_time)
+                {
+                    attempt.release();
+                    return error;
+                }
+                decode_worker
+            }
         };
         let decode_base_url = decode_worker.base_url().to_string();
 
@@ -4576,9 +4616,17 @@ mod tests {
         let request = json!({"model": "m", "prompt": "hello"});
         let mut session = HeaderMap::new();
         session.insert("x-session-id", "s1".parse().unwrap());
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        for worker in prefill.iter().chain(&decode) {
+            router.worker_registry().register(worker.clone());
+        }
         let mut turns = Vec::new();
         for headers in [Some(&session), None, Some(&session)] {
-            let Admission { selection, .. } = router
+            let Admission {
+                selection, attempt, ..
+            } = router
                 .admit_pair(
                     &prefill,
                     &decode,
@@ -4590,7 +4638,30 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            assert_eq!(attempt.has_decode_session_pin(), headers.is_some());
             turns.push(selection);
+        }
+        let scrape = handle.render();
+        for metric in [
+            "vllm_router_processed_requests_total",
+            "vllm_router_policy_decisions_total",
+        ] {
+            let count: usize = scrape
+                .lines()
+                .filter(|line| line.starts_with(metric))
+                .map(|line| {
+                    assert!(
+                        !line.contains("http://") && !line.contains("unregistered"),
+                        "{line}"
+                    );
+                    line.split_whitespace()
+                        .last()
+                        .unwrap()
+                        .parse::<usize>()
+                        .unwrap()
+                })
+                .sum();
+            assert_eq!(count, 6, "{metric}");
         }
         let (first, last) = (&turns[0], &turns[2]);
         assert_eq!(first.prefill.affinity_outcome, None);
@@ -4599,6 +4670,109 @@ mod tests {
         assert_eq!(last.decode.affinity_outcome, Some("sticky_hit"));
         assert_eq!(last.prefill.worker_index, first.prefill.worker_index);
         assert_eq!(last.decode.worker_index, first.decode.worker_index);
+    }
+
+    #[tokio::test]
+    async fn discovery_child_uses_a_live_parent_but_not_a_replacement_registration() {
+        use crate::config::{PolicyConfig, RouterConfig, SessionAffinityMode};
+        let config = RouterConfig {
+            mode: pd_mode(),
+            policy: PolicyConfig::LeastLoad,
+            session_affinity: SessionAffinityMode::Hard,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
+                .unwrap(),
+        );
+        let mut router = VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap();
+        router.use_discovery = true;
+        for (address, role) in [
+            ("p:8001", ServiceType::Prefill),
+            ("other-p:8001", ServiceType::Prefill),
+            ("d:8001", ServiceType::Decode),
+            ("other-d:8001", ServiceType::Decode),
+        ] {
+            router
+                .service_registry
+                .register_service(address.into(), String::new(), role);
+        }
+        let pool = |role: ServiceType| {
+            router
+                .discovery_candidates(
+                    router.service_registry.get_instance_snapshots(role.clone()),
+                    role,
+                )
+                .unwrap()
+        };
+        let admit = async |id: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-session-id", id.parse().unwrap());
+            if id != "root" {
+                headers.insert("x-dynamo-parent-session-id", "root".parse().unwrap());
+            }
+            let p = pool(ServiceType::Prefill);
+            let d = pool(ServiceType::Decode);
+            let Admission {
+                selection, attempt, ..
+            } = router
+                .admit_pair(
+                    &p,
+                    &d,
+                    &json!({"model":"m","prompt":"hello"}),
+                    "/v1/completions",
+                    Some(&headers),
+                    false,
+                    false,
+                )
+                .await
+                .unwrap();
+            (
+                p[selection.prefill.worker_index].clone(),
+                d[selection.decode.worker_index].clone(),
+                attempt,
+            )
+        };
+        let (p, d, pending) = admit("root").await;
+        let (cp, cd, _) = admit("child").await;
+        assert!(Arc::ptr_eq(&p, &cp) && Arc::ptr_eq(&d, &cd));
+        let (sp, sd, _) = admit("sibling").await;
+        assert!(!Arc::ptr_eq(&p, &sp) && !Arc::ptr_eq(&d, &sd));
+        let address = d.url().trim_start_matches("http://");
+        router
+            .service_registry
+            .drop_registration_for_test(address, ServiceType::Decode);
+        router.service_registry.register_service(
+            address.into(),
+            String::new(),
+            ServiceType::Decode,
+        );
+        let program = router.pd_router.pd_load.admit_bound(p.clone(), d.clone());
+        assert!(router
+            .check_pinned_decode(&program, &d, "/v1/completions", Instant::now())
+            .is_none());
+        assert_eq!(
+            router
+                .check_pinned_decode(&pending, &d, "/v1/completions", Instant::now())
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let pins = router.policy_registry.decode_session_affinity();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", "late".parse().unwrap());
+        headers.insert("x-dynamo-parent-session-id", "root".parse().unwrap());
+        let keys = router
+            .stage_session_keys(Some(&headers), &json!({}), Some("m"))
+            .unwrap();
+        assert!(pins
+            .try_bind_child(
+                &keys.key,
+                keys.parent.as_deref().unwrap(),
+                &pool(ServiceType::Decode)
+            )
+            .is_none());
+        assert_eq!(pins.active_sessions(d.as_ref()), 2);
     }
 
     /// Program turns look up each prefill registration on its own. That lookup
@@ -7827,6 +8001,15 @@ mod tests {
 
     #[tokio::test]
     async fn finish_session_during_prefill_does_not_recreate_the_decode_pin() {
+        check_session_during_prefill(false).await;
+    }
+
+    #[tokio::test]
+    async fn hard_pin_does_not_dispatch_to_a_removed_decode() {
+        check_session_during_prefill(true).await;
+    }
+
+    async fn check_session_during_prefill(remove: bool) {
         use crate::config::{RouterConfig, SessionAffinityMode};
         use axum::{
             routing::{get, post},
@@ -7848,9 +8031,16 @@ mod tests {
             }),
         ))
         .await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let d = spawn_test_server(app.route(
             "/v1/completions",
-            post(|| async { Json(json!({"choices": [{"text": "ok"}]})) }),
+            post({
+                let calls = calls.clone();
+                move || async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Json(json!({"choices": [{"text": "ok"}]}))
+                }
+            }),
         ))
         .await;
         let config = RouterConfig {
@@ -7884,6 +8074,10 @@ mod tests {
         let finish = async {
             entered.notified().await;
             assert_eq!(affinity.active_sessions(worker.as_ref()), 1);
+            if remove {
+                router.remove_decode_server(&d).await.unwrap();
+                assert!(router.worker_registry().get_by_url(&d).is_none());
+            }
             ctx.policy_registry.finish_session("child");
             assert_eq!(affinity.active_sessions(worker.as_ref()), 0);
             release.notify_one();
@@ -7893,7 +8087,18 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed),
+            usize::from(!remove)
+        );
+        assert_eq!(
+            response.status(),
+            if remove {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::OK
+            }
+        );
         assert_eq!(affinity.active_sessions(worker.as_ref()), 0);
     }
 
@@ -8952,7 +9157,12 @@ mod tests {
         let router = test_vllm_pd_router().await;
         let workers = router
             .discovery_candidates(
-                vec![("worker:8000@1".into(), String::new(), Some(2))],
+                vec![DiscoveredInstance {
+                    http_address: "worker:8000@1".into(),
+                    zmq_address: String::new(),
+                    dp_size: Some(2),
+                    generation: 1,
+                }],
                 ServiceType::Prefill,
             )
             .unwrap();

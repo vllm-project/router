@@ -587,8 +587,7 @@ impl SessionKeys {
         }
         let idx = affinity.try_bind_child(&self.key, parent, workers)?;
         // A successful inheritance bypasses the policy's first pick.
-        RouterMetrics::record_processed_request(workers[idx].url());
-        RouterMetrics::record_policy_decision(policy.name(), workers[idx].url());
+        workers[idx].record_processed_policy_decision(policy.name());
         Some(idx)
     }
 }
@@ -9987,7 +9986,8 @@ mod tests {
             ..RouterConfig::default()
         };
         let ctx = crate::server::AppContext::new(pd, Client::new(), 10, None, vec![]).unwrap();
-        assert!(!ctx.policy_registry.prefill_session_affinity().is_enabled());
+        assert!(!ctx.policy_registry.session_affinity().is_enabled());
+        assert!(ctx.policy_registry.prefill_session_affinity().is_enabled());
         assert!(ctx.policy_registry.decode_session_affinity().is_enabled());
     }
 

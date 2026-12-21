@@ -359,7 +359,7 @@ impl VllmPDRouter {
                     })
             };
             let pricing = (&policy, None, None);
-            self.commit_decode(attempt, input, request, headers, workers, pricing, guard)
+            self.commit_decode(attempt, input, request, workers, pricing, guard)
                 .is_ok()
         } else {
             attempt.check_decode_reservation(reserved, allows)
