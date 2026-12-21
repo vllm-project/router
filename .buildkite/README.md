@@ -310,15 +310,31 @@ or unfinished scenarios run on the new allocation; a previously failing scenario
 that now skips still fails the job. An unresolved regression also requires a
 successful comparison against the original metric baselines, directions,
 improvement thresholds and equality rules. Diagnostic-only runs or changed
-baselines cannot clear it, including across subsequent manual retries.
+baselines cannot clear it, including across subsequent manual retries. Failed
+comparisons are remembered when observed, before in-call cleanup can replace the
+performance exception with a worker-stop error. Mixed failures still exit 1.
 A fully retained invocation exits successfully
 without starting its workers. The new manifest contains cumulative outcomes, so
 Buildkite's normal retry status represents all original scenarios.
 
 If a manifest or required result artifact is unavailable or incompatible, the
 invocation runs its complete selection instead of trusting partial state. A
-validated manifest's outcome history still prevents a previously failed or
-unfinished scenario from becoming green through a skip during that fallback.
+compatible manifest's outcome and baseline history are validated separately
+from result ownership. Invalid ownership forces full selection with no restored
+results, but cannot erase a known failure or let a diagnostic/skip clear it.
+If the immediately preceding allocation has no compatible history, the plugin
+searches earlier attempts newest first and keeps the latest compatible history
+only to enforce unresolved failures. It does not restore those older results or
+skip passed scenarios: the intervening allocation may have run partially before
+losing its record. A newer successful history does not revive an older failure.
+Commit, build, step, suite, arguments and collected nodes must still match.
+
+The complete-selection fallback is limited to the current pytest invocation.
+Normal resumption remains unchanged: if A/B passed and C failed, a complete
+immediate checkpoint restores A/B and runs only C. Earlier-history recovery
+protects failure status when that checkpoint is unavailable; it does not add
+work to ordinary failed-scenario retries.
+
 Result downloads are staged and checked before the live results tree changes;
 failed restoration leaves no partial old result copies in the fallback upload. A
 manifest upload error fails the job without requesting an automatic threshold

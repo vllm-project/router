@@ -35,6 +35,7 @@ def jobs(tmp_path):
         write_candidate=False,
         native_grpc=False,
         warmup=True,
+        native_ttft=3000,
     ):
         work = tmp_path / f"job-{attempt}"
         work.mkdir(exist_ok=reuse_workspace)
@@ -132,7 +133,7 @@ def jobs(tmp_path):
                     record("candidate")
                     mode = os.environ["MODE"]
                     if os.environ["NATIVE_GRPC"] == "1":
-                        from contextlib import nullcontext
+                        from contextlib import contextmanager
                         from benches.backend import bench_prefix_kvhit as bench
                         from tests.python.e2e.perf import path
                         from tests.python.e2e.perf.grpc import case_loader, test_prefix_kvhit_perf
@@ -145,13 +146,20 @@ def jobs(tmp_path):
                         settings = bench.read_perf_settings(bench_tokens=case.bench_tokens, bench_max_tokens=case.bench_max_tokens, router_url="")
                         settings["output_dir"] = str((result_path("native.json").parent / "native").resolve())
                         payload = {"wave": {"summary": {
-                            "count": wave.requests, "ttft_ms": {"avg": 3000},
+                            "count": wave.requests, "ttft_ms": {"avg": float(os.environ["NATIVE_TTFT"])},
                             "e2e_ms": {"avg": 100}, "encode_ms": {"avg": 1, "p50": 1},
                             "frontend_ms": {"avg": 3.5}, "encode_reuse": {"p50": 0.99},
                         }}}
                         bench.run_prefix_kvhit_wave = lambda *args, **kwargs: payload
+                        @contextmanager
+                        def stack():
+                            try:
+                                yield "http://127.0.0.1:1"
+                            finally:
+                                if mode == "cleanup":
+                                    raise AssertionError("in-call stack.stop failed")
                         test_prefix_kvhit_perf.test_prefix_kvhit_waves(
-                            bench, lambda: nullcontext("http://127.0.0.1:1"), settings, case, 1, wave,
+                            bench, stack, settings, case, 1, wave,
                         )
                         return
                     if mode == "skip":
@@ -207,6 +215,7 @@ def jobs(tmp_path):
             WRITE_CANDIDATE=str(int(write_candidate)),
             NATIVE_GRPC=str(int(native_grpc)),
             PERF_WARMUP=str(int(warmup)),
+            NATIVE_TTFT=str(native_ttft),
         )
         result = subprocess.run(
             [
@@ -563,3 +572,86 @@ def test_native_grpc_warmup_change_cannot_clear_the_original_regression(jobs):
     assert diagnostic.returncode == 1, diagnostic.stdout + diagnostic.stderr
     assert "original baseline comparison has not passed" in diagnostic.stdout
     assert manifest["outcomes"]["test_probe.py::test_candidate"] == "failed"
+
+
+def test_native_cleanup_error_keeps_the_observed_threshold_failure(jobs):
+    run, _, _ = jobs
+    first, initial, _ = run(0, "cleanup", native_grpc=True)
+    assert first.returncode == 1, first.stdout + first.stderr
+    assert initial["required_baselines"]
+    diagnostic, resumed, _ = run(1, native_grpc=True, warmup=False)
+    assert diagnostic.returncode == 1, diagnostic.stdout + diagnostic.stderr
+    assert resumed["required_baselines"] == initial["required_baselines"]
+    passed, final, _ = run(2, native_grpc=True, native_ttft=100)
+    assert passed.returncode == 0, passed.stdout + passed.stderr
+    assert final["required_baselines"] == {}
+
+
+@pytest.mark.parametrize("mode,expected", [("skip", 1), ("diagnostic", 1), ("pass", 0)])
+def test_invalid_result_ownership_keeps_compatible_failure_history(
+    jobs, mode, expected
+):
+    run, store, log = jobs
+    _, initial, _ = run(0, "threshold")
+    path = store / "target/perf-job-retry/grpc-perf-e2e/0/grpc-python-http.json"
+    broken = json.loads(path.read_text(encoding="utf-8"))
+    broken["result_owners"] = {broken["results"][0]: "unknown-scenario"}
+    path.write_text(json.dumps(broken), encoding="utf-8")
+    result, resumed, _ = run(1, mode)
+    assert result.returncode == expected, result.stdout + result.stderr
+    assert resumed["retained"] == 0
+    assert log.read_text().splitlines().count("passed") == 2
+    assert resumed["required_baselines"] == (
+        {} if mode == "pass" else initial["required_baselines"]
+    )
+
+
+@pytest.mark.parametrize("mode,expected", [("skip", 1), ("diagnostic", 1), ("pass", 0)])
+def test_missing_allocation_keeps_older_failure_history_without_restoring_results(
+    jobs, mode, expected
+):
+    run, _, log = jobs
+    _, initial, _ = run(0, "threshold", timestamped_results=True)
+    # Allocation 1 never starts pytest, so there is no manifest to resume from.
+    result, resumed, work = run(2, mode, timestamped_results=True)
+    assert result.returncode == expected, result.stdout + result.stderr
+    assert resumed["retained"] == 0
+    assert log.read_text().splitlines().count("passed") == 2
+    assert all("/run-2/" in path for path in resumed["results"])
+    assert not list((work / "tests/python/e2e/results/perf/grpc/run-0").glob("*.json"))
+    assert resumed["required_baselines"] == (
+        {} if mode == "pass" else initial["required_baselines"]
+    )
+
+
+def test_native_grpc_gap_cannot_clear_a_regression_without_a_comparison(jobs):
+    run, _, _ = jobs
+    first, initial, _ = run(0, native_grpc=True)
+    assert first.returncode == 42
+    diagnostic, resumed, _ = run(2, native_grpc=True, warmup=False)
+    assert diagnostic.returncode == 1, diagnostic.stdout + diagnostic.stderr
+    assert resumed["retained"] == 0
+    assert resumed["required_baselines"] == initial["required_baselines"]
+
+
+def test_gap_history_uses_the_latest_compatible_record_without_reviving_old_failures(
+    jobs,
+):
+    run, _, _ = jobs
+    run(0, "threshold")
+    resolved, _, _ = run(1)
+    assert resolved.returncode == 0
+    # Allocation 2 has no record; allocation 1 already resolved allocation 0.
+    result, resumed, _ = run(3, "skip")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert resumed["retained"] == 0
+    assert resumed["required_baselines"] == {}
+
+
+def test_gap_history_does_not_reuse_another_commit(jobs):
+    run, _, _ = jobs
+    run(0, "threshold")
+    result, resumed, _ = run(2, "skip", source_change=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert resumed["retained"] == 0
+    assert resumed["required_baselines"] == {}

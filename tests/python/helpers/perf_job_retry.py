@@ -97,8 +97,8 @@ class _RetrySession:
             ["buildkite-agent", "artifact", *args], cwd=self.root, check=True
         )
 
-    def _restore(self):
-        relative = self.directory / str(self.attempt - 1) / self.filename
+    def _load_history(self, attempt):
+        relative = self.directory / str(attempt) / self.filename
         with tempfile.TemporaryDirectory(prefix="router-perf-retry-") as temporary:
             self._agent(
                 "download",
@@ -117,26 +117,18 @@ class _RetrySession:
             not isinstance(previous, dict)
             or previous.get("version") != 2
             or previous.get("identity") != self.identity
-            or previous.get("attempt") != self.attempt - 1
+            or previous.get("attempt") != attempt
             or not isinstance(previous.get("job_id"), str)
             or not previous["job_id"]
             or previous.get("collected") != self.collected
             or not isinstance(previous.get("outcomes"), dict)
             or set(previous["outcomes"]) != set(self.collected)
             or any(value not in _OUTCOMES for value in previous["outcomes"].values())
-            or not isinstance(previous.get("results"), list)
         ):
             raise ValueError("retry manifest does not match this pytest session")
-        owners = previous.get("result_owners")
         required = previous.get("required_baselines")
-        if (
-            not isinstance(owners, dict)
-            or set(owners) != set(previous["results"])
-            or any(owner not in self.collected for owner in owners.values())
-            or not isinstance(required, dict)
-            or not set(required) <= set(self.collected)
-        ):
-            raise ValueError("retry manifest has invalid result ownership or baselines")
+        if not isinstance(required, dict) or not set(required) <= set(self.collected):
+            raise ValueError("retry manifest has invalid baseline history")
         for nodeid, signatures in required.items():
             if (
                 previous["outcomes"][nodeid] in ("passed", "skipped")
@@ -157,10 +149,41 @@ class _RetrySession:
             for nodeid, outcome in previous["outcomes"].items()
         ):
             raise ValueError("missing original performance baseline")
-        self.required_baselines = copy.deepcopy(required)
-        # Validated outcomes remain authoritative even if result restoration
-        # forces full selection. In particular, a prior failure cannot skip green.
+        return previous
+
+    def _remember_history(self, previous):
+        # Failure history is independent of result ownership/downloads. Keep it
+        # even when result restoration forces the complete selection to run.
+        self.required_baselines = copy.deepcopy(previous["required_baselines"])
         self.previous = previous
+
+    def _recover_earlier_history(self):
+        # A missing allocation may never have run pytest, but it may also have
+        # stopped after partial execution. Older history constrains failures;
+        # it does not authorize retaining passes or restoring older results.
+        for attempt in range(self.attempt - 2, -1, -1):
+            try:
+                previous = self._load_history(attempt)
+            except (OSError, ValueError, TypeError, subprocess.CalledProcessError):
+                continue
+            self._remember_history(previous)
+            print(
+                f"[perf-retry] Keeping failure history from attempt {attempt}; "
+                "running the complete selection without restoring its results."
+            )
+            return
+
+    def _restore(self):
+        previous = self._load_history(self.attempt - 1)
+        self._remember_history(previous)
+        owners = previous.get("result_owners")
+        if (
+            not isinstance(previous.get("results"), list)
+            or not isinstance(owners, dict)
+            or set(owners) != set(previous["results"])
+            or any(owner not in self.collected for owner in owners.values())
+        ):
+            raise ValueError("retry manifest has invalid result ownership")
         # Carry earlier dashboard results into this attempt's artifact upload.
         # Exact paths are restricted to the performance JSON tree; never restore
         # executable files or download artifacts from another step/build.
@@ -252,6 +275,13 @@ class _RetrySession:
             for path, metric in comparison["metrics"].items()
         }
         self.comparisons[nodeid].append((signature, comparison["passed"]))
+        if any(
+            metric["actual"] is not None and not metric["passed"]
+            for metric in comparison["metrics"].values()
+        ):
+            # Cleanup inside the call can replace BaselineRegression with an
+            # ordinary error. Preserve the observed threshold failure now.
+            self.required_baselines.setdefault(nodeid, [signature])
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_runtest_protocol(self, item, nextitem):
@@ -286,6 +316,8 @@ class _RetrySession:
             print(
                 f"[perf-retry] Cannot resume ({exc}); running the complete selection."
             )
+            if self.previous is None:
+                self._recover_earlier_history()
             return
         self.outcomes.update(self.previous["outcomes"])
         retained, remaining = [], []
