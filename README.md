@@ -114,8 +114,8 @@ Prometheus metrics for the WASM runtime are deferred to a later revision.
 
 #### Prefill-Decode Disaggregation
 
-See [P/D error responses](docs/pd_error_handling.md) for upstream-to-client status
-mapping, error fields, and streaming failure behavior.
+See [Handling HTTP P/D errors](docs/pd_error_handling.md) for what each error
+status means and when to retry.
 
 ```bash
 # When vLLM runs the NIXL connector, prefill/decode URLs are required.
