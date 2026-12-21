@@ -40,6 +40,9 @@ def jobs(tmp_path):
         scan_error="",
         result_fault="",
         fault_phase="snapshot",
+        history_fault="",
+        history_failures=99,
+        xfail="",
     ):
         work = tmp_path / f"job-{attempt}"
         work.mkdir(exist_ok=reuse_workspace)
@@ -124,8 +127,39 @@ def jobs(tmp_path):
                         os.scandir = original_scandir
                 perf_job_retry._RetrySession._result_snapshot = snapshot
 
+                history_failures = 0
+                original_read_text = Path.read_text
+                def read_text(path, *args, **kwargs):
+                    global history_failures
+                    if os.environ["HISTORY_FAULT"] == "read" and path.parent.name == "1" and path.name == os.environ["RETRY_SUITE"] + ".json" and history_failures < int(os.environ["HISTORY_FAILURES"]):
+                        history_failures += 1
+                        raise OSError("transient history file read failure")
+                    return original_read_text(path, *args, **kwargs)
+                Path.read_text = read_text
+
                 def artifact(self, operation, pattern, *args):
+                    global history_failures
                     store = Path(os.environ["ARTIFACT_STORE"])
+                    fault = os.environ["HISTORY_FAULT"]
+                    target = "target/perf-job-retry/grpc-perf-e2e/1/" + self.filename
+                    if fault in ("search", "search-output", "download", "download-missing", "json") and pattern == target and operation == ("search" if fault.startswith("search") else "download") and history_failures < int(os.environ["HISTORY_FAILURES"]):
+                        history_failures += 1
+                        if fault in ("search", "download"):
+                            raise OSError("transient history transport failure")
+                        if fault == "download-missing":
+                            raise FileNotFoundError("listed manifest could not be downloaded")
+                        if fault == "search-output":
+                            return "unexpected-history.json|"
+                        if fault == "json":
+                            destination = Path(args[0]) / pattern
+                            destination.parent.mkdir(parents=True, exist_ok=True)
+                            destination.write_text("{")
+                            return
+                    if operation == "search":
+                        assert "--allow-empty-results" in args
+                        if pattern == target and fault == "download-missing" and history_failures:
+                            return ""
+                        return pattern if (store / pattern).exists() else ""
                     if operation == "upload":
                         if os.environ["MODE"] == "upload":
                             raise OSError("upload unavailable")
@@ -141,7 +175,8 @@ def jobs(tmp_path):
                             raise KeyboardInterrupt("interrupted manifest download")
                         assert "--include-retried-jobs" in args
                         assert args[args.index("--build") + 1] == "build-test"
-                        assert args[args.index("--step") + 1] in ("grpc-perf-e2e", "job-test")
+                        step = args[args.index("--step") + 1]
+                        assert step == "grpc-perf-e2e" or step.startswith("job-test-")
                         destination = Path(args[0]) / pattern
                         destination.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copyfile(store / pattern, destination)
@@ -157,7 +192,7 @@ def jobs(tmp_path):
                 import os
                 from pathlib import Path
                 import pytest
-                from tests.python.e2e.perf.baseline import BaselineConfig, run_with_baseline
+                from tests.python.e2e.perf.baseline import BaselineConfig, BaselineRegression, run_with_baseline
 
                 def record(name):
                     with open(os.environ["EXECUTION_LOG"], "a") as log:
@@ -191,6 +226,7 @@ def jobs(tmp_path):
                     if os.environ["MODE"] in ("teardown", "result-teardown"):
                         raise AssertionError("teardown failure")
 
+                @pytest.mark.xfail(condition=bool(os.environ["XFAIL"]), strict=os.environ["XFAIL"] == "strict", run=os.environ["XFAIL"] != "setup", reason="expected failure probe")
                 def test_candidate(scenario):
                     record("candidate")
                     mode = os.environ["MODE"]
@@ -242,8 +278,18 @@ def jobs(tmp_path):
                         if mode == "invalid":
                             attempt.check({})
                         else:
-                            attempt.check({"latency": 101 if mode in ("threshold", "mixed", "teardown", "upload") else 90})
-                    run_with_baseline(config, measure)
+                            attempt.check({"latency": 101 if mode.startswith("swallowed-") or mode in ("threshold", "mixed", "teardown", "upload") else 90})
+                    if mode.startswith("swallowed-"):
+                        try:
+                            run_with_baseline(config, measure)
+                        except BaselineRegression:
+                            if mode == "swallowed-xfail":
+                                pytest.xfail("caught threshold failure")
+                            if mode == "swallowed-skip":
+                                pytest.skip("caught threshold failure")
+                            return
+                    else:
+                        run_with_baseline(config, measure)
                     if os.environ["WRITE_CANDIDATE"] == "1":
                         result_path("candidate-" + os.environ["BUILDKITE_RETRY_COUNT"] + ".json").write_text('{"ok": true}')
 
@@ -270,7 +316,7 @@ def jobs(tmp_path):
             BUILDKITE="true",
             BUILDKITE_BUILD_ID="build-test",
             BUILDKITE_STEP_KEY="grpc-perf-e2e",
-            BUILDKITE_JOB_ID="job-test",
+            BUILDKITE_JOB_ID=f"job-test-{attempt}",
             BUILDKITE_COMMIT="different" if source_change else "commit-test",
             BUILDKITE_RETRY_COUNT=str(attempt),
             ARTIFACT_STORE=str(store),
@@ -288,6 +334,9 @@ def jobs(tmp_path):
             SCAN_ERROR=scan_error,
             RESULT_FAULT=result_fault,
             FAULT_PHASE=fault_phase,
+            HISTORY_FAULT=history_fault,
+            HISTORY_FAILURES=str(history_failures),
+            XFAIL=xfail,
         )
         result = subprocess.run(
             [
@@ -360,11 +409,16 @@ def test_ready_probe_remains_a_threshold_failure_after_resume(jobs):
     first, initial, _ = run(0, ready_probe=True)
     assert first.returncode == 42, first.stdout + first.stderr
     assert sorted(initial["outcomes"].values()) == ["passed", "regression"]
-    second, resumed, _ = run(1, ready_probe=True)
+    assert len(initial["results"]) == 1
+    second, resumed, work = run(1, ready_probe=True)
     assert second.returncode == 42, second.stdout + second.stderr
     assert resumed["retained"] == 1
     assert sorted(resumed["outcomes"].values()) == ["passed", "regression"]
     assert "Retained 1; running 1 scenarios." in second.stdout
+    assert "Restored passing JSON from the original job." in second.stdout
+    assert resumed["results"] == initial["results"]
+    restored = json.loads((work / resumed["results"][0]).read_text(encoding="utf-8"))
+    assert restored["attempt"] == 0 and restored["job_id"] == "job-test-0"
 
 
 def test_ready_probe_is_branch_scoped_and_uses_real_artifacts():
@@ -379,6 +433,9 @@ def test_ready_probe_is_branch_scoped_and_uses_real_artifacts():
     assert step["if"] == 'build.branch == "ci/failed-scenario-retry"'
     assert step["retry"]["automatic"] == [{"exit_status": 42, "limit": 1}]
     assert step["agents"]["queue"] == "medium_cpu_queue_premerge"
+    assert step["artifact_paths"] == [
+        "tests/python/e2e/results/perf/grpc/retry-probe/passed.json"
+    ]
     plugin = step["plugins"][0]["docker#v5.11.0"]
     assert plugin["mount-buildkite-agent"] is True
     assert {
@@ -399,6 +456,143 @@ def test_all_passed_session_does_not_start_fixtures_again(jobs):
     assert second.returncode == 0, second.stdout + second.stderr
     assert manifest["retained"] == 3
     assert log.read_text() == before
+
+
+@pytest.mark.parametrize(
+    "fault", ["search", "search-output", "download", "download-missing", "read", "json"]
+)
+def test_unreadable_newer_history_cannot_adopt_an_older_green_record(jobs, fault):
+    run, store, log = jobs
+    first, _, _ = run(0)
+    assert first.returncode == 0
+    (store / "tests/python/e2e/results/perf/grpc/result.json").unlink()
+    second, failed, _ = run(1, "threshold")
+    assert second.returncode == 42
+    before = log.read_text()
+    unreadable, state, _ = run(2, "skip", history_fault=fault)
+    assert unreadable.returncode == 1, unreadable.stdout + unreadable.stderr
+    assert state is None
+    assert log.read_text() == before
+    diagnostic, resumed, _ = run(3, "diagnostic")
+    assert diagnostic.returncode == 1, diagnostic.stdout + diagnostic.stderr
+    assert resumed["required_baselines"] == failed["required_baselines"]
+    passed, final, _ = run(4)
+    assert passed.returncode == 0, passed.stdout + passed.stderr
+    assert final["required_baselines"] == {}
+
+
+@pytest.mark.parametrize(
+    "fault", ["search", "search-output", "download", "download-missing", "read", "json"]
+)
+def test_transient_history_failure_retries_the_newest_record(jobs, fault):
+    run, _, _ = jobs
+    run(0, "threshold")
+    second, previous, _ = run(1, "threshold")
+    assert second.returncode == 42
+    result, resumed, _ = run(2, "skip", history_fault=fault, history_failures=1)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert resumed["retained"] == 2
+    assert resumed["required_baselines"] == previous["required_baselines"]
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "syntax",
+        "deep-json",
+        "null",
+        "version",
+        "outcomes",
+        "baselines",
+        "huge-baseline",
+    ],
+)
+def test_unreadable_intermediate_history_blocks_older_green_records(jobs, problem):
+    run, store, log = jobs
+    run(0)
+    (store / "tests/python/e2e/results/perf/grpc/result.json").unlink()
+    result, _, _ = run(1, "threshold")
+    assert result.returncode == 42
+    manifest = store / "target/perf-job-retry/grpc-perf-e2e/1/grpc-python-http.json"
+    original = manifest.read_text(encoding="utf-8")
+    record = json.loads(original)
+    if problem == "syntax":
+        content = "{"
+    elif problem == "deep-json":
+        content = "[" * 10000 + "]" * 10000
+    elif problem == "null":
+        content = "null"
+    else:
+        if problem == "version":
+            record["version"] = 1
+        elif problem == "outcomes":
+            record["outcomes"] = {}
+        elif problem == "baselines":
+            record["required_baselines"] = {}
+        else:
+            signature = next(iter(record["required_baselines"].values()))[0]
+            next(iter(signature.values()))["baseline"] = 10**400
+        content = json.dumps(record)
+    manifest.write_text(content, encoding="utf-8")
+    before = log.read_text()
+    aborted, state, _ = run(3, "skip")
+    assert aborted.returncode == 1, aborted.stdout + aborted.stderr
+    assert state is None
+    assert log.read_text() == before
+    manifest.write_text(original, encoding="utf-8")
+    recovered, final, _ = run(4)
+    assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+    assert final["required_baselines"] == {}
+
+
+@pytest.mark.parametrize("strict", ["non-strict", "strict"])
+def test_xfail_cannot_hide_a_threshold_regression(jobs, strict):
+    run, _, _ = jobs
+    result, initial, _ = run(0, "threshold", xfail=strict)
+    assert result.returncode == 42, result.stdout + result.stderr
+    assert initial["outcomes"]["test_probe.py::test_candidate"] == "regression"
+    assert initial["required_baselines"]
+    skipped, resumed, _ = run(1, "skip", xfail=strict)
+    assert skipped.returncode == 1, skipped.stdout + skipped.stderr
+    assert resumed["required_baselines"] == initial["required_baselines"]
+    passed, final, _ = run(2)
+    assert passed.returncode == 0, passed.stdout + passed.stderr
+    assert final["required_baselines"] == {}
+
+
+@pytest.mark.parametrize(
+    "mode", ["swallowed-xfail", "swallowed-skip", "swallowed-pass"]
+)
+def test_caught_threshold_failure_cannot_pass_or_skip(jobs, mode):
+    run, _, _ = jobs
+    result, initial, _ = run(0, mode, xfail="non-strict")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert initial["outcomes"]["test_probe.py::test_candidate"] == "failed"
+    assert initial["required_baselines"]
+
+
+def test_setup_xfail_does_not_clear_a_previous_regression(jobs):
+    run, _, _ = jobs
+    run(0, "threshold")
+    result, resumed, _ = run(1, xfail="setup")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert resumed["required_baselines"]
+
+
+def test_original_comparison_can_pass_with_a_non_strict_xfail_mark(jobs):
+    run, _, _ = jobs
+    run(0, "threshold")
+    result, resumed, _ = run(1, xfail="non-strict")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert resumed["required_baselines"] == {}
+
+
+def test_ordinary_xfail_without_a_baseline_miss_keeps_pytest_behavior(jobs):
+    run, _, _ = jobs
+    result, state, _ = run(0, "ordinary", xfail="non-strict")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert state["outcomes"]["test_probe.py::test_candidate"] == "skipped"
+    assert state["required_baselines"] == {}
 
 
 @pytest.mark.parametrize(
@@ -447,6 +641,11 @@ def test_unusable_manifest_cannot_skip_tests(jobs, problem):
     result, manifest, _ = run(
         1, source_change=problem == "commit", collection_change=problem == "collection"
     )
+    if problem in ("corrupt", "version"):
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert manifest is None
+        assert log.read_text().splitlines().count("passed") == 1
+        return
     assert result.returncode == 0, result.stdout + result.stderr
     assert manifest["retained"] == 0
     assert log.read_text().splitlines().count("passed") == 2

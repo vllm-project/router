@@ -276,8 +276,10 @@ the real retry plugin/artifact transport, with one passing scenario and one
 synthetic latency measurement that always misses its baseline. The first
 attempt should report one pass and one regression, exit 42, and retry once.
 The retry should log `Retained 1; running 1 scenarios.`, fail with exit 42
-again, and stop. The ready build is intentionally red. This probe produces no
-dashboard measurements and is excluded from ordinary Python test discovery.
+again, and stop. The passing scenario uploads an isolated probe JSON; the retry
+checks its attempt-0 payload and original job ID after real artifact restoration.
+The ready build is intentionally red. The JSON is a transport probe, not a
+benchmark measurement, and is excluded from ordinary Python test discovery.
 After verification and before merge, remove the temporary ready step and
 `.buildkite/probes/test_perf_job_retry.py` together with the probe-dependent
 `test_ready_probe_is_branch_scoped_and_uses_real_artifacts` and
@@ -328,8 +330,15 @@ A fully retained invocation exits successfully
 without starting its workers. The new manifest contains cumulative outcomes, so
 Buildkite's normal retry status represents all original scenarios.
 
-If a manifest or required result artifact is unavailable or incompatible, the
-invocation runs its complete selection instead of trusting partial state. A
+An artifact search must successfully confirm that a manifest is absent before
+the allocation is treated as missing. Search, download, file-read, JSON and
+history-schema failures are retried up to three times, then abort with exit 1
+without publishing a new checkpoint. A record once confirmed present cannot be
+reclassified absent after a failed download. Unreadable newer history blocks
+older records, including older successful attempts.
+
+A valid history for a different invocation or missing required result artifacts
+triggers the complete selection instead of trusting partial state. A
 compatible manifest's outcome and baseline history are validated separately
 from result ownership. Invalid ownership forces full selection with no restored
 results, but cannot erase a known failure or let a diagnostic/skip clear it.
@@ -337,7 +346,8 @@ If pytest exits during history recovery, it skips the manifest upload so an
 empty record cannot hide an earlier regression. If a test is interrupted after
 recovery, pytest still records completed scenarios and pending baseline checks.
 
-If the immediately preceding allocation has no compatible history, the plugin
+If the immediately preceding allocation is confirmed missing or has valid but
+incompatible history, the plugin
 searches earlier attempts newest first and keeps the latest compatible history
 only to enforce unresolved failures. It does not restore those older results or
 skip passed scenarios: the intervening allocation may have run partially before
@@ -381,6 +391,10 @@ permission failures, repeated diagnostic/skip retries and eventual baseline
 success. Non-root POSIX runs additionally remove real directory permissions;
 those cases skip on Windows and when running as root. Native gRPC cases keep the
 same failed TTFT comparison while disabling warmup on the diagnostic retry.
+History-read coverage additionally checks an older green allocation followed by
+a newer regression, transient and exhausted transport/parse failures, and gaps
+with malformed intermediate history. Expected-failure marks and caught skips
+cannot clear an observed or unresolved performance comparison.
 
 The `x-hardware-retry` block in
 [`ci_mirror_hardwares.yml`](ci_mirror_hardwares.yml) controls all six CUDA and

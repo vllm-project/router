@@ -34,6 +34,18 @@ _RESULT_SUITES = {
 }
 
 
+class _MissingHistory(Exception):
+    """A successful artifact search confirmed that this record is absent."""
+
+
+class _IncompatibleHistory(Exception):
+    """A valid record belongs to a different invocation."""
+
+
+class _UnreadableHistory(Exception):
+    """A potentially newer record could not be read and trusted."""
+
+
 def pytest_addoption(parser):
     parser.addoption(
         "--perf-job-retry-suite",
@@ -94,11 +106,60 @@ class _RetrySession:
         os.environ["ROUTER_PERF_JOB_RETRY"] = "1"
 
     def _agent(self, *args):
-        subprocess.run(
-            ["buildkite-agent", "artifact", *args], cwd=self.root, check=True
+        result = subprocess.run(
+            ["buildkite-agent", "artifact", *args],
+            cwd=self.root,
+            check=True,
+            stdout=subprocess.PIPE if args[0] == "search" else None,
+            text=True,
         )
+        return result.stdout
 
     def _load_history(self, attempt):
+        relative = self.directory / str(attempt) / self.filename
+        confirmed = False
+        failure = None
+        for number in range(1, 4):
+            try:
+                if not confirmed:
+                    matches = self._agent(
+                        "search",
+                        relative.as_posix(),
+                        "--step",
+                        self.identity["BUILDKITE_STEP_KEY"],
+                        "--build",
+                        self.identity["BUILDKITE_BUILD_ID"],
+                        "--include-retried-jobs",
+                        "--allow-empty-results",
+                        "--format",
+                        "%p|",
+                    )
+                    if not isinstance(matches, str):
+                        raise ValueError("invalid artifact search response")
+                    if not matches.strip():
+                        raise _MissingHistory(f"no manifest for attempt {attempt}")
+                    if any(
+                        path != relative.as_posix()
+                        for path in matches.strip().rstrip("|").split("|")
+                    ):
+                        raise ValueError("unexpected manifest path in artifact search")
+                    confirmed = True
+                return self._read_history(attempt)
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                OverflowError,
+                RecursionError,
+                subprocess.CalledProcessError,
+            ) as exc:
+                failure = exc
+                print(f"[perf-retry] History read {number}/3 failed: {exc}")
+        raise _UnreadableHistory(
+            f"cannot safely read retry history for attempt {attempt}: {failure}"
+        ) from failure
+
+    def _read_history(self, attempt):
         relative = self.directory / str(attempt) / self.filename
         with tempfile.TemporaryDirectory(prefix="router-perf-retry-") as temporary:
             self._agent(
@@ -114,21 +175,32 @@ class _RetrySession:
             previous = json.loads(
                 (Path(temporary) / relative).read_text(encoding="utf-8")
             )
+        if not isinstance(previous, dict) or previous.get("version") != 2:
+            raise ValueError("invalid or unsupported retry history")
+        nodes = previous.get("collected")
+        identity = previous.get("identity")
         if (
-            not isinstance(previous, dict)
-            or previous.get("version") != 2
-            or previous.get("identity") != self.identity
+            not isinstance(nodes, list)
+            or any(not isinstance(node, str) for node in nodes)
+            or not isinstance(identity, dict)
+            or set(identity) != set(self.identity)
+            or not isinstance(identity.get("args"), list)
+            or any(not isinstance(arg, str) for arg in identity["args"])
+            or any(
+                not isinstance(identity[key], str) or not identity[key]
+                for key in self.identity
+                if key != "args"
+            )
             or previous.get("attempt") != attempt
             or not isinstance(previous.get("job_id"), str)
             or not previous["job_id"]
-            or previous.get("collected") != self.collected
             or not isinstance(previous.get("outcomes"), dict)
-            or set(previous["outcomes"]) != set(self.collected)
+            or set(previous["outcomes"]) != set(nodes)
             or any(value not in _OUTCOMES for value in previous["outcomes"].values())
         ):
             raise ValueError("retry manifest does not match this pytest session")
         required = previous.get("required_baselines")
-        if not isinstance(required, dict) or not set(required) <= set(self.collected):
+        if not isinstance(required, dict) or not set(required) <= set(nodes):
             raise ValueError("retry manifest has invalid baseline history")
         for nodeid, signatures in required.items():
             if (
@@ -150,6 +222,8 @@ class _RetrySession:
             for nodeid, outcome in previous["outcomes"].items()
         ):
             raise ValueError("missing original performance baseline")
+        if identity != self.identity or nodes != self.collected:
+            raise _IncompatibleHistory("retry history belongs to another invocation")
         return previous
 
     def _remember_history(self, previous):
@@ -165,7 +239,7 @@ class _RetrySession:
         for attempt in range(self.attempt - 2, -1, -1):
             try:
                 previous = self._load_history(attempt)
-            except (OSError, ValueError, TypeError, subprocess.CalledProcessError):
+            except (_MissingHistory, _IncompatibleHistory):
                 continue
             self._remember_history(previous)
             print(
@@ -329,13 +403,23 @@ class _RetrySession:
         self.collected = [item.nodeid for item in items]
         self.outcomes = dict.fromkeys(self.collected, "pending")
         if self.attempt and self.collected:
-            self._resume(config, items)
+            try:
+                self._resume(config, items)
+            except _UnreadableHistory as exc:
+                pytest.exit(str(exc), returncode=1)
         self.history_ready = True
 
     def _resume(self, config, items):
         try:
             self.previous = self._restore()
-        except (OSError, ValueError, TypeError, subprocess.CalledProcessError) as exc:
+        except (
+            _MissingHistory,
+            _IncompatibleHistory,
+            OSError,
+            ValueError,
+            TypeError,
+            subprocess.CalledProcessError,
+        ) as exc:
             print(
                 f"[perf-retry] Cannot resume ({exc}); running the complete selection."
             )
@@ -364,7 +448,7 @@ class _RetrySession:
             for original in self.required_baselines.get(nodeid, [])
         )
 
-    @pytest.hookimpl(wrapper=True)
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_runtest_makereport(self, item, call):
         report = yield
         regression = (
@@ -375,13 +459,19 @@ class _RetrySession:
         )
         if (
             call.when == "call"
-            and report.passed
-            and not self._original_baselines_passed(item.nodeid)
+            and (report.passed or report.skipped)
+            and (regression or not self._original_baselines_passed(item.nodeid))
         ):
             report.outcome = "failed"
+            if hasattr(report, "wasxfail"):
+                del report.wasxfail
             report.longrepr = (
-                f"{item.nodeid}: original baseline comparison has not passed; "
-                "diagnostic or changed-baseline runs cannot clear it."
+                str(call.excinfo.value)
+                if regression
+                else (
+                    f"{item.nodeid}: original baseline comparison has not passed; "
+                    "diagnostic or changed-baseline runs cannot clear it."
+                )
             )
         report.user_properties.append(("router_performance_regression", regression))
         return report
@@ -391,9 +481,7 @@ class _RetrySession:
             return
         phases = self.phases.setdefault(report.nodeid, {})
         regression = ("router_performance_regression", True) in report.user_properties
-        phases[report.when] = (
-            "regression" if report.failed and regression else report.outcome
-        )
+        phases[report.when] = "regression" if regression else report.outcome
         if report.when != "teardown":
             return
         if "failed" in phases.values():
@@ -409,6 +497,7 @@ class _RetrySession:
             outcome = (
                 "failed"
                 if previous in {"failed", "regression", "pending"}
+                or not self._original_baselines_passed(report.nodeid)
                 else "skipped"
             )
         elif phases.get("call") == "passed":
