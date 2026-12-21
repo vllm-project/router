@@ -12,7 +12,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use dashmap::DashMap;
-use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::transport::Channel;
@@ -500,9 +499,9 @@ impl GrpcEngineBackend {
             observer,
         };
         if request.stream {
-            stream_openai(stream, reply, n_prompt_tokens).await
+            stream_openai(stream, reply, n_prompt_tokens, deadline).await
         } else {
-            collect_openai(stream, reply).await
+            collect_openai(stream, reply, deadline).await
         }
     }
 }
@@ -569,10 +568,27 @@ fn record_finish_outcome(observer: Option<&EngineOutcomeObserver>, finish: Optio
     !aborted
 }
 
+// Each read has an idle timeout. For worker cancellations use the original
+// grpc-timeout deadline, even when earlier frames have reset the idle timer.
+async fn read_generation(
+    stream: &mut tonic::Streaming<super::pb::GenerateResponse>,
+    idle_timeout: Duration,
+    deadline: tokio::time::Instant,
+) -> Result<Option<super::pb::GenerateResponse>, tonic::Status> {
+    match tokio::time::timeout(idle_timeout, stream.message()).await {
+        Ok(Ok(msg)) => Ok(msg),
+        Ok(Err(status)) if !generation_timed_out(&status, deadline) => Err(status),
+        Ok(Err(_)) | Err(_) => Err(tonic::Status::deadline_exceeded(
+            "gRPC stream exceeded request timeout",
+        )),
+    }
+}
+
 async fn stream_openai(
     mut stream: tonic::Streaming<super::pb::GenerateResponse>,
     reply: ChatReply,
     n_prompt_tokens: usize,
+    deadline: tokio::time::Instant,
 ) -> Response {
     let ChatReply {
         request_id,
@@ -609,25 +625,9 @@ async fn stream_openai(
             let mut engine_prompt_tokens: Option<u32> = None;
             let mut completion_tokens = 0u32;
             loop {
-                let item = match tokio::time::timeout(request_timeout, stream.next()).await {
-                    Ok(Some(item)) => item,
+                match read_generation(&mut stream, request_timeout, deadline).await {
                     Ok(None) => break,
-                    Err(_) => {
-                        if let Some(observer) = &observer {
-                            observer.record_error();
-                        }
-                        let _ = send_stream_chunk(
-                            &tx,
-                            &mut producer_output_frame,
-                            "data: {\"error\":\"gRPC stream exceeded request timeout\"}\n\n"
-                                .to_string(),
-                            false,
-                        );
-                        return false;
-                    }
-                };
-                match item {
-                    Ok(msg) => {
+                    Ok(Some(msg)) => {
                         if stages.get("first_grpc_msg_ms").is_none() {
                             stages["first_grpc_msg_ms"] =
                                 serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
@@ -797,6 +797,7 @@ async fn stream_openai(
 async fn collect_openai(
     mut stream: tonic::Streaming<super::pb::GenerateResponse>,
     reply: ChatReply,
+    deadline: tokio::time::Instant,
 ) -> Response {
     let ChatReply {
         request_id,
@@ -828,22 +829,9 @@ async fn collect_openai(
     let mut completion_tokens = 0u32;
     let mut first_output_seen = false;
     loop {
-        let item = match tokio::time::timeout(request_timeout, stream.next()).await {
-            Ok(Some(item)) => item,
+        match read_generation(&mut stream, request_timeout, deadline).await {
             Ok(None) => break,
-            Err(_) => {
-                if let Some(observer) = &observer {
-                    observer.record_error();
-                }
-                return (
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "gRPC stream exceeded request timeout",
-                )
-                    .into_response();
-            }
-        };
-        match item {
-            Ok(msg) => {
+            Ok(Some(msg)) => {
                 if stages.get("first_grpc_msg_ms").is_none() {
                     stages["first_grpc_msg_ms"] =
                         serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
@@ -888,6 +876,10 @@ async fn collect_openai(
             Err(status) => {
                 if let Some(observer) = &observer {
                     observer.record_error();
+                }
+                if status.code() == tonic::Code::DeadlineExceeded {
+                    return (StatusCode::GATEWAY_TIMEOUT, status.message().to_owned())
+                        .into_response();
                 }
                 return (
                     StatusCode::BAD_GATEWAY,

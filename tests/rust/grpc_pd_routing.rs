@@ -95,7 +95,7 @@ async fn pd_router_with_pools(
         dp_size,
         prefill_policy,
         HashMap::new(),
-        KvConnector::Nixl,
+        RouterConfig::default(),
         None,
     )
     .await
@@ -107,7 +107,7 @@ async fn pd_router_with_kv_sources(
     dp_size: usize,
     prefill_policy: PolicyConfig,
     pd_kv_event_sources: HashMap<String, PdKvEventSources>,
-    kv_connector: KvConnector,
+    config: RouterConfig,
     bootstrap: Option<u16>,
 ) -> VllmPDRouter {
     metrics();
@@ -126,11 +126,9 @@ async fn pd_router_with_kv_sources(
         policy: PolicyConfig::RoundRobin,
         pd_kv_event_sources,
         pd_worker_pairs: Default::default(),
-        kv_connector,
-        request_timeout_secs: 2,
         worker_startup_timeout_secs: 5,
         intra_node_data_parallel_size: dp_size,
-        ..RouterConfig::default()
+        ..config
     };
     vllm_router_rs::config::ConfigValidator::validate(&config).unwrap();
     let ctx = create_test_context(config);
@@ -304,6 +302,14 @@ async fn mooncake_router(
     prefill: &MockVllmRsServer,
     decode: &MockVllmRsServer,
 ) -> (VllmPDRouter, std::net::SocketAddr) {
+    mooncake_router_with_config(prefill, decode, RouterConfig::default()).await
+}
+
+async fn mooncake_router_with_config(
+    prefill: &MockVllmRsServer,
+    decode: &MockVllmRsServer,
+    config: RouterConfig,
+) -> (VllmPDRouter, std::net::SocketAddr) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = axum::Router::new().route(
@@ -317,7 +323,10 @@ async fn mooncake_router(
         1,
         PolicyConfig::RoundRobin,
         HashMap::new(),
-        KvConnector::Mooncake,
+        RouterConfig {
+            kv_connector: KvConnector::Mooncake,
+            ..config
+        },
         Some(addr.port()),
     )
     .await;
@@ -337,6 +346,41 @@ async fn grpc_pd_mooncake_decode_timeout_before_headers_keeps_load_until_abort()
     check_mooncake_timeout(false).await;
 }
 
+#[tokio::test]
+async fn grpc_pd_mooncake_decode_deadline_after_headers() {
+    for stream in [false, true] {
+        let prefill = MockVllmRsServer::spawn().await;
+        let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            stream_failure_code: tonic::Code::DeadlineExceeded,
+            ..Default::default()
+        })
+        .await;
+        decode
+            .state
+            .stream_failures_remaining
+            .store(1, Ordering::Relaxed);
+        let (router, _) = mooncake_router(&prefill, &decode).await;
+        let response = router.route_chat(None, &chat(stream), None).await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        if stream {
+            assert_eq!(status, 200);
+            assert!(
+                text.contains(r#""error":"gRPC stream exceeded request timeout""#),
+                "{text}"
+            );
+            assert!(!text.contains("[DONE]"));
+        } else {
+            assert_eq!(status, 504, "{text}");
+            assert_eq!(text, "gRPC stream exceeded request timeout");
+        }
+        wait_for_abort(&decode, &decode.captured()[0].request_id).await;
+    }
+}
+
 async fn check_mooncake_timeout(timeout_prefill: bool) {
     let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     let stalled = MockVllmRsServer::spawn_with_state(MockVllmRs {
@@ -346,10 +390,14 @@ async fn check_mooncake_timeout(timeout_prefill: bool) {
     })
     .await;
     let peer = MockVllmRsServer::spawn().await;
+    let config = RouterConfig {
+        request_timeout_secs: 2,
+        ..Default::default()
+    };
     let (router, _) = if timeout_prefill {
-        mooncake_router(&stalled, &peer).await
+        mooncake_router_with_config(&stalled, &peer, config).await
     } else {
-        mooncake_router(&peer, &stalled).await
+        mooncake_router_with_config(&peer, &stalled, config).await
     };
     let response = router.route_chat(None, &chat(false), None).await;
     assert_eq!(response.status(), axum::http::StatusCode::GATEWAY_TIMEOUT);
@@ -512,7 +560,10 @@ async fn grpc_pd_mooncake_v2_rejects_missing_handoff_before_decode() {
         1,
         PolicyConfig::RoundRobin,
         HashMap::new(),
-        KvConnector::MooncakeV2,
+        RouterConfig {
+            kv_connector: KvConnector::MooncakeV2,
+            ..Default::default()
+        },
         None,
     )
     .await;
@@ -1006,7 +1057,7 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
             1,
             policy,
             sources,
-            KvConnector::Nixl,
+            RouterConfig::default(),
             None,
         )
         .await;
