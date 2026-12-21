@@ -15,7 +15,9 @@ use super::response_usage::{
 use super::router::{hold_request_load_until_body_done, prepare_error_status, RequestLoadGuard};
 use super::usage_merge;
 use super::usage_stream;
-use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, ServiceType};
+use super::vllm_service_discovery::{
+    DiscoveredInstance, MoriIOTransferMode, ServiceRegistry, ServiceType,
+};
 use crate::backend::preprocess::{ADAPTER_FIELDS, NAMED_LORA_FIELD};
 use crate::config::KvConnector;
 use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerType};
@@ -47,14 +49,17 @@ use uuid::Uuid;
 type ProgramPrefillCandidate = (String, Arc<dyn Worker>);
 type MooncakePrefillTable = HashMap<u16, HashMap<String, MooncakePrefillInfo>>;
 
-/// Identity of one discovered registration. The same address, rank, and DP
-/// size reuse one worker object until that registration leaves the snapshot.
+/// Identity of one discovered registration. The same address, rank, DP size,
+/// and generation reuse one worker object. Generation changes when that
+/// address leaves the registry and registers again, so a replacement is a
+/// new worker even if the next lookup never saw the address absent.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct DiscoveryWorkerKey {
     prefill: bool,
     url: String,
     rank: Option<usize>,
     dp_size: usize,
+    generation: u64,
 }
 
 impl DiscoveryWorkerKey {
@@ -1243,7 +1248,7 @@ impl VllmPDRouter {
     /// from `instances`, so every caller passes the whole snapshot.
     fn discovery_candidates(
         &self,
-        instances: Vec<(String, String, Option<usize>)>,
+        instances: Vec<DiscoveredInstance>,
         service_type: ServiceType,
     ) -> Result<Vec<Arc<dyn Worker>>, String> {
         let prefill = matches!(service_type, ServiceType::Prefill);
@@ -1262,7 +1267,7 @@ impl VllmPDRouter {
     /// runs once per registration, which would evict the rest of the cache.
     fn fresh_discovery_candidates(
         &self,
-        instances: Vec<(String, String, Option<usize>)>,
+        instances: Vec<DiscoveredInstance>,
         service_type: ServiceType,
     ) -> Result<Vec<Arc<dyn Worker>>, String> {
         let workers = self
@@ -1275,12 +1280,15 @@ impl VllmPDRouter {
 
     fn discovery_worker_keys(
         &self,
-        instances: Vec<(String, String, Option<usize>)>,
+        instances: Vec<DiscoveredInstance>,
         service_type: ServiceType,
     ) -> Result<Vec<DiscoveryWorkerKey>, String> {
         let prefill = matches!(service_type, ServiceType::Prefill);
         let mut keys = Vec::new();
-        for (address, _, registered_dp_size) in instances {
+        for instance in instances {
+            let address = instance.http_address;
+            let registered_dp_size = instance.dp_size;
+            let generation = instance.generation;
             let (base, _) = dp_utils::parse_worker_url(&address);
             let dp_size = match self.kv_connector {
                 // Respect an explicit registration, including an explicit
@@ -1302,6 +1310,7 @@ impl VllmPDRouter {
                 url: url.clone(),
                 rank,
                 dp_size,
+                generation,
             }));
         }
         Ok(keys)
@@ -2024,7 +2033,7 @@ impl VllmPDRouter {
                 .service_registry
                 .get_instance_snapshots(ServiceType::Prefill)
             {
-                let id = pd_program_adapter::discovered_target(&snapshot.0).id;
+                let id = pd_program_adapter::discovered_target(&snapshot.http_address).id;
                 for worker in
                     self.fresh_discovery_candidates(vec![snapshot], ServiceType::Prefill)?
                 {
@@ -4395,6 +4404,149 @@ mod tests {
             .iter()
             .zip(&after)
             .all(|(left, right)| Arc::ptr_eq(left, right)));
+    }
+
+    /// A registration that expires and returns at the same address between two
+    /// lookups is a new worker. The pin and the session count stay with the
+    /// registration that left.
+    #[tokio::test]
+    async fn replaced_discovery_registration_drops_the_stage_pin() {
+        use crate::config::{PolicyConfig, RouterConfig, SessionAffinityMode};
+        use crate::policies::RoundRobinPolicy;
+
+        let config = RouterConfig {
+            mode: pd_mode(),
+            policy: PolicyConfig::RoundRobin,
+            prefill_session_affinity: Some(SessionAffinityMode::Hard),
+            decode_session_affinity: Some(SessionAffinityMode::Hard),
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
+                .unwrap(),
+        );
+        let mut router = VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap();
+        router.use_discovery = true;
+        for (address, service) in [
+            ("10.0.0.1:8001", ServiceType::Prefill),
+            ("10.0.0.2:8001", ServiceType::Prefill),
+            ("10.0.0.3:8001", ServiceType::Decode),
+            ("10.0.0.4:8001", ServiceType::Decode),
+        ] {
+            router
+                .service_registry
+                .register_service(address.to_string(), String::new(), service);
+        }
+        let lookup = |router: &VllmPDRouter| {
+            (
+                router
+                    .discovery_candidates(
+                        router
+                            .service_registry
+                            .get_instance_snapshots(ServiceType::Prefill),
+                        ServiceType::Prefill,
+                    )
+                    .unwrap(),
+                router
+                    .discovery_candidates(
+                        router
+                            .service_registry
+                            .get_instance_snapshots(ServiceType::Decode),
+                        ServiceType::Decode,
+                    )
+                    .unwrap(),
+            )
+        };
+        let context = PdRequestContext {
+            worker_pairs: None,
+            prefill_inputs: None,
+            model_id: None,
+            legacy_policy_input: Some("hello"),
+            session_key: Some("body|chat|m"),
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_cache: None,
+            decode_cache: None,
+            headers: None,
+            affinity_key: None,
+            lora_name: None,
+            cache_salt: None,
+            prefill_pricing: None,
+            decode_pricing: None,
+            route: "/v1/completions",
+            probe: false,
+        };
+        let prefill_policy = RoundRobinPolicy::new();
+        let decode_policy = RoundRobinPolicy::new();
+        let prefill_pin = router.policy_registry.prefill_session_affinity();
+        let decode_pin = router.policy_registry.decode_session_affinity();
+        let mut pinned = context.clone();
+        pinned.prefill_session_affinity = Some(prefill_pin.as_ref());
+        pinned.decode_session_affinity = Some(decode_pin.as_ref());
+
+        let (first_prefill, first_decode) = lookup(&router);
+        let first = super::super::pd_router::select_pd_pair(
+            &crate::routers::http::pd_types::Loads::new(),
+            &first_prefill,
+            &first_decode,
+            &prefill_policy,
+            &decode_policy,
+            &pinned,
+            true,
+        )
+        .unwrap();
+        let pinned_url = first_prefill[first.prefill.worker_index].url().to_string();
+
+        // Same address, still registered: a heartbeat keeps the worker.
+        router.service_registry.register_service(
+            "10.0.0.1:8001".to_string(),
+            String::new(),
+            ServiceType::Prefill,
+        );
+        let (heartbeat_prefill, _) = lookup(&router);
+        let kept = first_prefill
+            .iter()
+            .find(|worker| worker.url() == "http://10.0.0.1:8001")
+            .unwrap();
+        let still = heartbeat_prefill
+            .iter()
+            .find(|worker| worker.url() == "http://10.0.0.1:8001")
+            .unwrap();
+        assert!(Arc::ptr_eq(kept, still));
+
+        // Gone and back before the next lookup. The cache never sees the gap.
+        let replaced = pinned_url.trim_start_matches("http://").to_string();
+        router
+            .service_registry
+            .drop_registration_for_test(&replaced, ServiceType::Prefill);
+        router.service_registry.register_service(
+            replaced.clone(),
+            String::new(),
+            ServiceType::Prefill,
+        );
+        let (next_prefill, next_decode) = lookup(&router);
+        let old = first_prefill
+            .iter()
+            .find(|worker| worker.url() == pinned_url)
+            .unwrap();
+        let new = next_prefill
+            .iter()
+            .find(|worker| worker.url() == pinned_url)
+            .unwrap();
+        assert!(!Arc::ptr_eq(old, new));
+
+        let second = super::super::pd_router::select_pd_pair(
+            &crate::routers::http::pd_types::Loads::new(),
+            &next_prefill,
+            &next_decode,
+            &prefill_policy,
+            &decode_policy,
+            &pinned,
+            true,
+        )
+        .unwrap();
+        assert_ne!(second.prefill.affinity_outcome, Some("sticky_hit"));
+        assert_eq!(second.decode.affinity_outcome, Some("sticky_hit"));
     }
 
     #[tokio::test]
@@ -8356,7 +8508,12 @@ mod tests {
             for rank in [2, 5] {
                 let instances = [1, rank]
                     .into_iter()
-                    .map(|rank| (format!("worker:8000@{rank}"), String::new(), Some(2)))
+                    .map(|rank| DiscoveredInstance {
+                        http_address: format!("worker:8000@{rank}"),
+                        zmq_address: String::new(),
+                        dp_size: Some(2),
+                        generation: 1,
+                    })
                     .collect();
                 let error = router
                     .discovery_candidates(instances, service.clone())
