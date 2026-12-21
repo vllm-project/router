@@ -64,6 +64,7 @@ pub struct MockVllmRs {
     /// Streams to fail with a gRPC error after their prompt info, i.e.
     /// after the stream has opened.
     pub stream_failures_remaining: Arc<AtomicUsize>,
+    pub stream_failure_code: tonic::Code,
     /// Requests to finish with `FinishReason::Aborted` instead of `Stop`.
     pub aborted_finishes_remaining: Arc<AtomicUsize>,
     /// Request ids received by `Control.Abort`.
@@ -132,6 +133,7 @@ impl Default for MockVllmRs {
             reply_delay: Duration::ZERO,
             cancelled: Arc::new(AtomicUsize::new(0)),
             stream_failures_remaining: Arc::new(AtomicUsize::new(0)),
+            stream_failure_code: tonic::Code::Internal,
             aborted_finishes_remaining: Arc::new(AtomicUsize::new(0)),
             aborts: Arc::new(Mutex::new(Vec::new())),
             abort_gate: None,
@@ -350,6 +352,7 @@ impl Inference for MockVllmRs {
             .map(|params| json_to_proto_struct(params).expect("JSON object"));
         let reply_delay = self.reply_delay;
         let cancelled = self.cancelled.clone();
+        let failure_code = self.stream_failure_code;
         let fail_stream = self
             .stream_failures_remaining
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
@@ -381,7 +384,9 @@ impl Inference for MockVllmRs {
                 }))
                 .await;
             if fail_stream {
-                let _ = tx.send(Err(Status::internal("decode failed"))).await;
+                let _ = tx
+                    .send(Err(Status::new(failure_code, "decode failed")))
+                    .await;
                 return;
             }
             let last = frames.len().saturating_sub(1);
