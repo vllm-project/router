@@ -264,7 +264,6 @@ fn prompt_tokens(prefill: &StageDecision) -> Option<u64> {
 
 #[derive(Debug, Clone)]
 pub struct StageDecision {
-    pub trace: Option<KvDecisionTrace>,
     pub fallback_reason: Option<&'static str>,
     pub credited_prefix_tokens: Option<u64>,
     pub worker_index: usize,
@@ -284,6 +283,18 @@ pub struct StageDecision {
 pub struct PdSelection {
     pub prefill: StageDecision,
     pub decode: StageDecision,
+}
+
+// Keep tracing internal so downstream code can still construct and
+// destructure StageDecision and PdSelection without observation fields.
+pub(super) type ObservedStageDecision = (StageDecision, Option<KvDecisionTrace>);
+
+#[derive(Debug, Clone)]
+pub(super) struct ObservedPdSelection {
+    pub prefill: StageDecision,
+    pub decode: StageDecision,
+    pub prefill_trace: Option<KvDecisionTrace>,
+    pub decode_trace: Option<KvDecisionTrace>,
 }
 
 #[derive(Debug, Default)]
@@ -326,8 +337,8 @@ impl PdLoadManager {
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn admit(
         &self,
-        select: impl FnOnce(&Loads) -> Option<PdSelection>,
-    ) -> Option<(PdSelection, PdAttempt)> {
+        select: impl FnOnce(&Loads) -> Option<ObservedPdSelection>,
+    ) -> Option<(ObservedPdSelection, PdAttempt)> {
         self.admit_with(
             |loads| select(loads).map(|selection| (selection, None)),
             true,
@@ -340,9 +351,9 @@ impl PdLoadManager {
     /// whole pool to request counts for the length of every probe.
     pub(super) fn admit_with(
         &self,
-        select: impl FnOnce(&Loads) -> Option<(PdSelection, Option<KvRoutePrediction>)>,
+        select: impl FnOnce(&Loads) -> Option<(ObservedPdSelection, Option<KvRoutePrediction>)>,
         reserve_decode: bool,
-    ) -> Option<(PdSelection, PdAttempt)> {
+    ) -> Option<(ObservedPdSelection, PdAttempt)> {
         let mut loads = self.loads.lock();
         let (selection, prediction) = select(&loads)?;
         let prefill = &selection.prefill;
@@ -383,7 +394,7 @@ impl PdLoadManager {
             admitted_at: now,
             loads: self.loads.clone(),
             prefill: selection.prefill.endpoint.clone(),
-            prefill_trace: selection.prefill.trace.clone(),
+            prefill_trace: selection.prefill_trace.clone(),
             prefill_worker: Mutex::new(None),
             decode_worker: Mutex::new(None),
             observation: KvRouteAttempt::for_http(prediction, &prefill.endpoint.http_url),
@@ -397,7 +408,7 @@ impl PdLoadManager {
                 decode_endpoint,
                 affinity,
                 pending_since,
-                decode_trace: selection.decode.trace.clone(),
+                decode_trace: selection.decode_trace.clone(),
             }),
         }));
         Some((selection, attempt))
@@ -407,8 +418,8 @@ impl PdLoadManager {
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn admit_deferred(
         &self,
-        select: impl FnOnce(&Loads) -> Option<PdSelection>,
-    ) -> Option<(PdSelection, PdAttempt)> {
+        select: impl FnOnce(&Loads) -> Option<ObservedPdSelection>,
+    ) -> Option<(ObservedPdSelection, PdAttempt)> {
         self.admit_with(
             |loads| select(loads).map(|selection| (selection, None)),
             false,
@@ -425,7 +436,7 @@ impl PdLoadManager {
     pub(super) fn commit_decode(
         &self,
         attempt: &PdAttempt,
-        select: impl FnOnce(&Loads) -> Option<StageDecision>,
+        select: impl FnOnce(&Loads) -> Option<ObservedStageDecision>,
     ) -> Option<StageDecision> {
         let inner = &attempt.0;
         let mut state = inner.state.lock();
@@ -433,7 +444,7 @@ impl PdLoadManager {
             return None;
         }
         let mut loads = self.loads.lock();
-        let decision = select(&loads)?;
+        let (decision, trace) = select(&loads)?;
         let d = loads
             .entry((Stage::Decode, decision.endpoint.clone()))
             .or_default();
@@ -447,7 +458,7 @@ impl PdLoadManager {
         }
         d.publish(Stage::Decode, &decision.endpoint);
         state.decode_endpoint = Some(decision.endpoint.clone());
-        state.decode_trace = decision.trace.clone();
+        state.decode_trace = trace;
         state.affinity = decision.affinity.clone();
         state.pending_since = Some(std::time::Instant::now());
         state.decode = DecodeState::Pending;

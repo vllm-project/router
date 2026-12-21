@@ -1456,18 +1456,23 @@ impl SelectionPlan {
         let target = &self.bindings[position].index_target;
         match self.prediction_shapes[position] {
             PredictionShape::Unavailable => None,
-            PredictionShape::Single
-                if self.placement.iter().any(|proof| proof.target() == target) =>
-            {
-                Some(KvRoutePrediction::Single {
-                    target: target.clone(),
-                    cached_tokens: self
-                        .mixed_prefix(position)
-                        .or(prefix)?
-                        .predicted_cached_tokens,
-                })
+            PredictionShape::Single => {
+                let cached_tokens = self
+                    .mixed_prefix(position)
+                    .or(prefix)?
+                    .predicted_cached_tokens;
+                // A Store hit can establish reuse on its own. A Store miss
+                // cannot rule out a worker-local prefix.
+                self.placement
+                    .iter()
+                    .any(|proof| {
+                        proof.target() == target && (cached_tokens > 0 || !proof.is_pool())
+                    })
+                    .then(|| KvRoutePrediction::Single {
+                        target: target.clone(),
+                        cached_tokens,
+                    })
             }
-            PredictionShape::Single => None,
             PredictionShape::MultiPrompt => Some(KvRoutePrediction::MultiPrompt {
                 target: target.clone(),
             }),
@@ -1689,7 +1694,9 @@ impl KvAwarePolicy {
                     && hashes.hashes.placement.as_deref().is_some_and(|placement| {
                         placement[evidence_start.unwrap_or_default()..]
                             .iter()
-                            .any(|proof| proof.target() == &binding.index_target)
+                            .any(|proof| {
+                                !proof.is_pool() && proof.target() == &binding.index_target
+                            })
                     })
                 {
                     predicted_cached_tokens = Some(0);

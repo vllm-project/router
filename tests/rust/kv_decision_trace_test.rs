@@ -43,6 +43,44 @@ use vllm_router_rs::{
 
 type HttpCalls = Arc<Mutex<Vec<(Value, String)>>>;
 
+#[test]
+fn public_stage_decision_keeps_its_original_fields() {
+    use vllm_router_rs::routers::http::pd_types::{PdEndpoint, StageDecision};
+
+    let decision = StageDecision {
+        fallback_reason: None,
+        credited_prefix_tokens: Some(16),
+        worker_index: 1,
+        endpoint: PdEndpoint {
+            http_url: "http://worker.invalid".into(),
+            dp_rank: None,
+        },
+        score: Some(1.0),
+        new_prefill_tokens: Some(1),
+        affinity_outcome: None,
+        affinity: None,
+    };
+    let StageDecision {
+        fallback_reason,
+        credited_prefix_tokens,
+        worker_index,
+        endpoint,
+        score,
+        new_prefill_tokens,
+        affinity_outcome,
+        affinity,
+    } = decision;
+    assert_eq!(
+        (worker_index, endpoint.dp_rank, score),
+        (1, None, Some(1.0))
+    );
+    assert_eq!(
+        (credited_prefix_tokens, new_prefill_tokens),
+        (Some(16), Some(1))
+    );
+    assert!(fallback_reason.is_none() && affinity_outcome.is_none() && affinity.is_none());
+}
+
 /// This external-crate test intentionally uses only public data and observation
 /// APIs. It must not need an unrelated built-in policy to obtain a trace handle.
 #[test]

@@ -3,8 +3,8 @@
 use super::dp_utils;
 use super::pd_kv_state::PdKvState;
 use super::pd_types::{
-    Loads, PDRouterError, PdAttempt, PdEndpoint, PdLoadManager, PdPrefillInput, PdRequestContext,
-    PdSelection, Stage, StageDecision,
+    Loads, ObservedPdSelection, ObservedStageDecision, PDRouterError, PdAttempt, PdEndpoint,
+    PdLoadManager, PdPrefillInput, PdRequestContext, Stage, StageDecision,
 };
 use crate::backend::preprocess::{prepare_http_token_inputs, router_token_inputs, HttpTokenInput};
 use crate::core::worker::{fetch_worker_load, flush_worker_cache, WorkerMetadata};
@@ -113,7 +113,7 @@ pub(super) fn select_pd_pair(
     decode_policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
     bind_decode: bool,
-) -> Option<PdSelection> {
+) -> Option<ObservedPdSelection> {
     let eligibility = Eligibility::new(loads, context);
     let (prefill_endpoints, mut prefill_indices) =
         eligibility.pool(Stage::Prefill, prefill_workers);
@@ -128,7 +128,7 @@ pub(super) fn select_pd_pair(
     if prefill_indices.is_empty() || decode_indices.is_empty() {
         return None;
     }
-    let prefill = select_stage(
+    let (prefill, prefill_trace) = select_stage(
         loads,
         Stage::Prefill,
         prefill_workers,
@@ -141,7 +141,7 @@ pub(super) fn select_pd_pair(
         decode_indices
             .retain(|&d| pairs.contains(&(prefill.endpoint.clone(), decode_endpoints[d].clone())));
     }
-    let decode = if bind_decode {
+    let (decode, decode_trace) = if bind_decode {
         select_stage(
             loads,
             Stage::Decode,
@@ -156,10 +156,18 @@ pub(super) fn select_pd_pair(
         // and the Prefill KV parameters. Scoring it through the policy would
         // consume the decode tie cursor, so the commitment - which advances the
         // cursor itself - would start one tick late and break the tie rotation.
-        provisional_decode(loads, &decode_endpoints, &decode_indices)?
+        (
+            provisional_decode(loads, &decode_endpoints, &decode_indices)?,
+            None,
+        )
     };
 
-    Some(PdSelection { prefill, decode })
+    Some(ObservedPdSelection {
+        prefill,
+        decode,
+        prefill_trace,
+        decode_trace,
+    })
 }
 
 /// Deterministic stand-in for a decode decision that will be taken later.
@@ -182,7 +190,6 @@ fn provisional_decode(
                 .occupancy(Stage::Decode)
         })?;
     Some(StageDecision {
-        trace: None,
         fallback_reason: None,
         credited_prefix_tokens: None,
         worker_index,
@@ -204,7 +211,7 @@ pub(super) fn select_decode_stage(
     decode_workers: &[Arc<dyn Worker>],
     decode_policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
-) -> Option<StageDecision> {
+) -> Option<ObservedStageDecision> {
     let (endpoints, indices) = Eligibility::new(loads, context).pool(Stage::Decode, decode_workers);
     if indices.is_empty() {
         return None;
@@ -235,7 +242,7 @@ fn select_stage(
     indices: &[usize],
     policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
-) -> Option<StageDecision> {
+) -> Option<ObservedStageDecision> {
     let policy_input = context.legacy_policy_input;
     let kv_aware = kv_aware_ops(policy).is_some();
     let decision_started = (kv_aware && !context.probe).then(std::time::Instant::now);
@@ -325,8 +332,26 @@ fn select_stage(
                     "kv_aware", "prefill", outcome,
                 );
                 projected[picked].record_policy_decision(policy.name());
-                return Some(StageDecision {
-                    trace: decision_started.map(|started| {
+                return Some((
+                    StageDecision {
+                        worker_index: selected_indices[picked],
+                        endpoint: endpoints[selected_indices[picked]].clone(),
+                        score: Some(costs[picked]),
+                        new_prefill_tokens: Some(new_tokens),
+                        credited_prefix_tokens: Some(
+                            tokens
+                                .iter()
+                                .map(|ids| ids.len() as u64)
+                                .sum::<u64>()
+                                .saturating_sub(new_tokens),
+                        ),
+                        fallback_reason: input
+                            .fallback_reason
+                            .or((!estimate.placement_verified).then_some("unverified_placement")),
+                        affinity_outcome: None,
+                        affinity: None,
+                    },
+                    decision_started.map(|started| {
                         KvDecisionTrace::new(KvDecisionReceipt::new(
                             KvDecisionStage::Prefill,
                             KvDecisionOutcome::from_reason(input.fallback_reason.unwrap_or(
@@ -348,23 +373,7 @@ fn select_stage(
                             started,
                         ))
                     }),
-                    worker_index: selected_indices[picked],
-                    endpoint: endpoints[selected_indices[picked]].clone(),
-                    score: Some(costs[picked]),
-                    new_prefill_tokens: Some(new_tokens),
-                    credited_prefix_tokens: Some(
-                        tokens
-                            .iter()
-                            .map(|ids| ids.len() as u64)
-                            .sum::<u64>()
-                            .saturating_sub(new_tokens),
-                    ),
-                    fallback_reason: input
-                        .fallback_reason
-                        .or((!estimate.placement_verified).then_some("unverified_placement")),
-                    affinity_outcome: None,
-                    affinity: None,
-                });
+                ));
             }
             // pick_prefill refused the candidates (non-finite or misaligned
             // costs): degrade to policy selection, never fail the request.
@@ -522,8 +531,34 @@ fn select_stage(
     } else {
         None
     };
-    Some(StageDecision {
-        trace: decision_started.map(|started| {
+    Some((
+        StageDecision {
+            fallback_reason,
+            credited_prefix_tokens: selected_tokens.map(|_| 0),
+            worker_index,
+            endpoint: endpoints[worker_index].clone(),
+            // Unknown P token work falls back to occupancy; Decode records the
+            // occupancy plus the same marginal context the selector compared.
+            score: kv_aware.then_some(match stage {
+                Stage::Prefill => worker.load() as f64,
+                Stage::Decode => {
+                    let additional = if decode_prices_used {
+                        context
+                            .validated_decode_prices()
+                            .and_then(|prices| prices.tokens().get(worker.url()))
+                            .copied()
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    (worker.load() as u64).saturating_add(additional) as f64
+                }
+            }),
+            new_prefill_tokens: selected_tokens,
+            affinity_outcome,
+            affinity: affinity_binding,
+        },
+        decision_started.map(|started| {
             KvDecisionTrace::new(KvDecisionReceipt::new(
                 if stage == Stage::Prefill {
                     KvDecisionStage::Prefill
@@ -537,31 +572,7 @@ fn select_stage(
                 started,
             ))
         }),
-        fallback_reason,
-        credited_prefix_tokens: selected_tokens.map(|_| 0),
-        worker_index,
-        endpoint: endpoints[worker_index].clone(),
-        // Unknown P token work falls back to occupancy; Decode records the
-        // occupancy plus the same marginal context the selector compared.
-        score: kv_aware.then_some(match stage {
-            Stage::Prefill => worker.load() as f64,
-            Stage::Decode => {
-                let additional = if decode_prices_used {
-                    context
-                        .validated_decode_prices()
-                        .and_then(|prices| prices.tokens().get(worker.url()))
-                        .copied()
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
-                (worker.load() as u64).saturating_add(additional) as f64
-            }
-        }),
-        new_prefill_tokens: selected_tokens,
-        affinity_outcome,
-        affinity: affinity_binding,
-    })
+    ))
 }
 
 /// Worker whose [`Worker::load`] reports a sampled occupancy instead of the
@@ -874,7 +885,7 @@ impl PdRouterBase {
         prefill_workers: &[Arc<dyn Worker>],
         decode_workers: &[Arc<dyn Worker>],
         context: &PdRequestContext<'_>,
-    ) -> Option<(PdSelection, PdAttempt)> {
+    ) -> Option<(ObservedPdSelection, PdAttempt)> {
         self.select_and_admit_with(prefill_workers, decode_workers, context, false)
     }
 
@@ -893,7 +904,7 @@ impl PdRouterBase {
         decode_workers: &[Arc<dyn Worker>],
         context: &PdRequestContext<'_>,
         defer_decode: bool,
-    ) -> Option<(PdSelection, PdAttempt)> {
+    ) -> Option<(ObservedPdSelection, PdAttempt)> {
         let prefill_policy = self.policy_registry.get_prefill_policy();
         let decode_policy = self.policy_registry.get_decode_policy();
         let pairs = self
@@ -4119,7 +4130,7 @@ mod admission_tests {
             .unwrap();
             assert_eq!(selected.prefill.worker_index, 0, "occupancy is unchanged");
             assert_eq!(selected.prefill.fallback_reason, Some(reason));
-            let receipt = selected.prefill.trace.unwrap().receipt;
+            let receipt = selected.prefill_trace.unwrap().receipt;
             assert_eq!(receipt.outcome, KvDecisionOutcome::PoolEstimateUnavailable);
             assert_eq!(receipt.credited_tokens, None);
             assert_eq!(receipt.new_prefill_tokens, Some(33));
@@ -4149,8 +4160,7 @@ mod admission_tests {
                 true,
             )
             .unwrap()
-            .prefill
-            .trace
+            .prefill_trace
             .unwrap()
             .receipt
         };
@@ -4298,7 +4308,9 @@ mod admission_tests {
                 decode_pricing: Some(StagePricing::Validated(prices)),
                 ..context()
             };
-            select_decode_stage(&loads, &workers, &policy, &decode_context).unwrap()
+            select_decode_stage(&loads, &workers, &policy, &decode_context)
+                .unwrap()
+                .0
         };
 
         // Occupancy alone picks rank 1. Honoring its 17-token price while
@@ -4355,7 +4367,7 @@ mod admission_tests {
             let expected = expected_tokens[expected_worker];
             assert_eq!(selection.prefill.worker_index, expected_worker);
             assert_eq!(selection.prefill.new_prefill_tokens, Some(expected));
-            let receipt = selection.prefill.trace.as_ref().unwrap().receipt;
+            let receipt = selection.prefill_trace.as_ref().unwrap().receipt;
             assert_eq!(receipt.new_prefill_tokens, Some(expected));
             assert_eq!(receipt.target_index, expected_worker);
             assert_eq!(receipt.credited_tokens, Some(33 - expected));
@@ -4487,8 +4499,8 @@ mod admission_tests {
         };
         let selected =
             select_pd_pair(&Loads::new(), &p, &d, &policy, &policy, &probe, false).unwrap();
-        assert!(selected.prefill.trace.is_none());
-        assert!(selected.decode.trace.is_none());
+        assert!(selected.prefill_trace.is_none());
+        assert!(selected.decode_trace.is_none());
     }
 
     #[cfg(all(feature = "cpu", feature = "ready"))]
@@ -4581,7 +4593,7 @@ mod admission_tests {
             decode_pricing: Some(StagePricing::Validated(&validated)),
             ..context()
         };
-        let selection = select_decode_stage(&Loads::new(), &workers, &policy, &ctx).unwrap();
+        let (selection, _) = select_decode_stage(&Loads::new(), &workers, &policy, &ctx).unwrap();
         assert_eq!(selection.worker_index, 1);
     }
 
@@ -4610,7 +4622,7 @@ mod admission_tests {
         manager: &Arc<PdLoadManager>,
         p: &[Arc<dyn Worker>],
         d: &[Arc<dyn Worker>],
-    ) -> (PdSelection, PdAttempt) {
+    ) -> (ObservedPdSelection, PdAttempt) {
         let policy = KvAwarePolicy::default();
         manager
             .admit(|loads| select_pd_pair(loads, p, d, &policy, &policy, &context(), true))
@@ -4692,7 +4704,7 @@ mod admission_tests {
         d: &[Arc<dyn Worker>],
         policy: &KvAwarePolicy,
         context: &PdRequestContext<'_>,
-    ) -> (PdSelection, PdAttempt) {
+    ) -> (ObservedPdSelection, PdAttempt) {
         manager
             .admit(|loads| select_pd_pair(loads, p, d, policy, policy, context, true))
             .unwrap()
@@ -4723,7 +4735,7 @@ mod admission_tests {
         assert!(attempt.decode_endpoint().is_none());
         assert_eq!(selection.decode.worker_index, 0);
         assert!(
-            selection.decode.trace.is_none(),
+            selection.decode_trace.is_none(),
             "the provisional pick has no receipt"
         );
         assert!(manager
@@ -4735,7 +4747,11 @@ mod admission_tests {
         d[0].set_healthy(false);
         let decision = manager
             .commit_decode(&attempt, |loads| {
-                select_decode_stage(loads, &d, &policy, &context())
+                let (decision, trace) = select_decode_stage(loads, &d, &policy, &context())?;
+                let receipt = trace.as_ref().unwrap().receipt;
+                assert_eq!(receipt.stage, KvDecisionStage::Decode);
+                assert_eq!(receipt.target_index, decision.worker_index);
+                Some((decision, trace))
             })
             .unwrap();
         assert!(!attempt.decode_pending_commit());
@@ -4743,9 +4759,6 @@ mod admission_tests {
             decision.worker_index, 1,
             "the provisional worker left before commit"
         );
-        let receipt = decision.trace.as_ref().unwrap().receipt;
-        assert_eq!(receipt.stage, KvDecisionStage::Decode);
-        assert_eq!(receipt.target_index, decision.worker_index);
         assert_eq!(attempt.decode_endpoint(), Some(decision.endpoint.clone()));
         let pending = sample(&manager, Stage::Decode, &decision.endpoint);
         // The placeholder had no known prompt length.

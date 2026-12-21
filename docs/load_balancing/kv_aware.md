@@ -407,7 +407,7 @@ With [OpenTelemetry enabled](../cli_reference.md), each supported inference
 | `credited_tokens` | Estimated Prefill work avoided, after commit validation; not worker-reported cache reuse. |
 | `new_prefill_tokens` | Remaining Prefill work when known; unavailable for Decode. |
 | `limiting_group` | Unavailable until the provider exposes the limiting cache group. |
-| `target_index` | Zero-based index in the full stage worker pool for native P/D, or in the candidate slice for Program and regular routing. Filtering can change the coordinates. |
+| `target_index` | Zero-based index in the worker slice entering selection. Native P/D indexes that slice before projecting eligible workers. Deferred Decode can use a filtered slice, including a single worker for bypass. Program and regular routing index their candidate slices. |
 | `source_state` | `unavailable` until the provider exposes authoritative recovery state. |
 | `overhead_micros` | Local selection-call time; excludes earlier preparation and network rendering. |
 

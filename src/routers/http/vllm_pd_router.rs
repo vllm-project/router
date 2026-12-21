@@ -211,7 +211,7 @@ struct AdmittedPair {
 
 /// Admission result, carrying what a deferred commitment needs to re-decide.
 struct Admission {
-    selection: super::pd_types::PdSelection,
+    selection: super::pd_types::ObservedPdSelection,
     attempt: PdAttempt,
     decode_tokens: Option<WorkerTokenInputs>,
     /// Resolved once at admission so the commitment does not re-read the
@@ -5281,7 +5281,7 @@ mod tests {
 
     #[tokio::test]
     async fn pd_dispatch_distinguishes_request_and_response_body_errors() {
-        use super::super::pd_types::{PdSelection, StageDecision};
+        use super::super::pd_types::{ObservedPdSelection, StageDecision};
         use crate::kv_index::observation::test_helpers::{has_outcome, prediction};
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
@@ -5341,7 +5341,6 @@ mod tests {
                 let handle = recorder.handle();
                 let _recorder = metrics::set_default_local_recorder(&recorder);
                 let decision = |worker: &Arc<dyn Worker>| StageDecision {
-                    trace: None,
                     fallback_reason: None,
                     credited_prefix_tokens: Some(32),
                     worker_index: 0,
@@ -5357,9 +5356,11 @@ mod tests {
                     .admit_with(
                         |_| {
                             Some((
-                                PdSelection {
+                                ObservedPdSelection {
                                     prefill: decision(&prefill),
                                     decode: decision(&decode),
+                                    prefill_trace: None,
+                                    decode_trace: None,
                                 },
                                 Some(prediction()),
                             ))
@@ -6770,7 +6771,7 @@ mod tests {
             );
             assert_eq!(selection.prefill.new_prefill_tokens, None);
             assert_eq!(selection.prefill.credited_prefix_tokens, None);
-            let receipt = &selection.prefill.trace.as_ref().unwrap().receipt;
+            let receipt = &selection.prefill_trace.as_ref().unwrap().receipt;
             assert_eq!(receipt.outcome, KvDecisionOutcome::PoolEstimateUnavailable);
             assert_eq!(receipt.new_prefill_tokens, None);
             assert_eq!(receipt.credited_tokens, None);

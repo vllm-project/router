@@ -113,75 +113,80 @@ fn store_revocation_with_a_store_only_prompt_requires_complete_local_evidence() 
     check_store_revocation(true);
 }
 
-#[cfg_attr(coverage_nightly, coverage(off))]
-fn check_store_revocation(mixed: bool) {
-    struct StoreMatches {
-        local: SourceBinding,
-        pool: SourceBinding,
-        target: RoutableTarget,
+struct StoreMatches {
+    local: SourceBinding,
+    pool: SourceBinding,
+    target: RoutableTarget,
+}
+
+impl TieredMatchProvider for StoreMatches {
+    fn target_scoped(&self) -> bool {
+        true
     }
 
-    impl TieredMatchProvider for StoreMatches {
-        fn target_scoped(&self) -> bool {
-            true
+    fn observed_matches_with_cache<'a>(
+        &self,
+        tokens: &'a [u32],
+        block_size: u32,
+        lora: Option<&str>,
+        rank: u32,
+        cache: &mut RequestHashCache<'a>,
+    ) -> ObservedMatches {
+        let matches = self.matches_with_fallback(tokens, block_size, lora, rank, cache);
+        ObservedMatches {
+            available: tokens.last() != Some(&8) || !matches.hits.is_empty(),
+            matches,
         }
-
-        fn observed_matches_with_cache<'a>(
-            &self,
-            tokens: &'a [u32],
-            block_size: u32,
-            lora: Option<&str>,
-            rank: u32,
-            cache: &mut RequestHashCache<'a>,
-        ) -> ObservedMatches {
-            ObservedMatches {
-                matches: self.matches_with_fallback(tokens, block_size, lora, rank, cache),
-                available: true,
-            }
+    }
+    fn matches_with_fallback<'a>(
+        &self,
+        tokens: &'a [u32],
+        block_size: u32,
+        lora: Option<&str>,
+        rank: u32,
+        cache: &mut RequestHashCache<'a>,
+    ) -> MatchLookup {
+        // The last token marks an unavailable local view.
+        let mut hits = if tokens.last() == Some(&8) {
+            Vec::new()
+        } else {
+            self.local
+                .matches_with_cache(tokens, block_size, lora, rank, cache)
+        };
+        if !cache.allow_pool {
+            return hits.into();
         }
-        fn matches_with_fallback<'a>(
-            &self,
-            tokens: &'a [u32],
-            block_size: u32,
-            lora: Option<&str>,
-            rank: u32,
-            cache: &mut RequestHashCache<'a>,
-        ) -> MatchLookup {
-            // The last token marks an unavailable local view.
-            let mut hits = if tokens.last() == Some(&8) {
-                Vec::new()
-            } else {
-                self.local
-                    .matches_with_cache(tokens, block_size, lora, rank, cache)
-            };
-            if !cache.allow_pool {
-                return hits.into();
-            }
-            let start = cache.placement.as_ref().unwrap().len();
-            let pool = self
-                .pool
-                .matches_with_cache(tokens, block_size, lora, rank, cache);
-            if pool.is_empty() {
-                return hits.into();
-            }
-            for proof in &mut cache.placement.as_mut().unwrap()[start..] {
-                proof.set_pool_target_for_test(self.target.clone());
-            }
-            assert_eq!(pool[0].segments, [(0, 2)]);
-            let local_hit_count = Some(hits.len());
-            hits.push(tier_match(&self.target, StorageTier::External, &[(0, 1)]));
-            MatchLookup {
+        let start = cache.placement.as_ref().unwrap().len();
+        let pool = self
+            .pool
+            .matches_with_cache(tokens, block_size, lora, rank, cache);
+        for proof in &mut cache.placement.as_mut().unwrap()[start..] {
+            proof.set_pool_target_for_test(self.target.clone());
+        }
+        if pool.is_empty() {
+            return MatchLookup {
+                local_hit_count: Some(hits.len()),
                 hits,
-                local_hit_count,
-                store_disk_continuations: vec![StoreDiskContinuation {
-                    ram_end: 1,
-                    disk_end: 2,
-                    ram_tail: None,
-                }],
-            }
+                ..Default::default()
+            };
+        }
+        assert_eq!(pool[0].segments, [(0, 2)]);
+        let local_hit_count = Some(hits.len());
+        hits.push(tier_match(&self.target, StorageTier::External, &[(0, 1)]));
+        MatchLookup {
+            hits,
+            local_hit_count,
+            store_disk_continuations: vec![StoreDiskContinuation {
+                ram_end: 1,
+                disk_end: 2,
+                ram_tail: None,
+            }],
         }
     }
+}
 
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn store_fixture() -> (KvAwarePolicy, Vec<Arc<dyn Worker>>, Arc<StoreMatches>) {
     let policy = KvAwarePolicy::default();
     let workers = registered_worker_pair(&policy);
     let target_a = target("a", 0);
@@ -199,12 +204,63 @@ fn check_store_revocation(mixed: bool) {
         },
         source.clone(),
     );
-    let prompt = vec![7; 33];
+    let prompt = [7; 33];
     source.local.begin_empty(0);
     warm_full(&source.local, 0, &prompt[..16]);
     source.pool.begin_empty(0);
     warm_full(&source.pool, 0, &prompt[..32]);
 
+    (policy, workers, source)
+}
+
+#[test]
+fn a_store_miss_alone_cannot_predict_zero_cached_tokens() {
+    let (policy, workers, _source) = store_fixture();
+    let workers = &workers[..1];
+    let worker = &workers[0];
+    // A cold local stream may still consume a Store hit. A Store miss
+    // alone says nothing about residency on the worker.
+    for (first, last, expected) in [(7, 8, Some(32)), (9, 9, Some(0)), (9, 8, None)] {
+        let mut prompt = vec![first; 33];
+        prompt[32] = last;
+        let (_, regular, trace) = observe_selection(
+            &policy,
+            workers,
+            KvRequestTokens::Shared(Some(&prompt)),
+            None,
+            true,
+        )
+        .unwrap();
+        worker.decrement_load();
+        let prompts = [prompt];
+        let inputs = [(worker.as_ref(), prompts.as_slice(), true)];
+        let prices = policy
+            .prepare_prefill_prices(&inputs, &mut PromptHashes::new())
+            .unwrap();
+        let validated = prices.validate(workers);
+        let pd = validated.prefill_prediction(worker.url());
+        assert_eq!(trace.receipt.credited_tokens.is_some(), expected.is_some());
+        assert_eq!(
+            validated
+                .prefill_work(worker.url())
+                .unwrap()
+                .lookup_available,
+            expected.is_some()
+        );
+        assert_eq!(
+            (
+                regular.and_then(|p| p.cached_tokens()),
+                pd.and_then(|p| p.cached_tokens())
+            ),
+            (expected, expected)
+        );
+    }
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn check_store_revocation(mixed: bool) {
+    let (policy, workers, source) = store_fixture();
+    let prompt = vec![7; 33];
     let mut batch = [prompt.clone(), prompt];
     if mixed {
         batch[1][32] = 8;
@@ -354,7 +410,7 @@ fn check_store_revocation(mixed: bool) {
     assert!(pin_credit(
         plan.placement
             .iter()
-            .filter(|proof| proof.target() == &target_a)
+            .filter(|proof| proof.target() == &source.target)
     )
     .is_some());
     assert_eq!(prefill.validate(workers).tokens()[worker.url()], 34);
@@ -405,5 +461,5 @@ fn check_store_revocation(mixed: bool) {
     assert!(!plan
         .placement
         .iter()
-        .any(|proof| proof.target() == &target_a && proof.is_pool()));
+        .any(|proof| proof.target() == &source.target && proof.is_pool()));
 }
