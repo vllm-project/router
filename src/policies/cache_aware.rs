@@ -534,7 +534,7 @@ impl CacheAwarePolicy {
             if let Some(idx) = workers
                 .iter()
                 .position(|worker| worker.url() == result.tenant.as_ref())
-                .filter(|&idx| workers[idx].is_healthy())
+                .filter(|&idx| workers[idx].is_available())
             {
                 return Some((idx, false));
             }

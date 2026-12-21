@@ -202,7 +202,7 @@ impl LoadBalancingPolicy for ConsistentHashPolicy {
         match selected_idx {
             Some(idx) => {
                 // Verify the worker is healthy
-                if workers[idx].is_healthy() && workers[idx].circuit_breaker().can_execute() {
+                if workers[idx].is_available() {
                     let worker_url = workers[idx].url();
                     debug!(
                         "CONSISTENT_HASH_DEBUG: Selected worker at index {}: {}",

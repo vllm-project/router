@@ -13,6 +13,7 @@ mod consistent_hash;
 mod factory;
 mod kv_aware;
 mod least_load;
+pub(crate) mod pd;
 mod power_of_two;
 mod random;
 mod registry;
@@ -279,12 +280,13 @@ impl Default for CacheAwareConfig {
     }
 }
 
-/// Helper function to filter healthy workers and return their indices
+/// Ask the worker for availability. P/D projections freeze this value at
+/// selection time and deliberately hide the registered circuit breaker.
 pub(crate) fn get_healthy_worker_indices(workers: &[Arc<dyn Worker>]) -> Vec<usize> {
     workers
         .iter()
         .enumerate()
-        .filter(|(_, w)| w.is_healthy() && w.circuit_breaker().can_execute())
+        .filter(|(_, w)| w.is_available())
         .map(|(idx, _)| idx)
         .collect()
 }
