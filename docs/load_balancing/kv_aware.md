@@ -205,6 +205,7 @@ Rust and Python use the same flags. Omit `--pd-bypass-policy` to keep bypass off
 
 - **D** must be idle and have a cached prefix for a single text request (`n=1`). All policies require fewer than `2048` uncached tokens (`--pd-bypass-d-max-tokens`). Set `--pd-bypass-d-max-ratio` to change the short-suffix threshold (default `0.7`).
 - **P** must report its batch token budget for load checks. Both load-based policies require `--pd-bypass-p-busy-ratio` (`0.8` is an example).
+- Bypass evaluates the Decode worker already selected for the request. `--session-affinity hard` does not apply to `kv_aware` decode; that stage keeps `--kv-aware-session-affinity-ttl-secs`.
 
 Use a D that reports its own KV sources and `nixl_pull_local_prefill: true`.
 Leave D out of `--pd-kv-events` and `--kv-hybrid-layout`. EPD and IGW are unsupported.

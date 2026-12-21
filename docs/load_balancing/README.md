@@ -186,6 +186,7 @@ vllm-router --policy power_of_two --worker-urls http://worker1:8000,http://worke
 1. Randomly pick two healthy workers
 2. Query their current load (pending requests)
 3. Route to the worker with lower load
+4. With `--session-affinity hard`, a returning session stays on the worker that first served it
 
 ### Best For
 
@@ -279,18 +280,24 @@ Multiple router replicas need ingress stickiness to preserve affinity.
 
 ## Hard session pin
 
-`--session-affinity hard` keeps a returning ordinary session on the worker that first served it. A new session is placed by `--policy`. The default is `off`, so a launch line that omits the flag routes as it does today.
+`--session-affinity hard` keeps a returning ordinary session on the worker that first served it. A new session is placed by `--policy`. A request with no session id is also placed by `--policy` and does not create a pin. The default is `off`, so a launch line that omits the flag routes as it does today.
 
 ```bash
 vllm-router --policy round_robin --session-affinity hard \
   --worker-urls http://worker1:8000,http://worker2:8000
 ```
 
-The pin applies to `random`, `round_robin`, `cache_aware`, `power_of_two`, and `least_load`. `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and `rendezvous_hash` keep their own placement; the router logs a warning and leaves the pin off.
+The pin applies to `random`, `round_robin`, `cache_aware`, `power_of_two`, and `least_load`. `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and `rendezvous_hash` keep their own placement; the router logs a warning and leaves the pin off. OpenAI mode logs a warning and leaves the pin off.
 
 Send the same session id on each turn (`X-Session-ID`, `session_params.session_id`, or the other keys `consistent_hash` already reads). Idle pins expire after `--session-affinity-ttl-secs` (default `7200`).
 
-On P/D, `--session-affinity hard` sets both the prefill pin and the decode pin. `--prefill-session-affinity` and `--decode-session-affinity` override one stage. Each stage has its own pin map. A decode sticky hit increments `vllm_router_pd_affinity_decisions_total{stage="decode",outcome="sticky_hit"}`. Program-scheduled turns stay on Program scheduling. Encoder requests are never pinned. See the [CLI reference](../cli_reference.md).
+With `least_load` and the pin on, a new session is placed by live pin counts. With the pin off, `least_load` uses worker load.
+
+On P/D, `--session-affinity hard` sets both the prefill pin and the decode pin, and both stages inherit `--session-affinity-ttl-secs`. `--prefill-session-affinity` and `--decode-session-affinity` override one stage. `--prefill-session-affinity-ttl-secs` and `--decode-session-affinity-ttl-secs` override that stage's idle timeout. A stage TTL while that stage's pin is off logs a warning and has no effect. Each stage has its own pin map. A decode sticky hit increments `vllm_router_pd_affinity_decisions_total{stage="decode",outcome="sticky_hit"}`. Program-scheduled turns stay on Program scheduling. Encoder requests are never pinned.
+
+[Prefill bypass](kv_aware.md#prefill-bypass) requires `kv_aware` decode. The hard pin does not apply to that decode stage; `kv_aware` keeps its own decode affinity.
+
+See the [CLI reference](../cli_reference.md).
 
 ```bash
 vllm-router --vllm-pd-disaggregation \
