@@ -278,8 +278,14 @@ attempt should report one pass and one regression, exit 42, and retry once.
 The retry should log `Retained 1; running 1 scenarios.`, fail with exit 42
 again, and stop. The ready build is intentionally red. This probe produces no
 dashboard measurements and is excluded from ordinary Python test discovery.
-Remove this temporary step and `.buildkite/probes/test_perf_job_retry.py`
-after verification and before merge.
+After verification and before merge, remove the temporary ready step and
+`.buildkite/probes/test_perf_job_retry.py` together with the probe-dependent
+`test_ready_probe_is_branch_scoped_and_uses_real_artifacts` and
+`test_ready_probe_remains_a_threshold_failure_after_resume` tests, plus the
+`ready_probe` fixture option that copies the file. Keep the persistent-regression
+coverage in `test_retry_must_really_pass_the_failed_scenario`, which uses the
+permanent `threshold` fixture mode on both attempts. The probe is still present
+until the requested ready-lane verification is complete.
 
 The four NVIDIA performance jobs in `test-nightly.yml` additionally retry pure
 performance-threshold failures once (exit 42). Their explicitly loaded
@@ -293,10 +299,19 @@ Before finishing, each invocation uploads its scenario manifest under
 `target/perf-job-retry/<step-key>/<retry-count>/<suite>.json`. On retry, the
 plugin downloads the immediately preceding attempt's manifest from the same
 build and step, including retried jobs. It validates the commit, invocation
-arguments and complete collected node ID list, restores earlier dashboard JSON
-artifacts, and deselects passed/skipped scenarios before fixtures start. Failed
+arguments and complete collected node ID list, restores dashboard JSON owned
+by retained passed scenarios, and deselects passed/skipped scenarios before
+fixtures start. Version 2 manifests associate each JSON with its pytest node ID.
+Only files created or changed during that invocation's scenarios are claimed,
+so sequential HTTP and gRPC commands do not collect each other's existing files.
+A report from a scenario that later failed teardown is not restored; only the
+replacement from its rerun joins the retained passes. Failed
 or unfinished scenarios run on the new allocation; a previously failing scenario
-that now skips still fails the job. A fully retained invocation exits successfully
+that now skips still fails the job. An unresolved regression also requires a
+successful comparison against the original metric baselines, directions,
+improvement thresholds and equality rules. Diagnostic-only runs or changed
+baselines cannot clear it, including across subsequent manual retries.
+A fully retained invocation exits successfully
 without starting its workers. The new manifest contains cumulative outcomes, so
 Buildkite's normal retry status represents all original scenarios.
 

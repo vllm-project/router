@@ -29,14 +29,22 @@ def jobs(tmp_path):
         ready_probe=False,
         timestamped_results=False,
         promotion_failure=False,
+        suite="grpc-python-http",
+        reuse_workspace=False,
+        backend_results=False,
+        write_candidate=False,
+        native_grpc=False,
+        warmup=True,
     ):
         work = tmp_path / f"job-{attempt}"
-        work.mkdir()
+        work.mkdir(exist_ok=reuse_workspace)
         if promotion_failure:
             existing = work / "tests/python/e2e/results/perf/grpc/run-0/first.json"
             existing.parent.mkdir(parents=True)
             existing.write_text('{"current_job": true}', encoding="utf-8")
-        (work / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+        (work / "pytest.ini").write_text(
+            "[pytest]\nmarkers =\n    e2e: end-to-end test\n", encoding="utf-8"
+        )
         # Only the artifact transport is replaced; pytest collects, runs fixtures,
         # classifies real exceptions, persists state and resumes in a fresh cwd.
         (work / "conftest.py").write_text(
@@ -92,6 +100,14 @@ def jobs(tmp_path):
                     with open(os.environ["EXECUTION_LOG"], "a") as log:
                         log.write(name + "\\n")
 
+                def result_path(name):
+                    root = Path("tests/python/e2e/results/perf/grpc")
+                    if os.environ["BACKEND_RESULTS"] == "1":
+                        root /= os.environ["RETRY_SUITE"]
+                        root /= "run-" + os.environ["BUILDKITE_RETRY_COUNT"]
+                    root.mkdir(parents=True, exist_ok=True)
+                    return root / name
+
                 def test_already_passed():
                     record("passed")
                     if os.environ["TIMESTAMPED_RESULTS"] == "1":
@@ -100,7 +116,7 @@ def jobs(tmp_path):
                         for name in ("first", "second"):
                             (directory / (name + ".json")).write_text('{"ok": true}')
                         return
-                    path = Path("tests/python/e2e/results/perf/grpc/result.json")
+                    path = result_path("result.json")
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text('{"first_attempt": true}')
 
@@ -109,19 +125,43 @@ def jobs(tmp_path):
                     if os.environ["MODE"] == "setup":
                         raise AssertionError("setup failure")
                     yield
-                    if os.environ["MODE"] == "teardown":
+                    if os.environ["MODE"] in ("teardown", "result-teardown"):
                         raise AssertionError("teardown failure")
 
                 def test_candidate(scenario):
                     record("candidate")
                     mode = os.environ["MODE"]
+                    if os.environ["NATIVE_GRPC"] == "1":
+                        from contextlib import nullcontext
+                        from benches.backend import bench_prefix_kvhit as bench
+                        from tests.python.e2e.perf import path
+                        from tests.python.e2e.perf.grpc import case_loader, test_prefix_kvhit_perf
+                        case = case_loader.load_case_file(case_loader.CASES_DIR / "rust_grpc.json")
+                        wave = next(w for w in case.waves if w.hit_rate == 0.99 and w.concurrency == 4)
+                        path._E2E_DIR = Path.cwd() / "tests/python/e2e"
+                        os.environ["MODEL"] = case.model
+                        for key in ("MODEL_DIR", "PERF_TOKENS", "PERF_MAX_TOKENS", "PERF_EXTERNAL", "PERF_EXTERNAL_BASELINE"):
+                            os.environ.pop(key, None)
+                        settings = bench.read_perf_settings(bench_tokens=case.bench_tokens, bench_max_tokens=case.bench_max_tokens, router_url="")
+                        settings["output_dir"] = str((result_path("native.json").parent / "native").resolve())
+                        payload = {"wave": {"summary": {
+                            "count": wave.requests, "ttft_ms": {"avg": 3000},
+                            "e2e_ms": {"avg": 100}, "encode_ms": {"avg": 1, "p50": 1},
+                            "frontend_ms": {"avg": 3.5}, "encode_reuse": {"p50": 0.99},
+                        }}}
+                        bench.run_prefix_kvhit_wave = lambda *args, **kwargs: payload
+                        test_prefix_kvhit_perf.test_prefix_kvhit_waves(
+                            bench, lambda: nullcontext("http://127.0.0.1:1"), settings, case, 1, wave,
+                        )
+                        return
                     if mode == "skip":
                         pytest.skip("worker unavailable")
                     if mode == "ordinary":
                         raise AssertionError("functional failure")
-                    metric = {"baseline": 100, "direction": "lower", "improvement_pct": 0}
+                    metric = {"baseline": 200 if mode == "different-baseline" else 100,
+                              "direction": "lower", "improvement_pct": 0}
                     config = BaselineConfig.from_case(
-                        {"retry": 2, "baseline_metrics": {"latency": metric}}, where="probe"
+                        {"retry": 2, "baseline_metrics": {} if mode == "diagnostic" else {"latency": metric}}, where="probe"
                     )
                     def measure(attempt):
                         record("measurement")
@@ -130,6 +170,8 @@ def jobs(tmp_path):
                         else:
                             attempt.check({"latency": 101 if mode in ("threshold", "mixed", "teardown", "upload") else 90})
                     run_with_baseline(config, measure)
+                    if os.environ["WRITE_CANDIDATE"] == "1":
+                        result_path("candidate-" + os.environ["BUILDKITE_RETRY_COUNT"] + ".json").write_text('{"ok": true}')
 
                 def test_last():
                     record("last")
@@ -160,6 +202,11 @@ def jobs(tmp_path):
             MODE=mode,
             TIMESTAMPED_RESULTS=str(int(timestamped_results)),
             PROMOTION_FAILURE=str(int(promotion_failure)),
+            RETRY_SUITE=suite,
+            BACKEND_RESULTS=str(int(backend_results)),
+            WRITE_CANDIDATE=str(int(write_candidate)),
+            NATIVE_GRPC=str(int(native_grpc)),
+            PERF_WARMUP=str(int(warmup)),
         )
         result = subprocess.run(
             [
@@ -170,7 +217,7 @@ def jobs(tmp_path):
                 "pytest.ini",
                 "-p",
                 "tests.python.helpers.perf_job_retry",
-                "--perf-job-retry-suite=grpc-python-http",
+                f"--perf-job-retry-suite={suite}",
                 "test_probe.py",
                 "-q",
                 "-p",
@@ -186,7 +233,7 @@ def jobs(tmp_path):
             work
             / "target/perf-job-retry/grpc-perf-e2e"
             / str(attempt)
-            / "grpc-python-http.json"
+            / f"{suite}.json"
         )
         return result, json.loads(manifest.read_text(encoding="utf-8")), work
 
@@ -291,7 +338,8 @@ def test_retry_must_really_pass_the_failed_scenario(jobs, mode, expected):
 
 
 @pytest.mark.parametrize(
-    "problem", ["missing", "corrupt", "commit", "collection", "results"]
+    "problem",
+    ["missing", "corrupt", "commit", "collection", "results", "version", "ownership"],
 )
 def test_unusable_manifest_cannot_skip_tests(jobs, problem):
     run, store, log = jobs
@@ -303,6 +351,13 @@ def test_unusable_manifest_cannot_skip_tests(jobs, problem):
         path.write_text("null")
     elif problem == "results":
         (store / "tests/python/e2e/results/perf/grpc/result.json").unlink()
+    elif problem in ("version", "ownership"):
+        previous = json.loads(path.read_text(encoding="utf-8"))
+        if problem == "version":
+            previous["version"] = 1
+        else:
+            previous["result_owners"] = {previous["results"][0]: "another-scenario"}
+        path.write_text(json.dumps(previous), encoding="utf-8")
     result, manifest, _ = run(
         1, source_change=problem == "commit", collection_change=problem == "collection"
     )
@@ -356,7 +411,8 @@ def test_restore_publication_failure_rolls_back_current_job_results(jobs):
         "current_job": True
     }
     assert not (old / "second.json").exists()
-    assert len(manifest["results"]) == 3
+    assert len(manifest["results"]) == 2
+    assert all("/run-1/" in path for path in manifest["results"])
 
 
 def _steps(items):
@@ -427,3 +483,83 @@ def test_grpc_job_preserves_ordinary_failures_across_sessions(http, grpc, expect
         check=False,
     )
     assert completed.returncode == expected, completed.stdout + completed.stderr
+
+
+def test_sequential_backends_only_restore_their_own_results(jobs):
+    run, store, _ = jobs
+    http, _, _ = run(0, backend_results=True, write_candidate=True)
+    rust, rust_initial, _ = run(
+        0,
+        "threshold",
+        suite="grpc-rust-grpc",
+        reuse_workspace=True,
+        backend_results=True,
+        write_candidate=True,
+    )
+    assert http.returncode == 0
+    assert rust.returncode == 42
+    (store / "target/perf-job-retry/grpc-perf-e2e/0/grpc-python-http.json").unlink()
+    http_retry, _, _ = run(1, backend_results=True, write_candidate=True)
+    rust_retry, _, work = run(
+        1,
+        suite="grpc-rust-grpc",
+        reuse_workspace=True,
+        backend_results=True,
+        write_candidate=True,
+    )
+    assert http_retry.returncode == rust_retry.returncode == 0
+    reports = list((work / "tests/python/e2e/results/perf/grpc").rglob("*.json"))
+    assert len(reports) == 4
+    assert all("/grpc-rust-grpc/" in path for path in rust_initial["results"])
+    assert not list(
+        (work / "tests/python/e2e/results/perf/grpc/grpc-python-http/run-0").glob(
+            "*.json"
+        )
+    )
+
+
+@pytest.mark.parametrize("missing_failed_report", [False, True])
+def test_failed_teardown_does_not_restore_the_failed_scenarios_report(
+    jobs, missing_failed_report
+):
+    run, store, _ = jobs
+    first, initial, _ = run(0, "result-teardown", write_candidate=True)
+    assert first.returncode == 1
+    assert initial["outcomes"]["test_probe.py::test_candidate"] == "failed"
+    assert (
+        initial["result_owners"]["tests/python/e2e/results/perf/grpc/candidate-0.json"]
+        == "test_probe.py::test_candidate"
+    )
+    if missing_failed_report:
+        (store / "tests/python/e2e/results/perf/grpc/candidate-0.json").unlink()
+    second, resumed, work = run(1, write_candidate=True)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert resumed["retained"] == 2
+    assert not (work / "tests/python/e2e/results/perf/grpc/candidate-0.json").exists()
+    assert len(list((work / "tests/python/e2e/results/perf/grpc").rglob("*.json"))) == 2
+
+
+@pytest.mark.parametrize("mode", ["diagnostic", "different-baseline"])
+@pytest.mark.parametrize("initial_mode", ["threshold", "teardown"])
+def test_a_prior_regression_requires_the_original_comparison_to_pass(
+    jobs, mode, initial_mode
+):
+    run, _, _ = jobs
+    first, _, _ = run(0, initial_mode)
+    assert first.returncode == (42 if initial_mode == "threshold" else 1)
+    for attempt in (1, 2):
+        retry, manifest, _ = run(attempt, mode)
+        assert retry.returncode == 1, retry.stdout + retry.stderr
+        assert manifest["outcomes"]["test_probe.py::test_candidate"] == "failed"
+    passed, _, _ = run(3)
+    assert passed.returncode == 0, passed.stdout + passed.stderr
+
+
+def test_native_grpc_warmup_change_cannot_clear_the_original_regression(jobs):
+    run, _, _ = jobs
+    first, _, _ = run(0, native_grpc=True)
+    assert first.returncode == 42, first.stdout + first.stderr
+    diagnostic, manifest, _ = run(1, native_grpc=True, warmup=False)
+    assert diagnostic.returncode == 1, diagnostic.stdout + diagnostic.stderr
+    assert "original baseline comparison has not passed" in diagnostic.stdout
+    assert manifest["outcomes"]["test_probe.py::test_candidate"] == "failed"

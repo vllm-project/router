@@ -6,6 +6,7 @@ pytest invocation in a step a unique ``--perf-job-retry-suite`` name.
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -16,7 +17,11 @@ from pathlib import Path
 
 import pytest
 
-from tests.python.e2e.perf.baseline import BaselineRegression
+from tests.python.e2e.perf.baseline import (
+    BaselineConfig,
+    BaselineRegression,
+    _job_retry_check_observer,
+)
 
 RETRY_EXIT_STATUS = 42
 _OUTCOMES = {"pending", "passed", "skipped", "regression", "failed"}
@@ -81,6 +86,9 @@ class _RetrySession:
         self.outcomes = {}
         self.phases = {}
         self.retained = 0
+        self.result_owners = {}
+        self.required_baselines = {}
+        self.comparisons = {}
         self.previous_mode = os.environ.get("ROUTER_PERF_JOB_RETRY")
         os.environ["ROUTER_PERF_JOB_RETRY"] = "1"
 
@@ -107,7 +115,7 @@ class _RetrySession:
             )
         if (
             not isinstance(previous, dict)
-            or previous.get("version") != 1
+            or previous.get("version") != 2
             or previous.get("identity") != self.identity
             or previous.get("attempt") != self.attempt - 1
             or not isinstance(previous.get("job_id"), str)
@@ -119,6 +127,37 @@ class _RetrySession:
             or not isinstance(previous.get("results"), list)
         ):
             raise ValueError("retry manifest does not match this pytest session")
+        owners = previous.get("result_owners")
+        required = previous.get("required_baselines")
+        if (
+            not isinstance(owners, dict)
+            or set(owners) != set(previous["results"])
+            or any(owner not in self.collected for owner in owners.values())
+            or not isinstance(required, dict)
+            or not set(required) <= set(self.collected)
+        ):
+            raise ValueError("retry manifest has invalid result ownership or baselines")
+        for nodeid, signatures in required.items():
+            if (
+                previous["outcomes"][nodeid] in ("passed", "skipped")
+                or not isinstance(signatures, list)
+                or not signatures
+            ):
+                raise ValueError("invalid unresolved performance baseline")
+            for signature in signatures:
+                # An empty signature represents a directly raised regression
+                # whose original comparison is unknown; it cannot clear green.
+                if not isinstance(signature, dict):
+                    raise ValueError("invalid performance baseline signature")
+                BaselineConfig.from_case(
+                    {"baseline_metrics": signature}, where="retry manifest"
+                )
+        if any(
+            outcome == "regression" and nodeid not in required
+            for nodeid, outcome in previous["outcomes"].items()
+        ):
+            raise ValueError("missing original performance baseline")
+        self.required_baselines = copy.deepcopy(required)
         # Validated outcomes remain authoritative even if result restoration
         # forces full selection. In particular, a prior failure cannot skip green.
         self.previous = previous
@@ -137,9 +176,14 @@ class _RetrySession:
             ):
                 raise ValueError("invalid performance result path")
             seen.add(path)
+        results = [
+            path
+            for path in previous["results"]
+            if previous["outcomes"][owners[path]] == "passed"
+        ]
         with tempfile.TemporaryDirectory(prefix="router-perf-results-") as temporary:
             staged = Path(temporary)
-            for path in previous["results"]:
+            for path in results:
                 self._agent(
                     "download",
                     path,
@@ -163,7 +207,7 @@ class _RetrySession:
             # errors as well, preserving any results already present in this job.
             originals = {}
             try:
-                for path in previous["results"]:
+                for path in results:
                     destination = self.root / path
                     originals[destination] = (
                         destination.read_bytes() if destination.exists() else None
@@ -182,7 +226,53 @@ class _RetrySession:
                         "performance result restoration could not be rolled back"
                     ) from rollback
                 raise
+        self.result_owners.update({path: owners[path] for path in results})
         return previous
+
+    def _result_snapshot(self):
+        result_root = self.root / self.results_prefix
+        return {
+            path.relative_to(self.root).as_posix(): (
+                path.stat().st_mtime_ns,
+                path.stat().st_ino,
+                path.read_bytes(),
+            )
+            for path in result_root.rglob("*.json")
+            if path.is_file() and not path.is_symlink()
+        }
+
+    def _record_comparison(self, nodeid, comparison):
+        signature = {
+            path: {
+                "baseline": metric["baseline"],
+                "direction": metric["direction"],
+                "improvement_pct": metric["required_improvement_pct"],
+                "allow_equal": metric["allow_equal"],
+            }
+            for path, metric in comparison["metrics"].items()
+        }
+        self.comparisons[nodeid].append((signature, comparison["passed"]))
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_runtest_protocol(self, item, nextitem):
+        before = self._result_snapshot()
+        self.comparisons[item.nodeid] = []
+        try:
+            return (yield)
+        finally:
+            for path, fingerprint in self._result_snapshot().items():
+                if before.get(path) != fingerprint:
+                    self.result_owners[path] = item.nodeid
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_call(self, item):
+        observer = _job_retry_check_observer.set(
+            lambda comparison: self._record_comparison(item.nodeid, comparison)
+        )
+        try:
+            return (yield)
+        finally:
+            _job_retry_check_observer.reset(observer)
 
     @pytest.hookimpl(trylast=True)
     def pytest_collection_modifyitems(self, session, config, items):
@@ -212,6 +302,13 @@ class _RetrySession:
             f"[perf-retry] Retained {self.retained}; running {len(remaining)} scenarios."
         )
 
+    def _original_baselines_passed(self, nodeid):
+        checks = self.comparisons.get(nodeid, [])
+        return all(
+            any(passed and signature == original for signature, passed in checks)
+            for original in self.required_baselines.get(nodeid, [])
+        )
+
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_makereport(self, item, call):
         report = yield
@@ -221,6 +318,16 @@ class _RetrySession:
             and isinstance(call.excinfo.value, BaselineRegression)
             and call.excinfo.value.is_threshold_regression
         )
+        if (
+            call.when == "call"
+            and report.passed
+            and not self._original_baselines_passed(item.nodeid)
+        ):
+            report.outcome = "failed"
+            report.longrepr = (
+                f"{item.nodeid}: original baseline comparison has not passed; "
+                "diagnostic or changed-baseline runs cannot clear it."
+            )
         report.user_properties.append(("router_performance_regression", regression))
         return report
 
@@ -253,6 +360,12 @@ class _RetrySession:
             outcome = "passed"
         else:
             outcome = "pending"
+        checks = self.comparisons.get(report.nodeid, [])
+        if "regression" in phases.values():
+            signatures = [signature for signature, passed in checks if not passed]
+            self.required_baselines.setdefault(report.nodeid, signatures or [{}])
+        elif outcome == "passed":
+            self.required_baselines.pop(report.nodeid, None)
         self.outcomes[report.nodeid] = outcome
 
     @pytest.hookimpl(trylast=True)
@@ -278,14 +391,13 @@ class _RetrySession:
             and self.retained == len(self.collected)
         ):
             session.exitstatus = pytest.ExitCode.OK
-        result_root = self.root / self.results_prefix
         results = sorted(
-            path.relative_to(self.root).as_posix()
-            for path in result_root.rglob("*.json")
-            if path.is_file() and not path.is_symlink()
+            path
+            for path in self.result_owners
+            if (self.root / path).is_file() and not (self.root / path).is_symlink()
         )
         manifest = {
-            "version": 1,
+            "version": 2,
             "identity": self.identity,
             "attempt": self.attempt,
             "job_id": os.environ["BUILDKITE_JOB_ID"],
@@ -293,6 +405,8 @@ class _RetrySession:
             "outcomes": self.outcomes,
             "retained": self.retained,
             "results": results,
+            "result_owners": {path: self.result_owners[path] for path in results},
+            "required_baselines": self.required_baselines,
             "exit_status": int(session.exitstatus),
         }
         relative = self.directory / str(self.attempt) / self.filename

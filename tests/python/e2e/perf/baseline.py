@@ -8,6 +8,7 @@ import os
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -16,6 +17,11 @@ from typing import Any, TypeVar
 from tests.python.e2e.perf.path import get_perf_results_dir, get_perf_run_dir
 
 T = TypeVar("T")
+
+# The opted-in retry plugin observes checks without changing local behavior.
+_job_retry_check_observer: ContextVar[Callable[[dict[str, Any]], None] | None] = (
+    ContextVar("perf_job_retry_check_observer", default=None)
+)
 
 
 def _is_finite_number(value: Any) -> bool:
@@ -180,6 +186,9 @@ class BaselineAttempt:
             "passed": not failures,
             "metrics": comparisons,
         }
+        observer = _job_retry_check_observer.get()
+        if observer is not None:
+            observer(result["baseline_comparison"])
         if failures:
             raise BaselineRegression(
                 self.number,
