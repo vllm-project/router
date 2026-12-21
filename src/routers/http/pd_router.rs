@@ -1330,6 +1330,16 @@ impl PdRouterBase {
         decode_urls: Vec<String>,
         ctx: &Arc<crate::server::AppContext>,
     ) -> Result<Self, String> {
+        let key = ctx.router_config.api_key.as_deref();
+        Self::new_with_kv_probe_key(prefill_urls, decode_urls, ctx, key).await
+    }
+
+    pub(super) async fn new_with_kv_probe_key(
+        prefill_urls: Vec<(String, Option<u16>)>,
+        decode_urls: Vec<String>,
+        ctx: &Arc<crate::server::AppContext>,
+        kv_probe_key: Option<&str>,
+    ) -> Result<Self, String> {
         let admin_auth = PdAdminAuth::new(
             ctx.router_config.api_key.as_deref(),
             prefill_urls
@@ -1464,7 +1474,7 @@ impl PdRouterBase {
                 PdKvState::start(
                     ctx.client.clone(),
                     ctx.router_config.api_key.clone(),
-                    PdKvState::uses_zmq(&ctx.router_config.mode),
+                    kv_probe_key.map(str::to_owned),
                     ctx.router_config.prefix_preparation_timeout(),
                     ctx.router_config.pd_kv_event_sources.clone(),
                     ctx.router_config.mooncake_store_events.clone(),
@@ -2073,6 +2083,31 @@ mod tests {
         let worker = BasicWorker::new(url, worker_type);
         worker.set_healthy(healthy);
         Box::new(worker)
+    }
+
+    #[tokio::test]
+    async fn static_kv_probe_keeps_key_with_discovery_in_shared_config() {
+        let (url, server, requests) = start_admin_auth_mock_server(Some("worker-key")).await;
+        let config = crate::config::RouterConfig {
+            mode: crate::config::RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: Some("127.0.0.1:0".into()),
+            },
+            api_key: Some("worker-key".into()),
+            policy: serde_json::from_value(json!({"type": "kv_aware"})).unwrap(),
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
+        );
+        let _router = PdRouterBase::new(vec![], vec![url], &ctx).await.unwrap();
+        let log = requests.borrow();
+        let probe = log.iter().find(|(path, _)| path == "/kv_event_sources");
+        assert_eq!(probe.map(|(_, status)| *status), Some(StatusCode::OK));
+        server.abort();
     }
 
     #[tokio::test]
