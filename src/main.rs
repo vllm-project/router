@@ -216,15 +216,37 @@ struct CliArgs {
 
     /// Pin a session to the worker that served it. `off` leaves every current
     /// launch line unchanged. `hard` never moves a pin because of load.
+    /// `soft` keeps the pin while its load is below the pool's rounded-up mean.
     /// `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and
-    /// `rendezvous_hash` keep their own placement.
-    #[arg(long, default_value = "off", value_parser = ["off", "hard"])]
+    /// `rendezvous_hash` keep their own placement. In P/D it sets both the
+    /// prefill and the decode pin; a stage flag overrides one stage.
+    #[arg(long, default_value = "off", value_parser = ["off", "hard", "soft"])]
     session_affinity: String,
 
-    /// Idle seconds before a hard session pin is forgotten. Bounded to
-    /// 1..=31536000 by config validation, only when `--session-affinity hard`.
+    /// Idle seconds before a hard or soft session pin is forgotten. Bounded to
+    /// 1..=31536000 by config validation, only when the mode is not `off`.
     #[arg(long, default_value_t = 7200)]
     session_affinity_ttl_secs: u64,
+
+    /// P/D prefill session pin. Unset inherits `--session-affinity`.
+    /// Ignored with a warning without `--vllm-pd-disaggregation`.
+    #[arg(long, value_parser = ["off", "hard", "soft"])]
+    prefill_session_affinity: Option<String>,
+
+    /// P/D decode session pin. Unset inherits `--session-affinity`.
+    /// Ignored with a warning without `--vllm-pd-disaggregation`.
+    #[arg(long, value_parser = ["off", "hard", "soft"])]
+    decode_session_affinity: Option<String>,
+
+    /// Idle seconds for the P/D prefill pin. Unset inherits
+    /// `--session-affinity-ttl-secs`.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=31_536_000))]
+    prefill_session_affinity_ttl_secs: Option<u64>,
+
+    /// Idle seconds for the P/D decode pin. Unset inherits
+    /// `--session-affinity-ttl-secs`.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=31_536_000))]
+    decode_session_affinity_ttl_secs: Option<u64>,
     /// Deadline in milliseconds (1-60000) shared by one request's candidate
     /// HTTP workers to prepare token IDs (/render or /tokenize), used by
     /// cache_aware and kv_aware. A worker that has not answered by then has no
@@ -752,9 +774,26 @@ impl CliArgs {
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
             session_affinity: match self.session_affinity.as_str() {
                 "hard" => vllm_router_rs::config::SessionAffinityMode::Hard,
+                "soft" => vllm_router_rs::config::SessionAffinityMode::Soft,
                 _ => vllm_router_rs::config::SessionAffinityMode::Off,
             },
             session_affinity_ttl_secs: self.session_affinity_ttl_secs,
+            prefill_session_affinity: self.prefill_session_affinity.as_deref().map(
+                |mode| match mode {
+                    "hard" => vllm_router_rs::config::SessionAffinityMode::Hard,
+                    "soft" => vllm_router_rs::config::SessionAffinityMode::Soft,
+                    _ => vllm_router_rs::config::SessionAffinityMode::Off,
+                },
+            ),
+            decode_session_affinity: self.decode_session_affinity.as_deref().map(
+                |mode| match mode {
+                    "hard" => vllm_router_rs::config::SessionAffinityMode::Hard,
+                    "soft" => vllm_router_rs::config::SessionAffinityMode::Soft,
+                    _ => vllm_router_rs::config::SessionAffinityMode::Off,
+                },
+            ),
+            prefill_session_affinity_ttl_secs: self.prefill_session_affinity_ttl_secs,
+            decode_session_affinity_ttl_secs: self.decode_session_affinity_ttl_secs,
             prefix_preparation_timeout_ms: self.prefix_preparation_timeout_ms,
             health_check: HealthCheckConfig {
                 failure_threshold: self.health_failure_threshold,
@@ -1157,7 +1196,7 @@ mod tests {
     }
 
     #[test]
-    fn session_affinity_ttl_is_bounded_only_in_hard_mode() {
+    fn session_affinity_ttl_is_bounded_when_the_pin_is_on() {
         let config = |mode: &str, ttl: &str| {
             CliArgs::try_parse_from([
                 "vllm-router",
@@ -1177,6 +1216,9 @@ mod tests {
         config("hard", "31536000").validate().unwrap();
         assert!(config("hard", "0").validate().is_err());
         assert!(config("hard", "31536001").validate().is_err());
+        config("soft", "31536000").validate().unwrap();
+        assert!(config("soft", "0").validate().is_err());
+        assert!(config("soft", "31536001").validate().is_err());
     }
 
     #[test]

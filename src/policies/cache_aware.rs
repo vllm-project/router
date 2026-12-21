@@ -99,6 +99,19 @@ pub struct PreparedCacheSelection {
     candidates: HashMap<String, (Vec<Arc<str>>, f64)>,
 }
 
+impl PreparedCacheSelection {
+    /// Insert the keys already prepared for one rank. The candidate map is
+    /// keyed by `Worker::url()`, which keeps DP ranks apart. Token lookup
+    /// used `Worker::base_url()` when those keys were built.
+    pub(crate) fn record_selected(&self, worker_url: &str) {
+        if let Some((keys, _)) = self.candidates.get(worker_url) {
+            for key in keys {
+                self.tree.insert(key, worker_url);
+            }
+        }
+    }
+}
+
 /// Cache-aware routing policy
 ///
 /// Routes requests based on cache affinity when load is balanced,
