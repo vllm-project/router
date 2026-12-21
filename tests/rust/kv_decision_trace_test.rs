@@ -5,6 +5,8 @@
 mod common;
 #[path = "common/grpc_frontend_fixture.rs"]
 mod fixture;
+#[path = "common/grpc_kv_fixture.rs"]
+mod kv_fixture;
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -158,6 +160,16 @@ impl HttpWorker {
         fail: bool,
         preparation: HttpPreparation,
     ) -> Self {
+        Self::spawn_with_routes(prefill, push, fail, preparation, Router::new()).await
+    }
+
+    async fn spawn_with_routes(
+        prefill: bool,
+        push: bool,
+        fail: bool,
+        preparation: HttpPreparation,
+        routes: Router,
+    ) -> Self {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let recorded = calls.clone();
         let connections = Arc::new(Mutex::new(Vec::new()));
@@ -198,7 +210,7 @@ impl HttpWorker {
                 response
             }
         };
-        let app = Router::new().fallback(handler);
+        let app = routes.fallback(handler);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
@@ -1178,6 +1190,118 @@ async fn http_pd_dispatch() {
         assert_eq!(prefill.calls.lock().unwrap().len(), 2);
         assert_eq!(decode.calls.lock().unwrap().len(), 2);
     }
+}
+
+async fn route_bypass(
+    publisher: &kv_fixture::KvPublisher,
+    prefill: &str,
+    decode: &str,
+    exporter: &InMemorySpanExporter,
+    id: u64,
+) -> Vec<SpanData> {
+    use vllm_router_rs::server::{PdPrefillBypassConfig, PdPrefillBypassPolicy};
+
+    let mut mode = pd_mode(prefill, decode);
+    if let RoutingMode::VllmPrefillDecode { prefill_policy, .. } = &mut mode {
+        *prefill_policy = Some(PolicyConfig::RoundRobin);
+    }
+    let cfg = config(mode);
+    let context = common::create_test_context(cfg.clone());
+    let router = RouterFactory::create_router(&context).await.unwrap();
+    PdPrefillBypassConfig {
+        policy: Some(PdPrefillBypassPolicy::ShortSuffix),
+        ..Default::default()
+    }
+    .prepare(&cfg)
+    .unwrap()
+    .unwrap()
+    .install(router.as_ref())
+    .unwrap();
+    let prompt: Vec<u32> = (0..33).collect();
+    if decode.starts_with("grpc://") {
+        use vllm_router_rs::routers::http::vllm_pd_router::VllmPDRouter;
+
+        router
+            .as_any()
+            .downcast_ref::<VllmPDRouter>()
+            .unwrap()
+            .pin_test_token_ids(prompt.clone());
+    }
+    publisher.restore(&prompt[..32], 16).await;
+    let app = common::test_app::create_test_app(Arc::from(router), reqwest::Client::new(), &cfg);
+    let mut body = payload("trace-model");
+    body["prompt"] = json!(prompt);
+    assert_eq!(route(app, body, id).await.status(), StatusCode::OK);
+    let spans = assert_decisions(exporter, id, &["decode"]);
+    assert!(!spans.iter().any(|s| s.name == "prefill_dispatch"));
+    assert_eq!(
+        spans.iter().filter(|s| s.name == "decode_dispatch").count(),
+        1
+    );
+    spans
+}
+
+fn bypass_layout(publisher: &kv_fixture::KvPublisher) -> Value {
+    let mut layout = json!(publisher.layout("trace-model", 16));
+    layout["nixl_pull_local_prefill"] = json!(true);
+    layout
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn http_bypass_dispatch_belongs_to_decode() {
+    use axum::routing::get;
+
+    let (_session, exporter) = trace_session().await;
+    let publisher = kv_fixture::KvPublisher::bind();
+    let sources = json!({"0": {
+        "publisher":"zmq", "endpoint":publisher.endpoint, "replay_endpoint":publisher.replay_endpoint,
+        "topic":kv_fixture::TOPIC, "enable_kv_cache_events":true,
+    }});
+    let info = json!({"vllm_config":{
+        "model_config":{"model":"trace-model"}, "cache_config":{"block_size":16}
+    }});
+    let routes = Router::new()
+        .route("/server_info", get(Json(info)))
+        .route("/kv_event_sources", get(Json(sources)))
+        .route(
+            "/kv_routing_capabilities",
+            get(Json(bypass_layout(&publisher))),
+        );
+    let p = HttpWorker::spawn(true, false, false).await;
+    let d =
+        HttpWorker::spawn_with_routes(false, false, false, HttpPreparation::Direct, routes).await;
+    let spans = route_bypass(&publisher, &p.url, &d.url, &exporter, 61).await;
+    assert!(p.calls.lock().unwrap().is_empty());
+    assert_http_dispatch(&spans, &d, "decode");
+    let calls = d.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].0["kv_transfer_params"]["max_local_prefill_tokens"].is_u64());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn grpc_bypass_dispatch_belongs_to_decode() {
+    use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb};
+
+    let (_session, exporter) = trace_session().await;
+    let publisher = kv_fixture::KvPublisher::bind();
+    let sources = KvEventSourcesResponse {
+        sources: vec![pb::KvEventSource {
+            transport: "zmq".into(),
+            endpoint: publisher.endpoint.clone(),
+            replay_endpoint: publisher.replay_endpoint.clone(),
+            topic: kv_fixture::TOPIC.into(),
+            data_parallel_rank: Some(0),
+            ..Default::default()
+        }],
+        kv_routing_capabilities: Some(serde_json::to_vec(&bypass_layout(&publisher)).unwrap()),
+    };
+    let p = MockVllmRsServer::spawn().await;
+    let d = MockVllmRsServer::spawn_with_kv_event_sources(16, "trace-model", sources).await;
+    route_bypass(&publisher, &p.grpc_url, &d.grpc_url, &exporter, 62).await;
+    assert!(p.captured().is_empty());
+    let calls = d.captured();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].kv_transfer_params.as_ref().unwrap()["max_local_prefill_tokens"].is_u64());
 }
 
 #[tokio::test(flavor = "current_thread")]
