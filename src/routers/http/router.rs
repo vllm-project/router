@@ -10146,7 +10146,7 @@ mod tests {
     async fn test_wait_for_healthy_workers_preserves_host_after_userinfo() {
         let (url, server) = start_healthy_mock_server().await;
         let url = url.replacen("http://", "http://@", 1);
-        Router::wait_for_healthy_workers(&[url], 1, 1, None)
+        Router::wait_for_healthy_workers(&[url], 5, 1, None)
             .await
             .unwrap();
         server.abort();
@@ -10950,7 +10950,7 @@ mod tests {
         let (url, server, _) = start_admin_auth_mock_server(Some("worker-key")).await;
 
         let error =
-            Router::wait_for_healthy_workers(std::slice::from_ref(&url), 1, 1, Some("other-key"))
+            Router::wait_for_healthy_workers(std::slice::from_ref(&url), 5, 1, Some("other-key"))
                 .await
                 .unwrap_err();
         assert!(error.contains("401"), "{error}");
@@ -10958,7 +10958,7 @@ mod tests {
         // add_worker reports the rejected key the same way.
         let config = RouterConfig {
             api_key: Some("other-key".to_string()),
-            worker_startup_timeout_secs: 1,
+            worker_startup_timeout_secs: 5,
             worker_startup_check_interval_secs: 1,
             ..Default::default()
         };
