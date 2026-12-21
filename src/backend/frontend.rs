@@ -86,12 +86,18 @@ impl PreparedRequest {
         self
     }
 
-    /// Exact prompt length, known only once the EPD encoder stage expanded it.
+    /// Exact prompt length the worker receives. `None` while EPD media still
+    /// sit at unexpanded markers: the marker prompt is shorter than the
+    /// worker's, so it must not be reported as exact.
     pub fn exact_prompt_tokens(&self) -> Option<usize> {
-        self.media
-            .as_ref()
-            .and_then(|media| media.routing_token_ids.as_ref())
-            .map(|ids| ids.len())
+        let Some(media) = &self.media else {
+            return Some(self.tokenized.token_ids.len());
+        };
+        if let Some(ids) = &media.routing_token_ids {
+            return Some(ids.len());
+        }
+        (!media_markers_present(&self.request, media.order.as_deref()))
+            .then(|| self.tokenized.token_ids.len())
     }
 }
 
@@ -661,6 +667,47 @@ mod tests {
             }
             Ok(_) => panic!("media truncation was accepted"),
         }
+    }
+
+    #[tokio::test]
+    async fn exact_prompt_tokens_withholds_only_unexpanded_epd_media() {
+        let frontend = EngineFrontend::new();
+        frontend.pin_test_token_ids(vec![1, 2, 3, 4, 5, 6, 7]);
+        let plain: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .unwrap();
+        let prepared = frontend.prepare(plain).await.unwrap();
+        assert_eq!(prepared.exact_prompt_tokens(), Some(7));
+
+        // Text-only chat on an EPD pool: the truncated prompt is what PD gets,
+        // whether or not the encoder stage has run yet.
+        let text: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hello"}],
+            "truncate_prompt_tokens": 4
+        }))
+        .unwrap();
+        let mut prepared = frontend.prepare_with_media(text).await.unwrap();
+        assert_eq!(prepared.exact_prompt_tokens(), Some(4));
+        prepared.media.as_mut().unwrap().encoded = true;
+        assert_eq!(prepared.exact_prompt_tokens(), Some(4));
+
+        // Markers are shorter than PD's prompt until the encoder expands them,
+        // and stay so when an encoder call failed and PD expands the item.
+        let image: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "http://x/a.png"}}
+            ]}]
+        }))
+        .unwrap();
+        let mut prepared = frontend.prepare_with_media(image).await.unwrap();
+        assert_eq!(prepared.exact_prompt_tokens(), None);
+        let media = prepared.media.as_mut().unwrap();
+        media.items = vec![pb::MediaItem::default()];
+        media.encoded = true;
+        assert_eq!(prepared.exact_prompt_tokens(), None);
+        prepared.media.as_mut().unwrap().routing_token_ids = Some(Arc::from([9; 11]));
+        assert_eq!(prepared.exact_prompt_tokens(), Some(11));
     }
 
     #[tokio::test]
