@@ -999,6 +999,20 @@ pub fn build_app_with_wasm_middleware(
 }
 
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    // Rust callers can supply a watcher config independently of RouterConfig.discovery.
+    // Reject configuration errors before the Kubernetes client fallback can hide them.
+    if let Some(discovery) = &config.service_discovery_config {
+        if discovery.enabled {
+            crate::config::validate_kubernetes_discovery_source(&config.router_config.mode)?;
+            if discovery.pd_mode {
+                crate::config::validate_pd_selectors(
+                    &discovery.prefill_selector,
+                    &discovery.decode_selector,
+                )?;
+            }
+        }
+    }
+
     println!("DEBUG: Server startup function called");
 
     // Only initialize logging if not already done (for Python bindings support)
@@ -1414,6 +1428,61 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> tower_http::cors::CorsLaye
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn startup_rejects_invalid_effective_pd_discovery() {
+        use crate::config::{PolicyConfig, RoutingMode};
+
+        // Rust callers can configure the watcher independently of RouterConfig.discovery.
+        for (address, decode_role, expected) in [
+            (None, "prefill", "identical selectors"),
+            (
+                Some("127.0.0.1:0".to_owned()),
+                "decode",
+                "--vllm-discovery-address",
+            ),
+        ] {
+            let router_config = RouterConfig::new(
+                RoutingMode::VllmPrefillDecode {
+                    prefill_urls: vec![],
+                    decode_urls: vec![],
+                    prefill_policy: None,
+                    decode_policy: None,
+                    discovery_address: address,
+                },
+                PolicyConfig::Random,
+            );
+            let server = ServerConfig {
+                router_config,
+                service_discovery_config: Some(ServiceDiscoveryConfig {
+                    enabled: true,
+                    pd_mode: true,
+                    prefill_selector: [("role".into(), "prefill".into())].into(),
+                    decode_selector: [("role".into(), decode_role.into())].into(),
+                    ..Default::default()
+                }),
+                host: "127.0.0.1".into(),
+                port: 0,
+                max_payload_size: 1024,
+                wasm_middleware: None,
+                wasm_middleware_sha256: None,
+                wasm_middleware_routes: vec![],
+                log_dir: None,
+                log_level: None,
+                prometheus_config: None,
+                request_timeout_secs: 30,
+                pool_idle_timeout_secs: DEFAULT_POOL_IDLE_TIMEOUT_SECS,
+                listen_backlog: DEFAULT_LISTEN_BACKLOG,
+                request_id_headers: None,
+                trace_config: None,
+            };
+            let err = tokio::time::timeout(Duration::from_secs(2), startup(server))
+                .await
+                .expect("invalid discovery configuration must fail before serving")
+                .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
 
     #[tokio::test]
     async fn completion_extractor_matches_locked_axum_json() {

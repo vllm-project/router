@@ -2,6 +2,20 @@ use super::*;
 use crate::program_scheduling::ProgramBindingStrategy;
 use std::collections::HashMap;
 
+pub(crate) fn validate_kubernetes_discovery_source(mode: &RoutingMode) -> ConfigResult<()> {
+    // ZMQ selects from a separate registry, so removing a Pod cannot drain it there.
+    if let RoutingMode::VllmPrefillDecode {
+        discovery_address: Some(_),
+        ..
+    } = mode
+    {
+        return Err(ConfigError::IncompatibleConfig {
+            reason: "P/D worker discovery requires a single source. Choose either --service-discovery (Kubernetes) or --vllm-discovery-address (ZMQ).".into(),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_pd_selectors(
     prefill: &HashMap<String, String>,
     decode: &HashMap<String, String>,
@@ -620,6 +634,8 @@ impl ConfigValidator {
         if !discovery.enabled {
             return Ok(()); // No validation needed if disabled
         }
+
+        validate_kubernetes_discovery_source(mode)?;
 
         if discovery.port == 0 {
             return Err(ConfigError::InvalidValue {
@@ -1706,6 +1722,42 @@ mod tests {
 
         let result = ConfigValidator::validate(&config);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn pd_discovery_rejects_concurrent_kubernetes_and_zmq() {
+        let mut config = RouterConfig::new(
+            RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: Some("127.0.0.1:30001".into()),
+            },
+            PolicyConfig::Random,
+        );
+        config.discovery = Some(DiscoveryConfig {
+            enabled: true,
+            prefill_selector: [("role".into(), "prefill".into())].into(),
+            decode_selector: [("role".into(), "decode".into())].into(),
+            ..Default::default()
+        });
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("--service-discovery") && err.contains("--vllm-discovery-address"),
+            "{err}"
+        );
+
+        config.discovery.as_mut().unwrap().enabled = false;
+        config.validate().unwrap();
+        config.discovery.as_mut().unwrap().enabled = true;
+        if let RoutingMode::VllmPrefillDecode {
+            discovery_address, ..
+        } = &mut config.mode
+        {
+            *discovery_address = None;
+        }
+        config.validate().unwrap();
     }
 
     #[test]

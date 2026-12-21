@@ -1,12 +1,21 @@
 # Kubernetes Pod discovery
 
-> **Upgrade note:** Check both P/D selectors before upgrading. Router now rejects identical non-empty selectors at startup, even when the labels are listed in a different order. If distinct selectors can overlap, Router warns once at startup. Each Pod that matches both is logged and excluded from both pools, even when unready. Previously, a Ready Pod matching both entered the prefill pool.
+> **Upgrade note** — Choose one discovery source per P/D router before upgrading. Router now rejects `--service-discovery` (Kubernetes) together with `--vllm-discovery-address` (vLLM ZMQ). Keep the Kubernetes flag for Pod-based rollouts, or keep the ZMQ address for workers that register themselves.
+>
+> Check both P/D selectors. Router rejects identical non-empty selectors at startup, even when the labels are listed in a different order. If distinct selectors can overlap, Router warns once at startup. Each Pod that matches both is logged and excluded from both pools, even when unready. Previously, a Ready Pod matching both entered the prefill pool.
 >
 > For example, `app=vllm` for prefill alongside `app=vllm role=decode` for decode excludes every decode Pod and can leave the decode pool empty. Use a shared key with different values such as `role=prefill` and `role=decode`.
 
 ## Deploy a pool
 
-Create the `inference` namespace, apply [rbac.yaml](rbac.yaml), and set `spec.template.spec.serviceAccountName: router` on your Router Deployment. The sample `Role` only grants `list` and `watch` on Pods in that namespace. Keep `--service-discovery-namespace` set—omitting it watches all namespaces and requires cluster-wide RBAC. Because the router trusts Pod labels and connects directly to Pod IPs, restrict who can create or relabel Pods in that namespace.
+From the repository root, create the `inference` namespace if needed and apply the [worker discovery RBAC example](../../scripts/k8s/worker-discovery-rbac.yaml).
+
+```bash
+kubectl create namespace inference
+kubectl apply -f scripts/k8s/worker-discovery-rbac.yaml
+```
+
+Set `spec.template.spec.serviceAccountName: router` on your Router Deployment in `inference`. The sample `Role` only grants `list` and `watch` on Pods in that namespace. Keep `--service-discovery-namespace` set—omitting it watches all namespaces and requires cluster-wide RBAC. Because the router trusts Pod labels and connects directly to Pod IPs, restrict who can create or relabel Pods in that namespace.
 
 On each **worker** Deployment's Pod template, assign a distinct `role` label, make sure the readiness probe reflects whether the engine can actually serve that role, and allow traffic from the router to the container port:
 
@@ -30,14 +39,14 @@ spec:
 Start the router for a regular worker pool:
 
 ```
-vllm-router --service-discovery --service-discovery-namespace inference \
+vllm-router --host 0.0.0.0 --service-discovery --service-discovery-namespace inference \
   --service-discovery-port 8000 --selector app=vllm pool=chat role=regular
 ```
 
 For disaggregated serving, deploy compatible prefill and decode engines with `role: prefill` and `role: decode`, then pass both selectors:
 
 ```
-vllm-router --vllm-pd-disaggregation --service-discovery \
+vllm-router --host 0.0.0.0 --vllm-pd-disaggregation --service-discovery \
   --service-discovery-namespace inference --service-discovery-port 8000 \
   --prefill-selector app=vllm pool=chat role=prefill \
   --decode-selector app=vllm pool=chat role=decode
@@ -73,6 +82,10 @@ The router tracks Pods by `namespace/name` and uses the UID to identify the curr
 
 For a same-name replacement, the live watch assumes `Delete` for the old UID precedes `Apply` for the new UID. UIDs identify Pods but do not tell the router which event is newer. An ineligible `Apply` with a different UID cannot evict the registered Pod. If the old `Delete` is missed and the replacement matches both roles, the old endpoint can still receive traffic until the delete arrives or a full relist completes.
 
-To drain a worker, mark the Pod unready and wait for all of its ranks to disappear from `GET /workers` on every router. Once removed, the router stops sending new requests to that worker, though in-flight requests continue until they finish—the router does not wait for streams to drain or migrate them, so keep the engine alive long enough for active requests to complete.
+### Draining and rolling out Kubernetes workers
+
+These steps apply to Kubernetes Pod discovery. Native vLLM ZMQ discovery selects workers from a separate registry. On older routers running both modes, a worker can disappear from `GET /workers` and still receive requests through ZMQ. Switch every router to Kubernetes discovery alone before relying on this procedure.
+
+To drain a worker, mark the Pod unready and wait for all of its ranks to disappear from `GET /workers` on every router. This confirms removal from new worker selections. In-flight requests may still be running, so keep the engine alive until they finish. Router does not wait for streams to drain or migrate them.
 
 For a staged rollout, label existing workers first, then narrow the selectors on **all** routers before introducing a new role, checking `GET /workers` for the expected URLs, role counts, and ranks after each step. To change an engine's role, mark the Pod unready, wait for it to disappear from `/workers`, reconfigure the engine, and then relabel it and mark it Ready again. Keep spare capacity in each required pool during the rollout.

@@ -147,7 +147,9 @@ PD stage using an explicit power-of-two policy needs two workers for that stage.
 | `--pd-pair` | `string (repeatable)` | `[]` | `string (repeatable)` | `[]` | Restrict a mixed P/D pool to transfer-compatible pairs as `PREFILL=DECODE[,DECODE...]`. |
 
 PD workers can come from static URLs, vLLM ZMQ discovery, or Kubernetes
-discovery. When `--api-key` is set, initial and periodic HTTP health probes
+discovery. In P/D mode, setting both `--service-discovery` and
+`--vllm-discovery-address` prevents startup. Choose one discovery source.
+When `--api-key` is set, initial and periodic HTTP health probes
 send the shared bearer token to static and Kubernetes-registered P/D workers.
 Restrict the Kubernetes namespace and pod selectors to trusted workers.
 With native vLLM ZMQ discovery, `/health` checks the counts of registered
