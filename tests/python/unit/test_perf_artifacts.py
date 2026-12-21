@@ -35,29 +35,35 @@ def test_ungated_measurement_is_saved_once_in_results(tmp_path, monkeypatch):
     assert not path.get_perf_run_dir("grpc").exists()
 
 
-def test_nightly_uploads_json_and_keeps_component_logs_under_run(tmp_path):
+@pytest.mark.parametrize("without_grpc_job", [False, True])
+def test_nightly_uploads_json_and_keeps_component_logs_under_run(
+    tmp_path, without_grpc_job
+):
     root = Path(__file__).resolve().parents[3]
     pipeline = yaml.safe_load(
         (root / ".buildkite/test-nightly.yml").read_text(encoding="utf-8")
     )
-    steps = {
-        step["key"]: step
+    steps = [
+        step
         for group in pipeline["steps"]
         for step in group.get("steps", [])
-        if "key" in step
-    }
-    for key, suite in (
-        ("grpc-perf-e2e", "grpc"),
-        ("l1-encode-perf-e2e", "l1_encode"),
-        ("router-policy-perf-e2e", "router_policy"),
-        ("router-policy-pd-disagg-perf-e2e", "router_policy"),
-    ):
+        if not without_grpc_job or step.get("key") != "grpc-perf-e2e"
+    ]
+    suites = set()
+    for step in steps:
+        patterns = step.get("artifact_paths", [])
+        result_patterns = [
+            p for p in patterns if p.startswith("tests/python/e2e/results/perf/")
+        ]
+        if not result_patterns:
+            continue
+        suite = result_patterns[0].split("/")[5]
+        suites.add(suite)
         summary = (
             tmp_path / f"tests/python/e2e/results/perf/{suite}/case/wave-retry-1.json"
         )
         summary.parent.mkdir(parents=True, exist_ok=True)
         summary.write_text('{"ok": false}', encoding="utf-8")
-        patterns = steps[key]["artifact_paths"]
         matched = {
             p for pattern in patterns for p in tmp_path.glob(pattern) if p.is_file()
         }
@@ -73,3 +79,4 @@ def test_nightly_uploads_json_and_keeps_component_logs_under_run(tmp_path):
             log.parent.mkdir(parents=True, exist_ok=True)
             log.write_text("worker diagnostics", encoding="utf-8")
             assert any(log in tmp_path.glob(pattern) for pattern in patterns)
+    assert {"l1_encode", "router_policy"} <= suites

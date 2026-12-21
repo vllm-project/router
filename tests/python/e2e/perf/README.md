@@ -72,9 +72,12 @@ The comparison report records the baseline, actual value, required improvement,
 whether equality is allowed, actual improvement, and pass status for each metric.
 The initial attempt keeps its original JSON filename. Subsequent attempts append
 `-retry-1`, `-retry-2`, and so on before `.json`, retaining earlier results.
-gRPC and L1 reports include `ok` and `diagnostic_only`; router-policy reports
-retain their existing `ok` field and validation diagnostics. Readers should
-exclude failed and diagnostic measurements from comparable performance series.
+All three suites include `ok` and `diagnostic_only`; legacy reports without
+`diagnostic_only` can be treated as `false`. The dashboard can select the latest
+attempt for each scenario within a build and display its status. That consumer
+adaptation is separate from this producer change; earlier attempts remain CI
+artifacts. Performance-threshold failures may still contain valid measurements,
+so `ok=false` alone does not mean the timings are unusable.
 Component logs, replay files, metrics snapshots, and router-policy calibration
 files remain under `tests/python/e2e/run/perf/`. Router-policy keeps its existing
 `execution-<id>/attempt-<number>/` diagnostic layout when baselines are active.

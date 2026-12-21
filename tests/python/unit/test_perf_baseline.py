@@ -16,6 +16,46 @@ from tests.python.e2e.perf.waves import parse_waves
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize("failure", ["disk", "serialization"])
+@pytest.mark.parametrize("primary_failure", [False, True])
+def test_archive_failure_preserves_primary_error(
+    tmp_path, monkeypatch, capsys, failure, primary_failure
+):
+    output = tmp_path / "results"
+    monkeypatch.setattr(baseline, "get_perf_results_dir", lambda _: output)
+    target = output / "case/wave.json"
+    if failure == "disk":
+        original = type(target).write_text
+
+        def write(path, *args, **kwargs):
+            if path == target:
+                raise OSError("disk unavailable")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(type(target), "write_text", write)
+    payload = {"metric": object() if failure == "serialization" else 100}
+    primary = BaselineRegression(1, 1, ["threshold failure"])
+    expected = (
+        BaselineRegression
+        if primary_failure
+        else TypeError
+        if failure == "serialization"
+        else OSError
+    )
+    with pytest.raises(expected) as raised:
+        with baseline.BaselineAttempt(1, 1, ()).archive_wave(
+            payload,
+            suite="grpc",
+            results_dir=output / "case",
+            wave_id="wave",
+        ):
+            if primary_failure:
+                raise primary
+    if primary_failure:
+        assert raised.value is primary
+        assert "Could not save performance result" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("passes_on_retry", [True, False])
 def test_all_metrics_must_exceed_their_targets_in_one_attempt(
     tmp_path, monkeypatch, passes_on_retry

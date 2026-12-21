@@ -75,15 +75,18 @@ def _write_results_summary_from_calibration(out: Path) -> list[tuple[str, Path]]
     scenario = stats["scenario"]
     if not isinstance(scenario, str) or not scenario.strip():
         return []
+    attempt = stats.get("attempt")
+    if attempt is None:
+        comparison = stats.get("baseline_comparison")
+        attempt = comparison.get("attempt", 1) if isinstance(comparison, dict) else 1
+    if type(attempt) is not int or attempt < 1:
+        return []
     dest = router_policy_result_path(
         scenario,
         stats["concurrency"],
         stats["task_num"],
         cell_run_suffix(),
-        retry=stats.get(
-            "attempt", stats.get("baseline_comparison", {}).get("attempt", 1)
-        )
-        - 1,
+        retry=attempt - 1,
     )
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(cal.read_text(encoding="utf-8"), encoding="utf-8")
@@ -616,6 +619,7 @@ def write_calibration(
             "concurrency": case.concurrency,
             "task_num": case.task_num,
             "attempt": baseline.number if baseline is not None else 1,
+            "diagnostic_only": False,
         },
     )
     calibration = run.out / "calibration.json"

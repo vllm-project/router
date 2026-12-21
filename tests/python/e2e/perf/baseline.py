@@ -191,10 +191,19 @@ class BaselineAttempt:
             yield path
             passed = True
         finally:
-            directory.mkdir(parents=True, exist_ok=True)
-            report = {**result, "ok": passed, "diagnostic_only": diagnostic_only}
-            path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-            print(f"[perf] wrote result: {path}", file=sys.stderr, flush=True)
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                report = {**result, "ok": passed, "diagnostic_only": diagnostic_only}
+                path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+                print(f"[perf] wrote result: {path}", file=sys.stderr, flush=True)
+            except (OSError, TypeError, ValueError) as exc:
+                if passed:
+                    raise
+                print(
+                    f"[perf] Could not save performance result {path}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
 
 def run_with_baseline(config: BaselineConfig, run: Callable[[BaselineAttempt], T]) -> T:

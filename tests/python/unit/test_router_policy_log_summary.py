@@ -33,6 +33,34 @@ def _assert_failed_result(run):
     assert files[0].read_bytes() == (run.out / "calibration.json").read_bytes()
 
 
+@pytest.mark.parametrize("comparison", [None, [], "legacy"])
+@pytest.mark.parametrize("attempt", [None, 2])
+def test_legacy_comparison_does_not_mask_explicit_attempt(
+    calibration_run, comparison, attempt
+):
+    run = calibration_run
+    stats = dict(
+        ok=True,
+        scenario=run.case.scenario,
+        router_policy=run.case.policy,
+        concurrency=run.case.concurrency,
+        task_num=run.case.task_num,
+        baseline_comparison=comparison,
+    )
+    if attempt is not None:
+        stats["attempt"] = attempt
+    (run.out / "calibration.json").write_text(json.dumps(stats), encoding="utf-8")
+    log_summary.emit_run_summary(run, stats, replay_rc=0, stalled=False)
+    expected = case_loader.router_policy_result_path(
+        run.case.scenario,
+        run.case.concurrency,
+        run.case.task_num,
+        "unit_test",
+        retry=(attempt or 1) - 1,
+    )
+    assert json.loads(expected.read_text(encoding="utf-8")) == stats
+
+
 def _write_replay_artifacts(tmp_path, source_keys, sampled_sources, dependencies=None):
     sessions = [
         {
@@ -379,6 +407,7 @@ def test_baseline_retry_retains_each_calibration_without_overwriting(
         calibration = run.out / f"attempt-{number}" / "calibration.json"
         stats = json.loads(calibration.read_text(encoding="utf-8"))
         assert stats["ok"] is (passes_on_retry and number == 2)
+        assert stats["diagnostic_only"] is False
         assert stats["baseline_comparison"]["attempt"] == number
 
 
