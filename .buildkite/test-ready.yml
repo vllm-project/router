@@ -108,7 +108,9 @@ steps:
   # One scenario is retained; the other deliberately fails both job attempts.
   - label: ":test_tube: TEMP · Persistent performance retry probe (expected failure)"
     key: "perf-job-retry-probe"
-    if: build.branch == "ci/failed-scenario-retry"
+    if: |
+      build.branch == "ci/failed-scenario-retry" ||
+      build.branch == "zhumingjue138:ci/failed-scenario-retry"
     depends_on: "upload-ready-pipeline"
     timeout_in_minutes: 10
     artifact_paths:

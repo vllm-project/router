@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -421,7 +422,17 @@ def test_ready_probe_remains_a_threshold_failure_after_resume(jobs):
     assert restored["attempt"] == 0 and restored["job_id"] == "job-test-0"
 
 
-def test_ready_probe_is_branch_scoped_and_uses_real_artifacts():
+@pytest.mark.parametrize(
+    "branch,expected",
+    [
+        ("ci/failed-scenario-retry", True),
+        ("zhumingjue138:ci/failed-scenario-retry", True),
+        ("another-fork:ci/failed-scenario-retry", False),
+        ("main", False),
+        ("ci/failed-scenario-retry-extra", False),
+    ],
+)
+def test_ready_probe_is_branch_scoped_and_uses_real_artifacts(branch, expected):
     pipeline = yaml.safe_load(
         (ROOT / ".buildkite/test-ready.yml").read_text(encoding="utf-8")
     )
@@ -430,7 +441,12 @@ def test_ready_probe_is_branch_scoped_and_uses_real_artifacts():
         for step in _steps(pipeline["steps"])
         if step.get("key") == "perf-job-retry-probe"
     )
-    assert step["if"] == 'build.branch == "ci/failed-scenario-retry"'
+    allowed = []
+    for clause in step["if"].split("||"):
+        match = re.fullmatch(r'build\.branch\s*==\s*("[^"]+")', clause.strip())
+        assert match is not None
+        allowed.append(json.loads(match.group(1)))
+    assert (branch in allowed) == expected
     assert step["retry"]["automatic"] == [{"exit_status": 42, "limit": 1}]
     assert step["agents"]["queue"] == "medium_cpu_queue_premerge"
     assert step["artifact_paths"] == [

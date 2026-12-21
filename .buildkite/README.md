@@ -271,7 +271,8 @@ Both pipelines include forks.
 ### Shared hardware retry
 
 Temporary verification on PR #732: the `perf-job-retry-probe` ready step runs
-only on branch `ci/failed-scenario-retry`. It uses a CPU Python container and
+only on branch `ci/failed-scenario-retry`, including Buildkite's fork-qualified
+`zhumingjue138:ci/failed-scenario-retry` form. It uses a CPU Python container and
 the real retry plugin/artifact transport, with one passing scenario and one
 synthetic latency measurement that always misses its baseline. The first
 attempt should report one pass and one regression, exit 42, and retry once.
