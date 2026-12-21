@@ -41,7 +41,7 @@ pytest tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py -sv -
 
 Performance JSON and the run directory are separate. The nightly dashboard copies `tests/python/e2e/results` only.
 
-- `tests/python/e2e/results/perf/router_policy/<scenario>_<run_suffix>/execution-<id>/c<concurrency>_t<task_num>.json` — performance summary for each measurement, including failed cells (`ok=false`). Later attempts append `-retry-N` before `.json`. One directory per independent execution; this tree contains summary JSON only. The `concurrency` / `task_num` fields match the file name.
+- `tests/python/e2e/results/perf/router_policy/<scenario>_<timestamp>/c<concurrency>_t<task_num>.json` — performance summary for each measurement, including failed cells (`ok=false`). Later attempts append `-retry-N` before `.json`. The existing scenario/timestamp directory contains summary JSON only, without an extra execution directory. The `concurrency` / `task_num` fields match the file name.
 - `tests/python/e2e/run/perf/router_policy/<case_id>-<run_suffix>/` — cell files. Nightly uploads the complete cell directories matched by `run/perf/router_policy/c*-*/**/*`, including replay results, logs, Prometheus snapshots, and command files. The generated replay wrapper (`replay_entry.py`, including compatibility and scheduling patches) is retained beside its command and logs after cleanup and uploaded for diagnosis and reproduction. The same stdout is also printed (`[engineN]`, `[vllm-router]`, `[replay]`).
 
 Before starting workers, the pytest process checks the configured local model
@@ -59,13 +59,18 @@ CI points `HF_HOME` at its mounted model cache. Workers also inherit
 
 `<run_suffix>` is local time `YYYYMMDD_HHMMSS` (same format as grpc and l1_encode) unless you set **`AGENTX_RUN_SUFFIX`** (same suffix for all cells in one matrix, e.g. `export AGENTX_RUN_SUFFIX=20251029_171300`). The run directory is generated automatically from the case ID and run suffix.
 
-Each pytest cell execution gets a new `execution-<id>/` directory in both
-results and run trees. Reports record this ID and the UTC `execution_started_at`
-timestamp. With an active baseline, run diagnostics use `attempt-<number>/`
-subdirectories, and result filenames append `-retry-N` after the initial attempt.
-Without baselines, diagnostics stay directly in the execution directory. A rerun
-with the same suffix retains all earlier execution summaries and diagnostics.
-Consumers can select the latest execution first, then its latest attempt.
+The controller generates a fresh UTC result timestamp (`YYYYMMDD_HHMMSS_ffffff`)
+for each pytest cell execution and records it in the JSON `timestamp` field.
+Retries share that timestamp, with `-retry-N` appended to the initial filename.
+A fixed `AGENTX_RUN_SUFFIX` continues to label diagnostic run directories and
+does not replace the result timestamp. A rerun preserves earlier summaries
+under their original timestamps. Dashboard readers can select the newest
+timestamp per scenario/load, then the largest retry number at that timestamp;
+an unsuffixed file is retry zero. That reader adaptation is a separate change.
+
+With an active baseline, diagnostics retain the existing
+`execution-<id>/attempt-<number>/` layout within the run directory. Without
+baselines, diagnostics retain the original cell directory.
 
 Prometheus snapshots are saved under `before/`, `after/`, and `metrics/<elapsed_seconds>/` (approximately every 60 seconds during replay). They are uploaded with the cell directory for diagnosis. Replay logging uses the shared process stdout tee; cleanup joins the reader thread before closing the log.
 
@@ -96,7 +101,7 @@ also applies to both Prefill and Decode in PD cells. The newer `instance_topic`
 option is not used because vLLM 0.30.0 does not support it. The effective flags
 and topic are retained in `engine*.log.command.json`.
 
-When replay exits, [`log_summary.py`](log_summary.py) writes **`calibration.json`** (TTFT, TPOT, JCT, concurrency, task count, and the other cell stats); for passed and failed measurements, the same JSON is copied to `tests/python/e2e/results/perf/router_policy/<scenario>_<run_suffix>/execution-<id>/c<concurrency>_t<task_num>.json` and prints **`--- cell summary ---`**, **`STATS`**, and **`ARTIFACTS`** on stdout. Quantile blocks (`ttft_s`, `tpot_ms`, `jct_s`) include `n`, the actual number of samples used for that metric, which can differ from `success`. TTFT excludes missing timings; TPOT also excludes missing latency and outputs with at most one token. JCT counts the duration samples used; precomputed JCT preserves `n` or `count`, or reports `n: null` when unknown. Empty sample sets report `n: 0`. Cell-level request counts remain in `requests` and `success`. **`ARTIFACTS`** lists the run directory and the results JSON path (`results_json`). Workers and the router are stopped after that.
+When replay exits, [`log_summary.py`](log_summary.py) writes **`calibration.json`** (TTFT, TPOT, JCT, concurrency, task count, and the other cell stats); for passed and failed measurements, the same JSON is copied to `tests/python/e2e/results/perf/router_policy/<scenario>_<timestamp>/c<concurrency>_t<task_num>.json` and prints **`--- cell summary ---`**, **`STATS`**, and **`ARTIFACTS`** on stdout. Quantile blocks (`ttft_s`, `tpot_ms`, `jct_s`) include `n`, the actual number of samples used for that metric, which can differ from `success`. TTFT excludes missing timings; TPOT also excludes missing latency and outputs with at most one token. JCT counts the duration samples used; precomputed JCT preserves `n` or `count`, or reports `n: null` when unknown. Empty sample sets report `n: 0`. Cell-level request counts remain in `requests` and `success`. **`ARTIFACTS`** lists the run directory and the results JSON path (`results_json`). Workers and the router are stopped after that.
 
 Layout matches **`perf/grpc`**: case JSON + [`case_loader.py`](case_loader.py) + [`stack_launcher.py`](stack_launcher.py). [`log_summary.py`](log_summary.py) writes the stats and prints the cell summary.
 

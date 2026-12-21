@@ -83,13 +83,19 @@ def _write_results_summary_from_calibration(out: Path) -> list[tuple[str, Path]]
         attempt = comparison.get("attempt", 1) if isinstance(comparison, dict) else 1
     if type(attempt) is not int or attempt < 1:
         return []
+    timestamp = stats.get("timestamp")
+    if timestamp is None:
+        timestamp = cell_run_suffix()
+    elif not isinstance(timestamp, str) or not re.fullmatch(
+        r"[0-9]{8}_[0-9]{6}(?:_[0-9]{6})?", timestamp
+    ):
+        return []
     dest = router_policy_result_path(
         scenario,
         stats["concurrency"],
         stats["task_num"],
-        cell_run_suffix(),
+        timestamp,
         retry=attempt - 1,
-        execution_id=stats.get("execution_id"),
     )
     write_result_json(dest, stats)
     return [("results_json", dest)]
@@ -624,11 +630,8 @@ def write_calibration(
             "diagnostic_only": False,
         },
     )
-    if getattr(case, "execution_id", None) is not None:
-        stats.update(
-            execution_id=case.execution_id,
-            execution_started_at=case.execution_started_at,
-        )
+    if getattr(case, "result_timestamp", None) is not None:
+        stats["timestamp"] = case.result_timestamp
     calibration = run.out / "calibration.json"
     regression = None
     if stats["ok"] and baseline is not None:

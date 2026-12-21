@@ -260,12 +260,12 @@ def _run_cell(case_file: Path, concurrency: int) -> Path:
         expected_inventory = None
     run_suffix = cell_run_suffix()
     out = cell_output_dir(config, run_suffix=run_suffix)
-    out.mkdir(parents=True, exist_ok=True)
-    out = Path(tempfile.mkdtemp(prefix="execution-", dir=out))
+    if baseline_config.metrics:
+        out.mkdir(parents=True, exist_ok=True)
+        out = Path(tempfile.mkdtemp(prefix="execution-", dir=out))
     case = replace(
         case,
-        execution_id=out.name,
-        execution_started_at=datetime.now(timezone.utc).isoformat(),
+        result_timestamp=datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f"),
         trace_path=prepare_trace(
             case.trace_path,
             out_dir=out,

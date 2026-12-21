@@ -1452,12 +1452,9 @@ def test_nonfinite_calibration_is_strict_json(prefill_run):
 
 
 @pytest.mark.parametrize("baseline_enabled", [False, True])
-def test_execution_metadata_reaches_published_calibration(
-    prefill_run, baseline_enabled
-):
+def test_timestamp_reaches_published_calibration(prefill_run, baseline_enabled):
     run = prefill_run
-    run.case.execution_id = "execution-example"
-    run.case.execution_started_at = "2026-01-01T00:00:00+00:00"
+    run.case.result_timestamp = "20260101_000000_123456"
     attempt = None
     if baseline_enabled:
         config = BaselineConfig.from_case(
@@ -1484,9 +1481,12 @@ def test_execution_metadata_reaches_published_calibration(
     )
     published = list((run.out / "published").rglob("*.json"))
     assert len(published) == 1
-    assert published[0].parent.name == run.case.execution_id
+    assert published[0].parent == (
+        run.out / "published" / f"{run.case.scenario}_{run.case.result_timestamp}"
+    )
     stats = json.loads(published[0].read_text(encoding="utf-8"))
-    assert stats["execution_id"] == run.case.execution_id
-    assert stats["execution_started_at"] == run.case.execution_started_at
+    assert stats["timestamp"] == run.case.result_timestamp
+    assert "execution_id" not in stats
+    assert "execution_started_at" not in stats
     assert stats["ok"] is True
     assert published[0].read_bytes() == (run.out / "calibration.json").read_bytes()

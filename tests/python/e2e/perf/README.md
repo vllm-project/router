@@ -73,20 +73,23 @@ whether equality is allowed, actual improvement, and pass status for each metric
 The initial attempt keeps its original JSON filename. Subsequent attempts append
 `-retry-1`, `-retry-2`, and so on before `.json`, retaining earlier results.
 All three suites include `ok` and `diagnostic_only`; legacy reports without
-`diagnostic_only` can be treated as `false`. The dashboard can select the latest
-execution and then the latest attempt for each scenario within a build, and
-display its status. Router-policy results use
-`<scenario>_<stamp>/execution-<id>/c<concurrency>_t<tasks>[-retry-N].json`:
-independent executions keep their own summary files even with a fixed
-`AGENTX_RUN_SUFFIX`. Reports carry `execution_id` and a UTC
-`execution_started_at` timestamp so consumers can order executions before
-attempts. That consumer adaptation is separate from this producer change;
-earlier attempts remain CI artifacts. Performance-threshold failures may still contain valid measurements,
-so `ok=false` alone does not mean the timings are unusable.
+`diagnostic_only` can be treated as `false`. The dashboard can select the
+newest timestamp for each scenario/load, then the largest `retry-N` for that
+timestamp (the unsuffixed initial JSON is retry zero), and display its status.
+Router-policy results retain the existing layout:
+`<scenario>_<timestamp>/c<concurrency>_t<tasks>[-retry-N].json`.
+The controller creates one UTC `YYYYMMDD_HHMMSS_ffffff` result timestamp per
+execution and reuses it across retries. The same timestamp is recorded in the
+JSON `timestamp` field. A fresh execution generates a new timestamp even with a
+fixed `AGENTX_RUN_SUFFIX`, which continues to identify diagnostic run directories.
+No execution directory is added to results. Dashboard adaptation is separate
+from this producer change; earlier attempts remain CI artifacts.
+Performance-threshold failures may still contain valid measurements, so
+`ok=false` alone does not mean the timings are unusable.
 Component logs, replay files, metrics snapshots, and router-policy calibration
-files remain under `tests/python/e2e/run/perf/`. Router-policy keeps its existing
-`execution-<id>/attempt-<number>/` diagnostic layout when baselines are active;
-without baselines, diagnostics are saved directly in `execution-<id>/`.
+files remain under `tests/python/e2e/run/perf/`. With active baselines,
+router-policy keeps its existing `execution-<id>/attempt-<number>/` diagnostic
+layout; ungated diagnostics retain the original cell directory.
 Reports replace non-finite measurements with JSON `null`, retaining validation
 failures, and publish a final `.json` only after a complete temporary write.
 A report write error cannot replace a performance-threshold failure or stop its

@@ -87,9 +87,8 @@ def test_retries_share_a_trace_and_reruns_get_separate_artifacts(tmp_path, monke
             "attempt": baseline.number,
             "jct_s": {"mean": 0.5 if passed else 2},
         }
-        for key in ("execution_id", "execution_started_at"):
-            if getattr(run.case, key, None) is not None:
-                stats[key] = getattr(run.case, key)
+        if getattr(run.case, "result_timestamp", None) is not None:
+            stats["timestamp"] = run.case.result_timestamp
         try:
             baseline.check(stats)
         finally:
@@ -129,12 +128,24 @@ def test_retries_share_a_trace_and_reruns_get_separate_artifacts(tmp_path, monke
     first = [json.loads(p.read_text(encoding="utf-8")) for p in original]
     second_path = next(p for p in reports if p not in original)
     second = json.loads(second_path.read_text(encoding="utf-8"))
-    assert {p.parent.name for p in original} == {result_dir.parent.name}
-    assert second_path.parent.name == rerun_dir.parent.name
+    assert {p.parent.name for p in original} == {
+        f"{config['id']}_{first[0]['timestamp']}"
+    }
+    assert second_path.parent.name == f"{config['id']}_{second['timestamp']}"
+    assert all(p.parent.parent == published for p in reports)
+    assert not list(published.rglob("execution-*"))
     assert all(s["ok"] is False for s in first)
     assert second["ok"] is True and second["attempt"] == 1
-    assert second["execution_id"] == rerun_dir.parent.name
-    assert second["execution_started_at"] >= first[0]["execution_started_at"]
+    assert {s["timestamp"] for s in first} == {first[0]["timestamp"]}
+    assert second["timestamp"] > first[0]["timestamp"]
+
+    def selection_key(path):
+        retry = int(path.stem.rsplit("-retry-", 1)[1]) if "-retry-" in path.stem else 0
+        return path.parent.name, retry
+
+    # Consumer contract: newest timestamp first, then largest retry number.
+    assert max(original, key=selection_key).stem.endswith("-retry-2")
+    assert max(reports, key=selection_key) == second_path
 
 
 def test_pinned_agentx_rejects_serial_fork_replay(tmp_path, monkeypatch):
