@@ -29,6 +29,9 @@ Each JUnit testcase time includes setup, call, and teardown; pytest's duration
 report also exposes the phases separately. Build and installation time are
 outside the measured pytest run.
 
+The first measured run and every testcase duration are recorded in
+[TIMINGS.md](TIMINGS.md).
+
 There is intentionally no CI pipeline edit or `ready` mark in this PR.
 Measure the scenarios first, then decide their CI placement. To measure the
 shorter cases separately, use `-m "not timing_sensitive"`; the two idle-lifetime
