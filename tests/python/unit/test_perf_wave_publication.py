@@ -124,16 +124,16 @@ def test_sessions_at_the_same_instant_retain_both_reports(
 ):
     clock = Mock()
     clock.now.return_value = datetime(2026, 1, 1, 12, 0, 0, 123456, tzinfo=timezone.utc)
-    monkeypatch.setattr(bench, "datetime", clock)
+    monkeypatch.setattr(path, "datetime", clock)
     root = path.get_perf_results_dir(suite)
     attempt = BaselineAttempt(1, 1, ())
     for diagnostic in (False, True):
         if suite == "grpc":
             case = SimpleNamespace(backend=label)
-            directory = Path(grpc_fixtures.perf_output_dir.__wrapped__(case, bench))
+            directory = Path(grpc_fixtures.perf_output_dir.__wrapped__(case))
         else:
             case = SimpleNamespace(l1_on=True)
-            directory = l1_fixtures.l1_output_dir.__wrapped__(case, bench)
+            directory = l1_fixtures.l1_output_dir.__wrapped__(case)
         with attempt.archive_wave(
             {},
             suite=suite,

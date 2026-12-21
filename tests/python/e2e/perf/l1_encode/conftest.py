@@ -11,7 +11,7 @@ import pytest
 
 from tests.python.e2e.perf.l1_encode.check import hit_tag
 from tests.python.e2e.perf.l1_encode.stack_launcher import L1Stack
-from tests.python.e2e.perf.path import get_perf_results_dir
+from tests.python.e2e.perf.path import get_perf_results_dir, reserve_result_dir
 
 _DIR = Path(__file__).resolve().parent
 BENCH_SCRIPT = _DIR.parents[4] / "benches" / "backend" / "bench_prefix_kvhit.py"
@@ -67,14 +67,10 @@ def l1_case(request):
 
 
 @pytest.fixture(scope="class")
-def l1_output_dir(l1_case, bench_mod):
+def l1_output_dir(l1_case):
     """One directory per L1 arm and session: ``l1on_<stamp>`` or ``l1off_<stamp>``."""
     arm = "l1on" if l1_case.l1_on else "l1off"
-    path = Path(
-        bench_mod.default_output_dir(
-            {"backend_label": arm}, results_parent=get_perf_results_dir("l1_encode")
-        )
-    )
+    path, _ = reserve_result_dir(get_perf_results_dir("l1_encode"), arm)
     _progress(f"results directory: {path.resolve()}")
     return path
 

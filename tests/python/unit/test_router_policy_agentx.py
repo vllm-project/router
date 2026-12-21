@@ -54,6 +54,36 @@ def worker_case(request, monkeypatch, tmp_path):
     )
 
 
+def test_result_reservation_failure_preserves_diagnostics(
+    worker_case, tmp_path, monkeypatch, capsys
+):
+    blocked = tmp_path / "blocked"
+    blocked.touch()
+    monkeypatch.setattr(case_loader, "PERF_RESULTS_DIR", blocked)
+    case = case_loader.reserve_case_results(worker_case)
+    assert case.result_timestamp is None and case.result_dir_error
+
+    # Do not publish to an unreserved fallback path if storage recovers.
+    monkeypatch.setattr(case_loader, "PERF_RESULTS_DIR", tmp_path / "published")
+    run = SimpleNamespace(case=case, out=tmp_path)
+    with pytest.raises(SystemExit, match="1"):
+        log_summary.write_calibration(
+            run,
+            replay_validator=lambda *args, **kwargs: {"errors": []},
+            result_dir=tmp_path / "result",
+            replay_rc=42,
+            wall_seconds=1,
+            stalled=False,
+        )
+    captured = capsys.readouterr()
+    assert "DIAGNOSTIC replay failed (exit 42)" in captured.out
+    assert "Could not save performance result" in captured.err
+    assert (tmp_path / "calibration.json").exists()
+    assert not case_loader.PERF_RESULTS_DIR.exists()
+    retry = case_loader.reserve_case_results(case)
+    assert retry.result_timestamp and retry.result_dir_error is None
+
+
 def test_router_policy_workers_use_portable_kv_hashes(worker_case):
     count = worker_case.worker_count
     ports = {

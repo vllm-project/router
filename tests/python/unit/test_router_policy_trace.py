@@ -3,12 +3,15 @@
 import hashlib
 import io
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
+from unittest.mock import Mock
 
 import pytest
 
+from tests.python.e2e.perf import path
 from tests.python.e2e.perf.baseline import BaselineRegression
 from tests.python.e2e.perf.router_policy import case_loader, log_summary, stack_launcher
 from tests.python.e2e.perf.router_policy import (
@@ -48,6 +51,9 @@ def test_trace_override_is_saved_with_the_cell(tmp_path, monkeypatch):
 
 
 def test_retries_share_a_trace_and_reruns_get_separate_artifacts(tmp_path, monkeypatch):
+    clock = Mock()
+    clock.now.return_value = datetime(2026, 1, 1, 12, 0, 0, 123456, tzinfo=timezone.utc)
+    monkeypatch.setattr(path, "datetime", clock)
     source_case = (
         Path(case_loader.__file__).with_name("cases") / "pd_merge_kv_aware.json"
     )
@@ -137,6 +143,8 @@ def test_retries_share_a_trace_and_reruns_get_separate_artifacts(tmp_path, monke
     assert all(s["ok"] is False for s in first)
     assert second["ok"] is True and second["attempt"] == 1
     assert {s["timestamp"] for s in first} == {first[0]["timestamp"]}
+    assert first[0]["timestamp"] == "20260101_120000_123456"
+    assert second["timestamp"] == "20260101_120000_123457"
     assert second["timestamp"] > first[0]["timestamp"]
 
     def selection_key(path):

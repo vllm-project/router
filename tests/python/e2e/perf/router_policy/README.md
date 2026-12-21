@@ -61,6 +61,8 @@ CI points `HF_HOME` at its mounted model cache. Workers also inherit
 
 The controller generates a fresh UTC result timestamp (`YYYYMMDD_HHMMSS_ffffff`)
 for each pytest cell execution and records it in the JSON `timestamp` field.
+It reserves the scenario directory exclusively and advances by one microsecond
+if another execution already reserved the same name.
 Retries share that timestamp, with `-retry-N` appended to the initial filename.
 A fixed `AGENTX_RUN_SUFFIX` continues to label diagnostic run directories and
 does not replace the result timestamp. A rerun preserves earlier summaries

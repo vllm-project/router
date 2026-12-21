@@ -9,7 +9,7 @@ import shutil
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import cache
 from pathlib import Path
@@ -19,6 +19,7 @@ from urllib.request import urlopen
 from tests.python.e2e.perf.path import (
     get_perf_results_dir,
     get_perf_run_dir,
+    reserve_result_dir,
     retry_result_path,
 )
 
@@ -352,6 +353,7 @@ class RouterPolicyCase:
     per_worker: dict[str, Any]
     router: dict[str, Any]
     result_timestamp: str | None = None
+    result_dir_error: str | None = None
 
 
 def concurrency_levels(case: dict[str, Any]) -> list[int]:
@@ -479,6 +481,16 @@ def cell_output_dir(case: dict[str, Any], *, run_suffix: str | None = None) -> P
     cell_id = str(case["id"])
     suffix = cell_run_suffix(run_suffix=run_suffix)
     return PERF_RUN_DIR / f"{cell_id}-{suffix}"
+
+
+def reserve_case_results(case: RouterPolicyCase) -> RouterPolicyCase:
+    """Reserve one timestamp for all attempts, deferring errors to publication."""
+    try:
+        _, timestamp = reserve_result_dir(PERF_RESULTS_DIR, case.scenario)
+    except OSError as exc:
+        # The measurement and its diagnostics must survive an archive failure.
+        return replace(case, result_dir_error=str(exc))
+    return replace(case, result_timestamp=timestamp, result_dir_error=None)
 
 
 def router_policy_result_path(

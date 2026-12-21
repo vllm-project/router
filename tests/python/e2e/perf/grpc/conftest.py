@@ -22,7 +22,7 @@ from tests.python.e2e.perf.grpc.case_loader import (
     wave_case_id,
 )
 from tests.python.e2e.perf.grpc.stack_launcher import launch_stack
-from tests.python.e2e.perf.path import get_perf_results_dir
+from tests.python.e2e.perf.path import get_perf_results_dir, reserve_result_dir
 
 _PERF_DIR = Path(__file__).resolve().parent
 BENCH_SCRIPT = _PERF_DIR.parents[4] / "benches" / "backend" / "bench_prefix_kvhit.py"
@@ -113,15 +113,11 @@ def perf_case():
 
 
 @pytest.fixture(scope="session")
-def perf_output_dir(perf_case, bench_mod) -> str:
+def perf_output_dir(perf_case) -> str:
     """Always save results in one directory per pytest session."""
-    path = bench_mod.default_output_dir(
-        {"backend_label": perf_case.backend},
-        # Dashboard copies tests/python/e2e/results only.
-        results_parent=get_perf_results_dir("grpc"),
-    )
-    _progress(f"results directory: {Path(path).resolve()}")
-    return path
+    path, _ = reserve_result_dir(get_perf_results_dir("grpc"), perf_case.backend)
+    _progress(f"results directory: {path.resolve()}")
+    return str(path)
 
 
 @contextmanager

@@ -7,7 +7,6 @@ import os
 import tempfile
 from collections import Counter
 from dataclasses import replace
-from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -24,6 +23,7 @@ from tests.python.e2e.perf.router_policy.case_loader import (
     load_case,
     load_router_policy_case,
     prepare_trace,
+    reserve_case_results,
 )
 from tests.python.e2e.perf.router_policy.data.extract_agentx_ci import (
     TRACE_FILE as AGENTX_TRACE_FILE,
@@ -265,7 +265,6 @@ def _run_cell(case_file: Path, concurrency: int) -> Path:
         out = Path(tempfile.mkdtemp(prefix="execution-", dir=out))
     case = replace(
         case,
-        result_timestamp=datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f"),
         trace_path=prepare_trace(
             case.trace_path,
             out_dir=out,
@@ -275,6 +274,9 @@ def _run_cell(case_file: Path, concurrency: int) -> Path:
     )
 
     def run(attempt: BaselineAttempt) -> Path:
+        nonlocal case
+        if case.result_timestamp is None:
+            case = reserve_case_results(case)
         return run_router_policy_cell(
             case,
             replay_validator=partial(

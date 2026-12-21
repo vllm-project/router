@@ -129,6 +129,8 @@ def emit_run_summary(
     workers = run.case.worker_count
     failed = not stats.get("ok")
     try:
+        if error := getattr(run.case, "result_dir_error", None):
+            raise OSError(error)
         summary_extra = _write_results_summary_from_calibration(out)
     except (OSError, TypeError, ValueError) as exc:
         if not failed:

@@ -56,7 +56,6 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -632,23 +631,6 @@ def maybe_write_result(
     path = out_dir / f"{wave_result_id(hit_rate, concurrency, requests)}.json"
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return path
-
-
-def default_output_dir(settings: dict[str, Any], *, results_parent: Path) -> str:
-    """Reserve a sortable results directory, even for simultaneous sessions."""
-    label = settings["backend_label"]
-    if not label or Path(label).name != label:
-        raise ValueError("backend_label must be a single directory name")
-    results_parent.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc)
-    while True:
-        directory = results_parent / f"{label}_{stamp:%Y%m%d_%H%M%S_%f}"
-        try:
-            directory.mkdir()
-        except FileExistsError:
-            stamp += timedelta(microseconds=1)
-        else:
-            return str(directory)
 
 
 def main() -> None:
