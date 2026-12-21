@@ -57,7 +57,15 @@ Use a local model directory to run with a custom model offline.
 CI points `HF_HOME` at its mounted model cache. Workers also inherit
 `XDG_CACHE_HOME`, `VLLM_CACHE_ROOT`, and `TRITON_CACHE_DIR`.
 
-`<run_suffix>` is local time `YYYYMMDD_HHMMSS` unless you set **`AGENTX_RUN_SUFFIX`** (same suffix for all cells in one matrix, e.g. `export AGENTX_RUN_SUFFIX=20251029_171300`). The run directory is generated automatically from the case ID and run suffix.
+Each execution reserves its own diagnostic directory before preparing the trace.
+The default `<run_suffix>` uses UTC `YYYYMMDD_HHMMSS_ffffff`. As in results,
+exclusive directory creation advances by one microsecond on a name collision.
+The two trees reserve timestamps independently.
+
+Set `AGENTX_RUN_SUFFIX=matrix` to label a set of cells. Each case first tries
+`<case_id>-matrix/`. If that name is taken, it reserves a sibling such as
+`<case_id>-matrix-20260101_120000_123456/`. Workers and replay receive the
+effective suffix for their cell. The launcher leaves the caller's setting intact.
 
 The controller generates a fresh UTC result timestamp (`YYYYMMDD_HHMMSS_ffffff`)
 for each pytest cell execution and records it in the JSON `timestamp` field.
@@ -71,8 +79,8 @@ timestamp per scenario/load, then the largest retry number at that timestamp;
 an unsuffixed file is retry zero. That reader adaptation is a separate change.
 
 With an active baseline, diagnostics retain the existing
-`execution-<id>/attempt-<number>/` layout within the run directory. Without
-baselines, diagnostics retain the original cell directory.
+`execution-<id>/attempt-<number>/` layout within the run directory. Cells
+without active baselines write directly into their reserved run directory.
 
 Prometheus snapshots are saved under `before/`, `after/`, and `metrics/<elapsed_seconds>/` (approximately every 60 seconds during replay). They are uploaded with the cell directory for diagnosis. Replay logging uses the shared process stdout tee; cleanup joins the reader thread before closing the log.
 
@@ -184,8 +192,8 @@ The initial `before` metrics snapshot fails fast. The final `after` snapshot
 collects endpoint failures in `snapshot_errors` and continues scraping the
 remaining endpoints. Any final-snapshot error sets `ok=false` in the retained result, while replay statistics and validation are retained in calibration.
 Calibration uses only final metrics successfully collected and saved in this
-execution. When a fixed `AGENTX_RUN_SUFFIX` reuses a diagnostic directory,
-older files in `after/` cannot supply missing values. Worker counters and
+execution. Even if a caller supplies an existing output directory, older
+files in `after/` cannot supply missing values. Worker counters and
 cache ratios are `null` when required metrics are unavailable.
 
 Before publication, `replay_validation` checks the persisted requests against

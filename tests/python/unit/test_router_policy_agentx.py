@@ -574,7 +574,7 @@ def test_final_snapshot_failure_retains_failed_calibration(
     if fault == "directory":
         (tmp_path / "after").write_text("not a directory", encoding="utf-8")
     else:
-        # Ungated reruns with a fixed suffix share the previous snapshot directory.
+        # A caller can supply an output directory containing an older snapshot.
         (tmp_path / "after").mkdir()
         (tmp_path / "after/engine0.prom").write_text(
             metrics.replace("request_success_total 1", "request_success_total 7"),

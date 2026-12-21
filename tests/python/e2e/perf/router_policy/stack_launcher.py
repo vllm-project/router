@@ -37,9 +37,11 @@ import yaml
 
 from tests.python.e2e.perf.baseline import BaselineAttempt
 from tests.python.e2e.perf.router_policy.case_loader import (
+    RUN_SUFFIX_ENV,
     RouterPolicyCase,
     cell_run_suffix,
     prepare_model,
+    reserve_cell_run_dir,
 )
 from tests.python.e2e.perf.binaries import preflight_router_bin
 from tests.python.e2e.perf.router_policy.log_summary import (
@@ -89,15 +91,16 @@ class RouterPolicyStack:
 _active: RouterPolicyStack | None = None
 
 
-def open_cell(case: RouterPolicyCase, *, out_dir: Path | None) -> RouterPolicyStack:
+def open_cell(
+    case: RouterPolicyCase, *, out_dir: Path | None, run_suffix: str | None = None
+) -> RouterPolicyStack:
     """Build the run directory and process env for one case."""
 
-    if out_dir is not None:
-        out = out_dir
+    if out_dir is None:
+        out, run_suffix = reserve_cell_run_dir(case, run_suffix=run_suffix)
     else:
-        suffix = cell_run_suffix()
-        out = case.perf_work_root / f"{case.id}-{suffix}"
-    out.mkdir(parents=True, exist_ok=True)
+        out = out_dir
+        out.mkdir(parents=True, exist_ok=True)
     print(
         "STREAM_LOGS worker+router+replay -> stderr (pytest -sv)",
         flush=True,
@@ -106,6 +109,8 @@ def open_cell(case: RouterPolicyCase, *, out_dir: Path | None) -> RouterPolicySt
     py = case.python
     py_prefix = str(Path(py).parent) if ("/" in py or "\\" in py) else ""
     env: dict[str, str] = {
+        "AGENTX_CASE_FILE": str(case.path.resolve()),
+        RUN_SUFFIX_ENV: cell_run_suffix(run_suffix=run_suffix),
         "VLLM_ROUTER_MODEL": case.model,
         "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS", "8"),
         "TOKENIZERS_PARALLELISM": "false",
@@ -658,10 +663,6 @@ def run_router_policy_cell(
     """Start workers, router, and AgentX replay for one prepared case."""
 
     global _active
-    os.environ["AGENTX_CASE_FILE"] = str(case.path.resolve())
-    if run_suffix is None:
-        run_suffix = cell_run_suffix()
-    os.environ["AGENTX_RUN_SUFFIX"] = run_suffix
     model = str(prepare_model(case.model))
     print(f"[router_policy] Using local model snapshot {model}", flush=True)
     # P/D KV discovery matches the replay model against the worker's model ID.
@@ -670,7 +671,7 @@ def run_router_policy_cell(
         model=model,
         served_model_name=model if case.prefill_count else case.served_model_name,
     )
-    run = open_cell(case, out_dir=out_dir)
+    run = open_cell(case, out_dir=out_dir, run_suffix=run_suffix)
     _active = run
     previous_handlers = {}
     try:

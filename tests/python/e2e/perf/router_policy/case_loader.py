@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -19,7 +19,7 @@ from urllib.request import urlopen
 from tests.python.e2e.perf.path import (
     get_perf_results_dir,
     get_perf_run_dir,
-    reserve_result_dir,
+    reserve_timestamped_dir,
     retry_result_path,
 )
 
@@ -464,29 +464,39 @@ def load_router_policy_case(
 
 
 def cell_run_suffix(*, run_suffix: str | None = None) -> str:
-    """Run id for artifact dirs (local time, seconds resolution).
-
-    Re-use one suffix for a whole pytest matrix via ``export AGENTX_RUN_SUFFIX=…``.
-    """
-
-    if run_suffix:
-        return run_suffix
-    from_env = os.environ.get(RUN_SUFFIX_ENV)
-    if from_env:
-        return from_env
-    return datetime.now().strftime("%Y%m%d_%H%M%S")
+    """Fallback for explicit output directories and legacy calibrations."""
+    return (
+        run_suffix
+        or os.environ.get(RUN_SUFFIX_ENV)
+        or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    )
 
 
-def cell_output_dir(case: dict[str, Any], *, run_suffix: str | None = None) -> Path:
-    cell_id = str(case["id"])
-    suffix = cell_run_suffix(run_suffix=run_suffix)
-    return PERF_RUN_DIR / f"{cell_id}-{suffix}"
+def reserve_cell_run_dir(
+    case: RouterPolicyCase, *, run_suffix: str | None = None
+) -> tuple[Path, str]:
+    """Reserve diagnostics before preparing the trace or starting workers."""
+    suffix = run_suffix or os.environ.get(RUN_SUFFIX_ENV)
+    root = case.perf_work_root
+    if not suffix:
+        return reserve_timestamped_dir(root, f"{case.id}-")
+
+    # Preserve an explicit name on first use, then isolate repeated executions.
+    name = f"{case.id}-{suffix}"
+    if Path(name).name != name:
+        raise ValueError("run name must be a single directory name")
+    try:
+        (root / name).mkdir(parents=True)
+    except FileExistsError:
+        directory, stamp = reserve_timestamped_dir(root, f"{name}-")
+        return directory, f"{suffix}-{stamp}"
+    return root / name, suffix
 
 
 def reserve_case_results(case: RouterPolicyCase) -> RouterPolicyCase:
     """Reserve one timestamp for all attempts, deferring errors to publication."""
     try:
-        _, timestamp = reserve_result_dir(PERF_RESULTS_DIR, case.scenario)
+        _, timestamp = reserve_timestamped_dir(PERF_RESULTS_DIR, f"{case.scenario}_")
     except OSError as exc:
         # The measurement and its diagnostics must survive an archive failure.
         return replace(case, result_dir_error=str(exc))

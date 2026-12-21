@@ -18,12 +18,11 @@ from tests.python.e2e.perf.baseline import (
 )
 from tests.python.e2e.perf.router_policy.case_loader import (
     case_at_concurrency,
-    cell_output_dir,
-    cell_run_suffix,
     load_case,
     load_router_policy_case,
     prepare_trace,
     reserve_case_results,
+    reserve_cell_run_dir,
 )
 from tests.python.e2e.perf.router_policy.data.extract_agentx_ci import (
     TRACE_FILE as AGENTX_TRACE_FILE,
@@ -258,10 +257,8 @@ def _run_cell(case_file: Path, concurrency: int) -> Path:
         and os.environ.get("TRACELAB_JSONL_URL", "").strip()
     ):
         expected_inventory = None
-    run_suffix = cell_run_suffix()
-    out = cell_output_dir(config, run_suffix=run_suffix)
+    out, run_suffix = reserve_cell_run_dir(case)
     if baseline_config.metrics:
-        out.mkdir(parents=True, exist_ok=True)
         out = Path(tempfile.mkdtemp(prefix="execution-", dir=out))
     case = replace(
         case,

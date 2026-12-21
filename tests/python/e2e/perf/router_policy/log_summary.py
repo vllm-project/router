@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from tests.python.e2e.perf.baseline import BaselineAttempt, BaselineRegression
 from tests.python.e2e.perf.router_policy.case_loader import (
+    RUN_SUFFIX_ENV,
     cell_run_suffix,
     router_policy_result_path,
 )
@@ -59,7 +60,9 @@ def print_artifacts(
         print(f"  {name}: {path.resolve()}", flush=True)
 
 
-def _write_results_summary_from_calibration(out: Path) -> list[tuple[str, Path]]:
+def _write_results_summary_from_calibration(
+    out: Path, *, run_suffix: str | None = None
+) -> list[tuple[str, Path]]:
     """Copy each measured calibration to results, including failed attempts."""
 
     cal = out / "calibration.json"
@@ -85,7 +88,7 @@ def _write_results_summary_from_calibration(out: Path) -> list[tuple[str, Path]]
         return []
     timestamp = stats.get("timestamp")
     if timestamp is None:
-        timestamp = cell_run_suffix()
+        timestamp = cell_run_suffix(run_suffix=run_suffix)
     elif not isinstance(timestamp, str) or not re.fullmatch(
         r"[0-9]{8}_[0-9]{6}(?:_[0-9]{6})?", timestamp
     ):
@@ -131,7 +134,9 @@ def emit_run_summary(
     try:
         if error := getattr(run.case, "result_dir_error", None):
             raise OSError(error)
-        summary_extra = _write_results_summary_from_calibration(out)
+        summary_extra = _write_results_summary_from_calibration(
+            out, run_suffix=getattr(run, "env", {}).get(RUN_SUFFIX_ENV)
+        )
     except (OSError, TypeError, ValueError) as exc:
         if not failed:
             raise

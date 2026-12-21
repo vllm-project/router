@@ -20,15 +20,15 @@ def get_perf_run_dir(suite: str) -> Path:
     return _E2E_DIR / "run" / "perf" / suite
 
 
-def reserve_result_dir(parent: Path, label: str) -> tuple[Path, str]:
-    """Exclusively reserve a result directory and its sortable UTC timestamp."""
-    if not label or Path(label).name != label:
-        raise ValueError("result label must be a single directory name")
+def reserve_timestamped_dir(parent: Path, prefix: str) -> tuple[Path, str]:
+    """Exclusively reserve an artifact directory and its sortable UTC timestamp."""
+    if not prefix or Path(prefix).name != prefix:
+        raise ValueError("artifact prefix must be a single directory name")
     parent.mkdir(parents=True, exist_ok=True)
     instant = datetime.now(timezone.utc)
     while True:
         timestamp = instant.strftime("%Y%m%d_%H%M%S_%f")
-        directory = parent / f"{label}_{timestamp}"
+        directory = parent / f"{prefix}{timestamp}"
         try:
             directory.mkdir()
         except FileExistsError:

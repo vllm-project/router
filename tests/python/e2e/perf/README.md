@@ -87,9 +87,10 @@ from this producer change; earlier attempts remain CI artifacts.
 Performance-threshold failures may still contain valid measurements, so
 `ok=false` alone does not mean the timings are unusable.
 Component logs, replay files, metrics snapshots, and router-policy calibration
-files remain under `tests/python/e2e/run/perf/`. With active baselines,
-router-policy keeps its existing `execution-<id>/attempt-<number>/` diagnostic
-layout; ungated diagnostics retain the original cell directory.
+files remain under `tests/python/e2e/run/perf/`. Router-policy reserves a fresh
+cell directory for each execution, including reruns with a fixed label. Its
+default suffix uses UTC microseconds with the same collision handling as results.
+Only active baselines add `execution-<id>/attempt-<number>/` inside that directory.
 Reports replace non-finite measurements with JSON `null`, retaining validation
 failures, and publish a final `.json` only after a complete temporary write.
 A report write error cannot replace a performance-threshold failure or stop its

@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -108,7 +109,7 @@ def test_retries_share_a_trace_and_reruns_get_separate_artifacts(tmp_path, monke
     monkeypatch.setattr(
         stack_launcher,
         "open_cell",
-        lambda case, *, out_dir: SimpleNamespace(case=case, out=out_dir),
+        lambda case, *, out_dir, run_suffix: SimpleNamespace(case=case, out=out_dir),
     )
     monkeypatch.setattr(stack_launcher, "_run_cell", measure)
 
@@ -127,6 +128,12 @@ def test_retries_share_a_trace_and_reruns_get_separate_artifacts(tmp_path, monke
     assert downloads == [url, url]
     assert rerun_dir.name == "attempt-1"
     assert rerun_dir.parent != result_dir.parent
+    assert result_dir.parent.parent.name == "c8-pd_merge_kv_aware-test"
+    assert (
+        rerun_dir.parent.parent.name
+        == "c8-pd_merge_kv_aware-test-20260101_120000_123456"
+    )
+    assert {out.parent for out in outputs[:3]} == {result_dir.parent}
     assert list(rerun_dir.parent.glob("attempt-*")) == [rerun_dir]
     assert all(p.read_bytes() == data for p, data in original.items())
     reports = list(published.rglob("*.json"))
@@ -154,6 +161,76 @@ def test_retries_share_a_trace_and_reruns_get_separate_artifacts(tmp_path, monke
     # Consumer contract: newest timestamp first, then largest retry number.
     assert max(original, key=selection_key).stem.endswith("-retry-2")
     assert max(reports, key=selection_key) == second_path
+
+
+@pytest.mark.parametrize("suffix", [None, "matrix"])
+def test_ungated_cells_reserve_independent_run_directories(
+    tmp_path, monkeypatch, suffix
+):
+    clock = Mock()
+    clock.now.return_value = datetime(2026, 1, 1, 12, 0, 0, 123456, tzinfo=timezone.utc)
+    monkeypatch.setattr(path, "datetime", clock)
+    monkeypatch.setattr(case_loader, "PERF_RUN_DIR", tmp_path / "run")
+    monkeypatch.setattr(case_loader, "PERF_RESULTS_DIR", tmp_path / "results")
+    monkeypatch.setattr(case_loader, "_vllm_rs_bin", lambda: "vllm-rs")
+    monkeypatch.setattr(
+        case_loader, "packaged_replay_agentx_yaml", lambda _: tmp_path / "replay.yaml"
+    )
+    monkeypatch.setattr(stack_launcher, "prepare_model", lambda _: tmp_path / "model")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.delenv("AGENTX_CASE_FILE", raising=False)
+    if suffix is None:
+        monkeypatch.delenv(case_loader.RUN_SUFFIX_ENV, raising=False)
+    else:
+        monkeypatch.setenv(case_loader.RUN_SUFFIX_ENV, suffix)
+    monkeypatch.setenv("TRACELAB_JSONL_URL", "https://example.test/trace.jsonl")
+    traces = iter([b"first", b"second"])
+    monkeypatch.setattr(
+        case_loader, "urlopen", lambda *a, **kw: io.BytesIO(next(traces))
+    )
+    case_file = (
+        Path(case_loader.__file__).with_name("cases") / "pd_merge_cache_aware.json"
+    )
+    runs = []
+
+    def measure(run, *, replay_validator, baseline):
+        run.clients.close()
+        assert not baseline.metrics
+        runs.append(run)
+        stats = dict(
+            ok=True,
+            scenario=run.case.scenario,
+            router_policy=run.case.policy,
+            concurrency=run.case.concurrency,
+            task_num=run.case.task_num,
+            timestamp=run.case.result_timestamp,
+            sample=len(runs),
+        )
+        (run.out / "calibration.json").write_text(json.dumps(stats), encoding="utf-8")
+
+    monkeypatch.setattr(stack_launcher, "_run_cell", measure)
+    first = scenarios._run_cell(case_file, concurrency=8)
+    second = scenarios._run_cell(case_file, concurrency=8)
+    # Both calibrations must survive until the first execution publishes.
+    for directory in (second, first):
+        log_summary._write_results_summary_from_calibration(directory)
+    reports = sorted((tmp_path / "results").rglob("*.json"))
+    assert [json.loads(p.read_text(encoding="utf-8"))["sample"] for p in reports] == [
+        1,
+        2,
+    ]
+    assert [r.case.trace_path.read_bytes() for r in runs] == [b"first", b"second"]
+    assert first.parent == second.parent == tmp_path / "run"
+    prefix = "c8-pd_merge_cache_aware-"
+    assert first.name == prefix + (suffix or "20260101_120000_123456")
+    assert second.name == prefix + (
+        "matrix-20260101_120000_123456" if suffix else "20260101_120000_123457"
+    )
+    assert os.environ.get(case_loader.RUN_SUFFIX_ENV) == suffix
+    assert "AGENTX_CASE_FILE" not in os.environ
+    for run in runs:
+        assert run.env[case_loader.RUN_SUFFIX_ENV] == run.out.name.removeprefix(prefix)
+        assert run.env["AGENTX_CASE_FILE"] == str(case_file.resolve())
 
 
 def test_pinned_agentx_rejects_serial_fork_replay(tmp_path, monkeypatch):
