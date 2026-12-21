@@ -146,6 +146,10 @@ PD stage using an explicit power-of-two policy needs two workers for that stage.
 | `--moriio-peer` | `string (repeatable)` | `[]` | `string (repeatable)` | `[]` | One `URL=MODE,IP,HANDSHAKE_PORT,NOTIFY_PORT,TP` per static worker base URL without the DP suffix. Use the same `READ` or `WRITE` mode for all workers. Requires the native router. MiniLB rejects this option. |
 | `--pd-kv-events` | `string (repeatable)` | `[]` | `string (repeatable)` | `[]` | Static prefill or decode KV publishers as URL=ENDPOINT[,ENDPOINT...]; a source belongs to a stage whose policy is kv_aware. Endpoints follow DP-rank order; block size is 16. |
 | `--pd-pair` | `string (repeatable)` | `[]` | `string (repeatable)` | `[]` | Restrict a mixed P/D pool to transfer-compatible pairs as `PREFILL=DECODE[,DECODE...]`. |
+| `--pd-bypass-policy` | `PdPrefillBypassPolicy` | unset | `short_suffix, busy_prefill, short_suffix_or_busy_prefill` | unset | [Prefill bypass](load_balancing/kv_aware.md#prefill-bypass) is off by default. Both CLIs accept all three policies. |
+| `--pd-bypass-d-max-tokens` | `usize` | `2048` | `integer` | `2048` | D must have a cached prefix and fewer uncached tokens than this limit (minimum `2`). |
+| `--pd-bypass-d-max-ratio` | `f64` | `0.7` | `float` | `0.7` | D must compute less than this fraction of the prompt for `short_suffix`. Range `(0, 1]`. |
+| `--pd-bypass-p-busy-ratio` | `f64` | unset | `float` | unset | P is busy above this fraction of its batch token budget. Required for `busy_prefill` and `short_suffix_or_busy_prefill`. |
 
 PD workers can come from static URLs, vLLM ZMQ discovery, or Kubernetes
 discovery. When `--api-key` is set, initial and periodic HTTP health probes
@@ -282,10 +286,10 @@ has tracing support.
 | `--api-key` | `string` | `unset` | `string` | `unset` | Authorization key for the router's own requests to workers, including HTTP health checks. |
 | `--api-key-validation-urls` | `string [0..] (repeatable)` | `[]` | — | — | Validation URLs; an empty list falls back to comma-separated `API_KEY_VALIDATION_URLS` from the environment or `.env`. |
 
-The key is the bearer token the router sends on its own requests to HTTP
-workers, including health checks; clients authenticate to the router
-separately with `--api-key-validation-urls`. It is not sent yet on
-`/flush_cache`, `/get_load`, gRPC requests, or `--enable-igw` health checks.
+When `--api-key` is set, the router sends it as a Bearer token on its own HTTP
+requests to workers, including health checks, cache flushes, and load queries.
+For P/D, flush and load probes send it only to workers configured at startup.
+Clients authenticate to the router separately with `--api-key-validation-urls`.
 
 The startup wait and `add_worker` always probe `/health`, regardless of
 `--health-check-endpoint`.

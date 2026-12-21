@@ -45,6 +45,8 @@ pub struct CapturedGrpcGenerate {
     pub received_at: Option<Instant>,
 }
 
+type GenerateReply = Result<Vec<Result<GenerateResponse, Status>>, Status>;
+
 #[derive(Clone)]
 pub struct MockVllmRs {
     pub captured: Arc<Mutex<Vec<CapturedGrpcGenerate>>>,
@@ -64,7 +66,6 @@ pub struct MockVllmRs {
     /// Streams to fail with a gRPC error after their prompt info, i.e.
     /// after the stream has opened.
     pub stream_failures_remaining: Arc<AtomicUsize>,
-    pub stream_failure_code: tonic::Code,
     /// Requests to finish with `FinishReason::Aborted` instead of `Stop`.
     pub aborted_finishes_remaining: Arc<AtomicUsize>,
     /// Request ids received by `Control.Abort`.
@@ -74,6 +75,7 @@ pub struct MockVllmRs {
     pub hold: Option<HoldGate>,
     pub kv_block_size: u32,
     pub served_model_name: String,
+    pub next_generate: Arc<Mutex<Option<GenerateReply>>>,
 }
 
 /// Blocks requests after the first `hold_after` ones until [`HoldGate::release`].
@@ -133,13 +135,13 @@ impl Default for MockVllmRs {
             reply_delay: Duration::ZERO,
             cancelled: Arc::new(AtomicUsize::new(0)),
             stream_failures_remaining: Arc::new(AtomicUsize::new(0)),
-            stream_failure_code: tonic::Code::Internal,
             aborted_finishes_remaining: Arc::new(AtomicUsize::new(0)),
             aborts: Arc::new(Mutex::new(Vec::new())),
             abort_gate: None,
             hold: None,
             kv_block_size: 0,
             served_model_name: String::new(),
+            next_generate: Default::default(),
         }
     }
 }
@@ -336,6 +338,9 @@ impl Inference for MockVllmRs {
         {
             return Err(Status::unavailable("retry test"));
         }
+        if let Some(reply) = self.next_generate.lock().unwrap().take() {
+            return Ok(Response::new(Box::pin(tokio_stream::iter(reply?))));
+        }
         if let Some(hold) = &self.hold {
             hold.wait().await;
         }
@@ -352,7 +357,6 @@ impl Inference for MockVllmRs {
             .map(|params| json_to_proto_struct(params).expect("JSON object"));
         let reply_delay = self.reply_delay;
         let cancelled = self.cancelled.clone();
-        let failure_code = self.stream_failure_code;
         let fail_stream = self
             .stream_failures_remaining
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
@@ -384,9 +388,7 @@ impl Inference for MockVllmRs {
                 }))
                 .await;
             if fail_stream {
-                let _ = tx
-                    .send(Err(Status::new(failure_code, "decode failed")))
-                    .await;
+                let _ = tx.send(Err(Status::internal("decode failed"))).await;
                 return;
             }
             let last = frames.len().saturating_sub(1);

@@ -383,15 +383,14 @@ async fn grpc_pd_mooncake_decode_timeout_before_headers_keeps_load_until_abort()
 async fn grpc_pd_mooncake_decode_deadline_after_headers() {
     for stream in [false, true] {
         let prefill = MockVllmRsServer::spawn().await;
-        let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
-            stream_failure_code: tonic::Code::DeadlineExceeded,
-            ..Default::default()
-        })
-        .await;
-        decode
-            .state
-            .stream_failures_remaining
-            .store(1, Ordering::Relaxed);
+        let decode = MockVllmRsServer::spawn().await;
+        *decode.state.next_generate.lock().unwrap() = Some(Ok(vec![
+            Ok(vllm_router_rs::backend::pb::GenerateResponse {
+                prompt_info: Some(Default::default()),
+                ..Default::default()
+            }),
+            Err(tonic::Status::deadline_exceeded("worker deadline")),
+        ]));
         let (router, _) = mooncake_router(&prefill, &decode).await;
         let response = router.route_chat(None, &chat(stream), None).await;
         let status = response.status();
@@ -1203,6 +1202,138 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
             .iter()
             .all(|request| request.token_ids == prompt));
     }
+}
+
+fn bypass_config(p: &str, d: &str) -> RouterConfig {
+    RouterConfig {
+        mode: RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![(p.into(), None)],
+            decode_urls: vec![d.into()],
+            prefill_policy: Some(PolicyConfig::RoundRobin),
+            decode_policy: Some(serde_json::from_value(json!({"type": "kv_aware"})).unwrap()),
+            discovery_address: None,
+        },
+        worker_startup_timeout_secs: 5,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn bypass_validates_thresholds_before_startup() {
+    use vllm_router_rs::server::{PdPrefillBypassConfig, PdPrefillBypassPolicy::*};
+    let router = bypass_config("grpc://p", "grpc://d");
+    let mut config = PdPrefillBypassConfig::default();
+    assert!(config.prepare(&router).unwrap().is_none());
+    for policy in [BusyPrefill, ShortSuffixOrBusyPrefill] {
+        config.policy = Some(policy);
+        assert!(config.prepare(&router).is_err());
+    }
+    config.p_busy_token_ratio = Some(0.8);
+    assert!(config.prepare(&router).unwrap().is_some());
+    config.max_tokens = 1;
+    assert!(config.prepare(&router).is_err());
+    config.max_tokens = 2;
+    config.max_ratio = 0.0;
+    assert!(config.prepare(&router).is_err());
+}
+
+#[tokio::test]
+async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() {
+    use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb};
+    use vllm_router_rs::{routers::RouterFactory, server as pd};
+
+    metrics();
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        finish_kv_transfer_params: Some(prefill_kv()),
+        ..Default::default()
+    })
+    .await;
+    let publisher = KvPublisher::bind();
+    let mut capabilities = json!(publisher.layout("test-model", 16));
+    capabilities["nixl_pull_local_prefill"] = json!(true);
+    let sources = KvEventSourcesResponse {
+        sources: vec![pb::KvEventSource {
+            transport: "zmq".into(),
+            endpoint: publisher.endpoint.clone(),
+            replay_endpoint: publisher.replay_endpoint.clone(),
+            topic: kv_fixture::TOPIC.into(),
+            data_parallel_rank: Some(0),
+            ..Default::default()
+        }],
+        kv_routing_capabilities: Some(serde_json::to_vec(&capabilities).unwrap()),
+    };
+    let decode = MockVllmRsServer::spawn_with_kv_event_sources(16, "test-model", sources).await;
+    let config = bypass_config(&prefill.grpc_url, &decode.grpc_url);
+    let bypass = pd::PdPrefillBypassConfig {
+        policy: Some(pd::PdPrefillBypassPolicy::ShortSuffix),
+        ..Default::default()
+    };
+    let feature = bypass.prepare(&config).unwrap().unwrap();
+    let router = RouterFactory::create_router(&create_test_context(config))
+        .await
+        .unwrap();
+    feature.install(router.as_ref()).unwrap();
+    assert!(metrics()
+        .render()
+        .contains(r#"vllm_router_pd_prefill_bypass_total{result="accepted"} 0"#));
+    let router = router.as_any().downcast_ref::<VllmPDRouter>().unwrap();
+    let prompt: Vec<u32> = (0..33).collect();
+    publisher.restore(&prompt[..32], 16).await;
+    router.pin_test_token_ids(prompt);
+
+    let mut refusal = tonic::Status::failed_precondition("prefix evicted");
+    refusal.metadata_mut().insert(
+        "x-vllm-error-code",
+        "local_prefill_limit_exceeded".parse().unwrap(),
+    );
+    let prompt_info = pb::GenerateResponse {
+        prompt_info: Some(Default::default()),
+        ..Default::default()
+    };
+    let mut internal = tonic::Status::internal("worker error");
+    *internal.metadata_mut() = refusal.metadata().clone();
+    let untagged = tonic::Status::failed_precondition("untagged");
+    let first_frame = Ok(vec![Err(refusal.clone())]);
+    let after_prompt = Ok(vec![Ok(prompt_info), Err(refusal.clone())]);
+    let worker = &router.worker_registry().get_decode_workers()[0];
+    for (stream, reply, retry) in [
+        (true, None, false),
+        (false, Some(Err(refusal.clone())), true),
+        (true, Some(Err(refusal)), true),
+        (false, Some(first_frame.clone()), true),
+        (false, Some(Err(internal)), false),
+        (false, Some(Ok(vec![Err(untagged)])), false),
+        (false, Some(after_prompt), false),
+        (true, Some(first_frame), false),
+    ] {
+        let (p, d) = (prefill.captured().len(), decode.captured().len());
+        let errors = worker_counter("vllm_router_pd_decode_errors_total", &decode.grpc_url);
+        let stream_failure = stream && reply.is_some() && !retry;
+        *decode.state.next_generate.lock().unwrap() = reply;
+        let response = router.route_chat(None, &chat(stream), None).await;
+        assert_eq!(response.status().is_success(), stream || retry);
+        assert_eq!(worker.load(), usize::from(stream));
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(worker.load(), 0);
+        let calls = decode.captured();
+        assert_eq!(prefill.captured().len(), p + usize::from(retry));
+        assert_eq!(calls.len(), d + 1 + usize::from(retry));
+        let params = calls[d].kv_transfer_params.as_ref().unwrap();
+        assert_eq!(params["max_local_prefill_tokens"], 23);
+        if retry {
+            assert_eq!(calls[d + 1].kv_transfer_params, Some(prefill_kv()));
+            assert_ne!(calls[d + 1].request_id, calls[d].request_id);
+        }
+        if stream_failure {
+            assert!(String::from_utf8_lossy(&body).contains("prefix evicted"));
+            wait_for_decode_errors(&decode, errors + 1.).await;
+        }
+    }
+    assert!(metrics()
+        .render()
+        .contains(r#"vllm_router_pd_prefill_bypass_total{result="stream_failed"} 1"#));
 }
 
 /// Names the model the mocks report from `Control.GetModelInfo`.

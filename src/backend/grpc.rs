@@ -443,10 +443,8 @@ impl GrpcEngineBackend {
                 Ok(Err(status)) if !generation_timed_out(&status, deadline) => {
                     abort.disarm();
                     warn!(code = ?status.code(), msg = %status.message(), "GenerateStream failed");
-                    return (
-                        grpc_status_code(&status),
-                        format!("grpc GenerateStream: {}", status.message()),
-                    )
+                    let message = format!("grpc GenerateStream: {}", status.message());
+                    return (grpc_status_code(&status), axum::Extension(status), message)
                         .into_response();
                 }
                 Ok(Err(_)) | Err(_) => {
@@ -828,11 +826,13 @@ async fn collect_openai(
     let mut engine_prompt_tokens: Option<u32> = None;
     let mut completion_tokens = 0u32;
     let mut first_output_seen = false;
+    let mut first_message = true;
     loop {
         match read_generation(&mut stream, request_timeout, deadline).await {
             Ok(None) => break,
             Ok(Some(msg)) => {
-                if stages.get("first_grpc_msg_ms").is_none() {
+                if first_message {
+                    first_message = false;
                     stages["first_grpc_msg_ms"] =
                         serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
                 }
@@ -881,9 +881,12 @@ async fn collect_openai(
                     return (StatusCode::GATEWAY_TIMEOUT, status.message().to_owned())
                         .into_response();
                 }
+                let message = format!("grpc stream: {}", status.message());
+                // Only a refusal before the first worker message is safe to retry.
                 return (
                     StatusCode::BAD_GATEWAY,
-                    format!("grpc stream: {}", status.message()),
+                    first_message.then_some(axum::Extension(status)),
+                    message,
                 )
                     .into_response();
             }
